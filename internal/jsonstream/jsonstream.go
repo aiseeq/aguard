@@ -7,8 +7,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 )
+
+// marshalWhole пишет малое значение одним json.Marshal.
+func marshalWhole(s *Writer, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("значение: %w", err)
+	}
+	s.Raw(b)
+	return nil
+}
 
 // Writer запоминает первую ошибку записи; следующие записи после неё не идут.
 type Writer struct {
@@ -32,9 +43,8 @@ func (s *Writer) Err() error { return s.err }
 // List пишет срез как json.Marshal — «[…]», nil — «null» — по элементу. Ошибка разбора элемента возвращается сразу,
 // ошибка записи — в Err.
 func List[T any](s *Writer, list []T) error {
-	if list == nil {
-		s.Raw([]byte("null"))
-		return nil
+	if len(list) == 0 { // пустой и nil — как у json.Marshal: «[]» и «null»
+		return marshalWhole(s, list)
 	}
 	s.Raw([]byte("["))
 	for i := range list {
@@ -56,15 +66,10 @@ func List[T any](s *Writer, list []T) error {
 
 // Map пишет карту как json.Marshal — ключи по возрастанию, nil — «null» — по ключу. Ошибки — как у List.
 func Map[V any](s *Writer, m map[string]V) error {
-	if m == nil {
-		s.Raw([]byte("null"))
-		return nil
+	if len(m) == 0 { // пустая и nil — как у json.Marshal: «{}» и «null»
+		return marshalWhole(s, m)
 	}
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
+	keys := slices.Sorted(maps.Keys(m))
 	s.Raw([]byte("{"))
 	for i, k := range keys {
 		kb, err := json.Marshal(k)
