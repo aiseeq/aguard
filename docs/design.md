@@ -151,7 +151,8 @@
 
 ## Замер самого демона
 - Ловушка: ptrace к демону (`strace -p`, `gdb -p`, `perf` с присоединением, в том числе через `sudo`) отбивает agent-signal-guard, и машине уходит авария. Повторялось 14.11 и 16.11 (тикет ptrace-repeat-1116).
-- Без ptrace: чтение и запись — `/proc/<MainPID>/io` с сэмплером и строки «итог запуска» в журнале; чей путь чтения — `bpftrace` по `block_bio_queue` со стеками (sudo, 01.11, тикет self-io-reads); стек ядра — `/proc/<pid>/task/*/stack`; CPU — `cpu.stat` cgroup службы; профиль Go — тестом или бенчмарком в дереве, не на живом демоне.
+- Без ptrace: чтение и запись — `/proc/<MainPID>/io` с сэмплером и строки «итог запуска» в журнале; чей путь чтения — `bpftrace` по `block_bio_queue` со стеками (sudo, 01.11, тикет self-io-reads); стек ядра — `/proc/<pid>/task/*/stack`; CPU — `cpu.stat` cgroup службы.
+- Профиль Go живого демона — сигнал SIGUSR1 главному процессу: `systemctl --user kill --kill-whom=main -s SIGUSR1 aguard` (без `--kill-whom=main` сигнал получат и дочерние процессы службы). Демон сразу пишет кучу в `~/.local/state/aguard/debug/heap-<время>.pprof`, а за минуту — CPU в `cpu-<время>.pprof` (cmd/aguard/heap.go); профиль Go считает и время в системных вызовах, которого `perf` без sudo не видит. Разбор — `go tool pprof -top -cum <файл>` (кто съел CPU или память), `go tool pprof -peek <функция> <файл>` (из чего складывается). Снимки при росте пика памяти демон пишет сам: `hwm-heap-*.pprof` и `hwm-goroutine-*.txt` там же — при первом замере и каждом росте VmHWM на 32 МиБ, хранятся 7 дней. Профиль отдельного пути без живого демона — тестом или бенчмарком в дереве.
 
 ## Порядок работ
 1. procguard и tmpguard под одной крышей, один конфиг.

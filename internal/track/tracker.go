@@ -59,6 +59,9 @@ var snapshots = struct {
 	byDir map[string]*atomic.Pointer[record.State] // Два настроенных экземпляра; снимки переживают retry в том же процессе.
 }{byDir: make(map[string]*atomic.Pointer[record.State])}
 
+// restoreMu — восстановление снимка идёт по одному экземпляру за раз (Tracker.restore).
+var restoreMu sync.Mutex
+
 // Snapshot returns the latest immutable in-process snapshot for a runtime state directory.
 func Snapshot(runDir string) *record.State {
 	snapshots.RLock()
@@ -724,22 +727,44 @@ func restoreMatches(e record.Entry, m meta) bool {
 // restore поднимает таблицу из самого свежего снимка: память, /run или долговременная копия.
 // Записи, которых больше нет (или inode/btime другой), закрываются как gone.
 func (t *Tracker) restore() {
-	var st *record.State
+	// Экземпляры восстанавливаются по очереди, а из снимков разбирается целиком только самый свежий: на старте
+	// демона два экземпляра разом разбирали по два снимка в десятки МБ — ступень пика памяти (rss-growth-1118).
+	restoreMu.Lock()
+	defer restoreMu.Unlock()
+	type candidate struct {
+		dir     string
+		updated time.Time
+	}
+	var cands []candidate
 	for _, dir := range []string{t.cfg.RunDir, t.cfg.StateDir} {
-		s, err := record.ReadState(filepath.Join(dir, record.StateFile))
+		updated, err := record.ReadStateUpdated(filepath.Join(dir, record.StateFile))
 		if err != nil {
 			t.log.Warn("aguard слежение: снимок не прочитан", "dir", dir, "err", err)
 			continue
 		}
-		for _, p := range s.NoBorn {
-			t.log.Warn("aguard слежение: запись снимка без born не восстановлена", "dir", dir, "path", p)
-		}
-		if st == nil || s.Updated.After(st.Updated) {
-			st = s
-		}
+		cands = append(cands, candidate{dir: dir, updated: updated})
 	}
-	if s := Snapshot(t.cfg.RunDir); s != nil && (st == nil || s.Updated.After(st.Updated)) {
+	// при равном времени — первый по списку (частый снимок /run), как прежде
+	slices.SortStableFunc(cands, func(a, b candidate) int { return b.updated.Compare(a.updated) })
+	mem := Snapshot(t.cfg.RunDir)
+	var st *record.State
+	for _, c := range cands {
+		if mem != nil && mem.Updated.After(c.updated) {
+			break
+		}
+		s, err := record.ReadState(filepath.Join(c.dir, record.StateFile))
+		if err != nil {
+			t.log.Warn("aguard слежение: снимок не прочитан", "dir", c.dir, "err", err)
+			continue
+		}
+		for _, p := range s.NoBorn {
+			t.log.Warn("aguard слежение: запись снимка без born не восстановлена", "dir", c.dir, "path", p)
+		}
 		st = s
+		break
+	}
+	if st == nil {
+		st = mem
 	}
 	if st == nil {
 		return

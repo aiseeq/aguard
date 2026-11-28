@@ -2,9 +2,12 @@ package record
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
+	"time"
 )
 
 // decodeState читает записи по одной, чтобы не буферизовать снимок целиком.
@@ -105,4 +108,47 @@ func decodeEntries(d *json.Decoder, s *State) error {
 	}
 	_, err = d.Token()
 	return err
+}
+
+// ReadStateUpdated читает только время снимка: писатель ставит updated первым ключом, и выбор самого свежего снимка
+// не разбирает остальные целиком (снимок слежения — десятки МБ JSON). Отсутствующий файл — нулевое время без ошибки,
+// как пустой снимок ReadState.
+func ReadStateUpdated(path string) (time.Time, error) {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return time.Time{}, nil
+	}
+	if err != nil {
+		return time.Time{}, fmt.Errorf("снимок: %w", err)
+	}
+	defer f.Close()
+	d := json.NewDecoder(f)
+	tok, err := d.Token()
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%s: начало снимка: %w", path, err)
+	}
+	if tok == nil {
+		return time.Time{}, nil
+	}
+	if tok != json.Delim('{') {
+		return time.Time{}, fmt.Errorf("%s: снимок должен быть объектом", path)
+	}
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return time.Time{}, fmt.Errorf("%s: ключ снимка: %w", path, err)
+		}
+		if name, ok := key.(string); ok && strings.EqualFold(name, "updated") {
+			var updated time.Time
+			if err := d.Decode(&updated); err != nil {
+				return time.Time{}, fmt.Errorf("%s: updated: %w", path, err)
+			}
+			return updated, nil
+		}
+		var skip json.RawMessage
+		if err := d.Decode(&skip); err != nil {
+			return time.Time{}, fmt.Errorf("%s: значение снимка: %w", path, err)
+		}
+	}
+	return time.Time{}, nil
 }
