@@ -575,29 +575,39 @@ func TestProcUID(t *testing.T) {
 
 func TestSnapshotConcurrentPublishAndRead(t *testing.T) {
 	dir := t.TempDir()
-	original := &record.State{Updated: time.Now(), Entries: []record.Entry{{Path: "/tmp/immutable", Born: time.Now(), Owner: &record.Owner{Chain: []record.Link{{Pid: 1}}}}}}
-	publishSnapshot(dir, cloneState(original, []*record.Entry{&original.Entries[0]}))
-	original.Entries[0].Path = "/tmp/mutated"
-	original.Entries[0].Owner.Chain[0].Pid = 99
-	got := Snapshot(dir + string(filepath.Separator) + ".")
-	if got.Entries[0].Path != "/tmp/immutable" || got.Entries[0].Owner.Chain[0].Pid != 1 {
-		t.Fatal("публикация разделяет изменяемую память с Tracker")
-	}
+	owner := &record.Owner{Proc: record.Proc{Args: "node workload"}, Chain: []record.Link{{Pid: 1, Comm: "node"}}, Session: &record.Session{Name: "leader"}}
+	entry := &record.Entry{Path: "/tmp/immutable", Born: time.Now(), Owner: owner}
+	publish := func() { publishSnapshot(dir, cloneState(&record.State{Updated: time.Now()}, []*record.Entry{entry})) }
+	publish()
+	start := make(chan struct{})
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
+			<-start
 			for range 2000 {
 				s := Snapshot(dir)
-				if len(s.Entries) != 1 || s.Entries[0].Path != "/tmp/immutable" || s.Entries[0].Owner.Chain[0].Pid < 1 {
-					t.Errorf("повреждён опубликованный снимок: %+v", s.Entries[0])
+				if s == nil || len(s.Entries) != 1 {
+					t.Errorf("повреждён опубликованный снимок: %+v", s)
+					return
+				}
+				e := s.Entries[0]
+				if e.Path == "" || e.Bytes < 0 || e.MaxBytes < 0 || e.ByteSec < 0 || e.Owner == nil || e.Owner.Proc.Args != "node workload" ||
+					len(e.Owner.Chain) != 1 || e.Owner.Chain[0] != (record.Link{Pid: 1, Comm: "node"}) || e.Owner.Session.Name != "leader" {
+					t.Errorf("повреждён опубликованный снимок: %+v", e)
 					return
 				}
 			}
 		})
 	}
-	for i := 1; i <= 2000; i++ {
-		publishSnapshot(dir, cloneState(&record.State{Updated: time.Now()}, []*record.Entry{{Path: "/tmp/immutable", Born: time.Now(), Owner: &record.Owner{Chain: []record.Link{{Pid: i}}}}}))
-	}
+	wg.Go(func() {
+		<-start
+		for i := 1; i <= 2000; i++ {
+			entry.Path = fmt.Sprintf("/tmp/entry-%d", i) // rename
+			applyUsage(entry, int64(i), int64(i%7), time.Now())
+			publish()
+		}
+	})
+	close(start)
 	wg.Wait()
 }
 
@@ -759,21 +769,159 @@ func TestSaveRunSnapshotThrottle(t *testing.T) {
 	}
 }
 
-func TestCloneStateIsDeepAndPreservesEmptySlices(t *testing.T) {
-	state := &record.State{Roots: []string{"/tmp"}, Containers: []string{"/tmp/c"}, Entries: []record.Entry{{Path: "/tmp/x", Born: time.Now(), Owner: &record.Owner{
-		Chain: []record.Link{{Pid: 1}}, Session: &record.Session{Name: "leader"}}}}}
-	es := []*record.Entry{&state.Entries[0]}
+func TestCloneStateSharesOwnerCopiesEntry(t *testing.T) {
+	now := time.Now()
+	shared := &record.Owner{Proc: record.Proc{Args: "shared"}, Chain: []record.Link{{Pid: 1}}, Session: &record.Session{Name: "leader"}}
+	emptyOwner := &record.Owner{Proc: record.Proc{Args: "empty"}, Chain: []record.Link{}, Session: &record.Session{Name: "empty-session"}}
+	// Без цепочки — Owner, созданный самой сессией (resolve.go): частый случай, его тоже нельзя копировать.
+	noChain := &record.Owner{Proc: record.Proc{Args: "self"}, Session: &record.Session{Name: "self-session"}}
+	state := &record.State{Roots: []string{"/tmp"}, Containers: []string{"/tmp/c"}, Entries: []record.Entry{
+		{Path: "/nil", Born: now}, {Path: "/shared", Bytes: 1, MeasuredAt: now, MaxBytes: 2, ByteSec: 3, Born: now, Owner: shared},
+		{Path: "/empty", Born: now, Owner: emptyOwner}, {Path: "/nochain", Born: now, Owner: noChain},
+	}}
+	es := []*record.Entry{&state.Entries[0], &state.Entries[1], &state.Entries[2], &state.Entries[3]}
 	cloned := cloneState(state, es)
-	state.Roots[0] = "/changed"
-	state.Containers[0] = "/changed"
-	state.Entries[0].Owner.Chain[0].Pid = 2
-	state.Entries[0].Owner.Session.Name = "changed"
-	if cloned.Roots[0] != "/tmp" || len(cloned.Containers) != 1 || cloned.Containers[0] != "/tmp/c" || cloned.Entries[0].Owner.Chain[0].Pid != 1 || cloned.Entries[0].Owner.Session.Name != "leader" {
-		t.Fatalf("clone aliases source: %+v", cloned)
+	es[1].Path, es[1].Bytes, es[1].MeasuredAt, es[1].MaxBytes, es[1].ByteSec = "/changed", 11, now.Add(time.Hour), 12, 13
+	state.Roots[0], state.Containers[0] = "/changed", "/changed"
+	if cloned.Entries[1].Path != "/shared" || cloned.Entries[1].Bytes != 1 || !cloned.Entries[1].MeasuredAt.Equal(now) || cloned.Entries[1].MaxBytes != 2 || cloned.Entries[1].ByteSec != 3 {
+		t.Fatalf("Entry не скопирован значением: %+v", cloned.Entries[1])
+	}
+	if cloned.Entries[0].Owner != nil || cloned.Entries[1].Owner != shared || cloned.Entries[3].Owner != noChain {
+		t.Fatalf("неожиданный Owner nil/shared: %+v", cloned.Entries)
+	}
+	if cloned.Entries[2].Owner == emptyOwner || cloned.Entries[2].Owner.Chain != nil || emptyOwner.Chain == nil || len(emptyOwner.Chain) != 0 {
+		t.Fatalf("неверно обработан пустой Chain: clone=%+v source=%+v", cloned.Entries[2].Owner, emptyOwner)
+	}
+	if cloned.Roots[0] != "/tmp" || cloned.Containers[0] != "/tmp/c" {
+		t.Fatalf("срезы State разделяют источник: %+v", cloned)
 	}
 	empty := cloneState(&record.State{Containers: []string{}}, nil)
 	if empty.Containers == nil {
 		t.Fatal("clone lost non-nil empty Containers")
+	}
+}
+
+func TestCloneStateAllocsConstant(t *testing.T) {
+	allocs := func(count int) float64 {
+		es := make([]*record.Entry, count)
+		for i := range es {
+			es[i] = &record.Entry{Path: "/entry", Born: time.Now(), Owner: &record.Owner{
+				Proc: record.Proc{Args: "worker args"}, Chain: []record.Link{{Pid: 1, Comm: "worker"}}, Session: &record.Session{Name: "leader"},
+			}}
+		}
+		return testing.AllocsPerRun(10, func() { _ = cloneState(&record.State{}, es) })
+	}
+	small, large := allocs(1000), allocs(10000)
+	if small > 5 || large > 5 || small != large {
+		t.Fatalf("cloneState allocs grow with Entry count: 1000=%.1f 10000=%.1f", small, large)
+	}
+}
+
+func TestTrackerNeverMutatesOwner(t *testing.T) {
+	dir, stateDir := t.TempDir(), t.TempDir()
+	logger := slog.New(slog.DiscardHandler)
+	owners, err := openEventLog(filepath.Join(stateDir, record.OwnersFile), 0, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owners.close()
+	tr := &Tracker{cfg: Config{RunDir: dir, StateDir: stateDir, Persist: time.Hour}, owners: owners, log: logger,
+		entries: map[string]*record.Entry{}, watched: map[string]string{}, statMeta: func(string) (meta, error) { return meta{}, errors.New("gone") }}
+	owner := &record.Owner{Proc: record.Proc{Args: "creator --work", Pid: 17}, Chain: []record.Link{{Pid: 18, Comm: "parent"}},
+		Session: &record.Session{Pid: 19, Name: "lead", Via: "ppid"}}
+	deepOwner := func(o *record.Owner) *record.Owner {
+		copy := *o
+		copy.Chain = append([]record.Link(nil), o.Chain...)
+		if o.Session != nil {
+			session := *o.Session
+			copy.Session = &session
+		}
+		return &copy
+	}
+	checkOwner := func(label string, got *record.Owner, want *record.Owner) {
+		t.Helper()
+		if got != owner || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s changed Owner: ptr=%p want=%p got=%+v want=%+v", label, got, owner, got, want)
+		}
+	}
+	want := deepOwner(owner)
+	path := filepath.Join(dir, "created")
+	now := time.Now()
+	tr.create(path, false, owner, now)
+	entry := tr.entries[path]
+	checkOwner("create", entry.Owner, want)
+	tr.rename(path, path+"-renamed", false, func() *record.Owner { return nil }, now.Add(time.Second))
+	path += "-renamed"
+	checkOwner("rename", tr.entries[path].Owner, want)
+	tr.finishMeasure(measureDone{usages: []usage{{path: path, ok: true, bytes: 42, files: 3}}})
+	checkOwner("finishMeasure", tr.entries[path].Owner, want)
+	tr.reconcile(map[string][]string{dir: {filepath.Base(path)}}, now.Add(-time.Minute), now.Add(2*time.Second))
+	checkOwner("reconcile", tr.entries[path].Owner, want)
+	tr.save(false)
+	snapshot := Snapshot(dir)
+	if len(snapshot.Entries) != 1 || snapshot.Entries[0].Owner != owner {
+		t.Fatalf("save не разделил Entry и Owner: %+v", snapshot.Entries)
+	}
+	checkOwner("save", entry.Owner, want)
+	tr.close(entry, record.EvDelete, "", now.Add(3*time.Second))
+	checkOwner("close", entry.Owner, want)
+	tr.save(false)
+	checkOwner("second save", entry.Owner, want)
+
+	adoptPath := filepath.Join(dir, "adopted")
+	if err := os.WriteFile(adoptPath, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tr.adopt(adoptPath, now)
+	adopted := tr.entries[adoptPath]
+	if adopted == nil || adopted.Owner != nil {
+		t.Fatalf("adopt создал неожиданного Owner: %+v", adopted)
+	}
+	tr.save(false)
+	var adoptedSnapshot *record.Entry
+	adoptedState := Snapshot(dir)
+	for i := range adoptedState.Entries {
+		if adoptedState.Entries[i].Path == adoptPath {
+			adoptedSnapshot = &adoptedState.Entries[i]
+			break
+		}
+	}
+	if adoptedSnapshot == nil || adoptedSnapshot.Owner != adopted.Owner {
+		t.Fatalf("adopt: снимок не разделяет Owner таблицы: table=%p snapshot=%p", adopted.Owner, adoptedSnapshot)
+	}
+	tr.reconcile(map[string][]string{dir: {filepath.Base(adoptPath)}}, now.Add(-time.Minute), now.Add(time.Second))
+	tr.save(false)
+	if adopted.Owner != nil || adoptedSnapshot.Owner != adopted.Owner {
+		t.Fatal("последующие шаги изменили Owner принятой записи")
+	}
+
+	memDir, memStateDir := t.TempDir(), t.TempDir()
+	memoryLog, err := openEventLog(filepath.Join(memStateDir, record.OwnersFile), 0, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer memoryLog.close()
+	memoryOwner := &record.Owner{Proc: record.Proc{Args: "memory-owner"}, Chain: []record.Link{{Pid: 31}}, Session: &record.Session{Name: "memory-session"}}
+	PublishSnapshot(memDir, &record.State{Updated: time.Now(), Entries: []record.Entry{{Path: "/tmp/memory", Born: time.Now(), Owner: memoryOwner}}})
+	published := Snapshot(memDir)
+	if published == nil || len(published.Entries) != 1 || published.Entries[0].Owner != memoryOwner {
+		t.Fatal("не подготовлен опубликованный снимок с тем же Owner")
+	}
+	restored := &Tracker{cfg: Config{RunDir: memDir, StateDir: memStateDir}, log: logger, owners: memoryLog, entries: map[string]*record.Entry{},
+		statMeta: func(string) (meta, error) { return meta{ino: 1}, nil }}
+	restored.restore()
+	restoredEntry := restored.entries["/tmp/memory"]
+	if restoredEntry == nil || restoredEntry.Owner != published.Entries[0].Owner {
+		t.Fatal("restore не взял Owner из опубликованной памяти")
+	}
+	memoryWant := deepOwner(memoryOwner)
+	restored.rename("/tmp/memory", "/tmp/memory-renamed", false, nil, time.Now())
+	if !reflect.DeepEqual(published.Entries[0].Owner, memoryWant) {
+		t.Fatal("rename восстановленной записи изменил Owner опубликованного снимка")
+	}
+	restored.finishMeasure(measureDone{usages: []usage{{path: "/tmp/memory-renamed", ok: true, bytes: 99, files: 2}}})
+	if !reflect.DeepEqual(published.Entries[0].Owner, memoryWant) {
+		t.Fatal("finishMeasure восстановленной записи изменил Owner опубликованного снимка")
 	}
 }
 

@@ -801,7 +801,7 @@ func (t *Tracker) save(persist bool) {
 	}
 	sort.Slice(es, func(i, j int) bool { return es[i].Path < es[j].Path })
 	t.dirty = false
-	// Копия глубоко отделена от изменяемых записей Tracker: опубликованный State неизменяем.
+	// Записи копируются значением, Owner общий с таблицей (контракт — над cloneState): опубликованный State неизменяем.
 	published := cloneState(&s, es)
 	publishSnapshot(t.cfg.RunDir, published)
 	fill := func(w io.Writer) error { return writeState(w, &s, es) }
@@ -847,6 +847,9 @@ func cloneLinks(in []record.Link) []record.Link {
 	return out
 }
 
+// cloneState делит Owner с Session и Chain между таблицей Tracker и опубликованным снимком.
+// Owner неизменяем после передачи в таблицу Tracker или в опубликованный снимок; замена — новым
+// указателем, правка на месте — гонка со снимком. Разбор файла и сведение строк до передачи могут его править.
 func cloneState(s *record.State, es []*record.Entry) *record.State {
 	out := *s
 	out.Roots = cloneStrings(s.Roots)
@@ -859,13 +862,9 @@ func cloneState(s *record.State, es []*record.Entry) *record.State {
 			continue
 		}
 		entry := *e
-		if e.Owner != nil {
+		if e.Owner != nil && len(e.Owner.Chain) == 0 && e.Owner.Chain != nil {
 			owner := *e.Owner
 			owner.Chain = cloneLinks(e.Owner.Chain)
-			if e.Owner.Session != nil {
-				session := *e.Owner.Session
-				owner.Session = &session
-			}
 			entry.Owner = &owner
 		}
 		out.Entries = append(out.Entries, entry)
