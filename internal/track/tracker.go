@@ -22,6 +22,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/aiseeq/aguard/internal/intern"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/trackfd"
 )
@@ -760,6 +761,8 @@ func (t *Tracker) restore() {
 		for _, p := range s.NoBorn {
 			t.log.Warn("aguard слежение: запись снимка без born не восстановлена", "dir", c.dir, "path", p)
 		}
+		// Командные строки, цепочки предков и сессии записей повторяются: строк 11–12 МБ, уникальных 3–4 (28.11).
+		intern.Strings(&s.Entries, map[string]string{})
 		st = s
 		break
 	}

@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/aiseeq/aguard/internal/intern"
 )
 
 // Сводки случаев живут в памяти службы; файл — их копия при остановке, по запросу сводки и раз в час.
@@ -127,12 +129,12 @@ func writeAtomic(path string, write func(*bufio.Writer) error) error {
 
 // LoadCases читает случаи из path; файла нет — пусто. Битая строка — ошибка: файл пишет только
 // SaveCases целиком, порча — повод разобраться, а не молча потерять историю.
-// Строки сводок сводятся к одной копии на загрузку (internStrings): неделя сводок — основная доля памяти службы io.
+// Строки сводок сводятся к одной копии на загрузку (intern.Strings): неделя сводок — основная доля памяти службы io.
 func LoadCases(path string) ([]Case, error) {
 	cases, err := loadLines[Case](path, whatCases)
 	seen := map[string]string{}
 	for i := range cases {
-		internStrings(&cases[i], seen)
+		intern.Strings(&cases[i], seen)
 	}
 	return cases, err
 }

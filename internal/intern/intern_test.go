@@ -1,11 +1,9 @@
-package iowatch
+package intern
 
 import (
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 	"unsafe"
 )
 
@@ -48,8 +46,8 @@ func TestInternStringsEveryKind(t *testing.T) {
 	hiddenBefore := a.hidden
 
 	seen := map[string]string{}
-	internStrings(&a, seen)
-	internStrings(&b, seen)
+	Strings(&a, seen)
+	Strings(&b, seen)
 
 	got := []internProbe{a, b}
 	if !reflect.DeepEqual(got, want) {
@@ -87,37 +85,5 @@ func TestInternStringsEveryKind(t *testing.T) {
 	}
 	if !sameData(a.hidden, hiddenBefore) {
 		t.Errorf("неэкспортированное поле подменено")
-	}
-}
-
-// TestLoadCasesInternsAndKeepsValue: LoadCases отдаёт те же случаи, что разбор без сведения, а одинаковые строки
-// разных случаев делят одну копию.
-func TestLoadCasesInternsAndKeepsValue(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "cases.jsonl")
-	at := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
-	in := []Case{
-		{BootID: "boot-1", Start: at, End: at.Add(time.Second), DurMS: 1000},
-		{BootID: "boot-1", Start: at.Add(time.Minute), End: at.Add(time.Minute + time.Second), DurMS: 1000},
-		{BootID: "boot-2", Start: at.Add(2 * time.Minute), End: at.Add(2*time.Minute + time.Second), DurMS: 1000},
-	}
-	if err := SaveCases(path, in); err != nil {
-		t.Fatal(err)
-	}
-	plain, err := loadLines[Case](path, whatCases)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := LoadCases(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(got, plain) {
-		t.Fatalf("LoadCases изменил значения:\n got %+v\nwant %+v", got, plain)
-	}
-	if sameData(plain[0].BootID, plain[1].BootID) {
-		t.Fatalf("без сведения разбор уже делит строку: проверка ничего не ловит")
-	}
-	if !sameData(got[0].BootID, got[1].BootID) {
-		t.Errorf("boot_id двух случаев не сведён к одной копии")
 	}
 }
