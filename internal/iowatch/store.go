@@ -127,7 +127,15 @@ func writeAtomic(path string, write func(*bufio.Writer) error) error {
 
 // LoadCases читает случаи из path; файла нет — пусто. Битая строка — ошибка: файл пишет только
 // SaveCases целиком, порча — повод разобраться, а не молча потерять историю.
-func LoadCases(path string) ([]Case, error) { return loadLines[Case](path, whatCases) }
+// Строки сводок сводятся к одной копии на загрузку (internStrings): неделя сводок — основная доля памяти службы io.
+func LoadCases(path string) ([]Case, error) {
+	cases, err := loadLines[Case](path, whatCases)
+	seen := map[string]string{}
+	for i := range cases {
+		internStrings(&cases[i], seen)
+	}
+	return cases, err
+}
 
 // LoadSeries читает секунды ряда с At не раньше since, как LoadCases.
 func LoadSeries(path string, since time.Time) ([]MachineSecond, error) {

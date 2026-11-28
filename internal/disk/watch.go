@@ -1,6 +1,7 @@
 package disk
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/daily"
+	"github.com/aiseeq/aguard/internal/jsonstream"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/record"
 )
@@ -258,20 +260,34 @@ func loadFrequent(path string) (roundState, bool, error) {
 	return frequent, true, nil
 }
 
-// SaveWalk пишет только данные обхода атомарно.
+// SaveWalk пишет только данные обхода атомарно, потоком: Sizes — по записи, Traces — по следу. Состояние обхода —
+// десятки МБ JSON (35 МБ 28.11), и json.Marshal целиком держал буфер 64–82 МБ — максимум памяти демона в 14:41
+// (rss-growth-1118). Байты те же, что у json.Marshal полей sizes, last_walk, last_walk_free, last_window, traces.
 func (s *State) SaveWalk(path string) error {
-	large := struct {
-		Sizes        map[string][]Point `json:"sizes"`
-		LastWalk     time.Time          `json:"last_walk"`
-		LastWalkFree int64              `json:"last_walk_free"`
-		LastWindow   string             `json:"last_window,omitempty"`
-		Traces       map[string]Trace   `json:"traces,omitempty"`
-	}{s.Sizes, s.LastWalk, s.LastWalkFree, s.LastWindow, s.Traces}
-	b, err := json.Marshal(large)
+	head, err := json.Marshal(struct {
+		LastWalk     time.Time `json:"last_walk"`
+		LastWalkFree int64     `json:"last_walk_free"`
+		LastWindow   string    `json:"last_window,omitempty"`
+	}{s.LastWalk, s.LastWalkFree, s.LastWindow})
 	if err != nil {
 		return fmt.Errorf("состояние disk: %w", err)
 	}
-	return writeStateAtomic(path, b)
+	return writeStateStream(path, func(w *jsonstream.Writer) error {
+		w.Raw([]byte(`{"sizes":`))
+		if err := jsonstream.Map(w, s.Sizes); err != nil {
+			return fmt.Errorf("sizes: %w", err)
+		}
+		w.Raw([]byte(","))
+		w.Raw(head[1 : len(head)-1]) // без скобок: в голове всегда есть last_walk
+		if len(s.Traces) > 0 {
+			w.Raw([]byte(`,"traces":`))
+			if err := jsonstream.Map(w, s.Traces); err != nil {
+				return fmt.Errorf("traces: %w", err)
+			}
+		}
+		w.Raw([]byte("}"))
+		return nil
+	})
 }
 
 // SaveFrequent пишет данные прохода атомарно.
@@ -297,11 +313,25 @@ func (s *State) Save(path string) error {
 }
 
 func writeStateAtomic(path string, b []byte) error {
+	return writeStateStream(path, func(w *jsonstream.Writer) error {
+		w.Raw(b)
+		return nil
+	})
+}
+
+// writeStateStream пишет файл через write во временный рядом и переименовывает: сбой посреди записи оставляет
+// прежний файл целым.
+func writeStateStream(path string, write func(*jsonstream.Writer) error) error {
 	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return fmt.Errorf("состояние disk: %w", err)
 	}
-	_, werr := f.Write(b)
+	bw := bufio.NewWriterSize(f, 64<<10)
+	w := jsonstream.New(bw)
+	werr := write(w)
+	if werr == nil {
+		werr = bw.Flush() // ошибка записи в bufio липкая: Flush вернёт и её
+	}
 	if err := errors.Join(werr, f.Close()); err != nil {
 		return fmt.Errorf("состояние disk: %w", errors.Join(err, os.Remove(f.Name())))
 	}

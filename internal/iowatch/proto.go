@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"time"
+
+	"github.com/aiseeq/aguard/internal/jsonstream"
 )
 
 // Протокол сокета моментального состояния диска (Config.Socket): строка JSON запроса → строка JSON
@@ -71,8 +73,8 @@ func (a Answer) StreamJSON(w io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("голова ответа: %w", err)
 	}
-	sw := &stickyWriter{w: w}
-	sw.write(head[:len(head)-1]) // без «}»: в голове всегда есть v
+	sw := jsonstream.New(w)
+	sw.Raw(head[:len(head)-1]) // без «}»: в голове всегда есть v
 	if err := streamList(sw, "series", series); err != nil {
 		return err
 	}
@@ -82,52 +84,29 @@ func (a Answer) StreamJSON(w io.Writer) error {
 	if err := streamList(sw, "cases", cases); err != nil {
 		return err
 	}
-	if coverage != nil && sw.err == nil {
+	if coverage != nil && sw.Err() == nil {
 		b, err := json.Marshal(coverage)
 		if err != nil {
 			return fmt.Errorf("учёт покрытия: %w", err)
 		}
-		sw.write([]byte(`,"coverage":`))
-		sw.write(b)
+		sw.Raw([]byte(`,"coverage":`))
+		sw.Raw(b)
 	}
-	sw.write([]byte("}"))
-	if sw.err != nil {
-		return fmt.Errorf("запись ответа: %w", sw.err)
+	sw.Raw([]byte("}"))
+	if err := sw.Err(); err != nil {
+		return fmt.Errorf("запись ответа: %w", err)
 	}
 	return nil
 }
 
 // streamList пишет непустой список ,"key":[…] по элементу — как поле с omitempty.
-func streamList[T any](sw *stickyWriter, key string, list []T) error {
+func streamList[T any](sw *jsonstream.Writer, key string, list []T) error {
 	if len(list) == 0 {
 		return nil
 	}
-	sw.write([]byte(`,"` + key + `":[`))
-	for i := range list {
-		b, err := json.Marshal(&list[i])
-		if err != nil {
-			return fmt.Errorf("%s %d: %w", key, i, err)
-		}
-		if i > 0 {
-			sw.write([]byte(","))
-		}
-		sw.write(b)
-		if sw.err != nil {
-			return nil // ошибку записи вернёт StreamJSON
-		}
+	sw.Raw([]byte(`,"` + key + `":`))
+	if err := jsonstream.List(sw, list); err != nil {
+		return fmt.Errorf("%s: %w", key, err)
 	}
-	sw.write([]byte("]"))
 	return nil
-}
-
-// stickyWriter запоминает первую ошибку записи; следующие записи после неё не идут.
-type stickyWriter struct {
-	w   io.Writer
-	err error
-}
-
-func (s *stickyWriter) write(b []byte) {
-	if s.err == nil {
-		_, s.err = s.w.Write(b)
-	}
 }
