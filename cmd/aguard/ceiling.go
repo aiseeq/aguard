@@ -40,6 +40,10 @@ var ceilingNow = time.Now
 const ceilingStatRefreshDelta = int64(1 << 20)
 const ceilingStatRefreshInterval = 5 * time.Second
 
+// ceilingStatNearMax — current ближе этого к memory.max: кеш memory.stat не берётся (квант потолка, ceiling.Target).
+// Замер 28.11 в scope с MemoryMax=300M: shmem +150 МиБ, current гулял в пределах 1,2 МиБ — file-кеш уступал место.
+const ceilingStatNearMax = int64(64 << 20)
+
 type ceilingStatCacheEntry struct {
 	values  map[string]int64
 	current int64
@@ -472,7 +476,7 @@ func (a *app) ceilingRoundEntry(ctx context.Context, dir, slice, name string, al
 
 func (a *app) ceilingState(path, name string, info os.FileInfo) (ceiling.State, error) {
 	cached, ok := a.ceilingStateCache[name]
-	if ok && cached.size == info.Size() {
+	if ok && cached.modTime.Equal(info.ModTime()) && cached.size == info.Size() {
 		return cached.state, nil
 	}
 	st, err := ceiling.Read(path)
@@ -513,16 +517,18 @@ func (a *app) ceilingScope(ctx context.Context, statePath, root string, st *ceil
 	if err != nil {
 		return err
 	}
-	stat, err := a.ceilingMemoryStat(st.Unit, filepath.Join(root, "memory.stat"), current, ceilingNow())
-	if err != nil {
-		return err
-	}
 	maxNow, err := ceiling.CurrentMax(root)
 	if err != nil {
 		return err
 	}
 	if maxNow == ceiling.Unlimited {
 		return nil
+	}
+	// У потолка ядро отдаёт место под shmem, вытесняя file-кеш, и memory.current стоит: там memory.stat — каждый раунд.
+	nearMax := current >= maxNow-ceilingStatNearMax
+	stat, err := a.ceilingMemoryStat(st.Unit, filepath.Join(root, "memory.stat"), current, nearMax, ceilingNow())
+	if err != nil {
+		return err
 	}
 	observed := a.ceilingObserveOOM(ctx, statePath, root, st, maxNow, stat["shmem"], alive, aliveErr, watches)
 	if observed.err != nil {
@@ -559,13 +565,15 @@ func (a *app) ceilingScope(ctx context.Context, statePath, root string, st *ceil
 	return nil
 }
 
-func (a *app) ceilingMemoryStat(unit, path string, current int64, now time.Time) (map[string]int64, error) {
+// ceilingMemoryStat — memory.stat scope: прошлое чтение, пока memory.current сдвинулся меньше чем на 1 МиБ и не прошло
+// 5 с (при неизменном current shmem к потолку не приближает); nearMax — current у потолка, читать всегда.
+func (a *app) ceilingMemoryStat(unit, path string, current int64, nearMax bool, now time.Time) (map[string]int64, error) {
 	entry, ok := a.ceilingStatCache[unit]
 	delta := current - entry.current
 	if delta < 0 {
 		delta = -delta
 	}
-	if ok && delta < ceilingStatRefreshDelta && now.Sub(entry.readAt) < ceilingStatRefreshInterval {
+	if ok && !nearMax && delta < ceilingStatRefreshDelta && now.Sub(entry.readAt) < ceilingStatRefreshInterval {
 		return entry.values, nil
 	}
 	values, err := ceilingReadStat(path)

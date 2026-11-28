@@ -220,13 +220,13 @@ func TestCeilingMemoryStatCacheThresholds(t *testing.T) {
 		ceilingReadStat = func(path string) (map[string]int64, error) { reads++; return oldRead(path) }
 		t.Cleanup(func() { ceilingReadStat = oldRead })
 		at := time.Unix(100, 0)
-		first, err := a.ceilingMemoryStat("unit", path, 10<<20, at)
+		first, err := a.ceilingMemoryStat("unit", path, 10<<20, false, at)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, delta := range []int64{(1 << 20) - 1, 1 << 20} {
 			if delta == 1<<20 { // новое базовое значение: ровно порог от первого чтения
-				if _, err := a.ceilingMemoryStat("unit", path, (10<<20)+delta, at.Add(time.Second)); err != nil {
+				if _, err := a.ceilingMemoryStat("unit", path, (10<<20)+delta, false, at.Add(time.Second)); err != nil {
 					t.Fatal(err)
 				}
 				if reads != 2 {
@@ -234,7 +234,7 @@ func TestCeilingMemoryStatCacheThresholds(t *testing.T) {
 				}
 				break
 			}
-			got, err := a.ceilingMemoryStat("unit", path, (10<<20)+delta, at.Add(time.Second))
+			got, err := a.ceilingMemoryStat("unit", path, (10<<20)+delta, false, at.Add(time.Second))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -255,7 +255,7 @@ func TestCeilingMemoryStatCacheThresholds(t *testing.T) {
 		t.Cleanup(func() { ceilingReadStat = oldRead })
 		at := time.Unix(200, 0)
 		for _, elapsed := range []time.Duration{0, 5*time.Second - time.Nanosecond, 5 * time.Second} {
-			if _, err := a.ceilingMemoryStat("unit", path, 10<<20, at.Add(elapsed)); err != nil {
+			if _, err := a.ceilingMemoryStat("unit", path, 10<<20, false, at.Add(elapsed)); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -419,5 +419,46 @@ func TestCeilingSeedJournalRetriesAreRateLimited(t *testing.T) {
 	}
 	if queries != 1 || a.ceilingSeedRetries[unit].Attempts != 1 {
 		t.Fatalf("seed journal retries were not delayed: queries=%d retries=%+v", queries, a.ceilingSeedRetries[unit])
+	}
+}
+
+// У потолка ядро отдаёт место под shmem, вытесняя file-кеш: shmem растёт, memory.current стоит (замер 28.11, scope
+// MemoryMax=300M: +150 МиБ shmem, current в пределах 1,2 МиБ). Потолок поднимается в том же раунде, а не через 5 с кеша.
+func TestCeilingShmemGrowthAtMaxRaisesLimitSameRound(t *testing.T) {
+	home := t.TempDir()
+	slice, unit := filepath.Join(home, "cg"), "agent-atmax-1.scope"
+	scenarioScope(t, slice, unit, "oom_kill 0\n")
+	path := filepath.Join(slice, unit)
+	files := map[string]string{"memory.max": "134217728\n", "memory.current": "133693440\n", "memory.stat": "file 104857600\nshmem 0\n"}
+	for name, value := range files {
+		if err := os.WriteFile(filepath.Join(path, name), []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ceiling.Write(ceiling.StatePath(home, unit), ceiling.State{Unit: unit, Base: 128 << 20, By: "cl"}); err != nil {
+		t.Fatal(err)
+	}
+	var set []int64
+	oldSet, oldNow := ceilingSetProperty, ceilingNow
+	ceilingSetProperty = func(_ string, n int64) error { set = append(set, n); return nil }
+	at := time.Unix(1000, 0)
+	ceilingNow = func() time.Time { return at }
+	t.Cleanup(func() { ceilingSetProperty, ceilingNow = oldSet, oldNow })
+	a := scenarioApp(home)
+	if err := a.ceilingIteration(context.Background(), context.Background(), slice, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(set) != 0 {
+		t.Fatalf("первый раунд у потолка без shmem сменил потолок: %v", set)
+	}
+	if err := os.WriteFile(filepath.Join(path, "memory.stat"), []byte("file 37748736\nshmem 67108864\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	at = at.Add(200 * time.Millisecond)
+	if err := a.ceilingIteration(context.Background(), context.Background(), slice, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if want := ceiling.Target(128<<20, 64<<20); len(set) != 1 || set[0] != want {
+		t.Fatalf("set-property = %v, want %d в том же раунде", set, want)
 	}
 }
