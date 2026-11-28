@@ -520,7 +520,7 @@ func TestCeilingIterationReadsInputsOnce(t *testing.T) {
 	if err := a.ceilingIteration(context.Background(), context.Background(), slice, time.Millisecond, nil); err != nil {
 		t.Fatal(err)
 	}
-	if dirReads != 2 || stateReads != 2 || eventOpens != 2 || eventReads != 2 {
+	if dirReads != 2 || stateReads != 1 || eventOpens != 2 || eventReads != 2 {
 		t.Fatalf("reads per iteration: directory=%d state=%d memory.events opens=%d reads=%d", dirReads, stateReads, eventOpens, eventReads)
 	}
 }

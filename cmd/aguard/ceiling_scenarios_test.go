@@ -208,6 +208,124 @@ func TestCeilingStateNotRewrittenWhenCurrentMoves(t *testing.T) {
 	t.Logf("state rewrites over 5 passes with moving memory.current: %d", writes)
 }
 
+func TestCeilingMemoryStatCacheThresholds(t *testing.T) {
+	t.Run("current delta", func(t *testing.T) {
+		a := scenarioApp(t.TempDir())
+		path := filepath.Join(t.TempDir(), "memory.stat")
+		if err := os.WriteFile(path, []byte("file 0\nshmem 0\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		reads := 0
+		oldRead := ceilingReadStat
+		ceilingReadStat = func(path string) (map[string]int64, error) { reads++; return oldRead(path) }
+		t.Cleanup(func() { ceilingReadStat = oldRead })
+		at := time.Unix(100, 0)
+		first, err := a.ceilingMemoryStat("unit", path, 10<<20, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, delta := range []int64{(1 << 20) - 1, 1 << 20} {
+			if delta == 1<<20 { // новое базовое значение: ровно порог от первого чтения
+				if _, err := a.ceilingMemoryStat("unit", path, (10<<20)+delta, at.Add(time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				if reads != 2 {
+					t.Fatalf("read count at >=1 MiB delta = %d, want 2", reads)
+				}
+				break
+			}
+			got, err := a.ceilingMemoryStat("unit", path, (10<<20)+delta, at.Add(time.Second))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reads != 1 || got["shmem"] != first["shmem"] {
+				t.Fatalf("read count below threshold=%d, values=%v", reads, got)
+			}
+		}
+	})
+	t.Run("five seconds", func(t *testing.T) {
+		a := scenarioApp(t.TempDir())
+		path := filepath.Join(t.TempDir(), "memory.stat")
+		if err := os.WriteFile(path, []byte("file 0\nshmem 0\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		reads := 0
+		oldRead := ceilingReadStat
+		ceilingReadStat = func(path string) (map[string]int64, error) { reads++; return oldRead(path) }
+		t.Cleanup(func() { ceilingReadStat = oldRead })
+		at := time.Unix(200, 0)
+		for _, elapsed := range []time.Duration{0, 5*time.Second - time.Nanosecond, 5 * time.Second} {
+			if _, err := a.ceilingMemoryStat("unit", path, 10<<20, at.Add(elapsed)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if reads != 2 {
+			t.Fatalf("read count after 5 seconds=%d, want 2", reads)
+		}
+	})
+}
+
+func TestCeilingShmemGrowthWithCurrentRaisesLimitSameRound(t *testing.T) {
+	home := t.TempDir()
+	slice, unit := filepath.Join(home, "cg"), "agent-shmem-1.scope"
+	scenarioScope(t, slice, unit, "oom_kill 0\n")
+	path := filepath.Join(slice, unit)
+	if err := ceiling.Write(ceiling.StatePath(home, unit), ceiling.State{Unit: unit, Base: 128 << 20, By: "cl"}); err != nil {
+		t.Fatal(err)
+	}
+	var set []int64
+	old := ceilingSetProperty
+	ceilingSetProperty = func(_ string, n int64) error { set = append(set, n); return nil }
+	t.Cleanup(func() { ceilingSetProperty = old })
+	a := scenarioApp(home)
+	if err := a.ceilingIteration(context.Background(), context.Background(), slice, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "memory.stat"), []byte("file 0\nshmem 33554432\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "memory.current"), []byte("33554432\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.ceilingIteration(context.Background(), context.Background(), slice, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	want := ceiling.Target(128<<20, 32<<20)
+	if len(set) != 2 || set[1] != want {
+		t.Fatalf("set-property calls=%v, want immediate target %d", set, want)
+	}
+}
+
+func TestCeilingStateChangeVisibleNextRound(t *testing.T) {
+	home := t.TempDir()
+	slice, unit := filepath.Join(home, "cg"), "agent-state-1.scope"
+	scenarioScope(t, slice, unit, "oom_kill 0\n")
+	statePath := ceiling.StatePath(home, unit)
+	if err := ceiling.Write(statePath, ceiling.State{Unit: unit, Base: 128 << 20, By: "cl"}); err != nil {
+		t.Fatal(err)
+	}
+	var set []int64
+	old := ceilingSetProperty
+	ceilingSetProperty = func(_ string, n int64) error { set = append(set, n); return nil }
+	t.Cleanup(func() { ceilingSetProperty = old })
+	a := scenarioApp(home)
+	if err := a.ceilingIteration(context.Background(), context.Background(), slice, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.ceilingIteration(context.Background(), context.Background(), slice, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ceiling.Update(statePath, func(st *ceiling.State) error { st.Base = 256 << 20; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.ceilingIteration(context.Background(), context.Background(), slice, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(set) != 3 || set[2] != ceiling.Target(256<<20, 0) {
+		t.Fatalf("set-property calls=%v, want updated base target %d", set, ceiling.Target(256<<20, 0))
+	}
+}
+
 // диагностика на реальном журнале ядра (CEILING_KERN_JSON — выгрузка journalctl -k -o json): сколько жертв нашлось по pid без заголовка
 func TestCeilingRealKernelLinesVictimsByPID(t *testing.T) {
 	path := os.Getenv("CEILING_KERN_JSON")
@@ -275,8 +393,8 @@ func TestCeilingPIDHistoryBoundedAndCleared(t *testing.T) {
 	if len(a.ceilingPIDs[unit]) > 10 {
 		t.Errorf("pid history unbounded: %d", len(a.ceilingPIDs[unit]))
 	}
-	if gone == nil || len(a.ceilingPIDs) != 0 || len(a.ceilingBaseline) != 0 || len(a.ceilingCursors) != 0 || len(a.ceilingLimits) != 0 || len(a.ceilingShmem) != 0 || len(a.ceilingNotified) != 0 || len(a.ceilingUnpersisted) != 0 || len(a.ceilingSeedRetries) != 0 {
-		t.Errorf("scope maps survived removal: pids=%v baseline=%v cursors=%v limits=%v shmem=%v notified=%v unpersisted=%v retries=%v", a.ceilingPIDs, a.ceilingBaseline, a.ceilingCursors, a.ceilingLimits, a.ceilingShmem, a.ceilingNotified, a.ceilingUnpersisted, a.ceilingSeedRetries)
+	if gone == nil || len(a.ceilingPIDs) != 0 || len(a.ceilingBaseline) != 0 || len(a.ceilingCursors) != 0 || len(a.ceilingLimits) != 0 || len(a.ceilingShmem) != 0 || len(a.ceilingNotified) != 0 || len(a.ceilingUnpersisted) != 0 || len(a.ceilingSeedRetries) != 0 || len(a.ceilingStatCache) != 0 || len(a.ceilingStateCache) != 0 {
+		t.Errorf("scope maps survived removal: pids=%v baseline=%v cursors=%v limits=%v shmem=%v notified=%v unpersisted=%v retries=%v stat=%v state=%v", a.ceilingPIDs, a.ceilingBaseline, a.ceilingCursors, a.ceilingLimits, a.ceilingShmem, a.ceilingNotified, a.ceilingUnpersisted, a.ceilingSeedRetries, a.ceilingStatCache, a.ceilingStateCache)
 	}
 }
 

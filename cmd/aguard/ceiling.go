@@ -34,6 +34,23 @@ var oomVictimRE = regexp.MustCompile(`Killed process ([0-9]+) \(([^)]+)\).*anon-
 var ceilingReadDir = os.ReadDir
 var ceilingOpenEvents = os.Open
 var ceilingReadEventValues = readCeilingValuesFrom
+var ceilingReadStat = readCeilingValues
+var ceilingNow = time.Now
+
+const ceilingStatRefreshDelta = int64(1 << 20)
+const ceilingStatRefreshInterval = 5 * time.Second
+
+type ceilingStatCacheEntry struct {
+	values  map[string]int64
+	current int64
+	readAt  time.Time
+}
+
+type ceilingStateCacheEntry struct {
+	state   ceiling.State
+	modTime time.Time
+	size    int64
+}
 
 type oomVictim struct {
 	PID  int
@@ -411,30 +428,62 @@ func (a *app) ceilingRoundWithWatches(ctx context.Context, slice string) ([]*os.
 			return watches, ctx.Err()
 		default:
 		}
-		path := filepath.Join(dir, entry.Name())
-		st, e := ceiling.Read(path)
-		if e != nil {
-			a.ceilingFailure("read_failed", entry.Name(), e)
-			continue
-		}
-		root := filepath.Join(slice, st.Unit)
-		if _, e = os.Stat(root); errors.Is(e, os.ErrNotExist) {
-			a.ceilingGone(ctx, path, st)
-			continue
-		} else if e != nil {
-			a.ceilingFailure("read_failed", st.Unit, e)
-			continue
-		}
-		if e = a.ceilingScope(ctx, path, root, &st, alive, aliveErr, &watches); e != nil {
-			kind := "read_failed"
-			var op *ceilingOpError
-			if errors.As(e, &op) {
-				kind = op.kind
-			}
-			a.ceilingFailure(kind, st.Unit, e)
+		if e := a.ceilingRoundEntry(ctx, dir, slice, entry.Name(), alive, aliveErr, &watches); e != nil {
+			return watches, e
 		}
 	}
 	return watches, nil
+}
+
+func (a *app) ceilingRoundEntry(ctx context.Context, dir, slice, name string, alive map[string]session.Info, aliveErr error, watches *[]*os.File) error {
+	path := filepath.Join(dir, name)
+	info, err := os.Stat(path)
+	if err != nil {
+		a.ceilingFailure("read_failed", name, err)
+		return nil
+	}
+	st, err := a.ceilingState(path, name, info)
+	if err != nil {
+		a.ceilingFailure("read_failed", name, err)
+		return nil
+	}
+	root := filepath.Join(slice, st.Unit)
+	if _, err = os.Stat(root); errors.Is(err, os.ErrNotExist) {
+		delete(a.ceilingStateCache, name)
+		a.ceilingGone(ctx, path, st)
+		return nil
+	} else if err != nil {
+		a.ceilingFailure("read_failed", st.Unit, err)
+		return nil
+	}
+	if err = a.ceilingScope(ctx, path, root, &st, alive, aliveErr, watches); err != nil {
+		kind := "read_failed"
+		var op *ceilingOpError
+		if errors.As(err, &op) {
+			kind = op.kind
+		}
+		a.ceilingFailure(kind, st.Unit, err)
+	}
+	if after, statErr := os.Stat(path); statErr != nil || !os.SameFile(info, after) || info.Size() != after.Size() || !info.ModTime().Equal(after.ModTime()) {
+		delete(a.ceilingStateCache, name)
+	}
+	return nil
+}
+
+func (a *app) ceilingState(path, name string, info os.FileInfo) (ceiling.State, error) {
+	cached, ok := a.ceilingStateCache[name]
+	if ok && cached.size == info.Size() {
+		return cached.state, nil
+	}
+	st, err := ceiling.Read(path)
+	if err != nil {
+		return ceiling.State{}, err
+	}
+	if a.ceilingStateCache == nil {
+		a.ceilingStateCache = make(map[string]ceilingStateCacheEntry)
+	}
+	a.ceilingStateCache[name] = ceilingStateCacheEntry{state: st, modTime: info.ModTime(), size: info.Size()}
+	return st, nil
 }
 
 func clearCeilingMissing(path string, st *ceiling.State) error {
@@ -460,11 +509,11 @@ func (a *app) ceilingScope(ctx context.Context, statePath, root string, st *ceil
 			st.ClaudePID = info.Pid
 		}
 	}
-	stat, err := readCeilingValues(filepath.Join(root, "memory.stat"))
+	current, err := ceiling.ReadInt(filepath.Join(root, "memory.current"))
 	if err != nil {
 		return err
 	}
-	current, err := ceiling.ReadInt(filepath.Join(root, "memory.current"))
+	stat, err := a.ceilingMemoryStat(st.Unit, filepath.Join(root, "memory.stat"), current, ceilingNow())
 	if err != nil {
 		return err
 	}
@@ -510,6 +559,25 @@ func (a *app) ceilingScope(ctx context.Context, statePath, root string, st *ceil
 	return nil
 }
 
+func (a *app) ceilingMemoryStat(unit, path string, current int64, now time.Time) (map[string]int64, error) {
+	entry, ok := a.ceilingStatCache[unit]
+	delta := current - entry.current
+	if delta < 0 {
+		delta = -delta
+	}
+	if ok && delta < ceilingStatRefreshDelta && now.Sub(entry.readAt) < ceilingStatRefreshInterval {
+		return entry.values, nil
+	}
+	values, err := ceilingReadStat(path)
+	if err != nil {
+		return nil, err
+	}
+	if a.ceilingStatCache == nil {
+		a.ceilingStatCache = make(map[string]ceilingStatCacheEntry)
+	}
+	a.ceilingStatCache[unit] = ceilingStatCacheEntry{values: values, current: current, readAt: now}
+	return values, nil
+}
 func (a *app) ceilingObserveOOM(ctx context.Context, statePath, root string, st *ceiling.State, maxNow, shmem int64, alive map[string]session.Info, aliveErr error, watches *[]*os.File) ceilingObserveResult {
 	path := filepath.Join(root, "memory.events")
 	f, err := ceilingOpenEvents(path)
@@ -792,6 +860,8 @@ func (a *app) ceilingForgetUnit(unit string) {
 	delete(a.ceilingNotified, unit)
 	delete(a.ceilingUnpersisted, unit)
 	delete(a.ceilingSeedRetries, unit)
+	delete(a.ceilingStatCache, unit)
+	delete(a.ceilingStateCache, unit+".json")
 }
 
 func (a *app) ceilingGoneNotify(ctx context.Context, path string, st *ceiling.State, runtimePIDs []int, maxNow, shmem int64, now time.Time) error {

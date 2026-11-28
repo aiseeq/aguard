@@ -95,6 +95,8 @@ type app struct {
 	ceilingPIDs          map[string]map[int]time.Time
 	ceilingLimits        map[string]int64
 	ceilingShmem         map[string]int64
+	ceilingStatCache     map[string]ceilingStatCacheEntry
+	ceilingStateCache    map[string]ceilingStateCacheEntry
 	ceilingBaseline      map[string]int64
 	ceilingCursors       map[string]string
 	ceilingUnpersisted   map[string]bool
