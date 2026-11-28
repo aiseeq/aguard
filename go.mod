@@ -11,7 +11,7 @@ require github.com/aiseeq/akit v1.93.6
 require (
 	github.com/creack/pty v1.1.24
 	github.com/godbus/dbus/v5 v5.2.4
-	github.com/rickar/cal/v2 v2.1.34
+	github.com/rickar/cal/v2 v2.1.35
 	golang.org/x/term v0.48.0
 )
 

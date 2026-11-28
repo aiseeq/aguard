@@ -19,9 +19,8 @@ import (
 	"github.com/aiseeq/aguard/internal/restart"
 )
 
-// testCheck — срок проверки в тестах act вместо 10 с конфига: запас на старт подменного systemd-run, иначе SIGTERM
-// придёт раньше записи его аргументов.
-const testCheck = time.Second
+// testCheck — срок проверки в тестах act вместо 10 с конфига; оставляет время fake systemd-run записать run1.
+const testCheck = 500 * time.Millisecond
 
 // Перезапуск в режиме act целиком: первая проверка (через testCheck) получает от aguard
 // «перезапустить», cl шлёт SIGTERM и поднимает claude снова с флагами сессии (dafd514: --allowedTools тоже), именем
@@ -60,7 +59,7 @@ func superviseRestart(t *testing.T, answer, onStart string, line []string, lostL
 printf '%s\n' "$@" > "$D/run1"
 exec sleep 25`)
 	t.Cleanup(func() { signal.Reset(syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGHUP) })
-	socket := fakeAguard(t, answer)
+	socket := fakeAguardAfterFile(t, answer, filepath.Join(d, "run1"))
 	l := launcher{systemdRun: run, claude: w.claude, home: d, configFile: filepath.Join(d, "config.json"), name: "x-master",
 		dir: filepath.Join(d, "proj"), aguard: socket, check: testCheck}
 
@@ -139,7 +138,7 @@ if [ -e "$D/run1" ]; then printf '%s\n' "$@" > "$D/run2"; echo 'API Error: overl
 printf '%s\n' "$@" > "$D/run1"
 exec sleep 25`)
 	t.Cleanup(func() { signal.Reset(syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGHUP) })
-	socket := fakeAguard(t, answer)
+	socket := fakeAguardAfterFile(t, answer, filepath.Join(d, "run1"))
 	l := launcher{systemdRun: run, claude: w.claude, home: d, configFile: filepath.Join(d, "config.json"),
 		aguard: socket, name: "x-master", dir: filepath.Join(d, "proj"), check: testCheck}
 
@@ -193,9 +192,9 @@ func TestSuperviseReset(t *testing.T) {
 printf '%s\n' "$@" > "$D/run1"
 exec sleep 25`)
 	t.Cleanup(func() { signal.Reset(syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGHUP) })
-	socket := fakeAguard(t, `{"v":1,"restart":false,"fresh":true,"key":"false,true","session_id":"s1","name":"x-master",`+
+	socket := fakeAguardAfterFile(t, `{"v":1,"restart":false,"fresh":true,"key":"false,true","session_id":"s1","name":"x-master",`+
 		`"running":"2.1.310","installed":"2.1.310","compact":false,"compact_key":"false,late","tokens":200000,`+
-		`"reset":true,"reset_key":"true"}`)
+		`"reset":true,"reset_key":"true"}`, filepath.Join(d, "run1"))
 	// бинарник cl заменён установкой: перед новой беседой cl переходит в новый; exec не вышел — дальше прежний
 	exe := filepath.Join(d, "exe")
 	symlink(t, "/opt/cl (deleted)", exe)

@@ -67,6 +67,8 @@ func runTrustScript(t *testing.T, dir, script string, args ...string) (*screen, 
 
 // Down — только после кадра фокуса: окно без «❯» ещё не принимает клавиши.
 func TestTrustDownWaitsForFocus(t *testing.T) {
+	setTrustTiming(t, 10*time.Second, 20*time.Millisecond)
+	trustFocusWait = 3 * time.Second
 	oldEnterWait := trustEnterWait
 	trustEnterWait = 20 * time.Millisecond
 	t.Cleanup(func() { trustEnterWait = oldEnterWait })
@@ -111,6 +113,9 @@ func TestTrustRetriesWhenEnterNotTaken(t *testing.T) {
 
 // Курсор поля ввода после закрытия окна не означает, что выбор «Yes» не встал.
 func TestTrustEnterIgnoresInputCursor(t *testing.T) {
+	setTrustTiming(t, 10*time.Second, 20*time.Millisecond)
+	trustFocusWait = 3 * time.Second
+	trustEnterWait = time.Second
 	dir := filepath.Join(t.TempDir(), "shared")
 	frame, focus, selected, _ := trustFiles(t, dir)
 	cursor := filepath.Join(t.TempDir(), "cursor.raw")
@@ -151,6 +156,9 @@ func countNotes(notes []string, want string) int {
 // После принятого Enter на последнем окне claude рисует баннер и историю беседы (--resume); текст окна в истории
 // («❯ No, exit», подсказка, та же папка) — не окно: cl не шлёт клавиш в беседу и пишет «подтвердил».
 func TestTrustEnterIgnoresReplHistory(t *testing.T) {
+	setTrustTiming(t, 10*time.Second, 20*time.Millisecond)
+	trustFocusWait = 3 * time.Second
+	trustEnterWait = time.Second
 	for name, history := range map[string]string{
 		"focus": "● Экран вкладки: выбрано «❯ No, exit», окно висит.",
 		"hint":  "● Окно «Adding a new directory: %s», внизу «Esc to exit · To add it, press ↓ to Yes, then Enter»",
@@ -181,6 +189,8 @@ func TestTrustEnterIgnoresReplHistory(t *testing.T) {
 // Второе окно (сбой chooks был на втором): фокус первого окна в выводе не разрешает Down во второе, пока у второго
 // не встал свой «❯ No».
 func TestTrustSecondWindowWaitsForItsFocus(t *testing.T) {
+	setTrustTiming(t, 10*time.Second, 20*time.Millisecond)
+	trustFocusWait = 3 * time.Second
 	old := trustEnterWait
 	trustEnterWait = 20 * time.Millisecond
 	t.Cleanup(func() { trustEnterWait = old })
@@ -223,6 +233,8 @@ func TestTrustSecondWindowWaitsForItsFocus(t *testing.T) {
 
 // claude вышел сразу после Enter — принятие не доказано: строки «подтвердил» нет.
 func TestTrustNoConfirmWhenClaudeExitsAfterEnter(t *testing.T) {
+	setTrustTiming(t, 10*time.Second, 20*time.Millisecond)
+	trustFocusWait = 3 * time.Second
 	old := trustEnterWait
 	trustEnterWait = 3 * time.Second
 	t.Cleanup(func() { trustEnterWait = old })

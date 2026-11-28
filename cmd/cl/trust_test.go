@@ -28,9 +28,12 @@ func readTrust(t *testing.T, name string) []byte {
 func setTrustTiming(t *testing.T, wait, retryPause time.Duration) {
 	t.Helper()
 	oldWait, oldPause, oldFocusWait, oldEnterWait := trustSelectWait, trustRetryPause, trustFocusWait, trustEnterWait
+	oldSettle, oldTypePause := trustSettle, typePause
 	trustSelectWait, trustRetryPause, trustFocusWait, trustEnterWait = wait, retryPause, retryPause, retryPause
+	trustSettle, typePause = retryPause, retryPause
 	t.Cleanup(func() {
 		trustSelectWait, trustRetryPause, trustFocusWait, trustEnterWait = oldWait, oldPause, oldFocusWait, oldEnterWait
+		trustSettle, typePause = oldSettle, oldTypePause
 	})
 }
 
@@ -784,9 +787,12 @@ func TestConfirmTrustDoesNotRetryOnUnrelatedOutput(t *testing.T) {
 
 func TestConfirmTrustScreenReader(t *testing.T) {
 	setTrustTiming(t, 500*time.Millisecond, 20*time.Millisecond)
-	for _, tc := range []struct{ echo, want, note string }{
-		{"testdata/trust-y-sr-2.1.322.raw", "ENTER-OK", "подтвердил доверие к /home/alice"},
-		{"", "NO-ENTER", "выбор не встал на «Yes»"},
+	for _, tc := range []struct {
+		echo, want, note string
+		timeout          string
+	}{
+		{"testdata/trust-y-sr-2.1.322.raw", "ENTER-OK", "подтвердил доверие к /home/alice", "2"},
+		{"", "NO-ENTER", "выбор не встал на «Yes»", "0.6"},
 	} {
 		t.Run(tc.want, func(t *testing.T) {
 			echo := tc.echo
@@ -803,8 +809,8 @@ func TestConfirmTrustScreenReader(t *testing.T) {
 			var notes []string
 			c := openConsole(tty, tty, func(s string) { mu.Lock(); notes = append(notes, s); mu.Unlock() })
 			cmd := exec.Command("sh", "-c",
-				`stty raw -echo; cat "$0"; k=$(dd bs=1 count=1 2>/dev/null); [ "$k" = y ] || { echo KEY-$k; exit 0; }; cat "$1"; v=$(timeout --foreground 2 dd bs=1 count=1 2>/dev/null | od -An -tu1 | tr -d ' '); [ "$v" = 13 ] && { echo ENTER-OK; sleep 0.3; } || echo NO-ENTER`,
-				"testdata/trust-dialog-sr-2.1.322.raw", echo)
+				`stty raw -echo; cat "$0"; k=$(dd bs=1 count=1 2>/dev/null); [ "$k" = y ] || { echo KEY-$k; exit 0; }; cat "$1"; v=$(timeout --foreground "$2" dd bs=1 count=1 2>/dev/null | od -An -tu1 | tr -d ' '); [ "$v" = 13 ] && { echo ENTER-OK; sleep 0.3; } || echo NO-ENTER`,
+				"testdata/trust-dialog-sr-2.1.322.raw", echo, tc.timeout)
 			finish, err := c.start(cmd, "/home/alice", false)
 			if err != nil {
 				t.Fatal(err)

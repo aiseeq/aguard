@@ -20,6 +20,25 @@ func fakeAguard(t *testing.T, reply string) string {
 	return fakeAguardFunc(t, func(restart.Request) string { return reply })
 }
 
+// fakeAguardAfterFile lets the first fake systemd-run finish recording its arguments before
+// replying. This keeps the shorter supervise polling interval independent of shell startup.
+func fakeAguardAfterFile(t *testing.T, reply, path string) string {
+	t.Helper()
+	return fakeAguardFunc(t, func(restart.Request) string {
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if data, err := os.ReadFile(path); err == nil && len(data) > 0 {
+				return reply
+			}
+			if time.Now().After(deadline) {
+				t.Errorf("fake systemd-run did not create %s before aguard reply", path)
+				return reply
+			}
+			time.Sleep(time.Millisecond)
+		}
+	})
+}
+
 // fakeAguardFunc — aguard, чей ответ зависит от вопроса.
 func fakeAguardFunc(t *testing.T, answer func(restart.Request) string) string {
 	t.Helper()

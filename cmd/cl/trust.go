@@ -22,13 +22,13 @@ import (
 var trustSelectWait = 10 * time.Second
 var trustFocusWait = 3 * time.Second
 var trustEnterWait = time.Second
+var trustSettle = 500 * time.Millisecond
 
 // trustRetryPause — задержка перед повторным Down после явной подсказки Claude Code.
 var trustRetryPause = time.Second
 
 const (
 	trustScanMax        = 64 << 10 // Широкие терминалы могут вывести несколько окон до баннера REPL.
-	trustSettle         = 500 * time.Millisecond
 	keyDown             = "\x1b[B" // По умолчанию выбрано «No, exit».
 	trustCursorGap byte = 1        // курсорный отступ может быть пробелом или переносом строки
 )

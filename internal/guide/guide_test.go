@@ -75,6 +75,10 @@ func receiverTypeName(expr ast.Expr) string {
 		switch x := expr.(type) {
 		case *ast.StarExpr:
 			expr = x.X
+		case *ast.IndexExpr:
+			expr = x.X
+		case *ast.IndexListExpr:
+			expr = x.X
 		case *ast.Ident:
 			return x.Name
 		default:
@@ -143,9 +147,12 @@ type sourcePackage struct {
 	files      []string
 }
 
+// modulePath — путь модуля aguard: пакеты модуля проверяются из исходников, остальные — из export data.
+const modulePath = "github.com/aiseeq/aguard"
+
 func goTypePackages(t *testing.T, root string) ([]sourcePackage, map[string]string, map[string]string) {
 	t.Helper()
-	const modulePath = "github.com/aiseeq/aguard"
+
 	cmd := exec.Command("go", "list", "-export", "-deps", "-json", "./...")
 	cmd.Dir = root
 	out, err := cmd.Output()
@@ -544,6 +551,16 @@ func TestOnlyApprovedDeliveryChannelsAndCommands(t *testing.T) {
 
 func TestInterruptionRegistryMatchesCode(t *testing.T) {
 	root := moduleRoot(t)
+	fset := token.NewFileSet()
+	parsed := make(map[string]*ast.File)
+	parse := func(path string) *ast.File {
+		if f := parsed[path]; f != nil {
+			return f
+		}
+		f := parseFile(t, fset, path)
+		parsed[path] = f
+		return f
+	}
 	locations := map[string][]string{
 		"orphans.stop": {"internal/orphans/stop.go:Stop"}, "orphans.term": {"internal/orphans/stop.go:term"},
 		"orphans.kill": {"internal/orphans/stop.go:Stop"}, "orphans.container": {"internal/orphans/stop.go:podmanStop"},
@@ -580,7 +597,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		for _, loc := range locs {
 			allowed[loc] = true
 			path, fnName, _ := strings.Cut(loc, ":")
-			f := parseFile(t, token.NewFileSet(), filepath.Join(root, filepath.FromSlash(path)))
+			f := parse(filepath.Join(root, filepath.FromSlash(path)))
 			found := false
 			ast.Inspect(f, func(n ast.Node) bool {
 				fn, ok := n.(*ast.FuncDecl)
@@ -642,7 +659,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 	}
 	for loc, want := range wants {
 		path, fnName, _ := strings.Cut(loc, ":")
-		f := parseFile(t, token.NewFileSet(), filepath.Join(root, filepath.FromSlash(path)))
+		f := parse(filepath.Join(root, filepath.FromSlash(path)))
 		found := false
 		ast.Inspect(f, func(n ast.Node) bool {
 			fn, ok := n.(*ast.FuncDecl)
@@ -684,9 +701,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 	}
 	var interfaceCalls []interfaceCall
 	packages, exportFiles, packageDirs := goTypePackages(t, root)
-	infoByDir := map[string]*types.Info{}
 	pkgByDir := map[string]*types.Package{}
-	astByPath := map[string]*ast.File{}
 	lookup := func(importPath string) (io.ReadCloser, error) {
 		path := exportFiles[importPath]
 		if path == "" {
@@ -704,38 +719,129 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 	})
 	for _, source := range packages {
 		files := make([]*ast.File, 0, len(source.files))
-		fset := token.NewFileSet()
 		for _, path := range source.files {
-			f, err := parser.ParseFile(fset, path, nil, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
+			f := parse(path)
 			files = append(files, f)
-			astByPath[path] = f
 		}
-		info := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}, Defs: map[*ast.Ident]types.Object{}, Uses: map[*ast.Ident]types.Object{}, Selections: map[*ast.SelectorExpr]*types.Selection{}}
-		var firstTypeError error
-		conf := types.Config{
-			Importer: imp,
-			Error: func(err error) {
-				if firstTypeError == nil {
-					firstTypeError = err
+		packageImports := map[string]bool{}
+		shadowed := map[string]bool{}
+		// Пакет, который импортирует пакеты модуля, проверяется всегда: иначе зависимые от него пакеты получат его
+		// из export data, с другими объектами типов модуля, и проверка типов ложно упадёт (ревью 3, 28.11).
+		needsTypes := false
+		for _, file := range files {
+			for _, imp := range file.Imports {
+				pkgPath, err := strconv.Unquote(imp.Path.Value)
+				if err != nil {
+					t.Fatalf("invalid import path %q in %s: %v", imp.Path.Value, source.importPath, err)
 				}
-			},
+				name := filepath.Base(pkgPath)
+				if imp.Name != nil {
+					name = imp.Name.Name
+				}
+				packageImports[name] = true
+				if pkgPath == modulePath || strings.HasPrefix(pkgPath, modulePath+"/") {
+					needsTypes = true
+				}
+			}
+			ast.Inspect(file, func(n ast.Node) bool {
+				var names []*ast.Ident
+				switch x := n.(type) {
+				case *ast.AssignStmt:
+					if x.Tok == token.DEFINE {
+						for _, lhs := range x.Lhs {
+							if id, ok := lhs.(*ast.Ident); ok {
+								names = append(names, id)
+							}
+						}
+					}
+				case *ast.Field:
+					names = append(names, x.Names...)
+				case *ast.RangeStmt:
+					if x.Tok == token.DEFINE {
+						for _, expr := range []ast.Expr{x.Key, x.Value} {
+							if id, ok := expr.(*ast.Ident); ok {
+								names = append(names, id)
+							}
+						}
+					}
+				case *ast.TypeSpec:
+					names = append(names, x.Name)
+				case *ast.ValueSpec:
+					names = append(names, x.Names...)
+				}
+				for _, id := range names {
+					if packageImports[id.Name] {
+						shadowed[id.Name] = true
+					}
+				}
+				return true
+			})
 		}
-		checkedPkg, err := conf.Check(source.importPath, fset, files, info)
-		if err != nil {
-			t.Fatalf("type check %s: %v (first error: %v)", source.importPath, err, firstTypeError)
+		// Package-qualified calls are resolved from imports below. Type-check
+		// only packages that declare methods or call a method through a local
+		// value; those are the only packages whose Selections affect this graph.
+		for _, file := range files {
+			if needsTypes {
+				break
+			}
+			ast.Inspect(file, func(n ast.Node) bool {
+				if fn, ok := n.(*ast.FuncDecl); ok && fn.Recv != nil {
+					needsTypes = true
+					return false
+				}
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				id, ok := sel.X.(*ast.Ident)
+				if !ok || !packageImports[id.Name] || shadowed[id.Name] {
+					needsTypes = true
+					return false
+				}
+				return true
+			})
+			if needsTypes {
+				break
+			}
 		}
-		infoByDir[source.dir] = info
-		checkedByPath[source.importPath] = checkedPkg
-		pkgByDir[source.dir] = checkedPkg
-	}
-	for _, source := range packages {
+		info := &types.Info{Selections: map[*ast.SelectorExpr]*types.Selection{}}
+		var checkedPkg *types.Package
+		if needsTypes {
+			var firstTypeError error
+			conf := types.Config{
+				Importer: imp,
+				Error: func(err error) {
+					if firstTypeError == nil {
+						firstTypeError = err
+					}
+				},
+			}
+			var err error
+			checkedPkg, err = conf.Check(source.importPath, fset, files, info)
+			if err != nil {
+				t.Fatalf("type check %s: %v (first error: %v)", source.importPath, err, firstTypeError)
+			}
+			checkedByPath[source.importPath] = checkedPkg
+			pkgByDir[source.dir] = checkedPkg
+		}
 		dir := source.dir
-		info := infoByDir[dir]
+		resolveReceiver := func(receiver string) string {
+			if checkedPkg == nil {
+				return receiver
+			}
+			if tn, ok := checkedPkg.Scope().Lookup(receiver).(*types.TypeName); ok {
+				if named := namedBase(tn.Type()); named != nil {
+					return named.Obj().Name()
+				}
+			}
+			return receiver
+		}
 		for _, path := range source.files {
-			file := astByPath[path]
+			file := parse(path)
 			rel, _ := filepath.Rel(root, path)
 			imports := map[string]string{}
 			for _, imp := range file.Imports {
@@ -758,12 +864,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 					receiver := ""
 					if fn.Recv != nil && len(fn.Recv.List) != 0 {
 						field := fn.Recv.List[0]
-						receiver = receiverTypeName(field.Type)
-						if tv, ok := info.Types[field.Type]; ok && tv.Type != nil {
-							if named := namedBase(tv.Type); named != nil {
-								receiver = named.Obj().Name()
-							}
-						}
+						receiver = resolveReceiver(receiverTypeName(field.Type))
 					}
 					current = fnKey{dir, receiver, fn.Name.Name}
 					functions[current] = fn
@@ -880,7 +981,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 	}
 	for _, path := range goFiles(t, root, false) {
 		rel, _ := filepath.Rel(root, path)
-		file := parseFile(t, token.NewFileSet(), path)
+		file := parse(path)
 		fnName := ""
 		ast.Inspect(file, func(n ast.Node) bool {
 			if fn, ok := n.(*ast.FuncDecl); ok {

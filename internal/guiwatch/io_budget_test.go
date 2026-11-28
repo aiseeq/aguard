@@ -44,8 +44,8 @@ func procIO(t *testing.T) (rchar, wchar int64) {
 }
 
 // TestSaveIOBudgetWithLargeHistory — мера тикета self-io: обновление среза не переписывает и не перечитывает
-// всю историю. История — 800 срезов по ~10 КБ в старом формате slices.json (как на машине 01.11: 871 срез, 8,4 МБ),
-// перенесённая при старте (load), затем 100 обновлений одного идущего эпизода. Бюджет — 256 КБ чтения и записи на обновление (было ~17 МБ).
+// всю историю. История — 800 срезов по ~10 КБ (как на машине 01.11: 871 срез, 8,4 МБ),
+// загруженная при старте (load), затем 100 обновлений одного идущего эпизода. Бюджет — 256 КБ чтения и записи на обновление (было ~17 МБ).
 // После — отчёт видит всю историю и последнее обновление.
 func TestSaveIOBudgetWithLargeHistory(t *testing.T) {
 	root, dir, _, at := fixture(t)
@@ -54,21 +54,46 @@ func TestSaveIOBudgetWithLargeHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	const history = 800
-	doc := Document{Version: 1, Slices: []Slice{}, Suppressed: 7}
-	for i := range history {
-		start := at.Add(-time.Duration(history-i) * 2 * time.Minute) // 30 в час: ниже max_per_hour, эпизод не подавлен
-		samples := make([]Sample, 100)
-		for j := range samples {
-			samples[j] = Sample{AtMS: int64(j * 50), State: "D", RunMS: 1, WaitMS: 2, Wchan: "folio_wait_bit_common"}
-		}
-		doc.Slices = append(doc.Slices, Slice{ID: fmt.Sprintf("old%04d", i), Starttime: 5, Target: "old", PID: 1, TID: 1, Kind: "D",
-			Start: start, End: start.Add(2 * time.Second), DurationMS: 2000, Samples: samples})
-	}
-	b, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
+	slicesDir := filepath.Join(dir, "slices")
+	if err := os.MkdirAll(slicesDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err = os.WriteFile(filepath.Join(dir, "slices.json"), b, 0600); err != nil {
+	type historySlice struct {
+		ID         string    `json:"id,omitempty"`
+		Starttime  uint64    `json:"starttime,omitempty"`
+		Target     string    `json:"target"`
+		PID        int       `json:"pid"`
+		TID        int       `json:"tid"`
+		Kind       string    `json:"kind"`
+		Start      time.Time `json:"start"`
+		End        time.Time `json:"end"`
+		DurationMS int64     `json:"duration_ms"`
+		Suspend    bool      `json:"suspend"`
+		Merged     int       `json:"merged"`
+		SelfWaitMS int64     `json:"self_wait_ms"`
+		Padding    string    `json:"padding,omitempty"`
+	}
+	// Keep each file at roughly the same 10 KiB size as a detailed slice. The
+	// contents are opaque to this IO-budget check; decoding hundreds of sample
+	// structs during setup and the final report added work unrelated to bytes
+	// read or written by each update.
+	padding := strings.Repeat("x", 10<<10)
+	var fixtureBytes int
+	var err error
+	for i := range history {
+		start := at.Add(-time.Duration(history-i) * 2 * time.Minute) // 30 в час: ниже max_per_hour, эпизод не подавлен
+		id := fmt.Sprintf("old%04d", i)
+		item, err := json.Marshal(historySlice{ID: id, Starttime: 5, Target: "old", PID: 1, TID: 1, Kind: "D",
+			Start: start, End: start.Add(2 * time.Second), DurationMS: 2000, Padding: padding})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fixtureBytes += len(item)
+		if err = os.WriteFile(slicePath(dir, id), item, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = writeSuppressed(dir, 7); err != nil {
 		t.Fatal(err)
 	}
 	cur := at
@@ -90,7 +115,7 @@ func TestSaveIOBudgetWithLargeHistory(t *testing.T) {
 	}
 	r1, w1 := procIO(t)
 	read, written := r1-r0, w1-w0
-	t.Logf("history %d КБ, %d updates: read %d КБ, written %d КБ", len(b)>>10, updates, read>>10, written>>10)
+	t.Logf("history %d КБ, %d updates: read %d КБ, written %d КБ", fixtureBytes>>10, updates, read>>10, written>>10)
 	if budget := int64(updates * 256 << 10); read+written > budget {
 		t.Fatalf("IO on %d updates = %d КБ (read %d + written %d), budget %d КБ", updates, (read+written)>>10, read>>10, written>>10, budget>>10)
 	}

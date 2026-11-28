@@ -24,10 +24,11 @@ import (
 	"golang.org/x/term"
 )
 
+// typePause — между текстом и Enter: пачку байт с \r на конце TUI мог бы принять за вставку (проба в tmux
+// 26.10: «/clear», 0,4 с, «\r» — команда).
+var typePause = 400 * time.Millisecond
+
 const (
-	// typePause — между текстом и Enter: пачку байт с \r на конце TUI мог бы принять за вставку (проба в tmux
-	// 26.10: «/clear», 0,4 с, «\r» — команда).
-	typePause = 400 * time.Millisecond
 	// drainTimeout — сколько ждать остаток вывода claude после его выхода: последний кадр экрана.
 	drainTimeout = time.Second
 )

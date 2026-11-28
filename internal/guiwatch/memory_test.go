@@ -1,6 +1,7 @@
 package guiwatch
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -11,6 +12,8 @@ import (
 	"testing"
 	"time"
 )
+
+const loadSliceFileCount = 800
 
 // Образец структуры и выборок — slices/0001e6dc834a0d531b17917891e2c313.json от 04.11.2026.
 func TestLoadSliceMemory(t *testing.T) {
@@ -24,16 +27,31 @@ func TestLoadSliceMemory(t *testing.T) {
 	for i := range 130 {
 		item.Samples = append(item.Samples, Sample{AtMS: int64(i*250 - 5000), State: "S", Majflt: 365788, Wchan: "futex_do_wait"})
 	}
-	for i := range 4000 {
+	item.ID = fmt.Sprintf("%032x", 0)
+	template, err := json.MarshalIndent(item, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded Slice
+	if err := json.Unmarshal(template, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Samples) != 130 {
+		t.Fatalf("образец содержит %d выборок, want 130", len(decoded.Samples))
+	}
+	if len(template) < 19000 || len(template) > 23000 {
+		t.Fatalf("размер образца %d байт, want 19000–23000", len(template))
+	}
+	idField := []byte(item.ID)
+	idOffset := bytes.Index(template, idField)
+	if idOffset < 0 {
+		t.Fatal("не найдено поле ID в образце")
+	}
+	data := bytes.Clone(template)
+	for i := range loadSliceFileCount {
 		item.ID = fmt.Sprintf("%032x", i)
-		b, err := json.MarshalIndent(item, "", "  ")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if i == 0 && (len(b) < 19000 || len(b) > 23000) {
-			t.Fatalf("размер образца %d байт", len(b))
-		}
-		if err := os.WriteFile(filepath.Join(root, item.ID+".json"), b, 0600); err != nil {
+		copy(data[idOffset:idOffset+len(idField)], item.ID)
+		if err := os.WriteFile(filepath.Join(root, item.ID+".json"), data, 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -44,13 +62,17 @@ func TestLoadSliceMemory(t *testing.T) {
 	if err := w.load(); err != nil {
 		t.Fatal(err)
 	}
+	if got := len(w.document.Slices); got != loadSliceFileCount {
+		t.Fatalf("загружено %d срезов, want %d", got, loadSliceFileCount)
+	}
 	runtime.GC()
 	runtime.ReadMemStats(&after)
 	runtime.KeepAlive(w)
 	used := int64(after.HeapAlloc) - int64(before.HeapAlloc)
-	t.Logf("4000 срезов: %d байт (%.2f МиБ)", used, float64(used)/(1<<20))
-	if used > 10<<20 {
-		t.Fatalf("срезы занимают больше 10 МиБ")
+	t.Logf("%d срезов: %d байт (%.2f МиБ)", loadSliceFileCount, used, float64(used)/(1<<20))
+	const memoryBudget = 2 << 20 // 10 MiB × 800 files / original 4000 files.
+	if used > memoryBudget {
+		t.Fatalf("срезы занимают больше %d байт", memoryBudget)
 	}
 }
 
