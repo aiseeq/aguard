@@ -60,37 +60,30 @@ func CheckRequest(req Request) (since time.Time, err error) {
 	return since, nil
 }
 
-// CasesAnswer — ответ cases, который пишет себя по одному случаю (linesock зовёт StreamJSON): сводки за неделю —
-// десятки МБ JSON, а json.Marshal всего ответа собирал их одним буфером — ступень пика памяти демона 99 МБ
-// (rss-growth-1118). Байты те же, что у json.Marshal(Answer{V: ProtoVersion, Cases: …, Coverage: …}).
-type CasesAnswer struct {
-	Cases    []Case
-	Coverage *CoverRecord
-}
-
-// StreamJSON пишет ответ в w без перевода строки.
-func (a CasesAnswer) StreamJSON(w io.Writer) error {
-	sw := &stickyWriter{w: w}
-	sw.write(fmt.Appendf(nil, `{"v":%d`, ProtoVersion))
-	if len(a.Cases) > 0 {
-		sw.write([]byte(`,"cases":[`))
-		for i := range a.Cases {
-			b, err := json.Marshal(&a.Cases[i])
-			if err != nil {
-				return fmt.Errorf("случай %d: %w", i, err)
-			}
-			if i > 0 {
-				sw.write([]byte(","))
-			}
-			sw.write(b)
-			if sw.err != nil {
-				break
-			}
-		}
-		sw.write([]byte("]"))
+// StreamJSON пишет ответ в w без перевода строки (linesock зовёт его вместо json.Marshal): списки series, profiles
+// и cases — по элементу. Ряд и сводки за неделю — десятки МБ JSON, а json.Marshal всего ответа собирал их одним
+// буфером — ступени пика памяти демона 32 и 99 МБ (rss-growth-1118). Байты те же, что у json.Marshal(a):
+// голова — поля до списков, затем списки и coverage в порядке полей Answer.
+func (a Answer) StreamJSON(w io.Writer) error {
+	series, profiles, cases, coverage := a.Series, a.Profiles, a.Cases, a.Coverage
+	a.Series, a.Profiles, a.Cases, a.Coverage = nil, nil, nil, nil
+	head, err := json.Marshal(a)
+	if err != nil {
+		return fmt.Errorf("голова ответа: %w", err)
 	}
-	if a.Coverage != nil && sw.err == nil {
-		b, err := json.Marshal(a.Coverage)
+	sw := &stickyWriter{w: w}
+	sw.write(head[:len(head)-1]) // без «}»: в голове всегда есть v
+	if err := streamList(sw, "series", series); err != nil {
+		return err
+	}
+	if err := streamList(sw, "profiles", profiles); err != nil {
+		return err
+	}
+	if err := streamList(sw, "cases", cases); err != nil {
+		return err
+	}
+	if coverage != nil && sw.err == nil {
+		b, err := json.Marshal(coverage)
 		if err != nil {
 			return fmt.Errorf("учёт покрытия: %w", err)
 		}
@@ -99,8 +92,31 @@ func (a CasesAnswer) StreamJSON(w io.Writer) error {
 	}
 	sw.write([]byte("}"))
 	if sw.err != nil {
-		return fmt.Errorf("запись ответа cases: %w", sw.err)
+		return fmt.Errorf("запись ответа: %w", sw.err)
 	}
+	return nil
+}
+
+// streamList пишет непустой список ,"key":[…] по элементу — как поле с omitempty.
+func streamList[T any](sw *stickyWriter, key string, list []T) error {
+	if len(list) == 0 {
+		return nil
+	}
+	sw.write([]byte(`,"` + key + `":[`))
+	for i := range list {
+		b, err := json.Marshal(&list[i])
+		if err != nil {
+			return fmt.Errorf("%s %d: %w", key, i, err)
+		}
+		if i > 0 {
+			sw.write([]byte(","))
+		}
+		sw.write(b)
+		if sw.err != nil {
+			return nil // ошибку записи вернёт StreamJSON
+		}
+	}
+	sw.write([]byte("]"))
 	return nil
 }
 

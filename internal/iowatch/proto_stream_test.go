@@ -9,30 +9,37 @@ import (
 	"time"
 )
 
-// Ответ cases пишется по случаю, а не одним буфером (rss-growth-1118: ответ cases — ступень пика 99 МБ), и байт в байт
-// совпадает с json.Marshal(Answer{…}): клиенты читают тот же JSON.
-func TestCasesAnswerStreamMatchesMarshal(t *testing.T) {
+// Ответ пишется по элементу списков, а не одним буфером (rss-growth-1118: ответы series и cases — ступени пика 32 и
+// 99 МБ), и байт в байт совпадает с json.Marshal(Answer): клиенты читают тот же JSON.
+func TestAnswerStreamMatchesMarshal(t *testing.T) {
 	at := time.Date(2026, 11, 27, 6, 27, 0, 0, time.UTC)
 	cover := &CoverRecord{}
 	many := []Case{{BootID: "freeze <&>", Start: at, End: at.Add(time.Second)}, {BootID: "stall", Start: at}, {}}
+	mem := int64(3 << 10)
+	rows := []MachineSecondFileRow{{GraftSliceMem: &mem}, {}}
+	profiles := []Profile{{Name: "a<b>", Path: "/x", Start: at}, {}}
 	for _, tc := range []struct {
-		name  string
-		cases []Case
-		cover *CoverRecord
+		name string
+		a    Answer
 	}{
-		{"пусто без учёта", nil, nil},
-		{"пустой срез с учётом", []Case{}, cover},
-		{"один", many[:1], cover},
-		{"много, html-символы", many, cover},
-		{"без учёта", many, nil},
+		{"ошибка", Answer{V: ProtoVersion, Error: "нет & <службы>"}},
+		{"now", Answer{V: ProtoVersion, Now: &Now{At: at, NProc: 16}}},
+		{"cases пусто без учёта", Answer{V: ProtoVersion}},
+		{"cases пустой срез с учётом", Answer{V: ProtoVersion, Cases: []Case{}, Coverage: cover}},
+		{"cases один", Answer{V: ProtoVersion, Cases: many[:1], Coverage: cover}},
+		{"cases много, html-символы", Answer{V: ProtoVersion, Cases: many, Coverage: cover}},
+		{"cases без учёта", Answer{V: ProtoVersion, Cases: many}},
+		{"series", Answer{V: ProtoVersion, Series: rows}},
+		{"profiles", Answer{V: ProtoVersion, Profiles: profiles}},
+		{"все списки сразу", Answer{V: ProtoVersion, Error: "e", Now: &Now{At: at}, Series: rows, Profiles: profiles, Cases: many, Coverage: cover}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			want, err := json.Marshal(Answer{V: ProtoVersion, Cases: tc.cases, Coverage: tc.cover})
+			want, err := json.Marshal(tc.a)
 			if err != nil {
 				t.Fatal(err)
 			}
 			var got bytes.Buffer
-			if err := (CasesAnswer{Cases: tc.cases, Coverage: tc.cover}).StreamJSON(&got); err != nil {
+			if err := tc.a.StreamJSON(&got); err != nil {
 				t.Fatal(err)
 			}
 			if got.String() != string(want) {
@@ -43,18 +50,24 @@ func TestCasesAnswerStreamMatchesMarshal(t *testing.T) {
 }
 
 // Большой ответ не собирается целиком: самая большая одна запись — меньше десятой части ответа
-// (json.Marshal всего ответа — одна запись размером с ответ).
-func TestCasesAnswerStreamMemory(t *testing.T) {
+// (json.Marshal всего ответа — одна запись размером с ответ). Ряд и сводки — оба большие списки демона.
+func TestAnswerStreamMemory(t *testing.T) {
 	cases := make([]Case, 20000)
 	for i := range cases {
 		cases[i] = Case{BootID: strings.Repeat("k", 200), Start: time.Unix(int64(i), 0).UTC()}
 	}
-	var w maxWriter
-	if err := (CasesAnswer{Cases: cases, Coverage: &CoverRecord{}}).StreamJSON(&w); err != nil {
-		t.Fatal(err)
-	}
-	if w.max*10 > w.total {
-		t.Fatalf("ответ %d Б, самая большая запись %d Б", w.total, w.max)
+	rows := make([]MachineSecondFileRow, 20000)
+	for name, a := range map[string]Answer{
+		"cases":  {V: ProtoVersion, Cases: cases, Coverage: &CoverRecord{}},
+		"series": {V: ProtoVersion, Series: rows},
+	} {
+		var w maxWriter
+		if err := a.StreamJSON(&w); err != nil {
+			t.Fatal(err)
+		}
+		if w.max*10 > w.total {
+			t.Fatalf("%s: ответ %d Б, самая большая запись %d Б", name, w.total, w.max)
+		}
 	}
 }
 
@@ -81,11 +94,11 @@ func (w *failWriter) Write(b []byte) (int, error) {
 }
 
 // Отказ записи на любом шаге — ошибка с причиной, и после отказа в сокет больше ничего не пишется.
-func TestCasesAnswerStreamWriteError(t *testing.T) {
+func TestAnswerStreamWriteError(t *testing.T) {
 	cases := make([]Case, 3)
 	for failAt := 1; failAt <= 11; failAt++ {
 		w := &failWriter{failAt: failAt}
-		err := CasesAnswer{Cases: cases, Coverage: &CoverRecord{}}.StreamJSON(w)
+		err := Answer{V: ProtoVersion, Cases: cases, Coverage: &CoverRecord{}}.StreamJSON(w)
 		if err == nil || !strings.Contains(err.Error(), "сокет закрыт") {
 			t.Fatalf("отказ на записи %d: %v", failAt, err)
 		}
