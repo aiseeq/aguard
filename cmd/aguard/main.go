@@ -84,6 +84,9 @@ const procRoot = "/proc"
 
 type app struct {
 	home                 string
+	cpuDayOps            *cpuDayOperations
+	cpuRoundNow          func() time.Time
+	cpuRoundSample       func(context.Context, *cpuHost, time.Time, bool) (*cpuwatch.Sample, error)
 	procDir              string // подменяется в тестах потолка; пусто — /proc
 	bgtaskSnapshot       func(string, int, time.Time) (*proc.Snapshot, error)
 	bgtaskOriginCache    bgtask.OriginCache
@@ -297,6 +300,7 @@ func usage() {
   aguard bgtask tick [-dry-run]
   aguard agentwaits tick [-dry-run] | report [-json] [-window week]
   aguard cpu tick [-dry-run]
+  aguard cpu past-load [-admissions F] [-stats F] [-since T] [-until T]
   aguard io report [-since 24h] [-until время] [-who подстрока] [-min 0] [-json] [-file сводки]   прошлые фризы: случаи, виновники
   aguard io route [-since 168h] [-v] [-file сводки]   маршрут случаев: письма хозяевам и лиду, тикеты; рядом — прежняя рассылка
   aguard io now [-json] | series [-since 1h] [-json] | profiles [-kind вид] [-since 7d] [-json]   из службы: сейчас, посекундный ряд, профили задач

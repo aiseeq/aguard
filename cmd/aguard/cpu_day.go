@@ -1,0 +1,761 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/aiseeq/aguard/internal/cpuwatch"
+	"github.com/aiseeq/akit/pressure"
+	"github.com/aiseeq/akit/session"
+)
+
+const loadLimitMinutes = 30
+const loadLimitRetryInterval = 10 * time.Minute
+const loadLimitMaxLine = 8 * 1024 * 1024
+const loadLimitEpisodeGap = 2 * time.Minute
+
+var errSkipMalformedJSONLine = errors.New("пропущена битая строка JSONL")
+
+type loadLimitDay struct {
+	Date           string               `json:"date,omitempty"`
+	Minutes        int                  `json:"minutes,omitempty"`
+	Episodes       int                  `json:"episodes,omitempty"`
+	CurrentEpisode int                  `json:"current_episode,omitempty"`
+	Longest        int                  `json:"longest,omitempty"`
+	Threshold      float64              `json:"threshold,omitempty"`
+	RetryAfter     map[string]time.Time `json:"retry_after,omitempty"`
+	LastRound      time.Time            `json:"last_round"`
+	Owners         map[string]float64   `json:"owners,omitempty"`
+	Sent           map[string]bool      `json:"sent,omitempty"`
+}
+
+func (d *loadLimitDay) add(at time.Time, threshold float64, la1 float64, loads []cpuwatch.Load) {
+	date := at.Format(time.DateOnly)
+	if d.Date != date {
+		*d = loadLimitDay{Date: date, Owners: map[string]float64{}, Sent: map[string]bool{}}
+	}
+	if !d.LastRound.IsZero() && at.Sub(d.LastRound) > loadLimitEpisodeGap {
+		d.CurrentEpisode = 0
+	}
+	d.LastRound = at
+	if d.Owners == nil {
+		d.Owners = map[string]float64{}
+	}
+	if d.Sent == nil {
+		d.Sent = map[string]bool{}
+	}
+	d.Threshold = threshold
+	if la1 < threshold {
+		d.CurrentEpisode = 0
+		return
+	}
+	d.Minutes++
+	if d.CurrentEpisode == 0 {
+		d.Episodes++
+	}
+	d.CurrentEpisode++
+	if d.CurrentEpisode > d.Longest {
+		d.Longest = d.CurrentEpisode
+	}
+	for _, l := range loads {
+		if l.Owner.Master != "" && l.CPU > 0 {
+			d.Owners[l.Owner.Master] += l.CPU
+		}
+	}
+}
+
+func (d *loadLimitDay) topOwners() []string {
+	type entry struct {
+		name string
+		cpu  float64
+	}
+	all := make([]entry, 0, len(d.Owners))
+	for n, c := range d.Owners {
+		if c > 0 {
+			all = append(all, entry{n, c})
+		}
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].cpu != all[j].cpu {
+			return all[i].cpu > all[j].cpu
+		}
+		return all[i].name < all[j].name
+	})
+	if len(all) > 3 {
+		all = all[:3]
+	}
+	out := make([]string, 0, len(all))
+	for _, e := range all {
+		out = append(out, e.name)
+	}
+	return out
+}
+
+func (a *app) cpuLoadLimitDay(cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Sample, now time.Time) error {
+	ops := a.cpuDayOps
+	if ops == nil {
+		ops = &cpuDayOperations{
+			halfUntil: func() (time.Time, error) {
+				p, err := pressure.HalfPath()
+				if err != nil {
+					return time.Time{}, err
+				}
+				return pressure.ReadQuiet(p)
+			},
+			limit: func(threads int, half time.Time) (float64, error) {
+				limits, err := pressure.UserLimits()
+				if err != nil {
+					return 0, err
+				}
+				return limits.RunnableLimit(pressure.Load{Threads: threads, HalfUntil: half}), nil
+			},
+			alive: a.reg.Alive,
+			past:  pastLoadSummary,
+			send: func(cfg *cpuwatch.Config, alive map[string]session.Info, to string, msg string, value int64) error {
+				return a.cpuSend(cfg, alive, to, "cpu.day", msg, value)
+			},
+			persist: func(h *cpuHost) error { return saveCPUStateWithDay(h.state, &h.win, h.day) },
+		}
+	}
+	return a.cpuLoadLimitDayWithOps(cfg, h, s, now, ops)
+}
+
+type cpuDayOperations struct {
+	halfUntil func() (time.Time, error)
+	limit     func(int, time.Time) (float64, error)
+	alive     func() (map[string]session.Info, error)
+	past      func(string, string, string, time.Time, time.Time) (pastLoadResult, error)
+	send      func(*cpuwatch.Config, map[string]session.Info, string, string, int64) error
+	persist   func(*cpuHost) error
+}
+
+func (a *app) cpuLoadLimitDayWithOps(cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Sample, now time.Time, ops *cpuDayOperations) error {
+	halfUntil, err := ops.halfUntil()
+	if err != nil {
+		return fmt.Errorf("режим половины машины: %w", err)
+	}
+	if !halfUntil.After(now) {
+		halfUntil = time.Time{}
+	}
+	limit, err := ops.limit(s.Threads, halfUntil)
+	if err != nil {
+		return fmt.Errorf("лимиты нагрузки: %w", err)
+	}
+	threshold := loadLimitThreshold(limit)
+	h.day.add(now, threshold, s.Load.Avg1, s.CPULoads)
+	if !loadLimitReady(h.day) {
+		return nil
+	}
+	recipients := append([]string{cfg.Lead}, h.day.topOwners()...)
+	recipients = unsentLoadLimitRecipients(recipients, h.day.Sent)
+	if len(recipients) == 0 {
+		return nil
+	}
+	var alive map[string]session.Info
+	if cfg.Mode == cpuwatch.ModeAlert {
+		alive, err = ops.alive()
+		if err != nil {
+			return fmt.Errorf("живые сессии: %w", err)
+		}
+	}
+	if cfg.Mode == cpuwatch.ModeAlert {
+		recipients = liveLoadLimitRecipients(recipients, alive)
+	}
+	recipients = dueLoadLimitRecipients(recipients, h.day.RetryAfter, now)
+	if len(recipients) == 0 {
+		return nil
+	}
+	home := a.home
+	cache := filepath.Join(home, ".cache", "graft")
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	past, err := ops.past(filepath.Join(cache, "admissions.jsonl"), filepath.Join(cache, "stats.jsonl"), home, dayStart, now.Add(time.Nanosecond))
+	if err != nil {
+		return fmt.Errorf("сводка --past-load: %w", err)
+	}
+	message := h.day.message(past.Rows, past.Skipped)
+	send := func(to, body string) error { return ops.send(cfg, alive, to, body, int64(h.day.Minutes)) }
+	err = dispatchLoadLimitRecipientsAt(&h.day, recipients, message, now, send, func() error { return ops.persist(h) })
+	if quietOnly(err) {
+		a.quietFailure("cpu", err)
+	}
+	return err
+}
+
+func quietOnly(err error) bool {
+	if err == nil {
+		return false
+	}
+	if many, ok := err.(interface{ Unwrap() []error }); ok {
+		parts := many.Unwrap()
+		if len(parts) == 0 {
+			return false
+		}
+		for _, part := range parts {
+			if !quietOnly(part) {
+				return false
+			}
+		}
+		return true
+	}
+	if one, ok := err.(interface{ Unwrap() error }); ok {
+		return quietOnly(one.Unwrap())
+	}
+	return err == errQuiet
+}
+
+func loadLimitThreshold(limit float64) float64 { return 1.25 * limit }
+
+func loadLimitReady(day loadLimitDay) bool { return day.Minutes >= loadLimitMinutes }
+
+func liveLoadLimitRecipients(recipients []string, alive map[string]session.Info) []string {
+	var live []string
+	seen := map[string]bool{}
+	for _, to := range recipients {
+		if to == "" || seen[to] {
+			continue
+		}
+		if info, ok := alive[to]; ok && info.SocketPath != "" {
+			live = append(live, to)
+			seen[to] = true
+		}
+	}
+	return live
+}
+
+func unsentLoadLimitRecipients(recipients []string, sent map[string]bool) []string {
+	var unsent []string
+	for _, to := range recipients {
+		if to != "" && !sent[to] {
+			unsent = append(unsent, to)
+		}
+	}
+	return unsent
+}
+
+func dueLoadLimitRecipients(recipients []string, retryAfter map[string]time.Time, now time.Time) []string {
+	var due []string
+	for _, to := range recipients {
+		if until := retryAfter[to]; until.IsZero() || !now.Before(until) {
+			due = append(due, to)
+		}
+	}
+	return due
+}
+
+func dispatchLoadLimitRecipientsAt(day *loadLimitDay, recipients []string, message string, now time.Time, send func(string, string) error, persist func() error) error {
+	// If both sending and persisting the rollback fail, disk may retain Sent=true;
+	// after a restart that recipient can be suppressed without a retry.
+	if day.Sent == nil {
+		day.Sent = map[string]bool{}
+	}
+	seen := map[string]bool{}
+	var sendErrors []error
+	for _, to := range recipients {
+		if to == "" || seen[to] || day.Sent[to] {
+			continue
+		}
+		seen[to] = true
+		day.Sent[to] = true
+		if err := persist(); err != nil {
+			delete(day.Sent, to)
+			return err
+		}
+		if err := send(to, message); err != nil {
+			delete(day.Sent, to)
+			if day.RetryAfter == nil {
+				day.RetryAfter = map[string]time.Time{}
+			}
+			day.RetryAfter[to] = now.Add(loadLimitRetryInterval)
+			if saveErr := persist(); saveErr != nil {
+				return errors.Join(err, saveErr)
+			}
+			sendErrors = append(sendErrors, err)
+		} else if day.RetryAfter != nil {
+			delete(day.RetryAfter, to)
+		}
+	}
+	return errors.Join(sendErrors...)
+}
+
+func (d loadLimitDay) message(past []pastLoadRow, skipped int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "За %s LA1 не ниже порога %.2f держался %d %s; эпизодов: %d, самый долгий: %d %s.\n", d.Date, d.Threshold, d.Minutes, russianMinutes(d.Minutes), d.Episodes, d.Longest, russianMinutes(d.Longest))
+	owners := d.topOwners()
+	total := 0.0
+	for _, c := range d.Owners {
+		total += c
+	}
+	if len(owners) > 0 {
+		b.WriteString("Главные владельцы по ядро-минутам:\n")
+		for _, n := range owners {
+			pct := 0.0
+			if total > 0 {
+				pct = 100 * d.Owners[n] / total
+			}
+			fmt.Fprintf(&b, "%s — %.1f%%\n", n, pct)
+		}
+	}
+	b.WriteString("Допуски graft с --past-load:\n")
+	for _, r := range past {
+		fmt.Fprintf(&b, "%s\t%d\t%s\n", r.Project, r.Count, r.Reason)
+	}
+	fmt.Fprintf(&b, "Битых строк среди отобранных admissions/stats: %d\n", skipped)
+	return strings.TrimSpace(b.String())
+}
+
+func russianMinutes(n int) string {
+	lastTwo := n % 100
+	if lastTwo >= 11 && lastTwo <= 14 {
+		return "минут"
+	}
+	switch n % 10 {
+	case 1:
+		return "минута"
+	case 2, 3, 4:
+		return "минуты"
+	default:
+		return "минут"
+	}
+}
+
+type pastLoadRow struct {
+	Project string
+	Count   int
+	Reason  string
+}
+type pastAdmission struct {
+	Time     string `json:"time"`
+	Run      string `json:"run"`
+	Kind     string `json:"kind"`
+	Verdict  string `json:"verdict"`
+	PastLoad string `json:"past_load"`
+}
+type pastStat struct {
+	Run     string `json:"run"`
+	Repo    string `json:"repo"`
+	Project string `json:"project"`
+}
+
+// Graft records admissions through internal/loadgate/admission.go:writeAdmission and
+// stats through internal/stats.Append; both use encoding/json's compact Marshal output.
+// Their keys, separators and ASCII run values therefore have the compact encoding searched below.
+
+func rotationFilesSince(path string, since time.Time) ([]string, error) {
+	matches, err := filepath.Glob(path + ".*")
+	if err != nil {
+		return nil, fmt.Errorf("поиск ротаций %s: %w", path, err)
+	}
+	var files []string
+	candidates := append([]string{path}, matches...)
+	for _, p := range candidates {
+		if p != path {
+			suffix := strings.TrimPrefix(p, path+".")
+			if suffix == "" {
+				continue
+			}
+			if _, e := strconv.Atoi(suffix); e != nil {
+				continue
+			}
+		}
+		info, e := os.Stat(p)
+		if errors.Is(e, os.ErrNotExist) {
+			continue
+		}
+		if e != nil {
+			return nil, fmt.Errorf("проверка файла %s: %w", p, e)
+		}
+		if !info.ModTime().Before(since.Add(-24 * time.Hour)) {
+			files = append(files, p)
+		}
+	}
+	sort.Slice(files, func(i, j int) bool {
+		if files[i] == path {
+			return false
+		}
+		if files[j] == path {
+			return true
+		}
+		iSuffix := strings.TrimPrefix(files[i], path+".")
+		jSuffix := strings.TrimPrefix(files[j], path+".")
+		iNum, iErr := strconv.Atoi(iSuffix)
+		jNum, jErr := strconv.Atoi(jSuffix)
+		if iErr != nil || jErr != nil {
+			return files[i] < files[j]
+		}
+		return iNum > jNum
+	})
+	return files, nil
+}
+
+func scanJSONLines(paths []string, open func(string) (io.ReadCloser, error), fn func([]byte) error) (int, error) {
+	skipped := 0
+	for _, p := range paths {
+		f, e := open(p)
+		if e != nil {
+			if errors.Is(e, os.ErrNotExist) {
+				continue
+			}
+			return skipped, e
+		}
+		r := bufio.NewReaderSize(f, 64*1024)
+		var line []byte
+		tooLong := false
+		for {
+			part, readErr := r.ReadSlice('\n')
+			complete := len(part) > 0 && part[len(part)-1] == '\n'
+			if !tooLong {
+				if len(line)+len(part) > loadLimitMaxLine {
+					tooLong = true
+					line = nil
+				} else {
+					line = append(line, part...)
+				}
+			}
+			if errors.Is(readErr, bufio.ErrBufferFull) {
+				continue
+			}
+			if readErr != nil && !errors.Is(readErr, io.EOF) {
+				_ = f.Close()
+				return skipped, readErr
+			}
+			if complete {
+				bad := tooLong
+				var lineErr error
+				if !tooLong {
+					bad, lineErr = processJSONLine(bytes.TrimSuffix(line, []byte{'\n'}), fn)
+				}
+				if bad {
+					skipped++
+				}
+				if lineErr != nil {
+					_ = f.Close()
+					return skipped, lineErr
+				}
+			}
+			line = nil
+			tooLong = false
+			if errors.Is(readErr, io.EOF) {
+				// Unterminated suffix may still be in the writer's buffer; only LF commits a JSONL record.
+				break
+			}
+		}
+		ce := f.Close()
+		if ce != nil {
+			return skipped, ce
+		}
+	}
+	return skipped, nil
+}
+
+func processJSONLine(line []byte, fn func([]byte) error) (bool, error) {
+	err := fn(line)
+	if errors.Is(err, errSkipMalformedJSONLine) {
+		return true, nil
+	}
+	return false, err
+}
+
+type pastLoadResult struct {
+	Rows        []pastLoadRow
+	Skipped     int
+	IndexedRuns int
+}
+
+type windowAdmission struct {
+	Run, Kind, PastLoad string
+}
+
+func pastLoadSummary(admissionsPath, statsPath, home string, since, until time.Time) (pastLoadResult, error) {
+	open := func(path string) (io.ReadCloser, error) { return os.Open(path) }
+	return pastLoadSummaryWithOpen(admissionsPath, statsPath, home, since, until, open)
+}
+
+func pastLoadSummaryWithOpen(admissionsPath, statsPath, home string, since, until time.Time, open func(string) (io.ReadCloser, error)) (pastLoadResult, error) {
+	admFiles, err := rotationFilesSince(admissionsPath, since)
+	if err != nil {
+		return pastLoadResult{}, fmt.Errorf("ротации admissions: %w", err)
+	}
+	admissions, neededRuns, skipped, err := windowAdmissions(admFiles, since, until, open)
+	if err != nil {
+		return pastLoadResult{}, fmt.Errorf("чтение admissions: %w", err)
+	}
+	var statsFiles []string
+	if len(neededRuns) > 0 {
+		statsFiles, err = rotationFilesSince(statsPath, since)
+	}
+	if err != nil {
+		return pastLoadResult{}, fmt.Errorf("ротации stats: %w", err)
+	}
+	known, err := knownProjectPaths(home)
+	if err != nil {
+		return pastLoadResult{}, fmt.Errorf("пути проектов: %w", err)
+	}
+	byRun, badStats, err := statsByRun(statsFiles, neededRuns, open)
+	if err != nil {
+		return pastLoadResult{}, fmt.Errorf("индексация stats: %w", err)
+	}
+	counts, err := pastAdmissionCounts(admissions, byRun, known, home)
+	if err != nil {
+		return pastLoadResult{}, fmt.Errorf("подсчёт admissions: %w", err)
+	}
+	return pastLoadResult{Rows: sortedPastRows(counts), Skipped: skipped + badStats, IndexedRuns: len(byRun)}, nil
+}
+
+func windowAdmissions(files []string, since, until time.Time, open func(string) (io.ReadCloser, error)) ([]windowAdmission, map[string]bool, int, error) {
+	var admissions []windowAdmission
+	needed := map[string]bool{}
+	longLines, err := scanJSONLines(files, open, func(line []byte) error {
+		if !bytes.Contains(line, []byte{'"', 'p', 'a', 's', 't', '_', 'l', 'o', 'a', 'd', '"', ':'}) {
+			return nil
+		}
+		var admission pastAdmission
+		if err := json.Unmarshal(line, &admission); err != nil {
+			return errSkipMalformedJSONLine
+		}
+		if admission.Verdict != "admitted" || admission.PastLoad == "" {
+			return nil
+		}
+		at, err := time.Parse(time.RFC3339Nano, admission.Time)
+		if err != nil {
+			return errSkipMalformedJSONLine
+		}
+		if at.Before(since) || !at.Before(until) {
+			return nil
+		}
+		admissions = append(admissions, windowAdmission{admission.Run, admission.Kind, admission.PastLoad})
+		if admission.Run != "" {
+			needed[admission.Run] = true
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, longLines, fmt.Errorf("скан admissions: %w", err)
+	}
+	return admissions, needed, longLines, nil
+}
+
+func statsByRun(files []string, needed map[string]bool, open func(string) (io.ReadCloser, error)) (map[string]pastStat, int, error) {
+	byRun := map[string]pastStat{}
+	longLines, err := scanJSONLines(files, open, func(line []byte) error {
+		if !containsNeededRun(line, needed) {
+			return nil
+		}
+		var stat pastStat
+		if err := json.Unmarshal(line, &stat); err != nil {
+			return errSkipMalformedJSONLine
+		}
+		if stat.Run != "" && needed[stat.Run] {
+			if _, exists := byRun[stat.Run]; !exists {
+				byRun[stat.Run] = stat
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, longLines, fmt.Errorf("чтение stats: %w", err)
+	}
+	return byRun, longLines, nil
+}
+
+func containsNeededRun(line []byte, needed map[string]bool) bool {
+	key := []byte{'"', 'r', 'u', 'n', '"', ':'}
+	for offset := 0; offset < len(line); {
+		rel := bytes.Index(line[offset:], key)
+		if rel < 0 {
+			return false
+		}
+		start := offset + rel + len(key)
+		if start < len(line) && line[start] == '"' {
+			end := bytes.IndexByte(line[start+1:], '"')
+			if end >= 0 && needed[string(line[start+1:start+1+end])] {
+				return true
+			}
+		}
+		offset = start
+	}
+	return false
+}
+
+func knownProjectPaths(home string) ([]string, error) {
+	var known []string
+	for _, base := range []string{"git", "work"} {
+		root := filepath.Join(home, base)
+		entries, err := os.ReadDir(root)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("список проектов %s: %w", root, err)
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				known = append(known, filepath.Join(root, entry.Name()))
+			}
+		}
+	}
+	sort.Strings(known)
+	return known, nil
+}
+
+func pastAdmissionCounts(admissions []windowAdmission, byRun map[string]pastStat, known []string, home string) (map[string]int, error) {
+	counts := map[string]int{}
+	for _, admission := range admissions {
+		name := ""
+		if stat, ok := byRun[admission.Run]; ok {
+			var err error
+			name, err = projectName(home, stat.Repo, stat.Project, known)
+			if err != nil {
+				return nil, fmt.Errorf("проект для run %q: %w", admission.Run, err)
+			}
+		}
+		if name == "" {
+			kind, _, _ := strings.Cut(admission.Kind, ":")
+			name = "?" + kind
+		}
+		counts[name+"\x00"+admission.PastLoad]++
+	}
+	return counts, nil
+}
+
+func sortedPastRows(counts map[string]int) []pastLoadRow {
+	rows := make([]pastLoadRow, 0, len(counts))
+	for key, count := range counts {
+		parts := strings.SplitN(key, "\x00", 2)
+		rows = append(rows, pastLoadRow{parts[0], count, parts[1]})
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].Project != rows[j].Project {
+			return rows[i].Project < rows[j].Project
+		}
+		if rows[i].Count != rows[j].Count {
+			return rows[i].Count > rows[j].Count
+		}
+		return rows[i].Reason < rows[j].Reason
+	})
+	return rows
+}
+
+func projectName(home, repo, project string, known []string) (string, error) {
+	for _, path := range []string{repo, project} {
+		if path == "" {
+			continue
+		}
+		path = strings.TrimSuffix(path, "/.git")
+		if name, ok, err := worktreeProject(home, path); err != nil {
+			return "", err
+		} else if ok {
+			return name, nil
+		}
+		if name := claudeTmpProject(home, path, known); name != "" {
+			return name, nil
+		}
+		if name := gitWorkProject(path, known); name != "" {
+			return name, nil
+		}
+	}
+	return "", nil
+}
+
+func worktreeProject(home, path string) (string, bool, error) {
+	root := filepath.Join(home, ".cache", "worktrees")
+	if !strings.HasPrefix(path, root+string(os.PathSeparator)) {
+		return "", false, nil
+	}
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return "", false, fmt.Errorf("путь worktree %q: %w", path, err)
+	}
+	return strings.Split(rel, string(os.PathSeparator))[0], true, nil
+}
+
+func claudeTmpProject(home, path string, known []string) string {
+	root := filepath.Join(home, ".cache", "claude-tmp") + string(os.PathSeparator)
+	if !strings.HasPrefix(path, root) {
+		return ""
+	}
+	parts := strings.Split(filepath.ToSlash(path), "/")
+	if len(parts) <= 6 {
+		return ""
+	}
+	for _, project := range known {
+		if parts[6] == strings.ReplaceAll(project, "/", "-") {
+			return filepath.Base(project)
+		}
+	}
+	return ""
+}
+
+func gitWorkProject(path string, known []string) string {
+	for _, project := range known {
+		if path == project || strings.HasPrefix(path, project+string(os.PathSeparator)) {
+			return filepath.Base(project)
+		}
+	}
+	return ""
+}
+
+func (a *app) cpuPastLoad(args []string) error {
+	fs := flag.NewFlagSet("cpu past-load", flag.ContinueOnError)
+	adm := fs.String("admissions", "", "admissions.jsonl")
+	stats := fs.String("stats", "", "stats.jsonl")
+	lo := fs.String("since", "", "начало окна RFC3339")
+	hi := fs.String("until", "", "конец окна RFC3339")
+	if err := fs.Parse(args); err != nil {
+		return fmt.Errorf("флаги cpu past-load: %w", err)
+	}
+	home := a.home
+	if home == "" {
+		return errors.New("домашняя папка не задана")
+	}
+	cache := filepath.Join(home, ".cache")
+	if *adm == "" {
+		*adm = filepath.Join(cache, "graft", "admissions.jsonl")
+	}
+	if *stats == "" {
+		*stats = filepath.Join(cache, "graft", "stats.jsonl")
+	}
+	now := time.Now()
+	loc := now.Location()
+	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+	end := now
+	var err error
+	if *lo != "" {
+		start, err = time.Parse(time.RFC3339, *lo)
+		if err != nil {
+			return fmt.Errorf("--since: %w", err)
+		}
+	}
+	if *hi != "" {
+		end, err = time.Parse(time.RFC3339, *hi)
+		if err != nil {
+			return fmt.Errorf("--until: %w", err)
+		}
+	}
+	rows, err := pastLoadSummary(*adm, *stats, home, start, end)
+	if err != nil {
+		return fmt.Errorf("сводка --past-load: %w", err)
+	}
+	for _, r := range rows.Rows {
+		fmt.Fprintf(a.writer(), "%s\t%d\t%s\n", r.Project, r.Count, r.Reason)
+	}
+	fmt.Fprintf(os.Stderr, "aguard cpu past-load: битых строк среди отобранных admissions/stats: %d\n", rows.Skipped)
+	return nil
+}
+
+func (a *app) writer() io.Writer {
+	if a.out != nil {
+		return a.out
+	}
+	return os.Stdout
+}

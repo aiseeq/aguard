@@ -37,6 +37,7 @@ type cpuHost struct {
 	cpuDetailAt time.Time
 	state       string // файл сохранённого окна
 	win         cpuwatch.Host
+	day         loadLimitDay
 	strays      cpuwatch.StrayWatch
 	strayAt     time.Time // когда смотрели процессы без родителя
 	strayBad    bool      // прошлый замер не удался: о сбое пишется раз
@@ -150,6 +151,9 @@ func spinnerProcessDetails(root string, p *cpuwatch.Process, rate float64, cfg *
 
 func (a *app) cpuCmd(ctx context.Context, args []string) error {
 	cmd, rest := sub(args)
+	if cmd == "past-load" {
+		return a.cpuPastLoad(rest)
+	}
 	cfg, err := a.config()
 	if err != nil {
 		return err
@@ -192,7 +196,7 @@ func (a *app) cpuHosts(cfg *cpuwatch.Config) []*cpuHost {
 				stateName = "host-" + n + ".json"
 			}
 			h.state = filepath.Join(a.dir("cpu"), stateName)
-			if err := loadCPUState(h.state, &h.win); err != nil {
+			if err := loadCPUStateWithDay(h.state, &h.win, &h.day); err != nil {
 				a.warn("cpu", "состояние окна не прочитано, начинаю с нуля", "host", h.win.Name, "err", err)
 			}
 			a.cpu[n] = h
@@ -295,7 +299,14 @@ func (a *app) cpuRound(ctx context.Context, cfg *cpuwatch.Config) error {
 	r := a.cpuResolver(cfg)
 	for _, h := range a.cpuHosts(cfg) {
 		now := time.Now()
-		s, err := a.cpuSample(ctx, h, now, false)
+		if a.cpuRoundNow != nil {
+			now = a.cpuRoundNow()
+		}
+		sample := a.cpuSample
+		if a.cpuRoundSample != nil {
+			sample = a.cpuRoundSample
+		}
+		s, err := sample(ctx, h, now, false)
 		h.win.Every = cfg.Interval.D()
 		if err != nil {
 			if !h.win.Down {
@@ -303,7 +314,7 @@ func (a *app) cpuRound(ctx context.Context, cfg *cpuwatch.Config) error {
 			}
 			h.win.Down = true
 			h.win.Break()
-			if err := saveCPUState(h.state, &h.win); err != nil {
+			if err := saveCPUStateWithDay(h.state, &h.win, h.day); err != nil {
 				a.warn("cpu", "состояние окна не сохранено", "host", h.win.Name, "err", err)
 			}
 			continue
@@ -328,12 +339,19 @@ func (a *app) cpuRound(ctx context.Context, cfg *cpuwatch.Config) error {
 			}
 		}
 		v := h.win.Judge(s, owner)
+		if cpuHostTracksDay(h) {
+			if err := a.cpuLoadLimitDay(cfg, h, s, now); err != nil {
+				if !quietOnly(err) {
+					a.warn("cpu", "дневная сводка", "err", err)
+				}
+			}
+		}
 		v.Spinners, err = h.findSpinners(now, s, owner, cfg)
 		if err != nil {
 			a.warn("cpu", "часть кандидатов долгой загрузки не прочиталась", "err", err)
 		}
 		a.cpuAct(cfg, &h.win, &v, now)
-		if err := saveCPUState(h.state, &h.win); err != nil {
+		if err := saveCPUStateWithDay(h.state, &h.win, h.day); err != nil {
 			a.warn("cpu", "состояние окна не сохранено", "host", h.win.Name, "err", err)
 		}
 	}
@@ -343,6 +361,8 @@ func (a *app) cpuRound(ctx context.Context, cfg *cpuwatch.Config) error {
 	}
 	return nil
 }
+
+func cpuHostTracksDay(h *cpuHost) bool { return h.ssh == "" }
 
 // cpuAct — журнал начала и конца перегрузки и письма по ней.
 func (a *app) cpuAct(cfg *cpuwatch.Config, h *cpuwatch.Host, v *cpuwatch.Verdict, now time.Time) {
@@ -399,9 +419,14 @@ func (a *app) cpuAct(cfg *cpuwatch.Config, h *cpuwatch.Host, v *cpuwatch.Verdict
 type cpuStateFile struct {
 	Version int            `json:"version"`
 	Window  cpuwatch.State `json:"window"`
+	Day     loadLimitDay   `json:"load_limit_day"`
 }
 
 func loadCPUState(path string, h *cpuwatch.Host) error {
+	return loadCPUStateWithDay(path, h, nil)
+}
+
+func loadCPUStateWithDay(path string, h *cpuwatch.Host, day *loadLimitDay) error {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -418,14 +443,21 @@ func loadCPUState(path string, h *cpuwatch.Host) error {
 		return fmt.Errorf("неверная версия или окно состояния")
 	}
 	h.Restore(saved.Window)
+	if day != nil {
+		*day = saved.Day
+	}
 	return nil
 }
 
 func saveCPUState(path string, h *cpuwatch.Host) error {
+	return saveCPUStateWithDay(path, h, loadLimitDay{})
+}
+
+func saveCPUStateWithDay(path string, h *cpuwatch.Host, day loadLimitDay) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("папка состояния: %w", err)
 	}
-	b, err := json.Marshal(cpuStateFile{Version: 1, Window: h.State()})
+	b, err := json.Marshal(cpuStateFile{Version: 1, Window: h.State(), Day: day})
 	if err != nil {
 		return fmt.Errorf("кодирование состояния: %w", err)
 	}

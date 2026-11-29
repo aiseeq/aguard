@@ -1,0 +1,890 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aiseeq/aguard/internal/cpuwatch"
+	"github.com/aiseeq/akit/pressure"
+	"github.com/aiseeq/akit/session"
+)
+
+func dayLoads(names ...string) []cpuwatch.Load {
+	out := make([]cpuwatch.Load, 0, len(names))
+	for _, n := range names {
+		out = append(out, cpuwatch.Load{Owner: cpuwatch.Owner{Master: n}, CPU: 1})
+	}
+	return out
+}
+
+func dayOps(half time.Time, limit float64, alive map[string]session.Info, past func(string, string, string, time.Time, time.Time) (pastLoadResult, error), send func(string, string) error, persist func(*cpuHost) error) *cpuDayOperations {
+	return &cpuDayOperations{
+		halfUntil: func() (time.Time, error) { return half, nil },
+		limit:     func(_ int, _ time.Time) (float64, error) { return limit, nil },
+		alive:     func() (map[string]session.Info, error) { return alive, nil },
+		past:      past,
+		send: func(_ *cpuwatch.Config, _ map[string]session.Info, to, msg string, _ int64) error {
+			return send(to, msg)
+		},
+		persist: persist,
+	}
+}
+
+func runDay(t *testing.T, a *app, h *cpuHost, at time.Time, la1 float64, loads []cpuwatch.Load) error {
+	t.Helper()
+	s := &cpuwatch.Sample{Threads: 12, Load: pressure.LoadAvg{Avg1: la1}, CPULoads: loads}
+	return a.cpuLoadLimitDay(&cpuwatch.Config{Mode: cpuwatch.ModeAlert, Lead: "lead"}, h, s, at)
+}
+
+func TestLoadLimitDaySummary(t *testing.T) {
+	start := time.Date(2026, 11, 27, 0, 0, 0, 0, time.FixedZone("CET", 3600))
+	a := &app{home: t.TempDir()}
+	h := &cpuHost{}
+	alive := map[string]session.Info{"lead": {SocketPath: "sock"}, "A": {SocketPath: "sock"}, "B": {SocketPath: "sock"}, "C": {SocketPath: "sock"}}
+	type notice struct {
+		to  string
+		at  time.Time
+		msg string
+	}
+	var sent []notice
+	ops := dayOps(time.Time{}, 12, alive, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+		return pastLoadResult{}, nil
+	}, func(to, msg string) error {
+		sent = append(sent, notice{to, start.Add(time.Duration(h.day.LastRound.Sub(start).Minutes()) * time.Minute), msg})
+		return nil
+	}, func(*cpuHost) error { return nil })
+	ops.send = func(_ *cpuwatch.Config, _ map[string]session.Info, to, msg string, _ int64) error {
+		sent = append(sent, notice{to, h.day.LastRound, msg})
+		return nil
+	}
+	a.cpuDayOps = ops
+	for minute := 0; h.day.Minutes < 60; minute++ {
+		la := 15.0
+		if minute%5 == 4 {
+			la = 14
+		}
+		if err := runDay(t, a, h, start.Add(time.Duration(minute)*time.Minute), la, dayLoads("A", "B", "C", "D")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if h.day.Minutes != 60 || h.day.Threshold != 15 || h.day.Episodes < 12 || h.day.Longest > 4 || strings.Join(h.day.topOwners(), ",") != "A,B,C" {
+		t.Fatalf("wrong daily accumulation: %+v", h.day)
+	}
+	var recipients []string
+	for _, n := range sent {
+		recipients = append(recipients, n.to)
+	}
+	if strings.Join(recipients, ",") != "lead,A,B,C" || len(sent) != 4 {
+		t.Fatalf("recipients: %+v", sent)
+	}
+	for _, n := range sent {
+		if !n.at.Equal(start.Add(36 * time.Minute)) {
+			t.Errorf("send at %v, want %v", n.at, start.Add(36*time.Minute))
+		}
+	}
+	msg := sent[0].msg
+	for _, want := range []string{"30 минут", "15.00", "A", "B", "C"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("summary misses %q: %s", want, msg)
+		}
+	}
+}
+
+func TestLoadLimitQuietDay(t *testing.T) {
+	at := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
+	a := &app{home: t.TempDir()}
+	var aliveCalls, pastCalls, sends int
+	ops := dayOps(time.Time{}, 12, nil, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+		pastCalls++
+		return pastLoadResult{}, nil
+	}, func(string, string) error { sends++; return nil }, func(*cpuHost) error { return nil })
+	ops.alive = func() (map[string]session.Info, error) { aliveCalls++; return nil, nil }
+	a.cpuDayOps = ops
+	h := &cpuHost{}
+	for i := range 1440 {
+		if err := runDay(t, a, h, at.Add(time.Duration(i)*time.Minute), 14, dayLoads("A")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if h.day.Minutes != 0 || aliveCalls != 0 || pastCalls != 0 || sends != 0 {
+		t.Fatalf("quiet day did work: day=%+v alive=%d past=%d sends=%d", h.day, aliveCalls, pastCalls, sends)
+	}
+}
+
+func TestLoadLimitOncePerDay(t *testing.T) {
+	a := &app{home: t.TempDir()}
+	h := &cpuHost{}
+	at := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
+	var sent []time.Time
+	var roundAt time.Time
+	ops := dayOps(time.Time{}, 12, map[string]session.Info{"lead": {SocketPath: "sock"}}, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+		return pastLoadResult{}, nil
+	}, func(string, string) error { sent = append(sent, h.day.LastRound); return nil }, func(*cpuHost) error { return nil })
+	ops.send = func(_ *cpuwatch.Config, _ map[string]session.Info, _ string, _ string, _ int64) error {
+		sent = append(sent, roundAt)
+		return nil
+	}
+	a.cpuDayOps = ops
+	for i := range 30 {
+		roundAt = at.Add(time.Duration(i) * time.Minute)
+		if err := runDay(t, a, h, roundAt, 15, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 30; i < 130; i++ {
+		roundAt = at.Add(time.Duration(i) * time.Minute)
+		if err := runDay(t, a, h, roundAt, 15, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(sent) != 1 {
+		t.Fatalf("same-day repeats: %v", sent)
+	}
+	next := at.AddDate(0, 0, 1)
+	for i := range 30 {
+		roundAt = next.Add(time.Duration(i) * time.Minute)
+		if err := runDay(t, a, h, roundAt, 15, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(sent) != 2 || h.day.Date != "2026-11-28" || !sent[0].Equal(at.Add(29*time.Minute)) || !sent[1].Equal(next.Add(29*time.Minute)) {
+		t.Fatalf("new day did not reset at 30th minute: sent=%v day=%+v", sent, h.day)
+	}
+}
+
+func TestLoadLimitStateSurvivesRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cpu", "local.json")
+	at := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
+	a := &app{home: t.TempDir()}
+	h := &cpuHost{state: path, win: cpuwatch.Host{Name: cpuwatch.HostLocal}}
+	var sends []time.Time
+	var roundAt time.Time
+	ops := dayOps(time.Time{}, 12, map[string]session.Info{"lead": {SocketPath: "sock"}, "A": {SocketPath: "sock"}}, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+		return pastLoadResult{}, nil
+	}, func(string, string) error { sends = append(sends, h.day.LastRound); return nil }, func(host *cpuHost) error { return saveCPUStateWithDay(path, &host.win, host.day) })
+	ops.send = func(_ *cpuwatch.Config, _ map[string]session.Info, _ string, _ string, _ int64) error {
+		sends = append(sends, roundAt)
+		return nil
+	}
+	a.cpuDayOps = ops
+	for i := range 20 {
+		roundAt = at.Add(time.Duration(i) * time.Minute)
+		if err := runDay(t, a, h, roundAt, 15, dayLoads("A")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := saveCPUStateWithDay(path, &h.win, h.day); err != nil {
+		t.Fatal(err)
+	}
+	var loaded loadLimitDay
+	var next cpuwatch.Host
+	if err := loadCPUStateWithDay(path, &next, &loaded); err != nil {
+		t.Fatal(err)
+	}
+	h2 := &cpuHost{state: path, win: next, day: loaded}
+	for i := 20; i < 30; i++ {
+		roundAt = at.Add(time.Duration(i) * time.Minute)
+		if err := runDay(t, a, h2, roundAt, 15, dayLoads("A")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantSend := at.Add(29 * time.Minute)
+	if h2.day.Minutes != 30 || len(sends) != 2 || !sends[0].Equal(wantSend) || !sends[1].Equal(wantSend) {
+		t.Fatalf("restore/threshold send: day=%+v sent=%v", h2.day, sends)
+	}
+	var again loadLimitDay
+	if err := loadCPUStateWithDay(path, &next, &again); err != nil {
+		t.Fatal(err)
+	}
+	h3 := &cpuHost{state: path, win: next, day: again}
+	roundAt = at.Add(30 * time.Minute)
+	if err := runDay(t, a, h3, roundAt, 15, dayLoads("A")); err != nil {
+		t.Fatal(err)
+	}
+	if len(sends) != 2 {
+		t.Fatalf("sent again after restart: %v", sends)
+	}
+	legacy := filepath.Join(t.TempDir(), "main.json")
+	if err := os.WriteFile(legacy, []byte(`{"version":1,"window":{}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := loadCPUStateWithDay(legacy, &next, &again); err != nil {
+		t.Fatalf("old main state rejected: %v", err)
+	}
+}
+
+func TestLoadLimitModeChange(t *testing.T) {
+	var h cpuHost
+	var thresholds []float64
+	var sawExpiredReset, sawActiveHalf bool
+	at := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
+	a := &app{home: t.TempDir()}
+	var sends []time.Time
+	var roundAt time.Time
+	ops := dayOps(at.Add(-time.Hour), 12, map[string]session.Info{"lead": {SocketPath: "sock"}}, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+		return pastLoadResult{}, nil
+	}, func(string, string) error { sends = append(sends, roundAt); return nil }, func(*cpuHost) error { return nil })
+	ops.alive = func() (map[string]session.Info, error) {
+		return map[string]session.Info{"lead": {SocketPath: "sock"}}, nil
+	}
+	ops.limit = func(_ int, half time.Time) (float64, error) {
+		if half.IsZero() {
+			sawExpiredReset = true
+		} else {
+			sawActiveHalf = true
+		}
+		v := 12.0
+		if !half.IsZero() {
+			v = 6
+		}
+		thresholds = append(thresholds, loadLimitThreshold(v))
+		return v, nil
+	}
+	a.cpuDayOps = ops
+	for i := range 20 {
+		roundAt = at.Add(time.Duration(i) * time.Minute)
+		if err := runDay(t, a, &h, roundAt, 10, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if h.day.Minutes != 0 {
+		t.Fatalf("full limit counted LA1=10: %+v", h.day)
+	}
+	ops.halfUntil = func() (time.Time, error) { return at.Add(24 * time.Hour), nil }
+	for i := range 29 {
+		roundAt = at.Add(time.Duration(20+i) * time.Minute)
+		if err := runDay(t, a, &h, roundAt, 10, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if h.day.Minutes != 29 {
+		t.Fatalf("threshold fired early: %+v", h.day)
+	}
+	roundAt = at.Add(49 * time.Minute)
+	if err := runDay(t, a, &h, roundAt, 10, nil); err != nil {
+		t.Fatal(err)
+	}
+	if h.day.Minutes != 30 || h.day.Threshold != 7.5 || !sawExpiredReset || !sawActiveHalf || len(thresholds) < 1 || len(sends) != 1 || !sends[0].Equal(at.Add(49*time.Minute)) {
+		t.Fatalf("new limit / expired mode not applied: day=%+v reset=%v active=%v thresholds=%v sends=%v", h.day, sawExpiredReset, sawActiveHalf, thresholds, sends)
+	}
+}
+
+func TestLoadLimitRoundThreshold(t *testing.T) {
+	at := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
+	a := &app{home: t.TempDir()}
+	a.cpuDayOps = dayOps(time.Time{}, 12, map[string]session.Info{"lead": {SocketPath: "sock"}}, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+		return pastLoadResult{}, nil
+	}, func(string, string) error { return nil }, func(*cpuHost) error { return nil })
+	h := &cpuHost{}
+	if err := runDay(t, a, h, at, 14.9, nil); err != nil {
+		t.Fatal(err)
+	}
+	if h.day.Minutes != 0 {
+		t.Fatalf("LA1 below 1.25×12 counted: %+v", h.day)
+	}
+	if err := runDay(t, a, h, at.Add(time.Minute), 15, nil); err != nil {
+		t.Fatal(err)
+	}
+	if h.day.Minutes != 1 {
+		t.Fatalf("LA1 at 1.25×12 not counted: %+v", h.day)
+	}
+}
+
+func TestLoadLimitMidnight(t *testing.T) {
+	loc := time.FixedZone("CET", 3600)
+	start := time.Date(2026, 11, 27, 23, 50, 0, 0, loc)
+	var d loadLimitDay
+	for i := range 20 {
+		d.add(start.Add(time.Duration(i)*time.Minute), 15, 20, nil)
+		if i == 9 && (d.Minutes != 10 || d.Episodes != 1 || d.Longest != 10 || d.Date != "2026-11-27") {
+			t.Fatalf("day before midnight: %+v", d)
+		}
+	}
+	if d.Minutes != 10 || d.Episodes != 1 || d.Longest != 10 || d.Date != "2026-11-28" {
+		t.Fatalf("day after midnight: %+v", d)
+	}
+}
+
+func TestLoadLimitRestartEmptyOwners(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "local.json")
+	at := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	d := loadLimitDay{Date: at.Format(time.DateOnly)}
+	h := cpuwatch.Host{}
+	if err := saveCPUStateWithDay(path, &h, d); err != nil {
+		t.Fatal(err)
+	}
+	var loaded loadLimitDay
+	if err := loadCPUStateWithDay(path, &h, &loaded); err != nil {
+		t.Fatal(err)
+	}
+	loaded.add(at.Add(time.Minute), 15, 15, dayLoads("A"))
+	if loaded.Minutes != 1 || loaded.Owners["A"] != 1 {
+		t.Fatalf("restart count failed: %+v", loaded)
+	}
+}
+
+func TestLoadLimitEpisodeBreaksOnGap(t *testing.T) {
+	at := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
+	var d loadLimitDay
+	for i := range 5 {
+		d.add(at.Add(time.Duration(i)*time.Minute), 15, 15, nil)
+	}
+	for i := range 5 {
+		d.add(at.Add(3*time.Hour+time.Duration(i)*time.Minute), 15, 15, nil)
+	}
+	if d.Minutes != 10 || d.Episodes != 2 || d.Longest != 5 {
+		t.Fatalf("gap did not split episode: %+v", d)
+	}
+}
+
+func TestLoadLimitQuietRetry(t *testing.T) {
+	at := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
+	path := filepath.Join(t.TempDir(), "local.json")
+	h := &cpuHost{state: path}
+	app := &app{home: t.TempDir()}
+	var sent int
+	quiet := true
+	ops := dayOps(time.Time{}, 12, map[string]session.Info{"lead": {SocketPath: "sock"}}, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+		return pastLoadResult{}, nil
+	}, func(string, string) error {
+		sent++
+		var persisted loadLimitDay
+		if err := loadCPUStateWithDay(path, &h.win, &persisted); err != nil {
+			return err
+		}
+		if !persisted.Sent["lead"] {
+			return errors.New("sent mark was not persisted before send")
+		}
+		if quiet {
+			return errQuiet
+		}
+		return nil
+	}, func(host *cpuHost) error { return saveCPUStateWithDay(path, &host.win, host.day) })
+	app.cpuDayOps = ops
+	var err error
+	for i := range 30 {
+		err = runDay(t, app, h, at.Add(time.Duration(i)*time.Minute), 15, nil)
+	}
+	if !errors.Is(err, errQuiet) {
+		t.Fatalf("quiet error not returned: %v", err)
+	}
+	if h.day.Sent["lead"] {
+		t.Fatal("quiet send left sent mark")
+	}
+	quiet = false
+	for i := 30; i < 40; i++ {
+		if err := runDay(t, app, h, at.Add(time.Duration(i)*time.Minute), 15, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if sent != 2 || !h.day.Sent["lead"] {
+		t.Fatalf("retry: sent=%d state=%+v", sent, h.day)
+	}
+	var restored loadLimitDay
+	if err := loadCPUStateWithDay(path, &h.win, &restored); err != nil {
+		t.Fatal(err)
+	}
+	h.day = restored
+	if err := runDay(t, app, h, at.Add(40*time.Minute), 15, nil); err != nil {
+		t.Fatal(err)
+	}
+	if sent != 2 {
+		t.Fatalf("successful notice repeated after restart: %d", sent)
+	}
+}
+
+func TestLoadLimitLateOwner(t *testing.T) {
+	a := &app{home: t.TempDir()}
+	h := &cpuHost{}
+	start := time.Date(2026, 11, 27, 23, 28, 0, 0, time.UTC)
+	alive := map[string]session.Info{}
+	for _, n := range []string{"lead", "A", "B", "C", "D"} {
+		alive[n] = session.Info{SocketPath: "sock"}
+	}
+	type notice struct {
+		to string
+		at time.Time
+	}
+	var sent []notice
+	var now time.Time
+	ops := dayOps(time.Time{}, 12, alive, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+		return pastLoadResult{}, nil
+	}, func(to, _ string) error { sent = append(sent, notice{to, now}); return nil }, func(*cpuHost) error { return nil })
+	a.cpuDayOps = ops
+	loads := []cpuwatch.Load{{Owner: cpuwatch.Owner{Master: "A"}, CPU: 10}, {Owner: cpuwatch.Owner{Master: "B"}, CPU: 9}, {Owner: cpuwatch.Owner{Master: "C"}, CPU: 8}}
+	for i := range 30 {
+		now = start.Add(time.Duration(i) * time.Minute)
+		if err := runDay(t, a, h, now, 15, loads); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(sent) != 4 {
+		t.Fatalf("initial notices: %+v", sent)
+	}
+	for _, n := range sent {
+		if !n.at.Equal(start.Add(29 * time.Minute)) {
+			t.Fatalf("initial notice at %v", n.at)
+		}
+	}
+	loads = []cpuwatch.Load{{Owner: cpuwatch.Owner{Master: "A"}, CPU: 10}, {Owner: cpuwatch.Owner{Master: "B"}, CPU: 9}, {Owner: cpuwatch.Owner{Master: "C"}, CPU: 8}, {Owner: cpuwatch.Owner{Master: "D"}, CPU: 250}}
+	for i := 30; i < 31; i++ {
+		now = start.Add(time.Duration(i) * time.Minute)
+		if err := runDay(t, a, h, now, 15, loads); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(sent) != 5 || sent[4].to != "D" || !sent[4].at.Equal(start.Add(30*time.Minute)) {
+		t.Fatalf("late owner was not mailed immediately: %+v", sent)
+	}
+	counts := map[string]int{}
+	for _, n := range sent {
+		counts[n.to]++
+	}
+	for _, n := range []string{"lead", "A", "B", "C", "D"} {
+		if counts[n] != 1 {
+			t.Errorf("%s got %d notices", n, counts[n])
+		}
+	}
+}
+
+func TestLoadLimitPastLoadStream(t *testing.T) {
+	// Smoke-check line streaming, path joins and deterministic output on fixture files.
+	dir := t.TempDir()
+	adm := filepath.Join(dir, "admissions.jsonl")
+	stats := filepath.Join(dir, "stats.jsonl")
+	if err := os.WriteFile(stats, []byte(`{"run":"r1","repo":"/home/example/git/demo/.git"}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(adm, []byte(`{"time":"2026-11-27T12:00:00Z","run":"r1","kind":"x:y","verdict":"admitted","past_load":"reason"}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := pastLoadSummary(adm, stats, t.TempDir(), time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC), time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Rows) != 1 || result.Rows[0].Project != "?x" || result.Rows[0].Count != 1 {
+		t.Fatalf("unexpected fallback grouping: %+v", result)
+	}
+}
+
+func TestLoadLimitPastLoadBoundedMemory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "stats.jsonl")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := bufio.NewWriter(f)
+	needed := map[string]bool{"wanted-a": true, "wanted-b": true, "wanted-c": true}
+	for i := range 200_000 {
+		run := fmt.Sprintf("old-%06d", i)
+		if i < 3 {
+			run = [...]string{"wanted-a", "wanted-b", "wanted-c"}[i]
+		}
+		if _, err := fmt.Fprintf(w, "{\"run\":%q,\"repo\":\"/old/project\"}\n", run); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	open := func(path string) (io.ReadCloser, error) { return os.Open(path) }
+	indexed, _, err := statsByRun([]string{path}, needed, open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(indexed) != len(needed) {
+		t.Fatalf("index retained %d runs; wanted only %d: %v", len(indexed), len(needed), indexed)
+	}
+}
+
+func TestLoadLimitPastLoadSkipsOldRotations(t *testing.T) {
+	dir := t.TempDir()
+	adm := filepath.Join(dir, "admissions.jsonl")
+	stats := filepath.Join(dir, "stats.jsonl")
+	oldStats := stats + ".1"
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, "git", "project"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(home, "git", "project")
+	since := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
+	for path, content := range map[string]string{
+		adm:      "{\"time\":\"2026-11-27T12:00:00Z\",\"run\":\"r1\",\"kind\":\"x:y\",\"verdict\":\"admitted\",\"past_load\":\"reason\"}\n",
+		stats:    fmt.Sprintf("{\"run\":\"r1\",\"repo\":%q}\n", repo),
+		oldStats: "{\"run\":\"r1\",\"repo\":\"/tmp/old\"}\n",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := since.Add(-25 * time.Hour)
+	if err := os.Chtimes(oldStats, old, old); err != nil {
+		t.Fatal(err)
+	}
+	var opened []string
+	open := func(path string) (io.ReadCloser, error) {
+		opened = append(opened, path)
+		return os.Open(path)
+	}
+	result, err := pastLoadSummaryWithOpen(adm, stats, home, since, since.Add(24*time.Hour), open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	openedSet := map[string]bool{}
+	for _, path := range opened {
+		openedSet[path] = true
+		if path == oldStats {
+			t.Fatalf("opened old stats rotation: %v", opened)
+		}
+	}
+	if !openedSet[adm] || !openedSet[stats] {
+		t.Fatalf("did not open admissions and current stats: %v", opened)
+	}
+	if len(result.Rows) != 1 || result.Rows[0] != (pastLoadRow{Project: "project", Count: 1, Reason: "reason"}) {
+		t.Fatalf("unexpected past-load rows: %+v", result.Rows)
+	}
+}
+
+func TestLoadLimitPastLoadMtimeClockSkew(t *testing.T) {
+	dir := t.TempDir()
+	adm, stats := filepath.Join(dir, "admissions.jsonl"), filepath.Join(dir, "stats.jsonl")
+	since := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
+	if err := os.WriteFile(adm, []byte("{\"time\":\"2026-11-27T12:00:00Z\",\"run\":\"r1\",\"kind\":\"x:y\",\"verdict\":\"admitted\",\"past_load\":\"reason\"}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, "git", "project"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(home, "git", "project")
+	if err := os.WriteFile(stats, fmt.Appendf(nil, "{\"run\":\"r1\",\"repo\":%q}\n", repo), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := since.Add(-2 * time.Hour)
+	if err := os.Chtimes(stats, old, old); err != nil {
+		t.Fatal(err)
+	}
+	result, err := pastLoadSummary(adm, stats, home, since, since.Add(24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Rows) != 1 || result.Rows[0].Project != "project" {
+		t.Fatalf("record lost due to mtime skew: %+v", result.Rows)
+	}
+}
+
+func TestLoadLimitPastLoadJSONMarshalFilter(t *testing.T) {
+	type admRecord struct {
+		Time     string `json:"time"`
+		Run      string `json:"run"`
+		Kind     string `json:"kind"`
+		Verdict  string `json:"verdict"`
+		PastLoad string `json:"past_load"`
+	}
+	type statRecord struct {
+		Run  string `json:"run"`
+		Repo string `json:"repo"`
+	}
+	dir := t.TempDir()
+	adm := filepath.Join(dir, "admissions.jsonl")
+	stats := filepath.Join(dir, "stats.jsonl")
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, "git", "demo"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := json.Marshal(admRecord{"2026-11-27T12:00:00Z", "r1", "x:y", "admitted", "reason"})
+	s, _ := json.Marshal(statRecord{"r1", filepath.Join(home, "git", "demo", ".git")})
+	if err := os.WriteFile(adm, append(a, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stats, append(s, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := pastLoadSummary(adm, stats, home, time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC), time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Rows) != 1 || result.Rows[0].Project != "demo" {
+		t.Fatalf("Marshal JSON missed fast field filter: %+v", result.Rows)
+	}
+}
+
+func TestLoadLimitPastLoadIgnoresUnterminatedEOF(t *testing.T) {
+	dir := t.TempDir()
+	home := t.TempDir()
+	project := filepath.Join(home, "git", "project")
+	if err := os.MkdirAll(project, 0700); err != nil {
+		t.Fatal(err)
+	}
+	adm := filepath.Join(dir, "admissions.jsonl")
+	stats := filepath.Join(dir, "stats.jsonl")
+	if err := os.WriteFile(adm, []byte(`{"time":"2026-11-27T12:00:00Z","run":"r1","kind":"x:y","verdict":"admitted","past_load":"reason"}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stat, err := json.Marshal(struct {
+		Run  string `json:"run"`
+		Repo string `json:"repo"`
+	}{"r1", project})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stats, stat, 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := pastLoadSummary(adm, stats, home, time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC), time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Rows) != 1 || result.Rows[0].Project != "?x" {
+		t.Fatalf("unterminated stats row was counted: %+v", result.Rows)
+	}
+	for _, tail := range []string{`{"past_load":`, `{"past_load":"reason"}`, `{"time":"2026-11-27T12:00:00Z","run":"r2","kind":"x:y","verdict":"admitted","past_load":"reason"}`} {
+		p := filepath.Join(dir, "tail.jsonl")
+		if err := os.WriteFile(p, []byte(tail), 0600); err != nil {
+			t.Fatal(err)
+		}
+		admissions, _, skipped, err := windowAdmissions([]string{p}, time.Time{}, time.Now(), func(path string) (io.ReadCloser, error) { return os.Open(path) })
+		if err != nil || skipped != 0 || len(admissions) != 0 {
+			t.Fatalf("unterminated tail %q: admissions=%v skipped=%d err=%v", tail, admissions, skipped, err)
+		}
+	}
+}
+
+func TestLoadLimitRetryThrottle(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "local.json")
+	at := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	h := &cpuHost{state: path, day: loadLimitDay{Date: at.Format(time.DateOnly), Minutes: 29}}
+	a := &app{home: t.TempDir()}
+	var alive bool
+	var builds, sends int
+	sendErr := error(nil)
+	ops := dayOps(time.Time{}, 12, nil, func(adm, stats, home string, since, until time.Time) (pastLoadResult, error) {
+		builds++
+		return pastLoadSummary(adm, stats, home, since, until)
+	}, func(string, string) error { sends++; return sendErr }, func(host *cpuHost) error { return saveCPUStateWithDay(path, &host.win, host.day) })
+	ops.alive = func() (map[string]session.Info, error) {
+		if alive {
+			return map[string]session.Info{"lead": {SocketPath: "sock"}}, nil
+		}
+		return map[string]session.Info{}, nil
+	}
+	a.cpuDayOps = ops
+	if err := runDay(t, a, h, at, 15, nil); err != nil {
+		t.Fatal(err)
+	}
+	if builds != 0 || sends != 0 {
+		t.Fatalf("dead recipient did work: builds=%d sends=%d", builds, sends)
+	}
+	alive = true
+	sendErr = errors.New("offline")
+	if err := runDay(t, a, h, at.Add(time.Minute), 15, nil); err == nil {
+		t.Fatal("expected failed delivery")
+	}
+	if builds != 1 || sends != 1 {
+		t.Fatalf("first attempt: builds=%d sends=%d", builds, sends)
+	}
+	var loaded loadLimitDay
+	if err := loadCPUStateWithDay(path, &h.win, &loaded); err != nil {
+		t.Fatal(err)
+	}
+	if !loaded.RetryAfter["lead"].Equal(at.Add(11 * time.Minute)) {
+		t.Fatalf("retry deadline not persisted: %v", loaded.RetryAfter)
+	}
+	h.day = loaded
+	for i := 2; i <= 10; i++ {
+		if err := runDay(t, a, h, at.Add(time.Duration(i)*time.Minute), 15, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if builds != 1 {
+		t.Fatalf("pastLoadSummary called during throttle: %d", builds)
+	}
+	sendErr = nil
+	if err := runDay(t, a, h, at.Add(11*time.Minute), 15, nil); err != nil {
+		t.Fatal(err)
+	}
+	if builds != 2 {
+		t.Fatalf("retry was not built after ten minutes: %d", builds)
+	}
+}
+
+func TestLoadLimitPastLoadSkipsBrokenLines(t *testing.T) {
+	dir := t.TempDir()
+	adm := filepath.Join(dir, "admissions.jsonl")
+	stats := filepath.Join(dir, "stats.jsonl")
+	if err := os.WriteFile(adm, []byte("{\"past_load\":\n{\"run\":broken\n{\"time\":\"2026-11-27T12:00:00Z\",\"run\":\"r1\",\"kind\":\"x:y\",\"verdict\":\"admitted\",\"past_load\":\"reason\"}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stats, []byte("{\"run\":\"r1\",broken\n{\"run\":\"r1\",\"repo\":\"/tmp/project\"}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := pastLoadSummary(adm, stats, t.TempDir(), time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC), time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Skipped != 2 || len(result.Rows) != 1 {
+		t.Fatalf("broken lines not counted while summary built: %+v", result)
+	}
+	message := (loadLimitDay{}).message(result.Rows, result.Skipped)
+	if !strings.Contains(message, "Битых строк среди отобранных") {
+		t.Fatalf("summary misses broken-line count: %s", message)
+	}
+}
+
+func TestLoadLimitPastLoadUpperBound(t *testing.T) {
+	dir := t.TempDir()
+	adm := filepath.Join(dir, "admissions.jsonl")
+	line := `{"time":"2026-11-27T12:00:00Z","run":"r1","kind":"x:y","verdict":"admitted","past_load":"reason"}` + "\n"
+	if err := os.WriteFile(adm, []byte(line), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := pastLoadSummary(adm, filepath.Join(dir, "stats.jsonl"), t.TempDir(), time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC), time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Rows) != 0 {
+		t.Fatalf("admission at exclusive until included: %+v", result.Rows)
+	}
+}
+
+func TestLoadLimitSSHHostExcluded(t *testing.T) {
+	if !cpuHostTracksDay(&cpuHost{}) {
+		t.Fatal("local CPU host excluded")
+	}
+	if cpuHostTracksDay(&cpuHost{ssh: "host"}) {
+		t.Fatal("ssh host included in local day summary")
+	}
+}
+
+func TestLoadLimitCpuRoundTracksOnlyLocalHost(t *testing.T) {
+	var logs strings.Builder
+	a := cpuApp(t, &logs)
+	cfg := cpuwatch.Default(a.home)
+	cfg.Mode, cfg.Hosts, cfg.Lead = cpuwatch.ModeLog, []string{"ssh-host"}, "lead"
+	cfg.Workers = filepath.Join(a.home, "workers")
+	at := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	hosts := a.cpuHosts(&cfg)
+	for _, h := range hosts {
+		h.cgroup = ""
+		h.strayAt = time.Now()
+		h.day = loadLimitDay{Date: at.Format(time.DateOnly), Minutes: 29, Owners: map[string]float64{}, Sent: map[string]bool{}}
+	}
+	var sent []string
+	ops := dayOps(time.Time{}, 12, nil, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+		return pastLoadResult{}, nil
+	}, func(to, _ string) error { sent = append(sent, to); return nil }, func(h *cpuHost) error { return saveCPUStateWithDay(h.state, &h.win, h.day) })
+	a.cpuDayOps = ops
+	a.cpuRoundNow = func() time.Time { return at }
+	a.cpuRoundSample = func(_ context.Context, h *cpuHost, now time.Time, _ bool) (*cpuwatch.Sample, error) {
+		owner := "local-owner"
+		if h.ssh != "" {
+			owner = "ssh-owner"
+		}
+		return &cpuwatch.Sample{At: now, Threads: 12, Load: pressure.LoadAvg{Avg1: 15}, CPULoads: dayLoads(owner)}, nil
+	}
+	if err := a.cpuRound(context.Background(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if hosts[0].day.Minutes != 30 || hosts[1].day.Minutes != 29 {
+		t.Fatalf("day state local=%+v ssh=%+v", hosts[0].day, hosts[1].day)
+	}
+	if strings.Join(sent, ",") != "lead,local-owner" {
+		t.Fatalf("cpuRound sent to %v, want only local day recipients", sent)
+	}
+}
+
+func TestLoadLimitStatsIgnoresUnneededRunValues(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "stats.jsonl")
+	if err := os.WriteFile(path, []byte(`{"run":"other",broken`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	open := func(path string) (io.ReadCloser, error) { count++; return os.Open(path) }
+	indexed, skipped, err := statsByRun([]string{path}, map[string]bool{"wanted": true}, open)
+	if err != nil || skipped != 0 || len(indexed) != 0 || count != 1 {
+		t.Fatalf("stats scan: indexed=%v skipped=%d opens=%d err=%v", indexed, skipped, count, err)
+	}
+}
+
+func TestLoadLimitDoesNotCheckAliveAfterSent(t *testing.T) {
+	at := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	a := &app{home: t.TempDir()}
+	h := &cpuHost{day: loadLimitDay{Date: at.Format(time.DateOnly), Minutes: 30, Sent: map[string]bool{"lead": true}}}
+	aliveCalls := 0
+	ops := dayOps(time.Time{}, 12, nil, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+		return pastLoadResult{}, nil
+	}, func(string, string) error { return nil }, func(*cpuHost) error { return nil })
+	ops.alive = func() (map[string]session.Info, error) { aliveCalls++; return nil, nil }
+	a.cpuDayOps = ops
+	if err := runDay(t, a, h, at, 15, nil); err != nil {
+		t.Fatal(err)
+	}
+	if aliveCalls != 0 {
+		t.Fatalf("Alive called with no unsent recipients: %d", aliveCalls)
+	}
+}
+
+func TestLoadLimitLiveRecipientsAndPastWindow(t *testing.T) {
+	at := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	a := &app{home: t.TempDir()}
+	h := &cpuHost{day: loadLimitDay{Date: at.Format(time.DateOnly), Minutes: 29, Owners: map[string]float64{"A": 3}}}
+	var pastCalls int
+	var recipients []string
+	ops := dayOps(time.Time{}, 12, map[string]session.Info{"A": {SocketPath: "sock"}}, func(_ string, _ string, _ string, since, until time.Time) (pastLoadResult, error) {
+		pastCalls++
+		if !since.Equal(time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)) || !until.Equal(at.Add(time.Nanosecond)) {
+			t.Fatalf("past-load window: %v .. %v", since, until)
+		}
+		return pastLoadResult{}, nil
+	}, func(to, _ string) error { recipients = append(recipients, to); return nil }, func(*cpuHost) error { return nil })
+	a.cpuDayOps = ops
+	if err := runDay(t, a, h, at, 15, nil); err != nil {
+		t.Fatal(err)
+	}
+	if pastCalls != 1 || strings.Join(recipients, ",") != "A" {
+		t.Fatalf("live-recipient dispatch: past=%d recipients=%v", pastCalls, recipients)
+	}
+}
+
+func TestLoadLimitMinuteInflectionAndQuietJoin(t *testing.T) {
+	for n, want := range map[int]string{1: "минута", 2: "минуты", 4: "минуты", 5: "минут", 11: "минут", 21: "минута", 31: "минута"} {
+		if got := russianMinutes(n); got != want {
+			t.Errorf("%d: got %q want %q", n, got, want)
+		}
+	}
+	if quietOnly(errors.Join(errQuiet, errors.New("send failed"))) {
+		t.Fatal("joined send failure was treated as quiet only")
+	}
+	if !quietOnly(errors.Join(errQuiet, errQuiet)) {
+		t.Fatal("quiet-only join was not recognized")
+	}
+}
+
+func TestLoadLimitLongAndPartialLines(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "admissions.jsonl")
+	data := append(bytes.Repeat([]byte{'x'}, loadLimitMaxLine+1), '\n')
+	data = append(data, []byte(`{"past_load":`)...)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, skipped, err := windowAdmissions([]string{path}, time.Time{}, time.Now(), func(path string) (io.ReadCloser, error) { return os.Open(path) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skipped != 1 {
+		t.Fatalf("long line count=%d, want exactly one; incomplete tail must not count", skipped)
+	}
+}
