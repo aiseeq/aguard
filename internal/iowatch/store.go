@@ -154,6 +154,51 @@ func LoadSeries(path string, since time.Time) ([]MachineSecond, error) {
 	return keepSince(seconds, func(s *MachineSecond) time.Time { return s.At }, since), nil
 }
 
+// LoadSeriesForRanges streams series.jsonl and keeps only rows whose btrfs commit overlaps a range.
+// Long journal replays can cover days while their events occupy only a few seconds each.
+func LoadSeriesForRanges(path string, ranges [][2]time.Time) ([]MachineSecond, error) {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", whatSeries, err)
+	}
+	defer f.Close()
+	scan := bufio.NewScanner(f)
+	scan.Buffer(make([]byte, 64*1024), 2*1024*1024)
+	var out []MachineSecond
+	for line := 1; scan.Scan(); line++ {
+		var row MachineSecondFileRow
+		if err := json.Unmarshal(scan.Bytes(), &row); err != nil {
+			return nil, fmt.Errorf("%s %s, запись %d: %w", whatSeries, path, line, err)
+		}
+		sec := row.MachineSecond()
+		keep := false
+		for _, duration := range []int64{sec.BtrfsCommitCurMS, sec.BtrfsCommitLastMS} {
+			if duration <= 0 {
+				continue
+			}
+			for _, span := range ranges {
+				if BtrfsCommitOverlaps(sec.At, duration, span[0], span[1]) {
+					keep = true
+					break
+				}
+			}
+			if keep {
+				break
+			}
+		}
+		if keep {
+			out = append(out, sec)
+		}
+	}
+	if err := scan.Err(); err != nil {
+		return nil, fmt.Errorf("%s %s: %w", whatSeries, path, err)
+	}
+	return out, nil
+}
+
 // LoadProfiles читает профили с концом не раньше since, как LoadCases.
 func LoadProfiles(path string, since time.Time) ([]Profile, error) {
 	profiles, err := loadLines[Profile](path, whatProfiles)
@@ -252,16 +297,21 @@ func MergeCases(a, b []Case, since time.Time) []Case {
 
 // Summary — итог случаев за период: для агента и раздела Сна.
 type Summary struct {
-	Since    time.Time     `json:"since"`
-	Until    time.Time     `json:"until"`
-	Total    int           `json:"total"`
-	IdleMS   int64         `json:"idle_ms"`
-	Buckets  []Bucket      `json:"buckets"`
-	Hours    []Hour        `json:"hours"`
-	Main     []RankedCases `json:"main"` // все главные причины: счётчики покрывают случаи-фризы от min
-	Culprits SumCulprit    `json:"culprits"`
-	Cases    []Case        `json:"cases"` // от min, по убыванию длительности
-	Min      int64         `json:"min_ms"`
+	JournalLagEvents   []JournalLagSummary `json:"journal_lag_events"`
+	JournalLagCoverage float64             `json:"journal_lag_coverage"`
+	JournalLagNegative int64               `json:"journal_lag_negative"`
+	JournalLagRestarts int64               `json:"journal_lag_restarts"`
+	JournalLagGaps     []JournalLagGap     `json:"journal_lag_gaps"`
+	Since              time.Time           `json:"since"`
+	Until              time.Time           `json:"until"`
+	Total              int                 `json:"total"`
+	IdleMS             int64               `json:"idle_ms"`
+	Buckets            []Bucket            `json:"buckets"`
+	Hours              []Hour              `json:"hours"`
+	Main               []RankedCases       `json:"main"` // все главные причины: счётчики покрывают случаи-фризы от min
+	Culprits           SumCulprit          `json:"culprits"`
+	Cases              []Case              `json:"cases"` // от min, по убыванию длительности
+	Min                int64               `json:"min_ms"`
 	// Тихие случаи (Case.Quiet) — отдельно и ни в одно поле выше не входят.
 	Quiet       int           `json:"quiet"`
 	QuietIdleMS int64         `json:"quiet_idle_ms"`
@@ -284,6 +334,24 @@ type Summary struct {
 	BtrfsWindow          string        `json:"btrfs_window,omitempty"`
 	// Coverage — за какую часть [Since, Until) замер шёл (Cover); `aguard io report` задаёт всегда.
 	Coverage *Coverage `json:"coverage,omitempty"`
+}
+
+// JournalLagSummary contains the journal delay events attached to an io report.
+type JournalLagSummary struct {
+	Start            time.Time `json:"start"`
+	End              time.Time `json:"end"`
+	MaxLagMS         int64     `json:"max_lag_ms"`
+	Lines            int       `json:"lines"`
+	Senders          int       `json:"senders"`
+	SingleSource     bool      `json:"single_source"`
+	BtrfsCommitMaxMS *int64    `json:"btrfs_commit_max_ms"`
+	ClockJump        bool      `json:"clock_jump"`
+}
+
+type JournalLagGap struct {
+	From time.Time `json:"from"`
+	To   time.Time `json:"to"`
+	Why  string    `json:"why"`
 }
 
 // Bucket — случаи с длительностью в [FromMS, ToMS); ToMS = 0 — без верхней границы.

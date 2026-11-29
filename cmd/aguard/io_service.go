@@ -41,6 +41,23 @@ type ioDetailSchedule struct {
 	next     time.Time
 }
 
+// publishJournalKeep replaces a pending retention update without blocking ioLoop.
+func publishJournalKeep(ch chan time.Duration, keep time.Duration) {
+	select {
+	case ch <- keep:
+		return
+	default:
+	}
+	select {
+	case <-ch:
+	default:
+	}
+	select {
+	case ch <- keep:
+	default:
+	}
+}
+
 func newIODetailSchedule(at time.Time, interval time.Duration) ioDetailSchedule {
 	return ioDetailSchedule{interval: interval, next: at.Add(interval)}
 }
@@ -374,6 +391,17 @@ const (
 // usr2 — SIGUSR2, ручной снимок буфера (`aguard io dump`); подписка — в начале run демона,
 // чтобы сигнал до старта наблюдателя не убил процесс. При остановке сводки пишутся в файл.
 func (a *app) ioLoop(ctx context.Context, usr2 <-chan os.Signal) {
+	var journalCancel context.CancelFunc
+	var journalDone chan struct{}
+	journalKeep := make(chan time.Duration, 1)
+	stopJournal := func() {
+		if journalCancel != nil {
+			journalCancel()
+			<-journalDone
+			journalCancel = nil
+			journalDone = nil
+		}
+	}
 	s := newIOService(ctx, a)
 	s.load()
 	go s.serve()
@@ -401,9 +429,18 @@ func (a *app) ioLoop(ctx context.Context, usr2 <-chan os.Signal) {
 			continue
 		}
 		if c.IO.Mode == iowatch.ModeOff {
+			stopJournal()
 			s.offPass(time.Now())
 			s.wait(ioReloadEvery)
 			continue
+		}
+		if journalCancel == nil {
+			publishJournalKeep(journalKeep, c.IO.CasesKeep.D())
+			journalCtx, cancel := context.WithCancel(ctx)
+			journalCancel, journalDone = cancel, make(chan struct{})
+			go func(done chan struct{}) { defer close(done); a.journalLagLoop(journalCtx, journalKeep) }(journalDone)
+		} else {
+			publishJournalKeep(journalKeep, c.IO.CasesKeep.D())
 		}
 		err = s.run(c.IO)
 		switch {
@@ -416,6 +453,7 @@ func (a *app) ioLoop(ctx context.Context, usr2 <-chan os.Signal) {
 			s.wait(time.Second)
 		}
 	}
+	stopJournal()
 	s.drainSudoWorkers()
 	s.saveStop(time.Now())
 }

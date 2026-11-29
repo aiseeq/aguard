@@ -23,6 +23,8 @@ import (
 // перевод старых снимков событий в случаи.
 
 // ioCmd — aguard io report | record | dump | at | import | now | series | profiles.
+//
+//nolint:cyclomatic-complexity // The switch is the established io command router.
 func (a *app) ioCmd(ctx context.Context, args []string) error {
 	cmd, rest := sub(args)
 	events := filepath.Join(a.dir("io"), "events")
@@ -47,6 +49,8 @@ func (a *app) ioCmd(ctx context.Context, args []string) error {
 			return err
 		}
 		return a.ioReport(ctx, *file, *file == cases, from, to, *minDur, *who, *asJSON)
+	case "journal-lag":
+		return a.ioJournalLag(ctx, rest)
 	case "route":
 		fl := flag.NewFlagSet("io route", flag.ContinueOnError)
 		since := fl.Duration("since", 7*24*time.Hour, "глубина")
