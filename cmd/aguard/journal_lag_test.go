@@ -153,7 +153,8 @@ func fileExists(path string) bool { _, err := os.Stat(path); return err == nil }
 
 func TestJournalLagSingleSender(t *testing.T) {
 	a, _ := testIOApp(t)
-	at := time.Now().UTC().Truncate(time.Second)
+	// Середина минуты: окно ±1 мин задевает 3 минутные корзины; на границе минуты их 2, и покрытие было 1/2 (flaky).
+	at := time.Now().UTC().Truncate(time.Minute).Add(-90 * time.Second)
 	r := lagRow(at, 10*time.Second, "journal", "svc", "42")
 	r.Cursor = "single"
 	closer := lagRow(at.Add(8*time.Second), 0, "stdout", "", "")
