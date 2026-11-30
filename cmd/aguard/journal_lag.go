@@ -98,16 +98,17 @@ type journalCursor struct {
 }
 
 const (
-	journalMaxEvents            = 10_000
-	journalMaxLineCursors       = 20_000
-	journalMaxNegativeAt        = 20_000
-	journalMaxCovered           = 20_160
-	journalMaxJumps             = 4_096
-	journalMaxGaps              = 2_048
-	journalMaxSenders           = 512
-	journalSaveInterval         = 5 * time.Minute
-	journalCoverageSaveInterval = 5 * time.Minute
-	journalCursorWindow         = 30 * time.Minute
+	journalMaxEvents             = 10_000
+	journalMaxLineCursors        = 20_000
+	journalMaxNegativeAt         = 20_000
+	journalMaxCovered            = 20_160
+	journalMaxJumps              = 4_096
+	journalMaxGaps               = 2_048
+	journalMaxSenders            = 512
+	journalSaveInterval          = 5 * time.Minute
+	journalCoverageSaveInterval  = 5 * time.Minute
+	journalOpenEventSaveInterval = 5 * time.Second
+	journalCursorWindow          = 30 * time.Minute
 )
 
 // No truth sample contains a single delayed event above 20,256 lines.
@@ -846,12 +847,20 @@ func (a *app) recordJournalLagRow(path string, state *journalLagState, r journal
 		state.PendingRealtime = time.Time{}
 	}
 	cursorChanged := state.Cursor != oldCursor
-	coverageDue := state.CoverageChanged && time.Since(state.LastCoverageSave) >= journalCoverageSaveInterval
-	if state.ClosedEvent || state.EventChanged || state.GapChanged || coverageDue || (cursorChanged && time.Since(state.LastSave) >= journalSaveInterval) || initialCheckpoint {
-		if err := journalAtomicSave(path, *state); err != nil {
+	coverageDue := state.CoverageChanged && now.Sub(state.LastCoverageSave) >= journalCoverageSaveInterval
+	saveDue := state.ClosedEvent || state.EventChanged || state.GapChanged || coverageDue || (cursorChanged && now.Sub(state.LastSave) >= journalSaveInterval) || initialCheckpoint
+	if state.Open != nil && !initialCheckpoint && now.Sub(state.LastSave) < journalOpenEventSaveInterval {
+		saveDue = false
+	}
+	if saveDue {
+		save := a.journalLagSave
+		if save == nil {
+			save = journalAtomicSave
+		}
+		if err := save(path, *state); err != nil {
 			return fmt.Errorf("save journal-lag state: %w", err)
 		}
-		state.LastSave = time.Now()
+		state.LastSave = now
 		state.LastCoverageSave = state.LastSave
 		state.ClosedEvent = false
 		state.EventChanged, state.GapChanged, state.CoverageChanged = false, false, false

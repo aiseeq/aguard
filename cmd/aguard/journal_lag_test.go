@@ -758,6 +758,101 @@ func TestJournalLagCursorWritesThrottled(t *testing.T) {
 	}
 }
 
+func TestJournalLagCursorWindow30Minutes(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	longCursor := "s=c7c91d8d0da44886ae8f4fdb43aea485;i=0123456789abcdef;b=8ef9c8e2da3a41059157d0979b13ae65;m=166a0f78090;t=6616649674eea;x=c3485e3837132090"
+	if len(longCursor) < 130 || len(longCursor) > 150 {
+		t.Fatalf("test cursor length=%d, want journald-sized (~140)", len(longCursor))
+	}
+	state := journalLagState{LineCursors: []journalCursor{
+		{Cursor: longCursor + "-old", At: now.Add(-31 * time.Minute)},
+		{Cursor: longCursor + "-edge", At: now.Add(-30 * time.Minute)},
+		{Cursor: longCursor + "-recent", At: now.Add(-29 * time.Minute)},
+	}}
+	if len(state.LineCursors) != 3 {
+		t.Fatalf("pre-prune cursor count=%d, want 3", len(state.LineCursors))
+	}
+	for _, c := range state.LineCursors {
+		age := now.Sub(c.At)
+		if age < 0 || age > 31*time.Minute {
+			t.Fatalf("pre-prune cursor age=%s", age)
+		}
+	}
+	pruneJournalCursors(&state, now)
+	if len(state.LineCursors) != 2 {
+		t.Fatalf("30-minute window retained %d cursors, want the 30-minute boundary and newer", len(state.LineCursors))
+	}
+	for _, c := range state.LineCursors {
+		if age := now.Sub(c.At); age > journalCursorWindow {
+			t.Fatalf("retained cursor is too old: age=%s", age)
+		}
+	}
+}
+
+func TestJournalLagBurstWrites(t *testing.T) {
+	base := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	state := journalLagState{Keep: 14 * 24 * time.Hour}
+	const rowsPerDay = 197_659
+	cursorFor := func(k int) string {
+		return fmt.Sprintf("s=c7c91d8d0da44886ae8f4fdb43aea485;i=%x;b=8ef9c8e2da3a41059157d0979b13ae65;m=166a0f78090;t=6616649674eea;x=c3485e3837132090", k)
+	}
+	k := 0
+	for day := range 14 {
+		for i := range rowsPerDay {
+			recv := base.Add(time.Duration(day)*24*time.Hour + time.Duration(i)*24*time.Hour/rowsPerDay)
+			lag := time.Duration(0)
+			if i%5_813 == 0 && i/5_813 < 34 {
+				lag = 4 * time.Second
+			}
+			row := lagRow(recv, lag, "journal", "svc", "1")
+			row.Monotonic = strconv.FormatInt(200_000_000+recv.Sub(base).Microseconds(), 10)
+			row.Cursor = cursorFor(k)
+			k++
+			if err := applyJournalLagLine(&state, row, recv); err != nil {
+				t.Fatal(err)
+			}
+			state.Cursor, state.CursorRealtime = row.Cursor, recv
+		}
+	}
+	start := base.Add(14*24*time.Hour + time.Hour)
+	state.LastSave, state.LastCoverageSave = start, start
+	state.ClosedEvent = false
+	state.EventChanged, state.CoverageChanged, state.GapChanged = false, false, false
+	var saves, bytes int64
+	a := &app{journalLagSave: func(path string, snapshot journalLagState) error {
+		encoded, err := json.Marshal(snapshot)
+		if err != nil {
+			return err
+		}
+		if err := journalAtomicSave(path, snapshot); err != nil {
+			return err
+		}
+		saves++
+		bytes += int64(len(encoded))
+		return nil
+	}}
+	path := filepath.Join(t.TempDir(), "state.json")
+	const n = 5_000
+	for j := range n + 400 {
+		recv := start.Add(time.Duration(j) * 25 * time.Millisecond)
+		lag := time.Duration(0)
+		if j < n {
+			lag = 4 * time.Second
+		}
+		row := lagRow(recv, lag, "journal", "svc", "1")
+		row.Monotonic = strconv.FormatInt(200_000_000+recv.Sub(base).Microseconds(), 10)
+		row.Cursor = cursorFor(k)
+		k++
+		if err := a.recordJournalLagRow(path, &state, row, recv); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Logf("burst n=%d saves=%d bytes=%d", n, saves, bytes)
+	if bytes > 50_000_000 {
+		t.Fatalf("snapshot writes during burst=%d bytes, want <= 50000000", bytes)
+	}
+}
+
 func TestJournalLagInitialCursorSurvivesRestart(t *testing.T) {
 	a, _ := testIOApp(t)
 	at := time.Now().UTC().Add(-2 * time.Minute)

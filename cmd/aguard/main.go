@@ -105,6 +105,7 @@ type app struct {
 	ceilingUnpersisted   map[string]bool
 	ceilingSeedRetries   map[string]ceilingSeedRetry
 	ceilingJournalSource func(context.Context, string, time.Time) ([]oomVictim, time.Time, error)
+	journalLagSave       func(string, journalLagState) error
 	ceilingNoticeSend    func(ceiling.State, []oomVictim, int64, int64, int64, map[string]session.Info, error) error
 	cfgPath              string
 	stateDir             string     // ~/.local/state/aguard: у каждого наблюдателя своя подпапка
