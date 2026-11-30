@@ -2,15 +2,21 @@ package agentwait
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aiseeq/aguard/internal/statefile"
 
 	"github.com/aiseeq/akit/transcript"
 	"github.com/aiseeq/akit/transcript/waits"
@@ -23,6 +29,556 @@ func at(min int) string { return stamp.Add(time.Duration(min) * time.Minute).For
 func hasKey[K comparable, V any](m map[K]V, key K) bool {
 	_, ok := m[key]
 	return ok
+}
+
+func TestStateRoundTripMainFormat(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "offsets.json")
+	mainFiles := `{"started":true,"files":{"claude/p/s.jsonl":{"offset":123,"seen":{"toolu_old":45},"line":7,"pending_at":20,"open_at":{"3":19},"cwd":"/home/alice/project"}}}`
+	mainWorkers := `{"root_mod":99,"tasks":{"task-1":{"status_mod":11,"status_size":22,"done":true,"final":true,"status_read":true,"ended":"2026-11-27T10:00:00Z","prune_check_at":"2026-11-27T11:00:00Z","sources":[{"key":"codex/task-1.jsonl","size":33,"mtime":44}]}}}`
+	if err := os.WriteFile(path, []byte(mainFiles), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(workerCachePath(path), []byte(mainWorkers), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	want, err := LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want.Files["claude/p/s.jsonl"].Offset++
+	want.Files["claude/p/s.jsonl"].Pending = pendingForTest("round-trip")
+	if err := want.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want.Started != got.Started || !persistedFilesEqual(want.Files, got.Files) || !reflect.DeepEqual(want.Workers, got.Workers) {
+		t.Fatalf("round trip main format changed state: started %v/%v files equal=%v workers equal=%v", want.Started, got.Started,
+			persistedFilesEqual(want.Files, got.Files), reflect.DeepEqual(want.Workers, got.Workers))
+	}
+}
+
+func TestWorkerTaskDeletedDuringLegacyCacheMigrationCanReturn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "offsets.json")
+	task := &workerTask{StatusMod: 11, StatusSize: 22, Done: true, Ended: stamp}
+	legacy, err := json.Marshal(struct {
+		Started bool             `json:"started"`
+		Files   map[string]*File `json:"files"`
+		Workers workerCache      `json:"workers"`
+	}{true, map[string]*File{}, workerCache{Tasks: map[string]*workerTask{"task": task}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, legacy, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(st.Workers.Tasks, "task")
+	st.workersDirty = true
+	if err := st.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	st.Workers.Tasks["task"] = task
+	st.workersDirty = true
+	if err := st.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.Workers.Tasks["task"], task) {
+		t.Fatalf("re-added task missing after legacy cache migration: got %#v want %#v", got.Workers.Tasks["task"], task)
+	}
+}
+
+func persistedFilesEqual(a, b map[string]*File) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for key, left := range a {
+		right, ok := b[key]
+		if !ok {
+			return false
+		}
+		if left == nil || right == nil {
+			if left != right {
+				return false
+			}
+			continue
+		}
+		leftFields, rightFields := *left, *right
+		leftFields.Pending, rightFields.Pending = nil, nil
+		leftFields.saved, rightFields.saved = false, false
+		leftFields.savedHash, rightFields.savedHash = [32]byte{}, [32]byte{}
+		if !reflect.DeepEqual(leftFields, rightFields) {
+			return false
+		}
+		leftPending, leftErr := json.Marshal(left.Pending)
+		rightPending, rightErr := json.Marshal(right.Pending)
+		if leftErr != nil || rightErr != nil || !bytes.Equal(leftPending, rightPending) {
+			return false
+		}
+	}
+	return true
+}
+
+func TestFileIntegerMapsPreserveJSONSemantics(t *testing.T) {
+	var got File
+	if err := json.Unmarshal([]byte(`{"seen":{"first":1},"seen":{"x\u0031":2,"first":3},"open_at":{"-4":5,"2":null}}`), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.Seen, map[string]int64{"first": 3, "x1": 2}) {
+		t.Fatalf("Seen = %#v", got.Seen)
+	}
+	if !reflect.DeepEqual(got.OpenAt, map[int]int64{-4: 5, 2: 0}) {
+		t.Fatalf("OpenAt = %#v", got.OpenAt)
+	}
+}
+
+func TestStateSnapshotReusesFileDecodeBufferWithoutLeakingFields(t *testing.T) {
+	var got State
+	data := `{"files":{"first":{"offset":1,"seen":{"old":2},"cwd":"/old"},"nil":null,"last":{"offset":3}}}`
+	if err := decodeStateSnapshot(strings.NewReader(data), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Files["nil"] != nil {
+		t.Fatalf("null file decoded as %#v", got.Files["nil"])
+	}
+	if file := got.Files["last"]; file == nil || file.Offset != 3 || file.Seen != nil || file.Cwd != "" {
+		t.Fatalf("fields from preceding record leaked into last file: %#v", file)
+	}
+}
+
+func TestSavePersistsEveryFileFieldChange(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(*File)
+		check  func(*testing.T, *File)
+	}{
+		{"offset", func(f *File) { f.Offset++ }, func(t *testing.T, f *File) {
+			if f.Offset != 11 {
+				t.Fatalf("Offset = %d", f.Offset)
+			}
+		}},
+		{"seen", func(f *File) { f.Seen["old"] = 21 }, func(t *testing.T, f *File) {
+			if f.Seen["old"] != 21 {
+				t.Fatalf("Seen = %v", f.Seen)
+			}
+		}},
+		{"pending", func(f *File) { f.Pending = pendingForTest("changed") }, func(t *testing.T, f *File) {
+			if f.Pending == nil {
+				t.Fatal("Pending is nil")
+			}
+			encoded, err := f.Pending.MarshalJSON()
+			if err != nil || !bytes.Contains(encoded, []byte("changed")) {
+				t.Fatalf("Pending = %s, err=%v", encoded, err)
+			}
+		}},
+		{"line", func(f *File) { f.Line = 22 }, func(t *testing.T, f *File) {
+			if f.Line != 22 {
+				t.Fatalf("Line = %d", f.Line)
+			}
+		}},
+		{"pending_at", func(f *File) { f.PendingAt = 23 }, func(t *testing.T, f *File) {
+			if f.PendingAt != 23 {
+				t.Fatalf("PendingAt = %d", f.PendingAt)
+			}
+		}},
+		{"open_at", func(f *File) { f.OpenAt[3] = 24 }, func(t *testing.T, f *File) {
+			if f.OpenAt[3] != 24 {
+				t.Fatalf("OpenAt = %v", f.OpenAt)
+			}
+		}},
+		{"cwd", func(f *File) { f.Cwd = "/changed" }, func(t *testing.T, f *File) {
+			if f.Cwd != "/changed" {
+				t.Fatalf("Cwd = %q", f.Cwd)
+			}
+		}},
+		{"pending_bad", func(f *File) { f.PendingBad = true }, func(t *testing.T, f *File) {
+			if !f.PendingBad {
+				t.Fatal("PendingBad was not saved")
+			}
+		}},
+		{"pending_error", func(f *File) { f.PendingError = "changed error" }, func(t *testing.T, f *File) {
+			if f.PendingError != "changed error" {
+				t.Fatalf("PendingError = %q", f.PendingError)
+			}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "offsets.json")
+			initial := &State{Started: true, Files: map[string]*File{"transcript": {
+				Offset: 10, Seen: map[string]int64{"old": 20}, Line: 1, PendingAt: 2,
+				OpenAt: map[int]int64{3: 4}, Cwd: "/original", Pending: pendingForTest("original"),
+			}}}
+			if err := initial.Save(path); err != nil {
+				t.Fatal(err)
+			}
+			state, err := LoadState(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tt.change(state.Files["transcript"])
+			if err := state.Save(path); err != nil {
+				t.Fatal(err)
+			}
+			got, err := LoadState(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tt.check(t, got.Files["transcript"])
+		})
+	}
+}
+
+func TestSaveFingerprintTracksStateAfterWrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "offsets.json")
+	state := &State{Started: true, Files: map[string]*File{"transcript": {Offset: 10}}}
+	if err := state.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	state, err := LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := state.Files["transcript"]
+	f.Offset = 20
+	f.Cwd = strings.Repeat("x", 300<<10)
+	if err := state.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := statefile.Load(path); err != nil {
+		t.Fatal(err)
+	}
+	f.Offset = 10
+	f.Cwd = ""
+	if err := state.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Files["transcript"].Offset != 10 || got.Files["transcript"].Cwd != "" {
+		t.Fatalf("reverted state was lost after intervening load: %+v", got.Files["transcript"])
+	}
+}
+
+func TestEveryPersistedFieldRoundTripsAndAffectsFingerprint(t *testing.T) {
+	base := &File{Offset: 41, Seen: map[string]int64{"seen": 42}, Pending: pendingForTest("m3"), Line: 43, PendingAt: 44, OpenAt: map[int]int64{4: 45}, Cwd: "/m3", PendingBad: true, PendingError: "m3 error"}
+	encoded, err := json.Marshal(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := decodeFileBytes(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !persistedFilesEqual(map[string]*File{"file": base}, map[string]*File{"file": decoded}) {
+		t.Fatalf("File persisted fields differ after Marshal and read: got %#v want %#v", decoded, *base)
+	}
+	mutations := map[string]func(*File){
+		"Offset": func(f *File) { f.Offset++ }, "Seen": func(f *File) { f.Seen["new"]++ }, "Pending": func(f *File) { f.Pending = pendingForTest("changed") },
+		"Line": func(f *File) { f.Line++ }, "PendingAt": func(f *File) { f.PendingAt++ }, "OpenAt": func(f *File) { f.OpenAt[5] = 46 },
+		"Cwd": func(f *File) { f.Cwd += "/changed" }, "PendingBad": func(f *File) { f.PendingBad = false }, "PendingError": func(f *File) { f.PendingError += " changed" },
+	}
+	fileType := reflect.TypeFor[File]()
+	fileValue := reflect.ValueOf(base).Elem()
+	persistedFileFields := 0
+	for i := 0; i < fileType.NumField(); i++ {
+		field := fileType.Field(i)
+		if field.PkgPath != "" || field.Tag.Get("json") == "-" {
+			continue
+		}
+		persistedFileFields++
+		if _, ok := mutations[field.Name]; !ok {
+			t.Fatalf("File reflection guard has no mutation for %s", field.Name)
+		}
+		if fileValue.Field(i).IsZero() {
+			t.Fatalf("File reflection sample field %s is zero", field.Name)
+		}
+	}
+	if len(mutations) != persistedFileFields {
+		t.Fatalf("File reflection guard has %d mutations for %d persisted fields", len(mutations), persistedFileFields)
+	}
+	fileHash := func(f *File) [32]byte {
+		sum, err := hashFile(sha256.New(), f, make([]byte, 8))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sum
+	}
+	baseline := fileHash(base)
+	for name, mutate := range mutations {
+		t.Run("File/"+name, func(t *testing.T) {
+			copy := *base
+			copy.Seen = maps.Clone(base.Seen)
+			copy.OpenAt = maps.Clone(base.OpenAt)
+			mutate(&copy)
+			if fileHash(&copy) == baseline {
+				t.Fatalf("%s did not change File fingerprint", name)
+			}
+		})
+	}
+
+	task := &workerTask{StatusMod: 51, StatusSize: 52, Done: true, Final: true, StatusRead: true, Ended: stamp.Add(123 * time.Nanosecond), PruneCheckAt: stamp.Add(time.Minute + 321*time.Nanosecond), Sources: []workerTranscript{{Key: "source", Size: 53, Mtime: 54}}}
+	workerBytes, err := json.Marshal(workerCache{Tasks: map[string]*workerTask{"task": task}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decodedWorkers workerCache
+	if err := decodeWorkerSnapshot(bytes.NewReader(workerBytes), &decodedWorkers); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(task, decodedWorkers.Tasks["task"]) {
+		t.Fatalf("workerTask round trip differs: got %#v want %#v", decodedWorkers.Tasks["task"], *task)
+	}
+	taskMutations := map[string]func(*workerTask){
+		"StatusMod": func(v *workerTask) { v.StatusMod++ }, "StatusSize": func(v *workerTask) { v.StatusSize++ }, "Done": func(v *workerTask) { v.Done = false },
+		"Final": func(v *workerTask) { v.Final = false }, "StatusRead": func(v *workerTask) { v.StatusRead = false }, "Ended": func(v *workerTask) { v.Ended = v.Ended.Add(time.Nanosecond) },
+		"PruneCheckAt": func(v *workerTask) { v.PruneCheckAt = v.PruneCheckAt.Add(time.Nanosecond) }, "Sources": func(v *workerTask) {
+			v.Sources = append(v.Sources, workerTranscript{Key: "changed", Size: 1, Mtime: 2})
+		},
+	}
+	taskType := reflect.TypeFor[workerTask]()
+	taskValue := reflect.ValueOf(task).Elem()
+	for i := 0; i < taskType.NumField(); i++ {
+		field := taskType.Field(i)
+		if field.PkgPath != "" || field.Tag.Get("json") == "-" {
+			continue
+		}
+		if _, ok := taskMutations[field.Name]; !ok {
+			t.Fatalf("workerTask reflection guard has no mutation for %s", field.Name)
+		}
+		if taskValue.Field(i).IsZero() {
+			t.Fatalf("workerTask reflection sample field %s is zero", field.Name)
+		}
+	}
+	if len(taskMutations) != taskType.NumField() {
+		t.Fatalf("workerTask reflection guard has %d mutations for %d persisted fields", len(taskMutations), taskType.NumField())
+	}
+	taskHash := func(v *workerTask) [32]byte {
+		var sumBuf [sha256.Size]byte
+		hash, err := hashWorkerTask(sha256.New(), v, &sumBuf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hash
+	}
+	taskBaseline := taskHash(task)
+	if got, want := fmt.Sprintf("%x", taskBaseline), "36bad1b9d463b668d521127f4d3ba572a164f40c4f7a5afe9cb0cbe8f5aaa6cd"; got != want {
+		t.Fatalf("workerTask fingerprint changed: got %s want %s", got, want)
+	}
+	zoneChanged := *task
+	zoneChanged.Ended = task.Ended.In(time.FixedZone("test offset", 3600))
+	if taskHash(&zoneChanged) == taskBaseline {
+		t.Fatal("worker Ended JSON offset did not change the fingerprint")
+	}
+	for name, mutate := range taskMutations {
+		t.Run("workerTask/"+name, func(t *testing.T) {
+			copy := *task
+			copy.Sources = slices.Clone(task.Sources)
+			mutate(&copy)
+			if taskHash(&copy) == taskBaseline {
+				t.Fatalf("%s did not change workerTask fingerprint", name)
+			}
+		})
+	}
+}
+
+func TestSaveDetectsSnapshotReplacementAfterLoad(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "offsets.json")
+	state := &State{Started: true, Files: map[string]*File{"transcript": {Offset: 10}}}
+	if err := state.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	state, err := LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replaced := []byte(`{"started":true,"files":{"transcript":{"offset":20}}}`)
+	if err := os.WriteFile(path, replaced, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Files["transcript"].Offset != 10 {
+		t.Fatalf("Save skipped after snapshot replacement: Offset = %d, want 10", got.Files["transcript"].Offset)
+	}
+}
+
+func pendingForTest(callID string) *waits.Recognizer {
+	r := waits.New()
+	r.Add(transcript.Event{Role: transcript.Cmd, Who: "Bash", Text: "sleep 30", CallID: callID, Time: stamp,
+		Raw: []byte(`{"command":"sleep 30"}`), Line: 1})
+	return r
+}
+
+func TestFileUnmarshalUsesLastDuplicateAndFoldedKey(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		data string
+		want int64
+	}{
+		{"last duplicate", `{"offset":1,"offset":2}`, 2},
+		{"case folded", `{"OFFSET":7}`, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var file File
+			if err := json.Unmarshal([]byte(tc.data), &file); err != nil {
+				t.Fatal(err)
+			}
+			if file.Offset != tc.want {
+				t.Fatalf("Offset = %d, want %d", file.Offset, tc.want)
+			}
+		})
+	}
+}
+
+func TestStateSaveUnchangedDoesNotCreateJournal(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "offsets.json")
+	state := &State{Started: true, Files: map[string]*File{}}
+	if err := state.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := loaded.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path + ".journal"); !os.IsNotExist(err) {
+		t.Fatalf("unchanged Save created journal: %v", err)
+	}
+}
+
+func TestStateSaveUnchangedAvoidsMarshallingFiles(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "offsets.json")
+	state := &State{Started: true, Files: map[string]*File{"claude/p/s.jsonl": {Cwd: strings.Repeat("x", 4<<20)}}}
+	if err := state.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if err := loaded.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&after)
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated >= 2<<20 {
+		t.Fatalf("unchanged Save allocated %d bytes for a 4 MiB state", allocated)
+	}
+}
+
+func TestRememberFileHashesSkipsAllocatingForEmptyMaps(t *testing.T) {
+	files := make(map[string]*File, 20_000)
+	for i := range 20_000 {
+		files[fmt.Sprintf("file-%05d", i)] = &File{Offset: int64(i)}
+	}
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	if _, _, err := rememberFileHashes(files); err != nil {
+		t.Fatal(err)
+	}
+	runtime.ReadMemStats(&after)
+	allocated := after.TotalAlloc - before.TotalAlloc
+	if allocated > 1_500_000 {
+		t.Fatalf("remembering file hashes allocated %.2f MB for empty per-file maps", float64(allocated)/1e6)
+	}
+}
+
+func TestStreamingDecodeDoesNotRetainInputBuffer(t *testing.T) {
+	input := []byte(`{"started":true,"files":{"session":{"offset":123,"cwd":"/tmp/project"}}}`)
+	st := &State{}
+	if err := decodeStateSnapshot(bytes.NewReader(input), st); err != nil {
+		t.Fatal(err)
+	}
+	clear(input)
+	file := st.Files["session"]
+	if file == nil || file.Offset != 123 || file.Cwd != "/tmp/project" {
+		t.Fatalf("decoded state changed with its input buffer: %+v", file)
+	}
+}
+
+func TestRunResumeAppendedOldTranscriptAfterStateRoundTrip(t *testing.T) {
+	projects, workers := t.TempDir(), t.TempDir()
+	transcriptPath := filepath.Join(projects, "p", "old-session.jsonl")
+	appendLines(t, transcriptPath,
+		call(0, "still-open", "go test ./...", true), result(0, "still-open", "Command running in background with ID: b1."),
+		call(1, "finished", "sleep 60", false), result(2, "finished", ""), call(3, "done", "ls", false), result(3, "done", "ok"))
+	statePath := filepath.Join(t.TempDir(), "offsets.json")
+	st := &State{Started: true, Files: map[string]*File{}}
+	pass := &Pass{Projects: projects, Workers: workers, Budget: 1 << 20, MaxOpen: 6 * time.Hour}
+	first, err := pass.Run(st, stamp.Add(5*time.Minute))
+	if err != nil || len(first) != 1 || first[0].How != "sleep" {
+		t.Fatalf("initial pass: waits=%+v err=%v", first, err)
+	}
+	key := "claude/p/old-session.jsonl"
+	file := st.Files[key]
+	if file == nil || file.Pending == nil || len(file.Pending.OpenStates()) == 0 || !hasKey(file.Seen, "finished") {
+		t.Fatalf("initial state lacks open expectation: %+v", file)
+	}
+	previousOffset := file.Offset
+	previousSeen := maps.Clone(file.Seen)
+	previousPending, err := file.Pending.MarshalJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Save(statePath); err != nil {
+		t.Fatal(err)
+	}
+	st, err = LoadState(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file = st.Files[key]
+	if file == nil || file.Offset != previousOffset || !reflect.DeepEqual(file.Seen, previousSeen) || file.Pending == nil {
+		t.Fatalf("state changed across save/load: %+v, previous offset %d", file, previousOffset)
+	}
+	resumedPending, err := file.Pending.MarshalJSON()
+	if err != nil || !bytes.Equal(resumedPending, previousPending) {
+		t.Fatalf("pending snapshot changed across save/load: err=%v equal=%v", err, bytes.Equal(resumedPending, previousPending))
+	}
+	appendLines(t, transcriptPath, notification(10, "still-open"))
+	got, err := pass.Run(st, stamp.Add(15*time.Minute))
+	if err != nil || len(got) != 1 || got[0].How != "background" {
+		t.Fatalf("resume pass duplicated/lost waits: waits=%+v err=%v", got, err)
+	}
+	if file = st.Files[key]; file.Offset != int64(len(mustRead(t, transcriptPath))) || file.Seen != nil || file.Pending != nil {
+		t.Fatalf("resume state did not advance and close: %+v", file)
+	}
+	got, err = pass.Run(st, stamp.Add(16*time.Minute))
+	if err != nil || len(got) != 0 {
+		t.Fatalf("repeat pass duplicated wait: waits=%+v err=%v", got, err)
+	}
+}
+
+func mustRead(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 func call(min int, id, command string, bg bool) string {

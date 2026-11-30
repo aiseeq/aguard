@@ -2,6 +2,7 @@
 package statefile
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -21,10 +22,25 @@ import (
 
 const (
 	compactAt       = 256 << 10
+	compactHeadroom = 64 << 10
 	maxCachedStates = 8
 )
 
+func compactLimit(snapshotSize int64) int64 {
+	limit := snapshotSize/4 - compactHeadroom
+	if limit < compactAt {
+		return compactAt
+	}
+	return limit
+}
+
+// AgentPatchLimit leaves extra headroom for the compacted journal used by agentwait.
+func AgentPatchLimit(snapshotSize int64) int64 { return compactLimit(snapshotSize) }
+
 var ErrCorrupt = errors.New("corrupt statefile")
+
+// ErrStale reports that a patch was based on a snapshot that changed after load.
+var ErrStale = errors.New("statefile changed since load")
 
 // FileStamp identifies a file version across atomic replacements, including filesystems
 // where consecutive writes can have the same modification time.
@@ -33,6 +49,13 @@ type FileStamp struct {
 	Size   int64
 	Mtime  int64
 	Inode  uint64
+}
+
+// Version identifies the snapshot and journal represented by a streamed load.
+type Version struct {
+	Snapshot stamp
+	Journal  stamp
+	ValidEnd int64
 }
 
 type stamp = FileStamp
@@ -51,6 +74,90 @@ var loadedStates = struct {
 
 // Load reads the snapshot and applies complete journal records. An incomplete final record is ignored.
 func Load(path string) (state []byte, result error) {
+	return load(path)
+}
+
+// LoadStream loads a snapshot and applies its complete journal records while holding
+// the shared state lock. Snapshot values are decoded directly from the file; records
+// are passed one at a time. An incomplete final record is ignored.
+func LoadStream(path string, decodeSnapshot func(io.Reader) error, applyRecord func([]byte) error) (version Version, result error) {
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if errors.Is(err, os.ErrNotExist) {
+		return Version{}, decodeSnapshot(bytes.NewReader([]byte(`{}`)))
+	}
+	if err != nil {
+		return Version{}, fmt.Errorf("open state lock: %w", err)
+	}
+	defer func() { result = errors.Join(result, lock.Close()) }()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_SH); err != nil {
+		return Version{}, fmt.Errorf("lock state for reading: %w", err)
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	if err := decodeSnapshotFile(path, decodeSnapshot); err != nil {
+		return Version{}, err
+	}
+	jpath := path + ".journal"
+	jf, err := os.Open(jpath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return Version{}, fmt.Errorf("open state journal %s: %w", jpath, err)
+	}
+	validEnd := int64(0)
+	if err == nil {
+		defer jf.Close()
+		reader := bufio.NewReaderSize(jf, 32<<10)
+		for {
+			line, readErr := reader.ReadBytes('\n')
+			if readErr != nil && !errors.Is(readErr, io.EOF) {
+				return Version{}, readErr
+			}
+			if errors.Is(readErr, io.EOF) && len(line) != 0 {
+				break // uncommitted tail
+			}
+			if len(line) == 0 && errors.Is(readErr, io.EOF) {
+				break
+			}
+			line = line[:len(line)-1]
+			if err := applyRecord(line); err != nil {
+				return Version{}, fmt.Errorf("%w: state journal %s: %w", ErrCorrupt, jpath, err)
+			}
+			validEnd += int64(len(line) + 1)
+		}
+	}
+	snapshot, err := fileStamp(path)
+	if err != nil {
+		return Version{}, err
+	}
+	journal, err := fileStamp(jpath)
+	if err != nil {
+		return Version{}, err
+	}
+	version = Version{Snapshot: snapshot, Journal: journal, ValidEnd: validEnd}
+	return version, nil
+}
+
+func decodeSnapshotFile(path string, decode func(io.Reader) error) error {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return decode(bytes.NewReader([]byte(`{}`)))
+	}
+	if err != nil {
+		return fmt.Errorf("read state snapshot %s: %w", path, err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("state file %s is not regular", path)
+	}
+	if err := decode(f); err != nil {
+		return fmt.Errorf("%w: read state snapshot %s: %w", ErrCorrupt, path, err)
+	}
+	return nil
+}
+
+func load(path string) (state []byte, result error) {
 	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
 	if errors.Is(err, os.ErrNotExist) { // папки ещё нет (ручной tick до первого запуска демона): состояние пустое
 		return []byte("{}"), nil
@@ -75,9 +182,193 @@ func Load(path string) (state []byte, result error) {
 	if err != nil {
 		return nil, err
 	}
-	remember(path, loadedState{root: root, validEnd: validEnd, snapshot: snapshotStamp, journal: journalStamp})
+	loaded := loadedState{root: root, validEnd: validEnd, snapshot: snapshotStamp, journal: journalStamp}
 	state = root.marshalJSON()
+	remember(path, loaded)
 	return state, nil
+}
+
+// SaveAtomic replaces a snapshot from a streaming writer. The replacement is atomic; an existing journal is
+// first compacted so a failure while writing the replacement leaves the last committed state readable.
+func SaveAtomic(path string, write func(io.Writer) error) (version Version, result error) {
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return Version{}, fmt.Errorf("open state lock: %w", err)
+	}
+	defer func() { result = errors.Join(result, lock.Close()) }()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return Version{}, fmt.Errorf("lock state: %w", err)
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+
+	snapshot, err := fileStamp(path)
+	if err != nil {
+		return Version{}, err
+	}
+	journalPath := path + ".journal"
+	journalStamp, err := fileStamp(journalPath)
+	if err != nil {
+		return Version{}, err
+	}
+	if !snapshot.Exists {
+		if err := os.Remove(journalPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return Version{}, fmt.Errorf("remove orphaned state journal: %w", err)
+		}
+	} else if journalStamp.Exists && journalStamp.Size > 0 {
+		current, validEnd, err := readTree(path)
+		if err != nil {
+			return Version{}, fmt.Errorf("read state before atomic save: %w", err)
+		}
+		journal, err := os.OpenFile(journalPath, os.O_RDWR, 0o600)
+		if err != nil {
+			return Version{}, fmt.Errorf("open state journal for compaction: %w", err)
+		}
+		compactErr := compactTree(path, journal, current, validEnd)
+		compactErr = errors.Join(compactErr, journal.Close())
+		if compactErr != nil {
+			return Version{}, compactErr
+		}
+	}
+	if err := record.WriteFileAtomicFunc(path, 0o600, write); err != nil {
+		return Version{}, err
+	}
+	updated, err := fileStamp(path)
+	if err != nil {
+		return Version{}, err
+	}
+	journal, err := fileStamp(journalPath)
+	if err != nil {
+		return Version{}, err
+	}
+	version = Version{Snapshot: updated, Journal: journal}
+	return version, nil
+}
+
+// SavePatchStream appends a patch and compacts the journal by atomically writing
+// the caller's current snapshot when the journal reaches its compaction limit.
+// The caller must include the appended patch in writeSnapshot's output.
+func SavePatchStream(path string, patchJSON []byte, expected Version, writeSnapshot func(io.Writer) error) (updated Version, result error) {
+	return savePatch(path, patchJSON, expected, writeSnapshot)
+}
+
+func savePatch(path string, patchJSON []byte, expected Version, writeSnapshot func(io.Writer) error) (updated Version, result error) {
+	var change patch
+	if !json.Valid(patchJSON) {
+		return Version{}, fmt.Errorf("decode state patch: invalid JSON")
+	}
+	validatePatch := func() error {
+		if err := json.Unmarshal(patchJSON, &change); err != nil {
+			return fmt.Errorf("decode state patch: %w", err)
+		}
+		if err := applyPatch(&jsonNode{raw: json.RawMessage(`{}`)}, change); err != nil {
+			return fmt.Errorf("invalid state patch: %w", err)
+		}
+		return nil
+	}
+	if err := validatePatch(); err != nil {
+		return Version{}, err
+	}
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return Version{}, fmt.Errorf("open state lock: %w", err)
+	}
+	defer func() { result = errors.Join(result, lock.Close()) }()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return Version{}, fmt.Errorf("lock state: %w", err)
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+
+	snapshot, err := fileStamp(path)
+	if err != nil {
+		return Version{}, err
+	}
+	journalPath := path + ".journal"
+	journalStamp, err := fileStamp(journalPath)
+	if err != nil {
+		return Version{}, err
+	}
+	validEnd := expected.ValidEnd
+	if !snapshot.Exists {
+		return Version{}, ErrStale
+	}
+	if snapshot != expected.Snapshot || journalStamp != expected.Journal {
+		return Version{}, ErrStale
+	}
+	journal, err := os.OpenFile(journalPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return Version{}, fmt.Errorf("open state journal: %w", err)
+	}
+	defer func() { result = errors.Join(result, journal.Close()) }()
+	info, err := journal.Stat()
+	if err != nil {
+		return Version{}, fmt.Errorf("stat state journal: %w", err)
+	}
+	if validEnd < info.Size() {
+		if err := journal.Truncate(validEnd); err != nil {
+			return Version{}, fmt.Errorf("repair state journal: %w", err)
+		}
+	}
+	info, err = journal.Stat()
+	if err != nil {
+		return Version{}, fmt.Errorf("stat state journal: %w", err)
+	}
+	nextSize := info.Size() + int64(len(patchJSON)) + 1
+	limit := AgentPatchLimit(snapshot.Size)
+	if nextSize > compactAt && nextSize > limit {
+		if _, err := journal.Seek(0, io.SeekEnd); err != nil {
+			return Version{}, fmt.Errorf("seek state journal: %w", err)
+		}
+		if _, err := journal.Write(append(patchJSON, '\n')); err != nil {
+			return Version{}, fmt.Errorf("append state patch before compaction: %w", err)
+		}
+		if err := journal.Sync(); err != nil {
+			return Version{}, fmt.Errorf("sync state journal before compaction: %w", err)
+		}
+		// The caller snapshot contains this patch. Keep it durable in the journal
+		// until the replacement snapshot is durable, so replay after a crash is safe.
+		if err := compactStream(path, journal, writeSnapshot); err != nil {
+			return Version{}, err
+		}
+	} else {
+		if _, err := journal.Seek(0, io.SeekEnd); err != nil {
+			return Version{}, fmt.Errorf("seek state journal: %w", err)
+		}
+		if _, err := journal.Write(append(patchJSON, '\n')); err != nil {
+			return Version{}, fmt.Errorf("append state patch: %w", err)
+		}
+	}
+	updatedSnapshot, err := fileStamp(path)
+	if err != nil {
+		return Version{}, err
+	}
+	updatedJournal, err := fileStamp(journalPath)
+	if err != nil {
+		return Version{}, err
+	}
+	end := updatedJournal.Size
+	if updatedJournal.Size == 0 {
+		end = 0
+	}
+	updated = Version{Snapshot: updatedSnapshot, Journal: updatedJournal, ValidEnd: end}
+	return updated, nil
+}
+
+func compactStream(path string, journal *os.File, writeSnapshot func(io.Writer) error) error {
+	if err := journal.Sync(); err != nil {
+		return fmt.Errorf("sync state journal: %w", err)
+	}
+	if err := record.WriteFileAtomicFunc(path, 0o600, writeSnapshot); err != nil {
+		return fmt.Errorf("compact state snapshot: %w", err)
+	}
+	for _, p := range []string{path, filepath.Dir(path)} {
+		if err := syncPath(p); err != nil {
+			return fmt.Errorf("sync compacted state: %w", err)
+		}
+	}
+	if err := journal.Truncate(0); err != nil {
+		return fmt.Errorf("truncate state journal: %w", err)
+	}
+	return nil
 }
 
 // Save appends the difference from the on-disk state, compacting the journal when it grows large.
@@ -92,6 +383,36 @@ func Save(path string, state []byte) (result error) {
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
 	return saveLocked(path, state)
+}
+
+// SnapshotUnchanged reports whether the snapshot and journal loaded by this process
+// are still current, while holding the state lock.
+func SnapshotUnchanged(path string, expected Version) (unchanged bool, result error) {
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return false, fmt.Errorf("open state lock: %w", err)
+	}
+	defer func() { result = errors.Join(result, lock.Close()) }()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return false, fmt.Errorf("lock state: %w", err)
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+
+	if !expected.Snapshot.Exists {
+		return false, nil
+	}
+	snapshot, err := fileStamp(path)
+	if err != nil {
+		return false, err
+	}
+	journal, err := fileStamp(path + ".journal")
+	if err != nil {
+		return false, err
+	}
+	if snapshot != expected.Snapshot || journal != expected.Journal {
+		return false, nil
+	}
+	return true, nil
 }
 
 // Reset removes a corrupt snapshot and journal while holding the same interprocess lock as Load and Save.
@@ -134,6 +455,19 @@ func saveLocked(path string, state []byte) (result error) {
 		return fmt.Errorf("read state before save: %w", err)
 	}
 	journalPath := path + ".journal"
+	// LoadState followed by an unchanged Save is common for state files that
+	// have no journal. Keep that path allocation-free and avoid creating an
+	// empty journal. A non-empty journal still goes through appendState so an
+	// appendState truncates an unfinished suffix and preserves complete record order.
+	if !current.opened && bytes.Equal(current.raw, state) {
+		journalStamp, err := fileStamp(journalPath)
+		if err != nil {
+			return fmt.Errorf("stat state journal: %w", err)
+		}
+		if !journalStamp.Exists || journalStamp.Size == 0 {
+			return nil
+		}
+	}
 	journal, err := os.OpenFile(journalPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return fmt.Errorf("open state journal: %w", err)
@@ -144,7 +478,7 @@ func saveLocked(path string, state []byte) (result error) {
 
 func loadedForSave(path string) (*jsonNode, int64, error) {
 	loaded, ok := takeRemembered(path)
-	if ok {
+	if ok && loaded.root != nil {
 		snapshot, err := fileStamp(path)
 		if err != nil {
 			return nil, 0, err
@@ -264,6 +598,27 @@ func compact(path string, journal *os.File, state []byte) error {
 	return nil
 }
 
+func compactTree(path string, journal *os.File, state *jsonNode, validEnd int64) error {
+	if err := journal.Sync(); err != nil {
+		return fmt.Errorf("sync state journal: %w", err)
+	}
+	if validEnd < 0 {
+		return fmt.Errorf("invalid state journal end: %d", validEnd)
+	}
+	if err := record.WriteFileAtomicFunc(path, 0o600, state.writeJSON); err != nil {
+		return fmt.Errorf("compact state snapshot: %w", err)
+	}
+	for _, p := range []string{path, filepath.Dir(path)} {
+		if err := syncPath(p); err != nil {
+			return fmt.Errorf("sync compacted state: %w", err)
+		}
+	}
+	if err := journal.Truncate(0); err != nil {
+		return fmt.Errorf("truncate state journal: %w", err)
+	}
+	return nil
+}
+
 func syncPath(path string) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -274,25 +629,25 @@ func syncPath(path string) error {
 
 // read returns the reconstructed JSON and the byte offset through the last complete valid record.
 func readTree(path string) (*jsonNode, int64, error) {
-	stateJSON, err := os.ReadFile(path)
+	stateJSON, err := readFileSized(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return &jsonNode{raw: json.RawMessage(`{}`)}, 0, nil
 	}
 	if err != nil {
 		return nil, 0, fmt.Errorf("read state snapshot %s: %w", path, err)
 	}
+	state := &jsonNode{raw: stateJSON}
 	if !json.Valid(stateJSON) {
 		return nil, 0, fmt.Errorf("%w: state snapshot %s: invalid JSON", ErrCorrupt, path)
 	}
 	jpath := path + ".journal"
-	b, err := os.ReadFile(jpath)
+	b, err := readFileSized(jpath)
 	if errors.Is(err, os.ErrNotExist) {
-		return &jsonNode{raw: stateJSON}, 0, nil
+		return state, 0, nil
 	}
 	if err != nil {
 		return nil, 0, fmt.Errorf("read state journal %s: %w", jpath, err)
 	}
-	state := &jsonNode{raw: stateJSON}
 	end := int64(0)
 	for len(b) > 0 {
 		i := bytes.IndexByte(b, '\n')
@@ -312,10 +667,54 @@ func readTree(path string) (*jsonNode, int64, error) {
 	return state, end, nil
 }
 
-type patch struct {
+func readFileSized(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("state file %s is not regular", path)
+	}
+	data := make([]byte, info.Size())
+	if _, err := io.ReadFull(f, data); err != nil {
+		return nil, err
+	}
+	var extra [1]byte
+	if n, err := f.Read(extra[:]); n != 0 {
+		return nil, fmt.Errorf("state file %s changed while reading", path)
+	} else if err != io.EOF {
+		return nil, err
+	}
+	return data, nil
+}
+
+type Patch struct {
 	Set    map[string]json.RawMessage `json:"set,omitempty"`
 	Delete []string                   `json:"delete,omitempty"`
-	Merge  map[string]patch           `json:"merge,omitempty"`
+	Merge  map[string]Patch           `json:"merge,omitempty"`
+}
+
+type patch = Patch
+
+// ApplyObjectPatch applies a statefile patch to one JSON object value.
+func ApplyObjectPatch(current, patchJSON []byte) ([]byte, error) {
+	var p Patch
+	if err := json.Unmarshal(patchJSON, &p); err != nil {
+		return nil, err
+	}
+	n := &jsonNode{raw: current}
+	if len(current) == 0 || bytes.Equal(current, []byte("null")) {
+		n.raw = json.RawMessage(`{}`)
+	}
+	if err := applyPatch(n, p); err != nil {
+		return nil, err
+	}
+	return n.marshalJSON(), nil
 }
 
 func makePatch(old *jsonNode, newJSON []byte) (patch, bool, error) {
@@ -497,6 +896,41 @@ func (n *jsonNode) appendJSON(out []byte) []byte {
 		}
 	}
 	return append(out, '}')
+}
+
+func (n *jsonNode) writeJSON(w io.Writer) error {
+	if !n.opened {
+		_, err := w.Write(n.raw)
+		return err
+	}
+	if _, err := io.WriteString(w, "{"); err != nil {
+		return err
+	}
+	first := true
+	for _, key := range slices.Sorted(maps.Keys(n.members)) {
+		if !first {
+			if _, err := io.WriteString(w, ","); err != nil {
+				return err
+			}
+		}
+		first = false
+		encodedKey := appendJSONString(nil, key)
+		if _, err := w.Write(encodedKey); err != nil {
+			return err
+		}
+		if _, err := io.WriteString(w, ":"); err != nil {
+			return err
+		}
+		if child := n.children[key]; child != nil {
+			if err := child.writeJSON(w); err != nil {
+				return err
+			}
+		} else if _, err := w.Write(n.members[key]); err != nil {
+			return err
+		}
+	}
+	_, err := io.WriteString(w, "}")
+	return err
 }
 
 func appendJSONString(dst []byte, s string) []byte {

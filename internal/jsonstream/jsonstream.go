@@ -23,8 +23,9 @@ func marshalWhole(s *Writer, v any) error {
 
 // Writer запоминает первую ошибку записи; следующие записи после неё не идут.
 type Writer struct {
-	w   io.Writer
-	err error
+	w       io.Writer
+	err     error
+	encoder *json.Encoder
 }
 
 // New — Writer поверх w.
@@ -35,6 +36,37 @@ func (s *Writer) Raw(b []byte) {
 	if s.err == nil {
 		_, s.err = s.w.Write(b)
 	}
+}
+
+// Value streams one JSON value through the encoder's pooled scratch buffer.
+// Encoder.Encode appends a newline, which valueWriter removes to preserve the
+// exact bytes produced by json.Marshal.
+func (s *Writer) Value(v any) error {
+	if s.err != nil {
+		return nil // write errors are reported by Err, as with Raw
+	}
+	if s.encoder == nil {
+		s.encoder = json.NewEncoder(valueWriter{s: s})
+	}
+	err := s.encoder.Encode(v)
+	if s.err != nil {
+		return nil // write errors are reported by Err, as with Raw
+	}
+	return err
+}
+
+type valueWriter struct{ s *Writer }
+
+func (w valueWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 || p[len(p)-1] != '\n' {
+		w.s.err = fmt.Errorf("JSON encoder omitted trailing newline")
+		return 0, w.s.err
+	}
+	w.s.Raw(p[:len(p)-1])
+	if w.s.err != nil {
+		return 0, w.s.err
+	}
+	return len(p), nil
 }
 
 // Err — первая ошибка записи.
@@ -48,14 +80,12 @@ func List[T any](s *Writer, list []T) error {
 	}
 	s.Raw([]byte("["))
 	for i := range list {
-		b, err := json.Marshal(&list[i])
-		if err != nil {
-			return fmt.Errorf("элемент %d: %w", i, err)
-		}
 		if i > 0 {
 			s.Raw([]byte(","))
 		}
-		s.Raw(b)
+		if err := s.Value(&list[i]); err != nil {
+			return fmt.Errorf("элемент %d: %w", i, err)
+		}
 		if s.err != nil {
 			return nil
 		}
@@ -72,21 +102,22 @@ func Map[V any](s *Writer, m map[string]V) error {
 	keys := slices.Sorted(maps.Keys(m))
 	s.Raw([]byte("{"))
 	for i, k := range keys {
-		kb, err := json.Marshal(k)
-		if err != nil {
-			return fmt.Errorf("ключ %q: %w", k, err)
-		}
-		v := m[k]
-		vb, err := json.Marshal(&v)
-		if err != nil {
-			return fmt.Errorf("значение %q: %w", k, err)
-		}
 		if i > 0 {
 			s.Raw([]byte(","))
 		}
-		s.Raw(kb)
+		if err := s.Value(k); err != nil {
+			return fmt.Errorf("ключ %q: %w", k, err)
+		}
+		if s.err != nil {
+			return nil
+		}
 		s.Raw([]byte(":"))
-		s.Raw(vb)
+		if s.err != nil {
+			return nil
+		}
+		if err := s.Value(m[k]); err != nil {
+			return fmt.Errorf("значение %q: %w", k, err)
+		}
 		if s.err != nil {
 			return nil
 		}
