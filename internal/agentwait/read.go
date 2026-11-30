@@ -63,6 +63,13 @@ var (
 	trueHashByte  = [...]byte{1}
 )
 
+const (
+	fileCapacityEstimateBytes = 160
+	fingerprintPrime          = uint64(1099511628211)
+	avalancheFirstShift       = 33
+	avalancheSecondShift      = 29
+)
+
 // List — транскрипты Claude в projects (<проект>/<сессия>.jsonl, <проект>/<сессия>/subagents/agent-<id>.jsonl) и
 // бойцов codex в workers (<задача>/codex/sessions/ГГГГ/ММ/ДД/rollout-*.jsonl). Key — ключ в состоянии.
 func List(projects, workers string) ([]Source, error) {
@@ -125,8 +132,6 @@ type File struct {
 	Cwd          string        `json:"cwd,omitempty"`
 	PendingBad   bool          `json:"pending_bad,omitempty"`
 	PendingError string        `json:"pending_error,omitempty"`
-	savedHash    [32]byte      `json:"-"`
-	saved        bool          `json:"-"`
 }
 
 type fileJSON struct {
@@ -188,7 +193,7 @@ func decodeFile(dec *json.Decoder, raw **fileJSON) (*File, error) {
 	}
 	**raw = fileJSON{}
 	if err := dec.Decode(raw); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("decode file: %w", err)
 	}
 	if *raw == nil {
 		return nil, nil
@@ -207,7 +212,7 @@ func decodeFile(dec *json.Decoder, raw **fileJSON) (*File, error) {
 func streamObject(dec *json.Decoder, each func(string) error) error {
 	t, err := dec.Token()
 	if err != nil {
-		return err
+		return fmt.Errorf("read object start: %w", err)
 	}
 	if d, ok := t.(json.Delim); !ok || d != '{' {
 		return fmt.Errorf("expected JSON object")
@@ -219,7 +224,7 @@ func streamObjectMembers(dec *json.Decoder, each func(string) error) error {
 	for dec.More() {
 		t, err := dec.Token()
 		if err != nil {
-			return err
+			return fmt.Errorf("read object key: %w", err)
 		}
 		key, ok := t.(string)
 		if !ok {
@@ -231,7 +236,7 @@ func streamObjectMembers(dec *json.Decoder, each func(string) error) error {
 	}
 	t, err := dec.Token()
 	if err != nil {
-		return err
+		return fmt.Errorf("read object end: %w", err)
 	}
 	if d, ok := t.(json.Delim); !ok || d != '}' {
 		return fmt.Errorf("expected end of JSON object")
@@ -356,9 +361,17 @@ func decodeFileBytes(data []byte) (*File, error) {
 func applyAgentJournal(record []byte, st *State, workers *workerCache) error {
 	var p statefile.Patch
 	if err := json.Unmarshal(record, &p); err != nil {
+		return fmt.Errorf("decode agent journal patch: %w", err)
+	}
+	applyAgentDeletes(p.Delete, st, workers)
+	if err := applyAgentSets(p.Set, st, workers); err != nil {
 		return err
 	}
-	for _, key := range p.Delete {
+	return applyAgentMerges(p.Merge, st, workers)
+}
+
+func applyAgentDeletes(keys []string, st *State, workers *workerCache) {
+	for _, key := range keys {
 		switch key {
 		case "started":
 			st.Started = false
@@ -378,37 +391,44 @@ func applyAgentJournal(record []byte, st *State, workers *workerCache) error {
 			}
 		}
 	}
-	for key, value := range p.Set {
+}
+
+func applyAgentSets(values map[string]json.RawMessage, st *State, workers *workerCache) error {
+	for key, value := range values {
 		switch key {
 		case "started":
 			if err := json.Unmarshal(value, &st.Started); err != nil {
-				return err
+				return fmt.Errorf("set started: %w", err)
 			}
 		case "files":
 			if err := json.Unmarshal(value, &st.Files); err != nil {
-				return err
+				return fmt.Errorf("set files: %w", err)
 			}
 		case "workers":
 			if workers != nil {
 				if err := json.Unmarshal(value, workers); err != nil {
-					return err
+					return fmt.Errorf("set workers: %w", err)
 				}
 			}
 		case "root_mod":
 			if workers != nil {
 				if err := json.Unmarshal(value, &workers.RootMod); err != nil {
-					return err
+					return fmt.Errorf("set worker root_mod: %w", err)
 				}
 			}
 		case "tasks":
 			if workers != nil {
 				if err := json.Unmarshal(value, &workers.Tasks); err != nil {
-					return err
+					return fmt.Errorf("set worker tasks: %w", err)
 				}
 			}
 		}
 	}
-	for key, child := range p.Merge {
+	return nil
+}
+
+func applyAgentMerges(merges map[string]statefile.Patch, st *State, workers *workerCache) error {
+	for key, child := range merges {
 		switch key {
 		case "files":
 			if err := applyTypedMap(&st.Files, child, func(raw json.RawMessage) (*File, error) {
@@ -418,28 +438,32 @@ func applyAgentJournal(record []byte, st *State, workers *workerCache) error {
 			}, func(old *File, patch statefile.Patch) (*File, error) {
 				b, err := json.Marshal(old)
 				if err != nil {
-					return nil, err
+					return nil, fmt.Errorf("encode file before merge: %w", err)
 				}
-				b, err = statefile.ApplyObjectPatch(b, marshalPatch(patch))
+				patchJSON, err := marshalPatch(patch)
 				if err != nil {
 					return nil, err
+				}
+				b, err = statefile.ApplyObjectPatch(b, patchJSON)
+				if err != nil {
+					return nil, fmt.Errorf("apply file patch: %w", err)
 				}
 				var f *File
 				err = json.Unmarshal(b, &f)
 				return f, err
 			}); err != nil {
-				return err
+				return fmt.Errorf("merge files: %w", err)
 			}
 		case "workers":
 			if workers != nil {
 				if err := applyWorkerPatch(workers, child); err != nil {
-					return err
+					return fmt.Errorf("merge workers: %w", err)
 				}
 			}
 		case "tasks":
 			if workers != nil {
 				if err := applyWorkerTasks(workers, child); err != nil {
-					return err
+					return fmt.Errorf("merge worker tasks: %w", err)
 				}
 			}
 		}
@@ -447,9 +471,12 @@ func applyAgentJournal(record []byte, st *State, workers *workerCache) error {
 	return nil
 }
 
-func marshalPatch(p statefile.Patch) []byte {
-	b, _ := json.Marshal(p)
-	return b
+func marshalPatch(p statefile.Patch) ([]byte, error) {
+	b, err := json.Marshal(p)
+	if err != nil {
+		return nil, fmt.Errorf("encode nested state patch: %w", err)
+	}
+	return b, nil
 }
 
 func applyTypedMap[T any](target *map[string]*T, p statefile.Patch, decode func(json.RawMessage) (*T, error), merge func(*T, statefile.Patch) (*T, error)) error {
@@ -493,7 +520,11 @@ func applyWorkerTasks(workers *workerCache, p statefile.Patch) error {
 		if err != nil {
 			return nil, err
 		}
-		b, err = statefile.ApplyObjectPatch(b, marshalPatch(child))
+		patchJSON, err := marshalPatch(child)
+		if err != nil {
+			return nil, err
+		}
+		b, err = statefile.ApplyObjectPatch(b, patchJSON)
 		if err != nil {
 			return nil, err
 		}
@@ -516,11 +547,11 @@ func applyWorkerPatch(workers *workerCache, p statefile.Patch) error {
 		switch key {
 		case "root_mod":
 			if err := json.Unmarshal(value, &workers.RootMod); err != nil {
-				return err
+				return fmt.Errorf("set worker root_mod: %w", err)
 			}
 		case "tasks":
 			if err := json.Unmarshal(value, &workers.Tasks); err != nil {
-				return err
+				return fmt.Errorf("set worker tasks: %w", err)
 			}
 		}
 	}
@@ -548,8 +579,8 @@ type State struct {
 }
 
 type savedFileKey struct {
-	key     string
-	nilFile bool
+	key  string
+	hash [sha256.Size]byte
 }
 
 // LoadState — состояние из файла; нет файла — пустое (первый проход).
@@ -563,7 +594,7 @@ func LoadState(path string) (*State, error) {
 		return nil, fmt.Errorf("размер смещений ожиданий %s: %w", path, statErr)
 	}
 	if statErr == nil && info.Size() > 0 {
-		if estimated := info.Size() / 160; estimated <= 100_000 {
+		if estimated := info.Size() / fileCapacityEstimateBytes; estimated <= 100_000 {
 			fileCapacity = int(estimated)
 		}
 	}
@@ -602,35 +633,14 @@ func (st *State) Save(path string) error {
 		}
 		st.workersDirty = false
 	}
+	return st.saveFiles(path)
+}
+
+func (st *State) saveFiles(path string) error {
 	if st.hasSavedFiles {
-		sets := make(map[string]json.RawMessage)
-		hasher := sha256.New()
-		var sumBuf [sha256.Size]byte
-		for key, file := range st.Files {
-			if file != nil {
-				hash, err := hashFile(hasher, file, sumBuf[:0])
-				if err != nil {
-					return fmt.Errorf("отпечаток смещения %q: %w", key, err)
-				}
-				if file.saved && savedFileKeyExists(st.savedFileKeys, key) && file.savedHash == hash {
-					continue
-				}
-				encoded, err := json.Marshal(file)
-				if err != nil {
-					return fmt.Errorf("кодирование смещения %q: %w", key, err)
-				}
-				sets[key] = encoded
-				continue
-			}
-			if _, wasNil := st.savedNilFiles[key]; !wasNil {
-				sets[key] = json.RawMessage("null")
-			}
-		}
-		deletes := make([]string, 0)
-		for _, old := range st.savedFileKeys {
-			if _, exists := st.Files[old.key]; !exists {
-				deletes = append(deletes, old.key)
-			}
+		sets, deletes, err := st.changedFiles()
+		if err != nil {
+			return err
 		}
 		if len(sets) == 0 && len(deletes) == 0 && st.Started == st.savedStarted {
 			unchanged, err := statefile.SnapshotUnchanged(path, st.savedVersion)
@@ -642,38 +652,87 @@ func (st *State) Save(path string) error {
 			}
 			st.hasSavedFiles = false
 		} else {
-			patch := map[string]any{}
-			if len(sets) != 0 || len(deletes) != 0 {
-				patch["merge"] = map[string]any{"files": map[string]any{"set": sets, "delete": deletes}}
-			}
-			if st.Started != st.savedStarted {
-				started, _ := json.Marshal(st.Started)
-				patch["set"] = map[string]json.RawMessage{"started": started}
-			}
-			encodedPatch, err := json.Marshal(patch)
+			saved, err := st.saveFilePatch(path, sets, deletes)
 			if err != nil {
-				return fmt.Errorf("кодирование изменений смещений: %w", err)
+				return fmt.Errorf("смещения ожиданий: %w", err)
 			}
-			updatedVersion, err := statefile.SavePatchStream(path, encodedPatch, st.savedVersion, func(dst io.Writer) error {
-				return writeStateSnapshot(dst, st)
-			})
-			if err != nil {
-				if errors.Is(err, statefile.ErrStale) {
-					st.hasSavedFiles = false
-				} else {
-					return fmt.Errorf("смещения ожиданий: %w", err)
-				}
-			} else {
-				if err := updateSavedFileHashes(st, sets, deletes, hasher); err != nil {
-					st.hasSavedFiles = false
-					return fmt.Errorf("отпечаток смещений ожиданий: %w", err)
-				}
-				st.savedStarted = st.Started
-				st.savedVersion = updatedVersion
+			if saved {
 				return nil
 			}
+			st.hasSavedFiles = false
 		}
 	}
+	return st.saveFileSnapshot(path)
+}
+
+func (st *State) changedFiles() (map[string]json.RawMessage, []string, error) {
+	sets := make(map[string]json.RawMessage)
+	hasher := sha256.New()
+	var sumBuf [sha256.Size]byte
+	for key, file := range st.Files {
+		if file == nil {
+			if _, wasNil := st.savedNilFiles[key]; !wasNil {
+				sets[key] = json.RawMessage("null")
+			}
+			continue
+		}
+		hash, err := hashFile(hasher, file, sumBuf[:0])
+		if err != nil {
+			return nil, nil, fmt.Errorf("отпечаток смещения %q: %w", key, err)
+		}
+		if saved, ok := savedFileHash(st.savedFileKeys, key); ok && saved == hash {
+			continue
+		}
+		encoded, err := json.Marshal(file)
+		if err != nil {
+			return nil, nil, fmt.Errorf("кодирование смещения %q: %w", key, err)
+		}
+		sets[key] = encoded
+	}
+	deletes := make([]string, 0)
+	for _, old := range st.savedFileKeys {
+		if _, exists := st.Files[old.key]; !exists {
+			deletes = append(deletes, old.key)
+		}
+	}
+	return sets, deletes, nil
+}
+
+func (st *State) saveFilePatch(path string, sets map[string]json.RawMessage, deletes []string) (bool, error) {
+	patch := map[string]any{}
+	if len(sets) != 0 || len(deletes) != 0 {
+		patch["merge"] = map[string]any{"files": map[string]any{"set": sets, "delete": deletes}}
+	}
+	if st.Started != st.savedStarted {
+		started, err := json.Marshal(st.Started)
+		if err != nil {
+			return false, fmt.Errorf("encode started state: %w", err)
+		}
+		patch["set"] = map[string]json.RawMessage{"started": started}
+	}
+	encodedPatch, err := json.Marshal(patch)
+	if err != nil {
+		return false, fmt.Errorf("кодирование изменений смещений: %w", err)
+	}
+	updatedVersion, err := statefile.SavePatchStream(path, encodedPatch, st.savedVersion, func(dst io.Writer) error {
+		return writeStateSnapshot(dst, st)
+	})
+	if err != nil {
+		if errors.Is(err, statefile.ErrStale) {
+			return false, nil
+		}
+		return false, err
+	}
+	if err := updateSavedFileHashes(st, sets, deletes, sha256.New()); err != nil {
+		st.hasSavedFiles = false
+		return false, fmt.Errorf("отпечаток смещений ожиданий: %w", err)
+	}
+	st.savedStarted = st.Started
+	st.savedVersion = updatedVersion
+	return true, nil
+}
+
+func (st *State) saveFileSnapshot(path string) error {
 	version, err := statefile.SaveAtomic(path, func(dst io.Writer) error { return writeStateSnapshot(dst, st) })
 	if err != nil {
 		return fmt.Errorf("смещения ожиданий: %w", err)
@@ -693,27 +752,30 @@ func (st *State) Save(path string) error {
 
 func writeStateSnapshot(dst io.Writer, st *State) error {
 	if _, err := io.WriteString(dst, `{"started":`); err != nil {
-		return err
+		return fmt.Errorf("write state snapshot start: %w", err)
 	}
 	started, err := json.Marshal(st.Started)
 	if err != nil {
-		return err
+		return fmt.Errorf("encode started state: %w", err)
 	}
 	if _, err := dst.Write(started); err != nil {
-		return err
+		return fmt.Errorf("write started state: %w", err)
 	}
 	if _, err := io.WriteString(dst, `,"files":`); err != nil {
-		return err
+		return fmt.Errorf("write files field: %w", err)
 	}
 	stream := jsonstream.New(dst)
 	if err := jsonstream.Map(stream, st.Files); err != nil {
-		return err
+		return fmt.Errorf("write files map: %w", err)
 	}
 	if err := stream.Err(); err != nil {
-		return err
+		return fmt.Errorf("write files map: %w", err)
 	}
 	_, err = io.WriteString(dst, `}`)
-	return err
+	if err != nil {
+		return fmt.Errorf("write state snapshot end: %w", err)
+	}
+	return nil
 }
 
 func rememberWorkerHashes(workers *workerCache) (map[string][32]byte, []string, int64, error) {
@@ -741,14 +803,14 @@ func (st *State) saveWorkerPatch(path string) error {
 	for key, task := range st.Workers.Tasks {
 		hash, err := hashWorkerTask(hasher, task, &sumBuf)
 		if err != nil {
-			return err
+			return fmt.Errorf("hash worker task %q: %w", key, err)
 		}
 		if old, ok := st.savedWorkers[key]; ok && old == hash {
 			continue
 		}
 		encoded, err := json.Marshal(task)
 		if err != nil {
-			return err
+			return fmt.Errorf("encode worker task %q: %w", key, err)
 		}
 		sets[key] = encoded
 		changedHashes[key] = hash
@@ -759,20 +821,9 @@ func (st *State) saveWorkerPatch(path string) error {
 			deletes = append(deletes, key)
 		}
 	}
-	if len(sets) == 0 && len(deletes) == 0 && st.savedRootMod == st.Workers.RootMod {
-		unchanged, err := statefile.SnapshotUnchanged(path, st.savedWorkerVersion)
-		if err != nil {
-			return err
-		}
-		if unchanged {
-			return nil
-		}
-		version, err := statefile.SaveAtomic(path, func(w io.Writer) error { return writeWorkerCache(w, &st.Workers) })
-		if err != nil {
-			return err
-		}
-		st.rememberChangedWorkerHashes(changedHashes, nil)
-		st.savedWorkerVersion = version
+	if done, err := st.saveWorkerIfUnchanged(path, sets, deletes, changedHashes); err != nil {
+		return err
+	} else if done {
 		return nil
 	}
 	if !st.savedWorkerVersion.Snapshot.Exists {
@@ -786,12 +837,15 @@ func (st *State) saveWorkerPatch(path string) error {
 	}
 	patch := map[string]any{"merge": map[string]any{"tasks": map[string]any{"set": sets, "delete": deletes}}}
 	if st.savedRootMod != st.Workers.RootMod {
-		b, _ := json.Marshal(st.Workers.RootMod)
+		b, err := json.Marshal(st.Workers.RootMod)
+		if err != nil {
+			return fmt.Errorf("encode worker root_mod: %w", err)
+		}
 		patch["set"] = map[string]json.RawMessage{"root_mod": b}
 	}
 	encoded, err := json.Marshal(patch)
 	if err != nil {
-		return err
+		return fmt.Errorf("encode worker patch: %w", err)
 	}
 	version, err := statefile.SavePatchStream(path, encoded, st.savedWorkerVersion, func(w io.Writer) error {
 		return writeWorkerCache(w, &st.Workers)
@@ -808,6 +862,26 @@ func (st *State) saveWorkerPatch(path string) error {
 	st.rememberChangedWorkerHashes(changedHashes, deletes)
 	st.savedWorkerVersion = version
 	return nil
+}
+
+func (st *State) saveWorkerIfUnchanged(path string, sets map[string]json.RawMessage, deletes []string, changedHashes map[string][32]byte) (bool, error) {
+	if len(sets) != 0 || len(deletes) != 0 || st.savedRootMod != st.Workers.RootMod {
+		return false, nil
+	}
+	unchanged, err := statefile.SnapshotUnchanged(path, st.savedWorkerVersion)
+	if err != nil {
+		return false, err
+	}
+	if unchanged {
+		return true, nil
+	}
+	version, err := statefile.SaveAtomic(path, func(w io.Writer) error { return writeWorkerCache(w, &st.Workers) })
+	if err != nil {
+		return false, err
+	}
+	st.rememberChangedWorkerHashes(changedHashes, nil)
+	st.savedWorkerVersion = version
+	return true, nil
 }
 
 func (st *State) rememberChangedWorkerHashes(changed map[string][32]byte, deleted []string) {
@@ -896,29 +970,32 @@ func hashWorkerTask(h hash.Hash, task *workerTask, sumBuf *[sha256.Size]byte) ([
 
 func writeWorkerCache(w io.Writer, workers *workerCache) error {
 	if _, err := io.WriteString(w, `{"root_mod":`); err != nil {
-		return err
+		return fmt.Errorf("write worker cache start: %w", err)
 	}
 	b, err := json.Marshal(workers.RootMod)
 	if err != nil {
-		return err
+		return fmt.Errorf("encode worker root_mod: %w", err)
 	}
 	if _, err = w.Write(b); err != nil {
-		return err
+		return fmt.Errorf("write worker root_mod: %w", err)
 	}
 	if len(workers.Tasks) != 0 {
 		if _, err = io.WriteString(w, `,"tasks":`); err != nil {
-			return err
+			return fmt.Errorf("write worker tasks field: %w", err)
 		}
 		s := jsonstream.New(w)
 		if err := jsonstream.Map(s, workers.Tasks); err != nil {
-			return err
+			return fmt.Errorf("write worker tasks map: %w", err)
 		}
 		if err := s.Err(); err != nil {
-			return err
+			return fmt.Errorf("write worker tasks map: %w", err)
 		}
 	}
 	_, err = io.WriteString(w, "}")
-	return err
+	if err != nil {
+		return fmt.Errorf("write worker cache end: %w", err)
+	}
+	return nil
 }
 
 func updateSavedFileHashes(st *State, sets map[string]json.RawMessage, deletes []string, hasher hash.Hash) error {
@@ -944,36 +1021,37 @@ func updateSavedFileHashes(st *State, sets map[string]json.RawMessage, deletes [
 				st.savedNilFiles = make(map[string]struct{})
 			}
 			st.savedNilFiles[key] = struct{}{}
-			st.savedFileKeys = setSavedFileKey(st.savedFileKeys, key, true)
+			st.savedFileKeys = setSavedFileKey(st.savedFileKeys, key, [sha256.Size]byte{})
 			continue
 		}
 		hash, err := hashFile(hasher, file, sumBuf[:0])
 		if err != nil {
 			return fmt.Errorf("marshal pending for file %q: %w", key, err)
 		}
-		file.savedHash = hash
-		file.saved = true
 		delete(st.savedNilFiles, key)
-		st.savedFileKeys = setSavedFileKey(st.savedFileKeys, key, false)
+		st.savedFileKeys = setSavedFileKey(st.savedFileKeys, key, hash)
 	}
 	return nil
 }
 
-func setSavedFileKey(keys []savedFileKey, key string, nilFile bool) []savedFileKey {
+func setSavedFileKey(keys []savedFileKey, key string, hash [sha256.Size]byte) []savedFileKey {
 	i := sort.Search(len(keys), func(i int) bool { return keys[i].key >= key })
 	if i < len(keys) && keys[i].key == key {
-		keys[i].nilFile = nilFile
+		keys[i].hash = hash
 		return keys
 	}
 	keys = append(keys, savedFileKey{})
 	copy(keys[i+1:], keys[i:])
-	keys[i] = savedFileKey{key: key, nilFile: nilFile}
+	keys[i] = savedFileKey{key: key, hash: hash}
 	return keys
 }
 
-func savedFileKeyExists(keys []savedFileKey, key string) bool {
+func savedFileHash(keys []savedFileKey, key string) ([sha256.Size]byte, bool) {
 	i := sort.Search(len(keys), func(i int) bool { return keys[i].key >= key })
-	return i < len(keys) && keys[i].key == key
+	if i == len(keys) || keys[i].key != key {
+		return [sha256.Size]byte{}, false
+	}
+	return keys[i].hash, true
 }
 
 func rememberFileHashes(files map[string]*File) ([]savedFileKey, map[string]struct{}, error) {
@@ -983,7 +1061,7 @@ func rememberFileHashes(files map[string]*File) ([]savedFileKey, map[string]stru
 	var sumBuf [sha256.Size]byte
 	for key, file := range files {
 		if file == nil {
-			keys = append(keys, savedFileKey{key: key, nilFile: true})
+			keys = append(keys, savedFileKey{key: key})
 			if nilFiles == nil {
 				nilFiles = make(map[string]struct{})
 			}
@@ -994,9 +1072,7 @@ func rememberFileHashes(files map[string]*File) ([]savedFileKey, map[string]stru
 		if err != nil {
 			return nil, nil, fmt.Errorf("marshal pending for file %q: %w", key, err)
 		}
-		file.savedHash = hash
-		file.saved = true
-		keys = append(keys, savedFileKey{key: key})
+		keys = append(keys, savedFileKey{key: key, hash: hash})
 	}
 	slices.SortFunc(keys, func(a, b savedFileKey) int { return strings.Compare(a.key, b.key) })
 	return keys, nilFiles, nil
@@ -1035,7 +1111,7 @@ func hashFile(h hash.Hash, file *File, sumBuf []byte) ([32]byte, error) {
 		_, _ = h.Write(trueHashByte[:])
 		pending, err := file.Pending.MarshalJSON()
 		if err != nil {
-			return [32]byte{}, err
+			return [32]byte{}, fmt.Errorf("marshal pending recognizer: %w", err)
 		}
 		w.writeBytes(pending)
 	}
@@ -1083,7 +1159,7 @@ func writeOpenAtHash(w *fileHashWriter, values map[int]int64) {
 }
 
 func hashSeenEntry(key string, value int64) (uint64, uint64) {
-	a, b := uint64(14695981039346656037), uint64(1099511628211^0x9e3779b97f4a7c15)
+	a, b := uint64(14695981039346656037), fingerprintPrime^uint64(0x9e3779b97f4a7c15)
 	a, b = hashFingerprintByte(a, b, 1)
 	a, b = hashFingerprintInt(a, b, uint64(len(key)))
 	for i := 0; i < len(key); i++ {
@@ -1094,7 +1170,7 @@ func hashSeenEntry(key string, value int64) (uint64, uint64) {
 }
 
 func hashOpenAtEntry(line int, value int64) (uint64, uint64) {
-	a, b := uint64(14695981039346656037), uint64(1099511628211^0x517cc1b727220a95)
+	a, b := uint64(14695981039346656037), fingerprintPrime^uint64(0x517cc1b727220a95)
 	a, b = hashFingerprintByte(a, b, 2)
 	a, b = hashFingerprintInt(a, b, uint64(int64(line)))
 	a, b = hashFingerprintInt(a, b, uint64(value))
@@ -1102,15 +1178,15 @@ func hashOpenAtEntry(line int, value int64) (uint64, uint64) {
 }
 
 func avalancheFingerprint(value, multiplier uint64) uint64 {
-	value ^= value >> 33
+	value ^= value >> avalancheFirstShift
 	value *= multiplier
-	value ^= value >> 29
+	value ^= value >> avalancheSecondShift
 	value *= 0x165667919e3779f9
 	return value ^ value>>32
 }
 
 func hashFingerprintByte(a, b uint64, value byte) (uint64, uint64) {
-	return (a ^ uint64(value)) * 1099511628211, (b ^ uint64(value)) * 14029467366897019727
+	return (a ^ uint64(value)) * fingerprintPrime, (b ^ uint64(value)) * 14029467366897019727
 }
 
 func hashFingerprintInt(a, b, value uint64) (uint64, uint64) {

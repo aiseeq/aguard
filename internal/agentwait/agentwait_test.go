@@ -115,8 +115,6 @@ func persistedFilesEqual(a, b map[string]*File) bool {
 		}
 		leftFields, rightFields := *left, *right
 		leftFields.Pending, rightFields.Pending = nil, nil
-		leftFields.saved, rightFields.saved = false, false
-		leftFields.savedHash, rightFields.savedHash = [32]byte{}, [32]byte{}
 		if !reflect.DeepEqual(leftFields, rightFields) {
 			return false
 		}

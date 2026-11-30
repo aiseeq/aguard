@@ -335,25 +335,7 @@ func (a *app) ioReport(ctx context.Context, path string, live bool, since, until
 					sum.JournalLagGaps = append(sum.JournalLagGaps, iowatch.JournalLagGap{From: gap[0], To: end, Why: "reader_restart_or_cursor"})
 				}
 			}
-			lastMinute := until.Add(-time.Nanosecond).Truncate(time.Minute)
-			minutes := int(lastMinute.Sub(since.Truncate(time.Minute))/time.Minute) + 1
-			seen := map[time.Time]bool{}
-			for _, at := range lag.Covered {
-				minute := at.Truncate(time.Minute)
-				if minute.Add(time.Minute).After(since) && minute.Before(until) {
-					seen[minute] = true
-				}
-			}
-			for _, span := range lag.Coverage {
-				for minute := span.From.Truncate(time.Minute); !minute.After(span.To); minute = minute.Add(time.Minute) {
-					if minute.Add(time.Minute).After(since) && minute.Before(until) {
-						seen[minute] = true
-					}
-				}
-			}
-			if minutes > 0 {
-				sum.JournalLagCoverage = float64(len(seen)) / float64(minutes)
-			}
+			sum.JournalLagCoverage = journalLagCoverage(lag, since, until)
 			for i := range lag.Events {
 				ev := &lag.Events[i]
 				if !ev.End.Before(since) && ev.Start.Before(until) {
@@ -381,6 +363,30 @@ func (a *app) ioReport(ctx context.Context, path string, live bool, since, until
 	}
 	fmt.Fprintf(a.out, "срезов интерфейса: %d, самый длинный S по wchan: %s\n", len(gui.Slices), guiwatch.LongestSleep(gui))
 	return nil
+}
+
+func journalLagCoverage(lag journalLagState, since, until time.Time) float64 {
+	lastMinute := until.Add(-time.Nanosecond).Truncate(time.Minute)
+	minutes := int(lastMinute.Sub(since.Truncate(time.Minute))/time.Minute) + 1
+	if minutes <= 0 {
+		return 0
+	}
+	seen := map[time.Time]bool{}
+	mark := func(at time.Time) {
+		minute := at.Truncate(time.Minute)
+		if minute.Add(time.Minute).After(since) && minute.Before(until) {
+			seen[minute] = true
+		}
+	}
+	for _, at := range lag.Covered {
+		mark(at)
+	}
+	for _, span := range lag.Coverage {
+		for minute := span.From.Truncate(time.Minute); !minute.After(span.To); minute = minute.Add(time.Minute) {
+			mark(minute)
+		}
+	}
+	return float64(len(seen)) / float64(minutes)
 }
 
 func journalLagCommitMax(ev journalLagEvent, series []iowatch.MachineSecond) *int64 {

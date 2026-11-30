@@ -146,7 +146,7 @@ func decodeSnapshotFile(path string, decode func(io.Reader) error) error {
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return err
+		return fmt.Errorf("stat state snapshot %s: %w", path, err)
 	}
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("state file %s is not regular", path)
@@ -191,22 +191,14 @@ func load(path string) (state []byte, result error) {
 // SaveAtomic replaces a snapshot from a streaming writer. The replacement is atomic; an existing journal is
 // first compacted so a failure while writing the replacement leaves the last committed state readable.
 func SaveAtomic(path string, write func(io.Writer) error) (version Version, result error) {
-	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return Version{}, fmt.Errorf("open state lock: %w", err)
-	}
-	defer func() { result = errors.Join(result, lock.Close()) }()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-		return Version{}, fmt.Errorf("lock state: %w", err)
-	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-
-	snapshot, err := fileStamp(path)
+	lock, err := openStateLock(path)
 	if err != nil {
 		return Version{}, err
 	}
-	journalPath := path + ".journal"
-	journalStamp, err := fileStamp(journalPath)
+	defer func() { result = errors.Join(result, lock.Close()) }()
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+
+	snapshot, journalPath, journalStamp, err := stateStamps(path)
 	if err != nil {
 		return Version{}, err
 	}
@@ -251,39 +243,42 @@ func SavePatchStream(path string, patchJSON []byte, expected Version, writeSnaps
 	return savePatch(path, patchJSON, expected, writeSnapshot)
 }
 
-func savePatch(path string, patchJSON []byte, expected Version, writeSnapshot func(io.Writer) error) (updated Version, result error) {
-	var change patch
-	if !json.Valid(patchJSON) {
-		return Version{}, fmt.Errorf("decode state patch: invalid JSON")
-	}
-	validatePatch := func() error {
-		if err := json.Unmarshal(patchJSON, &change); err != nil {
-			return fmt.Errorf("decode state patch: %w", err)
-		}
-		if err := applyPatch(&jsonNode{raw: json.RawMessage(`{}`)}, change); err != nil {
-			return fmt.Errorf("invalid state patch: %w", err)
-		}
-		return nil
-	}
-	if err := validatePatch(); err != nil {
-		return Version{}, err
-	}
+func openStateLock(path string) (*os.File, error) {
 	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return Version{}, fmt.Errorf("open state lock: %w", err)
+		return nil, fmt.Errorf("open state lock: %w", err)
 	}
-	defer func() { result = errors.Join(result, lock.Close()) }()
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-		return Version{}, fmt.Errorf("lock state: %w", err)
+		return nil, errors.Join(fmt.Errorf("lock state: %w", err), lock.Close())
 	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	return lock, nil
+}
 
+func stateStamps(path string) (stamp, string, stamp, error) {
 	snapshot, err := fileStamp(path)
+	if err != nil {
+		return stamp{}, "", stamp{}, fmt.Errorf("stat state snapshot: %w", err)
+	}
+	journalPath := path + ".journal"
+	journal, err := fileStamp(journalPath)
+	if err != nil {
+		return stamp{}, "", stamp{}, fmt.Errorf("stat state journal: %w", err)
+	}
+	return snapshot, journalPath, journal, nil
+}
+
+func savePatch(path string, patchJSON []byte, expected Version, writeSnapshot func(io.Writer) error) (updated Version, result error) {
+	if err := validateStatePatch(patchJSON); err != nil {
+		return Version{}, err
+	}
+	lock, err := openStateLock(path)
 	if err != nil {
 		return Version{}, err
 	}
-	journalPath := path + ".journal"
-	journalStamp, err := fileStamp(journalPath)
+	defer func() { result = errors.Join(result, lock.Close()) }()
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+
+	snapshot, journalPath, journalStamp, err := stateStamps(path)
 	if err != nil {
 		return Version{}, err
 	}
@@ -299,43 +294,8 @@ func savePatch(path string, patchJSON []byte, expected Version, writeSnapshot fu
 		return Version{}, fmt.Errorf("open state journal: %w", err)
 	}
 	defer func() { result = errors.Join(result, journal.Close()) }()
-	info, err := journal.Stat()
-	if err != nil {
-		return Version{}, fmt.Errorf("stat state journal: %w", err)
-	}
-	if validEnd < info.Size() {
-		if err := journal.Truncate(validEnd); err != nil {
-			return Version{}, fmt.Errorf("repair state journal: %w", err)
-		}
-	}
-	info, err = journal.Stat()
-	if err != nil {
-		return Version{}, fmt.Errorf("stat state journal: %w", err)
-	}
-	nextSize := info.Size() + int64(len(patchJSON)) + 1
-	limit := AgentPatchLimit(snapshot.Size)
-	if nextSize > compactAt && nextSize > limit {
-		if _, err := journal.Seek(0, io.SeekEnd); err != nil {
-			return Version{}, fmt.Errorf("seek state journal: %w", err)
-		}
-		if _, err := journal.Write(append(patchJSON, '\n')); err != nil {
-			return Version{}, fmt.Errorf("append state patch before compaction: %w", err)
-		}
-		if err := journal.Sync(); err != nil {
-			return Version{}, fmt.Errorf("sync state journal before compaction: %w", err)
-		}
-		// The caller snapshot contains this patch. Keep it durable in the journal
-		// until the replacement snapshot is durable, so replay after a crash is safe.
-		if err := compactStream(path, journal, writeSnapshot); err != nil {
-			return Version{}, err
-		}
-	} else {
-		if _, err := journal.Seek(0, io.SeekEnd); err != nil {
-			return Version{}, fmt.Errorf("seek state journal: %w", err)
-		}
-		if _, err := journal.Write(append(patchJSON, '\n')); err != nil {
-			return Version{}, fmt.Errorf("append state patch: %w", err)
-		}
+	if err := appendStatePatch(path, journal, snapshot.Size, validEnd, patchJSON, writeSnapshot); err != nil {
+		return Version{}, err
 	}
 	updatedSnapshot, err := fileStamp(path)
 	if err != nil {
@@ -351,6 +311,62 @@ func savePatch(path string, patchJSON []byte, expected Version, writeSnapshot fu
 	}
 	updated = Version{Snapshot: updatedSnapshot, Journal: updatedJournal, ValidEnd: end}
 	return updated, nil
+}
+
+func appendStatePatch(path string, journal *os.File, snapshotSize, validEnd int64, patchJSON []byte, writeSnapshot func(io.Writer) error) error {
+	info, err := journal.Stat()
+	if err != nil {
+		return fmt.Errorf("stat state journal: %w", err)
+	}
+	if validEnd < info.Size() {
+		if err := journal.Truncate(validEnd); err != nil {
+			return fmt.Errorf("repair state journal: %w", err)
+		}
+	}
+	info, err = journal.Stat()
+	if err != nil {
+		return fmt.Errorf("stat state journal: %w", err)
+	}
+	nextSize := info.Size() + int64(len(patchJSON)) + 1
+	limit := AgentPatchLimit(snapshotSize)
+	if nextSize > compactAt && nextSize > limit {
+		if _, err := journal.Seek(0, io.SeekEnd); err != nil {
+			return fmt.Errorf("seek state journal: %w", err)
+		}
+		if _, err := journal.Write(append(patchJSON, '\n')); err != nil {
+			return fmt.Errorf("append state patch before compaction: %w", err)
+		}
+		if err := journal.Sync(); err != nil {
+			return fmt.Errorf("sync state journal before compaction: %w", err)
+		}
+		// The caller snapshot contains this patch. Keep it durable in the journal
+		// until the replacement snapshot is durable, so replay after a crash is safe.
+		if err := compactStream(path, journal, writeSnapshot); err != nil {
+			return err
+		}
+	} else {
+		if _, err := journal.Seek(0, io.SeekEnd); err != nil {
+			return fmt.Errorf("seek state journal: %w", err)
+		}
+		if _, err := journal.Write(append(patchJSON, '\n')); err != nil {
+			return fmt.Errorf("append state patch: %w", err)
+		}
+	}
+	return nil
+}
+
+func validateStatePatch(patchJSON []byte) error {
+	if !json.Valid(patchJSON) {
+		return fmt.Errorf("decode state patch: invalid JSON")
+	}
+	var change patch
+	if err := json.Unmarshal(patchJSON, &change); err != nil {
+		return fmt.Errorf("decode state patch: %w", err)
+	}
+	if err := applyPatch(&jsonNode{raw: json.RawMessage(`{}`)}, change); err != nil {
+		return fmt.Errorf("invalid state patch: %w", err)
+	}
+	return nil
 }
 
 func compactStream(path string, journal *os.File, writeSnapshot func(io.Writer) error) error {
@@ -670,19 +686,19 @@ func readTree(path string) (*jsonNode, int64, error) {
 func readFileSized(path string) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open state file %s: %w", path, err)
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("stat state file %s: %w", path, err)
 	}
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("state file %s is not regular", path)
 	}
 	data := make([]byte, info.Size())
 	if _, err := io.ReadFull(f, data); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read state file %s: %w", path, err)
 	}
 	var extra [1]byte
 	if n, err := f.Read(extra[:]); n != 0 {
@@ -705,14 +721,14 @@ type patch = Patch
 func ApplyObjectPatch(current, patchJSON []byte) ([]byte, error) {
 	var p Patch
 	if err := json.Unmarshal(patchJSON, &p); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("decode object patch: %w", err)
 	}
 	n := &jsonNode{raw: current}
 	if len(current) == 0 || bytes.Equal(current, []byte("null")) {
 		n.raw = json.RawMessage(`{}`)
 	}
 	if err := applyPatch(n, p); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("apply object patch: %w", err)
 	}
 	return n.marshalJSON(), nil
 }
@@ -901,36 +917,42 @@ func (n *jsonNode) appendJSON(out []byte) []byte {
 func (n *jsonNode) writeJSON(w io.Writer) error {
 	if !n.opened {
 		_, err := w.Write(n.raw)
-		return err
+		if err != nil {
+			return fmt.Errorf("write raw JSON value: %w", err)
+		}
+		return nil
 	}
 	if _, err := io.WriteString(w, "{"); err != nil {
-		return err
+		return fmt.Errorf("write JSON object start: %w", err)
 	}
 	first := true
+	var encodedKey []byte
 	for _, key := range slices.Sorted(maps.Keys(n.members)) {
 		if !first {
 			if _, err := io.WriteString(w, ","); err != nil {
-				return err
+				return fmt.Errorf("write JSON member separator: %w", err)
 			}
 		}
 		first = false
-		encodedKey := appendJSONString(nil, key)
+		encodedKey = appendJSONString(encodedKey[:0], key)
 		if _, err := w.Write(encodedKey); err != nil {
-			return err
+			return fmt.Errorf("write JSON object key: %w", err)
 		}
 		if _, err := io.WriteString(w, ":"); err != nil {
-			return err
+			return fmt.Errorf("write JSON member separator: %w", err)
 		}
 		if child := n.children[key]; child != nil {
 			if err := child.writeJSON(w); err != nil {
 				return err
 			}
 		} else if _, err := w.Write(n.members[key]); err != nil {
-			return err
+			return fmt.Errorf("write JSON member %q: %w", key, err)
 		}
 	}
-	_, err := io.WriteString(w, "}")
-	return err
+	if _, err := io.WriteString(w, "}"); err != nil {
+		return fmt.Errorf("write JSON object end: %w", err)
+	}
+	return nil
 }
 
 func appendJSONString(dst []byte, s string) []byte {

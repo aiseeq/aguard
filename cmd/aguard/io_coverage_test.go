@@ -184,14 +184,29 @@ func TestIOLoopModeOffCoverage(t *testing.T) {
 		a.ioLoop(ctx, nil)
 	}()
 	acceptWaitSocket(t, socket)
-	ans, err := askIO(socket, iowatch.Request{Q: iowatch.QueryCases})
-	if err != nil {
-		t.Fatal(err)
+	deadline := time.Now().Add(2 * time.Second)
+	var ans iowatch.Answer
+	var err error
+	for {
+		ans, err = askIO(socket, iowatch.Request{Q: iowatch.QueryCases})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ans.Coverage != nil && slices.ContainsFunc(ans.Coverage.Spans, func(span iowatch.Span) bool {
+			return span.Mode == iowatch.ModeOff
+		}) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ответ cases не показал учёт mode=off: %+v", ans.Coverage)
+		}
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			t.Fatal("служба остановилась до учёта mode=off")
+		}
 	}
-	if ans.Coverage == nil {
-		t.Fatal("ответ cases без учёта покрытия")
-	}
-	time.Sleep(100 * time.Millisecond)
 	if _, err := os.Stat(journalStarted); !os.IsNotExist(err) {
 		t.Fatalf("journalctl started in mode=off: %v", err)
 	}
