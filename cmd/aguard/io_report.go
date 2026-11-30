@@ -282,21 +282,35 @@ func (a *app) ioLoadCases(cfg *iowatch.Config, path string, live, withCover bool
 //
 //nolint:cyclomatic-complexity // The report intentionally assembles all existing io metrics in one output path.
 func (a *app) ioReport(ctx context.Context, path string, live bool, since, until time.Time, minDur time.Duration, who string, asJSON bool) error {
+	started := time.Now()
+	trace := os.Getenv("AGUARD_IO_REPORT_TIMING") != ""
+	defer func() {
+		ioReportTiming(trace, "total", started, "")
+	}()
+	stage := time.Now()
 	cfg, err := a.ioConfig()
+	ioReportTiming(trace, "config", stage, "")
 	if err != nil {
 		return err
 	}
 	if minDur <= 0 {
 		minDur = cfg.CaseMin.D()
 	}
+	stage = time.Now()
 	got, err := a.ioLoadCases(&cfg, path, live, true, since)
+	ioReportTiming(trace, "cases", stage, fmt.Sprintf("count=%d source=%s", len(got.cases), got.source))
 	if err != nil {
 		return err
 	}
 	seriesKeep := max(cfg.SeriesKeep.D(), ioSeriesMinKeep)
 	seriesSince, seriesClipped := ioReportSeriesWindow(since, until, seriesKeep)
+	stage = time.Now()
 	series, seriesErr := a.ioReportSeries(&cfg, path, live, seriesSince)
+	ioReportTiming(trace, "series", stage, fmt.Sprintf("count=%d", len(series)))
+	stage = time.Now()
 	sudoStats := a.ioReportSudoStats(ctx, got.cases, since, until)
+	ioReportTiming(trace, "sudo", stage, fmt.Sprintf("loaded-cases=%d root-sessions=%d matched=%d", len(got.cases), sudoStats.sessions, sudoStats.matched))
+	stage = time.Now()
 	sum := iowatch.Summarize(iowatch.FilterCases(got.cases, who), since, until, minDur)
 	if seriesErr != nil {
 		sum.BtrfsUnavailable = oneLineError(seriesErr)
@@ -315,6 +329,8 @@ func (a *app) ioReport(ctx context.Context, path string, live bool, since, until
 	cover := iowatch.Cover(got.cover, got.source, since, until, time.Now().Add(-cfg.CasesKeep.D()))
 	sum.Coverage = &cover
 	sum.JournalLagEvents = []iowatch.JournalLagSummary{}
+	ioReportTiming(trace, "aggregate", stage, "")
+	stage = time.Now()
 	if raw, readErr := os.ReadFile(filepath.Join(a.dir("io"), "journal-lag.json")); readErr == nil {
 		var lag journalLagState
 		if err := json.Unmarshal(raw, &lag); err != nil {
@@ -347,22 +363,41 @@ func (a *app) ioReport(ctx context.Context, path string, live bool, since, until
 	} else if !errors.Is(readErr, os.ErrNotExist) {
 		return fmt.Errorf("прочитать состояние journal-lag: %w", readErr)
 	}
+	ioReportTiming(trace, "journal-lag", stage, "")
 	if asJSON {
+		stage = time.Now()
 		enc := json.NewEncoder(a.out)
 		enc.SetIndent("", "  ")
-		return enc.Encode(sum)
+		err := enc.Encode(sum)
+		ioReportTiming(trace, "write-json", stage, "")
+		return err
 	}
+	stage = time.Now()
 	writeIOReport(a.out, &sum)
 	fmt.Fprintf(a.out, "root session-c*: сопоставлено %d из %d случаев; найден хозяин-агент у %d\n", sudoStats.matched, sudoStats.sessions, sudoStats.agentOwners)
 	if sudoStats.journalErrorCases > 0 {
 		fmt.Fprintf(a.out, "не сопоставлено из-за ошибки журнала: %d (первая ошибка: %s)\n", sudoStats.journalErrorCases, sudoStats.firstJournalError)
 	}
+	ioReportTiming(trace, "write-text", stage, "")
+	stage = time.Now()
 	gui, guiErr := guiwatch.ReadReportWindow(a.dir("gui"), since, until)
+	ioReportTiming(trace, "gui", stage, fmt.Sprintf("slices=%d", len(gui.Slices)))
 	if guiErr != nil {
 		return fmt.Errorf("прочитать отчёт gui: %w", guiErr)
 	}
 	fmt.Fprintf(a.out, "срезов интерфейса: %d, самый длинный S по wchan: %s\n", len(gui.Slices), guiwatch.LongestSleep(gui))
 	return nil
+}
+
+func ioReportTiming(enabled bool, stage string, started time.Time, detail string) {
+	if !enabled {
+		return
+	}
+	if detail == "" {
+		fmt.Fprintf(os.Stderr, "aguard io report timing: %s=%s\n", stage, time.Since(started).Round(time.Millisecond))
+		return
+	}
+	fmt.Fprintf(os.Stderr, "aguard io report timing: %s=%s %s\n", stage, time.Since(started).Round(time.Millisecond), detail)
 }
 
 func journalLagCoverage(lag journalLagState, since, until time.Time) float64 {

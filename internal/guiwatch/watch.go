@@ -1854,7 +1854,7 @@ func (w *Watcher) load() (retErr error) {
 	if err := w.readSuppressed(); err != nil {
 		return err
 	}
-	items, err := readSlices(w.Dir, true)
+	items, err := readSlices(w.Dir, true, time.Time{})
 	if err != nil {
 		return err
 	}
@@ -1922,11 +1922,7 @@ func readSingleFileDocument(path string) (Document, bool, error) {
 	return doc, true, nil
 }
 
-func readSliceFiles(dir string) ([]Slice, error) {
-	return readSlices(dir, false)
-}
-
-func readSlices(dir string, metadataOnly bool) ([]Slice, error) {
+func readSlices(dir string, metadataOnly bool, since time.Time) ([]Slice, error) {
 	root := filepath.Join(dir, "slices")
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
@@ -1935,10 +1931,29 @@ func readSlices(dir string, metadataOnly bool) ([]Slice, error) {
 	if err != nil {
 		return nil, fmt.Errorf("прочитать каталог срезов: %w", err)
 	}
+	var cutoff time.Time
+	if !since.IsZero() {
+		// End is set when the atomic file is written, so both values come from
+		// the same wall clock at the same moment. Only a backward clock step
+		// over a day can hide a slice.
+		cutoff = since.Add(-24 * time.Hour)
+	}
 	items := make([]Slice, 0, len(entries))
 	for _, ent := range entries {
 		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
 			continue
+		}
+		if !cutoff.IsZero() {
+			info, err := ent.Info()
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("получить время %s: %w", filepath.Join(root, ent.Name()), err)
+			}
+			if info.ModTime().Before(cutoff) {
+				continue
+			}
 		}
 		path := filepath.Join(root, ent.Name())
 		b, err := os.ReadFile(path)
@@ -2606,7 +2621,7 @@ func readReport(dir string, since time.Time, until *time.Time) (Document, error)
 		}
 		d.Slices = append(d.Slices, whole.Slices...)
 	}
-	items, err := readSliceFiles(dir)
+	items, err := readSlices(dir, false, since)
 	if err != nil {
 		return Document{}, err
 	}

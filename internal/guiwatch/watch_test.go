@@ -911,6 +911,66 @@ func TestLoadMigratesLegacySlicesAndSuppressed(t *testing.T) {
 	}
 }
 
+func TestReportMtimeWindowFilter(t *testing.T) {
+	dir := t.TempDir()
+	since := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	writeSliceFile := func(id string, item Slice, mtime time.Time) {
+		t.Helper()
+		path := slicePath(dir, id)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(item)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	insideMargin := Slice{ID: "inside-margin", Target: "victim", Kind: "D", Start: since, End: since.Add(time.Minute)}
+	writeSliceFile(insideMargin.ID, insideMargin, since.Add(-23*time.Hour))
+	write(t, slicePath(dir, "old-broken"), "{")
+	if err := os.Chtimes(slicePath(dir, "old-broken"), since.Add(-25*time.Hour), since.Add(-25*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := ReadReport(dir, since)
+	if err != nil {
+		t.Fatalf("read report with old broken slice: %v", err)
+	}
+	if len(report.Slices) != 1 || report.Slices[0].ID != insideMargin.ID {
+		t.Fatalf("report slices = %#v, want only %q", report.Slices, insideMargin.ID)
+	}
+}
+
+func TestWatcherSliceMtimeIsNotBeforeEnd(t *testing.T) {
+	root, dir, _, _ := fixture(t)
+	stubJournalctl(t)
+	w := New(root, dir, Default(), nil)
+	defer w.closeAll()
+	s := &targetState{Target: Target{Name: "victim", PID: 4321, Start: 100}}
+	e := &episode{start: time.Now().Add(-time.Hour), end: time.Now().Add(-time.Second), kind: "D"}
+	if err := w.writeSlice(s, e); err != nil {
+		t.Fatalf("write slice: %v", err)
+	}
+	if len(w.document.Slices) != 1 {
+		t.Fatalf("written slices = %d, want 1", len(w.document.Slices))
+	}
+	path := slicePath(dir, w.document.Slices[0].ID)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat written slice: %v", err)
+	}
+	if info.ModTime().Before(w.document.Slices[0].End) {
+		t.Fatalf("slice mtime %s is before end %s", info.ModTime(), w.document.Slices[0].End)
+	}
+}
+
 func TestInterruptedLegacyMigrationIsIdempotentAndReportDeduplicates(t *testing.T) {
 	_, dir, _, at := fixture(t)
 	legacy := Document{Version: 1, Slices: []Slice{
