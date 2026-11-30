@@ -279,8 +279,6 @@ func (a *app) ioLoadCases(cfg *iowatch.Config, path string, live, withCover bool
 
 // ioReport — итог случаев [since, until), с who — только случаев, где он виновник (iowatch.FilterCases): live
 // запрашивает сводки из службы, без службы читает файл.
-//
-//nolint:cyclomatic-complexity // The report intentionally assembles all existing io metrics in one output path.
 func (a *app) ioReport(ctx context.Context, path string, live bool, since, until time.Time, minDur time.Duration, who string, asJSON bool) error {
 	started := time.Now()
 	trace := os.Getenv("AGUARD_IO_REPORT_TIMING") != ""
@@ -331,37 +329,8 @@ func (a *app) ioReport(ctx context.Context, path string, live bool, since, until
 	sum.JournalLagEvents = []iowatch.JournalLagSummary{}
 	ioReportTiming(trace, "aggregate", stage, "")
 	stage = time.Now()
-	if raw, readErr := os.ReadFile(filepath.Join(a.dir("io"), "journal-lag.json")); readErr == nil {
-		var lag journalLagState
-		if err := json.Unmarshal(raw, &lag); err != nil {
-			return fmt.Errorf("разобрать состояние journal-lag: %w", err)
-		} else {
-			for _, at := range lag.NegativeAt {
-				if !at.Before(since) && !at.After(until) {
-					sum.JournalLagNegative++
-				}
-			}
-			sum.JournalLagRestarts = lag.Restarts
-			for _, gap := range lag.Gaps {
-				end := gap[1]
-				if end.IsZero() {
-					end = until
-				}
-				if end.After(since) && gap[0].Before(until) {
-					sum.JournalLagGaps = append(sum.JournalLagGaps, iowatch.JournalLagGap{From: gap[0], To: end, Why: "reader_restart_or_cursor"})
-				}
-			}
-			sum.JournalLagCoverage = journalLagCoverage(lag, since, until)
-			for i := range lag.Events {
-				ev := &lag.Events[i]
-				if !ev.End.Before(since) && ev.Start.Before(until) {
-					commit := journalLagCommitMax(*ev, series)
-					sum.JournalLagEvents = append(sum.JournalLagEvents, iowatch.JournalLagSummary{Start: ev.Start, End: ev.End, MaxLagMS: ev.MaxLagMS, Lines: ev.Lines, Senders: ev.Senders, SingleSource: ev.SingleSource, BtrfsCommitMaxMS: commit, ClockJump: ev.ClockJump})
-				}
-			}
-		}
-	} else if !errors.Is(readErr, os.ErrNotExist) {
-		return fmt.Errorf("прочитать состояние journal-lag: %w", readErr)
+	if err := a.ioReportJournalLag(&sum, series, since, until); err != nil {
+		return err
 	}
 	ioReportTiming(trace, "journal-lag", stage, "")
 	if asJSON {
@@ -822,4 +791,43 @@ func ioReplay(file string, rec *iowatch.Recorder, found *[]iowatch.Case, warn fu
 		}
 		*found = append(*found, rec.Step(r.Step)...)
 	}, warn)
+}
+
+// ioReportJournalLag добавляет в сводку отчёта события и покрытие сторожа журнала из journal-lag.json; нет файла — сводка без них.
+func (a *app) ioReportJournalLag(sum *iowatch.Summary, series []iowatch.MachineSecond, since, until time.Time) error {
+	raw, err := os.ReadFile(filepath.Join(a.dir("io"), "journal-lag.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("прочитать состояние journal-lag: %w", err)
+	}
+	var lag journalLagState
+	if err := json.Unmarshal(raw, &lag); err != nil {
+		return fmt.Errorf("разобрать состояние journal-lag: %w", err)
+	}
+	for _, at := range lag.NegativeAt {
+		if !at.Before(since) && !at.After(until) {
+			sum.JournalLagNegative++
+		}
+	}
+	sum.JournalLagRestarts = lag.Restarts
+	for _, gap := range lag.Gaps {
+		end := gap[1]
+		if end.IsZero() {
+			end = until
+		}
+		if end.After(since) && gap[0].Before(until) {
+			sum.JournalLagGaps = append(sum.JournalLagGaps, iowatch.JournalLagGap{From: gap[0], To: end, Why: "reader_restart_or_cursor"})
+		}
+	}
+	sum.JournalLagCoverage = journalLagCoverage(lag, since, until)
+	for i := range lag.Events {
+		ev := &lag.Events[i]
+		if !ev.End.Before(since) && ev.Start.Before(until) {
+			commit := journalLagCommitMax(*ev, series)
+			sum.JournalLagEvents = append(sum.JournalLagEvents, iowatch.JournalLagSummary{Start: ev.Start, End: ev.End, MaxLagMS: ev.MaxLagMS, Lines: ev.Lines, Senders: ev.Senders, SingleSource: ev.SingleSource, BtrfsCommitMaxMS: commit, ClockJump: ev.ClockJump})
+		}
+	}
+	return nil
 }
