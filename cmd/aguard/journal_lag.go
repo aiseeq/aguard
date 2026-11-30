@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime/debug"
 	"slices"
 	"sort"
 	"strconv"
@@ -66,24 +65,43 @@ type journalLagState struct {
 	NegativeAt      []time.Time       `json:"negative_at,omitempty"`
 	Restarts        int64             `json:"restarts"`
 	Gaps            [][2]time.Time    `json:"gaps,omitempty"`
-	// Covered is the legacy per-minute representation; new writes use Coverage ranges.
-	Covered          []time.Time            `json:"covered,omitempty"`
-	Coverage         []journalCoverageRange `json:"coverage,omitempty"`
-	LastRealtime     time.Time              `json:"last_realtime"`
-	LastRead         time.Time              `json:"last_read"`
-	LastMono         int64                  `json:"last_mono,omitempty"`
-	LastBoot         string                 `json:"last_boot,omitempty"`
-	Jumps            []time.Time            `json:"jumps,omitempty"`
-	LineCursors      []journalCursor        `json:"line_cursors,omitempty"`
-	LastSave         time.Time              `json:"-"`
-	LastCoverageSave time.Time              `json:"-"`
-	Keep             time.Duration          `json:"-"`
-	Rows             uint64                 `json:"-"`
-	ClosedEvent      bool                   `json:"-"`
-	EventChanged     bool                   `json:"-"`
-	CoverageChanged  bool                   `json:"-"`
-	GapChanged       bool                   `json:"-"`
-	Replay           bool                   `json:"-"`
+	// Covered stores older per-minute entries; Coverage stores compressed ranges.
+	Covered      []time.Time            `json:"covered,omitempty"`
+	Coverage     []journalCoverageRange `json:"coverage,omitempty"`
+	LastRealtime time.Time              `json:"last_realtime"`
+	LastRead     time.Time              `json:"last_read"`
+	LastMono     int64                  `json:"last_mono,omitempty"`
+	LastBoot     string                 `json:"last_boot,omitempty"`
+	Jumps        []time.Time            `json:"jumps,omitempty"`
+	LineCursors  []journalCursor        `json:"line_cursors,omitempty"`
+	runtime      journalLagRuntime
+}
+
+type journalLagSkippedRows struct {
+	count    int
+	firstErr error
+}
+
+func (s *journalLagSkippedRows) add(err error) {
+	if err == nil {
+		return
+	}
+	s.count++
+	if s.firstErr == nil {
+		s.firstErr = err
+	}
+}
+
+type journalLagRuntime struct {
+	lastSave         time.Time
+	lastCoverageSave time.Time
+	keep             time.Duration
+	rows             uint64
+	closedEvent      bool
+	eventChanged     bool
+	coverageChanged  bool
+	gapChanged       bool
+	replay           bool
 	cursorIndex      map[string]struct{}
 }
 
@@ -116,6 +134,11 @@ const (
 var journalReaderStallTimeout = 60 * time.Second
 var journalRetryDelay = 10 * time.Second
 var journalStderrFactory = func() *cappedJournalBuffer { return &cappedJournalBuffer{} }
+var journalStopChild = stopJournalChildByDefault
+
+func stopJournalChildByDefault(pid int, grace time.Duration, fallback func() error) (proc.StopResult, error) {
+	return proc.StopChild(pid, grace, fallback)
+}
 
 func journalUsec(s string) (time.Time, error) {
 	n, e := strconv.ParseInt(s, 10, 64)
@@ -166,7 +189,7 @@ func applyJournalLagLine(s *journalLagState, r journalLagLine, readAt time.Time)
 		dm := time.Duration(mono-s.LastMono) * time.Microsecond
 		if absDuration(dr-dm) > time.Second {
 			s.Jumps = append(s.Jumps, recv)
-			if !s.Replay {
+			if !s.runtime.replay {
 				pruneJournalState(s, recv, stateKeep(s))
 			}
 			if len(s.Jumps) > journalMaxJumps {
@@ -201,21 +224,21 @@ func applyJournalLagLine(s *journalLagState, r journalLagLine, readAt time.Time)
 	}
 	minute := recv.Truncate(time.Minute)
 	addJournalCoverage(s, minute)
-	s.Rows++
-	if !s.Replay && s.Rows%256 == 0 {
+	s.runtime.rows++
+	if !s.runtime.replay && s.runtime.rows%256 == 0 {
 		pruneJournalState(s, recv, stateKeep(s))
 	}
 	lag := recv.Sub(source)
 	if lag < 0 {
 		s.Negative++
 		s.NegativeAt = append(s.NegativeAt, recv)
-		if !s.Replay {
+		if !s.runtime.replay {
 			pruneJournalState(s, recv, stateKeep(s))
 		}
 		if len(s.NegativeAt) > journalMaxNegativeAt+256 {
 			s.NegativeAt = slices.Clone(s.NegativeAt[len(s.NegativeAt)-journalMaxNegativeAt:])
 		}
-		if !s.Replay && s.Rows%256 == 0 {
+		if !s.runtime.replay && s.runtime.rows%256 == 0 {
 			pruneJournalState(s, recv, stateKeep(s))
 		}
 		return nil
@@ -236,20 +259,20 @@ func addJournalCoverage(s *journalLagState, minute time.Time) {
 		}
 		if minute.Equal(last.To.Add(time.Minute)) {
 			last.To = minute
-			s.CoverageChanged = true
+			s.runtime.coverageChanged = true
 			return
 		}
 	}
 	s.Coverage = append(s.Coverage, journalCoverageRange{From: minute, To: minute})
-	s.CoverageChanged = true
+	s.runtime.coverageChanged = true
 	if len(s.Coverage) > journalMaxCovered {
 		s.Coverage = slices.Clone(s.Coverage[len(s.Coverage)-journalMaxCovered:])
 	}
 }
 
 func stateKeep(s *journalLagState) time.Duration {
-	if s.Keep > 0 {
-		return s.Keep
+	if s.runtime.keep > 0 {
+		return s.runtime.keep
 	}
 	return iowatch.Default().CasesKeep.D()
 }
@@ -257,24 +280,24 @@ func stateKeep(s *journalLagState) time.Duration {
 func addDelayedJournalLine(s *journalLagState, r journalLagLine, source, recv time.Time, lag time.Duration) error {
 	line := journalLagEvent{Start: source, End: recv, MaxLagMS: lag.Milliseconds(), Lines: 1}
 	line.ClockJump = journalEventHasJump(*s, line)
-	if r.Cursor != "" && !s.Replay {
+	if r.Cursor != "" && !s.runtime.replay {
 		pruneJournalCursors(s, recv)
-		if s.cursorIndex == nil {
-			s.cursorIndex = make(map[string]struct{}, len(s.LineCursors))
+		if s.runtime.cursorIndex == nil {
+			s.runtime.cursorIndex = make(map[string]struct{}, len(s.LineCursors))
 			for _, c := range s.LineCursors {
-				s.cursorIndex[c.Cursor] = struct{}{}
+				s.runtime.cursorIndex[c.Cursor] = struct{}{}
 			}
 		}
-		if _, ok := s.cursorIndex[r.Cursor]; ok {
+		if _, ok := s.runtime.cursorIndex[r.Cursor]; ok {
 			return nil
 		}
 		s.LineCursors = append(s.LineCursors, journalCursor{Cursor: r.Cursor, At: recv})
-		s.cursorIndex[r.Cursor] = struct{}{}
-		if !s.Replay && len(s.LineCursors) > journalMaxLineCursors+256 {
+		s.runtime.cursorIndex[r.Cursor] = struct{}{}
+		if !s.runtime.replay && len(s.LineCursors) > journalMaxLineCursors+256 {
 			s.LineCursors = slices.Clone(s.LineCursors[len(s.LineCursors)-journalMaxLineCursors:])
-			s.cursorIndex = make(map[string]struct{}, len(s.LineCursors))
+			s.runtime.cursorIndex = make(map[string]struct{}, len(s.LineCursors))
 			for _, c := range s.LineCursors {
-				s.cursorIndex[c.Cursor] = struct{}{}
+				s.runtime.cursorIndex[c.Cursor] = struct{}{}
 			}
 		}
 	}
@@ -312,7 +335,7 @@ func addDelayedJournalLine(s *journalLagState, r journalLagLine, source, recv ti
 		s.Events = append(s.Events, *s.Open)
 		s.Open = &line
 	}
-	s.EventChanged = true
+	s.runtime.eventChanged = true
 	return nil
 }
 
@@ -381,9 +404,9 @@ func appendJournalClosed(s *journalLagState, e journalLagEvent) {
 		copy(s.Events[i+1:], s.Events[i:])
 		s.Events[i] = e
 	}
-	s.ClosedEvent = true
-	s.EventChanged = true
-	if !s.Replay && len(s.Events) > journalMaxEvents+256 {
+	s.runtime.closedEvent = true
+	s.runtime.eventChanged = true
+	if !s.runtime.replay && len(s.Events) > journalMaxEvents+256 {
 		s.Events = slices.Clone(s.Events[len(s.Events)-journalMaxEvents:])
 	}
 }
@@ -475,7 +498,7 @@ func pruneJournalCursors(s *journalLagState, now time.Time) {
 		kept = kept[len(kept)-journalMaxLineCursors:]
 	}
 	s.LineCursors = kept
-	s.cursorIndex = nil
+	s.runtime.cursorIndex = nil
 }
 func journalAtomicSave(path string, s journalLagState) error {
 	b, e := json.Marshal(s)
@@ -536,7 +559,18 @@ func journalLagArgs(from, to time.Time) []string {
 	return []string{"-o", "json", "--output-fields=__REALTIME_TIMESTAMP,_SOURCE_REALTIME_TIMESTAMP,__MONOTONIC_TIMESTAMP,_TRANSPORT,_PID,SYSLOG_IDENTIFIER,_BOOT_ID,__CURSOR", "--since", from.Format(time.RFC3339Nano), "--until", to.Format(time.RFC3339Nano)}
 }
 func readJournalLag(ctx context.Context, from, to time.Time) (journalLagState, error) {
-	s := journalLagState{Replay: true}
+	return readJournalLagWithWarning(ctx, from, to, nil)
+}
+
+func readJournalLagWithWarning(ctx context.Context, from, to time.Time, warnSkipped func(int)) (journalLagState, error) {
+	s := journalLagState{}
+	s.runtime.replay = true
+	skippedRows := 0
+	defer func() {
+		if skippedRows > 0 && warnSkipped != nil {
+			warnSkipped(skippedRows)
+		}
+	}()
 	for from.Before(to) {
 		until := from.Add(time.Hour)
 		if until.After(to) {
@@ -546,7 +580,9 @@ func readJournalLag(ctx context.Context, from, to time.Time) (journalLagState, e
 		if until.Before(to) {
 			queryUntil = until.Add(-time.Microsecond)
 		}
-		if err := readJournalLagRange(ctx, journalLagArgs(from, queryUntil), &s); err != nil {
+		skipped, err := readJournalLagRange(ctx, journalLagArgs(from, queryUntil), &s)
+		skippedRows += skipped
+		if err != nil {
 			return s, err
 		}
 		from = until
@@ -560,55 +596,55 @@ func readJournalLag(ctx context.Context, from, to time.Time) (journalLagState, e
 	return s, nil
 }
 
-func readJournalLagRange(ctx context.Context, args []string, s *journalLagState) error {
-	cmd := exec.CommandContext(ctx, "journalctl", args...)
+func readJournalLagRange(ctx context.Context, args []string, s *journalLagState) (int, error) {
+	childCtx, cancelChild := context.WithCancel(ctx)
+	cmd := exec.CommandContext(childCtx, "journalctl", args...)
 	cmd.Env = journalChildEnv()
 	cmd.WaitDelay = 2 * time.Second
 	stderr := journalStderrFactory()
 	cmd.Stderr = stderr
 	stdout, e := cmd.StdoutPipe()
 	if e != nil {
-		return e
+		cancelChild()
+		return 0, e
 	}
 	if e = cmd.Start(); e != nil {
-		return e
+		cancelChild()
+		return 0, e
 	}
-	waited := false
-	defer func() {
-		if !waited {
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
-			_ = cmd.Wait()
-		}
-	}()
 	scan := bufio.NewScanner(stdout)
 	scan.Buffer(make([]byte, 64*1024), 2*1024*1024)
+	skippedRows := 0
 	for scan.Scan() {
 		var r journalLagLine
-		if json.Unmarshal(scan.Bytes(), &r) != nil {
+		if err := json.Unmarshal(scan.Bytes(), &r); err != nil {
+			skippedRows++
 			continue
 		}
 		if err := applyJournalLagLine(s, r, time.Now()); err != nil {
-			_ = stdout.Close()
-			return fmt.Errorf("parse journal row: %w", err)
+			closeErr := stdout.Close()
+			stopErr := stopJournalProcess(cmd, cancelChild)
+			return skippedRows, errors.Join(fmt.Errorf("parse journal row: %w", err), closeErr, stopErr)
 		}
 	}
 	se := scan.Err()
-	we := cmd.Wait()
-	waited = true
+	var we error
 	if se != nil {
-		return se
+		we = stopJournalProcess(cmd, cancelChild)
+	} else {
+		we = cmd.Wait()
+		cancelChild()
+	}
+	if se != nil {
+		return skippedRows, errors.Join(se, we)
 	}
 	if we != nil {
-		return fmt.Errorf("journalctl: %w: %s", we, strings.TrimSpace(string(stderr.b)))
+		return skippedRows, fmt.Errorf("journalctl: %w: %s", we, strings.TrimSpace(string(stderr.b)))
 	}
-	return nil
+	return skippedRows, nil
 }
 
 func (a *app) ioJournalLag(ctx context.Context, args []string) error {
-	oldGCPercent := debug.SetGCPercent(50)
-	defer debug.SetGCPercent(oldGCPercent)
 	f := flag.NewFlagSet("io journal-lag", flag.ContinueOnError)
 	from := f.String("from", "", "начало RFC3339")
 	to := f.String("to", "", "конец RFC3339")
@@ -630,7 +666,9 @@ func (a *app) ioJournalLag(ctx context.Context, args []string) error {
 	if !end.After(start) {
 		return errors.New("-to должен быть позже -from")
 	}
-	s, e := readJournalLag(ctx, start, end)
+	s, e := readJournalLagWithWarning(ctx, start, end, func(count int) {
+		a.warn("io journal-lag", "пропущены строки журнала при разборе", "count", count)
+	})
 	if e != nil {
 		return e
 	}
@@ -642,6 +680,8 @@ func (a *app) ioJournalLag(ctx context.Context, args []string) error {
 		for i := range s.Events {
 			s.Events[i].BtrfsCommitMaxMS = journalLagCommitMax(s.Events[i], series)
 		}
+	} else if !errors.Is(seriesErr, os.ErrNotExist) {
+		a.warn("io journal-lag", "load io series", "err", seriesErr)
 	}
 	if *js {
 		enc := json.NewEncoder(a.out)
@@ -660,7 +700,6 @@ func (a *app) ioJournalLag(ctx context.Context, args []string) error {
 	return nil
 }
 
-//nolint:cyclomatic-complexity,long-function // Reader, retry, cursor, and gap updates form one lifecycle state machine.
 func (a *app) journalLagLoop(ctx context.Context, keepUpdates ...<-chan time.Duration) {
 	path := filepath.Join(a.dir("io"), "journal-lag.json")
 	var state journalLagState
@@ -671,17 +710,17 @@ func (a *app) journalLagLoop(ctx context.Context, keepUpdates ...<-chan time.Dur
 	} else if !errors.Is(err, os.ErrNotExist) {
 		a.warn("io journal-lag", "load", "err", err)
 	}
-	state.Keep = iowatch.Default().CasesKeep.D()
+	state.runtime.keep = iowatch.Default().CasesKeep.D()
 	if ch := journalKeepUpdate(keepUpdates); ch != nil {
 		select {
 		case keep := <-ch:
 			if keep > 0 {
-				state.Keep = keep
+				state.runtime.keep = keep
 			}
 		default:
 		}
 	}
-	pruneJournalState(&state, time.Now(), state.Keep)
+	pruneJournalState(&state, time.Now(), state.runtime.keep)
 	var fallbackSince string
 	boundary := time.Now()
 	if !state.CursorRealtime.IsZero() && time.Since(state.CursorRealtime) > 30*time.Minute {
@@ -690,7 +729,7 @@ func (a *app) journalLagLoop(ctx context.Context, keepUpdates ...<-chan time.Dur
 		closeLoadedJournalGaps(&state, boundary)
 		if !state.CursorRealtime.IsZero() {
 			state.Gaps = append(state.Gaps, [2]time.Time{state.CursorRealtime, boundary})
-			state.GapChanged = true
+			state.runtime.gapChanged = true
 		}
 		state.Cursor = ""
 		openJournalGap(&state, boundary)
@@ -710,7 +749,8 @@ func (a *app) journalLagLoop(ctx context.Context, keepUpdates ...<-chan time.Dur
 			args = append(args, "-n", "0")
 			openJournalGap(&state, time.Now())
 		}
-		cmd := exec.CommandContext(ctx, "journalctl", args...)
+		childCtx, cancelChild := context.WithCancel(ctx)
+		cmd := exec.CommandContext(childCtx, "journalctl", args...)
 		cmd.Env = journalChildEnv()
 		cmd.WaitDelay = 2 * time.Second
 		stderr := journalStderrFactory()
@@ -720,6 +760,8 @@ func (a *app) journalLagLoop(ctx context.Context, keepUpdates ...<-chan time.Dur
 			err = cmd.Start()
 		}
 		if err != nil {
+			cancelChild()
+			a.warn("io journal-lag", "start journalctl", "err", err)
 			state.Restarts++
 			openJournalGap(&state, state.LastRealtime)
 			saveJournalLag(a, path, &state)
@@ -729,88 +771,7 @@ func (a *app) journalLagLoop(ctx context.Context, keepUpdates ...<-chan time.Dur
 			continue
 		}
 		fallbackSince = ""
-		readerCtx, cancelReader := context.WithCancel(ctx)
-		lines := make(chan []byte, 32)
-		done := make(chan error, 1)
-		go func() {
-			sc := bufio.NewScanner(stdout)
-			sc.Buffer(make([]byte, 64*1024), 2*1024*1024)
-			for sc.Scan() {
-				b := append([]byte(nil), sc.Bytes()...)
-				select {
-				case lines <- b:
-				case <-readerCtx.Done():
-					done <- readerCtx.Err()
-					return
-				}
-			}
-			done <- sc.Err()
-		}()
-		last := time.Now()
-		running := true
-		readerDone := false
-		for running {
-			select {
-			case keep, ok := <-journalKeepUpdate(keepUpdates):
-				if ok && keep > 0 {
-					state.Keep = keep
-					pruneJournalState(&state, time.Now(), keep)
-				}
-			case <-ctx.Done():
-				running = false
-			case raw := <-lines:
-				var r journalLagLine
-				if json.Unmarshal(raw, &r) != nil {
-					continue
-				}
-				now := time.Now()
-				last = now
-				if err := a.recordJournalLagRow(path, &state, r, now); err != nil {
-					a.warn("io journal-lag", "row", "err", err)
-				}
-			case <-time.After(time.Second):
-				wasOpen := state.Open != nil
-				closeJournalEvents(&state, time.Now(), true)
-				if state.Open == nil && state.PendingCursor != "" {
-					state.Cursor = state.PendingCursor
-					state.CursorRealtime = state.PendingRealtime
-					state.PendingCursor = ""
-					state.PendingRealtime = time.Time{}
-				}
-				if wasOpen && state.Open == nil {
-					saveJournalLag(a, path, &state)
-				}
-				if time.Since(last) >= journalReaderStallTimeout {
-					running = false
-				}
-			case scanErr := <-done:
-				readerDone = true
-				if scanErr != nil && !errors.Is(scanErr, context.Canceled) {
-					a.warn("io journal-lag", "scan", "err", scanErr)
-				}
-				for len(lines) > 0 {
-					raw := <-lines
-					var r journalLagLine
-					if json.Unmarshal(raw, &r) == nil {
-						if err := a.recordJournalLagRow(path, &state, r, time.Now()); err != nil {
-							a.warn("io journal-lag", "row", "err", err)
-						}
-					}
-				}
-				running = false
-			}
-		}
-		cancelReader()
-		stopJournalChild(a, cmd)
-		if !readerDone {
-			<-done
-		}
-		if ctx.Err() != nil {
-			if state.Open != nil {
-				appendJournalClosed(&state, *state.Open)
-				state.Open = nil
-			}
-			saveJournalLag(a, path, &state)
+		if !a.consumeJournalLagChild(ctx, path, &state, cmd, stdout, cancelChild, keepUpdates) {
 			return
 		}
 		if strings.Contains(string(stderr.b), "Failed to seek to cursor") {
@@ -824,6 +785,104 @@ func (a *app) journalLagLoop(ctx context.Context, keepUpdates ...<-chan time.Dur
 			return
 		}
 	}
+}
+
+func (a *app) consumeJournalLagChild(ctx context.Context, path string, state *journalLagState, cmd *exec.Cmd, stdout io.ReadCloser, cancelChild context.CancelFunc, keepUpdates []<-chan time.Duration) bool {
+	readerCtx, cancelReader := context.WithCancel(ctx)
+	lines := make(chan []byte, 32)
+	done := make(chan error, 1)
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
+		for scanner.Scan() {
+			line := append([]byte(nil), scanner.Bytes()...)
+			select {
+			case lines <- line:
+			case <-readerCtx.Done():
+				done <- readerCtx.Err()
+				return
+			}
+		}
+		done <- scanner.Err()
+	}()
+	lastReadAt := time.Now()
+	readerRunning := true
+	readerDone := false
+	var skippedRows journalLagSkippedRows
+	for readerRunning {
+		select {
+		case keep, ok := <-journalKeepUpdate(keepUpdates):
+			if ok && keep > 0 {
+				state.runtime.keep = keep
+				pruneJournalState(state, time.Now(), keep)
+			}
+		case <-ctx.Done():
+			readerRunning = false
+		case raw := <-lines:
+			lastReadAt = time.Now()
+			skippedRows.add(a.recordJournalLagRawRow(path, state, raw, lastReadAt))
+		case <-time.After(time.Second):
+			a.closeIdleJournalEvent(path, state)
+			if time.Since(lastReadAt) >= journalReaderStallTimeout {
+				readerRunning = false
+			}
+		case scanErr := <-done:
+			readerDone = true
+			if scanErr != nil && !errors.Is(scanErr, context.Canceled) {
+				a.warn("io journal-lag", "scan", "err", scanErr)
+			}
+			drainJournalLagRows(a, path, state, lines, &skippedRows)
+			readerRunning = false
+		}
+	}
+	cancelReader()
+	stopJournalChild(a, cmd, cancelChild)
+	if skippedRows.count > 0 {
+		a.warn("io journal-lag", "пропущены строки журнала при разборе", "count", skippedRows.count, "err", skippedRows.firstErr)
+	}
+	if !readerDone {
+		<-done
+	}
+	if ctx.Err() == nil {
+		return true
+	}
+	if state.Open != nil {
+		appendJournalClosed(state, *state.Open)
+		state.Open = nil
+	}
+	saveJournalLag(a, path, state)
+	return false
+}
+
+func drainJournalLagRows(a *app, path string, state *journalLagState, lines <-chan []byte, skipped *journalLagSkippedRows) {
+	for len(lines) > 0 {
+		skipped.add(a.recordJournalLagRawRow(path, state, <-lines, time.Now()))
+	}
+}
+
+func (a *app) closeIdleJournalEvent(path string, state *journalLagState) {
+	wasOpen := state.Open != nil
+	closeJournalEvents(state, time.Now(), true)
+	if state.Open == nil && state.PendingCursor != "" {
+		state.Cursor = state.PendingCursor
+		state.CursorRealtime = state.PendingRealtime
+		state.PendingCursor = ""
+		state.PendingRealtime = time.Time{}
+	}
+	if wasOpen && state.Open == nil {
+		saveJournalLag(a, path, state)
+	}
+}
+
+func (a *app) recordJournalLagRawRow(path string, state *journalLagState, raw []byte, now time.Time) error {
+	var row journalLagLine
+	if err := json.Unmarshal(raw, &row); err != nil {
+		return fmt.Errorf("decode journalctl row: %w", err)
+	}
+	if err := a.recordJournalLagRow(path, state, row, now); err != nil {
+		a.warn("io journal-lag", "row", "err", err)
+	}
+	return nil
 }
 
 func (a *app) recordJournalLagRow(path string, state *journalLagState, r journalLagLine, now time.Time) error {
@@ -847,9 +906,9 @@ func (a *app) recordJournalLagRow(path string, state *journalLagState, r journal
 		state.PendingRealtime = time.Time{}
 	}
 	cursorChanged := state.Cursor != oldCursor
-	coverageDue := state.CoverageChanged && now.Sub(state.LastCoverageSave) >= journalCoverageSaveInterval
-	saveDue := state.ClosedEvent || state.EventChanged || state.GapChanged || coverageDue || (cursorChanged && now.Sub(state.LastSave) >= journalSaveInterval) || initialCheckpoint
-	if state.Open != nil && !initialCheckpoint && now.Sub(state.LastSave) < journalOpenEventSaveInterval {
+	coverageDue := state.runtime.coverageChanged && now.Sub(state.runtime.lastCoverageSave) >= journalCoverageSaveInterval
+	saveDue := state.runtime.closedEvent || state.runtime.eventChanged || state.runtime.gapChanged || coverageDue || (cursorChanged && now.Sub(state.runtime.lastSave) >= journalSaveInterval) || initialCheckpoint
+	if state.Open != nil && !initialCheckpoint && now.Sub(state.runtime.lastSave) < journalOpenEventSaveInterval {
 		saveDue = false
 	}
 	if saveDue {
@@ -860,10 +919,10 @@ func (a *app) recordJournalLagRow(path string, state *journalLagState, r journal
 		if err := save(path, *state); err != nil {
 			return fmt.Errorf("save journal-lag state: %w", err)
 		}
-		state.LastSave = now
-		state.LastCoverageSave = state.LastSave
-		state.ClosedEvent = false
-		state.EventChanged, state.GapChanged, state.CoverageChanged = false, false, false
+		state.runtime.lastSave = now
+		state.runtime.lastCoverageSave = state.runtime.lastSave
+		state.runtime.closedEvent = false
+		state.runtime.eventChanged, state.runtime.gapChanged, state.runtime.coverageChanged = false, false, false
 	}
 	return nil
 }
@@ -886,7 +945,7 @@ func closeLoadedJournalGaps(s *journalLagState, at time.Time) {
 				end = s.Gaps[i][0]
 			}
 			s.Gaps[i][1] = end
-			s.GapChanged = true
+			s.runtime.gapChanged = true
 		}
 	}
 }
@@ -899,7 +958,7 @@ func openJournalGap(s *journalLagState, at time.Time) {
 		return
 	}
 	s.Gaps = append(s.Gaps, [2]time.Time{at, time.Time{}})
-	s.GapChanged = true
+	s.runtime.gapChanged = true
 	pruneJournalState(s, at, stateKeep(s))
 }
 func closeJournalGap(s *journalLagState, at time.Time) {
@@ -908,7 +967,7 @@ func closeJournalGap(s *journalLagState, at time.Time) {
 			at = s.Gaps[n-1][0]
 		}
 		s.Gaps[n-1][1] = at
-		s.GapChanged = true
+		s.runtime.gapChanged = true
 	}
 }
 func journalChildEnv() []string {
@@ -926,31 +985,51 @@ func saveJournalLag(a *app, path string, s *journalLagState) {
 	if err := journalAtomicSave(path, *s); err != nil {
 		a.warn("io journal-lag", "save", "err", err)
 	} else {
-		s.LastSave = time.Now()
-		s.LastCoverageSave = s.LastSave
-		s.ClosedEvent = false
-		s.EventChanged, s.GapChanged, s.CoverageChanged = false, false, false
+		s.runtime.lastSave = time.Now()
+		s.runtime.lastCoverageSave = s.runtime.lastSave
+		s.runtime.closedEvent = false
+		s.runtime.eventChanged, s.runtime.gapChanged, s.runtime.coverageChanged = false, false, false
 	}
 }
-func stopJournalChild(a *app, cmd *exec.Cmd) {
+func stopJournalProcess(cmd *exec.Cmd, cancel context.CancelFunc) error {
+	if cancel != nil {
+		defer cancel()
+	}
 	if cmd.Process == nil {
-		return
+		return nil
 	}
 	if cmd.ProcessState != nil {
-		return
+		return nil
 	}
-	if _, err := proc.StopChild(cmd.Process.Pid, 0, func() error { return cmd.Process.Kill() }); err != nil {
-		a.warn("io journal-lag", "stop journalctl", "err", err)
-		_ = cmd.Process.Kill()
-	}
-	if cmd.ProcessState == nil {
-		if err := cmd.Wait(); err != nil {
-			var exit *exec.ExitError
-			if !errors.As(err, &exit) {
-				a.warn("io journal-lag", "wait journalctl", "err", err)
-				return
-			}
+	_, stopErr := journalStopChild(cmd.Process.Pid, 0, func() error {
+		if cancel != nil {
+			cancel()
 		}
+		return nil
+	})
+	if stopErr != nil && !journalProcessDone(stopErr) {
+		if cancel != nil {
+			cancel()
+		}
+	}
+	waitErr := cmd.Wait()
+	var exit *exec.ExitError
+	if errors.As(waitErr, &exit) {
+		waitErr = nil
+	}
+	if journalProcessDone(stopErr) {
+		stopErr = nil
+	}
+	return errors.Join(stopErr, waitErr)
+}
+
+func journalProcessDone(err error) bool {
+	return proc.Gone(err) || errors.Is(err, os.ErrProcessDone)
+}
+
+func stopJournalChild(a *app, cmd *exec.Cmd, cancel context.CancelFunc) {
+	if err := stopJournalProcess(cmd, cancel); err != nil {
+		a.warn("io journal-lag", "stop journalctl", "err", err)
 	}
 }
 func waitJournalRetry(ctx context.Context, d time.Duration) bool {
@@ -965,4 +1044,3 @@ func waitJournalRetry(ctx context.Context, d time.Duration) bool {
 }
 
 var _ io.Writer = (*cappedJournalBuffer)(nil)
-var _ = errors.Is

@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -16,6 +20,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/iowatch"
+	"github.com/aiseeq/akit/proc"
 )
 
 func lagRow(at time.Time, lag time.Duration, transport, ident, pid string) journalLagLine {
@@ -40,22 +45,6 @@ func stubJournalctl(t *testing.T, fixture []byte, tail string) {
 	}
 	bin := filepath.Join(dir, "journalctl")
 	script := "#!/bin/sh\ncat \"$JOURNAL_FIXTURE\"\n" + tail + "\n"
-	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-	t.Setenv("JOURNAL_FIXTURE", file)
-}
-
-func fakeJournalPauseAfterFirst(t *testing.T, fixture []byte, seconds int) {
-	t.Helper()
-	dir := t.TempDir()
-	file := filepath.Join(dir, "fixture")
-	if err := os.WriteFile(file, fixture, 0600); err != nil {
-		t.Fatal(err)
-	}
-	bin := filepath.Join(dir, "journalctl")
-	script := fmt.Sprintf("#!/bin/sh\nn=0; while IFS= read -r line; do echo \"$line\"; n=$((n+1)); if [ $n -eq 1 ]; then sleep %d; fi; done < \"$JOURNAL_FIXTURE\"\nexec sleep 30\n", seconds)
 	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -550,6 +539,215 @@ func TestJournalLagReplayParseErrorStopsChild(t *testing.T) {
 	}
 }
 
+func TestJournalLagMalformedReplayRowIsSkippedAndWarnedOnce(t *testing.T) {
+	at := time.Now().UTC().Truncate(time.Second)
+	row := lagRow(at, 10*time.Second, "journal", "svc", "1")
+	good := fixtureRow(t, row)
+	bad := []byte(`{"__REALTIME_TIMESTAMP":"` + row.Realtime + `","__MONOTONIC_TIMESTAMP":"200000000","_TRANSPORT":"journal","_PID":"1","SYSLOG_IDENTIFIER":["svc"],"_BOOT_ID":"boot"}` + "\n")
+	stubJournalctl(t, append(bad, good...), "exit 0")
+	a, out := testIOApp(t)
+	var logs bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logs, nil))
+	args := []string{"-from", at.Add(-time.Minute).Format(time.RFC3339), "-to", at.Add(time.Minute).Format(time.RFC3339), "-json"}
+	if err := a.ioJournalLag(context.Background(), args); err != nil {
+		t.Fatalf("io journal-lag: %v", err)
+	}
+	var events []publicJournalLagEvent
+	if err := json.Unmarshal(out.Bytes(), &events); err != nil {
+		t.Fatalf("decode report: %v: %s", err, out.String())
+	}
+	if len(events) != 1 || events[0].Lines != 1 {
+		t.Fatalf("report events=%+v, want one event from valid row", events)
+	}
+	if got := strings.Count(logs.String(), "пропущены строки журнала при разборе"); got != 1 || !strings.Contains(logs.String(), "count=1") {
+		t.Fatalf("warnings=%d log=%q, want one warning with count=1", got, logs.String())
+	}
+}
+
+func TestStopJournalProcessFallsBackWhenStopChildFails(t *testing.T) {
+	stubJournalctl(t, nil, "exec sleep 60")
+	a, _ := testIOApp(t)
+	var logs bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logs, nil))
+	childCtx, cancelChild := context.WithCancel(context.Background())
+	defer cancelChild()
+	cmd := exec.CommandContext(childCtx, "journalctl")
+	cmd.Env = journalChildEnv()
+	cmd.WaitDelay = 2 * time.Second
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	oldStopChild := journalStopChild
+	stopFailure := errors.New("simulated StopChild failure")
+	journalStopChild = func(int, time.Duration, func() error) (proc.StopResult, error) {
+		return proc.StopResult{}, stopFailure
+	}
+	t.Cleanup(func() { journalStopChild = oldStopChild })
+	done := make(chan struct{})
+	go func() { stopJournalChild(a, cmd, cancelChild); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stopJournalChild hung after StopChild failure")
+	}
+	if cmd.ProcessState == nil {
+		t.Fatalf("child not waited: ProcessState=%v", cmd.ProcessState)
+	}
+	if got := strings.Count(logs.String(), "stop journalctl"); got != 1 || !strings.Contains(logs.String(), stopFailure.Error()) {
+		t.Fatalf("stop warnings=%d log=%q, want one warning with StopChild failure", got, logs.String())
+	}
+}
+
+func TestStopJournalChildKillsWhenDescriptorsExhausted(t *testing.T) {
+	stubJournalctl(t, nil, "exec sleep 60")
+	a, _ := testIOApp(t)
+	var logs bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logs, nil))
+	childCtx, cancelChild := context.WithCancel(context.Background())
+	defer cancelChild()
+	cmd := exec.CommandContext(childCtx, "journalctl")
+	cmd.Env = journalChildEnv()
+	cmd.WaitDelay = 2 * time.Second
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	maxFD := 0
+	for _, entry := range entries {
+		if n, err := strconv.Atoi(entry.Name()); err == nil && n > maxFD {
+			maxFD = n
+		}
+	}
+	var old syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &old); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = syscall.Setrlimit(syscall.RLIMIT_NOFILE, &old) }()
+	lim := old
+	lim.Cur = uint64(maxFD + 1)
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &lim); err != nil {
+		t.Fatal(err)
+	}
+	var filler []*os.File
+	defer func() {
+		for _, file := range filler {
+			_ = file.Close()
+		}
+	}()
+	for {
+		file, err := os.Open("/dev/null")
+		if err != nil {
+			break
+		}
+		filler = append(filler, file)
+	}
+	if _, err := os.Open("/proc/self/stat"); err == nil {
+		t.Fatal("fd table not exhausted")
+	}
+	started := time.Now()
+	stopJournalChild(a, cmd, cancelChild)
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Fatalf("stopJournalChild took %s under EMFILE", elapsed)
+	}
+	if cmd.ProcessState == nil {
+		t.Fatal("child was not waited after cancellation")
+	}
+	if !strings.Contains(logs.String(), "stop journalctl") {
+		t.Fatalf("missing stop failure warning: %q", logs.String())
+	}
+}
+
+func TestStopJournalChildExitedDuringRequestNoWarning(t *testing.T) {
+	stubJournalctl(t, nil, "exec sleep 60")
+	a, _ := testIOApp(t)
+	var logs bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logs, nil))
+	childCtx, cancelChild := context.WithCancel(context.Background())
+	defer cancelChild()
+	cmd := exec.CommandContext(childCtx, "journalctl")
+	cmd.Env = journalChildEnv()
+	cmd.WaitDelay = 2 * time.Second
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	oldStopChild := journalStopChild
+	t.Cleanup(func() { journalStopChild = oldStopChild })
+	journalStopChild = func(_ int, _ time.Duration, request func() error) (proc.StopResult, error) {
+		if err := request(); err != nil {
+			return proc.StopResult{}, err
+		}
+		return proc.StopResult{}, os.ErrProcessDone
+	}
+	stopJournalChild(a, cmd, cancelChild)
+	if strings.Contains(logs.String(), "stop journalctl") {
+		t.Fatalf("false warning for child that exited during request: %s", logs.String())
+	}
+}
+
+func TestStopJournalChildWarnsOnceWithJoinedErrors(t *testing.T) {
+	stubJournalctl(t, nil, "exec sleep 60")
+	a, _ := testIOApp(t)
+	var logs bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logs, nil))
+	childCtx, cancelChild := context.WithCancel(context.Background())
+	defer cancelChild()
+	cmd := exec.CommandContext(childCtx, "journalctl")
+	cmd.Env = journalChildEnv()
+	cmd.WaitDelay = 2 * time.Second
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	stopFailure := errors.New("simulated StopChild failure")
+	fallbackFailure := errors.New("simulated fallback failure")
+	oldStopChild := journalStopChild
+	t.Cleanup(func() { journalStopChild = oldStopChild })
+	journalStopChild = func(_ int, _ time.Duration, request func() error) (proc.StopResult, error) {
+		_ = request()
+		return proc.StopResult{}, errors.Join(stopFailure, fallbackFailure)
+	}
+	stopJournalChild(a, cmd, cancelChild)
+	log := logs.String()
+	if got := strings.Count(log, "stop journalctl"); got != 1 {
+		t.Fatalf("stop warnings=%d, want one: %s", got, log)
+	}
+	if !strings.Contains(log, stopFailure.Error()) || !strings.Contains(log, fallbackFailure.Error()) {
+		t.Fatalf("warning does not contain both errors: %s", log)
+	}
+}
+
+func TestJournalLagLiveBadRowsOneWarning(t *testing.T) {
+	var fixture bytes.Buffer
+	for range 100 {
+		fixture.WriteString(`{"SYSLOG_IDENTIFIER":["a","b"]}` + "\n")
+	}
+	stubJournalctl(t, fixture.Bytes(), "exit 0")
+	a, _ := testIOApp(t)
+	var logs bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logs, nil))
+	parentCtx := context.Background()
+	childCtx, cancelChild := context.WithCancel(parentCtx)
+	defer cancelChild()
+	cmd := exec.CommandContext(childCtx, "journalctl")
+	cmd.Env = journalChildEnv()
+	cmd.WaitDelay = 2 * time.Second
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if !a.consumeJournalLagChild(parentCtx, filepath.Join(t.TempDir(), "state.json"), &journalLagState{}, cmd, stdout, cancelChild, nil) {
+		t.Fatal("consumeJournalLagChild unexpectedly stopped parent loop")
+	}
+	if got := strings.Count(logs.String(), "пропущены строки журнала при разборе"); got != 1 || !strings.Contains(logs.String(), "count=100") {
+		t.Fatalf("warnings=%d log=%q, want one warning with count=100", got, logs.String())
+	}
+}
+
 func TestJournalLagReplayMatchesLive(t *testing.T) {
 	a, _ := testIOApp(t)
 	at := time.Now().UTC().Add(2 * time.Second).Truncate(time.Second)
@@ -674,7 +872,8 @@ func TestJournalLagRestartLifecycle(t *testing.T) {
 }
 
 func TestJournalLagStateBounded100kRows(t *testing.T) {
-	s := journalLagState{Keep: 14 * 24 * time.Hour}
+	s := journalLagState{}
+	s.runtime.keep = 14 * 24 * time.Hour
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	for i := range 100_000 {
 		at := start.Add(time.Duration(i) * 18 * time.Second)
@@ -689,11 +888,11 @@ func TestJournalLagStateBounded100kRows(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	pruneJournalState(&s, start.Add(20*24*time.Hour), s.Keep)
+	pruneJournalState(&s, start.Add(20*24*time.Hour), s.runtime.keep)
 	if len(s.Events) > journalMaxEvents || len(s.LineCursors) > journalMaxLineCursors || len(s.Covered) > journalMaxCovered {
 		t.Fatalf("unbounded state: events=%d cursors=%d minutes=%d", len(s.Events), len(s.LineCursors), len(s.Covered))
 	}
-	cut := start.Add(20*24*time.Hour - s.Keep)
+	cut := start.Add(20*24*time.Hour - s.runtime.keep)
 	if len(s.NegativeAt) == 0 || s.NegativeAt[0].Before(cut) {
 		t.Fatalf("expired negative timestamps retained: first=%v cutoff=%v", s.NegativeAt, cut)
 	}
@@ -738,22 +937,22 @@ func TestJournalLagCursorWritesThrottled(t *testing.T) {
 	if err := a.recordJournalLagRow(path, &s, row, at); err != nil {
 		t.Fatal(err)
 	}
-	saved := s.LastSave
+	saved := s.runtime.lastSave
 	row = lagRow(at.Add(time.Second), 0, "journal", "svc", "1")
 	row.Cursor = "two"
 	if err := a.recordJournalLagRow(path, &s, row, at.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if !s.LastSave.Equal(saved) {
-		t.Fatalf("cursor row was persisted too soon: %s -> %s", saved, s.LastSave)
+	if !s.runtime.lastSave.Equal(saved) {
+		t.Fatalf("cursor row was persisted too soon: %s -> %s", saved, s.runtime.lastSave)
 	}
-	s.LastSave = time.Now().Add(-journalSaveInterval - time.Second)
+	s.runtime.lastSave = time.Now().Add(-journalSaveInterval - time.Second)
 	row = lagRow(at.Add(2*time.Second), 0, "journal", "svc", "1")
 	row.Cursor = "three"
 	if err := a.recordJournalLagRow(path, &s, row, at.Add(2*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if !s.LastSave.After(saved) {
+	if !s.runtime.lastSave.After(saved) {
 		t.Fatal("cursor was not persisted after throttle interval")
 	}
 }
@@ -764,18 +963,24 @@ func TestJournalLagCursorWindow30Minutes(t *testing.T) {
 	if len(longCursor) < 130 || len(longCursor) > 150 {
 		t.Fatalf("test cursor length=%d, want journald-sized (~140)", len(longCursor))
 	}
-	state := journalLagState{LineCursors: []journalCursor{
-		{Cursor: longCursor + "-old", At: now.Add(-31 * time.Minute)},
-		{Cursor: longCursor + "-edge", At: now.Add(-30 * time.Minute)},
-		{Cursor: longCursor + "-recent", At: now.Add(-29 * time.Minute)},
-	}}
+	state := journalLagState{}
+	ages := []time.Duration{31 * time.Minute, 30 * time.Minute, 29 * time.Minute}
+	for i, age := range ages {
+		recv := now.Add(-age)
+		row := lagRow(recv, time.Minute, "journal", "svc", "1")
+		row.Cursor = fmt.Sprintf("%s-%d", longCursor, i)
+		if err := addDelayedJournalLine(&state, row, recv.Add(-time.Minute), recv, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if len(state.LineCursors) != 3 {
 		t.Fatalf("pre-prune cursor count=%d, want 3", len(state.LineCursors))
 	}
-	for _, c := range state.LineCursors {
+	for i, c := range state.LineCursors {
 		age := now.Sub(c.At)
-		if age < 0 || age > 31*time.Minute {
-			t.Fatalf("pre-prune cursor age=%s", age)
+		wantCursor := fmt.Sprintf("%s-%d", longCursor, i)
+		if c.Cursor != wantCursor || age != ages[i] || len(c.Cursor) < 130 || len(c.Cursor) > 150 {
+			t.Fatalf("pre-prune cursor=%q age=%s, want cursor=%q age=%s", c.Cursor, age, wantCursor, ages[i])
 		}
 	}
 	pruneJournalCursors(&state, now)
@@ -789,9 +994,100 @@ func TestJournalLagCursorWindow30Minutes(t *testing.T) {
 	}
 }
 
+func TestJournalLagOpenEventSnapshotSurvivesRestart(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Second)
+	eventRows := make([]journalLagLine, 12)
+	for i := range eventRows {
+		recv := base.Add(time.Duration(i+1) * time.Second)
+		lag := 10 * time.Second
+		if i == 8 {
+			lag = 15 * time.Second
+		}
+		eventRows[i] = lagRow(recv, lag, "journal", "svc", "1")
+		eventRows[i].Cursor = fmt.Sprintf("event-row-%02d", i+1)
+		eventRows[i].Monotonic = strconv.FormatInt(200_000_000+recv.Sub(base).Microseconds(), 10)
+	}
+	closeRow := lagRow(base.Add(20*time.Second), 0, "stdout", "", "")
+	closeRow.Source = ""
+	closeRow.Cursor = "after-event"
+	closeRow.Monotonic = strconv.FormatInt(200_000_000+20_000_000, 10)
+	allRows := append(slices.Clone(eventRows), closeRow)
+	want := journalLagEvent{Start: base.Add(-9 * time.Second), End: base.Add(12 * time.Second), MaxLagMS: 15_000, Lines: len(eventRows), Senders: 1, SingleSource: true}
+	cutPoints := []int{5, 7, 10}
+	for _, cut := range cutPoints {
+		t.Run(fmt.Sprintf("kill-after-%d", cut), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "state.json")
+			state := journalLagState{Cursor: "before-event", CursorRealtime: base}
+			state.runtime.lastSave = base
+			var savedAt []time.Time
+			a := &app{journalLagSave: func(path string, snapshot journalLagState) error {
+				if err := journalAtomicSave(path, snapshot); err != nil {
+					return err
+				}
+				if snapshot.Open != nil {
+					savedAt = append(savedAt, snapshot.Open.End)
+				}
+				return nil
+			}}
+			for i := range cut {
+				if err := a.recordJournalLagRow(path, &state, eventRows[i], base.Add(time.Duration(i+1)*time.Second)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var disk journalLagState
+			b, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("open event snapshot was not saved before kill: %v", err)
+			}
+			if err := json.Unmarshal(b, &disk); err != nil {
+				t.Fatal(err)
+			}
+			if disk.Open == nil {
+				t.Fatal("disk snapshot has no open event at kill point")
+			}
+			if len(savedAt) == 0 || savedAt[0].Sub(base) < journalOpenEventSaveInterval || savedAt[0].Sub(base.Add(time.Second)) > journalOpenEventSaveInterval {
+				t.Fatalf("first open snapshot missed save threshold: timestamps=%v observed-start=%s", savedAt, base.Add(time.Second))
+			}
+			if disk.Cursor != "before-event" {
+				t.Fatalf("open event snapshot cursor=%q, want cursor before event", disk.Cursor)
+			}
+
+			// Simulate startup by loading disk and replaying from its committed cursor.
+			resumed := journalLagState{}
+			if err := json.Unmarshal(b, &resumed); err != nil {
+				t.Fatal(err)
+			}
+			cursorIndex := -1
+			for i, row := range allRows {
+				if row.Cursor == resumed.Cursor {
+					cursorIndex = i
+					break
+				}
+			}
+			for _, row := range allRows[cursorIndex+1:] {
+				recv, err := journalUsec(row.Realtime)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := a.recordJournalLagRow(path, &resumed, row, recv); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if len(resumed.Events) != 1 || resumed.Open != nil {
+				t.Fatalf("replayed event count=%d open=%+v", len(resumed.Events), resumed.Open)
+			}
+			got := resumed.Events[0]
+			if !got.Start.Equal(want.Start) || !got.End.Equal(want.End) || got.MaxLagMS != want.MaxLagMS || got.Lines != want.Lines {
+				t.Fatalf("replayed event=%+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
 func TestJournalLagBurstWrites(t *testing.T) {
 	base := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
-	state := journalLagState{Keep: 14 * 24 * time.Hour}
+	state := journalLagState{}
+	state.runtime.keep = 14 * 24 * time.Hour
 	const rowsPerDay = 197_659
 	cursorFor := func(k int) string {
 		return fmt.Sprintf("s=c7c91d8d0da44886ae8f4fdb43aea485;i=%x;b=8ef9c8e2da3a41059157d0979b13ae65;m=166a0f78090;t=6616649674eea;x=c3485e3837132090", k)
@@ -815,9 +1111,9 @@ func TestJournalLagBurstWrites(t *testing.T) {
 		}
 	}
 	start := base.Add(14*24*time.Hour + time.Hour)
-	state.LastSave, state.LastCoverageSave = start, start
-	state.ClosedEvent = false
-	state.EventChanged, state.CoverageChanged, state.GapChanged = false, false, false
+	state.runtime.lastSave, state.runtime.lastCoverageSave = start, start
+	state.runtime.closedEvent = false
+	state.runtime.eventChanged, state.runtime.coverageChanged, state.runtime.gapChanged = false, false, false
 	var saves, bytes int64
 	a := &app{journalLagSave: func(path string, snapshot journalLagState) error {
 		encoded, err := json.Marshal(snapshot)
@@ -1115,7 +1411,8 @@ func TestJournalLagSilenceCloseUsesReadCatchup(t *testing.T) {
 }
 
 func TestJournalLagStdoutClockJumpStateBounded(t *testing.T) {
-	s := journalLagState{Keep: time.Hour}
+	s := journalLagState{}
+	s.runtime.keep = time.Hour
 	base := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
 	for i := range 10_000 {
 		at := base.Add(time.Duration(i) * time.Second)
@@ -1164,7 +1461,8 @@ func TestJournalLagOpenMergeAtTwoSeconds(t *testing.T) {
 }
 
 func TestJournalLagReplayIgnoresLiveRetentionLimits(t *testing.T) {
-	s := journalLagState{Replay: true, Keep: time.Second}
+	s := journalLagState{}
+	s.runtime.replay, s.runtime.keep = true, time.Second
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	for i := range journalMaxEvents + 5 {
 		recv := base.Add(time.Duration(i) * 10 * time.Second)
@@ -1285,7 +1583,8 @@ func TestJournalLagRestartGapSpansCursorToFirstRow(t *testing.T) {
 
 func TestJournalLagSourceLessJumpPrunesAllTimedHistories(t *testing.T) {
 	base := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
-	s := journalLagState{Keep: time.Hour, NegativeAt: make([]time.Time, journalMaxNegativeAt+1)}
+	s := journalLagState{NegativeAt: make([]time.Time, journalMaxNegativeAt+1)}
+	s.runtime.keep = time.Hour
 	for i := range s.NegativeAt {
 		s.NegativeAt[i] = base
 	}
@@ -1352,11 +1651,29 @@ func TestJournalLagBootGraceBoundary(t *testing.T) {
 func TestJournalLagSteadyStateSize(t *testing.T) {
 	base := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
 	keep := 14 * 24 * time.Hour
-	s := journalLagState{Keep: keep, LastSave: base, LastCoverageSave: base}
-	lastSave, lastCoverage := base, base
+	state := journalLagState{}
+	state.runtime.keep, state.runtime.lastSave, state.runtime.lastCoverageSave = keep, base, base
+	path := filepath.Join(t.TempDir(), "state.json")
 	var day14Bytes int64
 	var day14Saves int
+	a := &app{journalLagSave: func(path string, snapshot journalLagState) error {
+		encoded, err := json.Marshal(snapshot)
+		if err != nil {
+			return err
+		}
+		if err := journalAtomicSave(path, snapshot); err != nil {
+			return err
+		}
+		if !snapshot.LastRead.Before(base.Add(13 * 24 * time.Hour)) {
+			day14Bytes += int64(len(encoded))
+			day14Saves++
+		}
+		return nil
+	}}
 	const rowsPerDay = 197_659
+	cursorFor := func(k int) string {
+		return fmt.Sprintf("s=c7c91d8d0da44886ae8f4fdb43aea485;i=%016x;b=8ef9c8e2da3a41059157d0979b13ae65;m=166a0f78090;t=6616649674eea;x=c3485e3837132090", k)
+	}
 	for day := range 14 {
 		for i := range rowsPerDay {
 			recv := base.Add(time.Duration(day)*24*time.Hour + time.Duration(i)*(24*time.Hour/rowsPerDay))
@@ -1366,48 +1683,25 @@ func TestJournalLagSteadyStateSize(t *testing.T) {
 			}
 			r := lagRow(recv, lag, "journal", "svc", "1")
 			r.Monotonic = strconv.FormatInt(200_000_000+recv.Sub(base).Microseconds(), 10)
-			r.Cursor = fmt.Sprintf("cursor-%d-%d", day, i)
-			oldCursor := s.Cursor
-			initial := oldCursor == ""
-			if err := applyJournalLagLine(&s, r, recv); err != nil {
+			r.Cursor = cursorFor(day*rowsPerDay + i)
+			if err := a.recordJournalLagRow(path, &state, r, recv); err != nil {
 				t.Fatal(err)
-			}
-			s.PendingCursor, s.PendingRealtime = r.Cursor, recv
-			closeJournalEvents(&s, recv, true)
-			if s.Open == nil || initial {
-				s.Cursor, s.CursorRealtime = s.PendingCursor, s.PendingRealtime
-				s.PendingCursor, s.PendingRealtime = "", time.Time{}
-			}
-			cursorChanged := s.Cursor != oldCursor
-			coverageDue := s.CoverageChanged && recv.Sub(lastCoverage) >= journalCoverageSaveInterval
-			cursorDue := cursorChanged && recv.Sub(lastSave) >= journalSaveInterval
-			if s.ClosedEvent || s.EventChanged || s.GapChanged || coverageDue || cursorDue || initial {
-				sz := mustJSONSize(t, s)
-				if day == 13 {
-					day14Bytes += int64(sz)
-					day14Saves++
-				}
-				lastSave, lastCoverage = recv, recv
-				s.LastSave, s.LastCoverageSave = recv, recv
-				s.ClosedEvent = false
-				s.EventChanged, s.GapChanged, s.CoverageChanged = false, false, false
 			}
 		}
 	}
-	pruneJournalState(&s, base.Add(14*24*time.Hour), keep)
-	if len(s.Coverage) > 1 || len(s.Covered) != 0 {
-		t.Fatalf("coverage was not range-compressed: ranges=%d legacy=%d", len(s.Coverage), len(s.Covered))
+	if len(state.Coverage) > 1 || len(state.Covered) != 0 {
+		t.Fatalf("coverage was not range-compressed: ranges=%d legacy=%d", len(state.Coverage), len(state.Covered))
 	}
 	if day14Bytes > 50<<20 {
 		t.Fatalf("day-14 snapshot writes=%d bytes, exceeds 50 MiB", day14Bytes)
 	}
-	if len(s.Events) > journalMaxEvents || len(s.LineCursors) > journalMaxLineCursors {
-		t.Fatalf("retention limits exceeded: events=%d cursors=%d", len(s.Events), len(s.LineCursors))
+	if len(state.Events) > journalMaxEvents || len(state.LineCursors) > journalMaxLineCursors {
+		t.Fatalf("retention limits exceeded: events=%d cursors=%d", len(state.Events), len(state.LineCursors))
 	}
-	if len(s.LineCursors) > 3_000 {
-		t.Fatalf("30-minute cursor window exceeded: %d", len(s.LineCursors))
+	if len(state.LineCursors) > 3_000 {
+		t.Fatalf("30-minute cursor window exceeded: %d", len(state.LineCursors))
 	}
-	t.Logf("steady state day 14: snapshot=%d bytes; saves=%d; bytes/day=%d; events=%d cursors=%d coverage ranges=%d", mustJSONSize(t, s), day14Saves, day14Bytes, len(s.Events), len(s.LineCursors), len(s.Coverage))
+	t.Logf("steady state day 14: snapshot=%d bytes; saves=%d; bytes/day=%d; events=%d cursors=%d coverage ranges=%d", mustJSONSize(t, state), day14Saves, day14Bytes, len(state.Events), len(state.LineCursors), len(state.Coverage))
 }
 
 func TestJournalKeepPublishNeverBlocksWithoutReader(t *testing.T) {
