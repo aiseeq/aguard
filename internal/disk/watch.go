@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -117,11 +119,20 @@ func (t FreeTold) Save(path string) error {
 	return nil
 }
 
-// Due — кому из to пора письмо: ниже free_min — сразу, дальше раз в сутки; место поднялось — отметки снимаются, следующее
-// падение — снова сразу.
+// freeRearm — запас над free_min, выше которого отметки о письме снимаются. Место у порога колеблется на единицы ГБ:
+// 01.12 письмо в 16:12 (149 ГБ), удаление 4,6 ГБ подняло место выше порога, к 17:05 оно снова ниже — и без запаса
+// второе письмо ушло через 53 минуты вместо суток (тикет disk-free-flap). 5 ГиБ — больше такого колебания и ~3 %
+// порога по умолчанию; у малого порога запас — десятая его часть.
+const freeRearm = 5 << 30
+
+// Due — кому из to пора письмо: ниже free_min — сразу, дальше раз в сутки; место поднялось выше порога с запасом
+// freeRearm — отметки снимаются, следующее падение — снова сразу. Между порогом и запасом — писем нет, отметки целы.
 func (t FreeTold) Due(c *Config, now time.Time, free int64, to []string) []string {
-	if free >= int64(c.FreeMin) {
+	if free >= int64(c.FreeMin)+c.freeRearm() {
 		clear(t)
+		return nil
+	}
+	if free >= int64(c.FreeMin) {
 		return nil
 	}
 	return t.Pending(now, to)
@@ -154,6 +165,7 @@ func (s *State) LowFreeMessage(c *Config, free int64, home string) string {
 		bytes      int64
 	}
 	var top []big
+	var walked time.Time
 	for path, pts := range s.Sizes {
 		if len(pts) > 0 {
 			if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
@@ -161,6 +173,9 @@ func (s *State) LowFreeMessage(c *Config, free int64, home string) string {
 			}
 			p := pts[len(pts)-1]
 			top = append(top, big{path: path, size: FormatBytes(p.Bytes, p.EncodedBytes), bytes: p.Bytes})
+			if p.At.After(walked) {
+				walked = p.At
+			}
 		}
 	}
 	slices.SortFunc(top, func(a, b big) int { return cmp.Compare(b.bytes, a.bytes) })
@@ -170,10 +185,40 @@ func (s *State) LowFreeMessage(c *Config, free int64, home string) string {
 	}
 	biggest := "обхода записей ещё не было"
 	if len(parts) > 0 {
-		biggest = "самые большие записи по последнему обходу: " + strings.Join(parts, ", ")
+		when := "последнему обходу"
+		if !walked.IsZero() {
+			when = "обходу " + walked.Local().Format("02.01 15:04")
+		}
+		biggest = "самые большие записи по " + when + ": " + strings.Join(parts, ", ")
 	}
+	freeText, minText := freePair(free, int64(c.FreeMin))
 	return fmt.Sprintf("aguard disk: на /home свободно %s — меньше порога %s (free_min); %s. Повтор — раз в сутки, пока "+
-		"место не поднимется выше порога.", policy.HumanBytes(free), policy.HumanBytes(int64(c.FreeMin)), biggest)
+		"место не поднимется выше порога с запасом %s.", freeText, minText, biggest, policy.HumanBytes(c.freeRearm()))
+}
+
+// freeRearm — запас над порогом для этого конфига: freeRearm, у малого порога — десятая его часть.
+func (c *Config) freeRearm() int64 {
+	return min(freeRearm, int64(c.FreeMin)/10)
+}
+
+// freePair — свободное место и порог для письма. Вдали от порога — HumanBytes; ближе 2 % от порога его округление
+// может дать одно число («150 ГБ — меньше порога 150 ГБ») или одно число в разной записи («10.0 ГБ» и «10 ГБ») —
+// тогда оба в ГБ с одинаковым числом знаков: свободное с отбрасыванием, порог с округлением, знаков — сколько нужно,
+// чтобы числа различались (до 6).
+func freePair(free, limit int64) (string, string) {
+	if limit-free >= limit/50 {
+		return policy.HumanBytes(free), policy.HumanBytes(limit)
+	}
+	var f, l string
+	for prec := 2; prec <= 6; prec++ {
+		scale := math.Pow10(prec)
+		f = strconv.FormatFloat(math.Floor(float64(free)/(1<<30)*scale)/scale, 'f', prec, 64) + " ГБ"
+		l = strconv.FormatFloat(float64(limit)/(1<<30), 'f', prec, 64) + " ГБ"
+		if f != l {
+			break
+		}
+	}
+	return f, l
 }
 
 const roundStateName = "round.json"

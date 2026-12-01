@@ -56,6 +56,7 @@ type Config struct {
 	// Первый свежий из списка; нет ни одного — создатель неизвестен.
 	Track []string `toml:"track"`
 	// FreeMin — нижняя граница свободного места на /home: ниже — письмо лиду и FreeTell раз в сутки, пока не поднимется
+	// выше порога с запасом freeRearm
 	// (задание git-admin 28.10: go-build растёт до полки 300–500 ГБ, по сигналу — go clean -cache). Свой режим FreeMode:
 	// mode наблюдателя — log, а этот сигнал шлётся.
 	FreeMin  policy.Size `toml:"free_min"`

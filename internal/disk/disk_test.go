@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -590,6 +591,14 @@ func TestFreeTold(t *testing.T) {
 		{25 * time.Hour, low, []string{"lead"}, nil},
 		{26 * time.Hour, high, nil, nil},
 		{27 * time.Hour, low, []string{"lead", "git-admin"}, nil},
+		// у порога: чуть выше free_min, но ниже запаса — отметки целы, новое падение в пределах суток письма не даёт
+		{28 * time.Hour, 151 << 30, nil, nil},
+		{29 * time.Hour, 149 << 30, nil, nil},
+		{30 * time.Hour, 154 << 30, nil, nil},
+		{31 * time.Hour, 149 << 30, nil, nil},
+		// выше порога с запасом — отметки сняты, следующее падение — сразу
+		{32 * time.Hour, 155 << 30, nil, nil},
+		{33 * time.Hour, 149 << 30, []string{"lead", "git-admin"}, nil},
 	}
 	for _, st := range steps {
 		told, err := LoadFreeTold(path)
@@ -645,6 +654,74 @@ func TestLowFreeMessage(t *testing.T) {
 	if msg := (&State{}).LowFreeMessage(&c, 140<<30, home); !strings.Contains(msg, "обхода записей ещё не было") {
 		t.Fatalf("письмо без обхода: %s", msg)
 	}
+}
+
+// TestLowFreeMessageNearMin — у порога числа в письме различимы (01.12: «150 ГБ — меньше порога 150 ГБ»), а список
+// записей назван временем обхода.
+func TestLowFreeMessageNearMin(t *testing.T) {
+	c := Default()
+	c.FreeMin = 150 << 30
+	home := t.TempDir()
+	path := filepath.Join(home, "big")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	walked := time.Date(2026, 12, 1, 15, 40, 0, 0, time.Local)
+	s := &State{Sizes: map[string][]Point{path: {{At: walked, Bytes: 79 << 30}}}}
+	cases := []struct {
+		free int64
+		want string
+	}{
+		{150<<30 - 40<<20, "свободно 149.96 ГБ — меньше порога 150.00 ГБ"},
+		{150<<30 - 1, "свободно 149.99 ГБ — меньше порога 150.00 ГБ"},
+		{140 << 30, "свободно 140 ГБ — меньше порога 150 ГБ"},
+	}
+	for _, tc := range cases {
+		if msg := s.LowFreeMessage(&c, tc.free, home); !strings.Contains(msg, tc.want) || !strings.Contains(msg, "по обходу 01.12 15:40: ~/big 79 ГБ") ||
+			!strings.Contains(msg, "выше порога с запасом 5.0 ГБ") {
+			t.Errorf("свободно %d Б: ждал %q, время обхода и запас: %s", tc.free, tc.want, msg)
+		}
+	}
+}
+
+// TestFreePair — у порога любой величины свободное и порог в письме записаны одинаково и различаются (ревью
+// disk-free-flap: 150000M, 100M, 10G, 1T).
+func TestFreePair(t *testing.T) {
+	for _, limit := range []int64{150 << 30, 150000 << 20, 100 << 20, 10 << 30, 1 << 40} {
+		for _, gap := range []int64{1 << 10, 1 << 20, 40 << 20, limit / 100} {
+			if gap >= limit/50 {
+				continue // вдали от порога — HumanBytes, проверено ниже
+			}
+			f, l := freePair(limit-gap, limit)
+			if f == l || !strings.HasSuffix(f, " ГБ") || !strings.HasSuffix(l, " ГБ") || decimals(f) != decimals(l) {
+				t.Errorf("порог %d Б, свободно на %d Б меньше: %q — %q", limit, gap, f, l)
+			}
+			if fv, lv := parseGB(t, f), parseGB(t, l); fv >= lv {
+				t.Errorf("порог %d Б, свободно на %d Б меньше: %q не меньше %q", limit, gap, f, l)
+			}
+		}
+	}
+	if f, l := freePair(140<<30, 150<<30); f != "140 ГБ" || l != "150 ГБ" {
+		t.Errorf("вдали от порога: %q — %q", f, l)
+	}
+}
+
+// decimals — знаков после точки в «149.96 ГБ».
+func decimals(s string) int {
+	s = strings.TrimSuffix(s, " ГБ")
+	if i := strings.IndexByte(s, 0x2e); i >= 0 {
+		return len(s) - i - 1
+	}
+	return 0
+}
+
+func parseGB(t *testing.T, s string) float64 {
+	t.Helper()
+	v, err := strconv.ParseFloat(strings.TrimSuffix(s, " ГБ"), 64)
+	if err != nil {
+		t.Fatalf("%q: %v", s, err)
+	}
+	return v
 }
 
 func TestLowFreeMessageSkipsRemovedEntries(t *testing.T) {

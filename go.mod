@@ -6,7 +6,7 @@ require golang.org/x/sys v0.50.0
 
 require github.com/BurntSushi/toml v1.6.0
 
-require github.com/aiseeq/akit v1.93.7
+require github.com/aiseeq/akit v1.93.8
 
 require (
 	github.com/creack/pty v1.1.24
@@ -15,4 +15,4 @@ require (
 	golang.org/x/term v0.48.0
 )
 
-require mvdan.cc/sh/v3 v3.14.1 // indirect
+require mvdan.cc/sh/v3 v3.15.0 // indirect
