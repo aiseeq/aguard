@@ -89,6 +89,9 @@ func (p *Profiles) step(s *Step) { p.swap += s.SwapIn }
 func (p *Profiles) detail(s *Step, interval time.Duration) {
 	for i := range s.Cgroups {
 		g := &s.Cgroups[i]
+		if !cgroupActive(*g) {
+			continue
+		}
 		acc := p.open[g.Path]
 		if acc == nil {
 			acc = &cgroupAcc{first: s.At, firstInterval: interval, swapFrom: p.passSwap}

@@ -163,6 +163,13 @@ func writeIOCase(w io.Writer, c *iowatch.Case, names int) {
 			"порождает их запись процессов ниже)\n", megabytes(k.DeviceWrite), megabytes(k.KernelWrite))
 	}
 	top := func(list []iowatch.Ranked) []iowatch.Ranked { return list[:min(names, len(list))] }
+	if k.UnownedDirtyWriteback != nil {
+		fmt.Fprintf(w, "dirty + writeback вне листьев в начале окна: %.0f МБ (пропущено листьев: %d; оценка: замеры в разное время)\n", megabytes(*k.UnownedDirtyWriteback), k.CgroupPagesSkipped)
+	}
+	if k.UnownedDirtyWriteback != nil || len(k.CgroupDirtyPages) > 0 || len(k.CgroupWriteback) > 0 {
+		writeIOTop(w, "грязные страницы cgroup в начале окна", top(k.CgroupDirtyPages), ioBytes)
+		writeIOTop(w, "writeback cgroup: пик за окно", top(k.CgroupWriteback), ioBytes)
+	}
 	if len(k.CappedIdle) > 0 {
 		fmt.Fprintln(w, "ожидание под потолком — за случай; соседи — целые детальные записи, пересекающие случай:")
 		writeIOTop(w, "ожидание ограниченных cgroup", top(k.CappedIdle), ioMillis)

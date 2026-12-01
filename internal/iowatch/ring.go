@@ -54,6 +54,19 @@ func (r *Ring) Details(from, to time.Time) []Step {
 	return out
 }
 
+// DetailAtOrBefore — последняя детальная запись на границе или до неё.
+func (r *Ring) DetailAtOrBefore(at time.Time) (Step, bool) {
+	var found Step
+	ok := false
+	for i := range r.count {
+		rec := &r.records[(r.head+i)%len(r.records)]
+		if rec.Kind == KindDetail && !rec.At.After(at) && (!ok || rec.At.After(found.At)) {
+			found, ok = rec.Step, true
+		}
+	}
+	return found, ok
+}
+
 // DetailInterval — длительность детальной записи at по соседней предыдущей записи в кольце.
 // Для первой записи наблюдения используется fallback.
 func (r *Ring) DetailInterval(at time.Time, fallback time.Duration) time.Duration {

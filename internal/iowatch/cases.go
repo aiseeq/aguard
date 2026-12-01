@@ -126,7 +126,11 @@ type Culprit struct {
 	OutsideMajflt  []Ranked                  `json:"outside_majflt,omitempty"` // majflt cgroup вне упора, те же записи
 	OutsideSwapIn  []Ranked                  `json:"outside_swapin,omitempty"` // страницы, те же записи
 	// CgroupDirty — запись процессов cgroup (write_bytes, данные и метаданные): кто порождает запись.
-	CgroupDirty []Ranked `json:"cgroup_dirty,omitempty"`
+	CgroupDirty           []Ranked `json:"cgroup_dirty,omitempty"`
+	CgroupWriteback       []Ranked `json:"cgroup_writeback,omitempty"`        // пик уровня file_writeback по имени за окно
+	CgroupDirtyPages      []Ranked `json:"cgroup_dirty_pages,omitempty"`      // уровень file_dirty на начале окна
+	UnownedDirtyWriteback *int64   `json:"unowned_dirty_writeback,omitempty"` // оценка разности машины и листьев на начале окна
+	CgroupPagesSkipped    int      `json:"cgroup_pages_skipped,omitempty"`    // нечитанные листья, учтённые нулём в этой оценке
 	// CgroupOwn — запись процессов для каждой своей (Readable) cgroup из CgroupWrite: io.stat намного больше своей —
 	// коммит btrfs по fsync; cgroup чужого uid здесь нет — её своя запись не видна.
 	// Пустая — тоже в JSON: nil после чтения — случай до 30.10 без пометок.
@@ -529,6 +533,46 @@ func (r *Recorder) finish(c *Case) {
 		c.Culprits.KernelWrite = max(0, c.Culprits.DeviceWrite-cgroups)
 	}
 	resolveCaseMain(c, &sum)
+	pageDetails := details
+	if initial, ok := r.ring.DetailAtOrBefore(from); ok {
+		pageDetails = append([]Step{initial}, details...)
+	}
+	fillCasePageGauges(c.Culprits, pageDetails, from)
+}
+
+// fillCasePageGauges берёт начало из первого снимка и пик по суммам листьев одного имени за каждый момент.
+// Остаток — оценка: meminfo прочитан раньше листьев, и страницы могли измениться между чтениями.
+func fillCasePageGauges(c *Culprit, details []Step, from time.Time) {
+	if len(details) == 0 {
+		return
+	}
+	start := details[0]
+	if start.CgroupPageTotals != nil {
+		dirty := map[string]int64{}
+		for _, g := range start.Cgroups {
+			dirty[CgroupName(g.Path)] += g.FileDirty
+		}
+		c.CgroupDirtyPages = Rank(dirty, caseTop)
+		if start.CgroupPageTotals.Complete {
+			unowned := max(int64(0), start.Dirty+start.Writeback-start.CgroupPageTotals.Dirty-start.CgroupPageTotals.Writeback)
+			c.UnownedDirtyWriteback = &unowned
+			c.CgroupPagesSkipped = start.CgroupPageTotals.Skipped
+		}
+	}
+	peak := map[string]int64{}
+	for _, s := range details {
+		if s.At.Before(from) || s.CgroupPageTotals == nil {
+			continue
+		}
+		at := map[string]int64{}
+		for _, g := range s.Cgroups {
+			at[CgroupName(g.Path)] += g.FileWriteback
+		}
+		for name, value := range at {
+			peak[name] = max(peak[name], value)
+		}
+	}
+	c.CgroupWriteback = Rank(peak, caseTop)
 }
 
 func btrfsCommitMaxForCase(series *Series, start, end time.Time) int64 {

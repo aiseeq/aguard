@@ -21,6 +21,9 @@ import (
 // процессы, а время папки от этого не меняется.
 const cgroupLeavesEvery = 10 * time.Second
 
+// filePagesMin — порог сохранения неактивного листа с грязными страницами и writeback.
+const filePagesMin = 1 << 20
+
 // cgroupReader — дельты листьев cgroup v2 с процессами: io.stat по диску и dm над ним, memory.stat
 // (своп, majflt и моментальный anon), PSI full io и memory, CPU из cpu.stat.
 //
@@ -35,7 +38,9 @@ type cgroupReader struct {
 	graftLeaves []string // graft-heavy scopes; refreshed with leaves, not scanned on each detail pass
 	leavesAt    time.Time
 	inner       map[string]time.Time // внутренние папки (и корень) → время изменения при обходе
-	newEmpty    map[string]bool      // новые пустые листья прошлого обхода: процессы в них вот-вот перенесут
+	emptyLeaves []string
+	emptyStats  map[string]*cachedFile
+	newEmpty    map[string]bool // новые пустые листья прошлого обхода: процессы в них вот-вот перенесут
 	groups      map[string]*cgroupEntry
 	buf         []byte
 	ioScr       [][ioFields]int64
@@ -54,7 +59,7 @@ type cgroupEntry struct {
 }
 
 func newCgroupReader(root string, devices []string) *cgroupReader {
-	return &cgroupReader{root: root, devices: devices, groups: map[string]*cgroupEntry{}, inner: map[string]time.Time{},
+	return &cgroupReader{root: root, devices: devices, groups: map[string]*cgroupEntry{}, emptyStats: map[string]*cachedFile{}, inner: map[string]time.Time{},
 		buf: make([]byte, 8192), ioScr: make([][ioFields]int64, len(devices)), capFiles: map[string]*cachedFile{}, capPass: map[string]Cap{}}
 }
 
@@ -62,6 +67,9 @@ func (r *cgroupReader) close() {
 	for rel, g := range r.groups {
 		g.close()
 		delete(r.groups, rel)
+	}
+	for _, f := range r.emptyStats {
+		f.close()
 	}
 	r.dropCapFiles(nil)
 }
@@ -83,25 +91,38 @@ func (r *cgroupReader) read(s *Step) (skipped, err error) {
 	failed := 0
 	var first error
 	clear(r.capPass)
+	totals := &CgroupPageTotals{}
+	complete := true
 	for _, rel := range r.leaves {
 		g := r.groups[rel]
 		if g == nil {
+			complete = false
 			continue // пропал в прошлом проходе: до обновления списка не читается
 		}
 		item, err := r.readGroup(rel, g)
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENODEV) {
+			complete = false
 			g.close() // лист удалён между обходами
 			delete(r.groups, rel)
 			continue
 		}
 		if err != nil {
+			complete = false
 			if failed++; first == nil {
 				first = err // счётчики листа не сдвинулись: дельта уйдёт в следующий проход
 			}
 			continue
 		}
+		if item.pagesMissing {
+			totals.Skipped++
+		} else if !item.pagesKnown {
+			complete = false
+		}
+		item.pagesKnown, item.pagesMissing = false, false
+		totals.Dirty += item.FileDirty
+		totals.Writeback += item.FileWriteback
 		// AnonB — моментальное, лист в проход не выводит: иначе каждый спящий лист с памятью.
-		if item.ReadBytes|item.WriteBytes|item.ReadOps|item.WriteOps|item.SwapIn|item.SwapOut|item.Majflt|item.IOFullUS|item.MemFullUS|item.CPUUS != 0 {
+		if cgroupActive(item) || item.FileDirty+item.FileWriteback >= filePagesMin {
 			// Потолок не прочитан — лист идёт без него (вне потолка): его простой остаётся простоем машины.
 			if item.Cap, err = r.capOf(rel); err != nil {
 				if failed++; first == nil {
@@ -119,10 +140,60 @@ func (r *cgroupReader) read(s *Step) (skipped, err error) {
 		}
 		s.memoryGroups = append(s.memoryGroups, memoryGroup)
 	}
+	// Пустые листья могут ещё держать грязные страницы после выхода последнего процесса.
+	for _, rel := range r.emptyLeaves {
+		f := r.emptyStats[rel]
+		if f == nil {
+			f = &cachedFile{path: filepath.Join(r.root, rel, "memory.stat")}
+			r.emptyStats[rel] = f
+		}
+		var data []byte
+		var e error
+		r.buf, data, e = f.read(r.buf)
+		var m memStat
+		if e == nil {
+			m, e = parseMemStat(data)
+		}
+		if e != nil {
+			if missingCgroupFile(e) || errors.Is(e, os.ErrPermission) || errors.Is(e, syscall.EPERM) {
+				if missingCgroupFile(e) {
+					f.close() // лист пересоздан с тем же путём: следующий проход откроет новый файл
+				}
+				totals.Skipped++
+				continue
+			}
+			complete = false
+			if failed++; first == nil {
+				first = fmt.Errorf("memory.stat %s: %w", rel, e)
+			}
+			continue
+		}
+		if !m.fileDirtyKnown || !m.fileWritebackKnown {
+			complete = false
+		}
+		totals.Dirty += m.fileDirty
+		totals.Writeback += m.fileWriteback
+		if m.fileDirty+m.fileWriteback >= filePagesMin {
+			item := Cgroup{Path: "/" + rel, FileDirty: m.fileDirty, FileWriteback: m.fileWriteback}
+			if item.Cap, e = r.capOf(rel); e != nil {
+				if failed++; first == nil {
+					first = e
+				}
+			}
+			s.Cgroups = append(s.Cgroups, item)
+		}
+	}
+	totals.Complete = complete
+	s.CgroupPageTotals = totals
 	if failed > 0 {
 		return fmt.Errorf("пропущено cgroup: %d, первая ошибка: %w", failed, first), nil
 	}
 	return nil, nil
+}
+
+// cgroupActive — прежнее правило попадания листа в детали и профили по дельтам.
+func cgroupActive(g Cgroup) bool {
+	return g.ReadBytes|g.WriteBytes|g.ReadOps|g.WriteOps|g.SwapIn|g.SwapOut|g.Majflt|g.IOFullUS|g.MemFullUS|g.CPUUS != 0
 }
 
 func (r *cgroupReader) memoryGroup(rel string, entry *cgroupEntry, item Cgroup) (evictors.Group, error) {
@@ -292,9 +363,23 @@ func (r *cgroupReader) refresh(now time.Time) error {
 		}
 	}
 	r.newEmpty = newEmpty
+	empty := make(map[string]bool, len(tree.empty))
+	for _, rel := range tree.empty {
+		empty[rel] = true
+	}
+	for rel, f := range r.emptyStats {
+		if !empty[rel] {
+			f.close()
+			delete(r.emptyStats, rel)
+		}
+	}
+	r.emptyLeaves = tree.empty
 	r.leaves, r.graftLeaves, r.leavesAt, r.inner = tree.leaves, graftLeaves, now, tree.inner
-	keep := make(map[string]bool, len(tree.leaves)+len(tree.inner))
+	keep := make(map[string]bool, len(tree.leaves)+len(tree.empty)+len(tree.inner))
 	for _, rel := range tree.leaves {
+		keep[rel] = true
+	}
+	for _, rel := range tree.empty {
 		keep[rel] = true
 	}
 	for dir := range tree.inner {
@@ -356,6 +441,9 @@ func (r *cgroupReader) readGroup(rel string, g *cgroupEntry) (Cgroup, error) {
 	var mem memStat
 	if r.buf, data, err = g.memStat.read(r.buf); err == nil {
 		mem, err = parseMemStat(data)
+		item.pagesKnown = err == nil && mem.fileDirtyKnown && mem.fileWritebackKnown
+	} else if errors.Is(err, os.ErrNotExist) {
+		item.pagesMissing = true
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return item, fmt.Errorf("memory.stat %s: %w", rel, err)
@@ -368,6 +456,7 @@ func (r *cgroupReader) readGroup(rel string, g *cgroupEntry) (Cgroup, error) {
 		return item, fmt.Errorf("cpu.stat %s: %w", rel, err)
 	}
 	item.AnonB = mem.anon
+	item.FileDirty, item.FileWriteback = mem.fileDirty, mem.fileWriteback
 	if g.primed {
 		item.ReadBytes, item.WriteBytes = maxDelta(r.ioScr, g.io, ioReadBytes), maxDelta(r.ioScr, g.io, ioWriteBytes)
 		item.ReadOps, item.WriteOps = maxDelta(r.ioScr, g.io, ioReadOps), maxDelta(r.ioScr, g.io, ioWriteOps)
@@ -467,7 +556,10 @@ func maxDelta(cur, prev [][ioFields]int64, field int) int64 {
 }
 
 // memStat — нужное из memory.stat листа: счётчики свопа и majflt, моментальный anon (байт).
-type memStat struct{ swapIn, swapOut, majflt, anon int64 }
+type memStat struct {
+	swapIn, swapOut, majflt, anon, fileDirty, fileWriteback int64
+	fileDirtyKnown, fileWritebackKnown                      bool
+}
 
 // parseMemStat — pswpin, pswpout, pgmajfault и anon из memory.stat.
 func parseMemStat(data []byte) (memStat, error) {
@@ -480,6 +572,10 @@ func parseMemStat(data []byte) (memStat, error) {
 			m.swapOut = value
 		case bytes.Equal(key, []byte("pgmajfault")):
 			m.majflt = value
+		case bytes.Equal(key, []byte("file_dirty")):
+			m.fileDirty, m.fileDirtyKnown = value, true
+		case bytes.Equal(key, []byte("file_writeback")):
+			m.fileWriteback, m.fileWritebackKnown = value, true
 		case bytes.Equal(key, []byte("anon")):
 			m.anon = value
 		}

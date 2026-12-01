@@ -81,6 +81,9 @@ func SumCulprits(details []Step) Culprits {
 		}
 		for j := range d.Cgroups {
 			g := &d.Cgroups[j]
+			if !cgroupActive(*g) {
+				continue
+			}
 			name := CgroupName(g.Path)
 			c.CgroupWrite[name] += g.WriteBytes
 			c.CgroupRead[name] += g.ReadBytes
