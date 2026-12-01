@@ -80,13 +80,19 @@ func (g *cgroupEntry) close() {
 	}
 }
 
+// refreshIfNeeded обновляет листья при изменении дерева или истечении интервала.
+func (r *cgroupReader) refreshIfNeeded(at time.Time) error {
+	if r.leavesAt.IsZero() || len(r.newEmpty) > 0 || at.Sub(r.leavesAt) >= cgroupLeavesEvery || r.treeChanged() {
+		return r.refresh(at)
+	}
+	return nil
+}
+
 // read добавляет в s ненулевые дельты листьев; первое чтение листа только запоминает счётчики.
 // Ошибка одного листа пропускает только его (skipped), err — сбой обхода дерева.
 func (r *cgroupReader) read(s *Step) (skipped, err error) {
-	if r.leavesAt.IsZero() || len(r.newEmpty) > 0 || s.At.Sub(r.leavesAt) >= cgroupLeavesEvery || r.treeChanged() {
-		if err := r.refresh(s.At); err != nil {
-			return nil, err
-		}
+	if err := r.refreshIfNeeded(s.At); err != nil {
+		return nil, err
 	}
 	failed := 0
 	var first error
@@ -140,6 +146,23 @@ func (r *cgroupReader) read(s *Step) (skipped, err error) {
 		}
 		s.memoryGroups = append(s.memoryGroups, memoryGroup)
 	}
+	emptyComplete, emptyFailed, emptyFirst := r.readEmptyPages(s, totals)
+	complete = complete && emptyComplete
+	failed += emptyFailed
+	if first == nil {
+		first = emptyFirst
+	}
+	totals.Complete = complete
+	s.CgroupPageTotals = totals
+	if failed > 0 {
+		return fmt.Errorf("пропущено cgroup: %d, первая ошибка: %w", failed, first), nil
+	}
+	return nil, nil
+}
+
+// readEmptyPages учитывает страницы листьев, покинутых процессами.
+func (r *cgroupReader) readEmptyPages(s *Step, totals *CgroupPageTotals) (complete bool, failed int, first error) {
+	complete = true
 	// Пустые листья могут ещё держать грязные страницы после выхода последнего процесса.
 	for _, rel := range r.emptyLeaves {
 		f := r.emptyStats[rel]
@@ -183,12 +206,7 @@ func (r *cgroupReader) read(s *Step) (skipped, err error) {
 			s.Cgroups = append(s.Cgroups, item)
 		}
 	}
-	totals.Complete = complete
-	s.CgroupPageTotals = totals
-	if failed > 0 {
-		return fmt.Errorf("пропущено cgroup: %d, первая ошибка: %w", failed, first), nil
-	}
-	return nil, nil
+	return complete, failed, first
 }
 
 // cgroupActive — прежнее правило попадания листа в детали и профили по дельтам.

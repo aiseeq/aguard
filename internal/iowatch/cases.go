@@ -469,20 +469,7 @@ func (r *Recorder) finish(c *Case) {
 			}
 		}
 	}
-	cgroupMainProc := make(map[string]string)
-	for _, tops := range [][]Ranked{Rank(sum.CgroupDirty, caseTop), Rank(sum.CgroupRead, caseTop), Rank(sum.CgroupIdle, caseTop)} {
-		for _, item := range tops {
-			path := sum.cgroupPath(item.Name)
-			procName := sum.MainProc(path)
-			if procName == "" {
-				continue
-			}
-			cgroupMainProc[item.Name] = procName
-			if info, ok := sum.ProcessDetails[procName]; ok {
-				processDetails[procName] = info
-			}
-		}
-	}
+	cgroupMainProc := caseCgroupMainProcs(&sum, processDetails)
 	cgroupPaths := make(map[string]string)
 	for _, top := range [][]Ranked{Rank(sum.CgroupWrite, caseTop), Rank(sum.CgroupRead, caseTop), Rank(sum.CgroupDirty, caseTop), Rank(sum.CgroupIdle, caseTop)} {
 		for _, item := range top {
@@ -540,6 +527,25 @@ func (r *Recorder) finish(c *Case) {
 	fillCasePageGauges(c.Culprits, pageDetails, from)
 }
 
+// caseCgroupMainProcs собирает процессы cgroup и их подробности для рейтингов случая.
+func caseCgroupMainProcs(sum *Culprits, processDetails map[string]ProcessDetails) map[string]string {
+	result := make(map[string]string)
+	for _, tops := range [][]Ranked{Rank(sum.CgroupDirty, caseTop), Rank(sum.CgroupRead, caseTop), Rank(sum.CgroupIdle, caseTop)} {
+		for _, item := range tops {
+			path := sum.cgroupPath(item.Name)
+			procName := sum.MainProc(path)
+			if procName == "" {
+				continue
+			}
+			result[item.Name] = procName
+			if info, ok := sum.ProcessDetails[procName]; ok {
+				processDetails[procName] = info
+			}
+		}
+	}
+	return result
+}
+
 // fillCasePageGauges берёт начало из первого снимка и пик по суммам листьев одного имени за каждый момент.
 // Остаток — оценка: meminfo прочитан раньше листьев, и страницы могли измениться между чтениями.
 func fillCasePageGauges(c *Culprit, details []Step, from time.Time) {
@@ -549,7 +555,8 @@ func fillCasePageGauges(c *Culprit, details []Step, from time.Time) {
 	start := details[0]
 	if start.CgroupPageTotals != nil {
 		dirty := map[string]int64{}
-		for _, g := range start.Cgroups {
+		for i := range start.Cgroups {
+			g := &start.Cgroups[i]
 			dirty[CgroupName(g.Path)] += g.FileDirty
 		}
 		c.CgroupDirtyPages = Rank(dirty, caseTop)
@@ -560,12 +567,14 @@ func fillCasePageGauges(c *Culprit, details []Step, from time.Time) {
 		}
 	}
 	peak := map[string]int64{}
-	for _, s := range details {
+	for i := range details {
+		s := &details[i]
 		if s.At.Before(from) || s.CgroupPageTotals == nil {
 			continue
 		}
 		at := map[string]int64{}
-		for _, g := range s.Cgroups {
+		for j := range s.Cgroups {
+			g := &s.Cgroups[j]
 			at[CgroupName(g.Path)] += g.FileWriteback
 		}
 		for name, value := range at {
