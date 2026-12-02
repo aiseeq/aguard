@@ -12,6 +12,7 @@ import (
 	"hash"
 	"io"
 	"io/fs"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -19,6 +20,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -32,6 +35,7 @@ import (
 // Source — транскрипт: Claude (сессия или её суб-агент) или боец codex.
 type Source struct {
 	Path, Key, Runner, Session, Agent, Project string
+	skipWorker                                 bool
 	size                                       int64
 	mtime                                      time.Time
 }
@@ -70,50 +74,159 @@ const (
 	avalancheSecondShift      = 29
 )
 
-// List — транскрипты Claude в projects (<проект>/<сессия>.jsonl, <проект>/<сессия>/subagents/agent-<id>.jsonl) и
-// бойцов codex в workers (<задача>/codex/sessions/ГГГГ/ММ/ДД/rollout-*.jsonl). Key — ключ в состоянии.
-func List(projects, workers string) ([]Source, error) {
-	var out []Source
-	add := func(root, pattern, runner string, fill func(*Source, []string)) error {
-		paths, err := filepath.Glob(filepath.Join(root, pattern))
+func listProjectSources(projects string, skip func(string, int64) bool) ([]Source, error) {
+	rootEntries := readDirBestEffort(projects) // filepath.Glob ignored directory read errors.
+	var direct, agents []Source
+	for _, project := range rootEntries {
+		projectDirect, projectAgents, err := listProjectDir(projects, project, skip)
 		if err != nil {
-			return fmt.Errorf("транскрипты: %w", err)
+			return nil, err
 		}
-		for _, p := range paths {
-			info, err := os.Stat(p)
-			if errors.Is(err, fs.ErrNotExist) {
-				continue // удалили между списком и stat
+		direct = append(direct, projectDirect...)
+		agents = append(agents, projectAgents...)
+	}
+	return append(direct, agents...), nil
+}
+
+func listProjectDir(projects string, project os.DirEntry, skip func(string, int64) bool) ([]Source, []Source, error) {
+	projectPath := filepath.Join(projects, project.Name())
+	if !isDirectory(projectPath, project) {
+		return nil, nil, nil
+	}
+	children := readDirBestEffort(projectPath)
+	direct, err := listDirectTranscripts(project.Name(), projectPath, children, skip)
+	if err != nil {
+		return nil, nil, err
+	}
+	agents, err := listAgentTranscripts(project.Name(), projectPath, children, skip)
+	return direct, agents, err
+}
+
+func listDirectTranscripts(project, dir string, children []os.DirEntry, skip func(string, int64) bool) ([]Source, error) {
+	var out []Source
+	dirFD, openErr := openTranscriptDir(dir)
+	logTranscriptDirOpen(dir, openErr)
+	if dirFD >= 0 {
+		defer closeTranscriptDir(dirFD)
+	}
+	for _, child := range children {
+		if !strings.HasSuffix(child.Name(), ".jsonl") {
+			continue
+		}
+		key := RunnerClaude + string(filepath.Separator) + project + string(filepath.Separator) + child.Name()
+		session := strings.TrimSuffix(child.Name(), ".jsonl")
+		source, ok, err := transcriptSource(dirFD, dir, child.Name(), key, project, session, "", skip)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			out = append(out, source)
+		}
+	}
+	return out, nil
+}
+
+func listAgentTranscripts(project, dir string, children []os.DirEntry, skip func(string, int64) bool) ([]Source, error) {
+	var out []Source
+	for _, session := range children {
+		if !session.IsDir() && session.Type()&fs.ModeSymlink == 0 {
+			continue
+		}
+		sessionPath := filepath.Join(dir, session.Name())
+		if !isDirectory(sessionPath, session) {
+			continue
+		}
+		subagentsPath := filepath.Join(sessionPath, "subagents")
+		agentEntries := readDirBestEffort(subagentsPath)
+		if len(agentEntries) == 0 {
+			continue
+		}
+		dirFD, openErr := openTranscriptDir(subagentsPath)
+		logTranscriptDirOpen(subagentsPath, openErr)
+		for _, agent := range agentEntries {
+			if !strings.HasPrefix(agent.Name(), "agent-") || !strings.HasSuffix(agent.Name(), ".jsonl") {
+				continue
 			}
+			key := RunnerClaude + string(filepath.Separator) + project + string(filepath.Separator) + session.Name() +
+				string(filepath.Separator) + "subagents" + string(filepath.Separator) + agent.Name()
+			agentID := strings.TrimSuffix(strings.TrimPrefix(agent.Name(), "agent-"), ".jsonl")
+			source, ok, err := transcriptSource(dirFD, subagentsPath, agent.Name(), key, project,
+				strings.TrimSuffix(session.Name(), ".jsonl"), agentID, skip)
 			if err != nil {
-				return fmt.Errorf("транскрипт: %w", err)
+				if dirFD >= 0 {
+					closeTranscriptDir(dirFD)
+				}
+				return nil, err
 			}
-			rel, err := filepath.Rel(root, p)
-			if err != nil {
-				return fmt.Errorf("транскрипт: %w", err)
+			if ok {
+				out = append(out, source)
 			}
-			s := Source{Path: p, Key: runner + "/" + rel, Runner: runner, size: info.Size(), mtime: info.ModTime()}
-			fill(&s, strings.Split(rel, string(filepath.Separator)))
-			out = append(out, s)
 		}
-		return nil
-	}
-	claude := func(s *Source, parts []string) {
-		s.Project, s.Session = parts[0], strings.TrimSuffix(parts[1], ".jsonl")
-		if len(parts) == 4 {
-			s.Agent = strings.TrimSuffix(strings.TrimPrefix(parts[3], "agent-"), ".jsonl")
+		if dirFD >= 0 {
+			closeTranscriptDir(dirFD)
 		}
 	}
-	codex := func(s *Source, parts []string) {
-		s.Project, s.Session = parts[0], strings.TrimSuffix(strings.TrimPrefix(parts[len(parts)-1], "rollout-"), ".jsonl")
+	return out, nil
+}
+
+var transcriptListLogger = slog.New(slog.NewTextHandler(os.Stderr, nil))
+var transcriptListErrors sync.Map
+
+func readDirBestEffort(path string) []os.DirEntry {
+	entries, err := os.ReadDir(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+		logTranscriptListError("read-dir", path, err)
+	} else {
+		transcriptListErrors.Delete("read-dir\x00" + path)
 	}
-	errs := []error{
-		add(projects, "*/*.jsonl", RunnerClaude, claude),
-		add(projects, "*/*/subagents/agent-*.jsonl", RunnerClaude, claude),
+	return entries
+}
+
+func logTranscriptDirOpen(path string, err error) {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+		logTranscriptListError("open-dir", path, err)
+	} else {
+		transcriptListErrors.Delete("open-dir\x00" + path)
 	}
-	if workers != "" {
-		errs = append(errs, add(workers, "*/codex/sessions/*/*/*/rollout-*.jsonl", RunnerCodex, codex))
+}
+
+func logTranscriptListError(kind, path string, err error) {
+	key := kind + "\x00" + path
+	value := err.Error()
+	if previous, loaded := transcriptListErrors.LoadOrStore(key, value); loaded {
+		if previous == value {
+			return
+		}
+		transcriptListErrors.Store(key, value)
 	}
-	return out, errors.Join(errs...)
+	transcriptListLogger.Warn("agentwait: transcript directory operation", "operation", kind, "path", path, "err", err)
+}
+
+func transcriptSource(dirFD int, dir, name, key, project, session, agent string, skip func(string, int64) bool) (Source, bool, error) {
+	size, mtime, err := statTranscriptAt(dirFD, dir, name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return Source{}, false, nil
+	}
+	if err != nil {
+		return Source{}, false, fmt.Errorf("транскрипт %s: %w", filepath.Join(dir, name), err)
+	}
+	if skip != nil && skip(key, size) {
+		return Source{}, false, nil
+	}
+	path := filepath.Join(dir, name)
+	return Source{Path: path, Key: key, Runner: RunnerClaude, Project: project, Session: session, Agent: agent,
+		size: size, mtime: mtime}, true, nil
+}
+
+func isDirectory(path string, entry os.DirEntry) bool {
+	if entry.IsDir() {
+		return true
+	}
+	if entry.Type()&fs.ModeSymlink == 0 {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
 }
 
 // File — что известно о транскрипте между проходами.
@@ -132,6 +245,7 @@ type File struct {
 	Cwd          string        `json:"cwd,omitempty"`
 	PendingBad   bool          `json:"pending_bad,omitempty"`
 	PendingError string        `json:"pending_error,omitempty"`
+	listed       bool
 }
 
 type fileJSON struct {
@@ -1231,31 +1345,45 @@ const (
 // сессий не ждут, пока дочитается неделя старых. Ошибки отдельных файлов возвращаются вместе с ожиданиями;
 // смещение такого файла не двигается.
 func (p *Pass) Run(st *State, now time.Time) ([]Wait, error) {
-	files, err := List(p.Projects, "")
+	for _, state := range st.Files {
+		if state != nil {
+			state.listed = false
+		}
+	}
+	files, err := listProjectSources(p.Projects, func(key string, size int64) bool {
+		s := st.Files[key]
+		if p.caughtUp(s, size, now, false) {
+			s.listed = true
+			return true
+		}
+		return false
+	})
 	if err != nil {
 		return nil, err
 	}
-	workerFiles, skipWorkers, workerErrs, err := p.workerSources(st, now)
+	workerFiles, workerErrs, err := p.workerSources(st, now)
 	if err != nil {
 		return nil, err
 	}
 	files = append(files, workerFiles...)
-	files = prepareFiles(st, files, now, p.Backfill)
+	files = prepareListedFiles(st, files, now, p.Backfill)
 	var out []Wait
 	errs := workerErrs
 	var used int64
-	for _, f := range files {
-		if skipWorkers[f.Key] {
+	runScannerReader := bufio.NewReaderSize(bytes.NewReader(nil), 1<<20)
+	for i := range files {
+		f := &files[i]
+		if f.skipWorker {
 			s := st.Files[f.Key]
 			if s.Offset >= f.size && !s.PendingBad {
-				out = append(out, p.expireWorker(f, s, now)...)
+				out = append(out, p.expireWorker(*f, s, now)...)
 				continue
 			}
 		}
 		s := st.Files[f.Key]
 		badSnapshot := s.PendingBad
 		if badSnapshot {
-			errs = append(errs, recoverSnapshot(f, s))
+			errs = append(errs, recoverSnapshot(*f, s))
 		}
 		if f.size < s.Offset && !badSnapshot {
 			s.Offset = f.size
@@ -1277,7 +1405,7 @@ func (p *Pass) Run(st *State, now time.Time) ([]Wait, error) {
 		if used >= p.Budget {
 			break
 		}
-		ws, n, err := p.read(f, s, now, p.Budget-used)
+		ws, n, err := p.readWithReader(*f, s, now, p.Budget-used, runScannerReader)
 		used += n
 		out = append(out, ws...)
 		errs = append(errs, err)
@@ -1285,26 +1413,30 @@ func (p *Pass) Run(st *State, now time.Time) ([]Wait, error) {
 	return out, errors.Join(errs...)
 }
 
-func prepareFiles(st *State, files []Source, now time.Time, backfill time.Duration) []Source {
-	seen := map[string]bool{}
-	for _, f := range files {
-		seen[f.Key] = true
-		if st.Files[f.Key] == nil {
+func prepareListedFiles(st *State, files []Source, now time.Time, backfill time.Duration) []Source {
+	for i := range files {
+		f := &files[i]
+		state := st.Files[f.Key]
+		if state == nil {
 			s := &File{}
 			if !st.Started && now.Sub(f.mtime) > backfill {
 				s.Offset = f.size
 			}
 			st.Files[f.Key] = s
+			state = s
 		}
+		state.listed = true
 	}
 	st.Started = true
-	for k := range st.Files {
-		if !seen[k] {
+	for k, state := range st.Files {
+		if state == nil || !state.listed {
 			delete(st.Files, k)
 		}
 	}
-	unread := func(f Source) int64 { return max(f.size-st.Files[f.Key].Offset, 0) }
-	slices.SortStableFunc(files, func(a, b Source) int { return cmp.Compare(unread(a), unread(b)) })
+	sort.SliceStable(files, func(i, j int) bool {
+		a, b := &files[i], &files[j]
+		return max(a.size-st.Files[a.Key].Offset, 0) < max(b.size-st.Files[b.Key].Offset, 0)
+	})
 	return files
 }
 
@@ -1323,7 +1455,7 @@ func (p *Pass) expireWorker(f Source, s *File, now time.Time) []Wait {
 
 // workerSources caches each task's transcript list. A completed task is re-listed only after
 // status.json changes; failed task refreshes leave that task's prior cache intact.
-func (p *Pass) workerSources(st *State, now time.Time) ([]Source, map[string]bool, []error, error) {
+func (p *Pass) workerSources(st *State, now time.Time) ([]Source, []error, error) {
 	cache := &st.Workers
 	root, err := os.Stat(p.Workers)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -1331,10 +1463,10 @@ func (p *Pass) workerSources(st *State, now time.Time) ([]Source, map[string]boo
 			cache.Tasks, cache.RootMod = map[string]*workerTask{}, 0
 			st.workersDirty = true
 		}
-		return nil, nil, nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("каталог worker: %w", err)
+		return nil, nil, fmt.Errorf("каталог worker: %w", err)
 	}
 	rootMod := root.ModTime().UnixNano()
 	rootChanged := rootMod != cache.RootMod
@@ -1345,7 +1477,7 @@ func (p *Pass) workerSources(st *State, now time.Time) ([]Source, map[string]boo
 	if rootChanged {
 		entries, err := os.ReadDir(p.Workers)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("каталог worker: %w", err)
+			return nil, nil, fmt.Errorf("каталог worker: %w", err)
 		}
 		next := make(map[string]*workerTask, len(entries))
 		for _, e := range entries {
@@ -1356,50 +1488,123 @@ func (p *Pass) workerSources(st *State, now time.Time) ([]Source, map[string]boo
 		}
 		tasks = next
 	}
+	return p.processWorkerTasks(cache, tasks, rootChanged, rootMod, st, now)
+}
+
+func (p *Pass) processWorkerTasks(cache *workerCache, tasks map[string]*workerTask, rootChanged bool, rootMod int64, st *State, now time.Time) ([]Source, []error, error) {
 	var out []Source
-	skip := map[string]bool{}
-	var errs []error
-	committed := make(map[string]*workerTask, len(tasks))
-	untrackedError := false
-	for _, name := range slices.Sorted(maps.Keys(tasks)) {
-		old := tasks[name]
-		known := old != nil
-		if !known {
-			old = &workerTask{}
-		}
-		candidate := *old
-		candidate.Sources = slices.Clone(old.Sources)
-		sources, skipTask, err := p.workerTaskSources(name, &candidate, now)
-		if err != nil {
-			errs = append(errs, err)
-			if known {
-				committed[name] = old
-				out = append(out, sourcesFromCache(p.Workers, name, old.Sources)...)
-			} else {
-				untrackedError = true
-			}
-			continue
-		}
-		committed[name] = &candidate
-		if !reflect.DeepEqual(old, &candidate) {
-			st.workersDirty = true
-		}
-		out = append(out, sources...)
-		if skipTask {
-			for _, source := range sources {
-				skip[source.Key] = true
-			}
-		}
+	var failures []workerTaskFailure
+	var committed map[string]*workerTask
+	if rootChanged {
+		committed = make(map[string]*workerTask, len(tasks))
 	}
-	if !sameTaskKeys(cache.Tasks, committed) {
+	untrackedError := false
+	for name, old := range tasks {
+		p.processWorkerTask(name, old, tasks, committed, rootChanged, now, st, &out, &failures, &untrackedError)
+	}
+	return p.finishWorkerTasks(cache, tasks, committed, rootChanged, rootMod, st, out, failures, untrackedError)
+}
+
+func (p *Pass) processWorkerTask(name string, old *workerTask, tasks, committed map[string]*workerTask, rootChanged bool, now time.Time, st *State, out *[]Source, failures *[]workerTaskFailure, untrackedError *bool) {
+	known := old != nil
+	if !known {
+		old = &workerTask{}
+	}
+	if known && old.Final {
+		finalSources := p.cachedWorkerSources(name, old.Sources, st, now, true)
+		if rootChanged {
+			committed[name] = old
+		}
+		*out = append(*out, finalSources...)
+		return
+	}
+	candidate := *old
+	sources, err := p.workerTaskSources(name, &candidate, now, st)
+	if err != nil {
+		*failures = append(*failures, workerTaskFailure{name: name, err: err})
+		if known {
+			if rootChanged {
+				committed[name] = old
+			}
+			cachedSources := p.cachedWorkerSources(name, old.Sources, st, now, false)
+			*out = append(*out, cachedSources...)
+		} else {
+			if !rootChanged {
+				delete(tasks, name)
+				st.workersDirty = true
+			}
+			*untrackedError = true
+		}
+		return
+	}
+	if rootChanged {
+		committed[name] = &candidate
+	} else {
+		tasks[name] = &candidate
+	}
+	if !reflect.DeepEqual(old, &candidate) {
 		st.workersDirty = true
 	}
-	cache.Tasks = committed
+	*out = append(*out, sources...)
+}
+
+func (p *Pass) finishWorkerTasks(cache *workerCache, tasks, committed map[string]*workerTask, rootChanged bool, rootMod int64, st *State, out []Source, failures []workerTaskFailure, untrackedError bool) ([]Source, []error, error) {
+	sort.Slice(out, func(i, j int) bool {
+		a, b := &out[i], &out[j]
+		if order := cmp.Compare(a.Project, b.Project); order != 0 {
+			return order < 0
+		}
+		return a.Path < b.Path
+	})
+	var errs []error
+	if len(failures) > 0 {
+		slices.SortFunc(failures, func(a, b workerTaskFailure) int { return cmp.Compare(a.name, b.name) })
+		errs = make([]error, len(failures))
+		for i := range failures {
+			errs[i] = failures[i].err
+		}
+	}
+	if rootChanged {
+		if !sameTaskKeys(cache.Tasks, committed) {
+			st.workersDirty = true
+		}
+		cache.Tasks = committed
+	} else if cache.Tasks == nil {
+		cache.Tasks = tasks
+	}
 	if rootChanged && !untrackedError {
 		cache.RootMod = rootMod
 		st.workersDirty = true
 	}
-	return out, skip, errs, nil
+	return out, errs, nil
+}
+
+type workerTaskFailure struct {
+	name string
+	err  error
+}
+
+func (p *Pass) cachedWorkerSources(task string, cached []workerTranscript, st *State, now time.Time, skip bool) []Source {
+	var out []Source
+	for _, entry := range cached {
+		rel := strings.TrimPrefix(entry.Key, RunnerCodex+"/")
+		if rel == entry.Key {
+			continue
+		}
+		s := st.Files[entry.Key]
+		if p.caughtUp(s, entry.Size, now, skip) {
+			s.listed = true
+			continue
+		}
+		base := filepath.Base(rel)
+		out = append(out, Source{
+			Path: filepath.Join(p.Workers, filepath.FromSlash(rel)), Key: entry.Key, Runner: RunnerCodex,
+			skipWorker: skip,
+			Project:    task, Session: strings.TrimSuffix(strings.TrimPrefix(base, "rollout-"), ".jsonl"),
+			size: entry.Size, mtime: time.Unix(0, entry.Mtime),
+		})
+	}
+	return out
 }
 
 func sameTaskKeys(a, b map[string]*workerTask) bool {
@@ -1414,10 +1619,7 @@ func sameTaskKeys(a, b map[string]*workerTask) bool {
 	return true
 }
 
-func (p *Pass) workerTaskSources(name string, task *workerTask, now time.Time) ([]Source, bool, error) {
-	if task.Final {
-		return sourcesFromCache(p.Workers, name, task.Sources), true, nil
-	}
+func (p *Pass) workerTaskSources(name string, task *workerTask, now time.Time, st *State) ([]Source, error) {
 	statusPath := filepath.Join(p.Workers, name, "status.json")
 	stat := p.statStatus
 	if stat == nil {
@@ -1431,7 +1633,7 @@ func (p *Pass) workerTaskSources(name string, task *workerTask, now time.Time) (
 		return p.refreshWorkerSources(name, task)
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("статус worker %s: %w", name, err)
+		return nil, fmt.Errorf("статус worker %s: %w", name, err)
 	}
 	changed := task.StatusMod != info.ModTime().UnixNano() || task.StatusSize != info.Size()
 	// Старый формат кеша не сохранял ended. Перечитываем его один раз, даже если
@@ -1440,30 +1642,30 @@ func (p *Pass) workerTaskSources(name string, task *workerTask, now time.Time) (
 	if changed || legacyDone {
 		cachedSources := task.Sources
 		if err := p.readWorkerStatus(name, statusPath, info, task); err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		if !changed {
 			task.Sources = cachedSources
 		}
 	}
 	if changed || !task.Done {
-		sources, skip, err := p.refreshWorkerSources(name, task)
+		sources, err := p.refreshWorkerSources(name, task)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		// Сначала обновляем список источников для изменившегося status.json; только затем можно кешировать
 		// окончательность по released_at, отсутствию thread или метке prune.
 		if _, err := p.finalAfterPrune(name, task, now); err != nil {
-			return nil, false, err
+			return nil, err
 		}
-		return sources, skip, nil
+		return sources, nil
 	}
 	if final, err := p.finalAfterPrune(name, task, now); err != nil {
-		return nil, false, err
+		return nil, err
 	} else if final {
-		return sourcesFromCache(p.Workers, name, task.Sources), true, nil
+		return p.cachedWorkerSources(name, task.Sources, st, now, true), nil
 	}
-	return sourcesFromCache(p.Workers, name, task.Sources), true, nil
+	return p.cachedWorkerSources(name, task.Sources, st, now, true), nil
 }
 
 // finalAfterPrune по ended ограничивает проверку метки задачами, которым уже пора в worker prune.
@@ -1513,21 +1715,22 @@ func (p *Pass) readWorkerStatus(name, path string, info os.FileInfo, task *worke
 	return nil
 }
 
-func (p *Pass) refreshWorkerSources(name string, task *workerTask) ([]Source, bool, error) {
+func (p *Pass) refreshWorkerSources(name string, task *workerTask) ([]Source, error) {
 	list := p.listWorker
 	if list == nil {
 		list = listWorkerTask
 	}
 	sources, err := list(p.Workers, name)
 	if err != nil {
-		return nil, false, fmt.Errorf("список транскриптов worker %s: %w", name, err)
+		return nil, fmt.Errorf("список транскриптов worker %s: %w", name, err)
 	}
 	cache := make([]workerTranscript, 0, len(sources))
-	for _, source := range sources {
+	for i := range sources {
+		source := &sources[i]
 		cache = append(cache, workerTranscript{Key: source.Key, Size: source.size, Mtime: source.mtime.UnixNano()})
 	}
 	task.Sources = cache
-	return sourcesFromCache(p.Workers, name, cache), false, nil
+	return sourcesFromCache(p.Workers, name, cache), nil
 }
 
 func sourcesFromCache(root, task string, sources []workerTranscript) []Source {
@@ -1566,8 +1769,9 @@ func listWorkerTask(root, task string) ([]Source, error) {
 		if err != nil {
 			return nil, fmt.Errorf("путь транскрипта %s: %w", path, err)
 		}
+		base := filepath.Base(path)
 		out = append(out, Source{Path: path, Key: RunnerCodex + "/" + rel, Runner: RunnerCodex, Project: task,
-			Session: strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), "rollout-"), ".jsonl"), size: info.Size(), mtime: info.ModTime()})
+			Session: strings.TrimSuffix(strings.TrimPrefix(base, "rollout-"), ".jsonl"), size: info.Size(), mtime: info.ModTime()})
 	}
 	return out, nil
 }
@@ -1589,14 +1793,23 @@ func recoverSnapshot(f Source, s *File) error {
 }
 
 func (p *Pass) expired(r *waits.Recognizer, now time.Time) ([]waits.Wait, bool) {
-	if r == nil {
-		return nil, false
-	}
-	open := r.OpenStates()
-	if len(open) == 0 || open[0].Start.IsZero() || now.Sub(open[0].Start) < p.MaxOpen {
+	if !p.isExpired(r, now) {
 		return nil, false
 	}
 	return r.Close(), true
+}
+
+func (p *Pass) isExpired(r *waits.Recognizer, now time.Time) bool {
+	if r == nil {
+		return false
+	}
+	open := r.OpenStates()
+	return len(open) > 0 && !open[0].Start.IsZero() && now.Sub(open[0].Start) >= p.MaxOpen
+}
+
+func (p *Pass) caughtUp(s *File, size int64, now time.Time, allowLarger bool) bool {
+	return s != nil && !s.PendingBad && s.Offset >= size &&
+		(allowLarger || s.Offset == size) && !p.isExpired(s.Pending, now)
 }
 
 // chunk — кусок одного файла за проход: распознаватель, начало и время каждой строки, законченные ожидания.
@@ -1610,6 +1823,7 @@ type chunk struct {
 	lineBase     int
 	linePos      map[int]int64
 	openAt       map[int]int64
+	nextOpenAt   map[int]int64
 	cwd          string
 	out          []Wait
 	name         string
@@ -1669,13 +1883,28 @@ func (c *chunk) add(raw []byte, pos int64) {
 		evs[i].Line = line
 		c.keep(c.rec.Add(evs[i]))
 	}
-	c.linePos[line] = pos
-	c.updateOpen()
+	if _, open := c.rec.Open(); open {
+		if c.linePos == nil {
+			c.linePos = make(map[int]int64)
+		}
+		c.linePos[line] = pos
+		c.updateOpen()
+	} else {
+		clear(c.linePos)
+		clear(c.openAt)
+		clear(c.nextOpenAt)
+		c.pendingAt, c.hasPendingAt = 0, false
+	}
 }
 
 func (c *chunk) updateOpen() {
 	states := c.rec.OpenStates()
-	active := make(map[int]int64, len(states))
+	active := c.nextOpenAt
+	if active == nil {
+		active = make(map[int]int64, len(states))
+	} else {
+		clear(active)
+	}
 	for _, state := range states {
 		if pos, ok := c.openAt[state.Line]; ok {
 			active[state.Line] = pos
@@ -1687,7 +1916,7 @@ func (c *chunk) updateOpen() {
 			active[state.Line] = 0
 		}
 	}
-	c.openAt = active
+	c.nextOpenAt, c.openAt = c.openAt, active
 	if len(states) == 0 {
 		c.pendingAt, c.hasPendingAt = 0, false
 	} else {
@@ -1698,7 +1927,7 @@ func (c *chunk) updateOpen() {
 // read — законченные ожидания из [s.Offset, конец последней целой строки) файла f и сколько байт прочитано. Дальше
 // limit байт — только пока ожидание открыто: кусок кончается на строке без открытых, и следующий кусок
 // продолжает с неё же.
-func (p *Pass) read(f Source, s *File, now time.Time, limit int64) ([]Wait, int64, error) {
+func (p *Pass) readWithReader(f Source, s *File, now time.Time, limit int64, reader *bufio.Reader) ([]Wait, int64, error) {
 	openFn := p.openFile
 	if openFn == nil {
 		openFn = func(path string) (io.ReaderAt, io.Closer, error) {
@@ -1744,14 +1973,14 @@ func (p *Pass) read(f Source, s *File, now time.Time, limit int64) ([]Wait, int6
 		c.name = c.nameOf(c.cwd)
 	}
 	maps.Copy(c.seen, oldSeen)
-	pos, err := scan(c, rd, from, f.size, limit)
+	pos, err := scan(c, rd, from, f.size, limit, reader)
 	if err != nil {
 		return nil, pos - from, fmt.Errorf("транскрипт %s: %w", f.Key, err)
 	}
 	next := pos
 	open := c.rec.OpenStates()
-	if len(open) > 0 && !open[0].Start.IsZero() && now.Sub(open[0].Start) >= p.MaxOpen {
-		c.keep(c.rec.Close())
+	if expired, ok := p.expired(c.rec, now); ok {
+		c.keep(expired)
 		open = nil
 	}
 	s.Offset, s.Cwd = next, c.cwd
@@ -1766,13 +1995,13 @@ func (p *Pass) read(f Source, s *File, now time.Time, limit int64) ([]Wait, int6
 	return c.out, pos - from, nil
 }
 
-func scan(c *chunk, rd io.ReaderAt, from, size, limit int64) (int64, error) {
-	r := bufio.NewReaderSize(io.NewSectionReader(rd, from, max(size-from, 0)), 1<<20)
+func scan(c *chunk, rd io.ReaderAt, from, size, limit int64, reader *bufio.Reader) (int64, error) {
+	reader.Reset(io.NewSectionReader(rd, from, max(size-from, 0)))
 	pos := from
 	for pos-from < limit || c.open() {
-		raw, err := r.ReadSlice('\n')
+		raw, err := reader.ReadSlice('\n')
 		if errors.Is(err, bufio.ErrBufferFull) {
-			raw, err = readLong(r, raw)
+			raw, err = readLong(reader, raw)
 		}
 		if errors.Is(err, io.EOF) {
 			return pos, nil // недописанный хвост — следующему проходу
@@ -1804,9 +2033,12 @@ func (f Source) wait(w *waits.Wait, name string) Wait {
 		name = f.Project
 	}
 	out := Wait{
-		At: w.Start, End: w.End, Runner: f.Runner, Session: f.Session, Agent: f.Agent, Project: f.Project, Name: name,
+		At: w.Start, End: w.End, Runner: f.Runner, Session: f.Session, Project: f.Project, Name: name,
 		How: w.How, Class: w.Class, Command: w.Command, Calls: w.Calls, Repeats: w.Repeats, Tokens: w.Tokens,
 		Outcome: w.Outcome,
+	}
+	if f.Runner != RunnerCodex {
+		out.Agent = f.Agent
 	}
 	if !w.End.IsZero() {
 		out.Ms = w.End.Sub(w.Start).Milliseconds()

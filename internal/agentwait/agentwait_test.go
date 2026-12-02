@@ -1,11 +1,14 @@
 package agentwait
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -26,9 +29,79 @@ var stamp = time.Date(2026, 10, 27, 10, 0, 0, 0, time.UTC)
 
 func at(min int) string { return stamp.Add(time.Duration(min) * time.Minute).Format(time.RFC3339) }
 
+func readForTest(p *Pass, f Source, s *File, now time.Time, limit int64) ([]Wait, int64, error) {
+	return p.readWithReader(f, s, now, limit, bufio.NewReaderSize(bytes.NewReader(nil), 1<<20))
+}
+
+// read keeps older black-box probes working; production calls readWithReader
+// with the Run-scoped buffer.
+func (p *Pass) read(f Source, s *File, now time.Time, limit int64) ([]Wait, int64, error) {
+	return readForTest(p, f, s, now, limit)
+}
+
+func processWorkerTasksForTest(p *Pass, st *State, now time.Time) ([]Source, []error, error) {
+	if st.Files == nil {
+		st.Files = make(map[string]*File)
+	}
+	return p.processWorkerTasks(&st.Workers, st.Workers.Tasks, false, 0, st, now)
+}
+
 func hasKey[K comparable, V any](m map[K]V, key K) bool {
 	_, ok := m[key]
 	return ok
+}
+
+func TestCodexTokenCountReachesWaitRecognizer(t *testing.T) {
+	c := &chunk{rec: waits.New(), parser: transcript.NewParser(), src: Source{Runner: RunnerCodex},
+		seen: map[string]int64{}, linePos: map[int]int64{}, openAt: map[int]int64{}}
+	c.rec.Add(transcript.Event{Role: transcript.Cmd, Who: "exec_command", Text: "sleep 60", CallID: "c1", Time: stamp})
+	c.add([]byte(`{"timestamp":"2026-10-27T10:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":52},"last_token_usage":{"input_tokens":50,"total_tokens":52}}}}`), 0)
+	c.keep(c.rec.Close())
+	if len(c.out) != 1 || c.out[0].Tokens != 52 {
+		t.Fatalf("parsed Codex wait = %#v, want one wait with 52 tokens", c.out)
+	}
+}
+
+func TestCodexAgentDoesNotLeakIntoWait(t *testing.T) {
+	f := Source{Runner: RunnerCodex, Agent: "internal-marker"}
+	w := f.wait(&waits.Wait{Start: stamp}, "session")
+	if w.Agent != "" {
+		t.Fatalf("Codex Agent leaked into Wait: %q", w.Agent)
+	}
+}
+
+func TestWorkerFinalTaskSurvivesRootChange(t *testing.T) {
+	projects, workers := t.TempDir(), t.TempDir()
+	rel := filepath.Join("t", "codex", "sessions", "2026", "11", "18", "rollout-x.jsonl")
+	path := filepath.Join(workers, rel)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := RunnerCodex + "/" + filepath.ToSlash(rel)
+	st := &State{Started: true, Files: map[string]*File{key: {Offset: info.Size()}}, Workers: workerCache{
+		RootMod: 1,
+		Tasks: map[string]*workerTask{"t": {Done: true, Final: true, StatusRead: true,
+			Sources: []workerTranscript{{Key: key, Size: info.Size(), Mtime: info.ModTime().UnixNano()}}}},
+	}}
+	p := &Pass{Projects: projects, Workers: workers, Budget: 1 << 20, MaxOpen: 6 * time.Hour}
+	for round := range 2 {
+		if _, err := p.Run(st, stamp.Add(time.Duration(round)*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if st.Workers.Tasks["t"] == nil {
+			t.Fatalf("round %d: final task dropped from worker cache", round)
+		}
+		if s := st.Files[key]; s == nil || s.Offset != info.Size() {
+			t.Fatalf("round %d: transcript state lost: %+v", round, st.Files[key])
+		}
+	}
 }
 
 func TestStateRoundTripMainFormat(t *testing.T) {
@@ -655,12 +728,12 @@ func TestReadOpenIncremental(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := &Pass{Projects: projects, Workers: workers, Budget: 1 << 20, MaxOpen: 6 * time.Hour}
-	files, err := List(projects, workers)
+	files, err := listProjectSources(projects, nil)
 	if err != nil || len(files) != 1 {
 		t.Fatalf("List: %v, %v", files, err)
 	}
 	s := &File{}
-	if _, _, err := p.read(files[0], s, stamp.Add(time.Minute), 1<<20); err != nil {
+	if _, _, err := readForTest(p, files[0], s, stamp.Add(time.Minute), 1<<20); err != nil {
 		t.Fatal(err)
 	}
 	b, err := json.Marshal(s)
@@ -675,28 +748,28 @@ func TestReadOpenIncremental(t *testing.T) {
 	previous := initialInfo.Size()
 	appendLines(t, file, `{"type":"summary"}`, `{"type":"summary"}`)
 	info, _ := os.Stat(file)
-	files, err = List(projects, workers)
+	files, err = listProjectSources(projects, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	added := info.Size() - previous
-	got2, n2, err := p.read(files[0], s, stamp.Add(2*time.Minute), 1<<20)
+	got2, n2, err := readForTest(p, files[0], s, stamp.Add(2*time.Minute), 1<<20)
 	if err != nil || n2 != added || len(got2) != 0 {
 		t.Fatalf("второй проход: %+v, прочитал %d байт, дописано %d: %v", got2, n2, added, err)
 	}
 	previous = info.Size()
 	appendLines(t, file, notification(3, "bg"))
 	info, _ = os.Stat(file)
-	files, err = List(projects, workers)
+	files, err = listProjectSources(projects, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	added = info.Size() - previous
-	got, n3, err := p.read(files[0], s, stamp.Add(3*time.Minute), 1<<20)
+	got, n3, err := readForTest(p, files[0], s, stamp.Add(3*time.Minute), 1<<20)
 	if err != nil || n3 != added || len(got) != 1 {
 		t.Fatalf("третий проход: %+v, прочитано %d из %d: %v", got, n3, added, err)
 	}
-	full, _, err := p.read(files[0], &File{}, stamp.Add(3*time.Minute), 1<<20)
+	full, _, err := readForTest(p, files[0], &File{}, stamp.Add(3*time.Minute), 1<<20)
 	if err != nil || len(full) != 2 {
 		t.Fatalf("полный проход: %+v %v", full, err)
 	}
@@ -716,12 +789,12 @@ func TestReadOpenRestoresToolCall(t *testing.T) {
 	file := filepath.Join(projects, "p", "s.jsonl")
 	appendLines(t, file, call(0, "sleep", "sleep 60", false))
 	p := &Pass{Projects: projects, Workers: workers, Budget: 1 << 20, MaxOpen: 6 * time.Hour}
-	files, err := List(projects, workers)
+	files, err := listProjectSources(projects, nil)
 	if err != nil || len(files) != 1 {
 		t.Fatalf("List: %v, %v", files, err)
 	}
 	s := &File{}
-	if got, _, err := p.read(files[0], s, stamp.Add(time.Minute), 1<<20); err != nil || len(got) != 0 {
+	if got, _, err := readForTest(p, files[0], s, stamp.Add(time.Minute), 1<<20); err != nil || len(got) != 0 {
 		t.Fatalf("первый проход: %+v %v", got, err)
 	}
 	b, err := json.Marshal(s)
@@ -736,15 +809,15 @@ func TestReadOpenRestoresToolCall(t *testing.T) {
 	previous := s.Offset
 	appendLines(t, file, result(1, "sleep", ""), call(2, "other", "ls", false))
 	info, _ := os.Stat(file)
-	files, err = List(projects, workers)
+	files, err = listProjectSources(projects, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, n, err := p.read(files[0], s, stamp.Add(2*time.Minute), 1<<20)
+	got, n, err := readForTest(p, files[0], s, stamp.Add(2*time.Minute), 1<<20)
 	if err != nil || n != info.Size()-previous || len(got) != 1 || got[0].How != "sleep" {
 		t.Fatalf("продолжение: %+v, прочитано %d байт: %v", got, n, err)
 	}
-	full, _, err := p.read(files[0], &File{}, stamp.Add(2*time.Minute), 1<<20)
+	full, _, err := readForTest(p, files[0], &File{}, stamp.Add(2*time.Minute), 1<<20)
 	if err != nil || len(full) != 1 || got[0] != full[0] {
 		t.Fatalf("продолжение %+v, полный проход %+v: %v", got, full, err)
 	}
@@ -838,16 +911,16 @@ func TestReadKeepsLegacySeen(t *testing.T) {
 	file := filepath.Join(projects, "p", "s.jsonl")
 	p := &Pass{Projects: projects, Workers: workers, Budget: 1 << 20, MaxOpen: 6 * time.Hour}
 	appendLines(t, file, call(0, "old", "sleep 60", false), result(1, "old", ""), call(2, "done", "ls", false), result(2, "done", "ok"))
-	files, err := List(projects, workers)
+	files, err := listProjectSources(projects, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	base, _, err := p.read(files[0], &File{}, stamp.Add(time.Minute), 1<<20)
+	base, _, err := readForTest(p, files[0], &File{}, stamp.Add(time.Minute), 1<<20)
 	if err != nil || len(base) != 1 {
 		t.Fatalf("базовое ожидание: %+v %v", base, err)
 	}
 	s := &File{Seen: map[string]int64{"old": 0}}
-	got, _, err := p.read(files[0], s, stamp.Add(time.Minute), 1<<20)
+	got, _, err := readForTest(p, files[0], s, stamp.Add(time.Minute), 1<<20)
 	if err != nil || len(got) != 0 {
 		t.Fatalf("legacy Seen подавляет повтор: %+v %v", got, err)
 	}
@@ -863,20 +936,20 @@ func TestReadLineBaseOrdersPending(t *testing.T) {
 		call(0, "d", "sleep 1", false), result(0, "d", ""),
 		call(0, "old", "go test ./...", true))
 	p := &Pass{Projects: projects, Workers: workers, Budget: 1 << 20, MaxOpen: 6 * time.Hour}
-	files, err := List(projects, workers)
+	files, err := listProjectSources(projects, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := &File{}
-	if _, _, err := p.read(files[0], s, stamp.Add(time.Minute), 1<<20); err != nil {
+	if _, _, err := readForTest(p, files[0], s, stamp.Add(time.Minute), 1<<20); err != nil {
 		t.Fatal(err)
 	}
 	appendLines(t, file, call(420, "fresh", "go test ./...", true))
-	files, err = List(projects, workers)
+	files, err = listProjectSources(projects, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, _, err := p.read(files[0], s, stamp.Add(7*time.Hour), 1<<20)
+	got, _, err := readForTest(p, files[0], s, stamp.Add(7*time.Hour), 1<<20)
 	if err != nil || len(got) != 2 {
 		t.Fatalf("старое ожидание должно определить срок обоих ожиданий: %+v %v", got, err)
 	}
@@ -891,23 +964,23 @@ func TestReadSkipsWhenFileShrinks(t *testing.T) {
 		call(4, "c", "sleep 1", false), result(5, "c", ""),
 		call(6, "old", "sleep 30", false))
 	p := &Pass{Projects: projects, Workers: workers, Budget: 1 << 20, MaxOpen: 6 * time.Hour}
-	files, err := List(projects, workers)
+	files, err := listProjectSources(projects, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := &File{}
-	if _, _, err := p.read(files[0], s, stamp.Add(time.Minute), 1<<20); err != nil {
+	if _, _, err := readForTest(p, files[0], s, stamp.Add(time.Minute), 1<<20); err != nil {
 		t.Fatal(err)
 	}
 	short := result(2, "old", "") + "\n"
 	if err := os.WriteFile(file, []byte(short), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	files, err = List(projects, workers)
+	files, err = listProjectSources(projects, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, _, err := p.read(files[0], s, stamp.Add(3*time.Minute), 1<<20)
+	got, _, err := readForTest(p, files[0], s, stamp.Add(3*time.Minute), 1<<20)
 	if err != nil || len(got) != 0 || s.Pending == nil || s.Offset != int64(len(short)) {
 		t.Fatalf("пропустить укороченный файл: %+v, state=%+v, err=%v", got, s, err)
 	}
@@ -935,6 +1008,78 @@ func TestRunSkipsShortenedFileWithoutPending(t *testing.T) {
 	got, err := p.Run(st, stamp.Add(time.Minute))
 	if err != nil || len(got) != 0 || st.Files[key].Offset != short.Size() {
 		t.Fatalf("укороченный файл: got=%+v offset=%d want=%d err=%v", got, st.Files[key].Offset, short.Size(), err)
+	}
+}
+
+func TestRunIgnoresSubagentsFileAndPrunesUnreadableRoot(t *testing.T) {
+	projects, workers := t.TempDir(), t.TempDir()
+	session := filepath.Join(projects, "p", "s")
+	if err := os.MkdirAll(session, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(session, "subagents"), []byte("ordinary file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(projects, "p", "live.jsonl")
+	appendLines(t, file, `{"type":"summary"}`)
+	info, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := "claude/p/live.jsonl"
+	state := &State{Started: true, Files: map[string]*File{key: {Offset: info.Size()}}}
+	p := &Pass{Projects: projects, Workers: workers, Budget: 1 << 20, MaxOpen: 6 * time.Hour}
+	if _, err := p.Run(state, stamp); err != nil {
+		t.Fatalf("обычный файл subagents остановил проход: %v", err)
+	}
+	if state.Files[key] == nil {
+		t.Fatal("корректный проектный ключ неожиданно удалён")
+	}
+	if err := os.RemoveAll(projects); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(projects, []byte("closed root"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Run(state, stamp.Add(time.Minute)); err != nil {
+		t.Fatalf("ошибка листинга корня: %v", err)
+	}
+	if len(state.Files) != 0 {
+		t.Fatalf("ключи Claude должны удаляться при пустом Glob-результате: %#v", state.Files)
+	}
+}
+
+func TestWorkerStatusErrorDoesNotHideOffsetBeyondCachedSize(t *testing.T) {
+	workers := t.TempDir()
+	root, err := os.Stat(workers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := "codex/task/codex/sessions/2026/11/18/rollout-old.jsonl"
+	cache := &workerCache{RootMod: root.ModTime().UnixNano(), Tasks: map[string]*workerTask{
+		"task": {Sources: []workerTranscript{{Key: key, Size: 10, Mtime: stamp.UnixNano()}}},
+	}}
+	state := &State{Files: map[string]*File{key: {Offset: 11}}, Workers: *cache}
+	p := &Pass{Workers: workers, statStatus: func(string) (os.FileInfo, error) { return nil, os.ErrPermission }}
+	sources, errs, err := p.workerSources(state, stamp)
+	if err != nil || len(errs) != 1 || len(sources) != 1 || sources[0].Key != key {
+		t.Fatalf("source при ошибке статуса и offset>size: sources=%+v errs=%v err=%v", sources, errs, err)
+	}
+	if state.Files[key].listed {
+		t.Fatal("устаревший cache source ошибочно помечен дочитанным")
+	}
+}
+
+func TestCachedWorkerSourcesSkipsOffsetAtCachedSize(t *testing.T) {
+	key := "codex/task/codex/sessions/2026/11/18/rollout-old.jsonl"
+	state := &State{Files: map[string]*File{key: {Offset: 10}}}
+	pass := &Pass{Workers: t.TempDir()}
+	sources := pass.cachedWorkerSources("task", []workerTranscript{{Key: key, Size: 10}}, state, stamp, false)
+	if len(sources) != 0 {
+		t.Fatalf("дочитанный cached source вернулся: %+v", sources)
+	}
+	if !state.Files[key].listed {
+		t.Fatal("дочитанный cached source не помечен перечисленным")
 	}
 }
 
@@ -1020,12 +1165,12 @@ func TestReadErrorDoesNotCommitRecognizer(t *testing.T) {
 	file := filepath.Join(projects, "p", "s.jsonl")
 	appendLines(t, file, call(0, "bg", "go test ./...", true), result(0, "bg", "Command running in background with ID: b1."))
 	p := &Pass{Projects: projects, Workers: workers, Budget: 1 << 20, MaxOpen: 6 * time.Hour}
-	files, err := List(projects, workers)
+	files, err := listProjectSources(projects, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := &File{}
-	if _, _, err := p.read(files[0], s, stamp.Add(time.Minute), 1<<20); err != nil {
+	if _, _, err := readForTest(p, files[0], s, stamp.Add(time.Minute), 1<<20); err != nil {
 		t.Fatal(err)
 	}
 	before, err := json.Marshal(s)
@@ -1033,7 +1178,7 @@ func TestReadErrorDoesNotCommitRecognizer(t *testing.T) {
 		t.Fatal(err)
 	}
 	appendLines(t, file, call(1, "sleep", "sleep 60", false), result(2, "sleep", ""), call(3, "done", "ls", false), result(3, "done", "ok"))
-	files, err = List(projects, workers)
+	files, err = listProjectSources(projects, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1044,7 +1189,7 @@ func TestReadErrorDoesNotCommitRecognizer(t *testing.T) {
 	p.openFile = func(string) (io.ReaderAt, io.Closer, error) {
 		return &failedReader{data: data, failAt: int64(len(data))}, nilCloser{}, nil
 	}
-	if got, _, err := p.read(files[0], s, stamp.Add(3*time.Minute), 1<<20); err == nil || len(got) != 0 {
+	if got, _, err := readForTest(p, files[0], s, stamp.Add(3*time.Minute), 1<<20); err == nil || len(got) != 0 {
 		t.Fatalf("ошибка чтения должна отменить проход: %+v %v", got, err)
 	}
 	after, err := json.Marshal(s)
@@ -1056,11 +1201,11 @@ func TestReadErrorDoesNotCommitRecognizer(t *testing.T) {
 	}
 	p.openFile = nil
 	appendLines(t, file, notification(4, "bg"))
-	files, err = List(projects, workers)
+	files, err = listProjectSources(projects, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, _, err := p.read(files[0], s, stamp.Add(4*time.Minute), 1<<20)
+	got, _, err := readForTest(p, files[0], s, stamp.Add(4*time.Minute), 1<<20)
 	if err != nil || len(got) != 2 || got[0].How != "sleep" || got[1].How != "background" {
 		t.Fatalf("повтор после ошибки: %+v %v", got, err)
 	}
@@ -1233,7 +1378,7 @@ func TestRunBackfill(t *testing.T) {
 	if s := st.Files[key]; s == nil || s.Offset == 0 {
 		t.Errorf("rollout не прочитан: %+v", st.Files)
 	}
-	files, err := List(projects, workers)
+	files, err := listProjectSources(projects, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1360,7 +1505,7 @@ func TestWorkerFinalTasksAvoidStatusStat(t *testing.T) {
 	}, listWorker: func(string, string) ([]Source, error) { return nil, nil }}
 	for i := range count {
 		task := workerTask{}
-		if _, _, err := p.workerTaskSources(fmt.Sprintf("task-%05d", i), &task, stamp); err != nil {
+		if _, err := p.workerTaskSources(fmt.Sprintf("task-%05d", i), &task, stamp, &State{Files: map[string]*File{}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1369,11 +1514,13 @@ func TestWorkerFinalTasksAvoidStatusStat(t *testing.T) {
 		t.Fatalf("stat status.json до кеша: %d, want %d", before, count)
 	}
 	statCalls = 0
+	finalTasks := make(map[string]*workerTask, count)
 	for i := range count {
-		task := workerTask{Done: true, Final: true}
-		if _, _, err := p.workerTaskSources(fmt.Sprintf("task-%05d", i), &task, stamp); err != nil {
-			t.Fatal(err)
-		}
+		finalTasks[fmt.Sprintf("task-%05d", i)] = &workerTask{Done: true, Final: true}
+	}
+	st := &State{Files: make(map[string]*File), Workers: workerCache{Tasks: finalTasks}}
+	if _, _, err := processWorkerTasksForTest(p, st, stamp); err != nil {
+		t.Fatal(err)
 	}
 	if statCalls != 0 {
 		t.Fatalf("stat status.json для %d окончательных задач: %d; до кеша окончательности было бы %d", count, statCalls, before)
@@ -1409,18 +1556,18 @@ func TestWorkerLegacyDoneCacheMigratesOnce(t *testing.T) {
 	cachedRollout := []workerTranscript{{Key: RunnerCodex + "/legacy-final/codex/sessions/2026/11/19/rollout-1.jsonl", Size: 10, Mtime: 1}}
 	legacyFinal := workerTask{Done: true, StatusMod: finalInfo.ModTime().UnixNano(), StatusSize: finalInfo.Size(), Sources: cachedRollout}
 	legacyNoEnded := workerTask{Done: true, StatusMod: noEndedInfo.ModTime().UnixNano(), StatusSize: noEndedInfo.Size()}
+	st := &State{Files: map[string]*File{}, Workers: workerCache{Tasks: map[string]*workerTask{
+		"legacy-final": &legacyFinal, "legacy-no-ended": &legacyNoEnded,
+	}}}
 	noEndedStatus := filepath.Join(workers, "legacy-no-ended", "status.json")
 	for i := range 3 {
-		srcs, _, err := p.workerTaskSources("legacy-final", &legacyFinal, stamp.Add(time.Duration(i)*time.Minute))
+		srcs, _, err := processWorkerTasksForTest(p, st, stamp.Add(time.Duration(i)*time.Minute))
 		if err != nil {
 			t.Fatal(err)
 		}
 		// миграция и Final не теряют закешированные транскрипты: иначе открытое ожидание в них не дочитается
-		if len(srcs) != 1 || len(legacyFinal.Sources) != 1 {
-			t.Fatalf("pass %d: legacy final sources=%d cached=%d, want 1", i, len(srcs), len(legacyFinal.Sources))
-		}
-		if _, _, err := p.workerTaskSources("legacy-no-ended", &legacyNoEnded, stamp.Add(time.Duration(i)*time.Minute)); err != nil {
-			t.Fatal(err)
+		if len(srcs) != 1 || len(st.Workers.Tasks["legacy-final"].Sources) != 1 {
+			t.Fatalf("pass %d: legacy final sources=%d cached=%d, want 1", i, len(srcs), len(st.Workers.Tasks["legacy-final"].Sources))
 		}
 		if i == 0 {
 			// Same-size edit with the original mtime would be read again by a migration
@@ -1433,6 +1580,8 @@ func TestWorkerLegacyDoneCacheMigratesOnce(t *testing.T) {
 			}
 		}
 	}
+	legacyFinal = *st.Workers.Tasks["legacy-final"]
+	legacyNoEnded = *st.Workers.Tasks["legacy-no-ended"]
 	if stats != 4 || !legacyFinal.Final || legacyNoEnded.Final || !legacyNoEnded.Done || !legacyNoEnded.StatusRead {
 		t.Fatalf("old cache migration: status stats=%d final=%t no-ended done=%t final=%t read=%t", stats, legacyFinal.Final, legacyNoEnded.Done, legacyNoEnded.Final, legacyNoEnded.StatusRead)
 	}
@@ -1506,15 +1655,17 @@ func TestWorkerPruneMarkerMakesOldTaskFinal(t *testing.T) {
 		statusStats++
 		return os.Stat(path)
 	}}
-	task := workerTask{}
-	if _, _, err := p.workerTaskSources("task", &task, stamp); err != nil {
+	st := &State{Files: map[string]*File{}, Workers: workerCache{Tasks: map[string]*workerTask{"task": {}}}}
+	if _, _, err := processWorkerTasksForTest(p, st, stamp); err != nil {
 		t.Fatal(err)
 	}
+	task := *st.Workers.Tasks["task"]
 	if !task.Final || statusStats != 1 {
 		t.Fatalf("pruned task: Final=%t status stat calls=%d", task.Final, statusStats)
 	}
-	if _, skip, err := p.workerTaskSources("task", &task, stamp.Add(time.Minute)); err != nil || !skip || statusStats != 1 {
-		t.Fatalf("cached pruned task: skip=%t status stat calls=%d err=%v", skip, statusStats, err)
+	sources, _, err := processWorkerTasksForTest(p, st, stamp.Add(time.Minute))
+	if err != nil || len(sources) != 0 || statusStats != 1 {
+		t.Fatalf("cached pruned task: sources=%d status stat calls=%d err=%v", len(sources), statusStats, err)
 	}
 
 	// Age is only eligibility for prune. Without the marker, continuation remains possible.
@@ -1523,22 +1674,25 @@ func TestWorkerPruneMarkerMakesOldTaskFinal(t *testing.T) {
 		pruneStats++
 		return nil, os.ErrNotExist
 	}
-	stale := workerTask{}
-	if _, _, err := p.workerTaskSources("unpruned", &stale, stamp); err != nil {
+	st.Workers.Tasks["unpruned"] = &workerTask{}
+	if _, _, err := processWorkerTasksForTest(p, st, stamp); err != nil {
 		t.Fatal(err)
 	}
+	stale := *st.Workers.Tasks["unpruned"]
 	if stale.Final || stale.PruneCheckAt != stamp {
 		t.Fatalf("old unpruned task: Final=%t prune check=%v", stale.Final, stale.PruneCheckAt)
 	}
-	if _, _, err := p.workerTaskSources("unpruned", &stale, stamp.Add(workerPruneRecheck-time.Minute)); err != nil {
+	if _, _, err := processWorkerTasksForTest(p, st, stamp.Add(workerPruneRecheck-time.Minute)); err != nil {
 		t.Fatal(err)
 	}
+	stale = *st.Workers.Tasks["unpruned"]
 	if pruneStats != 1 {
 		t.Fatalf("prune проверен до истечения интервала: stat=%d want=1", pruneStats)
 	}
-	if _, _, err := p.workerTaskSources("unpruned", &stale, stamp.Add(workerPruneRecheck)); err != nil {
+	if _, _, err := processWorkerTasksForTest(p, st, stamp.Add(workerPruneRecheck)); err != nil {
 		t.Fatal(err)
 	}
+	stale = *st.Workers.Tasks["unpruned"]
 	if pruneStats != 2 {
 		t.Fatalf("prune не перепроверен через интервал: stat=%d want=2", pruneStats)
 	}
@@ -1749,6 +1903,32 @@ func TestWorkerCacheStatusChangeMarksCacheDirtyAndPersists(t *testing.T) {
 	}
 }
 
+func TestWorkerCacheRemovesNullTaskOnStatusError(t *testing.T) {
+	projects, workers := t.TempDir(), t.TempDir()
+	taskDir := filepath.Join(workers, "transient")
+	if err := os.MkdirAll(filepath.Join(taskDir, "status.json"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.Stat(workers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := &State{Started: true, Files: map[string]*File{}, Workers: workerCache{
+		RootMod: root.ModTime().UnixNano(), Tasks: map[string]*workerTask{"transient": nil},
+	}}
+	p := &Pass{Projects: projects, Workers: workers, Budget: 1 << 20}
+	_, errs, err := p.workerSources(st, stamp)
+	if err != nil || len(errs) == 0 {
+		t.Fatal("ошибка статуса задачи вернулась без ошибки")
+	}
+	if _, ok := st.Workers.Tasks["transient"]; ok {
+		t.Fatal("нулевая задача осталась в кеше после ошибки статуса при неизменном корне")
+	}
+	if !st.workersDirty {
+		t.Fatal("удаление нулевой задачи не пометило кеш для сохранения")
+	}
+}
+
 // Сводка: окна, классы по времени ожидания, примеры «прочего», очередь graft только верхнего уровня.
 func TestCollect(t *testing.T) {
 	now := stamp.Add(24 * time.Hour)
@@ -1834,5 +2014,59 @@ func TestGraftStatsRotated(t *testing.T) {
 	got, err := GraftStats(home)
 	if err != nil || !slices.Equal(got, want) {
 		t.Errorf("GraftStats = %q, %v; want %q", got, err, want)
+	}
+}
+
+// TestOpenAtCarriedAcrossRounds: two background waits open across rounds keep their OpenAt positions while
+// several lines arrive in the next round (the chunk's openAt/nextOpenAt swap must not alias).
+func TestOpenAtCarriedAcrossRounds(t *testing.T) {
+	projects, workers := t.TempDir(), t.TempDir()
+	file := filepath.Join(projects, "p", "s.jsonl")
+	appendLines(t, file, call(0, "bg1", "go test ./a", true), result(0, "bg1", "Command running in background with ID: b1."),
+		call(1, "bg2", "go test ./b", true), result(1, "bg2", "Command running in background with ID: b2."))
+	p := &Pass{Projects: projects, Workers: workers, Budget: 1 << 20, MaxOpen: 6 * time.Hour}
+	st := &State{Started: true, Files: map[string]*File{}}
+	if _, err := p.Run(st, stamp.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	s := st.Files["claude/p/s.jsonl"]
+	if s == nil || len(s.OpenAt) != 2 {
+		t.Fatalf("round 1 state: %+v", s)
+	}
+	want := maps.Clone(s.OpenAt)
+	appendLines(t, file, `{"type":"summary"}`, `{"type":"summary"}`, `{"type":"summary"}`)
+	if _, err := p.Run(st, stamp.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	s = st.Files["claude/p/s.jsonl"]
+	if !reflect.DeepEqual(s.OpenAt, want) {
+		t.Fatalf("OpenAt after round 2 = %v, want %v", s.OpenAt, want)
+	}
+}
+
+// TestTranscriptListErrorLoggedOnce: one warning per directory and error; a changed or recovered error warns again.
+func TestTranscriptListErrorLoggedOnce(t *testing.T) {
+	var buf bytes.Buffer
+	old := transcriptListLogger
+	transcriptListLogger = slog.New(slog.NewTextHandler(&buf, nil))
+	path := filepath.Join(t.TempDir(), "d")
+	t.Cleanup(func() {
+		transcriptListLogger = old
+		transcriptListErrors.Delete("open-dir\x00" + path)
+	})
+	count := func() int { return strings.Count(buf.String(), "transcript directory operation") }
+	logTranscriptDirOpen(path, errors.New("e1"))
+	logTranscriptDirOpen(path, errors.New("e1"))
+	if n := count(); n != 1 {
+		t.Fatalf("repeated error: %d warnings, want 1", n)
+	}
+	logTranscriptDirOpen(path, errors.New("e2"))
+	if n := count(); n != 2 {
+		t.Fatalf("changed error: %d warnings, want 2", n)
+	}
+	logTranscriptDirOpen(path, nil)
+	logTranscriptDirOpen(path, errors.New("e2"))
+	if n := count(); n != 3 {
+		t.Fatalf("error after recovery: %d warnings, want 3", n)
 	}
 }
