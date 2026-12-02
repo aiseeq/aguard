@@ -133,6 +133,9 @@ const (
 
 var journalReaderStallTimeout = 60 * time.Second
 var journalRetryDelay = 10 * time.Second
+var journalReadCatchupInterval = 5 * time.Second
+var journalReadCatchupMaxLag = 2 * time.Second
+var journalReadPollInterval = time.Second
 var journalStderrFactory = func() *cappedJournalBuffer { return &cappedJournalBuffer{} }
 var journalStopChild = stopJournalChildByDefault
 
@@ -389,7 +392,7 @@ func closeJournalEvents(s *journalLagState, now time.Time, live bool) {
 	if s.Open == nil {
 		return
 	}
-	if live && now.Sub(s.LastRead) >= 5*time.Second && s.LastRead.Sub(s.LastRealtime) <= 2*time.Second {
+	if live && now.Sub(s.LastRead) >= journalReadCatchupInterval && s.LastRead.Sub(s.LastRealtime) <= journalReadCatchupMaxLag {
 		appendJournalClosed(s, *s.Open)
 		s.Open = nil
 	}
@@ -821,7 +824,7 @@ func (a *app) consumeJournalLagChild(ctx context.Context, path string, state *jo
 		case raw := <-lines:
 			lastReadAt = time.Now()
 			skippedRows.add(a.recordJournalLagRawRow(path, state, raw, lastReadAt))
-		case <-time.After(time.Second):
+		case <-time.After(journalReadPollInterval):
 			a.closeIdleJournalEvent(path, state)
 			if time.Since(lastReadAt) >= journalReaderStallTimeout {
 				readerRunning = false
