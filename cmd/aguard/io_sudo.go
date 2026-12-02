@@ -52,10 +52,40 @@ type sudoCacheEntry struct {
 type sudoLookupCache struct {
 	mu        sync.Mutex
 	bySession map[string][]sudoCacheEntry
+	// failedAt — время случая, на котором поиск сеанса упал (таймаут journalctl и подобное), по номеру сеанса и boot ID.
+	// Ошибка не записывается промахом, но повтор чтения журнала откладывается на sudoNegativeCacheWindow: во фризе каждый
+	// следующий случай того же сеанса иначе снова читает журнал за сутки и сам держит диск (io-freeze-aguard-2, 01.12 10:52).
+	failedAt map[string]time.Time
 }
 
 func newSudoLookupCache() *sudoLookupCache {
-	return &sudoLookupCache{bySession: make(map[string][]sudoCacheEntry)}
+	return &sudoLookupCache{bySession: make(map[string][]sudoCacheEntry), failedAt: make(map[string]time.Time)}
+}
+
+func sudoFailureKey(number, bootID string) string {
+	return number + "\x00" + bootID
+}
+
+// recentFailure — время недавней ошибки поиска того же сеанса в пределах sudoNegativeCacheWindow от at.
+func (c *sudoLookupCache) recentFailure(number, bootID string, at time.Time) (time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	failed, ok := c.failedAt[sudoFailureKey(number, bootID)]
+	if !ok || at.Sub(failed).Abs() > sudoNegativeCacheWindow {
+		return time.Time{}, false
+	}
+	return failed, true
+}
+
+func (c *sudoLookupCache) addFailure(number, bootID string, at time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key, failed := range c.failedAt {
+		if at.Sub(failed) > sudoNegativeCacheWindow {
+			delete(c.failedAt, key)
+		}
+	}
+	c.failedAt[sudoFailureKey(number, bootID)] = at
 }
 
 func (c *sudoLookupCache) find(number, bootID string, at time.Time) (*iowatch.SudoInfo, bool) {
@@ -151,10 +181,15 @@ func (a *app) sudoInfoWithTimeout(ctx context.Context, c *iowatch.Case, cache *s
 			}
 			continue
 		}
+		if failed, ok := cache.recentFailure(number, c.BootID, c.Start); ok {
+			lookupErrors = append(lookupErrors, fmt.Errorf("session-c%s: поиск отложен после ошибки журнала на случае %s", number, failed.Format("15:04:05")))
+			continue
+		}
 		if info == nil {
 			var err error
 			info, err = a.lookupSudoSession(ctx, number, c.BootID, c.Start, live && fullRootPath, journalTimeout)
 			if err != nil {
+				cache.addFailure(number, c.BootID, c.Start)
 				lookupErrors = append(lookupErrors, fmt.Errorf("session-c%s: %w", number, err))
 				continue
 			}

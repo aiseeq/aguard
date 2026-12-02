@@ -373,7 +373,7 @@ func TestSudoLogindFallbackHasFiveSecondBound(t *testing.T) {
 	}
 }
 
-func TestSudoMissIsRetried(t *testing.T) {
+func TestSudoErrorIsRetriedAfterPause(t *testing.T) {
 	_, sudo, logind := sudoFixture(t)
 	calls := 0
 	a := appWithSudoFixture(sudo, logind)
@@ -384,12 +384,26 @@ func TestSudoMissIsRetried(t *testing.T) {
 		}
 		return appWithSudoFixture(sudo, logind).sudoJournalSource(ctx, since, until, filters...)
 	}
-	c := iowatch.Case{Start: time.UnixMicro(1794737305000000), Culprits: &iowatch.Culprit{Main: "/user.slice/user-0.slice/session-c497.scope"}}
+	start := time.UnixMicro(1794737305000000)
+	c := iowatch.Case{Start: start, Culprits: &iowatch.Culprit{Main: "/user.slice/user-0.slice/session-c497.scope"}}
 	cache := newSudoLookupCache()
+	if err := a.sudoInfo(context.Background(), &c, cache, false); err == nil {
+		t.Fatal("journal error was not reported")
+	}
+	// Тот же сеанс в окне паузы: журнал не читается снова, ошибка названа, промахом не записана.
+	near := iowatch.Case{Start: start.Add(sudoNegativeCacheWindow), Culprits: c.Culprits}
+	err := a.sudoInfo(context.Background(), &near, cache, false)
+	if err == nil || !strings.Contains(err.Error(), "отложен") || calls != 1 || near.Sudo != nil {
+		t.Fatalf("lookup inside the pause after an error: err=%v calls=%d info=%+v, want deferred error and no journal read", err, calls, near.Sudo)
+	}
+	// После паузы — новый поиск, и он находит сеанс: ошибка не стала вечным промахом.
 	_ = a.sudoInfo(context.Background(), &c, cache, false)
-	_ = a.sudoInfo(context.Background(), &c, cache, false)
-	if c.Sudo == nil || calls < 2 {
-		t.Fatalf("failed lookup was cached as a permanent miss: info=%+v calls=%d", c.Sudo, calls)
+	if c.Sudo != nil {
+		t.Fatalf("same case retried inside the pause: info=%+v", c.Sudo)
+	}
+	later := iowatch.Case{Start: start.Add(sudoNegativeCacheWindow + time.Second), Culprits: c.Culprits}
+	if err := a.sudoInfo(context.Background(), &later, cache, false); err != nil || later.Sudo == nil || calls < 2 {
+		t.Fatalf("failed lookup was cached as a permanent miss: err=%v info=%+v calls=%d", err, later.Sudo, calls)
 	}
 }
 
