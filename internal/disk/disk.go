@@ -55,18 +55,18 @@ type Config struct {
 	// Track — снимки слежения aguard по ~/.cache и ~/.local/state (экземпляр track-home): кто создал запись.
 	// Первый свежий из списка; нет ни одного — создатель неизвестен.
 	Track []string `toml:"track"`
-	// FreeMin — нижняя граница свободного места на /home: ниже — письмо лиду и FreeTell раз в сутки, пока не поднимется
-	// выше порога с запасом freeRearm
-	// (задание git-admin 28.10: go-build растёт до полки 300–500 ГБ, по сигналу — go clean -cache). Свой режим FreeMode:
-	// mode наблюдателя — log, а этот сигнал шлётся.
+	// FreeMin — нижняя граница свободного места на /home (задание git-admin 28.10: go-build растёт до полки 300–500 ГБ,
+	// по сигналу — go clean -cache). Ниже неё раз в сутки сразу пишем первому живому из FreeTell, иначе лиду; отметка
+	// снимается после подъёма выше порога с запасом freeRearm. Свой режим FreeMode: mode наблюдателя — log, а этот
+	// сигнал шлётся.
 	FreeMin  policy.Size `toml:"free_min"`
 	FreeMode string      `toml:"free_mode"` // off | log | alert
-	FreeTell []string    `toml:"free_tell"` // кому сверх лида
+	FreeTell []string    `toml:"free_tell"` // адресаты-кандидаты по порядку; лид — запасной
 	// FastEvery — письмо о быстрой убыли одной пары (хозяин, запись) не чаще; раньше — если рост с прошлого письма не
 	// меньше роста в нём (удвоение) или свободное убыло с него ещё на fast.
 	FastEvery policy.Duration `toml:"fast_every"`
 	// Прогноз запаса: скорость убыли свободного места — за forecast_window, и только если убыль есть и за последний
-	// forecast_recent; до free_min меньше forecast_within — письмо лиду и free_tell раз в сутки.
+	// forecast_recent; до free_min меньше forecast_within — одному получателю (первый живой free_tell, иначе лид) раз в сутки.
 	ForecastWindow policy.Duration `toml:"forecast_window"`
 	ForecastRecent policy.Duration `toml:"forecast_recent"`
 	ForecastWithin policy.Duration `toml:"forecast_within"`

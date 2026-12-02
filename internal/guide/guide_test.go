@@ -258,6 +258,8 @@ func TestLetterRegistryMatchesSendCalls(t *testing.T) {
 					idx = 3
 				case "diskSend":
 					idx = 4
+				case "diskFreeLetter":
+					idx = 3
 				case "ioSend", "tmpSend":
 					idx = 2
 				case "nightEmail":
@@ -298,7 +300,7 @@ func TestLetterRegistryMatchesSendCalls(t *testing.T) {
 					}
 				case *ast.Ident:
 					forwarded := v.Name == "kind" && (enclosing == "sendAlive" || enclosing == "sendUrgent" || enclosing == "sendSocket" || enclosing == "deliverSocket" || enclosing == "tmpSend" || enclosing == "nightEmail" || enclosing == "codexSend" || enclosing == "cpuSend" || enclosing == "nightRound")
-					forwarded = forwarded || v.Name == "guideKind" && (enclosing == "diskSend" || enclosing == "ioSend" || enclosing == "tmpSend" || enclosing == "nightEmail")
+					forwarded = forwarded || v.Name == "guideKind" && (enclosing == "diskSend" || enclosing == "diskFreeLetter" || enclosing == "ioSend" || enclosing == "tmpSend" || enclosing == "nightEmail")
 					mappedAt := token.NoPos
 					if enclosingBody != nil {
 						ast.Inspect(enclosingBody, func(inner ast.Node) bool {

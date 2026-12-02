@@ -569,36 +569,36 @@ func TestMeasureCanceled(t *testing.T) {
 	}
 }
 
-// TestFreeTold — ниже free_min письмо сразу, дальше раз в сутки; не дошло — повтор через час только этому адресату;
+// TestFreeTold — ниже free_min письмо сразу, дальше раз в сутки; не дошло — повтор через час;
 // место поднялось — следующее падение снова сразу; отметки переживают перезапуск (файл).
 func TestFreeTold(t *testing.T) {
 	c := Default()
 	c.FreeMin = 150 << 30
 	at := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
 	low, high := int64(140<<30), int64(160<<30)
-	to := []string{"lead", "git-admin", "lead"}
 	path := filepath.Join(t.TempDir(), "free.json")
 	steps := []struct {
 		after time.Duration
 		free  int64
-		want  []string
-		sent  map[string]bool // нет в карте — дошло
+		want  bool
+		sent  bool
 	}{
-		{0, high, nil, nil},
-		{time.Hour, low, []string{"lead", "git-admin"}, map[string]bool{"git-admin": false}},
-		{90 * time.Minute, low, nil, nil},
-		{2 * time.Hour, low, []string{"git-admin"}, nil},
-		{25 * time.Hour, low, []string{"lead"}, nil},
-		{26 * time.Hour, high, nil, nil},
-		{27 * time.Hour, low, []string{"lead", "git-admin"}, nil},
+		{0, high, false, false},
+		{time.Hour, low, true, false},
+		{90 * time.Minute, low, false, false},
+		{2 * time.Hour, low, true, true},
+		{25 * time.Hour, low, false, false},
+		{26 * time.Hour, low, true, false},
+		{27 * time.Hour, high, false, false},
+		{28 * time.Hour, low, true, true},
 		// у порога: чуть выше free_min, но ниже запаса — отметки целы, новое падение в пределах суток письма не даёт
-		{28 * time.Hour, 151 << 30, nil, nil},
-		{29 * time.Hour, 149 << 30, nil, nil},
-		{30 * time.Hour, 154 << 30, nil, nil},
-		{31 * time.Hour, 149 << 30, nil, nil},
+		{29 * time.Hour, 151 << 30, false, false},
+		{30 * time.Hour, 149 << 30, false, false},
+		{31 * time.Hour, 154 << 30, false, false},
+		{32 * time.Hour, 149 << 30, false, false},
 		// выше порога с запасом — отметки сняты, следующее падение — сразу
-		{32 * time.Hour, 155 << 30, nil, nil},
-		{33 * time.Hour, 149 << 30, []string{"lead", "git-admin"}, nil},
+		{33 * time.Hour, 155 << 30, false, false},
+		{34 * time.Hour, 149 << 30, true, true},
 	}
 	for _, st := range steps {
 		told, err := LoadFreeTold(path)
@@ -606,17 +606,41 @@ func TestFreeTold(t *testing.T) {
 			t.Fatal(err)
 		}
 		now := at.Add(st.after)
-		got := told.Due(&c, now, st.free, to)
-		if !slices.Equal(got, st.want) {
-			t.Fatalf("через %s свободно %d ГиБ: адресаты %v, ждал %v", st.after, st.free>>30, got, st.want)
+		got := told.Due(&c, now, st.free)
+		if got != st.want {
+			t.Fatalf("через %s свободно %d ГиБ: пора=%v, ждал %v", st.after, st.free>>30, got, st.want)
 		}
-		for _, n := range got {
-			sent, ok := st.sent[n]
-			told.Mark(n, now, sent || !ok)
+		if got {
+			told.Mark(now, st.sent)
 		}
 		if err := told.Save(path); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestFreeToldLegacyMarksUseLatest(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "free.json")
+	early := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
+	late := early.Add(24 * time.Hour)
+	data := fmt.Sprintf(`{"lead":%q,"git-admin":%q}`, early.Format(time.RFC3339Nano), late.Format(time.RFC3339Nano))
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	told, err := LoadFreeTold(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(told) != 1 || !told[lowFreeToldKey].Equal(late) || told.Pending(late.Add(-time.Second)) {
+		t.Fatalf("старые отметки не сведены к поздней: %v", told)
+	}
+	if err := told.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	var saved map[string]time.Time
+	b, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(b, &saved) != nil || len(saved) != 1 || !saved[lowFreeToldKey].Equal(late) {
+		t.Fatalf("сохранённые отметки: %s; %v", b, err)
 	}
 }
 

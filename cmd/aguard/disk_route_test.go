@@ -81,6 +81,133 @@ func alertDiskConfig() disk.Config {
 	return cfg
 }
 
+func TestDiskFreeRecipientPicksFirstLiveOrLead(t *testing.T) {
+	t.Run("first live in configured order", func(t *testing.T) {
+		a, _ := diskRouteApp(t)
+		liveNamed(t, a, "lead", "git-admin")
+		cfg := alertDiskConfig()
+		cfg.FreeTell = []string{"offline", "git-admin"}
+		to, reason := a.diskFreeRecipient(&cfg)
+		if to != "git-admin" || reason != "" {
+			t.Fatalf("получатель %q, причина %q", to, reason)
+		}
+	})
+	t.Run("all offline", func(t *testing.T) {
+		a, _ := diskRouteApp(t)
+		liveNamed(t, a, "lead")
+		cfg := alertDiskConfig()
+		to, reason := a.diskFreeRecipient(&cfg)
+		if to != "lead" || reason != "git-admin" {
+			t.Fatalf("получатель %q, причина %q", to, reason)
+		}
+	})
+	t.Run("empty list", func(t *testing.T) {
+		a, _ := diskRouteApp(t)
+		liveNamed(t, a, "lead")
+		cfg := alertDiskConfig()
+		cfg.FreeTell = nil
+		to, reason := a.diskFreeRecipient(&cfg)
+		if to != "lead" || reason != "" {
+			t.Fatalf("получатель %q, причина %q", to, reason)
+		}
+	})
+}
+
+func TestDiskFreeFailedFreeTellFallsBackToLead(t *testing.T) {
+	a, _ := diskRouteApp(t)
+	got := liveNamed(t, a, "lead", "git-admin")
+	deadSocket(t, a, "git-admin")
+	cfg := alertDiskConfig()
+	if !a.diskFreeLetter(&cfg, true, "free", "disk.low_free", "test", 100<<30) {
+		t.Fatal("письмо лиду после ошибки git-admin не подтверждено")
+	}
+	if m := letter(t, got["lead"], "лиду после сбоя git-admin"); !strings.Contains(m, "test") {
+		t.Fatalf("письмо лиду: %q", m)
+	}
+	noLetter(t, got["git-admin"], "неработающему сокету git-admin")
+}
+
+func TestDiskFreeRegistryErrorWarnsOnce(t *testing.T) {
+	a, logged := diskRouteApp(t)
+	regDir := filepath.Join(t.TempDir(), "registry-file")
+	if err := os.WriteFile(regDir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.reg = session.Registry{Dir: regDir, ProcRoot: "/proc"}
+	cfg := alertDiskConfig()
+	cfg.FreeTell = []string{"lead"}
+	if a.diskFreeLetter(&cfg, true, "free", "disk.low_free", "test", 100<<30) {
+		t.Fatal("письмо неожиданно доставлено без реестра")
+	}
+	warnings := 0
+	for line := range strings.SplitSeq(logged.String(), "\n") {
+		if strings.Contains(line, "level=WARN") && strings.Contains(line, "реестр сессий") {
+			warnings++
+		}
+	}
+	if got := warnings; got != 1 {
+		t.Fatalf("предупреждений об ошибке реестра: %d, журнал:\n%s", got, logged.String())
+	}
+}
+
+func TestDiskFreeOfflineFreeTellSendsOnlyToLead(t *testing.T) {
+	a, _ := diskRouteApp(t)
+	got := liveNamed(t, a, "lead")
+	alive, err := a.reg.Alive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := alive["git-admin"]; ok {
+		t.Fatal("git-admin неожиданно остался в реестре")
+	}
+	cfg := alertDiskConfig()
+	if err := a.diskFree(&cfg, &disk.State{}, time.Now(), 100<<30); err != nil {
+		t.Fatal(err)
+	}
+	letter(t, got["lead"], "единственное письмо лиду при недоступном git-admin")
+	noLetter(t, got["lead"], "повторное письмо лиду в том же проходе")
+}
+
+func TestDiskFreeAndForecastFailedDeliveryRetryAfterFreeRetry(t *testing.T) {
+	t.Run("free", func(t *testing.T) {
+		a, _ := diskRouteApp(t)
+		liveNamed(t, a, "lead", "git-admin")
+		deadSocket(t, a, "lead")
+		deadSocket(t, a, "git-admin")
+		cfg := alertDiskConfig()
+		now := time.Now()
+		if err := a.diskFree(&cfg, &disk.State{}, now, 100<<30); err != nil {
+			t.Fatal(err)
+		}
+		told, err := disk.LoadFreeTold(filepath.Join(a.dir("disk"), "free.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(told) != 1 || !told["low_free"].Equal(now.Add(time.Hour)) {
+			t.Fatalf("отметка после двух неудачных отправок: %v", told)
+		}
+	})
+	t.Run("forecast", func(t *testing.T) {
+		a, _ := diskRouteApp(t)
+		liveNamed(t, a, "lead", "git-admin")
+		deadSocket(t, a, "lead")
+		deadSocket(t, a, "git-admin")
+		cfg := alertDiskConfig()
+		now := time.Now()
+		path := forecastSeries(t, a, now)
+		if err := a.diskForecast(&cfg, now, 260<<30); err != nil {
+			t.Fatal(err)
+		}
+		st, err := disk.LoadForecast(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(st.Told) != 1 || !st.Told["low_free"].Equal(now.Add(time.Hour)) {
+			t.Fatalf("отметка после двух неудачных отправок: %v", st.Told)
+		}
+	})
+}
+
 func letter(t *testing.T, ch <-chan string, who string) string {
 	t.Helper()
 	select {
@@ -245,8 +372,7 @@ func TestDiskRouteTraceNoProjectToLead(t *testing.T) {
 	}
 }
 
-// Сценарий 6 в демоне: ряд переживает перезапуск (forecast.json), письмо лиду и free_tell «~11 ч до 150 ГБ» — раз в
-// сутки; строка журнала — только при смене вывода.
+// Сценарий 6: прогноз получает один адресат (живой free_tell), раз в сутки; строка журнала — только при смене вывода.
 func TestDiskForecastLetterDailyAndLineOnChange(t *testing.T) {
 	a, _ := diskRouteApp(t)
 	got := liveNamed(t, a, "lead", "git-admin")
@@ -263,11 +389,10 @@ func TestDiskForecastLetterDailyAndLineOnChange(t *testing.T) {
 	if err := a.diskForecast(&cfg, now, 260<<30); err != nil {
 		t.Fatal(err)
 	}
-	for _, who := range []string{"lead", "git-admin"} {
-		if m := letter(t, got[who], who); !strings.Contains(m, "~11 ч до 150 ГБ") {
-			t.Fatalf("письмо %s: %s", who, m)
-		}
+	if m := letter(t, got["git-admin"], "git-admin"); !strings.Contains(m, "~11 ч до 150 ГБ") {
+		t.Fatalf("письмо git-admin: %s", m)
 	}
+	noLetter(t, got["lead"], "лиду при живом git-admin")
 	if err := a.diskForecast(&cfg, now.Add(time.Minute), 260<<30-160<<20); err != nil {
 		t.Fatal(err)
 	}
@@ -443,7 +568,7 @@ func forecastSeries(t *testing.T, a *app, now time.Time) string {
 	return path
 }
 
-// Дефект 2: mode = log — письма прогноза нет ни лиду, ни free_tell, только журнал «написал бы».
+// В mode=log выбирается тот же один живой адресат, но письмо остаётся только в журнале.
 func TestDiskForecastLogModeNoLetter(t *testing.T) {
 	a, logged := diskRouteApp(t)
 	got := liveNamed(t, a, "lead", "git-admin")
@@ -456,14 +581,14 @@ func TestDiskForecastLogModeNoLetter(t *testing.T) {
 	}
 	noLetter(t, got["lead"], "лиду в режиме log")
 	noLetter(t, got["git-admin"], "git-admin в режиме log")
-	if s := logged.String(); !strings.Contains(s, "написал бы\" session=lead kind=forecast") ||
-		!strings.Contains(s, "написал бы\" session=git-admin kind=forecast") {
+	if s := logged.String(); !strings.Contains(s, "написал бы\" session=git-admin kind=forecast") ||
+		strings.Contains(s, "написал бы\" session=lead kind=forecast") {
 		t.Fatalf("журнал:\n%s", s)
 	}
 }
 
-// Дефект 3: отметка письма прогноза — ушло — следующее не раньше суток; не ушло (адресата нет) — повтор через час.
-func TestDiskForecastMarkSentAndRetry(t *testing.T) {
+// При отсутствии живого free_tell прогноз сразу идёт лиду и смена адресата не повторяет его в течение суток.
+func TestDiskForecastOfflineRecipientUsesLeadOncePerDay(t *testing.T) {
 	a, _ := diskRouteApp(t)
 	got := liveNamed(t, a, "lead") // git-admin не в сети: письмо ему не уходит
 	cfg := alertDiskConfig()
@@ -481,21 +606,18 @@ func TestDiskForecastMarkSentAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	letter(t, got["lead"], "лиду")
-	if tl := told(); !tl["lead"].Equal(now.Add(24*time.Hour)) || !tl["git-admin"].Equal(now.Add(time.Hour)) {
+	if tl := told(); len(tl) != 1 || !tl["low_free"].Equal(now.Add(24*time.Hour)) {
 		t.Fatalf("отметки: %v", tl)
 	}
-	// Через 30 мин git-admin ещё ждёт; через час — повтор ему (снова не ушло — ещё час), лиду — нет до суток.
+	// Через час прогноз остаётся ниже порога, но отметка не зависит от смены выбранного адресата.
 	if err := a.diskForecast(&cfg, now.Add(30*time.Minute), 255<<30); err != nil {
 		t.Fatal(err)
-	}
-	if tl := told(); !tl["git-admin"].Equal(now.Add(time.Hour)) {
-		t.Fatalf("повтор git-admin раньше часа: %v", tl)
 	}
 	if err := a.diskForecast(&cfg, now.Add(time.Hour), 250<<30); err != nil {
 		t.Fatal(err)
 	}
 	noLetter(t, got["lead"], "лиду раньше суток")
-	if tl := told(); !tl["git-admin"].Equal(now.Add(2*time.Hour)) || !tl["lead"].Equal(now.Add(24*time.Hour)) {
+	if tl := told(); len(tl) != 1 || !tl["low_free"].Equal(now.Add(24*time.Hour)) {
 		t.Fatalf("отметки через час: %v", tl)
 	}
 }

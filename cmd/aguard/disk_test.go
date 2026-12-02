@@ -129,29 +129,128 @@ func TestDiskFactsStopsWaitingForGrandchildStdoutOnCancel(t *testing.T) {
 	}
 }
 
-// Сигнал о свободном месте: отметки по адресатам — в free.json сразу после писем; дошедшему следующее через сутки,
-// недошедшему (сессии нет) — повтор через час (8e8571b).
-func TestDiskFreeMarksEachRecipient(t *testing.T) {
-	a, _ := testIOApp(t)
-	if err := os.MkdirAll(a.dir("disk"), 0o700); err != nil { // папку заводит run демона
-		t.Fatal(err)
-	}
-	got := liveLead(t, a)
+// Отметка free — одна на письмо: смена git-admin на лида в течение суток не вызывает повтора.
+func TestDiskFreeOneRecipientAndDailyMark(t *testing.T) {
+	a, _ := diskRouteApp(t)
+	got := liveNamed(t, a, "lead", "git-admin")
 	cfg := disk.Default()
 	cfg.Lead, cfg.FreeTell, cfg.FreeMode, cfg.FreeMin = "lead", []string{"git-admin"}, disk.FreeAlert, 150<<30
 	now := time.Date(2026, 10, 31, 12, 0, 0, 0, time.Local)
 	if err := a.diskFree(&cfg, &disk.State{}, now, 140<<30); err != nil {
 		t.Fatal(err)
 	}
-	if msg := <-got; !strings.Contains(msg, "свободно 140") {
-		t.Fatalf("письмо лиду: %q", msg)
-	}
+	letter(t, got["git-admin"], "единственное письмо git-admin")
+	noLetter(t, got["lead"], "лиду при живом git-admin")
 	told, err := disk.LoadFreeTold(filepath.Join(a.dir("disk"), "free.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !told["lead"].Equal(now.Add(24*time.Hour)) || !told["git-admin"].Equal(now.Add(time.Hour)) {
-		t.Fatalf("отметки в free.json: %v", told)
+	if len(told) != 1 || !told["low_free"].Equal(now.Add(24*time.Hour)) {
+		t.Fatalf("отметка в free.json: %v", told)
+	}
+
+	// Убираем git-admin из реестра: выбор меняется на лида, но письмо до конца суток не повторяется.
+	entries, err := os.ReadDir(a.reg.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	removed := 0
+	for _, entry := range entries {
+		path := filepath.Join(a.reg.Dir, entry.Name())
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var info session.Info
+		if json.Unmarshal(b, &info) == nil && info.Name == "git-admin" {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			removed++
+		}
+	}
+	if removed != 1 {
+		t.Fatalf("из реестра удалено записей git-admin: %d, ждали 1", removed)
+	}
+	if err := a.diskFree(&cfg, &disk.State{}, now.Add(time.Hour), 140<<30); err != nil {
+		t.Fatal(err)
+	}
+	noLetter(t, got["lead"], "лиду после смены адресата в течение суток")
+}
+
+func TestDiskFreeEmptyTellGoesToLead(t *testing.T) {
+	a, _ := diskRouteApp(t)
+	got := liveNamed(t, a, "lead")
+	cfg := disk.Default()
+	cfg.Lead, cfg.FreeTell, cfg.FreeMode, cfg.FreeMin = "lead", nil, disk.FreeAlert, 150<<30
+	if err := a.diskFree(&cfg, &disk.State{}, time.Now(), 140<<30); err != nil {
+		t.Fatal(err)
+	}
+	letter(t, got["lead"], "лиду при пустом free_tell")
+}
+
+func TestDiskFreeTestPrintsChosenRecipient(t *testing.T) {
+	a, out := testIOApp(t)
+	liveNamed(t, a, "lead", "git-admin")
+	cfg := disk.Default()
+	cfg.Lead, cfg.FreeTell, cfg.FreeMin = "lead", []string{"git-admin"}, 100<<50
+	if err := os.MkdirAll(a.dir("disk"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&disk.State{}).Save(filepath.Join(a.dir("disk"), "state.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.diskFreeTest(&cfg, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "кому: git-admin\n") {
+		t.Fatalf("free-test не показал адресата: %q", out.String())
+	}
+}
+
+func TestDiskFreeTestPrintsOfflineReason(t *testing.T) {
+	a, out := testIOApp(t)
+	liveNamed(t, a, "lead")
+	alive, err := a.reg.Alive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := alive["git-admin"]; ok {
+		t.Fatal("git-admin неожиданно остался в реестре")
+	}
+	cfg := disk.Default()
+	cfg.Lead, cfg.FreeTell, cfg.FreeMin = "lead", []string{"git-admin"}, 100<<50
+	if err := os.MkdirAll(a.dir("disk"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&disk.State{}).Save(filepath.Join(a.dir("disk"), "state.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.diskFreeTest(&cfg, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	const want = "кому: lead (git-admin не в сети)\n"
+	if got := strings.Count(out.String(), want); got != 1 {
+		t.Fatalf("free-test: строка %q встретилась %d раз, вывод: %q", want, got, out.String())
+	}
+}
+
+func TestDiskFreeTestLeadAlreadyListedHasNoOfflineReason(t *testing.T) {
+	a, out := testIOApp(t)
+	liveNamed(t, a, "some-other-session")
+	cfg := disk.Default()
+	cfg.Lead, cfg.FreeTell, cfg.FreeMin = "lead", []string{"lead"}, 100<<50
+	if err := os.MkdirAll(a.dir("disk"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&disk.State{}).Save(filepath.Join(a.dir("disk"), "state.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.diskFreeTest(&cfg, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "кому: lead\n") || strings.Contains(out.String(), "lead (lead не в сети)") {
+		t.Fatalf("строка адресата: %q", out.String())
 	}
 }
 

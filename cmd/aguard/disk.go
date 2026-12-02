@@ -92,7 +92,7 @@ func (a *app) diskCmd(ctx context.Context, args []string) error {
 	case "free-test":
 		fl := flag.NewFlagSet("disk free-test", flag.ContinueOnError)
 		minFree := fl.String("min", "", "порог вместо free_min (например, 2T — выше нынешнего свободного)")
-		to := fl.String("to", "", "кому вместо лида и free_tell; пусто — только напечатать")
+		to := fl.String("to", "", "кому отправить проверочное письмо (вместо выбранного получателя); пусто — только напечатать")
 		parse(fl, rest)
 		return a.diskFreeTest(&cfg.Disk, *minFree, *to)
 	case "report":
@@ -665,37 +665,28 @@ func lastLine(b []byte) string {
 	return lines[len(lines)-1]
 }
 
-// diskFree — сигнал «свободно меньше free_min»: кому пора — письмо, отметки — сразу в free.json.
+// diskFree — сигнал «свободно меньше free_min»: письмо одному выбранному адресату, отметка — в free.json.
 func (a *app) diskFree(cfg *disk.Config, st *disk.State, now time.Time, free int64) error {
 	path := filepath.Join(a.dir("disk"), "free.json")
 	told, err := disk.LoadFreeTold(path)
 	if err != nil {
 		return err
 	}
-	due := told.Due(cfg, now, free, append([]string{cfg.Lead}, cfg.FreeTell...))
-	if len(due) > 0 {
+	if told.Due(cfg, now, free) {
 		msg := st.LowFreeMessage(cfg, free, a.home)
-		for _, to := range due {
-			err := a.diskLowFree(cfg, to, msg, free)
-			if err != nil {
-				if !a.quietFailure("disk", err) {
-					a.warn("disk", "письмо о свободном месте", "session", to, "err", err)
-				}
-			}
-			told.Mark(to, now, err == nil)
-		}
+		told.Mark(now, a.diskFreeLetter(cfg, cfg.FreeMode == disk.FreeAlert, "free", "disk.low_free", msg, free))
 	}
 	return told.Save(path)
 }
 
 // diskLowFree — письмо «свободно меньше free_min» сессии to; в log — только журнал «написал бы». Ошибка — письмо не ушло.
 func (a *app) diskLowFree(cfg *disk.Config, to, msg string, free int64) error {
-	return a.diskSend(cfg, cfg.FreeMode == disk.FreeAlert, to, "free", "disk.low_free", msg, free)
+	return a.diskSend(cfg, cfg.FreeMode == disk.FreeAlert, to, "free", "disk.low_free", msg, free, true)
 }
 
 // diskSend — письмо disk сессии to (kind — free, fast, forecast: учёт <kind>_sent и т. п.); не alert — только журнал
 // «написал бы». Ошибка — письмо не ушло; тишина — errQuiet без учёта (его ведёт вызывающий).
-func (a *app) diskSend(cfg *disk.Config, alert bool, to, kind string, guideKind guide.Kind, msg string, free int64) error {
+func (a *app) diskSend(cfg *disk.Config, alert bool, to, kind string, guideKind guide.Kind, msg string, free int64, warnRegistryErr bool) error {
 	gb := free >> 30
 	if !alert {
 		a.log.Info("aguard disk: написал бы", "session", to, "kind", kind, "msg", msg)
@@ -703,7 +694,7 @@ func (a *app) diskSend(cfg *disk.Config, alert bool, to, kind string, guideKind 
 		return nil
 	}
 	alive, err := a.reg.Alive()
-	if err != nil {
+	if err != nil && warnRegistryErr {
 		a.warn("disk", "реестр сессий", "err", err)
 	}
 	if err := a.sendAlive(alive, to, cfg.SendAuth, guideKind, msg); err != nil {
@@ -736,9 +727,18 @@ func (a *app) diskFreeTest(cfg *disk.Config, minFree, to string) error {
 	if err != nil {
 		return err
 	}
-	if len(disk.FreeTold{}.Due(cfg, time.Now(), free, []string{cfg.Lead})) == 0 {
+	if !(disk.FreeTold{}).Due(cfg, time.Now(), free) {
 		fmt.Fprintf(a.out, "свободно %s не меньше порога %s — письма не было бы\n", policy.HumanBytes(free), policy.HumanBytes(int64(cfg.FreeMin)))
 		return nil
+	}
+	recipient, offline := a.diskFreeRecipient(cfg)
+	if to != "" {
+		recipient, offline = to, ""
+	}
+	if offline != "" {
+		fmt.Fprintf(a.out, "кому: %s (%s не в сети)\n", recipient, offline)
+	} else {
+		fmt.Fprintf(a.out, "кому: %s\n", recipient)
 	}
 	msg := st.LowFreeMessage(cfg, free, a.home)
 	fmt.Fprintln(a.out, msg)
@@ -746,5 +746,5 @@ func (a *app) diskFreeTest(cfg *disk.Config, minFree, to string) error {
 		return nil
 	}
 	cfg.FreeMode = disk.FreeAlert
-	return a.diskLowFree(cfg, to, msg, free)
+	return a.diskLowFree(cfg, recipient, msg, free)
 }

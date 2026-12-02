@@ -1,6 +1,8 @@
 package disk
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -149,7 +151,7 @@ func TestForecastSeriesPersists(t *testing.T) {
 		t.Fatalf("шаг ряда: %v", f.Series)
 	}
 	f.Last = "3"
-	f.Told.Mark("lead", t0, true)
+	f.Told.Mark(t0, true)
 	if err := f.Save(path); err != nil {
 		t.Fatal(err)
 	}
@@ -157,11 +159,28 @@ func TestForecastSeriesPersists(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(g.Series) != 2 || g.Last != "3" || !g.Told["lead"].Equal(t0.Add(24*time.Hour)) {
+	if len(g.Series) != 2 || g.Last != "3" || !g.Told[lowFreeToldKey].Equal(t0.Add(24*time.Hour)) {
 		t.Fatalf("после перезапуска: %+v", g)
 	}
 	g.Add(&c, t0.Add(6*time.Hour+time.Second), 290<<30)
 	if len(g.Series) != 2 || !g.Series[0].At.Equal(t0.Add(seriesStep)) {
 		t.Fatalf("точка старше окна осталась: %v", g.Series)
+	}
+}
+
+func TestLoadForecastFoldsLegacyRecipientMarksToLatest(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "forecast.json")
+	early := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
+	late := early.Add(24 * time.Hour)
+	data := fmt.Sprintf(`{"told":{"lead":%q,"git-admin":%q}}`, early.Format(time.RFC3339Nano), late.Format(time.RFC3339Nano))
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := LoadForecast(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Told) != 1 || !f.Told[lowFreeToldKey].Equal(late) || f.Told.Pending(late.Add(-time.Second)) {
+		t.Fatalf("старые отметки прогноза: %v", f.Told)
 	}
 }

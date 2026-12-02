@@ -7,7 +7,52 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/disk"
+	"github.com/aiseeq/aguard/internal/guide"
 )
+
+// diskFreeRecipient — общий выбор единственного адресата для сигнала о месте и прогноза.
+// При ошибке чтения реестра, как у fast-маршрута, адресаты считаются живыми.
+func (a *app) diskFreeRecipient(cfg *disk.Config) (string, string) {
+	alive, err := a.reg.Alive()
+	if err != nil {
+		a.warn("disk", "реестр сессий: получатель свободного места считается в сети", "err", err)
+		if len(cfg.FreeTell) > 0 {
+			return cfg.FreeTell[0], ""
+		}
+		return cfg.Lead, ""
+	}
+	for _, to := range cfg.FreeTell {
+		if _, ok := alive[to]; ok {
+			return to, ""
+		}
+	}
+	if len(cfg.FreeTell) > 0 {
+		if cfg.FreeTell[0] == cfg.Lead {
+			return cfg.Lead, ""
+		}
+		return cfg.Lead, cfg.FreeTell[0]
+	}
+	return cfg.Lead, ""
+}
+
+// diskFreeLetter отправляет один сигнал выбранному адресу и при ошибке пробует лида в том же проходе.
+func (a *app) diskFreeLetter(cfg *disk.Config, alert bool, kind string, guideKind guide.Kind, msg string, free int64) bool {
+	send := func(to string) error { return a.diskSend(cfg, alert, to, kind, guideKind, msg, free, false) }
+	to, _ := a.diskFreeRecipient(cfg)
+	err := send(to)
+	if err == nil || a.quietFailure("disk", err) {
+		return err == nil
+	}
+	if to != cfg.Lead {
+		a.warn("disk", "письмо disk не дошло выбранному адресу, пробую лида", "session", to, "err", err)
+		err = send(cfg.Lead)
+		if err == nil || a.quietFailure("disk", err) {
+			return err == nil
+		}
+	}
+	a.warn("disk", "письмо disk не доставлено", "session", cfg.Lead, "err", err)
+	return false
+}
 
 // Маршрут находок disk (тикет disk-alert-forecast): fast — письмом хозяину, не в сети — лиду; grew, stale, следы от
 // trace_min — тикетом класса в репо хозяина (общий исполнитель classTicket, как у io); mode = log — «написал бы /
@@ -36,13 +81,13 @@ func (a *app) diskFastLetters(cfg *disk.Config, st *disk.State, recs []disk.Reco
 	}
 	for _, l := range st.FastLetters(cfg, now, recs, isAlive) {
 		alert := cfg.Mode == disk.ModeAlert
-		err := a.diskSend(cfg, alert, l.To, "fast", "disk.fast", l.Text(cfg, a.home), l.Free)
+		err := a.diskSend(cfg, alert, l.To, "fast", "disk.fast", l.Text(cfg, a.home), l.Free, true)
 		if err == nil || a.quietFailure("disk", err) {
 			continue
 		}
 		if l.To != cfg.Lead { // хозяин кончился после проверки — лиду: срочное не должно потеряться
 			l.To, l.Offline = cfg.Lead, true
-			if err = a.diskSend(cfg, alert, l.To, "fast", "disk.fast", l.Text(cfg, a.home), l.Free); err == nil || a.quietFailure("disk", err) {
+			if err = a.diskSend(cfg, alert, l.To, "fast", "disk.fast", l.Text(cfg, a.home), l.Free, true); err == nil || a.quietFailure("disk", err) {
 				continue
 			}
 		}
@@ -80,8 +125,8 @@ func (a *app) diskTickets(ctx context.Context, cfg *disk.Config, recs []disk.Rec
 	return ts.Save(path)
 }
 
-// diskForecast — точка ряда свободного места и прогноз запаса: строка журнала — при смене вывода, письмо лиду и
-// free_tell — раз в сутки, пока до free_min меньше forecast_within.
+// diskForecast — точка ряда свободного места и прогноз запаса: строка журнала — при смене вывода, письмо одному
+// выбранному адресату раз в сутки, пока до free_min меньше forecast_within.
 func (a *app) diskForecast(cfg *disk.Config, now time.Time, free int64) error {
 	path := filepath.Join(a.dir("disk"), "forecast.json")
 	fst, err := disk.LoadForecast(path)
@@ -99,7 +144,7 @@ func (a *app) diskForecast(cfg *disk.Config, now time.Time, free int64) error {
 		}
 	}
 	if cfg.Warn(fc, ok) {
-		if due := fst.Told.Pending(now, append([]string{cfg.Lead}, cfg.FreeTell...)); len(due) > 0 {
+		if fst.Told.Pending(now) {
 			var grew []disk.Record
 			if _, err := disk.NewStore(a.dir("disk")).Read(now.Add(-disk.ForecastGrew), func(r *disk.Record) {
 				if r.Kind == disk.KindGrew {
@@ -109,14 +154,8 @@ func (a *app) diskForecast(cfg *disk.Config, now time.Time, free int64) error {
 				a.warn("disk", "журнал для письма прогноза", "err", err)
 			}
 			msg := cfg.ForecastMessage(fc, grew, a.home)
-			for _, to := range due {
-				err := a.diskSend(cfg, cfg.Mode == disk.ModeAlert, to, "forecast", "disk.forecast", msg, free)
-				if err != nil && !a.quietFailure("disk", err) {
-					a.warn("disk", "письмо прогноза", "session", to, "err", err)
-				}
-				fst.Told.Mark(to, now, err == nil)
-				changed = true
-			}
+			fst.Told.Mark(now, a.diskFreeLetter(cfg, cfg.Mode == disk.ModeAlert, "forecast", "disk.forecast", msg, free))
+			changed = true
 		}
 	}
 	if !changed {

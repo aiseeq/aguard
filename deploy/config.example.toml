@@ -155,13 +155,15 @@ trace_min = "1G"       # scratchpad умершей сессии и копии т
 # снимки слежения за следами: кто создал след; первый свежий из списка
 track = ["/run/user/1000/aguard/track-home/state.json", "~/.local/state/aguard/track-home/state.json"]
 
-# На /home свободно меньше free_min — письмо лиду и free_tell сразу и раз в сутки, пока не поднимется выше порога с запасом 5 ГиБ (не зависит от mode).
+# На /home свободно меньше free_min — письмо одному получателю: первый живой free_tell, иначе лид; сразу и раз в сутки,
+# пока не поднимется выше порога с запасом 5 ГиБ (не зависит от mode). При ошибке отправки выбранному адресату пробуем лида.
 free_min = "150G"
 free_mode = "alert"    # off | log (только журнал «написал бы») | alert
 free_tell = ["git-admin"]
 fast_every = "1h"      # письмо о той же записи хозяина — не чаще; раньше — если её рост удвоился или место убыло ещё на fast
 # Прогноз запаса: темп убыли за forecast_window, если убыль идёт и за последний forecast_recent; до free_min меньше
-# forecast_within — письмо лиду и free_tell раз в сутки (по mode). tk для тикетов — [io] tk.
+# forecast_within — письмо одному получателю (первый живой free_tell, иначе лид) раз в сутки (по mode); получатель
+# общий с сигналом free_min; у прогноза своя отметка в forecast.json, у free_min — в free.json. tk для тикетов — [io] tk.
 forecast_window = "6h"
 forecast_recent = "1h"
 forecast_within = "48h"

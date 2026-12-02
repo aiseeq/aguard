@@ -87,9 +87,11 @@ type State struct {
 // freeRetry — письмо о свободном месте не дошло (адресата нет среди живых сессий) — повтор через столько.
 const freeRetry = time.Hour
 
-// FreeTold — сигнал «свободно меньше free_min»: адресат -> когда ему пора следующее письмо. Свой файл (free.json),
-// сохраняется сразу после писем: обход записей бывает брошен остановкой демона, а письмо уже ушло.
+// FreeTold — одна отметка сигнала о месте на письмо, независимо от получателя. Свой файл (free.json), сохраняется
+// сразу после письма: обход записей бывает брошен остановкой демона, а письмо уже ушло.
 type FreeTold map[string]time.Time
+
+const lowFreeToldKey = "low_free"
 
 // LoadFreeTold — отметки сигнала; файла нет — пусто.
 func LoadFreeTold(path string) (FreeTold, error) {
@@ -104,7 +106,26 @@ func LoadFreeTold(path string) (FreeTold, error) {
 	if err := json.Unmarshal(b, &t); err != nil {
 		return nil, fmt.Errorf("сигнал о свободном месте %s: %w", path, err)
 	}
-	return t, nil
+	return normalizeFreeTold(t), nil
+}
+
+// normalizeFreeTold сводит старые отметки сигнала к одной самой поздней.
+func normalizeFreeTold(t FreeTold) FreeTold {
+	if len(t) == 1 {
+		if _, ok := t[lowFreeToldKey]; ok {
+			return t
+		}
+	}
+	var latest time.Time
+	for _, next := range t {
+		if next.After(latest) {
+			latest = next
+		}
+	}
+	if latest.IsZero() {
+		return FreeTold{}
+	}
+	return FreeTold{lowFreeToldKey: latest}
 }
 
 // Save пишет отметки атомарно.
@@ -125,36 +146,33 @@ func (t FreeTold) Save(path string) error {
 // порога по умолчанию; у малого порога запас — десятая его часть.
 const freeRearm = 5 << 30
 
-// Due — кому из to пора письмо: ниже free_min — сразу, дальше раз в сутки; место поднялось выше порога с запасом
+// Due — пора ли одно письмо: ниже free_min — сразу, дальше раз в сутки; место поднялось выше порога с запасом
 // freeRearm — отметки снимаются, следующее падение — снова сразу. Между порогом и запасом — писем нет, отметки целы.
-func (t FreeTold) Due(c *Config, now time.Time, free int64, to []string) []string {
+func (t FreeTold) Due(c *Config, now time.Time, free int64) bool {
 	if free >= int64(c.FreeMin)+c.freeRearm() {
 		clear(t)
-		return nil
+		return false
 	}
 	if free >= int64(c.FreeMin) {
-		return nil
+		return false
 	}
-	return t.Pending(now, to)
+	return t.Pending(now)
 }
 
-// Pending — кому из to пора письмо: отметки нет или её срок прошёл.
-func (t FreeTold) Pending(now time.Time, to []string) []string {
-	var due []string
-	for _, n := range to {
-		if next, ok := t[n]; (!ok || !now.Before(next)) && !slices.Contains(due, n) {
-			due = append(due, n)
-		}
+// Pending — пора ли письмо: отметки нет или её срок прошёл.
+func (t FreeTold) Pending(now time.Time) bool {
+	if next, ok := t[lowFreeToldKey]; !ok || !now.Before(next) {
+		return true
 	}
-	return due
+	return false
 }
 
-// Mark — письмо to ушло (sent) — следующее через сутки; не ушло — повтор через freeRetry.
-func (t FreeTold) Mark(to string, now time.Time, sent bool) {
+// Mark — письмо ушло (sent) — следующее через сутки; не ушло — повтор через freeRetry.
+func (t FreeTold) Mark(now time.Time, sent bool) {
 	if sent {
-		t[to] = now.Add(repeatDaily)
+		t[lowFreeToldKey] = now.Add(repeatDaily)
 	} else {
-		t[to] = now.Add(freeRetry)
+		t[lowFreeToldKey] = now.Add(freeRetry)
 	}
 }
 

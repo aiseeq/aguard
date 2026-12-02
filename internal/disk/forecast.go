@@ -40,7 +40,7 @@ const ForecastGrew = 48 * time.Hour
 type ForecastState struct {
 	Series []Point  `json:"series"`
 	Last   string   `json:"last,omitempty"` // ключ вывода: "" — прогноза нет, иначе целые сутки до free_min
-	Told   FreeTold `json:"told,omitempty"` // адресат -> когда пора следующее письмо
+	Told   FreeTold `json:"told,omitempty"` // low_free -> когда пора следующее письмо
 }
 
 // LoadForecast — состояние прогноза; файла нет — пусто.
@@ -57,6 +57,8 @@ func LoadForecast(path string) (*ForecastState, error) {
 	}
 	if f.Told == nil {
 		f.Told = FreeTold{}
+	} else {
+		f.Told = normalizeFreeTold(f.Told)
 	}
 	return f, nil
 }
