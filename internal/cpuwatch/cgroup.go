@@ -241,15 +241,20 @@ func readCPUTreeWith(root string, readDir func(string) ([]os.DirEntry, error), r
 }
 
 func readUsageWith(path string, isRoot bool, readFile func(string) ([]byte, error)) (int64, bool, error) {
+	use, ok, _, err := readUsageWithFound(path, isRoot, readFile)
+	return use, ok, err
+}
+
+func readUsageWithFound(path string, isRoot bool, readFile func(string) ([]byte, error)) (int64, bool, bool, error) {
 	data, err := readFile(filepath.Join(path, "cpu.stat"))
 	if vanishedCgroup(err) {
 		if !isRoot {
-			return 0, false, nil
+			return 0, false, false, nil
 		}
-		return 0, false, fmt.Errorf("%s/cpu.stat: %w", path, err)
+		return 0, false, false, fmt.Errorf("%s/cpu.stat: %w", path, err)
 	}
 	if err != nil && !vanishedCgroup(err) {
-		return 0, false, err
+		return 0, false, false, err
 	}
 	s := bufio.NewScanner(strings.NewReader(string(data)))
 	for s.Scan() {
@@ -257,12 +262,19 @@ func readUsageWith(path string, isRoot bool, readFile func(string) ([]byte, erro
 		if len(f) == 2 && f[0] == "usage_usec" {
 			use, e := strconv.ParseInt(f[1], 10, 64)
 			if e != nil {
-				return 0, false, fmt.Errorf("%s: %w", path, e)
+				return 0, false, false, fmt.Errorf("%s: %w", path, e)
 			}
-			return use, true, nil
+			return use, true, true, nil
 		}
 	}
-	return 0, true, nil
+	return 0, true, false, nil
+}
+
+// ReadCgroupUsage reads usage_usec from one cgroup's cpu.stat. ok is false when
+// the file or its usage_usec counter is absent.
+func ReadCgroupUsage(path string) (int64, bool, error) {
+	use, ok, found, err := readUsageWithFound(path, false, os.ReadFile)
+	return use, ok && found, err
 }
 
 func vanishedCgroup(err error) bool {

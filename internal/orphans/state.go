@@ -16,8 +16,11 @@ import (
 
 // State — память между проходами (~/.local/state/aguard/orphans/state.json).
 type State struct {
-	Seen   map[string]time.Time `json:"seen"`   // ключ сессии -> когда впервые замечена мёртвой
-	Logged map[string]time.Time `json:"logged"` // корень дерева -> когда записан в журнал «снял бы»
+	Seen       map[string]time.Time    `json:"seen"`   // ключ сессии -> когда впервые замечена мёртвой
+	Logged     map[string]time.Time    `json:"logged"` // корень дерева -> когда записан в журнал «снял бы»
+	Windows    map[string]WindowBase   `json:"windows"`
+	LastWindow map[string]WindowResult `json:"last_window"`
+	Busy       map[string]time.Time    `json:"busy"`
 }
 
 // forgetAfter — сколько помнить мёртвую сессию, у которой не осталось процессов.
@@ -25,7 +28,7 @@ const forgetAfter = 7 * 24 * time.Hour
 
 // LoadState читает состояние; нет файла — пустое.
 func LoadState(path string) (*State, error) {
-	st := &State{Seen: map[string]time.Time{}, Logged: map[string]time.Time{}}
+	st := &State{Seen: map[string]time.Time{}, Logged: map[string]time.Time{}, Windows: map[string]WindowBase{}, LastWindow: map[string]WindowResult{}, Busy: map[string]time.Time{}}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return st, nil
@@ -41,6 +44,15 @@ func LoadState(path string) (*State, error) {
 	}
 	if st.Logged == nil {
 		st.Logged = map[string]time.Time{}
+	}
+	if st.Windows == nil {
+		st.Windows = map[string]WindowBase{}
+	}
+	if st.LastWindow == nil {
+		st.LastWindow = map[string]WindowResult{}
+	}
+	if st.Busy == nil {
+		st.Busy = map[string]time.Time{}
 	}
 	return st, nil
 }
@@ -67,6 +79,22 @@ func (st *State) Prune(trees []Tree, now time.Time) {
 	for k := range st.Logged {
 		if !roots[k] {
 			delete(st.Logged, k)
+		}
+	}
+	for k := range st.Windows {
+		if !roots[k] {
+			delete(st.Windows, k)
+			delete(st.LastWindow, k)
+		}
+	}
+	for k := range st.LastWindow {
+		if !roots[k] {
+			delete(st.LastWindow, k)
+		}
+	}
+	for k := range st.Busy {
+		if !roots[k] {
+			delete(st.Busy, k)
 		}
 	}
 	for k, t := range st.Seen {

@@ -22,6 +22,7 @@ const (
 	Reap Verdict = iota // снять
 	Wait                // сессия мертва, но меньше min_dead
 	Skip                // не трогать
+	Busy                // процесс дерева проявляет прогресс или замер неизвестен
 )
 
 func (v Verdict) String() string {
@@ -30,6 +31,8 @@ func (v Verdict) String() string {
 		return "снять"
 	case Wait:
 		return "ждёт"
+	case Busy:
+		return "работает"
 	default:
 		return "не трогать"
 	}
@@ -88,7 +91,6 @@ func Plan(s *proc.Snapshot, cfg *Config, seen map[string]time.Time) []Tree {
 		judge(s, cfg, &t)
 		trees = append(trees, t)
 	}
-	linkPasta(trees)
 	return trees
 }
 
@@ -158,11 +160,15 @@ func judge(s *proc.Snapshot, cfg *Config, t *Tree) {
 			return
 		}
 	}
-	if dead := s.Now.Sub(t.DeadBy); dead < cfg.MinDead.D() {
+	deadAt := t.DeadBy
+	if t.Root.StartAt.After(deadAt) {
+		deadAt = t.Root.StartAt
+	}
+	if dead := s.Now.Sub(deadAt); dead < cfg.MinDead.D() {
 		t.Verdict, t.Reason = Wait, fmt.Sprintf("сессия мертва не меньше %s, порог %s", policy.HumanAge(dead), policy.HumanAge(cfg.MinDead.D()))
 		return
 	}
-	t.Verdict, t.Reason = Reap, fmt.Sprintf("сессия мертва не меньше %s", policy.HumanAge(s.Now.Sub(t.DeadBy)))
+	t.Verdict, t.Reason = Reap, fmt.Sprintf("сессия мертва не меньше %s", policy.HumanAge(s.Now.Sub(deadAt)))
 }
 
 // memberBlock — почему этот процесс дерева запрещает его снимать, или "".
@@ -182,9 +188,9 @@ func memberBlock(cfg *Config, m *proc.Proc, now time.Time) string {
 	return ""
 }
 
-// linkPasta: сеть контейнера (pasta) идёт за его conmon той же сессии —
-// уйдёт сама после podman stop, а при контейнере, который не трогаем, остаётся.
-func linkPasta(trees []Tree) {
+// LinkPasta связывает pasta с деревом контейнера после оценки прогресса.
+// Сеть уходит вместе с podman stop, а работающий контейнер оставляет её живой.
+func LinkPasta(trees []Tree) {
 	containers := map[SessionKey]*Tree{}
 	for i := range trees {
 		if trees[i].Container != "" {
@@ -202,6 +208,8 @@ func linkPasta(trees []Tree) {
 			t.Verdict, t.Reason = Skip, fmt.Sprintf("сеть контейнера %s: уйдёт с podman stop", ShortID(c.Container))
 		case Wait:
 			t.Verdict, t.Reason = Wait, fmt.Sprintf("сеть контейнера %s: %s", ShortID(c.Container), c.Reason)
+		case Busy:
+			t.Verdict, t.Reason = Skip, fmt.Sprintf("сеть контейнера %s: контейнер работает", ShortID(c.Container))
 		default:
 			t.Verdict, t.Reason = Skip, fmt.Sprintf("сеть контейнера %s, который не трогаем", ShortID(c.Container))
 		}

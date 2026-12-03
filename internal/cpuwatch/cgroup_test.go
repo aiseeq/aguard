@@ -23,6 +23,19 @@ func cpuStat(t *testing.T, root, rel string, n int64) {
 	}
 }
 
+func TestReadCgroupUsageMissingCounterIsUnknownButLegacyReaderStaysCompatible(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "cpu.stat"), []byte("user_usec 7\nsystem_usec 3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if use, ok, err := ReadCgroupUsage(root); err != nil || ok || use != 0 {
+		t.Fatalf("обёртка без usage_usec: use=%d ok=%v err=%v", use, ok, err)
+	}
+	if use, ok, err := readUsageWith(root, false, os.ReadFile); err != nil || !ok || use != 0 {
+		t.Fatalf("старый reader изменил поведение: use=%d ok=%v err=%v", use, ok, err)
+	}
+}
+
 func fakeCPUOwner(t *Task) Owner {
 	switch filepath.Base(t.Cgroup) {
 	case "worker-live.service":

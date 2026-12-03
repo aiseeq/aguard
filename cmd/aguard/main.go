@@ -87,6 +87,12 @@ type app struct {
 	cpuDayOps            *cpuDayOperations
 	cpuRoundNow          func() time.Time
 	cpuRoundSample       func(context.Context, *cpuHost, time.Time, bool) (*cpuwatch.Sample, error)
+	orphansNow           func() time.Time
+	orphansAwake         func() time.Duration
+	orphansSnapshot      func(string, int, time.Time) (*proc.Snapshot, error)
+	orphansIO            func(string, *cpuwatch.Process) error
+	orphansAlive         func() (map[string]session.Info, error)
+	orphansBusySend      func(session.Info, bool, string) error
 	procDir              string // подменяется в тестах потолка; пусто — /proc
 	bgtaskSnapshot       func(string, int, time.Time) (*proc.Snapshot, error)
 	bgtaskOriginCache    bgtask.OriginCache

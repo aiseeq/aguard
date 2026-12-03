@@ -169,6 +169,7 @@ func TestContainerStoppedByPodman(t *testing.T) {
 		".scope/container/system.slice/systemd-journald.service"
 	pasta := mkProc(299, 1807, "pasta.avx2", 2, 100)
 	trees := Plan(snap(conmon, inner, pasta), testCfg(t), longDead())
+	LinkPasta(trees)
 	if len(trees) != 2 {
 		t.Fatalf("деревьев %d, ожидалось 2 (pasta и conmon)", len(trees))
 	}
@@ -190,6 +191,7 @@ func TestExcludedContainerKeepsNetwork(t *testing.T) {
 	conmon.Args = "conmon -c " + cid
 	cfg := testCfg(t, Exclude{Comm: "conmon", Reason: "песочница"})
 	trees := Plan(snap(conmon, mkProc(299, 1807, "pasta", 2, 100)), cfg, longDead())
+	LinkPasta(trees)
 	for _, tr := range trees {
 		if tr.Verdict != Skip {
 			t.Fatalf("%s: verdict %v (%s), ожидалось не трогать", tr.Root.Comm, tr.Verdict, tr.Reason)

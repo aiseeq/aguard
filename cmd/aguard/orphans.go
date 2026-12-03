@@ -1,7 +1,6 @@
 // Наблюдатель orphans (бывший procguard): раз в интервал находит процессы, у
-// которых CLAUDE_PID указывает на мёртвую сессию, и снимает их деревья,
-// прожившие после её смерти дольше min_dead (режим act), или только пишет в
-// журнал, что снял бы (observe).
+// которых CLAUDE_PID указывает на мёртвую сессию, измеряет прогресс их деревьев
+// за окно min_dead и снимает только деревья без прогресса (режим act).
 package main
 
 import (
@@ -20,6 +19,7 @@ import (
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/akit/proc"
 	"github.com/aiseeq/akit/session"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -61,7 +61,27 @@ func (a *app) orphansJournal() string { return filepath.Join(a.dir("orphans"), "
 // round — один проход: снимок, план, журнал, снятие и сводки (в act).
 func (a *app) orphansRound(ctx context.Context, cfg *orphans.Config, dry bool) error {
 	now := time.Now()
-	snap, err := proc.ReadSnapshot(procRoot, a.uid, now)
+	if a.orphansNow != nil {
+		now = a.orphansNow()
+	}
+	var awake time.Duration
+	if a.orphansAwake != nil {
+		awake = a.orphansAwake()
+	} else {
+		var awakeErr error
+		awake, awakeErr = monotonicAwake()
+		if awakeErr != nil {
+			return fmt.Errorf("часы бодрствования: %w", awakeErr)
+		}
+	}
+	root := a.procRoot()
+	var snap *proc.Snapshot
+	var err error
+	if a.orphansSnapshot != nil {
+		snap, err = a.orphansSnapshot(root, a.uid, now)
+	} else {
+		snap, err = proc.ReadSnapshot(root, a.uid, now)
+	}
 	if snap == nil {
 		return err
 	}
@@ -73,28 +93,46 @@ func (a *app) orphansRound(ctx context.Context, cfg *orphans.Config, dry bool) e
 		a.warn("orphans", "состояние сброшено", "err", err)
 	}
 	trees := orphans.Plan(snap, cfg, st.Seen)
+	measures := orphanMeasurements(trees, snap, root, a.cgroupRoot(), now, a.orphansIO, func(err error) {
+		a.log.Warn("aguard orphans: замер прогресса неизвестен", "err", err)
+	})
+	orphans.ApplyProgress(trees, measures, st, now, awake, cfg.MinDead.D())
 	info := a.describe(trees)
 	counts := map[orphans.Verdict]int{}
 	for i := range trees {
 		counts[trees[i].Verdict]++
 	}
-	a.log.Info(fmt.Sprintf("aguard orphans %s: деревьев сирот %d: снять %d, ждут %d, не трогать %d",
-		cfg.Mode, len(trees), counts[orphans.Reap], counts[orphans.Wait], counts[orphans.Skip]))
+	a.log.Info(fmt.Sprintf("aguard orphans %s: деревьев сирот %d: снять %d, ждут %d, работают %d, не трогать %d",
+		cfg.Mode, len(trees), counts[orphans.Reap], counts[orphans.Wait], counts[orphans.Busy], counts[orphans.Skip]))
 	if dry {
 		a.printPlan(trees, info, now)
 		return nil
 	}
-	alive, err := a.reg.Alive()
+	var alive map[string]session.Info
+	if a.orphansAlive != nil {
+		alive, err = a.orphansAlive()
+	} else {
+		alive, err = a.reg.Alive()
+	}
 	if err != nil { // Alive отдаёт прочитанную часть реестра; неизвестного адресата заменит лид
 		a.warn("orphans", "реестр сессий", "err", err)
 	}
 	if cfg.Mode == orphans.ModeAct {
-		a.orphansAct(ctx, cfg, trees, info, alive, now)
+		a.orphansAct(ctx, cfg, trees, info, alive, st, now)
 	} else {
 		a.orphansObserve(cfg, trees, info, alive, st, now)
+		a.orphansBusyObserve(cfg, trees, info, alive, st, now)
 	}
 	st.Prune(trees, now)
 	return st.Save(a.orphansState())
+}
+
+func monotonicAwake() (time.Duration, error) {
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
+		return 0, fmt.Errorf("чтение CLOCK_MONOTONIC: %w", err)
+	}
+	return time.Duration(ts.Sec)*time.Second + time.Duration(ts.Nsec), nil
 }
 
 // observe пишет в журнал «снял бы» — по разу на дерево.
@@ -115,9 +153,98 @@ func (a *app) orphansObserve(cfg *orphans.Config, trees []orphans.Tree, info map
 	a.appendJournal(lines)
 }
 
+func (a *app) busyDue(st *orphans.State, t *orphans.Tree, now time.Time) bool {
+	last := st.Busy[t.RootKey()]
+	return last.IsZero() || now.Sub(last) >= 24*time.Hour
+}
+
+func (a *app) orphansBusyObserve(cfg *orphans.Config, trees []orphans.Tree, info map[string]orphans.SessionInfo,
+	alive map[string]session.Info, st *orphans.State, now time.Time) {
+	var lines []string
+	for i := range trees {
+		t := &trees[i]
+		if t.Verdict != orphans.Busy || !a.busyDue(st, t, now) {
+			continue
+		}
+		in := info[t.Session.ID]
+		to, note := a.recipient(cfg, sessionCwd(t, in), alive, now)
+		lines = append(lines, a.journalLine(now, "работает, не снял", t, in, "сводка: "+recipientText(to, note), busyAction(t, st.LastWindow[t.RootKey()])))
+		st.Busy[t.RootKey()] = now
+	}
+	a.appendJournal(lines)
+}
+
+func (a *app) orphansBusyAct(cfg *orphans.Config, trees []orphans.Tree, info map[string]orphans.SessionInfo,
+	alive map[string]session.Info, st *orphans.State, now time.Time) {
+	var lines []string
+	for i := range trees {
+		t := &trees[i]
+		if t.Verdict != orphans.Busy || !a.busyDue(st, t, now) {
+			continue
+		}
+		in := info[t.Session.ID]
+		to, note := a.recipient(cfg, sessionCwd(t, in), alive, now)
+		if to == "" {
+			lines = append(lines, a.journalLine(now, "работает, не снял", t, in, "сводка: "+recipientText(to, note), busyAction(t, st.LastWindow[t.RootKey()])))
+			st.Busy[t.RootKey()] = now
+			continue
+		}
+		msg := busyMessage(t, now, st.LastWindow[t.RootKey()], a.tilde(sessionCwd(t, in)))
+		var err error
+		if a.orphansBusySend != nil {
+			err = a.orphansBusySend(alive[to], cfg.SendAuth, msg)
+		} else {
+			err = a.sendSocket(alive[to].Pid, alive[to].Name, alive[to].SocketPath, cfg.SendAuth, "orphans.busy", msg)
+		}
+		if err != nil {
+			if !a.quietFailure("orphans", err) {
+				a.log.Warn("aguard orphans: письмо о работающем дереве не доставлено", "to", to, "pid", t.Root.Pid, "err", err)
+			}
+			continue
+		}
+		lines = append(lines, a.journalLine(now, "работает, не снял", t, in, "сводка: "+to, busyAction(t, st.LastWindow[t.RootKey()])))
+		st.Busy[t.RootKey()] = now
+	}
+	a.appendJournal(lines)
+}
+
+func busyAction(t *orphans.Tree, result orphans.WindowResult) string {
+	return busyDelta(result) + "; " + busyCommand(t)
+}
+
+func busyDelta(result orphans.WindowResult) string {
+	if result.Progress == "unknown" {
+		return "прирост CPU и IO за окно неизвестен"
+	}
+	return fmt.Sprintf("прирост за окно: CPU %.1f с, IO %d Б", result.CPU, result.IO)
+}
+
+func busyCommand(t *orphans.Tree) string {
+	if t.Container != "" {
+		return "podman " + strings.Join(t.Storage, " ") + " stop " + t.Container
+	}
+	pids := make([]string, 0, len(t.Members))
+	for _, p := range t.Members {
+		pids = append(pids, fmt.Sprint(p.Pid))
+	}
+	return "kill -TERM " + strings.Join(pids, " ")
+}
+
+func busyMessage(t *orphans.Tree, now time.Time, result orphans.WindowResult, cwd string) string {
+	status := "дерево работает"
+	if result.Progress == "unknown" {
+		status = "прогресс неизвестен"
+	}
+	return fmt.Sprintf("aguard orphans: %s, снятие не выполнялось.\nПроцесс: %s pid %d (%s), живёт %s; %s.\nСессия %d %s умерла; cwd %s.\nЕсли после разбора нужно снять: %s. Снимите после разбора.",
+		status,
+		t.Root.Comm, t.Root.Pid, clip(t.Root.Args), policy.HumanAge(now.Sub(t.Root.StartAt)), busyDelta(result),
+		t.Session.Pid, t.Session.ID, cwd, busyCommand(t))
+}
+
 // orphansAct снимает деревья, пишет журнал и шлёт сводки.
 func (a *app) orphansAct(ctx context.Context, cfg *orphans.Config, trees []orphans.Tree, info map[string]orphans.SessionInfo,
-	alive map[string]session.Info, now time.Time) {
+	alive map[string]session.Info, st *orphans.State, now time.Time) {
+	a.orphansBusyAct(cfg, trees, info, alive, st, now)
 	var reap []*orphans.Tree
 	for i := range trees {
 		if trees[i].Verdict == orphans.Reap {
@@ -127,7 +254,7 @@ func (a *app) orphansAct(ctx context.Context, cfg *orphans.Config, trees []orpha
 	if len(reap) == 0 {
 		return
 	}
-	outs := orphans.Stop(ctx, reap, cfg.TermWait.D(), procRoot)
+	outs := orphans.Stop(ctx, reap, cfg.TermWait.D(), a.procRoot())
 	byTo := map[string][]string{}
 	var lines []string
 	for i := range outs {
@@ -274,9 +401,13 @@ func (a *app) printPlan(trees []orphans.Tree, info map[string]orphans.SessionInf
 	for i := range trees {
 		t := &trees[i]
 		in := info[t.Session.ID]
+		action := planText(t)
+		if t.Verdict == orphans.Busy {
+			action = t.Reason + "; ручное снятие: " + busyCommand(t)
+		}
 		fmt.Fprintf(a.out, "[%s] %s pid %d, процессов %d, жил %s — %s\n    сессия %d %s, cwd %s; cwd процесса %s\n    действие: %s\n    :: %s\n",
 			t.Verdict, t.Root.Comm, t.Root.Pid, len(t.Members), policy.HumanAge(now.Sub(t.Root.StartAt)), t.Reason,
-			t.Session.Pid, t.Session.ID, a.tilde(sessionCwd(t, in)), a.tilde(t.Root.Cwd), planText(t), clip(t.Root.Args))
+			t.Session.Pid, t.Session.ID, a.tilde(sessionCwd(t, in)), a.tilde(t.Root.Cwd), action, clip(t.Root.Args))
 	}
 }
 
