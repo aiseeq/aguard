@@ -817,3 +817,46 @@ func TestDiskCreatorsPrefersLiveSnapshotAndFallsBackFromEmpty(t *testing.T) {
 		t.Fatalf("creator fallback = %q", got)
 	}
 }
+
+// Вид письма и учёт у сигнала о месте — свои: не forecast, которым идёт прогноз.
+func TestDiskFreeLetterKindAndAccounting(t *testing.T) {
+	a, logged := diskRouteApp(t)
+	got := liveNamed(t, a, "lead")
+	cfg := disk.Default()
+	cfg.Lead, cfg.FreeTell, cfg.FreeMode, cfg.FreeMin = "lead", nil, disk.FreeAlert, 150<<30
+	if err := a.diskFree(&cfg, &disk.State{}, time.Now(), 140<<30); err != nil {
+		t.Fatal(err)
+	}
+	letter(t, got["lead"], "о месте")
+	log := logged.String()
+	for _, want := range []string{"kind=disk.low_free", "kind=free"} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("в журнале нет %q: %s", want, log)
+		}
+	}
+	if strings.Contains(log, "forecast") {
+		t.Fatalf("сигнал о месте записан как прогноз: %s", log)
+	}
+}
+
+// free-test -to: строка «кому» — о явном адресате, без пояснения о чужой живости.
+func TestDiskFreeTestExplicitRecipient(t *testing.T) {
+	a, out := testIOApp(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir()) // нет тихого режима
+	got := liveNamed(t, a, "lead", "other")
+	cfg := disk.Default()
+	cfg.Lead, cfg.FreeTell, cfg.FreeMin = "lead", []string{"git-admin"}, 100<<50
+	if err := os.MkdirAll(a.dir("disk"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&disk.State{}).Save(filepath.Join(a.dir("disk"), "state.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.diskFreeTest(&cfg, "", "other"); err != nil {
+		t.Fatal(err)
+	}
+	letter(t, got["other"], "явному адресату")
+	if !strings.Contains(out.String(), "кому: other\n") || strings.Contains(out.String(), "не в сети") {
+		t.Fatalf("строка адресата: %q", out.String())
+	}
+}
