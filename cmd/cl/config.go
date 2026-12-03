@@ -43,7 +43,7 @@ type config struct {
 	// ResumeText — добавка к строке роли, когда есть свежий файл возобновления; {path} — путь к нему.
 	ResumeText string `json:"resume_text"`
 	// ResumePrompt — добавка к системному промпту каждой роли: куда класть файл возобновления, чтобы cl отдал его
-	// следующей беседе; {name} — имя сессии, {dir} — restart.resume_dir. Путь знал только скилл work-supervisor, и
+	// следующей беседе при запуске claude (после /clear под pty cl файла не отдаёт); {name} — имя сессии, {dir} — restart.resume_dir. Путь знал только скилл work-supervisor, и
 	// мастер, которого пользователь просил напрямую, клал файл в scratchpad (shop-master 27.10 14:21 CET, задание лида).
 	ResumePrompt string `json:"resume_prompt"`
 }
