@@ -73,6 +73,7 @@ func TestClassify(t *testing.T) {
 		{"uid неизвестен, по файлу", "/tmp/a", plainOwner("x", -1), me, ClassNonAgent, ""},
 		{"чужая учётка", "/tmp/a", plainOwner("systemd", 0), 0, ClassOtherUID, ""},
 		{"кеш", "/tmp/playwright-transform-cache-1000", plainOwner("node", me), me, ClassCache, ""},
+		{"кеш в claude-tmp", "/tmp/claude-tmp/playwright-transform-cache-1000", sessionOwner(lead, "node"), me, ClassCache, ""},
 		{"без создателя", "/tmp/old", nil, me, ClassUnknown, ""},
 	}
 	for _, tc := range cases {

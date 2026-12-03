@@ -74,7 +74,7 @@ after_summaries = 2    # не убрано за столько сводок — 
 top_repeat = "30m"     # верхней ступени (лиду) повтор не чаще
 
 [tmp.cache]            # общие кеши без владельца
-paths = ["/tmp/.cache", "/tmp/node-compile-cache", "/tmp/claude-tmp/node-compile-cache", "/tmp/playwright-transform-cache-*", "/tmp/jest_rs"]
+paths = ["/tmp/.cache", "/tmp/node-compile-cache", "/tmp/claude-tmp/node-compile-cache", "/tmp/playwright-transform-cache-*", "/tmp/claude-tmp/playwright-transform-cache-*", "/tmp/jest_rs"]
 max = "1G"
 clean_older = "72h"
 clean = true

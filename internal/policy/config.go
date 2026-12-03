@@ -139,7 +139,7 @@ func Default(home string) Config {
 			Admins: map[string]string{filepath.Join(home, "work"): "work-admin", filepath.Join(home, "git"): "git-admin"},
 		},
 		Cache: CacheConfig{
-			Paths:      []string{"/tmp/.cache", "/tmp/node-compile-cache", "/tmp/playwright-transform-cache-*", "/tmp/jest_rs"},
+			Paths:      []string{"/tmp/.cache", "/tmp/node-compile-cache", "/tmp/claude-tmp/node-compile-cache", "/tmp/playwright-transform-cache-*", "/tmp/claude-tmp/playwright-transform-cache-*", "/tmp/jest_rs"},
 			Max:        1 << 30,
 			CleanOlder: Duration(72 * time.Hour),
 			Clean:      true,
