@@ -36,21 +36,27 @@ func TestTrustStateLineCostDoesNotGrowWithPendingWindows(t *testing.T) {
 }
 
 // Большой фрагмент разбирается за линейное время: остаток не сдвигается после каждой строки.
+// Сравнивается время n и 4n строк (лучшее из трёх): линейный разбор даёт ~4×, сдвиг после строки — ~16×.
 func TestTrustStateLargeChunkIsLinear(t *testing.T) {
-	var b strings.Builder
-	for range 300000 {
-		b.WriteString("2026-10-28T10:04:35+01:00 x pid=1: строка\n")
+	parse := func(lines int) time.Duration {
+		chunk := []byte(strings.Repeat("2026-10-28T10:04:35+01:00 x pid=1: строка\n", lines))
+		best := time.Duration(1<<63 - 1)
+		for range 3 {
+			var s TrustState
+			start := time.Now()
+			if err := s.Append(chunk); err != nil {
+				t.Fatal(err)
+			}
+			best = min(best, time.Since(start))
+			if len(s.tail) != 0 {
+				t.Fatalf("остаток %d байт, ждали 0", len(s.tail))
+			}
+		}
+		return best
 	}
-	var s TrustState
-	start := time.Now()
-	if err := s.Append([]byte(b.String())); err != nil {
-		t.Fatal(err)
-	}
-	if took := time.Since(start); took > 15*time.Second {
-		t.Fatalf("фрагмент %d МБ разобран за %v, ждали ≤ 15 с", b.Len()>>20, took)
-	}
-	if len(s.tail) != 0 {
-		t.Fatalf("остаток %d байт, ждали 0", len(s.tail))
+	small, large := parse(10000), parse(40000)
+	if ratio := float64(large) / float64(small); ratio > 8 {
+		t.Fatalf("4× строк разобраны в %.1f раза дольше (%v против %v), ждали ≤ 8: разбор не линейный", ratio, large, small)
 	}
 }
 
