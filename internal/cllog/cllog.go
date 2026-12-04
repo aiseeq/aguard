@@ -200,20 +200,25 @@ type TrustState struct {
 // Append добавляет очередной непрерывный фрагмент журнала.
 func (s *TrustState) Append(data []byte) error {
 	s.tail = append(s.tail, data...)
+	// Строки снимаются со смещения start, остаток сдвигается один раз в конце:
+	// сдвиг после каждой строки делал разбор квадратичным по длине фрагмента.
+	start := 0
 	for {
-		i := bytes.IndexByte(s.tail, '\n')
+		i := bytes.IndexByte(s.tail[start:], '\n')
 		if i < 0 {
-			if len(s.tail) > 1024*1024 {
-				return errors.New("журнал cl: строка превышает 1 МБ")
-			}
-			return nil
+			break
 		}
 		if i > 1024*1024 {
 			return errors.New("журнал cl: строка превышает 1 МБ")
 		}
-		s.addLine(string(s.tail[:i]))
-		s.tail = append(s.tail[:0], s.tail[i+1:]...)
+		s.addLine(string(s.tail[start : start+i]))
+		start += i + 1
 	}
+	s.tail = s.tail[:copy(s.tail, s.tail[start:])]
+	if len(s.tail) > 1024*1024 {
+		return errors.New("журнал cl: строка превышает 1 МБ")
+	}
+	return nil
 }
 
 func (s *TrustState) addLine(text string) {
@@ -228,14 +233,20 @@ func (s *TrustState) addLine(text string) {
 	if parseErr != nil { //nolint:fallback-return,silent-error-handling // считаем bad, но сохраняем смысл reUp/SIGTERM из текста, как в TrustEvents
 		s.bad++
 	}
+	// Имена из строки считаются один раз, а не на каждое ждущее окно.
+	up := submatchName(reUp, body)
+	restart := submatchName(reRestart, body)
 	remaining := s.pending[:0]
 	for _, index := range s.pending {
 		ev := s.events[index]
-		if m := reUp.FindStringSubmatch(body); m != nil && m[1] == ev.Name {
+		if up != "" && up == ev.Name {
 			s.events[index].Recovered = when
 			continue
 		}
-		if trustBarrier(body, ev, lineEvent, isWindow) {
+		if restart != "" && restart == ev.Name {
+			continue
+		}
+		if isWindow && lineEvent.Name == ev.Name && lineEvent.Dir == ev.Dir {
 			continue
 		}
 		remaining = append(remaining, index)
@@ -248,17 +259,12 @@ func (s *TrustState) addLine(text string) {
 	}
 }
 
-func trustBarrier(text string, ev, lineEvent TrustEvent, isWindow bool) bool {
-	if m := reRestart.FindStringSubmatch(text); m != nil && m[1] == ev.Name {
-		return true
+// submatchName — первая группа совпадения re или "", если строка не подошла (группа у reUp и reRestart непустая).
+func submatchName(re *regexp.Regexp, text string) string {
+	if m := re.FindStringSubmatch(text); m != nil {
+		return m[1]
 	}
-	if m := reUp.FindStringSubmatch(text); m != nil && m[1] == ev.Name {
-		return true
-	}
-	if isWindow && lineEvent.Name == ev.Name && lineEvent.Dir == ev.Dir {
-		return true
-	}
-	return false
+	return ""
 }
 
 // Snapshot возвращает результат, эквивалентный TrustEvents для прочитанных байтов,
