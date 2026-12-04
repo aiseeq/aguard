@@ -56,7 +56,7 @@ func TestIOReportBtrfsCommitEndRowOverlapsFreeze(t *testing.T) {
 func TestIOReportBtrfsNoDataPreservesLegacyTextAndJSON(t *testing.T) {
 	var out bytes.Buffer
 	writeIOReport(&out, &iowatch.Summary{})
-	const legacy = "Случаи фриза 01.01 00:00 — 01.01 00:00: 0, простой всего 0 мс\n"
+	const legacy = "Случаи фриза 01.01 00:00 — 01.01 00:00: 0, простой всего 0 мс\nостановка устройства: 0 из 0 случаев за окно (0.0%)\n"
 	if out.String() != legacy {
 		t.Fatalf("no-commit report changed: %q, want %q", out.String(), legacy)
 	}

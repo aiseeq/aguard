@@ -35,6 +35,7 @@ type Case struct {
 	Class       string
 	Text        string // строка случая для письма и тикета
 	Generic     bool
+	NoTicket    bool // хозяин и класс сохранены для сверки, но случай не добавляется в тикет
 	// Victim — главная cgroup в основном читала при подкачке машины не меньше половины чтения: может быть жертвой
 	// вытеснения (правило 03.11 io-culprit-victim, сужено 08.11) — хозяину только тикет, срочное — лиду.
 	Victim bool
@@ -128,7 +129,11 @@ func (r *Router) Route(c Case, alive func(string) bool) []Action {
 	if !urgent {
 		out = append(out, r.machineCheck(now)...)
 	}
-	return append(out, r.crossCheck(c, now)...)
+	out = append(out, r.crossCheck(c, now)...)
+	if c.NoTicket {
+		out = slices.DeleteFunc(out, func(a Action) bool { return a.Kind == Ticket })
+	}
+	return out
 }
 
 func ticketAction(c Case, why Why) Action {
@@ -257,7 +262,7 @@ func Tickets(cases []Case) []Action {
 	var out []Action
 	idx := map[[2]string]int{}
 	for _, c := range cases {
-		if c.ticketed {
+		if c.ticketed || c.NoTicket {
 			continue
 		}
 		owner := c.ticketOwner()

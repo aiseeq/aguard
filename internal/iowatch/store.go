@@ -305,6 +305,7 @@ type Summary struct {
 	Since              time.Time           `json:"since"`
 	Until              time.Time           `json:"until"`
 	Total              int                 `json:"total"`
+	DeviceStalls       int                 `json:"device_stalls"`
 	IdleMS             int64               `json:"idle_ms"`
 	Buckets            []Bucket            `json:"buckets"`
 	Hours              []Hour              `json:"hours"`
@@ -453,6 +454,9 @@ func Summarize(cases []Case, since, until time.Time, min time.Duration) Summary 
 			continue
 		}
 		s.Total++
+		if c.DeviceStall {
+			s.DeviceStalls++
+		}
 		s.IdleMS += c.IdleMS
 		b := &s.Buckets[bucketOf(c.DurMS)]
 		b.Count++

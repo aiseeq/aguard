@@ -10,34 +10,36 @@ import (
 // Case — сводка случая фриза: подряд шаги с простоем (Stalled), спокойные промежутки до gap случай
 // не делят. Хранится только сводка: машина за случай и виновники; сырые шаги остаются в буфере.
 type Case struct {
-	BootID           string    `json:"boot_id,omitempty"`
-	Start            time.Time `json:"start"`  // начало первого шага с простоем
-	End              time.Time `json:"end"`    // конец последнего шага с простоем
-	DurMS            int64     `json:"dur_ms"` // End − Start, по стене
-	IdleMS           int64     `json:"idle_ms"`
-	PeakMS           int64     `json:"peak_ms"` // наибольший простой шага
-	BtrfsCommitMaxMS int64     `json:"btrfs_commit_max_ms,omitempty"`
-	VRateMin         *float64  `json:"vrate_min,omitempty"`
-	VRateBeforeCase  *float64  `json:"vrate_before_case,omitempty"`
-	IOFullMS         int64     `json:"io_full_ms,omitempty"`
-	IOSomeMS         int64     `json:"io_some_ms,omitempty"`
-	MemFullMS        int64     `json:"mem_full_ms,omitempty"`
-	MemSomeMS        int64     `json:"mem_some_ms,omitempty"`
-	SwapIn           int64     `json:"swapin,omitempty"` // страниц
-	SwapOut          int64     `json:"swapout,omitempty"`
-	Majflt           int64     `json:"majflt,omitempty"`
-	ReadB            int64     `json:"rd_b,omitempty"`
-	WriteB           int64     `json:"wr_b,omitempty"`
-	BusyMS           int64     `json:"busy_ms,omitempty"`    // занятость устройства (io_ticks)
-	RAwaitMS         int64     `json:"r_await_ms,omitempty"` // среднее ожидание операции чтения
-	WAwaitMS         int64     `json:"w_await_ms,omitempty"`
-	InFlight         int64     `json:"inflight,omitempty"` // наибольшая очередь устройства
-	Flushes          int64     `json:"flushes,omitempty"`
-	FlushMS          int64     `json:"flush_ms,omitempty"`
-	DiscardOps       int64     `json:"discard_ops,omitempty"`
-	DiscardMS        int64     `json:"discard_ms,omitempty"` // сумма задержек discard-запросов, не время занятости устройства
-	Dirty            int64     `json:"dirty,omitempty"`      // наибольшие Dirty и Writeback за окно виновников, байт
-	Writeback        int64     `json:"writeback,omitempty"`
+	DeviceStall        bool      `json:"device_stall,omitempty"`          // признак по посекундному ряду устройства
+	DeviceStallAwaitMS int64     `json:"device_stall_await_ms,omitempty"` // пик среднего ожидания записи за секунду случая
+	BootID             string    `json:"boot_id,omitempty"`
+	Start              time.Time `json:"start"`  // начало первого шага с простоем
+	End                time.Time `json:"end"`    // конец последнего шага с простоем
+	DurMS              int64     `json:"dur_ms"` // End − Start, по стене
+	IdleMS             int64     `json:"idle_ms"`
+	PeakMS             int64     `json:"peak_ms"` // наибольший простой шага
+	BtrfsCommitMaxMS   int64     `json:"btrfs_commit_max_ms,omitempty"`
+	VRateMin           *float64  `json:"vrate_min,omitempty"`
+	VRateBeforeCase    *float64  `json:"vrate_before_case,omitempty"`
+	IOFullMS           int64     `json:"io_full_ms,omitempty"`
+	IOSomeMS           int64     `json:"io_some_ms,omitempty"`
+	MemFullMS          int64     `json:"mem_full_ms,omitempty"`
+	MemSomeMS          int64     `json:"mem_some_ms,omitempty"`
+	SwapIn             int64     `json:"swapin,omitempty"` // страниц
+	SwapOut            int64     `json:"swapout,omitempty"`
+	Majflt             int64     `json:"majflt,omitempty"`
+	ReadB              int64     `json:"rd_b,omitempty"`
+	WriteB             int64     `json:"wr_b,omitempty"`
+	BusyMS             int64     `json:"busy_ms,omitempty"`    // занятость устройства (io_ticks)
+	RAwaitMS           int64     `json:"r_await_ms,omitempty"` // среднее ожидание операции чтения
+	WAwaitMS           int64     `json:"w_await_ms,omitempty"`
+	InFlight           int64     `json:"inflight,omitempty"` // наибольшая очередь устройства
+	Flushes            int64     `json:"flushes,omitempty"`
+	FlushMS            int64     `json:"flush_ms,omitempty"`
+	DiscardOps         int64     `json:"discard_ops,omitempty"`
+	DiscardMS          int64     `json:"discard_ms,omitempty"` // сумма задержек discard-запросов, не время занятости устройства
+	Dirty              int64     `json:"dirty,omitempty"`      // наибольшие Dirty и Writeback за окно виновников, байт
+	Writeback          int64     `json:"writeback,omitempty"`
 	// Quiet — обмен с диском за случай меньше quiet_bytes и memory full меньше половины случая: простой без трафика
 	// (одна задача ждёт датчик, как thinkfan) — PSI считает его 100 % full, а машина не стоит. В письма не идёт.
 	// Простой памяти без обмена (reclaim, сжатие) — не тихий: у 219 тихих случаев от 1 с по cases.jsonl на 10.11
@@ -445,6 +447,7 @@ func (r *Recorder) finish(c *Case) {
 	c.Quiet = quietCase(c, r.cfg.QuietBytes)
 	if r.series != nil {
 		c.BtrfsCommitMaxMS = btrfsCommitMaxForCase(r.series, c.Start, c.End)
+		c.DeviceStall, c.DeviceStallAwaitMS = deviceStallForCase(r.series, c.Start, c.End)
 	}
 	from := c.Start.Add(-r.cfg.Context.D())
 	// Closing is detected on a fast step after the gap threshold; the step boundary can add
@@ -525,6 +528,37 @@ func (r *Recorder) finish(c *Case) {
 		pageDetails = append([]Step{initial}, details...)
 	}
 	fillCasePageGauges(c.Culprits, pageDetails, from)
+}
+
+// deviceStallForCase uses a complete second overlapping the case; the two conditions
+// must hold in the same second. Empty/old series cannot establish the mark.
+func deviceStallForCase(series *Series, start, end time.Time) (bool, int64) {
+	marked := false
+	var peak int64
+	if !start.Before(end) {
+		return false, 0
+	}
+	series.VisitSince(start.Truncate(time.Second), func(sec MachineSecond) {
+		if sec.At.Before(end) {
+			peak = max(peak, sec.WAwaitMS)
+			marked = marked || deviceStallSecond(sec.WAwaitMS, sec.InFlightMax)
+		}
+	})
+	// Close may finish a case before the current second is flushed.
+	cur := &series.cur
+	if cur.at != 0 && cur.at >= start.Unix() && time.Unix(cur.at, 0).Before(end) {
+		await := AwaitMS(cur.wms, cur.wios)
+		peak = max(peak, await)
+		marked = marked || deviceStallSecond(await, cur.inflight)
+	}
+	if !marked {
+		return false, 0
+	}
+	return true, peak
+}
+
+func deviceStallSecond(awaitMS, inflight int64) bool {
+	return awaitMS >= 500 && inflight >= 8
 }
 
 // caseCgroupMainProcs собирает процессы cgroup и их подробности для рейтингов случая.
