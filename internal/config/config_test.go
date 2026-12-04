@@ -17,10 +17,10 @@ import (
 
 const home = "/home/u"
 
-func TestForkguardRejectsActUntilStageTwo(t *testing.T) {
-	_, err := Load(write(t, "[forkguard]\nmode = \"act\"\n"), home, 1000)
-	if err == nil || !strings.Contains(err.Error(), "act — этап 2") {
-		t.Fatalf("act error = %v", err)
+func TestForkguardAcceptsAct(t *testing.T) {
+	c, err := Load(write(t, "[forkguard]\nmode = \"act\"\n"), home, 1000)
+	if err != nil || c.Forkguard.Mode != "act" {
+		t.Fatalf("act config = %+v, error=%v", c.Forkguard, err)
 	}
 }
 
@@ -32,6 +32,17 @@ func TestLoadForkguardIgnoresOtherObserverSettings(t *testing.T) {
 	}
 	if c.Mode != "log" || c.Interval.D() != time.Second {
 		t.Fatalf("forkguard settings: %+v", c)
+	}
+}
+
+func TestLoadForkguardUsesConfiguredLead(t *testing.T) {
+	path := write(t, "lead = \"forkguard-lead\"\n[forkguard]\nmode = \"act\"\n")
+	c, err := LoadForkguard(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Lead != "forkguard-lead" {
+		t.Fatalf("forkguard lead=%q, want configured lead", c.Lead)
 	}
 }
 

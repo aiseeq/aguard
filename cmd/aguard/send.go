@@ -169,7 +169,7 @@ func (a *app) sendSocket(pid int, name, socket string, auth bool, kind guide.Kin
 	return a.deliverSocket(pid, name, socket, auth, kind, msg)
 }
 
-// sendUrgent — аварийное письмо живой сессии to (sigguard, снятие потолком памяти): идёт сквозь тишину, иначе
+// sendUrgent — аварийное письмо живой сессии to (sigguard, потолок памяти, forkguard): идёт сквозь тишину, иначе
 // повод теряется насовсем; файл тишины читается только ради строки журнала, его поломка письма не держит.
 func (a *app) sendUrgent(alive map[string]session.Info, to string, auth bool, kind guide.Kind, msg string) error {
 	a.warnOtherGuideKind(kind)

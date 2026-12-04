@@ -3,10 +3,11 @@ package forkguard
 
 import (
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/aiseeq/aguard/internal/cpuwatch"
 )
 
 type Unit struct {
@@ -34,7 +35,7 @@ type Config struct {
 	Hard, Floor, Rise, SliceWarn int64
 }
 
-const DefaultHard int64 = 3000
+const DefaultHard int64 = 3500
 const DefaultFloor int64 = 1500
 
 type Decision struct {
@@ -43,11 +44,15 @@ type Decision struct {
 	Growth                    int64
 	TreePID                   int
 	TreeName, TreeUnavailable string
+	TreeCount                 int
+	Hard                      int64
+	Stopping                  bool
 }
 type Result struct {
-	Decisions []Decision
-	Lines     []string
-	Summary   string
+	Decisions   []Decision
+	Disappeared []Decision
+	Lines       []string
+	Summary     string
 }
 
 type point struct {
@@ -55,10 +60,11 @@ type point struct {
 	current, events int64
 }
 type unitState struct {
-	history                []point
-	decided, wasRelevant   bool
-	last                   Unit
-	qualifying, riseStreak int
+	history                        []point
+	decided, reported, wasRelevant bool
+	last                           Unit
+	lastReason                     string
+	qualifying, riseStreak         int
 }
 type unitKey struct {
 	name  string
@@ -195,6 +201,9 @@ func (e *Engine) observeUnits(s Sample, res *Result) int64 {
 		}
 		if st.wasRelevant {
 			res.Lines = append(res.Lines, fmt.Sprintf("forkguard unit disappeared: unit=%s inode=%d last_current=%d last_max=%d last_events_max=%d", key.name, key.inode, st.last.Current, st.last.Max, st.last.EventsMax))
+			if st.lastReason == "pids.events max increased" || st.lastReason == "new unit has pids.events max" {
+				res.Disappeared = append(res.Disappeared, Decision{Unit: st.last, Reason: st.lastReason})
+			}
 		}
 		delete(e.units, key)
 		delete(e.readErrors, key)
@@ -273,11 +282,18 @@ func (e *Engine) observeUnit(at time.Time, u Unit, lateUnit bool) (*Decision, in
 	if reason == "" {
 		return nil, growth, st.riseStreak
 	}
-	st.wasRelevant = true
-	if st.decided {
-		return nil, growth, st.riseStreak
+	st.wasRelevant, st.lastReason = true, reason
+	if reason == "rapid growth" {
+		if st.reported {
+			return nil, growth, st.riseStreak
+		}
+		st.reported = true
+	} else {
+		if st.decided {
+			return nil, growth, st.riseStreak
+		}
+		st.decided = true
 	}
-	st.decided = true
 	return &Decision{Unit: u, Reason: reason, Would: Would(u.Name), Growth: growth}, growth, st.riseStreak
 }
 
@@ -327,12 +343,16 @@ func limitString(n int64) string {
 }
 
 func (d Decision) LogLine() string {
-	line := fmt.Sprintf("forkguard would stop: unit=%s current=%d max=%s events_max=%d rise=%d reason=%q", d.Unit.Name, d.Unit.Current, limitString(d.Unit.Max), d.Unit.EventsMax, d.Growth, d.Reason)
+	verb := "would stop"
+	if d.Stopping {
+		verb = "stopping"
+	}
+	line := fmt.Sprintf("forkguard %s: unit=%s current=%d max=%s events_max=%d rise=%d reason=%q", verb, d.Unit.Name, d.Unit.Current, limitString(d.Unit.Max), d.Unit.EventsMax, d.Growth, d.Reason)
 	if d.Would != "" {
 		line += " action=" + d.Would
 	}
 	if d.TreePID > 0 {
-		line += fmt.Sprintf(" tree_pid=%d tree_root=%s", d.TreePID, d.TreeName)
+		line += fmt.Sprintf(" tree_pid=%d tree_root=%s tree_tasks=%d", d.TreePID, d.TreeName, d.TreeCount)
 	}
 	if d.TreeUnavailable != "" {
 		line += fmt.Sprintf(" tree_warning=%q", d.TreeUnavailable)
@@ -340,35 +360,28 @@ func (d Decision) LogLine() string {
 	return line
 }
 
-var jobRE = regexp.MustCompile(`^worker-job-(.+)\.service$`)
-var roundRE = regexp.MustCompile(`^worker-round-(.+)-([0-9]+)\.service$`)
-
 func Would(name string) string {
-	decoded := unescapeUnitName(name)
-	if m := jobRE.FindStringSubmatch(decoded); m != nil {
-		return "worker stop " + m[1]
+	decoded := cpuwatch.UnescapeUnit(name)
+	if strings.HasPrefix(decoded, "worker-job-") {
+		ids := cpuwatch.JobIDs(name)
+		if len(ids) == 1 {
+			return "worker stop " + ids[0] + " --other-master"
+		}
 	}
-	if m := roundRE.FindStringSubmatch(decoded); m != nil {
-		return "worker stop " + m[1]
+	if strings.HasPrefix(decoded, "worker-round-") && strings.HasSuffix(decoded, ".service") {
+		stem := strings.TrimSuffix(decoded, ".service")
+		last := strings.LastIndexByte(stem, '-')
+		if last > len("worker-round-") {
+			if _, err := strconv.ParseUint(stem[last+1:], 10, 32); err == nil {
+				ids := cpuwatch.JobIDs(name)
+				if len(ids) == 1 {
+					return "worker stop " + ids[0] + " --other-master"
+				}
+			}
+		}
 	}
-	if strings.HasPrefix(name, "graft-heavy-") && strings.HasSuffix(name, ".scope") || strings.HasPrefix(name, "worker-") && strings.HasSuffix(name, "-command.scope") {
+	if strings.HasPrefix(name, "graft-heavy-") && strings.HasSuffix(name, ".scope") {
 		return "systemctl --user stop " + name
 	}
 	return ""
-}
-
-func unescapeUnitName(s string) string {
-	var b strings.Builder
-	for i := 0; i < len(s); i++ {
-		if i+3 < len(s) && s[i] == '\\' && s[i+1] == 'x' {
-			v, err := strconv.ParseUint(s[i+2:i+4], 16, 8)
-			if err == nil {
-				b.WriteByte(byte(v))
-				i += 3
-				continue
-			}
-		}
-		b.WriteByte(s[i])
-	}
-	return b.String()
 }

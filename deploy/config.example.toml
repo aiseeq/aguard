@@ -5,10 +5,14 @@
 lead = "lead"          # имя сессии лида: верхняя ступень сводок
 
 [forkguard]
+# mode = "act" снимает worker-задачи и тяжёлые команды при pids.current >= hard
+# или росте pids.events max. Для agent-scope пишет выбранное дерево и предупреждает
+# сессию: снимать его — решение сессии. rapid growth и agents.slice только пишутся:
+# недельный замер дал ложное rapid growth на законном jsonwo (1775), пик слайса без лавины — 6851.
 mode = "log"
 interval = "1s"
 window = "10s"
-hard = 3000
+hard = 3500
 floor = 1500
 rise = 1000
 slice = "agents.slice"

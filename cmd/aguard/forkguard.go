@@ -1,21 +1,31 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aiseeq/aguard/internal/config"
+	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/forkguard"
+	"github.com/aiseeq/aguard/internal/guide"
+	"github.com/aiseeq/akit/proc"
+	"github.com/aiseeq/akit/session"
 )
+
+const forkguardStderrLimit = 300
 
 func (a *app) forkguardCmd(ctx context.Context, args []string) error {
 	cmd, rest := sub(args)
@@ -68,21 +78,20 @@ func (a *app) forkguardCmd(ctx context.Context, args []string) error {
 
 func (a *app) forkguardRun(ctx context.Context, c *config.ForkguardConfig) error {
 	engine := forkguard.New(c.EngineConfig())
+	attempts := map[string]int{}
+	active := map[string]bool{}
+	disappeared := map[string]bool{}
+	var actionMu sync.Mutex
 	for {
 		s, err := a.forkguardSample(*c)
 		if err != nil {
 			a.log.Error("aguard forkguard: sample", "err", err)
 		} else {
+			if a.forkguardSampled != nil {
+				a.forkguardSampled(s)
+			}
 			r := engine.Observe(s)
-			if r.Summary != "" {
-				a.log.Info(r.Summary)
-			}
-			for _, line := range r.Lines {
-				a.log.Warn(line)
-			}
-			for i := range r.Decisions {
-				a.log.Warn(decisionLineWithTree(r.Decisions[i]))
-			}
+			a.forkguardHandleResult(ctx, c, r, attempts, active, disappeared, &actionMu)
 		}
 		t := time.NewTimer(c.Interval.D())
 		select {
@@ -94,13 +103,292 @@ func (a *app) forkguardRun(ctx context.Context, c *config.ForkguardConfig) error
 	}
 }
 
+func (a *app) forkguardHandleResult(ctx context.Context, c *config.ForkguardConfig, r forkguard.Result, attempts map[string]int, active, disappeared map[string]bool, mu *sync.Mutex) {
+	if r.Summary != "" {
+		a.log.Info(r.Summary)
+	}
+	for _, line := range r.Lines {
+		a.log.Warn(line)
+	}
+	for i := range r.Decisions {
+		a.forkguardHandleDecision(ctx, c, &r.Decisions[i], attempts, active, disappeared, mu)
+	}
+	for i := range r.Disappeared {
+		a.forkguardHandleDisappearance(c, &r.Disappeared[i], attempts, active, disappeared, mu)
+	}
+}
+
+func (a *app) forkguardHandleDecision(ctx context.Context, c *config.ForkguardConfig, d *forkguard.Decision, attempts map[string]int, active, disappeared map[string]bool, mu *sync.Mutex) {
+	d.Hard = c.Hard
+	key := fmt.Sprintf("%s/%d", d.Unit.Name, d.Unit.Inode)
+	if isForkguardAgentScope(d.Unit.Name) {
+		if d.TreePID == 0 {
+			d.TreePID, d.TreeName, d.TreeCount, d.TreeUnavailable = a.forkguardTreeSummary(d.Unit.Path)
+		}
+		a.log.Warn(d.LogLine())
+		if c.Mode == "act" && d.Reason != "rapid growth" {
+			a.forkguardLetter(*d, "в сессии лавина процессов, снимать её — решение сессии; диагностика: systemd-cgls "+d.Unit.Name, c.Lead)
+		}
+		return
+	}
+	if isForkguardWorkerCommandScope(d.Unit.Name) {
+		a.log.Warn(d.LogLine())
+		if c.Mode == "act" && d.Reason != "rapid growth" {
+			a.forkguardLetter(*d, "worker command scope достиг порога; сторож его не останавливает", c.Lead)
+			mu.Lock()
+			disappeared[key] = true
+			mu.Unlock()
+		}
+		return
+	}
+	command := forkguard.Would(d.Unit.Name)
+	d.Would = command
+	missingBeforeAction := c.Mode == "act" && d.Reason != "rapid growth" && command != "" && forkguardUnitMissing(d.Unit.Path)
+	mu.Lock()
+	launch := c.Mode == "act" && d.Reason != "rapid growth" && command != "" && !missingBeforeAction && !active[key] && attempts[key] == 0
+	d.Stopping = launch
+	if launch {
+		active[key] = true
+	} else if missingBeforeAction {
+		disappeared[key] = true
+	}
+	mu.Unlock()
+	a.log.Warn(d.LogLine())
+	if launch {
+		decision := *d
+		go a.forkguardAttempt(ctx, decision, key, attempts, active, disappeared, mu)
+		return
+	}
+	if missingBeforeAction {
+		a.forkguardLetter(*d, "unit исчез до действия; команда: "+command, c.Lead)
+		return
+	}
+}
+
+func (a *app) forkguardTreeSummary(cgroup string) (int, string, int, string) {
+	root := a.forkguardProcRoot
+	if root == "" {
+		root = procRoot
+	}
+	pid, name, count, err := selectForkguardTreeSummary(cgroup, root)
+	if err != nil {
+		return pid, name, count, err.Error()
+	}
+	return pid, name, count, ""
+}
+
+func forkguardUnitMissing(path string) bool {
+	_, err := os.Stat(path)
+	return errors.Is(err, fs.ErrNotExist)
+}
+
+func (a *app) forkguardHandleDisappearance(c *config.ForkguardConfig, d *forkguard.Decision, attempts map[string]int, active, disappeared map[string]bool, mu *sync.Mutex) {
+	key := fmt.Sprintf("%s/%d", d.Unit.Name, d.Unit.Inode)
+	mu.Lock()
+	letter := c.Mode == "act" && !isForkguardAgentScope(d.Unit.Name) && !active[key] && attempts[key] == 0 && !disappeared[key]
+	if active[key] {
+		disappeared[key] = true
+	} else {
+		delete(disappeared, key)
+		delete(attempts, key)
+		delete(active, key)
+	}
+	mu.Unlock()
+	if letter {
+		command := forkguard.Would(d.Unit.Name)
+		outcome := "unit исчез до действия"
+		if command != "" {
+			outcome += "; команда: " + command
+		}
+		a.forkguardLetter(*d, outcome, c.Lead)
+	}
+}
+
+func (a *app) forkguardAttempt(parent context.Context, d forkguard.Decision, key string, attempts map[string]int, active map[string]bool, disappeared map[string]bool, mu *sync.Mutex) {
+	defer func() {
+		mu.Lock()
+		delete(active, key)
+		if disappeared[key] {
+			delete(disappeared, key)
+			delete(attempts, key)
+		}
+		mu.Unlock()
+	}()
+	for attempt := 1; attempt <= 2; attempt++ {
+		mu.Lock()
+		attempts[key] = attempt
+		mu.Unlock()
+		ctx, cancel := context.WithTimeout(parent, 60*time.Second)
+		var err error
+		err = a.forkguardRunCommand(ctx, d.Unit.Name)
+		cancel()
+		if err == nil {
+			a.log.Warn("forkguard action complete", "unit", d.Unit.Name, "attempt", attempt, "command", d.Would)
+			a.forkguardLetter(d, "действие выполнено: "+d.Would, "")
+			return
+		}
+		a.log.Error("forkguard action failed", "unit", d.Unit.Name, "attempt", attempt, "command", d.Would, "err", err)
+		if attempt == 2 {
+			a.forkguardLetter(d, "действие не выполнено после двух попыток: "+err.Error()+"; команда: "+d.Would, "")
+		}
+	}
+}
+
+func (a *app) forkguardRunCommand(ctx context.Context, unit string) error {
+	command := forkguard.Would(unit)
+	name, args, ok := strings.Cut(command, " ")
+	if !ok {
+		return fmt.Errorf("no safe action for %s", unit)
+	}
+	argv := strings.Fields(args)
+	if a.forkguardExec != nil {
+		return a.forkguardExec(ctx, name, argv...)
+	}
+	cmd := exec.CommandContext(ctx, name, argv...)
+	cmd.WaitDelay = 2 * time.Second
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		a.log.Warn("forkguard command exited successfully but stderr remained open", "command", command)
+		return nil
+	}
+	if err != nil && stderr.Len() > 0 {
+		return fmt.Errorf("%w: stderr=%q", err, truncateForkguardStderr(stderr.String()))
+	}
+	return err
+}
+
+func (a *app) forkguardLetter(d forkguard.Decision, outcome, lead string) {
+	var alive map[string]session.Info
+	var to string
+	switch {
+	case isForkguardAgentScope(d.Unit.Name):
+		alive, to, _ = a.forkguardAgentRecipient(d)
+	case isForkguardWorkerCommandScope(d.Unit.Name):
+		alive, to, _ = a.forkguardCommandRecipient(d, lead)
+	case isForkguardWorker(d.Unit.Name):
+		alive, to, _ = a.forkguardWorkerRecipient(d)
+	}
+	if to == "" {
+		return
+	}
+	msg := fmt.Sprintf("Сторож процессов: %s. Причина: %s. current=%d, max=%s, рост=%d. %s.", d.Unit.Name, d.Reason, d.Unit.Current, limitStringForkguard(d.Unit.Max), d.Growth, outcome)
+	if !isForkguardAgentScope(d.Unit.Name) {
+		msg += " Перезапуск: проверьте задачу и повторите команду владельца."
+	}
+	if err := a.forkguardSendLetter(alive, to, msg); err != nil {
+		a.log.Warn("forkguard letter failed", "unit", d.Unit.Name, "to", to, "err", err)
+	}
+}
+
+func (a *app) forkguardAgentRecipient(d forkguard.Decision) (map[string]session.Info, string, bool) {
+	to, _, _ := proc.ScopeName(d.Unit.Name)
+	alive, err := a.forkguardSessions()
+	if err != nil {
+		a.log.Warn("forkguard session registry", "err", err)
+		return nil, "", false
+	}
+	if _, ok := alive[to]; !ok {
+		a.log.Warn("forkguard owner session absent", "unit", d.Unit.Name, "session", to)
+		return nil, "", false
+	}
+	return alive, to, true
+}
+
+func (a *app) forkguardCommandRecipient(d forkguard.Decision, lead string) (map[string]session.Info, string, bool) {
+	to := lead
+	name := cpuwatch.UnescapeUnit(d.Unit.Name)
+	id := strings.TrimSuffix(strings.TrimPrefix(name, "worker-"), "-command.scope")
+	if id != "" && id != "." && id != ".." && filepath.Base(id) == id {
+		jobsDir := a.workerJobsDir
+		if jobsDir == "" {
+			if home, err := os.UserHomeDir(); err == nil {
+				jobsDir = filepath.Join(home, ".local/state/worker")
+			}
+		}
+		if jobsDir != "" {
+			jobs := cpuwatch.Jobs{Dir: jobsDir}
+			job, err := jobs.ByID(id)
+			if err != nil {
+				a.log.Warn("forkguard worker command owner", "err", err)
+			} else if job != nil && job.Master != "" {
+				to = job.Master
+			}
+		}
+	}
+	alive, err := a.forkguardSessions()
+	if err != nil {
+		a.log.Warn("forkguard session registry", "err", err)
+		return nil, "", false
+	}
+	return alive, to, true
+}
+
+func (a *app) forkguardWorkerRecipient(d forkguard.Decision) (map[string]session.Info, string, bool) {
+	jobsDir := a.workerJobsDir
+	if jobsDir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			a.log.Warn("forkguard worker home", "err", err)
+			return nil, "", false
+		}
+		jobsDir = filepath.Join(home, ".local/state/worker")
+	}
+	jobs := cpuwatch.Jobs{Dir: jobsDir}
+	job, err := jobs.ByUnit(d.Unit.Name)
+	if err != nil || job == nil || job.Master == "" {
+		if err != nil {
+			a.log.Warn("forkguard worker owner", "err", err)
+		}
+		return nil, "", false
+	}
+	alive, err := a.forkguardSessions()
+	if err != nil {
+		a.log.Warn("forkguard session registry", "err", err)
+		return nil, "", false
+	}
+	return alive, job.Master, true
+}
+
+func (a *app) forkguardSendLetter(alive map[string]session.Info, to, msg string) error {
+	if a.forkguardSend != nil {
+		return a.forkguardSend(alive, to, false, guide.Kind("forkguard.stopped"), msg)
+	}
+	return a.sendUrgent(alive, to, false, "forkguard.stopped", msg)
+}
+
+func (a *app) forkguardSessions() (map[string]session.Info, error) {
+	if a.forkguardAlive != nil {
+		return a.forkguardAlive()
+	}
+	return a.reg.Alive()
+}
+
+func isForkguardWorker(unit string) bool {
+	name := cpuwatch.UnescapeUnit(unit)
+	return strings.HasPrefix(name, "worker-job-") && strings.HasSuffix(name, ".service") || strings.HasPrefix(name, "worker-round-") && strings.HasSuffix(name, ".service")
+}
+
+func limitStringForkguard(n int64) string {
+	if n == 0 {
+		return "max"
+	}
+	return strconv.FormatInt(n, 10)
+}
+
 func (a *app) forkguardSample(c config.ForkguardConfig) (forkguard.Sample, error) {
 	base := a.cgroupDir
 	if base == "" {
 		base = "/sys/fs/cgroup"
 	}
 	root := filepath.Join(base, "user.slice", fmt.Sprintf("user-%d.slice", a.uid), fmt.Sprintf("user@%d.service", a.uid), c.Slice)
-	return ReadForkguardTree(root, time.Now())
+	now := time.Now
+	if a.forkguardNow != nil {
+		now = a.forkguardNow
+	}
+	s, err := ReadForkguardTree(root, now())
+	return s, err
 }
 
 // ReadForkguardTree recursively reads cgroup v2 counters, including nested slices.
@@ -242,91 +530,137 @@ func readForkguardCounters(dir string) (int64, int64, int64, error) {
 }
 
 func decisionLineWithTree(d forkguard.Decision) string {
-	if strings.HasPrefix(d.Unit.Name, "agent-") && d.TreePID == 0 {
-		var err error
-		d.TreePID, d.TreeName, err = selectForkguardTree(d.Unit.Path, "/proc")
-		if err != nil {
-			d.TreeUnavailable = err.Error()
+	if isForkguardAgentScope(d.Unit.Name) && d.TreePID == 0 {
+		var treeErr error
+		d.TreePID, d.TreeName, d.TreeCount, treeErr = selectForkguardTreeSummary(d.Unit.Path, "/proc")
+		if treeErr != nil {
+			d.TreeUnavailable = treeErr.Error()
 		}
 	}
 	return d.LogLine()
+}
+
+func isForkguardAgentScope(name string) bool {
+	return strings.HasPrefix(name, "agent-") && strings.HasSuffix(name, ".scope")
+}
+
+func isForkguardWorkerCommandScope(name string) bool {
+	return strings.HasPrefix(name, "worker-") && strings.HasSuffix(name, "-command.scope")
 }
 
 type forkProc struct {
 	ppid      int
 	name      string
 	startTime uint64
+	threads   int
 }
 
-// The oldest process in cgroup.procs is treated as the scope main process; only its direct children can be command roots.
-func selectForkguardTree(cgroup, procRoot string) (int, string, error) {
+// The oldest process in cgroup.procs is treated as the scope main process and is never an action root.
+func selectForkguardTreeSummary(cgroup, procRoot string) (int, string, int, error) {
+	pids, err := forkguardScopePIDs(cgroup)
+	if err != nil {
+		return 0, "", 0, err
+	}
+	procs, unreadable := forkguardScopeProcs(pids, procRoot)
+	return selectForkguardRoot(procs, pids, unreadable)
+}
+
+func forkguardScopePIDs(cgroup string) (map[int]bool, error) {
 	b, err := os.ReadFile(filepath.Join(cgroup, "cgroup.procs"))
 	if err != nil {
-		return 0, "", fmt.Errorf("read scope cgroup.procs: %w", err)
+		return nil, fmt.Errorf("read scope cgroup.procs: %w", err)
 	}
 	pids := map[int]bool{}
 	for f := range strings.FieldsSeq(string(b)) {
 		p, parseErr := strconv.Atoi(f)
 		if parseErr != nil {
-			return 0, "", fmt.Errorf("parse PID %q in cgroup.procs: %w", f, parseErr)
+			return nil, fmt.Errorf("parse PID %q in cgroup.procs: %w", f, parseErr)
 		}
 		if p <= 0 {
-			return 0, "", fmt.Errorf("invalid PID %d in cgroup.procs", p)
+			return nil, fmt.Errorf("invalid PID %d in cgroup.procs", p)
 		}
 		pids[p] = true
 	}
-	procs := make(map[int]forkProc, len(pids))
-	unreadable := 0
+	return pids, nil
+}
+
+func forkguardScopeProcs(pids map[int]bool, procRoot string) (map[int]forkProc, int) {
+	procs, unreadable := make(map[int]forkProc, len(pids)), 0
 	for pid := range pids {
-		b, e := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "stat"))
-		if e != nil {
+		b, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "stat"))
+		if err != nil {
 			unreadable++
 			continue
 		}
-		p, parseErr := parseForkProc(string(b))
-		if parseErr != nil {
+		p, err := parseForkProc(string(b))
+		if err != nil {
 			unreadable++
 			continue
 		}
 		procs[pid] = p
 	}
-	mainPID, mainStart := 0, ^uint64(0)
-	for pid, p := range procs {
-		if p.startTime < mainStart || p.startTime == mainStart && (mainPID == 0 || pid < mainPID) {
-			mainPID, mainStart = pid, p.startTime
-		}
-	}
+	return procs, unreadable
+}
+
+func selectForkguardRoot(procs map[int]forkProc, scope map[int]bool, unreadable int) (int, string, int, error) {
+	mainPID := forkguardMainPID(procs)
 	children := map[int][]int{}
 	for pid, p := range procs {
 		children[p.ppid] = append(children[p.ppid], pid)
 	}
 	best, bestN := 0, 0
 	bestName := ""
-	var count func(int, map[int]bool) int
-	count = func(pid int, seen map[int]bool) int {
-		if seen[pid] {
-			return 0
+	for pid, p := range procs {
+		if pid == mainPID || p.ppid != mainPID && scope[p.ppid] {
+			continue
 		}
-		seen[pid] = true
-		n := 1
-		for _, ch := range children[pid] {
-			n += count(ch, seen)
-		}
-		return n
-	}
-	for _, child := range children[mainPID] {
-		n := count(child, map[int]bool{})
-		if n > bestN {
-			best, bestN, bestName = child, n, procs[child].name
+		n := countForkguardSubtreeTasks(pid, procs, children, map[int]bool{})
+		if n > bestN || n == bestN && n > 0 && (best == 0 || pid < best) {
+			best, bestN, bestName = pid, n, p.name
 		}
 	}
 	if best == 0 {
-		return 0, "", fmt.Errorf("no command descendant found in scope (unreadable proc entries: %d)", unreadable)
+		return 0, "", 0, fmt.Errorf("no command root found in scope (unreadable proc entries: %d)", unreadable)
 	}
+	var err error
 	if unreadable > 0 {
-		return best, bestName, fmt.Errorf("incomplete proc tree: %d entries unreadable", unreadable)
+		err = fmt.Errorf("incomplete proc tree: %d entries unreadable", unreadable)
 	}
-	return best, bestName, nil
+	return best, bestName, bestN, err
+}
+
+func countForkguardSubtreeTasks(pid int, procs map[int]forkProc, children map[int][]int, seen map[int]bool) int {
+	if seen[pid] {
+		return 0
+	}
+	seen[pid] = true
+	n := procs[pid].threads
+	for _, child := range children[pid] {
+		n += countForkguardSubtreeTasks(child, procs, children, seen)
+	}
+	return n
+}
+
+func forkguardMainPID(procs map[int]forkProc) int {
+	mainPID, mainStart := 0, ^uint64(0)
+	for pid, p := range procs {
+		if p.startTime < mainStart || p.startTime == mainStart && (mainPID == 0 || pid < mainPID) {
+			mainPID, mainStart = pid, p.startTime
+		}
+	}
+	return mainPID
+}
+
+func truncateForkguardStderr(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= forkguardStderrLimit {
+		return s
+	}
+	end := forkguardStderrLimit - len("...")
+	for end > 0 && !utf8.ValidString(s[:end]) {
+		end--
+	}
+	return s[:end] + "..."
 }
 
 func parseForkProc(raw string) (forkProc, error) {
@@ -353,7 +687,14 @@ func parseForkProc(raw string) (forkProc, error) {
 	if err != nil {
 		return forkProc{}, fmt.Errorf("parse proc stat start time: %w", err)
 	}
-	return forkProc{ppid: ppid, name: raw[i+1 : j], startTime: startTime}, nil
+	threads, err := strconv.Atoi(f[17])
+	if err != nil {
+		return forkProc{}, fmt.Errorf("parse proc stat num_threads: %w", err)
+	}
+	if threads < 1 {
+		return forkProc{}, fmt.Errorf("invalid proc stat num_threads %d", threads)
+	}
+	return forkProc{ppid: ppid, name: raw[i+1 : j], startTime: startTime, threads: threads}, nil
 }
 
 // readPidsPeak — pids.peak слайса (с ядра 6.x); нет файла — пик 0, замер идёт без него.

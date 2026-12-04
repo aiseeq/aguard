@@ -74,6 +74,7 @@ type Config struct {
 }
 
 type ForkguardConfig struct {
+	Lead      string          `toml:"-"`
 	Mode      string          `toml:"mode"`
 	Interval  policy.Duration `toml:"interval"`
 	Window    policy.Duration `toml:"window"`
@@ -85,11 +86,8 @@ type ForkguardConfig struct {
 }
 
 func (c ForkguardConfig) Validate() error {
-	if c.Mode == "act" {
-		return errors.New("act — этап 2")
-	}
-	if c.Mode != "log" {
-		return errors.New("forkguard.mode = log")
+	if c.Mode != "log" && c.Mode != "act" {
+		return errors.New("forkguard.mode = log или act")
 	}
 	if c.Interval.D() <= 0 || c.Window.D() <= 0 || c.Hard <= 0 || c.Floor <= 0 || c.Rise <= 0 || c.Slice == "" || c.SliceWarn < 1 || c.SliceWarn > 100 {
 		return errors.New("forkguard: interval, window, hard, floor, rise, slice заданы; slice_warn от 1 до 100")
@@ -103,15 +101,17 @@ func (c ForkguardConfig) EngineConfig() forkguard.Config {
 
 // LoadForkguard reads only the forkguard table; unrelated observer settings cannot block its sampler.
 func LoadForkguard(path string) (ForkguardConfig, error) {
-	c := ForkguardConfig{Mode: "log", Interval: policy.Duration(time.Second), Window: policy.Duration(10 * time.Second), Hard: 3000, Floor: 1500, Rise: 1000, Slice: "agents.slice", SliceWarn: 80}
+	c := ForkguardConfig{Lead: "lead", Mode: "log", Interval: policy.Duration(time.Second), Window: policy.Duration(10 * time.Second), Hard: 3500, Floor: 1500, Rise: 1000, Slice: "agents.slice", SliceWarn: 80}
 	b, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return c, fmt.Errorf("config: %w", err)
 	}
 	if err == nil {
 		var partial struct {
+			Lead      string          `toml:"lead"`
 			Forkguard ForkguardConfig `toml:"forkguard"`
 		}
+		partial.Lead = c.Lead
 		partial.Forkguard = c
 		md, err := toml.Decode(string(b), &partial)
 		if err != nil {
@@ -124,6 +124,7 @@ func LoadForkguard(path string) (ForkguardConfig, error) {
 			}
 		}
 		c = partial.Forkguard
+		c.Lead = partial.Lead
 	}
 	return c, c.Validate()
 }
@@ -174,7 +175,7 @@ func Default(home string) Config {
 		Sigguard:   sigguard.Default(),
 		Ceiling:    ceilingwatch.Default(),
 		Quiet:      QuietConfig{AfterBoot: policy.Duration(45 * time.Minute)},
-		Forkguard:  ForkguardConfig{Mode: "log", Interval: policy.Duration(time.Second), Window: policy.Duration(10 * time.Second), Hard: 3000, Floor: 1500, Rise: 1000, Slice: "agents.slice", SliceWarn: 80},
+		Forkguard:  ForkguardConfig{Mode: "log", Interval: policy.Duration(time.Second), Window: policy.Duration(10 * time.Second), Hard: 3500, Floor: 1500, Rise: 1000, Slice: "agents.slice", SliceWarn: 80},
 	}
 }
 

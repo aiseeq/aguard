@@ -6,3 +6,5 @@ Description=Сессии агентов Claude Code (cl)
 [Slice]
 CPUWeight=40
 IOWeight=40
+# Недельный пик agents.slice 6851 + предел крупного юнита 4096 + запас.
+TasksMax=12288

@@ -62,14 +62,81 @@ func TestEventsMaxImmediateAndDisappearance(t *testing.T) {
 	if len(r.Lines) != 1 || !strings.Contains(r.Lines[0], "last_events_max=2") {
 		t.Fatalf("disappearance line: %+v", r.Lines)
 	}
+	if len(r.Disappeared) != 1 || r.Disappeared[0].Reason != "pids.events max increased" {
+		t.Fatalf("disappearance decision: %+v", r.Disappeared)
+	}
+}
+
+func TestRapidGrowthDoesNotConsumeLaterAction(t *testing.T) {
+	cfg := testConfig()
+	cfg.Hard, cfg.Floor, cfg.Rise, cfg.Window = 3500, 100, 1000, time.Second
+	e := New(cfg)
+	at := time.Now()
+	u := Unit{Name: "worker-job-123.service", Inode: 1, Current: 100}
+	e.Observe(Sample{At: at, Units: []Unit{u}})
+	u.Current = 1200
+	e.Observe(Sample{At: at.Add(time.Second), Units: []Unit{u}})
+	u.Current = 2300
+	r := e.Observe(Sample{At: at.Add(2 * time.Second), Units: []Unit{u}})
+	if len(r.Decisions) != 1 || r.Decisions[0].Reason != "rapid growth" {
+		t.Fatalf("rapid decision: %+v", r.Decisions)
+	}
+	u.Current = 3500
+	r = e.Observe(Sample{At: at.Add(3 * time.Second), Units: []Unit{u}})
+	if len(r.Decisions) != 1 || r.Decisions[0].Reason != "hard threshold" {
+		t.Fatalf("hard after rapid: %+v", r.Decisions)
+	}
+}
+
+func TestWeeklyLegalPeaksNeverProduceAnActReason(t *testing.T) {
+	cases := []struct {
+		name   string
+		values []int64
+		steps  []time.Duration
+	}{
+		{name: "parallel mutant build", values: []int64{100, 2700, 2700, 2700}, steps: []time.Duration{0, 10 * time.Second, 11 * time.Second, 21 * time.Second}},
+		{name: "jsonwo mutant build", values: []int64{346, 1775, 2675, 2675}, steps: []time.Duration{0, 10 * time.Second, 11 * time.Second, 21 * time.Second}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig()
+			cfg.Hard, cfg.Floor, cfg.Rise = 3500, 1500, 1000
+			e := New(cfg)
+			at := time.Now()
+			var got Result
+			for i, current := range tc.values {
+				got = e.Observe(Sample{At: at.Add(tc.steps[i]), Units: []Unit{{Name: "worker-jsonwo-command.scope", Current: current, Max: 4096}}})
+				for _, d := range got.Decisions {
+					if d.Reason == "hard threshold" || d.Reason == "pids.events max increased" || d.Reason == "new unit has pids.events max" {
+						t.Fatalf("weekly legal profile produced an act reason: %+v", d)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestWouldOnlyNamesSafeActions(t *testing.T) {
+	for name, want := range map[string]string{
+		"worker-round-123-2.service": "worker stop 123 --other-master",
+		"worker-settle.service":      "",
+		"worker-random.service":      "",
+		"worker-abc-command.scope":   "",
+		"graft-heavy-x.scope":        "systemctl --user stop graft-heavy-x.scope",
+		"agent-abc.scope":            "",
+	} {
+		if got := Would(name); got != want {
+			t.Errorf("Would(%q)=%q; want %q", name, got, want)
+		}
+	}
 }
 
 func TestWorkerRoundUsesFighterID(t *testing.T) {
 	name := "worker-round-1124-0255-termax-deal-block-1.service"
-	if got := Would(name); got != "worker stop 1124-0255-termax-deal-block" {
+	if got := Would(name); got != "worker stop 1124-0255-termax-deal-block --other-master" {
 		t.Fatalf("Would(%q)=%q", name, got)
 	}
-	if got := Would("worker-round-123-3.service"); got != "worker stop 123" {
+	if got := Would("worker-round-123-3.service"); got != "worker stop 123 --other-master" {
 		t.Fatalf("colliding id: %q", got)
 	}
 }
@@ -85,7 +152,7 @@ func TestWouldUnescapesUnicodeWorkerIDs(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"worker-job-" + escaped.String() + ".service", "worker-round-" + escaped.String() + "-3.service"} {
-		if got := Would(name); got != "worker stop "+id {
+		if got := Would(name); got != "worker stop "+id+" --other-master" {
 			t.Errorf("Would(%q)=%q", name, got)
 		}
 	}
@@ -107,6 +174,9 @@ func TestNewUnitSeedsOnlyInitialEvents(t *testing.T) {
 	if len(r.Lines) != 1 || !strings.Contains(r.Lines[0], "worker-job-8.service") || !strings.Contains(r.Lines[0], "last_events_max=1") {
 		t.Fatalf("disappearance: %+v", r.Lines)
 	}
+	if len(r.Disappeared) != 1 || r.Disappeared[0].Reason != "new unit has pids.events max" {
+		t.Fatalf("new unit disappearance state: %+v", r.Disappeared)
+	}
 }
 
 func TestSameNameWithNewInodeIsNewUnit(t *testing.T) {
@@ -125,7 +195,10 @@ func TestSkippedUnitDoesNotDisappear(t *testing.T) {
 	e := New(testConfig())
 	at := time.Now()
 	u := Unit{Name: "worker-job-7.service", Inode: 31, Current: DefaultHard}
-	e.Observe(Sample{At: at, Units: []Unit{u}})
+	initial := e.Observe(Sample{At: at, Units: []Unit{u}})
+	if len(initial.Decisions) != 1 || initial.Decisions[0].Reason != "hard threshold" {
+		t.Fatalf("hard threshold must be inclusive at %d: %+v", DefaultHard, initial)
+	}
 	skip := UnitIdentity{Name: u.Name, Inode: u.Inode, Error: "read pids.current: temporary error"}
 	r := e.Observe(Sample{At: at.Add(time.Second), Skipped: []UnitIdentity{skip}})
 	if len(r.Lines) != 1 || !strings.Contains(r.Lines[0], "read failed") || strings.Contains(r.Lines[0], "disappeared") {
@@ -136,7 +209,7 @@ func TestSkippedUnitDoesNotDisappear(t *testing.T) {
 		t.Fatalf("repeated read warning: %+v", r.Lines)
 	}
 	r = e.Observe(Sample{At: at.Add(3 * time.Second)})
-	if len(r.Lines) != 1 || !strings.Contains(r.Lines[0], "last_current=3000") {
+	if len(r.Lines) != 1 || !strings.Contains(r.Lines[0], "last_current=3500") {
 		t.Fatalf("missing dir: %+v", r.Lines)
 	}
 }

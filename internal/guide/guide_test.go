@@ -415,7 +415,7 @@ func isSendFunction(name string) bool {
 }
 
 func TestGuideHasAllObserverSections(t *testing.T) {
-	want := []string{"bgtask", "remote", "orphans", "night", "disk", "disk, track", "names_table", "io_route", "codex", "tmp", "cpu", "ceiling", "sigguard", "said", "queue", "claude-tmp", "btrfs", "liveness"}
+	want := []string{"bgtask", "remote", "orphans", "night", "disk", "disk, track", "names_table", "io_route", "codex", "tmp", "cpu", "ceiling", "sigguard", "said", "queue", "claude-tmp", "btrfs", "liveness", "forkguard"}
 	seen := map[string]bool{}
 	for _, x := range Letters() {
 		seen[x.Observer] = true
@@ -449,7 +449,7 @@ func TestLettersUseOnlyThreeQuietOutcomes(t *testing.T) {
 			t.Errorf("%s: неизвестное значение тишины %q", letter.Kind, letter.Quiet)
 		}
 	}
-	for _, kind := range []Kind{"ceiling.oom", "sigguard.denied", "sigguard.unparsed"} {
+	for _, kind := range []Kind{"ceiling.oom", "sigguard.denied", "sigguard.unparsed", "forkguard.stopped"} {
 		letter, ok := Lookup(kind)
 		if !ok || letter.Quiet != QuietPass {
 			t.Errorf("%s: аварийное письмо должно проходить сквозь тишину", kind)
@@ -460,7 +460,7 @@ func TestLettersUseOnlyThreeQuietOutcomes(t *testing.T) {
 func TestOnlyApprovedDeliveryChannelsAndCommands(t *testing.T) {
 	root := moduleRoot(t)
 	allowedNet := map[string]bool{"internal/restart/serve.go": true, "internal/linesock/linesock.go": true, "internal/trackfd/trackfd.go": true}
-	commands := map[string]bool{"sh": true, "systemctl": true, "journalctl": true, "ssh": true, "git": true, "tmux": true, "systemd-run": true, "podman": true, "graft": true, "tl": true}
+	commands := map[string]bool{"sh": true, "systemctl": true, "journalctl": true, "ssh": true, "git": true, "tmux": true, "systemd-run": true, "podman": true, "graft": true, "tl": true, "worker": true}
 	variableCommands := map[string]string{
 		"cmd/cl/supervise.go:compactSession":             "configured systemd-run command",
 		"cmd/cl/supervise.go:start":                      "configured systemd-run command",
@@ -476,6 +476,7 @@ func TestOnlyApprovedDeliveryChannelsAndCommands(t *testing.T) {
 		"cmd/aguard/codex.go:noteTicket":                 "configured tk executable",
 		"cmd/aguard/night.go:nightPauseHolds":            "configured night command",
 		"cmd/aguard/io_bench.go:startBenchChild":         "fixed sh -c command from io bench variant",
+		"cmd/aguard/forkguard.go:forkguardRunCommand":    "fixed worker stop or systemctl stop action selected from a cgroup unit name",
 	}
 	deliverCalls := 0
 	knownVariableCalls := map[string]bool{}
@@ -566,7 +567,8 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 	locations := map[string][]string{
 		"orphans.stop": {"internal/orphans/stop.go:Stop"}, "orphans.term": {"internal/orphans/stop.go:term"},
 		"orphans.kill": {"internal/orphans/stop.go:Stop"}, "orphans.container": {"internal/orphans/stop.go:podmanStop"},
-		"sigguard.deny": {"cmd/aguard/sigguard.go:sigguardSend"}, "ceiling.oom": {"cmd/aguard/ceiling.go:ceilingGoneNotice"},
+		"forkguard.action": {"cmd/aguard/main.go:dispatch", "cmd/aguard/main.go:dispatchLate", "cmd/aguard/forkguard.go:forkguardCmd", "cmd/aguard/forkguard.go:forkguardRun", "cmd/aguard/forkguard.go:forkguardHandleResult", "cmd/aguard/forkguard.go:forkguardHandleDecision", "cmd/aguard/forkguard.go:forkguardAttempt", "cmd/aguard/forkguard.go:forkguardRunCommand"},
+		"sigguard.deny":    {"cmd/aguard/sigguard.go:sigguardSend"}, "ceiling.oom": {"cmd/aguard/ceiling.go:ceilingGoneNotice"},
 		"io.bench.scope": {"cmd/aguard/io_bench.go:Stop", "cmd/aguard/io_bench.go:Signal", "cmd/aguard/io_bench.go:benchHold", "cmd/aguard/io_bench.go:runBenchHold", "cmd/aguard/io.go:ioCmd"},
 		"night.fallback": {"cmd/aguard/night_fallback.go:clean"}, "io.service": {"cmd/aguard/io_report.go:ioImport"},
 		"io.dump_signal": {"cmd/aguard/io.go:ioSignal", "cmd/aguard/io.go:ioDump"}, "cl.supervise": {"cmd/cl/supervise.go:watch", "cmd/cl/supervise.go:compactSession", "cmd/cl/supervise.go:start"},
@@ -619,7 +621,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		"cmd/cl/supervise.go:compactSession":                  {"cmd/cl/supervise.go:signalChild"},
 		"cmd/aguard/orphans.go:orphansAct":                    {"internal/orphans/stop.go:Stop"},
 		"cmd/aguard/track.go:trackCmd":                        {"internal/track/check.go:Check"},
-		"internal/orphans/stop.go:Stop":                       {"internal/orphans/stop.go:term"},
+		"cmd/aguard/forkguard.go:forkguardAttempt":            {"cmd/aguard/forkguard.go:forkguardRunCommand"},
 		"cmd/aguard/io_report.go:ioImport":                    {"cmd/aguard/io.go:ioSignal"},
 		"cmd/cl/supervise.go:start":                           {"cmd/cl/supervise.go:launch"},
 		"cmd/aguard/main.go:main":                             {"cmd/aguard/main.go:dispatch"},
@@ -639,6 +641,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		"cmd/cl/supervise.go:launch":                          {"cmd/cl/console.go:start"},
 		"cmd/cl/console.go:start":                             {"cmd/cl/console.go:stopChild"},
 		"internal/track/check.go:Check":                       {"internal/track/check.go:stopChild"},
+		"internal/orphans/stop.go:Stop":                       {"internal/orphans/stop.go:term"},
 		"cmd/aguard/io_bench.go:benchHold":                    {"cmd/aguard/io_bench.go:runBenchHold"},
 		"cmd/aguard/io.go:ioDump":                             {"cmd/aguard/io.go:ioSignal"},
 		"cmd/aguard/journal_lag.go:readJournalLagWithWarning": {"cmd/aguard/journal_lag.go:readJournalLagRange"},
@@ -648,7 +651,12 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		"cmd/aguard/io_bench.go:runBenchHold":                 {"cmd/aguard/io_bench.go:Signal"},
 		"cmd/aguard/io_bench.go:runBenchTrial":                {"cmd/aguard/io_bench.go:Stop"},
 		"cmd/aguard/io_bench.go:runIOBench":                   {"cmd/aguard/io_bench.go:runBenchTrial"},
-		"cmd/aguard/main.go:dispatch":                         {"cmd/aguard/main.go:run", "cmd/aguard/orphans.go:orphansCmd", "cmd/aguard/track.go:trackCmd", "cmd/aguard/io.go:ioCmd"},
+		"cmd/aguard/main.go:dispatch":                         {"cmd/aguard/main.go:run", "cmd/aguard/orphans.go:orphansCmd", "cmd/aguard/track.go:trackCmd", "cmd/aguard/io.go:ioCmd", "cmd/aguard/main.go:dispatchLate"},
+		"cmd/aguard/main.go:dispatchLate":                     {"cmd/aguard/forkguard.go:forkguardCmd"},
+		"cmd/aguard/forkguard.go:forkguardCmd":                {"cmd/aguard/forkguard.go:forkguardRun"},
+		"cmd/aguard/forkguard.go:forkguardRun":                {"cmd/aguard/forkguard.go:forkguardHandleResult"},
+		"cmd/aguard/forkguard.go:forkguardHandleResult":       {"cmd/aguard/forkguard.go:forkguardHandleDecision"},
+		"cmd/aguard/forkguard.go:forkguardHandleDecision":     {"cmd/aguard/forkguard.go:forkguardAttempt"},
 	} {
 		if allowedPairs[caller] == nil {
 			allowedPairs[caller] = map[string]bool{}
@@ -658,12 +666,14 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		}
 	}
 	wants := map[string]string{
-		"internal/orphans/stop.go:Stop": "PidfdSendSignal", "internal/orphans/stop.go:term": "PidfdSendSignal",
+		"internal/orphans/stop.go:Stop":       "PidfdSendSignal",
+		"internal/orphans/stop.go:term":       "PidfdSendSignal",
 		"internal/orphans/stop.go:podmanStop": "CommandContext", "cmd/aguard/sigguard.go:sigguardSend": "sendUrgent",
 		"cmd/aguard/ceiling.go:ceilingGoneNotice": "sendCeilingOOMNotice", "cmd/aguard/night_fallback.go:clean": "Command",
-		"cmd/aguard/io.go:ioSignal":       "Command",
-		"cmd/aguard/io_bench.go:Stop":     "CommandContext",
-		"cmd/cl/supervise.go:signalChild": "SignalChild", "cmd/cl/supervise.go:watch": "signalChild",
+		"cmd/aguard/io.go:ioSignal":                   "Command",
+		"cmd/aguard/io_bench.go:Stop":                 "CommandContext",
+		"cmd/aguard/forkguard.go:forkguardRunCommand": "CommandContext",
+		"cmd/cl/supervise.go:signalChild":             "SignalChild", "cmd/cl/supervise.go:watch": "signalChild",
 		"cmd/cl/supervise.go:compactSession": "StopChild", "cmd/cl/console.go:start": "stopChild",
 		"cmd/cl/console.go:stopChild": "StopChild", "internal/track/check.go:Check": "stopChild",
 		"internal/track/check.go:stopChild":                   "StopChild",

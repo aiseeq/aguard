@@ -69,6 +69,8 @@ import (
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/disk"
+	"github.com/aiseeq/aguard/internal/forkguard"
+	"github.com/aiseeq/aguard/internal/guide"
 	"github.com/aiseeq/aguard/internal/journal"
 	"github.com/aiseeq/aguard/internal/memwatch"
 	"github.com/aiseeq/aguard/internal/orphans"
@@ -84,6 +86,12 @@ import (
 const procRoot = "/proc"
 
 type app struct {
+	forkguardExec        func(context.Context, string, ...string) error
+	forkguardNow         func() time.Time
+	forkguardSampled     func(forkguard.Sample)
+	forkguardProcRoot    string
+	forkguardAlive       func() (map[string]session.Info, error)
+	forkguardSend        func(map[string]session.Info, string, bool, guide.Kind, string) error
 	home                 string
 	cpuDayOps            *cpuDayOperations
 	cpuRoundNow          func() time.Time
