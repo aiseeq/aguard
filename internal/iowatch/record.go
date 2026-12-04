@@ -60,6 +60,8 @@ type Step struct {
 	CgroupPageTotals   *CgroupPageTotals `json:"cgroup_page_totals,omitempty"`
 
 	graftScopes  []GraftScope // временные данные для обогащения сводки случая; не сериализуются
+	processSeen  []procID     // неизменяемый снимок PID+starttime, общий для шагов без смены состава
+	processIO    []Process    // процессы с приростом wchar или rchar
 	memoryGroups []evictors.Group
 	evictorRow   *evictors.Interval
 }
@@ -103,6 +105,8 @@ type Process struct {
 	Start      uint64 `json:"start"` // starttime в тиках с загрузки: отличает переиспользованный pid
 	ReadBytes  int64  `json:"rd_b,omitempty"`
 	WriteBytes int64  `json:"wr_b,omitempty"`
+	RChar      int64  `json:"rchar,omitempty"`
+	WChar      int64  `json:"wchar,omitempty"`
 	Majflt     int64  `json:"majflt,omitempty"`
 	Cgroup     string `json:"cgroup,omitempty"`
 	Cmdline    string `json:"cmdline,omitempty"`

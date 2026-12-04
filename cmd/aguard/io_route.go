@@ -185,7 +185,8 @@ func (o *ioOwnerFinder) graftHeavyOwner(cul *iowatch.Culprit) (string, error) {
 	if err != nil || owner != "" {
 		return owner, err
 	}
-	for _, parent := range cul.ParentChain {
+	for i := range cul.ParentChain {
+		parent := &cul.ParentChain[i]
 		if name, _, ok := proc.SessionScope(parent.Cgroup); ok {
 			return name, nil
 		}

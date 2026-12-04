@@ -755,6 +755,25 @@ func TestIOCaseLineShowsLowIocostVRate(t *testing.T) {
 	}
 }
 
+func TestCloneWriterAppearsInReportAndAlertLine(t *testing.T) {
+	c := iowatch.Case{Start: time.Now(), Culprits: &iowatch.Culprit{CloneWriters: []iowatch.CloneWriter{
+		{Name: "python3(42)", WChar: 300 << 20},
+	}, CloneWriterOthers: 1}}
+	line := ioCaseLine(&c)
+	if !strings.Contains(line, "вероятно, клон файлов (copy_file_range): python3(42) и ещё 1 процесса") ||
+		!strings.Contains(line, "так виден только клон через copy_file_range") {
+		t.Fatalf("report line missing clone attribution: %s", line)
+	}
+	alert, _ := ioAlertText([]iowatch.Case{c}, time.Second)
+	if !strings.Contains(alert, line) {
+		t.Fatalf("alert does not include report attribution: %s", alert)
+	}
+	c.Culprits.CloneWriters[0].RChar = 200 << 20
+	if line := ioCaseLine(&c); !strings.Contains(line, "возможно, клон файлов") {
+		t.Fatalf("comparable rchar was not qualified: %s", line)
+	}
+}
+
 func TestWriteIOSeriesShowsVRateAndUnknown(t *testing.T) {
 	known, last := 1.15, 0.29
 	rows := []iowatch.MachineSecondFileRow{

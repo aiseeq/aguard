@@ -821,12 +821,312 @@ func TestDeltaCulpritNameLastComm(t *testing.T) {
 }
 
 func TestParseProcIOSubtractsCancelledWrites(t *testing.T) {
-	read, write, err := parseProcIO([]byte("rchar: 1\nread_bytes: 10\nwrite_bytes: 100\ncancelled_write_bytes: 40\n"))
-	if err != nil || read != 10 || write != 60 {
-		t.Fatalf("io: %d %d %v", read, write, err)
+	rchar, wchar, read, write, err := parseProcIO([]byte("rchar: 1\nwchar: 2\nread_bytes: 10\nwrite_bytes: 100\ncancelled_write_bytes: 40\n"))
+	if err != nil || rchar != 1 || wchar != 2 || read != 10 || write != 60 {
+		t.Fatalf("io: %d %d %d %d %v", rchar, wchar, read, write, err)
 	}
-	if _, write, _ := parseProcIO([]byte("write_bytes: 10\ncancelled_write_bytes: 40\n")); write != 0 {
+	if _, _, _, write, _ := parseProcIO([]byte("write_bytes: 10\ncancelled_write_bytes: 40\n")); write != 0 {
 		t.Fatalf("отменённых больше записанных: %d", write)
+	}
+}
+
+func TestKernelCloneWriterAttribution(t *testing.T) {
+	start := time.Unix(100, 0)
+	end := start.Add(2 * time.Second)
+	step := func(at time.Time, pid int, wchar, rchar, write int64, present bool) Step {
+		s := Step{At: at, Processes: []Process{{PID: pid, Start: uint64(pid), Comm: "copy", WChar: wchar, RChar: rchar, WriteBytes: write}}}
+		if wchar != 0 || rchar != 0 {
+			s.processIO = []Process{s.Processes[0]}
+		}
+		if present {
+			s.processSeen = []procID{{pid: pid, start: uint64(pid)}}
+		}
+		return s
+	}
+	rows := []Step{
+		step(start.Add(-time.Second), 1, 0, 0, 0, true),
+		step(start, 1, 0, 0, 0, true),
+		step(start.Add(time.Second), 1, 150<<20, 1<<20, 0, true),
+		step(end, 1, 150<<20, 1<<20, 1<<20, true),
+		step(end.Add(time.Second), 1, 0, 0, 0, true),
+	}
+	interval := func(time.Time) time.Duration { return time.Second }
+	got, others := kernelCloneWriters(&Culprit{DeviceWrite: 1000, KernelWrite: 700}, rows, start, end, interval)
+	if len(got) != 1 || others != 0 || got[0].Name != "copy(1)" || got[0].WChar != 300<<20 {
+		t.Fatalf("clone candidates = %+v", got)
+	}
+	small := []Step{
+		step(start.Add(-time.Second), 1, 0, 0, 0, true),
+		step(start, 1, 0, 0, 0, true),
+		step(start.Add(time.Second), 1, 127<<20, 1<<20, 0, true),
+		step(end, 1, 128<<20, 1<<20, 0, true),
+		step(end.Add(time.Second), 1, 0, 0, 0, true),
+	}
+	if got, _ := cloneWriters(small, start, end, interval); len(got) != 0 {
+		t.Fatalf("below-threshold candidates = %+v", got)
+	}
+	if got, _ := kernelCloneWriters(&Culprit{DeviceWrite: 1000, KernelWrite: 695, MainValue: 100}, rows, start, end, interval); len(got) != 0 {
+		t.Fatalf("small kernel share candidates = %+v", got)
+	}
+	if got, _ := kernelCloneWriters(&Culprit{DeviceWrite: 1000, KernelWrite: 700, Main: "/user.slice/main", MainValue: 100}, rows, start, end, interval); len(got) != 1 {
+		t.Fatalf("clone with a main cause = %+v", got)
+	}
+	ordinary := append([]Step(nil), rows...)
+	ordinary[2].processIO = append([]Process(nil), rows[2].processIO...)
+	ordinary[3].processIO = append([]Process(nil), rows[3].processIO...)
+	ordinary[2].Processes[0].WriteBytes = 150 << 20
+	ordinary[3].Processes[0].WriteBytes = 150 << 20
+	ordinary[2].processIO[0].WriteBytes = 150 << 20
+	ordinary[3].processIO[0].WriteBytes = 150 << 20
+	if got, _ := cloneWriters(ordinary, start, end, interval); len(got) != 0 {
+		t.Fatalf("ordinary write candidates = %+v", got)
+	}
+	equality := append([]Step(nil), rows...)
+	equality[2].processIO = append([]Process(nil), rows[2].processIO...)
+	equality[3].processIO = append([]Process(nil), rows[3].processIO...)
+	equality[2].processIO[0].WriteBytes = 15 << 20
+	equality[3].processIO[0].WriteBytes = 15 << 20
+	if got, _ := cloneWriters(equality, start, end, interval); len(got) != 0 {
+		t.Fatalf("10%% write boundary was accepted: %+v", got)
+	}
+	pipe := append([]Step(nil), rows...)
+	pipe[2].processIO = append([]Process(nil), rows[2].processIO...)
+	pipe[3].processIO = append([]Process(nil), rows[3].processIO...)
+	pipe[2].Processes[0].RChar = 150 << 20
+	pipe[3].Processes[0].RChar = 150 << 20
+	pipe[2].processIO[0].RChar = 150 << 20
+	pipe[3].processIO[0].RChar = 150 << 20
+	pipe[2].Processes[0].WriteBytes = 0
+	pipe[3].Processes[0].WriteBytes = 0
+	pipe[2].processIO[0].WriteBytes = 0
+	pipe[3].processIO[0].WriteBytes = 0
+	if got, _ := cloneWriters(pipe, start, end, interval); len(got) != 1 || 2*got[0].RChar < got[0].WChar {
+		t.Fatalf("pipe candidate = %+v", got)
+	}
+	vanished := rows[:3]
+	if got, _ := cloneWriters(vanished, start, end, interval); len(got) != 0 {
+		t.Fatalf("vanished process candidates = %+v", got)
+	}
+	endOnly := append([]Step(nil), rows[:4]...)
+	endOnly = append(endOnly, step(end.Add(time.Second), 1, 0, 0, 0, false))
+	if got, _ := cloneWriters(endOnly, start, end, interval); len(got) != 0 {
+		t.Fatalf("process observed at end but absent after it = %+v", got)
+	}
+	reused := append([]Step(nil), rows...)
+	reused[len(reused)-1].processSeen = []procID{{pid: 1, start: 2}}
+	if got, _ := cloneWriters(reused, start, end, interval); len(got) != 0 {
+		t.Fatalf("reused pid without matching starttime candidates = %+v", got)
+	}
+	boundary := []Step{
+		step(start.Add(-time.Second), 1, 0, 0, 0, true),
+		step(start, 1, 0, 0, 0, true),
+		step(start.Add(time.Second), 1, 150<<20, 0, 0, true),
+		step(end, 1, 100<<20, 0, 0, true),
+		step(end.Add(time.Second), 1, 10<<20, 0, 0, true),
+	}
+	got, _ = cloneWriters(boundary, start, end, func(at time.Time) time.Duration {
+		if at.Equal(end.Add(time.Second)) {
+			return 2 * time.Second
+		}
+		return time.Second
+	})
+	if len(got) != 1 || got[0].WChar != 260<<20 {
+		t.Fatalf("overlapping boundary interval was omitted: %+v", got)
+	}
+}
+
+func TestKernelCloneWriterCountsActivityOutsideTopAndAcrossSteps(t *testing.T) {
+	start, end := time.Unix(2000, 0), time.Unix(2002, 0)
+	var steps []Step
+	for i := range 6 {
+		pid := i + 1
+		p := Process{PID: pid, Start: uint64(pid), Comm: fmt.Sprintf("p%d", pid), WriteBytes: 1}
+		steps = append(steps, Step{At: start.Add(-time.Second), processSeen: []procID{{pid: pid, start: uint64(pid)}}})
+		if i == 0 {
+			p.WChar = 300 << 20
+			p.WriteBytes = 100 << 20
+		}
+		s := Step{At: start.Add(time.Second), Processes: []Process{{PID: pid, Start: uint64(pid), Comm: p.Comm, WriteBytes: 500 << 20}}, processSeen: []procID{{pid: pid, start: uint64(pid)}}}
+		if i == 0 {
+			s.processIO = []Process{p} // candidate is outside the five larger writers in Processes
+		}
+		steps = append(steps, s)
+		steps = append(steps, Step{At: end.Add(time.Second), processSeen: []procID{{pid: pid, start: uint64(pid)}}})
+	}
+	got, _ := cloneWriters(steps, start, end, func(time.Time) time.Duration { return time.Second })
+	if len(got) != 0 {
+		t.Fatalf("candidate whose write delta was omitted by top was called a clone: %+v", got)
+	}
+
+	steps = []Step{
+		{At: start, processSeen: []procID{{pid: 41, start: 900}}},
+		{At: start.Add(time.Second), processSeen: []procID{{pid: 41, start: 900}}, processIO: []Process{{PID: 41, Start: 900, Comm: "pipe", RChar: 300 << 20}}},
+		{At: end, processSeen: []procID{{pid: 41, start: 900}}, processIO: []Process{{PID: 41, Start: 900, Comm: "pipe", WChar: 300 << 20}}},
+		{At: end.Add(time.Second), processSeen: []procID{{pid: 41, start: 900}}},
+	}
+	got, _ = cloneWriters(steps, start, end, func(time.Time) time.Duration { return time.Second })
+	if len(got) != 1 || got[0].RChar != 300<<20 || 2*got[0].RChar < got[0].WChar {
+		t.Fatalf("rchar from read-only interval was lost: %+v", got)
+	}
+}
+
+func TestKernelCloneWriterUsesObservedIdleBoundaryProcess(t *testing.T) {
+	fp := fakeProc{t: t, root: t.TempDir()}
+	at := time.Unix(1000, 0)
+	r := newProcessReader(fp.root)
+	defer r.close()
+	read := func(when time.Time) Step {
+		t.Helper()
+		var s Step
+		s.At = when
+		if skipped, err := r.read(&s); err != nil || skipped != nil {
+			t.Fatalf("read fake proc: %v, %v", err, skipped)
+		}
+		return s
+	}
+	setIO := func(rchar, wchar, write int64) {
+		writeFile(t, filepath.Join(fp.root, "41", "io"), "rchar: "+strconv.FormatInt(rchar, 10)+"\nwchar: "+strconv.FormatInt(wchar, 10)+"\nread_bytes: 0\nwrite_bytes: "+strconv.FormatInt(write, 10)+"\n")
+	}
+	steps := []Step{read(at.Add(-time.Second))}
+	fp.set(41, 1, 900, "copy", 0, 0, 0)
+	steps = append(steps, read(at)) // ровно на start — исходное наблюдение
+	setIO((300<<20)+1, 0, 0)
+	steps = append(steps, read(at.Add(time.Second))) // чтение без записи wchar
+	setIO((300<<20)+1, 300<<20, 1<<20)
+	steps = append(steps, read(at.Add(2*time.Second)))
+	setIO((300<<20)+1, 300<<20, 1<<20)
+	steps = append(steps, read(at.Add(3*time.Second))) // после окна опять без прироста
+	if len(steps[1].Processes) != 0 || len(steps[2].Processes) != 0 || len(steps[4].Processes) != 0 {
+		t.Fatalf("нулевые дельты попали в Process: %+v %+v %+v", steps[1].Processes, steps[2].Processes, steps[4].Processes)
+	}
+	got, _ := cloneWriters(steps, at, at.Add(2*time.Second), func(time.Time) time.Duration { return time.Second })
+	if len(got) != 1 || got[0].Name != "copy(41)" || got[0].WChar != 300<<20 || got[0].RChar != 300<<20 {
+		t.Fatalf("observer did not retain idle boundary presence: %+v", got)
+	}
+}
+
+func TestKernelCloneWriterCountsCandidateOutsideTopFromFakeProc(t *testing.T) {
+	fp := fakeProc{t: t, root: t.TempDir()}
+	at := time.Unix(1500, 0)
+	r := newProcessReader(fp.root)
+	defer r.close()
+	for pid := 1; pid <= 6; pid++ {
+		fp.set(pid, 1, uint64(900+pid), fmt.Sprintf("p%d", pid), 0, 0, 0)
+	}
+	read := func(when time.Time) Step {
+		t.Helper()
+		var s Step
+		s.At = when
+		if skipped, err := r.read(&s); err != nil || skipped != nil {
+			t.Fatalf("read fake proc: %v, %v", err, skipped)
+		}
+		return s
+	}
+	steps := []Step{read(at)}
+	for pid := 1; pid <= 6; pid++ {
+		wchar, write := int64(0), int64(500<<20)
+		if pid == 1 {
+			wchar, write = 300<<20, 100<<20
+		}
+		writeFile(t, filepath.Join(fp.root, strconv.Itoa(pid), "io"), fmt.Sprintf("rchar: 0\nwchar: %d\nread_bytes: 0\nwrite_bytes: %d\n", wchar, write))
+	}
+	active := read(at.Add(time.Second))
+	steps = append(steps, active, read(at.Add(2*time.Second)))
+	if len(active.Processes) != 5 {
+		t.Fatalf("top should omit one of six writers: %d", len(active.Processes))
+	}
+	for _, p := range active.Processes {
+		if p.PID == 1 {
+			t.Fatalf("candidate unexpectedly entered top: %+v", active.Processes)
+		}
+	}
+	got, _ := cloneWriters(steps, at, at.Add(time.Second), func(time.Time) time.Duration { return time.Second })
+	if len(got) != 0 {
+		t.Fatalf("candidate omitted from top was called a clone despite 100 MiB write_bytes: %+v", got)
+	}
+}
+
+func TestKernelCloneWriterKeepsWriteOnlyActivityFromFakeProc(t *testing.T) {
+	fp := fakeProc{t: t, root: t.TempDir()}
+	at := time.Unix(2500, 0)
+	r := newProcessReader(fp.root)
+	defer r.close()
+	fp.set(41, 1, 900, "copy", 0, 0, 0)
+	read := func(when time.Time) Step {
+		t.Helper()
+		var s Step
+		s.At = when
+		if skipped, err := r.read(&s); err != nil || skipped != nil {
+			t.Fatalf("read fake proc: %v, %v", err, skipped)
+		}
+		return s
+	}
+	steps := []Step{read(at)}
+	writeFile(t, filepath.Join(fp.root, "41", "io"), "rchar: 1\nwchar: 0\nread_bytes: 0\nwrite_bytes: "+strconv.FormatInt(100<<20, 10)+"\n")
+	writeOnly := read(at.Add(time.Second))
+	writeFile(t, filepath.Join(fp.root, "41", "io"), "rchar: 1\nwchar: "+strconv.FormatInt(300<<20, 10)+"\nread_bytes: 0\nwrite_bytes: "+strconv.FormatInt(100<<20, 10)+"\n")
+	wcharOnly := read(at.Add(2 * time.Second))
+	steps = append(steps, writeOnly, wcharOnly, read(at.Add(3*time.Second)))
+	if len(writeOnly.processIO) != 1 || writeOnly.processIO[0].WriteBytes != 100<<20 || writeOnly.processIO[0].WChar != 0 {
+		t.Fatalf("write-only step was not retained: %+v", writeOnly.processIO)
+	}
+	if len(wcharOnly.processIO) != 1 || wcharOnly.processIO[0].WChar != 300<<20 || wcharOnly.processIO[0].WriteBytes != 0 {
+		t.Fatalf("wchar-only step was not retained: %+v", wcharOnly.processIO)
+	}
+	var writeTotal int64
+	for _, step := range steps {
+		for _, p := range step.processIO {
+			writeTotal += p.WriteBytes
+		}
+	}
+	if writeTotal != 100<<20 {
+		t.Fatalf("write_bytes total = %d, want 100 MiB", writeTotal)
+	}
+	got, _ := cloneWriters(steps, at, at.Add(2*time.Second), func(time.Time) time.Duration { return time.Second })
+	if len(got) != 0 {
+		t.Fatalf("candidate with 100 MiB write_bytes was called a clone: %+v", got)
+	}
+}
+
+func TestFinishKernelCloneWithZeroContextIncludesStartObservation(t *testing.T) {
+	finishKernelCloneWithZeroContext(t, 500*time.Millisecond)
+}
+
+func TestFinishKernelCloneWithZeroContextIncludesExactStartObservation(t *testing.T) {
+	finishKernelCloneWithZeroContext(t, 0)
+}
+
+func finishKernelCloneWithZeroContext(t *testing.T, startOffset time.Duration) {
+	t.Helper()
+	fp := fakeProc{t: t, root: t.TempDir()}
+	at := time.Unix(3000, 0)
+	rp := newProcessReader(fp.root)
+	defer rp.close()
+	fp.set(41, 1, 900, "copy", 0, 0, 0)
+	read := func(when time.Time) Step {
+		t.Helper()
+		var s Step
+		s.At = when
+		if skipped, err := rp.read(&s); err != nil || skipped != nil {
+			t.Fatalf("read fake proc: %v, %v", err, skipped)
+		}
+		return s
+	}
+	initial := read(at)
+	writeFile(t, filepath.Join(fp.root, "41", "io"), "rchar: 1\nwchar: "+strconv.FormatInt(300<<20, 10)+"\nread_bytes: 0\nwrite_bytes: 1\n")
+	active := read(at.Add(time.Second))
+	final := read(at.Add(2 * time.Second))
+	r := NewRecorder(Default())
+	r.cfg.Context = 0
+	r.cfg.CaseMin = 0
+	r.ring.Add(Record{Kind: KindDetail, Step: initial})
+	r.ring.Add(Record{Kind: KindDetail, Step: active})
+	r.ring.Add(Record{Kind: KindDetail, Step: final})
+	r.ring.Add(Record{Kind: KindStep, Step: Step{At: at.Add(time.Second), WriteBytes: 1000}})
+	c := Case{Start: at.Add(startOffset), End: at.Add(startOffset + time.Second), DurMS: 1000}
+	r.finish(&c)
+	if c.Culprits == nil || c.Culprits.KernelWrite != 1000 || c.Culprits.DeviceWrite != 1000 || len(c.Culprits.CloneWriters) != 1 {
+		t.Fatalf("finish lost the initial observation with context=0: %+v", c.Culprits)
 	}
 }
 

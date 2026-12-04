@@ -48,6 +48,7 @@ func ioCaseLine(c *iowatch.Case) string {
 	if attribution := ioCaseAttribution(c); attribution != "" {
 		line += ", " + attribution
 	}
+	line += cloneWriterAttribution(c.Culprits)
 	line += sudoAttribution(c.Sudo, "главная")
 	if c.Sudo == nil || c.ForeignSudo == nil || c.Sudo.Session == "" || c.Sudo.Session != c.ForeignSudo.Session {
 		line += sudoAttribution(c.ForeignSudo, "чужая")
@@ -66,6 +67,22 @@ func ioCaseLine(c *iowatch.Case) string {
 		line += fmt.Sprintf("; discard %d ops, задержки %d мс", c.DiscardOps, c.DiscardMS)
 	}
 	return line
+}
+
+func cloneWriterAttribution(c *iowatch.Culprit) string {
+	if c == nil || len(c.CloneWriters) == 0 {
+		return ""
+	}
+	writer := c.CloneWriters[0]
+	certainty := "вероятно"
+	if 2*writer.RChar >= writer.WChar {
+		certainty = "возможно"
+	}
+	line := fmt.Sprintf("; %s, клон файлов (copy_file_range): %s", certainty, writer.Name)
+	if c.CloneWriterOthers > 0 {
+		line += fmt.Sprintf(" и ещё %d процесса", c.CloneWriterOthers)
+	}
+	return line + "; так виден только клон через copy_file_range"
 }
 
 func formatIOVRate(value float64) string {
@@ -547,8 +564,6 @@ func oneLineError(err error) string {
 const ioReportCases = 10
 
 // writeIOReport — итог текстом: корзины длительности, часы, главные виновники, самые длинные случаи.
-//
-//nolint:cyclomatic-complexity,long-function // This is the established single human-readable report formatter.
 func writeIOReport(w io.Writer, s *iowatch.Summary) {
 	fmt.Fprintf(w, "Случаи фриза %s — %s: %d, простой всего %s\n", s.Since.Format("02.01 15:04"), s.Until.Format("02.01 15:04"),
 		s.Total, ioSeconds(s.IdleMS))
@@ -560,6 +575,16 @@ func writeIOReport(w io.Writer, s *iowatch.Summary) {
 		stallPercent = 100 * float64(s.DeviceStalls) / float64(s.Total)
 	}
 	fmt.Fprintf(w, "остановка устройства: %d из %d случаев за окно (%.1f%%)\n", s.DeviceStalls, s.Total, stallPercent)
+	writeJournalLagReport(w, s)
+	writeBtrfsReport(w, s)
+	writeIOCategoryReport(w, s)
+	if s.Total == 0 {
+		return
+	}
+	writeIOCaseSummary(w, s)
+}
+
+func writeJournalLagReport(w io.Writer, s *iowatch.Summary) {
 	if s.JournalLagEvents != nil || s.JournalLagCoverage != 0 || s.JournalLagNegative != 0 || s.JournalLagRestarts != 0 || len(s.JournalLagGaps) != 0 {
 		var ordinary, single, jumped int
 		var longest int64
@@ -588,6 +613,9 @@ func writeIOReport(w io.Writer, s *iowatch.Summary) {
 			fmt.Fprintf(w, "не покрыто: %s — %s (%s)\n", gap.From.Local().Format("02.01 15:04:05"), gap.To.Local().Format("02.01 15:04:05"), gap.Why)
 		}
 	}
+}
+
+func writeBtrfsReport(w io.Writer, s *iowatch.Summary) {
 	if s.BtrfsUnavailable != "" {
 		line := "коммиты btrfs: ряд недоступен: " + s.BtrfsUnavailable
 		if s.BtrfsWindow != "" {
@@ -606,6 +634,9 @@ func writeIOReport(w io.Writer, s *iowatch.Summary) {
 		}
 		fmt.Fprintln(w, line)
 	}
+}
+
+func writeIOCategoryReport(w io.Writer, s *iowatch.Summary) {
 	if s.Quiet > 0 {
 		fmt.Fprintf(w, "тихих (простой без обмена с диском, не фриз): %d, простой %s; кто ждал (случаев от %s): %s\n", s.Quiet,
 			ioSeconds(s.QuietIdleMS), ioSeconds(s.Min), ioRankedCases(s.QuietWho, -1))
@@ -618,9 +649,9 @@ func writeIOReport(w io.Writer, s *iowatch.Summary) {
 		fmt.Fprintf(w, "ожидание cgroup при малой занятости диска (не фриз машины): %d, простой %s; кто ждал: %s\n",
 			s.Waiting, ioSeconds(s.WaitingIdleMS), ioRankedCases(s.WaitingWho, -1))
 	}
-	if s.Total == 0 {
-		return
-	}
+}
+
+func writeIOCaseSummary(w io.Writer, s *iowatch.Summary) {
 	parts := make([]string, 0, len(s.Buckets))
 	for _, b := range s.Buckets {
 		parts = append(parts, fmt.Sprintf("%s %d", b.Label, b.Count))

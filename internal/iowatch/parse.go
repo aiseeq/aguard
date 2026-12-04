@@ -343,11 +343,11 @@ func ParseIOStatMax(data []byte) (read, write int64, err error) {
 	return BenchIOStatBytes(data, devices)
 }
 
-// parseProcIO — read_bytes и write_bytes из /proc/<pid>/io.
+// parseProcIO — счётчики I/O из одного чтения /proc/<pid>/io.
 //
 // Запись — write_bytes минус cancelled_write_bytes: грязные страницы, отброшенные усечением или
 // удалением файла до сброса, на диск не попали.
-func parseProcIO(data []byte) (readBytes, writeBytes int64, err error) {
+func parseProcIO(data []byte) (rchar, wchar, readBytes, writeBytes int64, err error) {
 	var cancelled int64
 	for len(data) > 0 {
 		var line []byte
@@ -358,6 +358,10 @@ func parseProcIO(data []byte) (readBytes, writeBytes int64, err error) {
 		}
 		var dst *int64
 		switch {
+		case bytes.Equal(key, []byte("rchar")):
+			dst = &rchar
+		case bytes.Equal(key, []byte("wchar")):
+			dst = &wchar
 		case bytes.Equal(key, []byte("read_bytes")):
 			dst = &readBytes
 		case bytes.Equal(key, []byte("write_bytes")):
@@ -368,10 +372,10 @@ func parseProcIO(data []byte) (readBytes, writeBytes int64, err error) {
 			continue
 		}
 		if *dst, err = parseIntBytes(bytes.TrimSpace(value)); err != nil {
-			return 0, 0, fmt.Errorf("io процесса %s: %w", key, err)
+			return 0, 0, 0, 0, fmt.Errorf("io процесса %s: %w", key, err)
 		}
 	}
-	return readBytes, max(0, writeBytes-cancelled), nil
+	return rchar, wchar, readBytes, max(0, writeBytes-cancelled), nil
 }
 
 // SelfReadBytes — read_bytes своего процесса: сколько он прочитал с диска мимо кэша.
@@ -383,7 +387,7 @@ func SelfReadBytes(procRoot string) (int64, error) {
 	if !bytes.Contains(data, []byte("read_bytes:")) { // ядро без учёта IO: ноль соврал бы
 		return 0, fmt.Errorf("%s/self/io: нет read_bytes", procRoot)
 	}
-	read, _, err := parseProcIO(data)
+	_, _, read, _, err := parseProcIO(data)
 	return read, err
 }
 

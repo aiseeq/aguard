@@ -60,7 +60,8 @@ func SumCulprits(details []Step) Culprits {
 	c.ProcessDetails = map[string]ProcessDetails{}
 	for i := range details {
 		d := &details[i]
-		for _, p := range d.Processes {
+		for j := range d.Processes {
+			p := &d.Processes[j]
 			name := names[procID{p.PID, p.Start}]
 			if p.Cmdline != "" {
 				c.ProcessDetails[name] = ProcessDetails{Cmdline: p.Cmdline, CWD: p.CWD}
@@ -130,7 +131,8 @@ func processNames(details []Step) map[procID]string {
 	comm := map[procID]string{}
 	kids := map[procID]bool{}
 	for i := range details {
-		for _, p := range details[i].Processes {
+		for j := range details[i].Processes {
+			p := &details[i].Processes[j]
 			id := procID{p.PID, p.Start}
 			comm[id] = p.Comm
 			kids[id] = kids[id] || p.Children

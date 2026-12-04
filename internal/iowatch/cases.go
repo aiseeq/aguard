@@ -1,9 +1,11 @@
 package iowatch
 
 import (
+	"fmt"
 	"maps"
 	"math"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -103,30 +105,32 @@ type SudoInfo struct {
 
 // Culprit — виновники случая за окно From..End: до caseTop имён на меру.
 type Culprit struct {
-	From           time.Time                 `json:"from"`
-	Main           string                    `json:"main,omitempty"`             // путь cgroup, если известен, иначе сохранённое имя
-	MainValue      int64                     `json:"main_value,omitempty"`       // мера, по которой главная cgroup выбрана главной
-	MainWrite      int64                     `json:"main_write,omitempty"`       // запись процессов; у выбранного io.stat писателя — запись cgroup
-	MainRead       int64                     `json:"main_read,omitempty"`        // чтение главной cgroup
-	MainProc       string                    `json:"main_proc,omitempty"`        // процесс главной cgroup с наибольшим I/O, comm(pid): класс тикета, хозяин временного scope
-	MainLeafProc   string                    `json:"main_leaf_proc,omitempty"`   // лист главной cgroup, когда MainProc — обёртка
-	IdleWindowMS   int64                     `json:"idle_window_ms,omitempty"`   // интервал деталей, из которого сложен CgroupIdle
-	CgroupMainProc map[string]string         `json:"cgroup_main_proc,omitempty"` // процесс с наибольшим I/O по имени cgroup
-	CgroupPaths    map[string]string         `json:"cgroup_paths,omitempty"`     // реальные пути cgroup, наблюдавшиеся в деталях
-	ProcWrite      []Ranked                  `json:"proc_write,omitempty"`
-	ProcRead       []Ranked                  `json:"proc_read,omitempty"`
-	ProcMajflt     []Ranked                  `json:"proc_majflt,omitempty"`
-	ProcessDetails map[string]ProcessDetails `json:"process_details,omitempty"`
-	ParentChain    []Process                 `json:"parent_chain,omitempty"` // родители процесса graft-heavy на момент записи
-	GraftKind      string                    `json:"graft_kind,omitempty"`   // вид задачи graft при первом наблюдении scope
-	CgroupWrite    []Ranked                  `json:"cgroup_write,omitempty"`
-	CgroupRead     []Ranked                  `json:"cgroup_read,omitempty"`
-	CgroupSwapIn   []Ranked                  `json:"cgroup_swapin,omitempty"`
-	CgroupIdle     []Ranked                  `json:"cgroup_idle,omitempty"`    // мс PSI full io
-	CappedIdle     []Ranked                  `json:"capped_idle,omitempty"`    // мс PSI full io под потолками, в которые упирались
-	OutsideIdle    []Ranked                  `json:"outside_idle,omitempty"`   // целые пересекающие случай записи, мс
-	OutsideMajflt  []Ranked                  `json:"outside_majflt,omitempty"` // majflt cgroup вне упора, те же записи
-	OutsideSwapIn  []Ranked                  `json:"outside_swapin,omitempty"` // страницы, те же записи
+	From              time.Time                 `json:"from"`
+	Main              string                    `json:"main,omitempty"`             // путь cgroup, если известен, иначе сохранённое имя
+	MainValue         int64                     `json:"main_value,omitempty"`       // мера, по которой главная cgroup выбрана главной
+	MainWrite         int64                     `json:"main_write,omitempty"`       // запись процессов; у выбранного io.stat писателя — запись cgroup
+	MainRead          int64                     `json:"main_read,omitempty"`        // чтение главной cgroup
+	MainProc          string                    `json:"main_proc,omitempty"`        // процесс главной cgroup с наибольшим I/O, comm(pid): класс тикета, хозяин временного scope
+	MainLeafProc      string                    `json:"main_leaf_proc,omitempty"`   // лист главной cgroup, когда MainProc — обёртка
+	IdleWindowMS      int64                     `json:"idle_window_ms,omitempty"`   // интервал деталей, из которого сложен CgroupIdle
+	CgroupMainProc    map[string]string         `json:"cgroup_main_proc,omitempty"` // процесс с наибольшим I/O по имени cgroup
+	CgroupPaths       map[string]string         `json:"cgroup_paths,omitempty"`     // реальные пути cgroup, наблюдавшиеся в деталях
+	ProcWrite         []Ranked                  `json:"proc_write,omitempty"`
+	ProcRead          []Ranked                  `json:"proc_read,omitempty"`
+	ProcMajflt        []Ranked                  `json:"proc_majflt,omitempty"`
+	ProcessDetails    map[string]ProcessDetails `json:"process_details,omitempty"`
+	CloneWriters      []CloneWriter             `json:"clone_writers,omitempty"`
+	CloneWriterOthers int                       `json:"clone_writer_others,omitempty"`
+	ParentChain       []Process                 `json:"parent_chain,omitempty"` // родители процесса graft-heavy на момент записи
+	GraftKind         string                    `json:"graft_kind,omitempty"`   // вид задачи graft при первом наблюдении scope
+	CgroupWrite       []Ranked                  `json:"cgroup_write,omitempty"`
+	CgroupRead        []Ranked                  `json:"cgroup_read,omitempty"`
+	CgroupSwapIn      []Ranked                  `json:"cgroup_swapin,omitempty"`
+	CgroupIdle        []Ranked                  `json:"cgroup_idle,omitempty"`    // мс PSI full io
+	CappedIdle        []Ranked                  `json:"capped_idle,omitempty"`    // мс PSI full io под потолками, в которые упирались
+	OutsideIdle       []Ranked                  `json:"outside_idle,omitempty"`   // целые пересекающие случай записи, мс
+	OutsideMajflt     []Ranked                  `json:"outside_majflt,omitempty"` // majflt cgroup вне упора, те же записи
+	OutsideSwapIn     []Ranked                  `json:"outside_swapin,omitempty"` // страницы, те же записи
 	// CgroupDirty — запись процессов cgroup (write_bytes, данные и метаданные): кто порождает запись.
 	CgroupDirty           []Ranked `json:"cgroup_dirty,omitempty"`
 	CgroupWriteback       []Ranked `json:"cgroup_writeback,omitempty"`        // пик уровня file_writeback по имени за окно
@@ -145,6 +149,16 @@ type Culprit struct {
 	KernelWrite int64 `json:"kernel_wr,omitempty"`
 	CleanerMS   int64 `json:"cleaner_ms,omitempty"`
 }
+
+// CloneWriter — процесс с большим wchar и малым write_bytes за окно случая.
+type CloneWriter struct {
+	Name       string `json:"name"`
+	WChar      int64  `json:"wchar"`
+	RChar      int64  `json:"rchar,omitempty"`
+	WriteBytes int64  `json:"write_bytes,omitempty"`
+}
+
+const cloneWCharMin = 256 << 20
 
 // ReadMostly — главная cgroup читала больше, чем записала по мере, сохранённой в MainWrite.
 func (c *Culprit) ReadMostly() bool { return c != nil && c.MainRead > c.MainWrite }
@@ -523,6 +537,18 @@ func (r *Recorder) finish(c *Case) {
 		c.Culprits.KernelWrite = max(0, c.Culprits.DeviceWrite-cgroups)
 	}
 	resolveCaseMain(c, &sum)
+	cloneDetails := details
+	if initial, ok := r.ring.DetailAtOrBefore(c.Start); ok {
+		// Counter deltas begin at the last observed baseline at or before the case, even with context=0.
+		cloneDetails = append([]Step{initial}, details...)
+	}
+	c.Culprits.CloneWriters, c.Culprits.CloneWriterOthers = kernelCloneWriters(c.Culprits, cloneDetails, c.Start, c.End,
+		func(at time.Time) time.Duration { return r.ring.DetailInterval(at, firstInterval) })
+	for _, writer := range c.Culprits.CloneWriters {
+		if info, ok := sum.ProcessDetails[writer.Name]; ok {
+			c.Culprits.ProcessDetails[writer.Name] = info
+		}
+	}
 	pageDetails := details
 	if initial, ok := r.ring.DetailAtOrBefore(from); ok {
 		pageDetails = append([]Step{initial}, details...)
@@ -559,6 +585,91 @@ func deviceStallForCase(series *Series, start, end time.Time) (bool, int64) {
 
 func deviceStallSecond(awaitMS, inflight int64) bool {
 	return awaitMS >= 500 && inflight >= 8
+}
+
+func kernelCloneWriters(c *Culprit, details []Step, start, end time.Time, interval func(time.Time) time.Duration) ([]CloneWriter, int) {
+	if c == nil || c.SnapshotDeletion() || !c.KernelOver() || !kernelShareAtLeast70(c.KernelWrite, c.DeviceWrite) {
+		return nil, 0
+	}
+	return cloneWriters(details, start, end, interval)
+}
+
+func kernelShareAtLeast70(kernelWrite, deviceWrite int64) bool {
+	if deviceWrite <= 0 {
+		return false
+	}
+	quotient, remainder := deviceWrite/10, deviceWrite%10
+	minimum := 7*quotient + (7*remainder+9)/10
+	return kernelWrite >= minimum
+}
+
+// cloneWriters accepts only processes observed both outside the case boundaries: a partial lifetime
+// cannot distinguish a counter reset from an unknown part of the case window.
+func cloneWriters(details []Step, start, end time.Time, interval func(time.Time) time.Duration) ([]CloneWriter, int) {
+	type totals struct {
+		wchar, rchar, write int64
+		name                string
+		before, after       bool
+	}
+	byID := make(map[procID]*totals)
+	for i := range details {
+		step := &details[i]
+		stepInterval := interval(step.At)
+		intersects := step.At.After(start) && step.At.Add(-stepInterval).Before(end)
+		if intersects {
+			for j := range step.processIO {
+				p := &step.processIO[j]
+				id := procID{p.PID, p.Start}
+				t := byID[id]
+				if t == nil {
+					t = &totals{name: fmt.Sprintf("%s(%d)", p.Comm, p.PID)}
+					byID[id] = t
+				}
+				t.wchar += p.WChar
+				t.rchar += p.RChar
+				t.write += p.WriteBytes
+			}
+		}
+	}
+	var before, after []procID
+	for i := range details {
+		step := &details[i]
+		if !step.At.After(start) {
+			before = step.processSeen
+		}
+		if step.At.After(end) {
+			after = step.processSeen
+			break
+		}
+	}
+	for id, t := range byID {
+		t.before = hasProcID(before, id)
+		t.after = hasProcID(after, id)
+	}
+	var result []CloneWriter
+	for _, t := range byID {
+		if !t.before || !t.after || t.wchar < cloneWCharMin || t.write >= (t.wchar+9)/10 {
+			continue
+		}
+		result = append(result, CloneWriter{Name: t.name, WChar: t.wchar, RChar: t.rchar, WriteBytes: t.write})
+	}
+	slices.SortFunc(result, func(a, b CloneWriter) int {
+		if a.WChar > b.WChar {
+			return -1
+		}
+		if a.WChar < b.WChar {
+			return 1
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
+	if len(result) <= 1 {
+		return result, 0
+	}
+	return []CloneWriter{result[0]}, len(result) - 1
+}
+
+func hasProcID(ids []procID, want procID) bool {
+	return slices.Contains(ids, want)
 }
 
 // caseCgroupMainProcs собирает процессы cgroup и их подробности для рейтингов случая.

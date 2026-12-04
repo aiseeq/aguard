@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -48,6 +49,8 @@ type processReader struct {
 	pass     uint64
 	buf      []byte
 	all      []Process
+	seen     []procID
+	presence []procID
 	readlink func(string) (string, error)
 	cleaners map[int]*cleanerEntry
 }
@@ -59,17 +62,17 @@ type cleanerEntry struct {
 }
 
 type procEntry struct {
-	stat, io         cachedFile
-	comm             string
-	ppid             int
-	start            uint64
-	read, write, maj int64 // накопительные
-	pass             uint64
-	cgroup           string
-	cgroupAt         time.Time
-	cmdline, cwd     string
-	cmdlineRead      bool
-	cwdRead          bool
+	stat, io                       cachedFile
+	comm                           string
+	ppid                           int
+	start                          uint64
+	rchar, wchar, read, write, maj int64 // накопительные
+	pass                           uint64
+	cgroup                         string
+	cgroupAt                       time.Time
+	cmdline, cwd                   string
+	cmdlineRead                    bool
+	cwdRead                        bool
 }
 
 // exitedChildren — ушедшие дети родителя, чей итог ядро добавит ему при wait().
@@ -112,6 +115,7 @@ func (r *processReader) read(s *Step) (skipped, err error) {
 		return nil, err
 	}
 	r.all = r.all[:0]
+	r.seen = r.seen[:0]
 	var failed int
 	var first error
 	fail := func(err error) {
@@ -120,6 +124,19 @@ func (r *processReader) read(s *Step) (skipped, err error) {
 		}
 		failed++
 	}
+	r.readPids(pids, s, fail)
+	r.forgetUnseen()
+	r.readCleaner(pids, s, fail)
+	r.applyExited()
+	r.updatePresence(s)
+	r.selectTop(s, fail)
+	if failed > 0 {
+		return fmt.Errorf("пропущено процессов: %d, первая ошибка: %w", failed, first), nil
+	}
+	return nil, nil
+}
+
+func (r *processReader) readPids(pids []int, s *Step, fail func(error)) {
 	for _, pid := range pids {
 		if at, ok := r.denied[pid]; ok && r.pass-at < deniedRetry {
 			continue
@@ -132,7 +149,7 @@ func (r *processReader) read(s *Step) (skipped, err error) {
 				continue
 			}
 			if !gone {
-				r.collect(p)
+				r.keepProcess(pid, p, e, s)
 				continue
 			}
 			r.forget(pid, e) // pid переиспользован или процесс ушёл: читаем заново ниже
@@ -142,8 +159,21 @@ func (r *processReader) read(s *Step) (skipped, err error) {
 			fail(err)
 			continue
 		}
-		r.collect(p)
+		r.keepProcess(pid, p, r.procs[pid], s)
 	}
+}
+
+func (r *processReader) keepProcess(pid int, p Process, entry *procEntry, s *Step) {
+	if entry != nil {
+		r.seen = append(r.seen, procID{pid: pid, start: entry.start})
+	}
+	if p.WChar != 0 || p.RChar != 0 || p.WriteBytes != 0 {
+		s.processIO = append(s.processIO, p)
+	}
+	r.collect(p)
+}
+
+func (r *processReader) forgetUnseen() {
 	for pid, e := range r.procs {
 		if e.pass != r.pass {
 			r.forget(pid, e)
@@ -154,13 +184,25 @@ func (r *processReader) read(s *Step) (skipped, err error) {
 			delete(r.denied, pid)
 		}
 	}
-	r.readCleaner(pids, s, fail)
-	r.applyExited()
-	r.selectTop(s, fail)
-	if failed > 0 {
-		skipped = fmt.Errorf("пропущено процессов: %d, первая ошибка: %w", failed, first)
+}
+
+func (r *processReader) updatePresence(s *Step) {
+	slices.SortFunc(r.seen, func(a, b procID) int {
+		if a.pid != b.pid {
+			return a.pid - b.pid
+		}
+		if a.start < b.start {
+			return -1
+		}
+		if a.start > b.start {
+			return 1
+		}
+		return 0
+	})
+	if !slices.Equal(r.seen, r.presence) {
+		r.presence = append([]procID(nil), r.seen...)
 	}
-	return skipped, nil
+	s.processSeen = r.presence
 }
 
 // readCleaner считает CPU потоков btrfs-cleaner, не читая их недоступный /proc/<pid>/io.
@@ -315,7 +357,7 @@ func (r *processReader) update(pid int, e *procEntry) (p Process, gone bool, err
 	if string(st.comm) != e.comm { // comm — срез r.buf: до следующего чтения
 		e.comm = string(st.comm)
 	}
-	read, write, err := r.readIO(e)
+	rchar, wchar, read, write, err := r.readIO(e)
 	if processGone(err) || errors.Is(err, os.ErrPermission) {
 		return p, true, nil // ушёл или сменил владельца (exec setuid): заново решит add
 	}
@@ -324,6 +366,7 @@ func (r *processReader) update(pid int, e *procEntry) (p Process, gone bool, err
 	}
 	e.ppid, e.pass = st.ppid, r.pass
 	p = Process{PID: pid, PPID: st.ppid, Comm: e.comm, Start: e.start,
+		RChar: advance(&e.rchar, rchar), WChar: advance(&e.wchar, wchar),
 		ReadBytes: advance(&e.read, read), WriteBytes: advance(&e.write, write), Majflt: advance(&e.maj, st.maj)}
 	return p, false, nil
 }
@@ -342,7 +385,7 @@ func advance(prev *int64, cur int64) int64 {
 func (r *processReader) add(pid int) (Process, error) {
 	base := filepath.Join(r.root, strconv.Itoa(pid))
 	e := &procEntry{stat: cachedFile{path: filepath.Join(base, "stat")}, io: cachedFile{path: filepath.Join(base, "io")}, pass: r.pass}
-	read, write, err := r.readIO(e)
+	rchar, wchar, read, write, err := r.readIO(e)
 	if errors.Is(err, os.ErrPermission) {
 		e.close()
 		r.denied[pid] = r.pass
@@ -362,12 +405,13 @@ func (r *processReader) add(pid int) (Process, error) {
 		e.close()
 		return Process{}, err
 	}
-	e.read, e.write = read, write
+	e.rchar, e.wchar, e.read, e.write = rchar, wchar, read, write
 	r.procs[pid] = e
 	if r.pass == 1 {
 		return Process{}, nil
 	}
-	return Process{PID: pid, PPID: e.ppid, Comm: e.comm, Start: e.start, ReadBytes: read, WriteBytes: write, Majflt: e.maj}, nil
+	return Process{PID: pid, PPID: e.ppid, Comm: e.comm, Start: e.start, RChar: rchar, WChar: wchar,
+		ReadBytes: read, WriteBytes: write, Majflt: e.maj}, nil
 }
 
 // forget убирает процесс и запоминает его у родителя: при wait() его итог придёт родителю.
@@ -419,15 +463,15 @@ func (r *processReader) readStat(e *procEntry) (procStat, error) {
 	return st, nil
 }
 
-func (r *processReader) readIO(e *procEntry) (read, write int64, err error) {
+func (r *processReader) readIO(e *procEntry) (rchar, wchar, read, write int64, err error) {
 	var data []byte
 	if r.buf, data, err = e.io.read(r.buf); err != nil {
-		return 0, 0, err
+		return 0, 0, 0, 0, err
 	}
-	if read, write, err = parseProcIO(data); err != nil {
-		return 0, 0, fmt.Errorf("разобрать %s: %w", e.io.path, err)
+	if rchar, wchar, read, write, err = parseProcIO(data); err != nil {
+		return 0, 0, 0, 0, fmt.Errorf("разобрать %s: %w", e.io.path, err)
 	}
-	return read, write, nil
+	return rchar, wchar, read, write, nil
 }
 
 // processGone — процесс завершился: файла нет или задача уже убрана (ESRCH на открытом файле).
@@ -435,8 +479,8 @@ func processGone(err error) bool {
 	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
 }
 
-// selectTop оставляет в s до topProcesses процессов по записи, чтению и majflt (объединение) и
-// подписывает им cgroup; cgroup, который не прочитался, — пустой, ошибка — в fail.
+// selectTop оставляет в s до topProcesses процессов по записи, чтению и majflt (объединение).
+// Основным процессам подписывает cgroup; cgroup, который не прочитался, — пустой, ошибка — в fail.
 func (r *processReader) selectTop(s *Step, fail func(error)) {
 	var top [3][topProcesses]int // индексы в r.all
 	var counts [3]int
@@ -462,9 +506,9 @@ func (r *processReader) selectTop(s *Step, fail func(error)) {
 	for measure := range 3 {
 	next:
 		for _, index := range top[measure][:counts[measure]] {
-			p := r.all[index]
-			for _, have := range s.Processes[first:] {
-				if have.PID == p.PID {
+			p := &r.all[index]
+			for j := first; j < len(s.Processes); j++ {
+				if s.Processes[j].PID == p.PID {
 					continue next
 				}
 			}
@@ -472,13 +516,14 @@ func (r *processReader) selectTop(s *Step, fail func(error)) {
 			if err != nil {
 				fail(err)
 			}
-			p.Cgroup = cgroup
+			process := *p
+			process.Cgroup = cgroup
 			cmdline, cwd, err := r.processCommand(p.PID)
 			if err != nil {
 				fail(err)
 			}
-			p.Cmdline, p.CWD = cmdline, cwd
-			s.Processes = append(s.Processes, p)
+			process.Cmdline, process.CWD = cmdline, cwd
+			s.Processes = append(s.Processes, process)
 		}
 	}
 }
