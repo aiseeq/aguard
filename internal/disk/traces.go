@@ -50,6 +50,7 @@ type Trace struct {
 	Class    string `json:"class"` // scratchpad, worktree или dir класса каталога
 	Kind     string `json:"kind"`
 	Producer string `json:"producer,omitempty"` // сессия, ветка или боец
+	Word     string `json:"word,omitempty"`     // вердикт graft worktree clean
 	Command  string `json:"command,omitempty"`  // команда создателя по слежению
 	Note     string `json:"note,omitempty"`     // подробность: вердикт graft и т. п.
 	Owner    string `json:"owner"`
@@ -83,6 +84,8 @@ type Facts struct {
 	Names    map[string]string  // id сессии -> имя по транскрипту
 	Created  map[string]Creator // путь -> создатель
 	Verdicts map[string]Verdict // путь worktree -> вердикт graft
+	Partial  bool               // не про все записи узнали, worktree ли они: вердикты известны не все
+	Unjudged map[string]bool    // worktree, про которые graft ответил без строки вердикта
 	Born     func(path string) time.Time
 }
 
@@ -91,7 +94,7 @@ type Facts struct {
 const (
 	scratchCleanup = "systemd-tmpfiles-clean: D ~/.cache/claude-tmp 7d"
 	scratchLife    = 7 * 24 * time.Hour
-	worktreeClean  = "graft worktree clean --apply (вручную)"
+	worktreeClean  = "graft-worktree-clean.timer (ежедневно в 04:45)"
 	// slack — запас к сроку уборки: таймер раз в сутки.
 	slack = 24 * time.Hour
 )
@@ -161,7 +164,7 @@ func (c *Config) scratchTrace(t *Trace, now time.Time, f *Facts) bool {
 }
 
 func (c *Config) worktreeTrace(t *Trace, now time.Time, v Verdict) bool {
-	t.Class, t.Cleanup, t.Note = ClassWorktree, worktreeClean, v.Word+": "+v.Reason
+	t.Class, t.Cleanup, t.Word, t.Note = ClassWorktree, worktreeClean, v.Word, v.Word+": "+v.Reason
 	if t.Producer == "" {
 		t.Producer = v.Branch
 	}
@@ -179,6 +182,21 @@ func (c *Config) worktreeTrace(t *Trace, now time.Time, v Verdict) bool {
 	}
 	return true
 }
+
+// worktreeTicket — check всегда требует решения; in work — только из-за незакоммиченных изменений.
+func worktreeTicket(t *Trace) bool {
+	if t.Class != ClassWorktree || (t.Word != "check" && t.Word != "in work") {
+		return false
+	}
+	if t.Word == "check" {
+		return true
+	}
+	reason := strings.ToLower(t.Note)
+	return strings.Contains(reason, "uncommitted change")
+}
+
+// IsWorktreeTicketTrace reports whether this worktree trace needs an owner decision.
+func IsWorktreeTicketTrace(t *Trace) bool { return worktreeTicket(t) }
 
 func (c *Config) classTrace(t *Trace, now time.Time) bool {
 	dir := filepath.Dir(t.Path)

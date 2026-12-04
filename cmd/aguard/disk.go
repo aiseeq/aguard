@@ -210,13 +210,16 @@ func (a *app) diskRound(ctx context.Context, cfg *config.Config) error {
 			a.log.Debug("aguard disk: не прочиталось", "path", path, "unread", u.Unread, "err", u.Err)
 		}
 	}
+	var walk *disk.TraceWalk
 	if usage != nil { // был обход: следы по свежим замерам
-		recs = append(recs, a.diskTraces(ctx, cfg, st, owners, now, free, usage)...)
+		var traceRecs []disk.Record
+		traceRecs, walk = a.diskTraces(ctx, cfg, st, owners, now, free, usage, err == nil)
+		recs = append(recs, traceRecs...)
 	}
 	for i := range recs {
 		a.log.Info("aguard disk: " + recs[i].Line(a.home))
 	}
-	if err := a.diskRoute(ctx, &cfg.Disk, st, recs, now); err != nil {
+	if err := a.diskRoute(ctx, &cfg.Disk, st, recs, now, walk); err != nil {
 		a.warn("disk", "маршрут находок", "err", err)
 	}
 	store := disk.NewStore(a.dir("disk"))
@@ -513,7 +516,7 @@ const graftTimeout = 2 * time.Minute
 // по снимку слежения track-home, вердикты graft о worktree, время создания по statx.
 func (a *app) diskFacts(ctx context.Context, cfg *config.Config, owners *disk.Owners, list []string) *disk.Facts {
 	f := &disk.Facts{Live: map[string]bool{}, Names: map[string]string{}, Created: map[string]disk.Creator{},
-		Verdicts: map[string]disk.Verdict{}}
+		Verdicts: map[string]disk.Verdict{}, Unjudged: map[string]bool{}}
 	for _, s := range owners.Live {
 		f.Live[s.ID] = true
 	}
@@ -530,6 +533,7 @@ func (a *app) diskFacts(ctx context.Context, cfg *config.Config, owners *disk.Ow
 	repos, err := disk.WorktreeRepos(list)
 	if err != nil { // часть worktree не прочиталась: вердикты по остальным
 		a.warn("disk", "репозитории worktree", "err", err)
+		f.Partial = true
 	}
 	for _, repo := range slices.Sorted(maps.Keys(repos)) {
 		cmdCtx, cancel := context.WithTimeout(ctx, graftTimeout)
@@ -540,6 +544,11 @@ func (a *app) diskFacts(ctx context.Context, cfg *config.Config, owners *disk.Ow
 		cancel()
 		disk.ParseVerdicts(out, f.Verdicts)
 		if err == nil {
+			for _, p := range repos[repo] { // ответ без строки о worktree: вердикт неизвестен, не «не след»
+				if _, ok := f.Verdicts[p]; !ok {
+					f.Unjudged[p] = true
+				}
+			}
 			continue
 		}
 		// graft не судит репозиторий (нет remote): его worktree — следы, только если давно не менялись
@@ -603,16 +612,28 @@ func (a *app) diskCreators(cfg *config.Config, f *disk.Facts) {
 	}
 }
 
-// diskTraces — следы среди замеренных записей и записи журнала о них.
+// diskTraces — следы среди замеренных записей, записи журнала о них и знание обхода для сверки тикетных следов;
+// listed — список записей прочитан целиком, иначе знания нет (nil): исчезнувшее и непрочитанное не различить.
 func (a *app) diskTraces(ctx context.Context, cfg *config.Config, st *disk.State, owners *disk.Owners, now time.Time, free int64,
-	usage map[string]disk.Usage) []disk.Record {
+	usage map[string]disk.Usage, listed bool) ([]disk.Record, *disk.TraceWalk) {
 	list := slices.Sorted(maps.Keys(usage))
-	traces := cfg.Disk.FindTraces(now, list, usage, a.diskFacts(ctx, cfg, owners, list), owners.Of)
+	facts := a.diskFacts(ctx, cfg, owners, list)
+	traces := cfg.Disk.FindTraces(now, list, usage, facts, owners.Of)
+	tickets, err := disk.LoadTickets(filepath.Join(a.dir("disk"), "tickets.json"))
+	if err != nil {
+		a.warn("disk", "состояние тикетов следов", "err", err)
+		tickets = &disk.TicketState{}
+	}
 	exists := func(path string) bool {
 		_, err := os.Lstat(path)
 		return !errors.Is(err, fs.ErrNotExist)
 	}
-	return st.Account(&cfg.Disk, now, traces, free, a.home, exists, owners.AdminOf)
+	recs := st.AccountWithTickets(&cfg.Disk, now, traces, free, a.home, exists, owners.AdminOf, tickets.TraceTickets,
+		disk.UnknownTo(listed, usage, facts))
+	if !listed {
+		return recs, nil
+	}
+	return recs, disk.KnownTraces(st.Traces, usage, facts)
 }
 
 // diskTracesNow — следы на диске сейчас: обход всех записей, находки по классам, с -all — каждый след; ничего не пишет.

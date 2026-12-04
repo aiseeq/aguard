@@ -175,6 +175,26 @@ func TestBtrfsIntervalIndependentOfDisk(t *testing.T) {
 	}
 }
 
+func TestDiskTraceMode(t *testing.T) {
+	c, err := Load(write(t, "[disk]\ntrace_mode = \"alert\"\n"), home, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Disk.TraceMode != "alert" {
+		t.Fatalf("disk.trace_mode = %q, want alert", c.Disk.TraceMode)
+	}
+	defaults, err := Load(filepath.Join(t.TempDir(), "absent"), home, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defaults.Disk.TraceMode != "log" {
+		t.Fatalf("disk.trace_mode default = %q, want log", defaults.Disk.TraceMode)
+	}
+	if _, err := Load(write(t, "[disk]\ntrace_mode = \"off\"\n"), home, 1000); err == nil {
+		t.Fatal("invalid disk.trace_mode accepted")
+	}
+}
+
 func TestLoadMissing(t *testing.T) {
 	c, err := Load(filepath.Join(t.TempDir(), "нет.toml"), home, 1000)
 	if err != nil || c.Orphans.Mode != orphans.ModeObserve || c.Tmp.Mode != policy.ModeObserve {

@@ -50,8 +50,10 @@ type Config struct {
 	Keep   policy.Duration   `toml:"keep"` // срок журнала
 	// Traces — папки, где каждый ребёнок — след работы (traces.go): их дети — тоже записи.
 	Traces []TraceClass `toml:"traces"`
-	// TraceMin — scratchpad умершей сессии и копии транскриптов — следы от этого размера; находка по классу — от него.
+	// TraceMin — scratchpad умершей сессии и копии транскриптов — следы от этого размера; worktree check/in work — исключение.
 	TraceMin policy.Size `toml:"trace_min"`
+	// TraceMode — отдельный режим тикетов следов; alert отправляет их даже при mode=log.
+	TraceMode string `toml:"trace_mode"`
 	// Track — снимки слежения aguard по ~/.cache и ~/.local/state (экземпляр track-home): кто создал запись.
 	// Первый свежий из списка; нет ни одного — создатель неизвестен.
 	Track []string `toml:"track"`
@@ -107,7 +109,7 @@ func Default() Config {
 		Keep:     policy.Duration(60 * 24 * time.Hour),
 		TraceMin: 1 << 30,
 		Track:    []string{filepath.Join(record.TrackRunDir("track-home"), record.StateFile), filepath.Join("~/.local/state/aguard/track-home", record.StateFile)},
-		FreeMin:  defaultFreeMin, FreeMode: FreeAlert, FreeTell: []string{"git-admin"},
+		FreeMin:  defaultFreeMin, FreeMode: FreeAlert, FreeTell: []string{"git-admin"}, TraceMode: ModeLog,
 		FastEvery:      policy.Duration(time.Hour),
 		ForecastWindow: policy.Duration(6 * time.Hour), ForecastRecent: policy.Duration(time.Hour),
 		ForecastWithin: policy.Duration(48 * time.Hour),
@@ -175,6 +177,9 @@ func (c *Config) validateThresholds() error {
 func (c *Config) validateRoute() error {
 	if c.Mode != ModeLog && c.Mode != ModeAlert {
 		return fmt.Errorf("disk.mode = %q: log или alert", c.Mode)
+	}
+	if c.TraceMode != ModeLog && c.TraceMode != ModeAlert {
+		return fmt.Errorf("disk.trace_mode = %q: log или alert", c.TraceMode)
 	}
 	if c.FastEvery.D() <= 0 || c.ForecastRecent.D() <= 0 || c.ForecastWindow.D() <= c.ForecastRecent.D() || c.ForecastWithin.D() <= 0 {
 		return errors.New("disk: fast_every, forecast_recent, forecast_within > 0, forecast_window > forecast_recent")

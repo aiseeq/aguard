@@ -162,12 +162,13 @@ func (l *FastLetter) Text(c *Config, home string) string {
 
 // Классы тикетов несрочных находок: slug — disk-<вид>, номер — как у io.
 const (
-	TicketGrew  = "disk-grew"
-	TicketStale = "disk-stale"
-	TicketTrace = "disk-trace"
+	TicketGrew       = "disk-grew"
+	TicketStale      = "disk-stale"
+	TicketTrace      = "disk-trace"
+	TicketTraceAlert = "disk-trace-alert"
 )
 
-// TicketClass — класс тикета находки; "" — не в тикет (fast — письмом, след меньше trace_min, прочее — журнал).
+// TicketClass — класс тикета находки; "" — не в тикет (fast — письмом, малый нетикетный след — журнал).
 func (c *Config) TicketClass(r *Record) string {
 	switch r.Kind {
 	case KindGrew:
@@ -175,7 +176,7 @@ func (c *Config) TicketClass(r *Record) string {
 	case KindStale:
 		return TicketStale
 	case KindTrace:
-		if r.Bytes >= int64(c.TraceMin) {
+		if (r.Trace != nil && worktreeTicket(r.Trace)) || r.Bytes >= int64(c.TraceMin) {
 			return TicketTrace
 		}
 	}
@@ -188,8 +189,10 @@ const ticketRetry = time.Hour
 // TicketState — tickets.json: находки, ждущие тикета, и когда класс хозяина можно снова. Свой файл, сохраняется сразу
 // после тикетов: обход бывает брошен остановкой демона, а заметка уже записана.
 type TicketState struct {
-	Next    map[string]time.Time `json:"next"`              // класс и хозяин -> не раньше
-	Pending map[string][]Record  `json:"pending,omitempty"` // класс и хозяин -> находки до тикета
+	Next         map[string]time.Time `json:"next"`                     // класс и хозяин -> не раньше
+	Pending      map[string][]Record  `json:"pending,omitempty"`        // класс и хозяин -> находки до тикета
+	TraceTickets map[string]bool      `json:"trace_tickets,omitempty"`  // путь -> тикет уже записан за эту жизнь следа
+	TraceLogNext map[string]time.Time `json:"trace_log_next,omitempty"` // хозяин -> следующий log «завёл бы»
 }
 
 // TicketBatch — находки одного класса и хозяина: в один тикет или одну заметку.
@@ -221,6 +224,27 @@ func LoadTickets(path string) (*TicketState, error) {
 	if t.Pending == nil {
 		t.Pending = map[string][]Record{}
 	}
+	if t.TraceTickets == nil {
+		t.TraceTickets = map[string]bool{}
+	}
+	if t.TraceLogNext == nil {
+		t.TraceLogNext = map[string]time.Time{}
+	}
+	// Свести прежнюю alert-очередь к общему ключу disk-trace и сохранить более поздний due.
+	for _, key := range slices.Sorted(maps.Keys(t.Pending)) {
+		recs := t.Pending[key]
+		class, owner, _ := strings.Cut(key, " ")
+		if class != TicketTraceAlert {
+			continue
+		}
+		newKey := ticketKey(TicketTrace, owner)
+		t.Pending[newKey] = append(t.Pending[newKey], recs...)
+		delete(t.Pending, key)
+		if next := t.Next[key]; next.After(t.Next[newKey]) {
+			t.Next[newKey] = next
+		}
+		delete(t.Next, key)
+	}
 	return t, nil
 }
 
@@ -239,6 +263,12 @@ func (t *TicketState) Save(path string) error {
 // Add — находки прохода в ожидание по классу и хозяину; та же находка о том же пути заменяет прежнюю. true — что-то
 // добавилось.
 func (t *TicketState) Add(c *Config, recs []Record) bool {
+	if t.Pending == nil {
+		t.Pending = map[string][]Record{}
+	}
+	if t.TraceTickets == nil {
+		t.TraceTickets = map[string]bool{}
+	}
 	added := false
 	for i := range recs {
 		r := recs[i]
@@ -246,6 +276,10 @@ func (t *TicketState) Add(c *Config, recs []Record) bool {
 		if class == "" {
 			continue
 		}
+		if r.Kind == KindTrace && r.Trace != nil && worktreeTicket(r.Trace) && t.TraceTickets[r.Path] {
+			continue
+		}
+		class = canonicalTicketClass(class)
 		owner := r.Owner
 		if owner == "" {
 			owner = c.Lead
@@ -261,6 +295,106 @@ func (t *TicketState) Add(c *Config, recs []Record) bool {
 		added = true
 	}
 	return added
+}
+
+// TraceWalk — что полный обход этого прохода знает о следах; только по нему сверяются отметки и очередь тикетных
+// worktree (Reconcile). Строится после Account из замеров и вердиктов того же прохода и нигде не хранится: холодный
+// старт, проход без обхода и неполный список записей дают nil — неизвестное не считается исчезнувшим.
+type TraceWalk struct {
+	Current map[string]Trace // следы после Account: ровно следы этого обхода
+	Unknown map[string]bool  // записи без достоверного замера или вердикта: не прочиталось, graft не ответил или промолчал
+}
+
+// KnownTraces — что знает обход: current — следы после Account, usage — замеры, f — вердикты graft. Не узнали, какие
+// записи — worktree, — nil: любой worktree мог выпасть из следов.
+func KnownTraces(current map[string]Trace, usage map[string]Usage, f *Facts) *TraceWalk {
+	if f == nil || f.Partial {
+		return nil
+	}
+	return &TraceWalk{Current: maps.Clone(current), Unknown: unknownPaths(usage, f)}
+}
+
+// UnknownTo — каких записей обход не знает: список записей неполон (listed = false) или не узнали, какие записи —
+// worktree, — никаких; иначе — записи без достоверного замера или вердикта. Их следы не исчезают (Account) и не
+// сверяются (Reconcile).
+func UnknownTo(listed bool, usage map[string]Usage, f *Facts) func(path string) bool {
+	if !listed || f == nil || f.Partial {
+		return func(string) bool { return true }
+	}
+	unknown := unknownPaths(usage, f)
+	return func(path string) bool { return unknown[path] }
+}
+
+// unknownPaths — записи без достоверного замера или вердикта: не прочиталось, graft не ответил или ответил без строки
+// об этом worktree.
+func unknownPaths(usage map[string]Usage, f *Facts) map[string]bool {
+	unknown := map[string]bool{}
+	for path, u := range usage {
+		if u.Unread > 0 || u.Err != nil {
+			unknown[path] = true
+		}
+	}
+	for path, v := range f.Verdicts {
+		if v.Word == NoVerdict {
+			unknown[path] = true
+		}
+	}
+	for path := range f.Unjudged {
+		unknown[path] = true
+	}
+	return unknown
+}
+
+// Reconcile — сверка тикетных worktree с обходом w; nil — обхода нет, ничего не трогается. Отметка «тикет ушёл»
+// снимается, когда след исчез (его нет среди следов обхода), — тогда возврат пути станет новой находкой; смена
+// причины на нетикетную отметку не снимает. Ждущая тикетная находка снимается, когда след исчез или перестал быть
+// тикетным: в тикет не уходит устаревшее. Записи о путях из Unknown, прочие находки очереди и паузы Next не
+// трогаются. true — что-то снято.
+func (t *TicketState) Reconcile(w *TraceWalk) bool {
+	if w == nil {
+		return false
+	}
+	changed := false
+	for path := range t.TraceTickets {
+		if _, ok := w.Current[path]; !ok && !w.Unknown[path] {
+			delete(t.TraceTickets, path)
+			changed = true
+		}
+	}
+	for key, pending := range t.Pending {
+		kept := make([]Record, 0, len(pending))
+		for i := range pending {
+			if !w.outdated(&pending[i]) {
+				kept = append(kept, pending[i])
+			}
+		}
+		switch {
+		case len(kept) == len(pending):
+			continue
+		case len(kept) == 0:
+			delete(t.Pending, key)
+		default:
+			t.Pending[key] = kept
+		}
+		changed = true
+	}
+	return changed
+}
+
+// outdated — ждущая тикетная находка, чей след обход видел и он исчез или перестал быть тикетным.
+func (w *TraceWalk) outdated(r *Record) bool {
+	if r.Kind != KindTrace || r.Trace == nil || !worktreeTicket(r.Trace) || w.Unknown[r.Path] {
+		return false
+	}
+	cur, ok := w.Current[r.Path]
+	return !ok || !worktreeTicket(&cur)
+}
+
+func canonicalTicketClass(class string) string {
+	if class == TicketTraceAlert {
+		return TicketTrace
+	}
+	return class
 }
 
 // Due — классы хозяев, кому пора тикет или заметка: есть ждущие находки и прошли сутки с прошлого (сценарий 4: все
@@ -280,26 +414,59 @@ func (t *TicketState) Due(now time.Time) []TicketBatch {
 
 // Done — тикет класса хозяина заведён (ok): ждущие сняты, следующий — через сутки; не заведён — повтор через ticketRetry.
 func (t *TicketState) Done(b *TicketBatch, now time.Time, ok bool) {
-	key := ticketKey(b.Class, b.Owner)
+	key := ticketKey(canonicalTicketClass(b.Class), b.Owner)
 	if !ok {
 		t.Next[key] = now.Add(ticketRetry)
 		return
 	}
-	delete(t.Pending, key)
+	remaining := remainingRecords(t.Pending[key], b.Recs)
+	if len(remaining) == 0 {
+		delete(t.Pending, key)
+	} else {
+		t.Pending[key] = remaining
+	}
 	t.Next[key] = now.Add(repeatDaily)
 	maps.DeleteFunc(t.Next, func(k string, next time.Time) bool { return now.After(next) && len(t.Pending[k]) == 0 })
+}
+
+// Forget removes log-only findings without advancing the shared ticket pause.
+func (t *TicketState) Forget(b *TicketBatch) {
+	key := ticketKey(canonicalTicketClass(b.Class), b.Owner)
+	remaining := remainingRecords(t.Pending[key], b.Recs)
+	if len(remaining) == 0 {
+		delete(t.Pending, key)
+	} else {
+		t.Pending[key] = remaining
+	}
+}
+
+func remainingRecords(pending, sent []Record) []Record {
+	remaining := pending[:0]
+	for i := range pending {
+		remove := false
+		for j := range sent {
+			if pending[i].Kind == sent[j].Kind && pending[i].Path == sent[j].Path {
+				remove = true
+				break
+			}
+		}
+		if !remove {
+			remaining = append(remaining, pending[i])
+		}
+	}
+	return remaining
 }
 
 // ticketWhat — находки класса словами.
 var ticketWhat = map[string]string{
 	TicketGrew:  "записи на диске выросли за сутки на grow и больше",
 	TicketStale: "большие записи лежат без изменений дольше stale — остатки временного?",
-	TicketTrace: "следы работы от trace_min: что работа оставила на диске после себя",
+	TicketTrace: "следы работы: что работа оставила на диске после себя",
 }
 
 // Title — заголовок нового тикета.
 func (b *TicketBatch) Title() string {
-	switch b.Class {
+	switch canonicalTicketClass(b.Class) {
 	case TicketGrew:
 		return "Рост записей на диске (aguard disk)"
 	case TicketStale:
@@ -316,7 +483,7 @@ const RepeatOpensNew = "правка проверена замером — ти�
 func (b *TicketBatch) Text(home, prev, redirect string) string {
 	var s strings.Builder
 	fmt.Fprintf(&s, "aguard disk: %s, хозяин — %s. Несрочное: письма нет (тикет disk-alert-forecast в aguard); новые находки класса — заметками сюда, не чаще раза в сутки.\n",
-		ticketWhat[b.Class], b.Owner)
+		ticketWhat[canonicalTicketClass(b.Class)], b.Owner)
 	if redirect != "" {
 		fmt.Fprintf(&s, "Папка хозяина не найдена — тикет лиду: %s.\n", redirect)
 	}
@@ -334,6 +501,9 @@ func (b *TicketBatch) Text(home, prev, redirect string) string {
 		}
 	}
 	s.WriteString("\nПодробнее: aguard disk report -since 168h.\n")
+	if canonicalTicketClass(b.Class) == TicketTrace {
+		s.WriteString("\nМастеру решить: закоммитить, снять (dev-process, git.md) или graft worktree archive.\n")
+	}
 	s.WriteString("\n## Приёмка\nКаждая находка разобрана: убрана, нужна (с доводом в журнале) или уборка хозяина исправлена; " + RepeatOpensNew + "\n")
 	return s.String()
 }

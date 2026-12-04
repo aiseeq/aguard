@@ -632,6 +632,14 @@ func (s *State) entry(c *Config, now time.Time, path string, u Usage, fast bool,
 // классу и хозяину — раз в сутки. exists — есть ли путь на диске; admin — через кого сигнал хозяину.
 func (s *State) Account(c *Config, now time.Time, traces []Trace, free int64, home string, exists func(string) bool,
 	admin func(owner string) string) []Record {
+	return s.AccountWithTickets(c, now, traces, free, home, exists, admin, nil, nil)
+}
+
+// AccountWithTickets — Account, где sent — следы, по которым тикет уже ушёл (их переход в тикетный класс записи не
+// даёт), unknown — записи, которых обход не знает (UnknownTo): не увиденный среди следов, такой след не исчезает.
+// nil — всё известно.
+func (s *State) AccountWithTickets(c *Config, now time.Time, traces []Trace, free int64, home string, exists func(string) bool,
+	admin func(owner string) string, sent map[string]bool, unknown func(path string) bool) []Record {
 	if s.Traces == nil {
 		s.Traces = map[string]Trace{}
 	}
@@ -644,14 +652,19 @@ func (s *State) Account(c *Config, now time.Time, traces []Trace, free int64, ho
 	for i := range traces {
 		t := traces[i]
 		seen[t.Path] = true
-		if _, ok := s.Traces[t.Path]; !ok {
+		_, known := s.Traces[t.Path]
+		if !known {
+			out = append(out, rec(Record{Kind: KindTrace, Path: t.Path, Bytes: t.Bytes, EncodedBytes: t.EncodedBytes,
+				Since: t.Born, Owner: t.Owner, Why: t.Why, Trace: &t}))
+		} else if worktreeTicket(&t) && !sent[t.Path] {
+			// Старые записи журнала и следы с иным вердиктом получают тикет при переходе в этот класс.
 			out = append(out, rec(Record{Kind: KindTrace, Path: t.Path, Bytes: t.Bytes, EncodedBytes: t.EncodedBytes,
 				Since: t.Born, Owner: t.Owner, Why: t.Why, Trace: &t}))
 		}
 		s.Traces[t.Path] = t
 	}
 	for _, path := range slices.Sorted(maps.Keys(s.Traces)) {
-		if seen[path] {
+		if seen[path] || (unknown != nil && unknown(path)) {
 			continue
 		}
 		t := s.Traces[path]

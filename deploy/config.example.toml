@@ -159,6 +159,7 @@ lasting = ["~/.cache/go-build", "~/.cache/gopls", "~/.cache/goimports", "~/.cach
   "~/.cache/pip", "~/.cache/ms-playwright", "~/.cache/puppeteer", "~/.cache/google-chrome*"]
 keep = "1440h"         # 60 дней
 trace_min = "1G"       # scratchpad умершей сессии и копии транскриптов — следы от этого; находка по классу — от него
+trace_mode = "log"     # log — как disk.mode; alert — тикеты следов даже при disk.mode = "log"
 # снимки слежения за следами: кто создал след; первый свежий из списка
 track = ["/run/user/1000/aguard/track-home/state.json", "~/.local/state/aguard/track-home/state.json"]
 

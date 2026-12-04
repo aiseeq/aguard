@@ -1,8 +1,10 @@
 package disk
 
 import (
+	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -247,6 +249,217 @@ func TestTicketRetryAndTraceMin(t *testing.T) {
 	}
 	if got := ts.Due(t0.Add(time.Hour)); len(got) != 1 {
 		t.Fatalf("повтора через час нет: %+v", got)
+	}
+}
+
+func TestTraceModeRoutesOnlyTicketableWorktrees(t *testing.T) {
+	c := routeConfig()
+	c.Mode, c.TraceMode, c.TraceMin = ModeLog, ModeAlert, 1<<30
+	check := Trace{Path: "/w/check", Class: ClassWorktree, Word: "check", Note: "check: conflicts"}
+	dirty := Trace{Path: "/w/dirty", Class: ClassWorktree, Word: "in work", Note: "in work: 1 uncommitted change"}
+	ordinary := Trace{Path: "/w/ordinary", Class: ClassWorktree, Word: "would remove", Note: "would remove: merged"}
+	ordinary.Bytes = 2 << 30
+	scratch := Trace{Path: "/scratch", Class: ClassScratchpad}
+	recs := []Record{
+		{Kind: KindTrace, Path: check.Path, Owner: "owner", Bytes: 1 << 20, Trace: &check},
+		{Kind: KindTrace, Path: dirty.Path, Owner: "owner", Bytes: 1 << 20, Trace: &dirty},
+		{Kind: KindTrace, Path: ordinary.Path, Owner: "owner", Bytes: ordinary.Bytes, Trace: &ordinary},
+		{Kind: KindTrace, Path: scratch.Path, Owner: "owner", Bytes: 2 << 30, Trace: &scratch},
+		{Kind: KindTrace, Path: "/w/large", Owner: "owner", Bytes: 2 << 30},
+	}
+	ts, err := LoadTickets(t.TempDir() + "/tickets.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts.Add(&c, recs)
+	due := ts.Due(time.Now())
+	if len(due) != 1 || due[0].Class != TicketTrace || len(due[0].Recs) != 5 {
+		t.Fatalf("worktree и прочие следы должны быть в одной очереди: %+v", due)
+	}
+	regular := due[0].Recs
+	regularPaths := map[string]bool{}
+	alertCount := 0
+	for _, r := range regular {
+		if r.Trace != nil && worktreeTicket(r.Trace) {
+			alertCount++
+		} else {
+			regularPaths[r.Path] = true
+		}
+	}
+	if alertCount != 2 || len(regularPaths) != 3 || !regularPaths["/w/large"] || !regularPaths[ordinary.Path] || !regularPaths[scratch.Path] {
+		t.Errorf("обычная batch=%+v", regular)
+	}
+	c.TraceMode = ModeLog
+	if got := c.TicketClass(&recs[0]); got != TicketTrace {
+		t.Errorf("тикетный check потерян в trace_mode=log: %q", got)
+	}
+}
+
+func TestTraceQueuesShareDailyPause(t *testing.T) {
+	c := routeConfig()
+	t0 := time.Date(2026, 12, 3, 10, 0, 0, 0, time.Local)
+	ts, err := LoadTickets(filepath.Join(t.TempDir(), "tickets.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	trace := Trace{Path: "/w/check", Class: ClassWorktree, Word: "check", Note: "check: conflict"}
+	recs := []Record{
+		{Kind: KindTrace, Path: "/w/large", Owner: "owner", Bytes: 2 << 30},
+		{Kind: KindTrace, Path: trace.Path, Owner: "owner", Trace: &trace},
+	}
+	ts.Add(&c, recs)
+	due := ts.Due(t0)
+	if len(due) != 1 || len(due[0].Recs) != 2 {
+		t.Fatalf("обычный и тикетный следы не объединились: %+v", due)
+	}
+	ts.Done(&due[0], t0, true)
+	ts.Add(&c, recs)
+	if got := ts.Due(t0.Add(23 * time.Hour)); len(got) != 0 {
+		t.Fatalf("общий disk-trace повторился раньше суток: %+v", got)
+	}
+	if got := ts.Due(t0.Add(24 * time.Hour)); len(got) != 1 || len(got[0].Recs) != 2 {
+		t.Fatalf("общая пауза не истекла через сутки: %+v", got)
+	}
+
+	// Историческая alert-очередь и обычная очередь одного хозяина делят тот же Next.
+	legacy := &TicketState{
+		Next:    map[string]time.Time{},
+		Pending: map[string][]Record{ticketKey(TicketTrace, "owner"): {{Kind: KindTrace, Path: "/w/ordinary"}}},
+	}
+	alert := TicketBatch{Class: TicketTraceAlert, Owner: "owner", Recs: []Record{{Kind: KindTrace, Path: "/w/check"}}}
+	legacy.Done(&alert, t0, true)
+	if got := legacy.Due(t0.Add(23 * time.Hour)); len(got) != 0 {
+		t.Fatalf("обычная очередь не разделила паузу alert: %+v", got)
+	}
+	if got := legacy.Due(t0.Add(24 * time.Hour)); len(got) != 1 || got[0].Class != TicketTrace {
+		t.Fatalf("общая alert-пауза не истекла через сутки: %+v", got)
+	}
+}
+
+// Сверка с полным обходом: исчезнувший тикетный след снимает отметку и свою ждущую находку, но не паузу хозяина
+// (ревью 5, MED route.go:340) и не нетикетные находки очереди (ревью 5, MED route.go:333); след, ставший
+// нетикетным, уходит из очереди, но отметку держит; неизвестное обходу (nil, Unknown) не трогается.
+func TestReconcileTicketTraces(t *testing.T) {
+	c := routeConfig()
+	now := time.Date(2026, 12, 3, 10, 0, 0, 0, time.Local)
+	gone := Trace{Path: "/w/gone", Class: ClassWorktree, Word: "check", Note: "check: conflict"}
+	merged := Trace{Path: "/w/merged", Class: ClassWorktree, Word: "check", Note: "check: conflict"}
+	unread := Trace{Path: "/w/unread", Class: ClassWorktree, Word: "check", Note: "check: conflict"}
+	kept := Trace{Path: "/w/kept", Class: ClassWorktree, Word: "in work", Note: "in work: 1 uncommitted change"}
+	ordinary := Trace{Path: "/w/ordinary", Class: ClassWorktree, Word: "would remove", Note: "would remove: merged", Bytes: 2 << 30}
+	key := ticketKey(TicketTrace, "owner")
+	pause := now.Add(12 * time.Hour)
+	fresh := func() *TicketState {
+		ts := &TicketState{Next: map[string]time.Time{key: pause}, Pending: map[string][]Record{}, TraceTickets: map[string]bool{}}
+		for _, tr := range []Trace{gone, merged, unread, kept, ordinary} {
+			ts.Pending[key] = append(ts.Pending[key], Record{Kind: KindTrace, Path: tr.Path, Owner: "owner", Bytes: tr.Bytes, Trace: &tr})
+		}
+		ts.Pending[ticketKey(TicketStale, "owner")] = []Record{{Kind: KindStale, Path: "/w/gone", Owner: "owner", Bytes: 2 << 30}}
+		ts.TraceTickets["/w/sent-gone"], ts.TraceTickets["/w/sent-merged"], ts.TraceTickets["/w/sent-unread"] = true, true, true
+		return ts
+	}
+	ts := fresh()
+	if ts.Reconcile(nil) || len(ts.TraceTickets) != 3 || len(ts.Pending[key]) != 5 {
+		t.Fatalf("без обхода сверка что-то сняла: %+v", ts)
+	}
+	nowMerged := merged
+	nowMerged.Word, nowMerged.Note = "would remove", "would remove: merged"
+	walk := &TraceWalk{
+		Current: map[string]Trace{merged.Path: nowMerged, kept.Path: kept, ordinary.Path: ordinary, "/w/sent-merged": nowMerged},
+		Unknown: map[string]bool{unread.Path: true, "/w/sent-unread": true},
+	}
+	if !ts.Reconcile(walk) {
+		t.Fatal("сверка не сообщила об изменении")
+	}
+	var paths []string
+	for _, r := range ts.Pending[key] {
+		paths = append(paths, r.Path)
+	}
+	if want := []string{unread.Path, kept.Path, ordinary.Path}; !slices.Equal(paths, want) {
+		t.Fatalf("очередь после сверки %v, нужно %v", paths, want)
+	}
+	if len(ts.Pending[ticketKey(TicketStale, "owner")]) != 1 {
+		t.Fatalf("сверка тронула очередь другого класса: %+v", ts.Pending)
+	}
+	if want := map[string]bool{"/w/sent-merged": true, "/w/sent-unread": true}; !maps.Equal(ts.TraceTickets, want) {
+		t.Fatalf("отметки после сверки %v, нужно %v", ts.TraceTickets, want)
+	}
+	if got := ts.Next[key]; !got.Equal(pause) {
+		t.Fatalf("чистка пакета сняла паузу: %v", got)
+	}
+	if ts.Reconcile(walk) {
+		t.Fatal("повторная сверка без перемен сообщила об изменении")
+	}
+
+	// Пауза хозяина держится и после того, как ушла последняя тикетная находка пакета.
+	ts = &TicketState{Next: map[string]time.Time{key: pause}, Pending: map[string][]Record{
+		key: {{Kind: KindTrace, Path: gone.Path, Owner: "owner", Trace: &gone}}}, TraceTickets: map[string]bool{}}
+	if !ts.Reconcile(&TraceWalk{}) || len(ts.Pending) != 0 {
+		t.Fatalf("исчезнувший след остался в очереди: %+v", ts.Pending)
+	}
+	other := Trace{Path: "/w/other", Class: ClassWorktree, Word: "check", Note: "check: conflict"}
+	ts.Add(&c, []Record{{Kind: KindTrace, Path: other.Path, Owner: "owner", Trace: &other}})
+	if due := ts.Due(now.Add(time.Hour)); len(due) != 0 {
+		t.Fatalf("новая находка хозяина ушла в паузу после чистки пакета: %+v", due)
+	}
+	if due := ts.Due(pause); len(due) != 1 || due[0].Recs[0].Path != other.Path {
+		t.Fatalf("после паузы находка не ушла: %+v", due)
+	}
+}
+
+// Знание обхода: не прочиталось или graft не ответил — путь неизвестен; не узнали, какие записи — worktree, — обхода
+// для сверки нет.
+func TestKnownTraces(t *testing.T) {
+	current := map[string]Trace{"/w/a": {Path: "/w/a"}}
+	usage := map[string]Usage{"/w/a": {}, "/w/unread": {Unread: 1}, "/w/err": {Err: errors.New("stat")}, "/w/b": {}}
+	f := &Facts{Verdicts: map[string]Verdict{"/w/b": {Word: "check"}, "/w/nograft": {Word: NoVerdict}},
+		Unjudged: map[string]bool{"/w/silent": true}}
+	want := map[string]bool{"/w/unread": true, "/w/err": true, "/w/nograft": true, "/w/silent": true}
+	w := KnownTraces(current, usage, f)
+	if w == nil || !maps.Equal(w.Unknown, want) {
+		t.Fatalf("неизвестные пути: %+v", w)
+	}
+	unknown := UnknownTo(true, usage, f)
+	for _, path := range []string{"/w/a", "/w/b", "/w/unread", "/w/err", "/w/nograft", "/w/silent", "/w/absent"} {
+		if unknown(path) != want[path] {
+			t.Errorf("UnknownTo(%s) = %v", path, unknown(path))
+		}
+	}
+	if !UnknownTo(false, usage, f)("/w/a") {
+		t.Error("неполный список записей: путь считается известным")
+	}
+	current["/w/later"] = Trace{}
+	if _, ok := w.Current["/w/later"]; ok {
+		t.Fatal("знание обхода делит карту следов с состоянием")
+	}
+	f.Partial = true
+	if !UnknownTo(true, usage, f)("/w/a") {
+		t.Error("неполные вердикты: путь считается известным")
+	}
+	if w := KnownTraces(current, usage, f); w != nil {
+		t.Fatalf("неполные вердикты дали обход для сверки: %+v", w)
+	}
+}
+
+func TestWorktreeTraceTicketText(t *testing.T) {
+	c := routeConfig()
+	c.TraceMin = 1 << 30
+	trace := Trace{Path: "/work/topic", Class: ClassWorktree, Kind: TraceDiverged, Word: "check",
+		Producer: "topic/feature", Note: "check: has uncommitted changes", Bytes: 1 << 20}
+	r := Record{Kind: KindTrace, Path: trace.Path, Owner: "owner", Bytes: trace.Bytes, Trace: &trace}
+	if got := c.TicketClass(&r); got != TicketTrace {
+		t.Fatalf("малый worktree check не стал тикетом: %q", got)
+	}
+	b := TicketBatch{Class: TicketTrace, Owner: "owner", Recs: []Record{r}}
+	for name, text := range map[string]string{"ticket": b.Text("/home/u", "", ""), "note": b.Note("/home/u")} {
+		for _, part := range []string{"/work/topic", "topic/feature", "check", "uncommitted changes"} {
+			if !strings.Contains(text, part) {
+				t.Errorf("%s не содержит %q: %s", name, part, text)
+			}
+		}
+	}
+	if text := b.Text("/home/u", "", ""); !strings.Contains(text, "закоммитить, снять (dev-process, git.md) или graft worktree archive") {
+		t.Errorf("тикет не предлагает решение мастеру: %s", text)
 	}
 }
 

@@ -1,6 +1,7 @@
 package disk
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -150,6 +151,190 @@ func TestAccount(t *testing.T) {
 	got := s.Account(c, now.Add(2*time.Hour), nil, 0, "/home/u", exists, admin)
 	if kinds(got) != "trace_gone /b" || got[0].Admin != "git-admin" || got[0].Trace.Bytes != gb {
 		t.Errorf("уборка: %s", kinds(got))
+	}
+}
+
+func TestWorktreeTicketTraceRules(t *testing.T) {
+	c := traceConfig(t, "/home/u")
+	c.TraceMin = policy.Size(1 << 30)
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	paths := map[string]string{
+		"check":        "/w/check",
+		"check-clean":  "/w/check-clean",
+		"check-ignore": "/w/check-ignore",
+		"check-holds":  "/w/check-holds",
+		"check-prune":  "/w/check-prune",
+		"remove":       "/w/remove",
+		"remove-dirty": "/w/remove-dirty",
+		"fresh":        "/w/fresh",
+		"old":          "/w/old",
+		"old-one":      "/w/old-one",
+		"locked":       "/w/locked",
+		"process":      "/w/process",
+		"recent":       "/w/recent",
+		"unmerged":     "/w/unmerged",
+	}
+	usage := make(map[string]Usage, len(paths))
+	for _, path := range paths {
+		usage[path] = Usage{Bytes: 1 << 20, Changed: now}
+	}
+	for _, name := range []string{"old", "old-one", "locked", "process", "recent", "unmerged"} {
+		usage[paths[name]] = Usage{Bytes: 1 << 20, Changed: now.Add(-49 * time.Hour)}
+	}
+	verdicts := map[string]Verdict{
+		paths["check"]:        {Branch: "topic/check", Word: "check", Reason: "its commits are all in origin/main by subject, but it conflicts with main"},
+		paths["check-clean"]:  {Branch: "topic/check-clean", Word: "check", Reason: "clean, in main, but ignored data would go with it: 1 file, 1 MiB"},
+		paths["check-ignore"]: {Branch: "topic/check-ignore", Word: "check", Reason: "holds ignored data"},
+		paths["check-holds"]:  {Branch: "topic/check-holds", Word: "check", Reason: "holds the worktree /w/nested"},
+		paths["check-prune"]:  {Branch: "topic/check-prune", Word: "check", Reason: "its directory is gone, but git worktree prune would also drop /w/other"},
+		paths["remove"]:       {Branch: "topic/remove", Word: "would remove", Reason: "merged"},
+		paths["remove-dirty"]: {Branch: "topic/remove-dirty", Word: "would remove", Reason: "1 uncommitted change"},
+		paths["fresh"]:        {Branch: "topic/fresh", Word: "in work", Reason: "used 5m ago; uncommitted changes"},
+		paths["old"]:          {Branch: "topic/old", Word: "in work", Reason: "2 uncommitted changes, HEAD at no commit"},
+		paths["old-one"]:      {Branch: "topic/old-one", Word: "in work", Reason: "1 uncommitted change, HEAD at no commit"},
+		paths["locked"]:       {Branch: "topic/locked", Word: "in work", Reason: "locked: worker 17"},
+		paths["process"]:      {Branch: "topic/process", Word: "in work", Reason: "a process works in it (go, pid 17)"},
+		paths["recent"]:       {Branch: "topic/recent", Word: "in work", Reason: "used less than 1h ago"},
+		paths["unmerged"]:     {Branch: "topic/unmerged", Word: "unmerged", Reason: "uncommitted changes"},
+	}
+	traces := c.FindTraces(now, []string{paths["check"], paths["check-clean"], paths["check-ignore"], paths["check-holds"], paths["check-prune"], paths["remove"], paths["remove-dirty"], paths["fresh"], paths["old"], paths["old-one"], paths["locked"], paths["process"], paths["recent"], paths["unmerged"]},
+		usage, &Facts{Verdicts: verdicts}, func(string) (string, string) { return "owner", "names" })
+	got := make(map[string]Trace, len(traces))
+	for _, trace := range traces {
+		got[trace.Path] = trace
+	}
+	if _, ok := got[paths["fresh"]]; ok {
+		t.Fatal("свежий in work попал в следы раньше stale")
+	}
+	for _, name := range []string{"check", "check-clean", "check-ignore", "check-holds", "check-prune", "remove", "remove-dirty", "old", "old-one", "locked", "process", "recent", "unmerged"} {
+		if _, ok := got[paths[name]]; !ok {
+			t.Errorf("след %s пропал", name)
+		}
+	}
+	for name, want := range map[string]bool{"check": true, "check-clean": true, "check-ignore": true, "check-holds": true, "check-prune": true, "remove": false, "remove-dirty": false, "old": true, "old-one": true, "locked": false, "process": false, "recent": false, "unmerged": false} {
+		trace := got[paths[name]]
+		r := Record{Kind: KindTrace, Bytes: trace.Bytes, Trace: &trace}
+		if class := c.TicketClass(&r); (class == TicketTrace) != want {
+			t.Errorf("TicketClass(%s) = %q, want ticket=%v", name, class, want)
+		}
+	}
+	check := got[paths["check"]]
+	if check.Word != "check" || check.Producer != "topic/check" || !strings.Contains(check.Note, "conflicts with main") {
+		t.Errorf("след check потерял вердикт/ветку/причину: %+v", check)
+	}
+	w, err := json.Marshal(check)
+	if err != nil || !strings.Contains(string(w), `"word":"check"`) {
+		t.Errorf("Word не сериализован: %s, %v", w, err)
+	}
+}
+
+func TestTraceModeOnlySelectsWorktreeTraces(t *testing.T) {
+	c := Default()
+	c.TraceMode = ModeAlert
+	c.Mode = ModeLog
+	c.TraceMin = 1 << 30
+	r := Record{Kind: KindTrace, Bytes: 1 << 20}
+	if got := c.TicketClass(&r); got != "" {
+		t.Fatalf("trace_mode изменил обычный малый след: %q", got)
+	}
+	for _, tc := range []struct {
+		name string
+		word string
+		note string
+		want bool
+	}{
+		{"check", "check", "conflicts with main", true},
+		{"dirty in work", "in work", "1 uncommitted change", true},
+		{"clean in work", "in work", "used less than an hour ago", false},
+		{"locked in work", "in work", "locked: worker 123", false},
+		{"would remove", "would remove", "uncommitted change", false},
+		{"unmerged", "unmerged", "uncommitted change", false},
+	} {
+		trace := Trace{Class: ClassWorktree, Word: tc.word, Note: tc.word + ": " + tc.note}
+		r.Trace = &trace
+		class := c.TicketClass(&r)
+		if (class == TicketTrace) != tc.want {
+			t.Errorf("%s: class=%q", tc.name, class)
+		}
+	}
+	for _, kind := range []string{ClassScratchpad, "transcript-copy", "worker-run"} {
+		trace := Trace{Class: kind, Word: "check", Note: "uncommitted change"}
+		r.Trace = &trace
+		if got := c.TicketClass(&r); got != "" {
+			t.Errorf("trace_mode changed %s: %q", kind, got)
+		}
+	}
+}
+
+func TestAccountWorktreeTicketTransition(t *testing.T) {
+	c := traceConfig(t, "/home/u")
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	for _, previousWord := range []string{"", "would remove"} {
+		path := "/w/" + strings.ReplaceAll(previousWord, " ", "-")
+		old := Trace{Path: path, Class: ClassWorktree, Word: previousWord, Note: previousWord + ": merged", Owner: "owner", Bytes: 1 << 20}
+		if previousWord == "" {
+			old.Note = ""
+		}
+		s := &State{Traces: map[string]Trace{path: old}}
+		current := Trace{Path: path, Class: ClassWorktree, Word: "check", Note: "check: has uncommitted changes",
+			Producer: "topic/x", Owner: "owner", Bytes: 1 << 20}
+		exists := func(string) bool { return true }
+		admin := func(string) string { return "admin" }
+		got := s.Account(c, now, []Trace{current}, 0, "/home/u", exists, admin)
+		if len(got) != 1 || got[0].Kind != KindTrace || got[0].Trace.Word != "check" {
+			t.Fatalf("переход %q → check не записан один раз: %+v", previousWord, got)
+		}
+		sent := map[string]bool{path: true} // имитация отметки в tickets.json
+		b, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var restarted State
+		if err := json.Unmarshal(b, &restarted); err != nil {
+			t.Fatal(err)
+		}
+		if got := restarted.AccountWithTickets(c, now.Add(time.Hour), []Trace{current}, 0, "/home/u", exists, admin, sent, nil); len(got) != 0 {
+			t.Errorf("повтор после перезапуска для %q: %+v", previousWord, got)
+		}
+	}
+}
+
+func TestAccountWorktreeTicketOscillationAndReturn(t *testing.T) {
+	c := traceConfig(t, "/home/u")
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	path := "/w/oscillating"
+	trace := Trace{Path: path, Class: ClassWorktree, Word: "check", Note: "check: conflict", Owner: "owner", Bytes: 1 << 20}
+	s := &State{}
+	exists := func(string) bool { return true }
+	admin := func(string) string { return "admin" }
+	if got := s.Account(c, now, []Trace{trace}, 0, "/home/u", exists, admin); len(got) != 1 {
+		t.Fatalf("первая находка: %+v", got)
+	}
+	sent := map[string]bool{path: true} // отметку ставит маршрут после успешного tk
+	trace.Word, trace.Note = "would remove", "would remove: merged"
+	if got := s.Account(c, now.Add(time.Minute), []Trace{trace}, 0, "/home/u", exists, admin); len(got) != 0 {
+		t.Fatalf("нетикетная причина: %+v", got)
+	}
+	trace.Word, trace.Note = "check", "check: holds the worktree /w/nested"
+	if got := s.AccountWithTickets(c, now.Add(2*time.Minute), []Trace{trace}, 0, "/home/u", exists, admin, sent, nil); len(got) != 0 {
+		t.Fatalf("колебание причин повторно записало тикет: %+v", got)
+	}
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restarted State
+	if err := json.Unmarshal(b, &restarted); err != nil {
+		t.Fatal(err)
+	}
+	if got := restarted.AccountWithTickets(c, now.Add(3*time.Minute), []Trace{trace}, 0, "/home/u", exists, admin, sent, nil); len(got) != 0 {
+		t.Fatalf("колебание после рестарта повторило тикет: %+v", got)
+	}
+	if got := restarted.Account(c, now.Add(4*time.Minute), nil, 0, "/home/u", exists, admin); len(got) != 0 {
+		t.Fatalf("исчезновение пути, который ещё существует: %+v", got)
+	}
+	if got := restarted.AccountWithTickets(c, now.Add(5*time.Minute), []Trace{trace}, 0, "/home/u", exists, admin, sent, nil); len(got) != 1 {
+		t.Fatalf("возврат следа не стал новой находкой: %+v", got)
 	}
 }
 
