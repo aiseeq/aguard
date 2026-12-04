@@ -28,6 +28,14 @@ func ioCaseLine(c *iowatch.Case) string {
 	}
 	line := fmt.Sprintf("%s, %s (простой %s, %s; пик шага %d мс)", c.Start.Format("02.01 15:04:05"), ioSeconds(c.DurMS),
 		ioSeconds(c.IdleMS), cause, c.PeakMS)
+	if c.DeviceStall {
+		line += ", остановка устройства"
+		if c.DeviceStallAwaitMS > 0 {
+			line += fmt.Sprintf("; устройство NVMe стояло (задержка записи до %d мс)", c.DeviceStallAwaitMS)
+		} else {
+			line += "; устройство NVMe стояло (задержка записи неизвестна)"
+		}
+	}
 	if c.BtrfsCommitMaxMS >= 1000 {
 		line += fmt.Sprintf(", коммит btrfs до %d мс", c.BtrfsCommitMaxMS)
 	}
@@ -547,6 +555,11 @@ func writeIOReport(w io.Writer, s *iowatch.Summary) {
 	if s.Coverage != nil {
 		writeIOCoverage(w, s.Coverage)
 	}
+	var stallPercent float64
+	if s.Total > 0 {
+		stallPercent = 100 * float64(s.DeviceStalls) / float64(s.Total)
+	}
+	fmt.Fprintf(w, "остановка устройства: %d из %d случаев за окно (%.1f%%)\n", s.DeviceStalls, s.Total, stallPercent)
 	if s.JournalLagEvents != nil || s.JournalLagCoverage != 0 || s.JournalLagNegative != 0 || s.JournalLagRestarts != 0 || len(s.JournalLagGaps) != 0 {
 		var ordinary, single, jumped int
 		var longest int64

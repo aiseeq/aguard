@@ -72,7 +72,16 @@ func (a *app) ioOwners(cfg *iowatch.Config) *ioOwnerFinder {
 // хозяину ушёл тикет); чтение главной — подкачка — хозяин есть, но с пометкой Victim; сбой поиска задания бойца или
 // сессии по scratchpad — хозяина нет, ошибка наверх.
 func (o *ioOwnerFinder) routeCase(c *iowatch.Case) (ioroute.Case, error) {
-	rc := ioroute.Case{Start: c.Start, End: c.End, DurMS: c.DurMS, Text: ioCaseLine(c)}
+	rc, err := o.routeAttribution(c)
+	if c.DeviceStall && c.Culprits != nil && c.Culprits.DeviceWrite > 0 &&
+		c.Culprits.MainWrite < c.Culprits.DeviceWrite/2+c.Culprits.DeviceWrite%2 {
+		rc.NoTicket = true
+	}
+	return rc, err
+}
+
+func (o *ioOwnerFinder) routeAttribution(c *iowatch.Case) (ioroute.Case, error) {
+	rc := ioRouteBase(c)
 	cul := c.Culprits
 	if cul.SnapshotDeletion() {
 		rc.Class, rc.Generic = "btrfs-snapshot", true
@@ -143,7 +152,8 @@ func (o *ioOwnerFinder) routeCase(c *iowatch.Case) (ioroute.Case, error) {
 
 func (o *ioOwnerFinder) routeGraftHeavy(c *iowatch.Case) (ioroute.Case, error) {
 	cul := c.Culprits
-	rc := ioroute.Case{Start: c.Start, End: c.End, DurMS: c.DurMS, Text: ioCaseLine(c), Victim: c.PagingVictim()}
+	rc := ioRouteBase(c)
+	rc.Victim = c.PagingVictim()
 	owner, err := o.graftHeavyOwner(cul)
 	if err != nil {
 		return rc, err
@@ -159,6 +169,10 @@ func (o *ioOwnerFinder) routeGraftHeavy(c *iowatch.Case) (ioroute.Case, error) {
 		rc.TicketOwner = toolOwner
 	}
 	return rc, errors.Join(err, toolErr)
+}
+
+func ioRouteBase(c *iowatch.Case) ioroute.Case {
+	return ioroute.Case{Start: c.Start, End: c.End, DurMS: c.DurMS, Text: ioCaseLine(c)}
 }
 
 func isGraftHeavy(main string) bool {

@@ -54,6 +54,34 @@ func TestShortCaseTicketNoLetter(t *testing.T) {
 	}
 }
 
+func TestNoTicketRetainsCrossAndSuppressesDelayedTickets(t *testing.T) {
+	cfg := testConfig()
+	r := New(cfg)
+	c := at(0, 12, "alice", "db")
+	c.NoTicket = true
+	for _, a := range r.Route(c, alive("alice", "lead")) {
+		if a.Kind == Ticket {
+			t.Fatalf("immediate ticket: %+v", a)
+		}
+	}
+	c.End = c.End.Add(time.Second)
+	for _, a := range r.Route(c, alive("alice", "lead")) {
+		if a.Kind == Ticket {
+			t.Fatalf("ticket during pause: %+v", a)
+		}
+	}
+	for _, a := range r.Tick(c.End.Add(2 * cfg.Repeat)) {
+		if a.Kind == Ticket {
+			t.Fatalf("delayed ticket: %+v", a)
+		}
+	}
+	c.Owner, c.End = "bob", c.End.Add(2*time.Hour)
+	r.Route(c, alive("bob", "lead"))
+	if got := r.Owners("db"); len(got) != 2 || got[0] != "alice" || got[1] != "bob" {
+		t.Fatalf("cross owners = %v", got)
+	}
+}
+
 // Длинный фриз — письмо хозяину сразу, лиду ничего.
 func TestLongCaseLetterOwner(t *testing.T) {
 	r := New(testConfig())
