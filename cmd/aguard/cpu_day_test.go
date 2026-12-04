@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,7 +49,7 @@ func runDay(t *testing.T, a *app, h *cpuHost, at time.Time, la1 float64, loads [
 
 func TestLoadLimitDaySummary(t *testing.T) {
 	start := time.Date(2026, 11, 27, 0, 0, 0, 0, time.FixedZone("CET", 3600))
-	a := &app{home: t.TempDir()}
+	a := &app{home: t.TempDir(), stateDir: t.TempDir()}
 	h := &cpuHost{}
 	alive := map[string]session.Info{"lead": {SocketPath: "sock"}, "A": {SocketPath: "sock"}, "B": {SocketPath: "sock"}, "C": {SocketPath: "sock"}}
 	type notice struct {
@@ -102,7 +103,7 @@ func TestLoadLimitDaySummary(t *testing.T) {
 
 func TestLoadLimitQuietDay(t *testing.T) {
 	at := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
-	a := &app{home: t.TempDir()}
+	a := &app{home: t.TempDir(), stateDir: t.TempDir()}
 	var aliveCalls, pastCalls, sends int
 	ops := dayOps(time.Time{}, 12, nil, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
 		pastCalls++
@@ -122,7 +123,7 @@ func TestLoadLimitQuietDay(t *testing.T) {
 }
 
 func TestLoadLimitOncePerDay(t *testing.T) {
-	a := &app{home: t.TempDir()}
+	a := &app{home: t.TempDir(), stateDir: t.TempDir()}
 	h := &cpuHost{}
 	at := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
 	var sent []time.Time
@@ -165,7 +166,7 @@ func TestLoadLimitOncePerDay(t *testing.T) {
 func TestLoadLimitStateSurvivesRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cpu", "local.json")
 	at := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
-	a := &app{home: t.TempDir()}
+	a := &app{home: t.TempDir(), stateDir: t.TempDir()}
 	h := &cpuHost{state: path, win: cpuwatch.Host{Name: cpuwatch.HostLocal}}
 	var sends []time.Time
 	var roundAt time.Time
@@ -228,7 +229,7 @@ func TestLoadLimitModeChange(t *testing.T) {
 	var thresholds []float64
 	var sawExpiredReset, sawActiveHalf bool
 	at := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
-	a := &app{home: t.TempDir()}
+	a := &app{home: t.TempDir(), stateDir: t.TempDir()}
 	var sends []time.Time
 	var roundAt time.Time
 	ops := dayOps(at.Add(-time.Hour), 12, map[string]session.Info{"lead": {SocketPath: "sock"}}, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
@@ -281,7 +282,7 @@ func TestLoadLimitModeChange(t *testing.T) {
 
 func TestLoadLimitRoundThreshold(t *testing.T) {
 	at := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
-	a := &app{home: t.TempDir()}
+	a := &app{home: t.TempDir(), stateDir: t.TempDir()}
 	a.cpuDayOps = dayOps(time.Time{}, 12, map[string]session.Info{"lead": {SocketPath: "sock"}}, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
 		return pastLoadResult{}, nil
 	}, func(string, string) error { return nil }, func(*cpuHost) error { return nil })
@@ -312,6 +313,116 @@ func TestLoadLimitMidnight(t *testing.T) {
 	}
 	if d.Minutes != 10 || d.Episodes != 1 || d.Longest != 10 || d.Date != "2026-11-28" {
 		t.Fatalf("day after midnight: %+v", d)
+	}
+}
+
+func TestLoadLimitOwnerSharesIncludeUnowned(t *testing.T) {
+	d := loadLimitDay{}
+	d.add(time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC), 10, 12, []cpuwatch.Load{
+		{Owner: cpuwatch.Owner{Master: "shop-master"}, CPU: 3},
+		{CPU: 1},
+	})
+	msg := d.message(nil, 0)
+	if !strings.Contains(msg, "shop-master — 75.0%") || !strings.Contains(msg, "без хозяина — 25.0%") {
+		t.Fatalf("shares should use all CPU load: %s", msg)
+	}
+}
+
+func TestLoadLimitEmptyStateDirDoesNotWriteRelativePath(t *testing.T) {
+	a := &app{home: t.TempDir(), stateDir: ""}
+	a.log = slog.New(slog.NewTextHandler(io.Discard, nil))
+	h := &cpuHost{win: cpuwatch.Host{Name: "local"}, day: loadLimitDay{Date: "2026-11-27", Minutes: 1}}
+	ops := dayOps(time.Time{}, 12, nil, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+		return pastLoadResult{}, nil
+	}, func(string, string) error { return nil }, func(*cpuHost) error { return nil })
+	if err := a.cpuLoadLimitDayWithOps(&cpuwatch.Config{Mode: cpuwatch.ModeLog, Lead: "lead"}, h,
+		&cpuwatch.Sample{Threads: 12, Load: pressure.LoadAvg{Avg1: 15}}, time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC), ops); err != nil {
+		t.Fatal(err)
+	}
+	if h.day.Date != "2026-11-28" || len(h.pendingDays) != 1 {
+		t.Fatalf("rollover with blank stateDir lost day or new sample: day=%+v pending=%+v", h.day, h.pendingDays)
+	}
+	if _, err := os.Stat(filepath.Join("cpu", "days.jsonl")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("relative archive unexpectedly exists: %v", err)
+	}
+}
+
+func TestLoadLimitPendingArchiveSurvivesRestartAndRetries(t *testing.T) {
+	root := t.TempDir()
+	state := filepath.Join(root, "local.json")
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(filepath.Join(stateDir, "cpu"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// A regular file where the CPU directory should be forces an archive error.
+	if err := os.Remove(filepath.Join(stateDir, "cpu")); err != nil { // remove the directory created above
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "cpu"), []byte("block"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := &app{home: filepath.Join(root, "home"), stateDir: stateDir}
+	var logs strings.Builder
+	a.log = slog.New(slog.NewTextHandler(&logs, nil))
+	h := &cpuHost{state: state, win: cpuwatch.Host{Name: "local"}, day: loadLimitDay{Date: "2026-11-27", Minutes: 30, Episodes: 2, Longest: 20, Threshold: 15, Owners: map[string]float64{"A": 3}, Unowned: 1}}
+	sends := 0
+	ops := dayOps(time.Time{}, 12, nil, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+		return pastLoadResult{}, nil
+	}, func(string, string) error { sends++; return nil }, func(host *cpuHost) error { return saveCPUHostState(state, host) })
+	at := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
+	for i := range 30 {
+		if err := a.cpuLoadLimitDayWithOps(&cpuwatch.Config{Mode: cpuwatch.ModeLog, Lead: "lead"}, h,
+			&cpuwatch.Sample{Threads: 12, Load: pressure.LoadAvg{Avg1: 15}, CPULoads: dayLoads("A")}, at.Add(time.Duration(i)*time.Minute), ops); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if h.day.Date != "2026-11-28" || h.day.Minutes != 30 || len(h.pendingDays) != 1 || sends == 0 {
+		t.Fatalf("write error blocked new day: day=%+v pending=%+v", h.day, h.pendingDays)
+	}
+	if err := saveCPUHostState(state, h); err != nil {
+		t.Fatal(err)
+	}
+	restarted := &cpuHost{state: state, win: cpuwatch.Host{Name: "local"}}
+	if err := loadCPUHostState(state, restarted); err != nil {
+		t.Fatal(err)
+	}
+	if len(restarted.pendingDays) != 1 || restarted.pendingDays[0].Date != "2026-11-27" {
+		t.Fatalf("pending day not restored: %+v", restarted.pendingDays)
+	}
+	if err := os.Remove(filepath.Join(stateDir, "cpu")); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.archivePendingCPUDays(restarted); err != nil {
+		t.Fatal(err)
+	}
+	if len(restarted.pendingDays) != 0 {
+		t.Fatalf("successful retry retained pending day: %+v", restarted.pendingDays)
+	}
+	archive := filepath.Join(stateDir, "cpu", "days.jsonl")
+	if err := a.archivePendingCPUDays(restarted); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(data), "\n") != 1 || !strings.Contains(string(data), `"unowned":1`) {
+		t.Fatalf("retry duplicated or damaged archived day: %s", data)
+	}
+}
+
+func TestLoadLimitWinterClockShiftUsesLocalDate(t *testing.T) {
+	loc, err := time.LoadLocation("Europe/Belgrade")
+	if err != nil {
+		t.Fatalf("load test timezone: %v", err)
+	}
+	start := time.Date(2026, 10, 25, 2, 50, 0, 0, time.FixedZone("CEST", 2*60*60)).In(loc)
+	var d loadLimitDay
+	for i := range 20 {
+		d.add(start.Add(time.Duration(i)*time.Minute), 10, 12, nil)
+	}
+	if d.Date != "2026-10-25" || d.Minutes != 20 {
+		t.Fatalf("winter clock shift changed calendar day accounting: %+v", d)
 	}
 }
 
@@ -351,7 +462,7 @@ func TestLoadLimitQuietRetry(t *testing.T) {
 	at := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
 	path := filepath.Join(t.TempDir(), "local.json")
 	h := &cpuHost{state: path}
-	app := &app{home: t.TempDir()}
+	app := &app{home: t.TempDir(), stateDir: t.TempDir()}
 	var sent int
 	quiet := true
 	ops := dayOps(time.Time{}, 12, map[string]session.Info{"lead": {SocketPath: "sock"}}, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
@@ -404,7 +515,7 @@ func TestLoadLimitQuietRetry(t *testing.T) {
 }
 
 func TestLoadLimitLateOwner(t *testing.T) {
-	a := &app{home: t.TempDir()}
+	a := &app{home: t.TempDir(), stateDir: t.TempDir()}
 	h := &cpuHost{}
 	start := time.Date(2026, 11, 27, 23, 28, 0, 0, time.UTC)
 	alive := map[string]session.Info{}
@@ -667,7 +778,7 @@ func TestLoadLimitRetryThrottle(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "local.json")
 	at := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
 	h := &cpuHost{state: path, day: loadLimitDay{Date: at.Format(time.DateOnly), Minutes: 29}}
-	a := &app{home: t.TempDir()}
+	a := &app{home: t.TempDir(), stateDir: t.TempDir()}
 	var alive bool
 	var builds, sends int
 	sendErr := error(nil)
@@ -821,7 +932,7 @@ func TestLoadLimitStatsIgnoresUnneededRunValues(t *testing.T) {
 
 func TestLoadLimitDoesNotCheckAliveAfterSent(t *testing.T) {
 	at := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
-	a := &app{home: t.TempDir()}
+	a := &app{home: t.TempDir(), stateDir: t.TempDir()}
 	h := &cpuHost{day: loadLimitDay{Date: at.Format(time.DateOnly), Minutes: 30, Sent: map[string]bool{"lead": true}}}
 	aliveCalls := 0
 	ops := dayOps(time.Time{}, 12, nil, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
@@ -839,7 +950,7 @@ func TestLoadLimitDoesNotCheckAliveAfterSent(t *testing.T) {
 
 func TestLoadLimitLiveRecipientsAndPastWindow(t *testing.T) {
 	at := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
-	a := &app{home: t.TempDir()}
+	a := &app{home: t.TempDir(), stateDir: t.TempDir()}
 	h := &cpuHost{day: loadLimitDay{Date: at.Format(time.DateOnly), Minutes: 29, Owners: map[string]float64{"A": 3}}}
 	var pastCalls int
 	var recipients []string

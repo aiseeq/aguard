@@ -338,6 +338,10 @@ func MasterMessage(host string, v *Verdict, m *Master, now time.Time, first bool
 		b.WriteString("; тяжёлое — на PC (`worker run --pc`, `worker pc --`)")
 	}
 	b.WriteString(".")
+	labels := graftTaskLabels(v.Loads, m.Name)
+	if len(labels) > 0 {
+		fmt.Fprintf(&b, "\nЗадачи graft: %s.", strings.Join(labels, ", "))
+	}
 	var spinners []Spinner
 	for _, s := range v.Spinners {
 		if s.Owner.Master == m.Name {
@@ -391,8 +395,28 @@ func LeadMessage(host string, v *Verdict, told []string, now time.Time) string {
 	if len(told) > 0 {
 		sent = strings.Join(told, ", ")
 	}
-	return fmt.Sprintf("aguard: %s перегружен %s подряд — load average за минуту %s, сейчас готовых к работе задач %d при %d потоках (по процессам %d). Чьи: %s. Написал за перегрузку: %s.",
+	message := fmt.Sprintf("aguard: %s перегружен %s подряд — load average за минуту %s, сейчас готовых к работе задач %d при %d потоках (по процессам %d). Чьи: %s. Написал за перегрузку: %s.",
 		host, bgtask.Span(now.Sub(v.Since)), dec(v.Avg1), v.Runnable, v.Threads, total, strings.Join(who, ", "), sent)
+	if labels := graftTaskLabels(v.Loads, ""); len(labels) > 0 {
+		message += " Задачи graft: " + strings.Join(labels, ", ") + "."
+	}
+	return message
+}
+
+func graftTaskLabels(loads []Load, master string) []string {
+	seen := map[string]bool{}
+	var labels []string
+	for _, load := range loads {
+		if (master != "" && load.Owner.Master != master) || load.Owner.Label == "" || !strings.Contains(load.Owner.Label, ":") {
+			continue
+		}
+		if !seen[load.Owner.Label] {
+			labels = append(labels, load.Owner.Label)
+			seen[load.Owner.Label] = true
+		}
+	}
+	slices.Sort(labels)
+	return labels
 }
 
 func cpuLeadSummary(v *Verdict, masters []Master) string {

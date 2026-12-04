@@ -10,9 +10,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"strings"
@@ -21,6 +23,7 @@ import (
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/guide"
 	"github.com/aiseeq/aguard/internal/iowatch"
+	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/akit/session"
 )
@@ -38,6 +41,7 @@ type cpuHost struct {
 	state       string // файл сохранённого окна
 	win         cpuwatch.Host
 	day         loadLimitDay
+	pendingDays []loadLimitDay
 	strays      cpuwatch.StrayWatch
 	strayAt     time.Time // когда смотрели процессы без родителя
 	strayBad    bool      // прошлый замер не удался: о сбое пишется раз
@@ -154,6 +158,9 @@ func (a *app) cpuCmd(ctx context.Context, args []string) error {
 	if cmd == "past-load" {
 		return a.cpuPastLoad(rest)
 	}
+	if cmd == "report" {
+		return a.cpuDayReport()
+	}
 	cfg, err := a.config()
 	if err != nil {
 		return err
@@ -168,6 +175,42 @@ func (a *app) cpuCmd(ctx context.Context, args []string) error {
 		return a.cpuDry(ctx, &cfg.Cpu)
 	}
 	usage()
+	return nil
+}
+
+func (a *app) cpuDayReport() error {
+	if a.stateDir == "" {
+		return errors.New("пустой каталог состояния CPU")
+	}
+	path := filepath.Join(a.dir("cpu"), "days.jsonl")
+	b, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	date := time.Now().In(time.Local).AddDate(0, 0, -1).Format(time.DateOnly)
+	for line := range strings.SplitSeq(string(b), "\n") {
+		var row cpuDayRecord
+		if json.Unmarshal([]byte(line), &row) != nil || row.Date != date {
+			continue
+		}
+		var total float64
+		for _, value := range row.Owners {
+			total += value
+		}
+		total += row.Unowned
+		fmt.Fprintf(a.writer(), "прошлые сутки %s (%s): %d мин, эпизодов %d, самый долгий %d мин, порог %.2f", row.Machine, row.Date, row.Minutes, row.Episodes, row.Longest, row.Threshold)
+		for _, owner := range slices.Sorted(maps.Keys(row.Owners)) {
+			pct := 0.0
+			if total > 0 {
+				pct = row.Owners[owner] * 100 / total
+			}
+			fmt.Fprintf(a.writer(), "; %s %.1f%%", owner, pct)
+		}
+		if row.Unowned > 0 {
+			fmt.Fprintf(a.writer(), "; без хозяина %.1f%%", row.Unowned*100/total)
+		}
+		fmt.Fprintln(a.writer())
+	}
 	return nil
 }
 
@@ -196,7 +239,7 @@ func (a *app) cpuHosts(cfg *cpuwatch.Config) []*cpuHost {
 				stateName = "host-" + n + ".json"
 			}
 			h.state = filepath.Join(a.dir("cpu"), stateName)
-			if err := loadCPUStateWithDay(h.state, &h.win, &h.day); err != nil {
+			if err := loadCPUStateWithDays(h.state, &h.win, &h.day, &h.pendingDays); err != nil {
 				a.warn("cpu", "состояние окна не прочитано, начинаю с нуля", "host", h.win.Name, "err", err)
 			}
 			a.cpu[n] = h
@@ -279,7 +322,16 @@ func (a *app) cpuRemote(ctx context.Context, h *cpuHost, tasks bool) ([]cpuwatch
 // cpuResolver — владельцы потоков на этот проход.
 func (a *app) cpuResolver(cfg *cpuwatch.Config) *cpuwatch.Resolver {
 	return &cpuwatch.Resolver{
-		Jobs:     &cpuwatch.Jobs{Dir: cfg.Workers, Units: a.workerUnitDirs()},
+		Jobs:          &cpuwatch.Jobs{Dir: cfg.Workers, Units: a.workerUnitDirs()},
+		Home:          a.home,
+		GraftHeavyDir: filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "graft", "heavy"),
+		MasterForRepo: func(dir string) (string, error) {
+			table, err := a.namesTable("cpu")
+			if err != nil {
+				return "", err
+			}
+			return names.For(dir, a.home, table), nil
+		},
 		ProcRoot: procRoot,
 		Sessions: func(pid int) (string, error) {
 			in, err := a.reg.Get(pid)
@@ -314,7 +366,7 @@ func (a *app) cpuRound(ctx context.Context, cfg *cpuwatch.Config) error {
 			}
 			h.win.Down = true
 			h.win.Break()
-			if err := saveCPUStateWithDay(h.state, &h.win, h.day); err != nil {
+			if err := saveCPUHostState(h.state, h); err != nil {
 				a.warn("cpu", "состояние окна не сохранено", "host", h.win.Name, "err", err)
 			}
 			continue
@@ -351,7 +403,7 @@ func (a *app) cpuRound(ctx context.Context, cfg *cpuwatch.Config) error {
 			a.warn("cpu", "часть кандидатов долгой загрузки не прочиталась", "err", err)
 		}
 		a.cpuAct(cfg, &h.win, &v, now)
-		if err := saveCPUStateWithDay(h.state, &h.win, h.day); err != nil {
+		if err := saveCPUHostState(h.state, h); err != nil {
 			a.warn("cpu", "состояние окна не сохранено", "host", h.win.Name, "err", err)
 		}
 	}
@@ -417,9 +469,10 @@ func (a *app) cpuAct(cfg *cpuwatch.Config, h *cpuwatch.Host, v *cpuwatch.Verdict
 }
 
 type cpuStateFile struct {
-	Version int            `json:"version"`
-	Window  cpuwatch.State `json:"window"`
-	Day     loadLimitDay   `json:"load_limit_day"`
+	Version     int            `json:"version"`
+	Window      cpuwatch.State `json:"window"`
+	Day         loadLimitDay   `json:"load_limit_day"`
+	PendingDays []loadLimitDay `json:"pending_days,omitempty"`
 }
 
 func loadCPUState(path string, h *cpuwatch.Host) error {
@@ -427,6 +480,14 @@ func loadCPUState(path string, h *cpuwatch.Host) error {
 }
 
 func loadCPUStateWithDay(path string, h *cpuwatch.Host, day *loadLimitDay) error {
+	return loadCPUStateWithDays(path, h, day, nil)
+}
+
+func loadCPUHostState(path string, h *cpuHost) error {
+	return loadCPUStateWithDays(path, &h.win, &h.day, &h.pendingDays)
+}
+
+func loadCPUStateWithDays(path string, h *cpuwatch.Host, day *loadLimitDay, pending *[]loadLimitDay) error {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -446,6 +507,9 @@ func loadCPUStateWithDay(path string, h *cpuwatch.Host, day *loadLimitDay) error
 	if day != nil {
 		*day = saved.Day
 	}
+	if pending != nil {
+		*pending = saved.PendingDays
+	}
 	return nil
 }
 
@@ -454,10 +518,18 @@ func saveCPUState(path string, h *cpuwatch.Host) error {
 }
 
 func saveCPUStateWithDay(path string, h *cpuwatch.Host, day loadLimitDay) error {
+	return saveCPUStateWithDays(path, h, day, nil)
+}
+
+func saveCPUHostState(path string, h *cpuHost) error {
+	return saveCPUStateWithDays(path, &h.win, h.day, h.pendingDays)
+}
+
+func saveCPUStateWithDays(path string, h *cpuwatch.Host, day loadLimitDay, pending []loadLimitDay) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("папка состояния: %w", err)
 	}
-	b, err := json.Marshal(cpuStateFile{Version: 1, Window: h.State(), Day: day})
+	b, err := json.Marshal(cpuStateFile{Version: 1, Window: h.State(), Day: day, PendingDays: pending})
 	if err != nil {
 		return fmt.Errorf("кодирование состояния: %w", err)
 	}

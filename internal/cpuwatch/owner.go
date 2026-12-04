@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/aiseeq/aguard/internal/graftowner"
 	"github.com/aiseeq/aguard/internal/procscan"
 	"github.com/aiseeq/akit/proc"
 )
@@ -632,10 +633,13 @@ func unitLive(live map[string]bool, unit string) bool {
 // Resolver находит владельца потока. Один на проход: кеши заданий живут проход. Сбой поиска (job.json не читается,
 // реестр сессий) не роняет замер: поток идёт без мастера, сбой копится в Err.
 type Resolver struct {
-	Jobs     *Jobs
-	Sessions func(pid int) (string, error) // имя сессии Claude Code по pid claude, "" — нет такой
-	ProcRoot string                        // /proc ноута: ssh-клиент по порту для потоков PC
-	errs     []error
+	Jobs          *Jobs
+	Sessions      func(pid int) (string, error) // имя сессии Claude Code по pid claude, "" — нет такой
+	ProcRoot      string                        // /proc ноута: ssh-клиент по порту для потоков PC
+	Home          string
+	GraftHeavyDir string
+	MasterForRepo func(string) (string, error)
+	errs          []error
 }
 
 // Err — сбои поиска владельцев за проход.
@@ -650,6 +654,20 @@ func (r *Resolver) fail(err error) bool {
 
 // Owner — владелец потока t на ноуте.
 func (r *Resolver) Owner(t *Task) Owner {
+	graftScope := filepath.Base(t.Cgroup)
+	if strings.HasPrefix(graftScope, "graft-heavy-") && strings.HasSuffix(graftScope, ".scope") {
+		if b, err := os.ReadFile(filepath.Join(r.GraftHeavyDir, graftScope)); err == nil {
+			kind := strings.TrimSpace(string(b))
+			master, task, e := graftowner.Resolve(kind, r.Home, r.MasterForRepo)
+			if e == nil && master != "" {
+				return Owner{Master: master, Kind: KindOther, Label: kind}
+			}
+			if task != "" {
+				return Owner{Kind: KindOther, Label: graftScope}
+			}
+		}
+		return Owner{Kind: KindOther, Label: graftScope}
+	}
 	if name, _, ok := proc.SessionScope(t.Cgroup); ok {
 		return Owner{Master: name, Kind: KindSession}
 	}

@@ -18,6 +18,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/disk"
+	"github.com/aiseeq/aguard/internal/graftowner"
 	"github.com/aiseeq/aguard/internal/guide"
 	"github.com/aiseeq/aguard/internal/ioroute"
 	"github.com/aiseeq/aguard/internal/iowatch"
@@ -166,22 +167,9 @@ func isGraftHeavy(main string) bool {
 }
 
 func (o *ioOwnerFinder) graftHeavyOwner(cul *iowatch.Culprit) (string, error) {
-	repo, _, hasKind := strings.Cut(cul.GraftKind, ":")
-	if hasKind && repo != "" && repo != "/" {
-		for _, dir := range []string{filepath.Join(o.home, "git", repo), filepath.Join(o.home, "work", repo)} {
-			if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
-				continue
-			} else if err != nil {
-				return "", fmt.Errorf("папка репозитория %s: %w", dir, err)
-			}
-			owner, err := o.nameFor(dir)
-			if err != nil {
-				return "", err
-			}
-			if owner != "" {
-				return owner, nil
-			}
-		}
+	owner, _, err := graftowner.Resolve(cul.GraftKind, o.home, o.nameFor)
+	if err != nil || owner != "" {
+		return owner, err
 	}
 	for _, parent := range cul.ParentChain {
 		if name, _, ok := proc.SessionScope(parent.Cgroup); ok {

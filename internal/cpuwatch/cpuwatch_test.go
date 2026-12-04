@@ -204,6 +204,30 @@ func TestOwner(t *testing.T) {
 	}
 }
 
+func TestOwnerGraftHeavyTaskLabel(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "git", "shop"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	heavy := t.TempDir()
+	if err := os.WriteFile(filepath.Join(heavy, "graft-heavy-123.scope"), []byte("shop:e2e-admin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := &Resolver{Home: dir, GraftHeavyDir: heavy, MasterForRepo: func(string) (string, error) { return "shop-master", nil }}
+	cgroup := userSlice + "/agents.slice/agents-graft.slice/graft-heavy-123.scope"
+	got := r.Owner(&Task{Cgroup: cgroup})
+	if got.Master != "shop-master" || got.Label != "shop:e2e-admin" {
+		t.Fatalf("known graft owner = %+v", got)
+	}
+	if err := os.WriteFile(filepath.Join(heavy, "graft-heavy-124.scope"), []byte("shop:\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got = r.Owner(&Task{Cgroup: userSlice + "/agents.slice/agents-graft.slice/graft-heavy-124.scope"})
+	if got.Master != "shop-master" {
+		t.Fatalf("empty task repo owner = %+v", got)
+	}
+}
+
 func TestRemoteOwner(t *testing.T) {
 	// ноут: ssh pid 500 держит сокет с локальным портом 40000 (0x9C40), его scope — сессия shop-master
 	laptop := t.TempDir()
@@ -460,6 +484,21 @@ func TestLeadMessageUsesTopEightCPUOwnersAndRemainder(t *testing.T) {
 	want := "Чьи: alpha 1.03 ядра, beta 0.90 ядра, прочее review.scope 0.80 ядра, система 0.70 ядра, прочее graft-heavy.scope 0.60 ядра, прочее lex.scope 0.50 ядра, прочее build.scope 0.40 ядра, прочее tail.scope 0.30 ядра, остальные 0.20 ядра."
 	if !strings.Contains(msg, want) {
 		t.Fatalf("сводка лиду должна объединять CPU мастера и показывать человекочитаемый топ-8 с остатком:\nwant: %s\ngot:  %s", want, msg)
+	}
+}
+
+func TestGraftTaskLabelInMasterAndLeadMessages(t *testing.T) {
+	now := time.Now()
+	load := Load{Owner: Owner{Master: "shop-master", Kind: KindOther, Label: "shop:e2e-admin"}, N: 2, CPU: 1}
+	v := &Verdict{Since: now.Add(-time.Minute), Loads: []Load{load}, Threads: 4, Runnable: 5, Avg1: 6}
+	m := Master{Name: "shop-master", N: 2, Parts: []Load{load}}
+	for label, message := range map[string]string{
+		"master": MasterMessage("ноут", v, &m, now, true),
+		"lead":   LeadMessage("ноут", v, nil, now),
+	} {
+		if !strings.Contains(message, "shop:e2e-admin") {
+			t.Errorf("%s message omitted graft task kind: %s", label, message)
+		}
 	}
 }
 

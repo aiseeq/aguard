@@ -8,14 +8,17 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/cpuwatch"
+	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/akit/pressure"
 	"github.com/aiseeq/akit/session"
 )
@@ -37,6 +40,7 @@ type loadLimitDay struct {
 	RetryAfter     map[string]time.Time `json:"retry_after,omitempty"`
 	LastRound      time.Time            `json:"last_round"`
 	Owners         map[string]float64   `json:"owners,omitempty"`
+	Unowned        float64              `json:"unowned,omitempty"`
 	Sent           map[string]bool      `json:"sent,omitempty"`
 }
 
@@ -69,8 +73,10 @@ func (d *loadLimitDay) add(at time.Time, threshold float64, la1 float64, loads [
 		d.Longest = d.CurrentEpisode
 	}
 	for _, l := range loads {
-		if l.Owner.Master != "" && l.CPU > 0 {
+		if l.CPU > 0 && l.Owner.Master != "" {
 			d.Owners[l.Owner.Master] += l.CPU
+		} else if l.CPU > 0 {
+			d.Unowned += l.CPU
 		}
 	}
 }
@@ -125,7 +131,7 @@ func (a *app) cpuLoadLimitDay(cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Samp
 			send: func(cfg *cpuwatch.Config, alive map[string]session.Info, to string, msg string, value int64) error {
 				return a.cpuSend(cfg, alive, to, "cpu.day", msg, value)
 			},
-			persist: func(h *cpuHost) error { return saveCPUStateWithDay(h.state, &h.win, h.day) },
+			persist: func(h *cpuHost) error { return saveCPUHostState(h.state, h) },
 		}
 	}
 	return a.cpuLoadLimitDayWithOps(cfg, h, s, now, ops)
@@ -141,6 +147,13 @@ type cpuDayOperations struct {
 }
 
 func (a *app) cpuLoadLimitDayWithOps(cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Sample, now time.Time, ops *cpuDayOperations) error {
+	if h.day.Date != "" && h.day.Date != now.Format(time.DateOnly) {
+		h.pendingDays = append(h.pendingDays, h.day)
+		h.day = loadLimitDay{}
+	}
+	if err := a.archivePendingCPUDays(h); err != nil {
+		a.warn("cpu", "итог суток не сохранён; повторю на следующем проходе", "host", h.win.Name, "err", err)
+	}
 	halfUntil, err := ops.halfUntil()
 	if err != nil {
 		return fmt.Errorf("режим половины машины: %w", err)
@@ -190,6 +203,87 @@ func (a *app) cpuLoadLimitDayWithOps(cfg *cpuwatch.Config, h *cpuHost, s *cpuwat
 		a.quietFailure("cpu", err)
 	}
 	return err
+}
+
+func (a *app) archivePendingCPUDays(h *cpuHost) error {
+	if len(h.pendingDays) == 0 {
+		return nil
+	}
+	if a.stateDir == "" {
+		return errors.New("пустой каталог состояния CPU")
+	}
+	path := filepath.Join(a.dir("cpu"), "days.jsonl")
+	var errs []error
+	kept := h.pendingDays[:0]
+	for _, day := range h.pendingDays {
+		if err := archiveCPUDay(path, h.win.Name, day); err != nil {
+			errs = append(errs, err)
+			kept = append(kept, day)
+		}
+	}
+	h.pendingDays = kept
+	return errors.Join(errs...)
+}
+
+type cpuDayRecord struct {
+	Machine   string             `json:"machine"`
+	Date      string             `json:"date"`
+	Minutes   int                `json:"minutes"`
+	Episodes  int                `json:"episodes"`
+	Longest   int                `json:"longest"`
+	Threshold float64            `json:"threshold"`
+	Owners    map[string]float64 `json:"owners,omitempty"`
+	Unowned   float64            `json:"unowned,omitempty"`
+}
+
+func archiveCPUDay(path, machine string, day loadLimitDay) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("пустой путь архива CPU")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("create CPU day archive directory: %w", err)
+	}
+	var rows []cpuDayRecord
+	if data, err := os.ReadFile(path); err == nil {
+		for line := range bytes.SplitSeq(data, []byte{'\n'}) {
+			if len(bytes.TrimSpace(line)) == 0 {
+				continue
+			}
+			var row cpuDayRecord
+			if json.Unmarshal(line, &row) == nil {
+				rows = append(rows, row)
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, row := range rows {
+		if row.Machine == machine && row.Date == day.Date {
+			return nil
+		}
+	}
+	rows = append(rows, cpuDayRecord{Machine: machine, Date: day.Date, Minutes: day.Minutes, Episodes: day.Episodes, Longest: day.Longest, Threshold: day.Threshold, Owners: day.Owners, Unowned: day.Unowned})
+	seen, kept := 0, make([]cpuDayRecord, 0, len(rows))
+	for i := len(rows) - 1; i >= 0; i-- {
+		if rows[i].Machine == machine {
+			seen++
+			if seen > 60 {
+				continue
+			}
+		}
+		kept = append(kept, rows[i])
+	}
+	rows = kept
+	var out bytes.Buffer
+	for i := len(rows) - 1; i >= 0; i-- {
+		b, err := json.Marshal(rows[i])
+		if err != nil {
+			return fmt.Errorf("marshal CPU day archive row: %w", err)
+		}
+		out.Write(b)
+		out.WriteByte('\n')
+	}
+	return record.WriteFileAtomic(path, out.Bytes(), 0o600)
 }
 
 func quietOnly(err error) bool {
@@ -293,9 +387,11 @@ func (d loadLimitDay) message(past []pastLoadRow, skipped int) string {
 	fmt.Fprintf(&b, "За %s LA1 не ниже порога %.2f держался %d %s; эпизодов: %d, самый долгий: %d %s.\n", d.Date, d.Threshold, d.Minutes, russianMinutes(d.Minutes), d.Episodes, d.Longest, russianMinutes(d.Longest))
 	owners := d.topOwners()
 	total := 0.0
-	for _, c := range d.Owners {
-		total += c
+	ownerNames := slices.Sorted(maps.Keys(d.Owners))
+	for _, name := range ownerNames {
+		total += d.Owners[name]
 	}
+	total += d.Unowned
 	if len(owners) > 0 {
 		b.WriteString("Главные владельцы по ядро-минутам:\n")
 		for _, n := range owners {
@@ -305,6 +401,9 @@ func (d loadLimitDay) message(past []pastLoadRow, skipped int) string {
 			}
 			fmt.Fprintf(&b, "%s — %.1f%%\n", n, pct)
 		}
+	}
+	if d.Unowned > 0 {
+		fmt.Fprintf(&b, "без хозяина — %.1f%%\n", d.Unowned*100/total)
 	}
 	b.WriteString("Допуски graft с --past-load:\n")
 	for _, r := range past {

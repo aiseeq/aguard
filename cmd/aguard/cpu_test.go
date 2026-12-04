@@ -132,6 +132,33 @@ func TestCPUShareLogTopEightAndRemainder(t *testing.T) {
 	}
 }
 
+func TestCPUResolverUsesNamesTable(t *testing.T) {
+	var logs strings.Builder
+	a := cpuApp(t, &logs)
+	for _, repo := range []string{"demo", "board", "custom"} {
+		if err := os.MkdirAll(filepath.Join(a.home, "git", repo), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(a.home, "work", "board"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Use the same table lookup path as io; the explicit names also exercise table overrides.
+	cpuWrite(t, filepath.Join(a.home, ".config", "cl", "names.tsv"), "~/git/demo\tlab-master\n~/work/board\tledger-master\n~/git/custom\tcustom-renamed\n")
+	cfg := cpuwatch.Default(a.home)
+	r := a.cpuResolver(&cfg)
+	for _, test := range []struct{ dir, want string }{
+		{filepath.Join(a.home, "git", "demo"), "lab-master"},
+		{filepath.Join(a.home, "work", "board"), "ledger-master"},
+		{filepath.Join(a.home, "git", "custom"), "custom-renamed"},
+	} {
+		got, err := r.MasterForRepo(test.dir)
+		if err != nil || got != test.want {
+			t.Errorf("MasterForRepo(%q) = %q, %v; want %q", test.dir, got, err, test.want)
+		}
+	}
+}
+
 func TestCPUTrackingBaseAndReadErrorFallBackToSnapshot(t *testing.T) {
 	for _, mode := range []string{"baseline", "error"} {
 		t.Run(mode, func(t *testing.T) {
