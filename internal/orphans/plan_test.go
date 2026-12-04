@@ -274,8 +274,9 @@ func TestConfigValidate(t *testing.T) {
 
 func TestPruneState(t *testing.T) {
 	st := &State{
-		Seen:   map[string]time.Time{"1/a": now.Add(-8 * 24 * time.Hour), "2/b": now.Add(-8 * 24 * time.Hour)},
-		Logged: map[string]time.Time{"200@1": now, "999@1": now},
+		Seen:      map[string]time.Time{"1/a": now.Add(-8 * 24 * time.Hour), "2/b": now.Add(-8 * 24 * time.Hour)},
+		Logged:    map[string]time.Time{"200@1": now, "999@1": now},
+		LockSince: map[string]time.Time{"200@1": now, "999@1": now},
 	}
 	root := &proc.Proc{Pid: 200, StartRaw: "1"}
 	st.Prune([]Tree{{Root: root, Session: SessionKey{2, "b"}}}, now)
@@ -287,6 +288,9 @@ func TestPruneState(t *testing.T) {
 	}
 	if _, ok := st.Logged["999@1"]; ok {
 		t.Error("ушедший корень должен забыться")
+	}
+	if _, ok := st.LockSince["999@1"]; ok {
+		t.Error("время ожидания ушедшего корня должно забыться")
 	}
 }
 

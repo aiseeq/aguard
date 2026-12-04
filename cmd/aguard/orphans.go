@@ -93,10 +93,17 @@ func (a *app) orphansRound(ctx context.Context, cfg *orphans.Config, dry bool) e
 		a.warn("orphans", "состояние сброшено", "err", err)
 	}
 	trees := orphans.Plan(snap, cfg, st.Seen)
+	var locks orphans.LockSnapshot
+	if len(trees) > 0 {
+		var locksErr error
+		locks, locksErr = orphans.ReadLocks(root)
+		warnOrphanLocks(a, locksErr)
+	}
 	measures := orphanMeasurements(trees, snap, root, a.cgroupRoot(), now, a.orphansIO, func(err error) {
 		a.log.Warn("aguard orphans: замер прогресса неизвестен", "err", err)
 	})
 	orphans.ApplyProgress(trees, measures, st, now, awake, cfg.MinDead.D())
+	locks.Apply(trees, st, measures, now, awake, cfg.MinDead.D())
 	info := a.describe(trees)
 	counts := map[orphans.Verdict]int{}
 	for i := range trees {
@@ -127,6 +134,12 @@ func (a *app) orphansRound(ctx context.Context, cfg *orphans.Config, dry bool) e
 	return st.Save(a.orphansState())
 }
 
+func warnOrphanLocks(a *app, err error) {
+	if err != nil {
+		a.log.Warn("aguard orphans: ожидание замка неизвестно", "err", err)
+	}
+}
+
 func monotonicAwake() (time.Duration, error) {
 	var ts unix.Timespec
 	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
@@ -154,8 +167,13 @@ func (a *app) orphansObserve(cfg *orphans.Config, trees []orphans.Tree, info map
 }
 
 func (a *app) busyDue(st *orphans.State, t *orphans.Tree, now time.Time) bool {
-	last := st.Busy[t.RootKey()]
-	return last.IsZero() || now.Sub(last) >= 24*time.Hour
+	if st.BusyReason == nil {
+		st.BusyReason = make(map[string]string)
+	}
+	key := t.RootKey()
+	last := st.Busy[key]
+	lockReason := t.Reason == orphans.ReasonLockWait || t.Reason == orphans.ReasonLockUnknown
+	return last.IsZero() || now.Sub(last) >= 24*time.Hour || (lockReason && st.BusyReason[key] != t.Reason)
 }
 
 func (a *app) orphansBusyObserve(cfg *orphans.Config, trees []orphans.Tree, info map[string]orphans.SessionInfo,
@@ -170,6 +188,7 @@ func (a *app) orphansBusyObserve(cfg *orphans.Config, trees []orphans.Tree, info
 		to, note := a.recipient(cfg, sessionCwd(t, in), alive, now)
 		lines = append(lines, a.journalLine(now, "работает, не снял", t, in, "сводка: "+recipientText(to, note), busyAction(t, st.LastWindow[t.RootKey()])))
 		st.Busy[t.RootKey()] = now
+		st.BusyReason[t.RootKey()] = t.Reason
 	}
 	a.appendJournal(lines)
 }
@@ -187,6 +206,7 @@ func (a *app) orphansBusyAct(cfg *orphans.Config, trees []orphans.Tree, info map
 		if to == "" {
 			lines = append(lines, a.journalLine(now, "работает, не снял", t, in, "сводка: "+recipientText(to, note), busyAction(t, st.LastWindow[t.RootKey()])))
 			st.Busy[t.RootKey()] = now
+			st.BusyReason[t.RootKey()] = t.Reason
 			continue
 		}
 		msg := busyMessage(t, now, st.LastWindow[t.RootKey()], a.tilde(sessionCwd(t, in)))
@@ -204,11 +224,18 @@ func (a *app) orphansBusyAct(cfg *orphans.Config, trees []orphans.Tree, info map
 		}
 		lines = append(lines, a.journalLine(now, "работает, не снял", t, in, "сводка: "+to, busyAction(t, st.LastWindow[t.RootKey()])))
 		st.Busy[t.RootKey()] = now
+		st.BusyReason[t.RootKey()] = t.Reason
 	}
 	a.appendJournal(lines)
 }
 
 func busyAction(t *orphans.Tree, result orphans.WindowResult) string {
+	if t.Reason == orphans.ReasonLockWait {
+		return "ждёт замка, снимать — решение мастера"
+	}
+	if t.Reason == orphans.ReasonLockUnknown {
+		return "ожидание замка неизвестно, снимать — решение мастера"
+	}
 	return busyDelta(result) + "; " + busyCommand(t)
 }
 
@@ -231,6 +258,16 @@ func busyCommand(t *orphans.Tree) string {
 }
 
 func busyMessage(t *orphans.Tree, now time.Time, result orphans.WindowResult, cwd string) string {
+	if t.Reason == orphans.ReasonLockWait {
+		return fmt.Sprintf("aguard orphans: ждёт замка, снимать — решение мастера.\nПроцесс: %s pid %d (%s), живёт %s.\nСессия %d %s умерла; cwd %s.\nЖдёт освобождения файлового замка.",
+			t.Root.Comm, t.Root.Pid, clip(t.Root.Args), policy.HumanAge(now.Sub(t.Root.StartAt)),
+			t.Session.Pid, t.Session.ID, cwd)
+	}
+	if t.Reason == orphans.ReasonLockUnknown {
+		return fmt.Sprintf("aguard orphans: ожидание замка неизвестно, снятие не выполнялось.\nПроцесс: %s pid %d (%s), живёт %s.\nСессия %d %s умерла; cwd %s.\nПроверить замки вручную перед решением о снятии.",
+			t.Root.Comm, t.Root.Pid, clip(t.Root.Args), policy.HumanAge(now.Sub(t.Root.StartAt)),
+			t.Session.Pid, t.Session.ID, cwd)
+	}
 	status := "дерево работает"
 	if result.Progress == "unknown" {
 		status = "прогресс неизвестен"
@@ -254,7 +291,12 @@ func (a *app) orphansAct(ctx context.Context, cfg *orphans.Config, trees []orpha
 	if len(reap) == 0 {
 		return
 	}
-	outs := orphans.Stop(ctx, reap, cfg.TermWait.D(), a.procRoot())
+	var outs []orphans.Outcome
+	if a.orphansStop == nil {
+		outs = orphans.Stop(ctx, reap, cfg.TermWait.D(), a.procRoot())
+	} else {
+		outs = a.orphansStop(ctx, reap, cfg.TermWait.D(), a.procRoot())
+	}
 	byTo := map[string][]string{}
 	var lines []string
 	for i := range outs {

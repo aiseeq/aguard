@@ -21,6 +21,8 @@ type State struct {
 	Windows    map[string]WindowBase   `json:"windows"`
 	LastWindow map[string]WindowResult `json:"last_window"`
 	Busy       map[string]time.Time    `json:"busy"`
+	BusyReason map[string]string       `json:"busy_reason"`
+	LockSince  map[string]time.Time    `json:"lock_since"`
 }
 
 // forgetAfter — сколько помнить мёртвую сессию, у которой не осталось процессов.
@@ -28,7 +30,7 @@ const forgetAfter = 7 * 24 * time.Hour
 
 // LoadState читает состояние; нет файла — пустое.
 func LoadState(path string) (*State, error) {
-	st := &State{Seen: map[string]time.Time{}, Logged: map[string]time.Time{}, Windows: map[string]WindowBase{}, LastWindow: map[string]WindowResult{}, Busy: map[string]time.Time{}}
+	st := &State{Seen: map[string]time.Time{}, Logged: map[string]time.Time{}, Windows: map[string]WindowBase{}, LastWindow: map[string]WindowResult{}, Busy: map[string]time.Time{}, BusyReason: map[string]string{}, LockSince: map[string]time.Time{}}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return st, nil
@@ -53,6 +55,12 @@ func LoadState(path string) (*State, error) {
 	}
 	if st.Busy == nil {
 		st.Busy = map[string]time.Time{}
+	}
+	if st.BusyReason == nil {
+		st.BusyReason = map[string]string{}
+	}
+	if st.LockSince == nil {
+		st.LockSince = map[string]time.Time{}
 	}
 	return st, nil
 }
@@ -95,6 +103,16 @@ func (st *State) Prune(trees []Tree, now time.Time) {
 	for k := range st.Busy {
 		if !roots[k] {
 			delete(st.Busy, k)
+		}
+	}
+	for k := range st.BusyReason {
+		if !roots[k] {
+			delete(st.BusyReason, k)
+		}
+	}
+	for k := range st.LockSince {
+		if !roots[k] {
+			delete(st.LockSince, k)
 		}
 	}
 	for k, t := range st.Seen {

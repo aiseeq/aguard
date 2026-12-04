@@ -71,6 +71,7 @@ import (
 	"github.com/aiseeq/aguard/internal/disk"
 	"github.com/aiseeq/aguard/internal/journal"
 	"github.com/aiseeq/aguard/internal/memwatch"
+	"github.com/aiseeq/aguard/internal/orphans"
 	"github.com/aiseeq/aguard/internal/queue"
 	"github.com/aiseeq/aguard/internal/restart"
 	"github.com/aiseeq/aguard/internal/said"
@@ -93,6 +94,7 @@ type app struct {
 	orphansIO            func(string, *cpuwatch.Process) error
 	orphansAlive         func() (map[string]session.Info, error)
 	orphansBusySend      func(session.Info, bool, string) error
+	orphansStop          func(context.Context, []*orphans.Tree, time.Duration, string) []orphans.Outcome
 	procDir              string // подменяется в тестах потолка; пусто — /proc
 	bgtaskSnapshot       func(string, int, time.Time) (*proc.Snapshot, error)
 	bgtaskOriginCache    bgtask.OriginCache

@@ -49,14 +49,15 @@ func (k SessionKey) String() string { return strconv.Itoa(k.Pid) + "/" + k.ID }
 
 // Tree — сирота-корень и всё, что под ним.
 type Tree struct {
-	Root      *proc.Proc
-	Members   []*proc.Proc // корень первым, затем потомки
-	Session   SessionKey
-	DeadBy    time.Time // сессия была мертва уже к этому моменту (оценка сверху)
-	Container string    // id контейнера podman, если корень — его conmon
-	Storage   []string  // --root/--runroot хранилища контейнера (из exit-command conmon)
-	Verdict   Verdict
-	Reason    string
+	Root        *proc.Proc
+	Members     []*proc.Proc // корень первым, затем потомки
+	LockMembers []*proc.Proc // полный снимок процессов до ограничения дерева conmon
+	Session     SessionKey
+	DeadBy      time.Time // сессия была мертва уже к этому моменту (оценка сверху)
+	Container   string    // id контейнера podman, если корень — его conmon
+	Storage     []string  // --root/--runroot хранилища контейнера (из exit-command conmon)
+	Verdict     Verdict
+	Reason      string
 }
 
 // RootKey — корень с моментом старта: pid переиспользуется, пара — нет.
@@ -143,6 +144,7 @@ func deadBy(seen map[string]time.Time, k SessionKey, d deadSession, now time.Tim
 func judge(s *proc.Snapshot, cfg *Config, t *Tree) {
 	if t.Root.Comm == "conmon" {
 		// процессы контейнера под conmon — забота podman stop, сами по себе не судятся
+		t.LockMembers = t.Members
 		t.Members = t.Members[:1]
 		t.Storage = containerStorage(t.Root.Args)
 		if t.Container = containerID(t.Root.Args); t.Container == "" {

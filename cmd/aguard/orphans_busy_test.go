@@ -22,6 +22,7 @@ func TestOrphansRoundUsesFakeProcAndClockForProgressWindow(t *testing.T) {
 	awake := 6 * time.Hour
 	root := &proc.Proc{Pid: 12345, UID: os.Getuid(), Session: 555, SessionID: "dead-session", Comm: "worker", Start: 77, StartRaw: "77", StartAt: now.Add(-2 * time.Hour)}
 	writeFakeProcFile(t, filepath.Join(a.procDir, "stat"), "btime 1000000000\n")
+	writeFakeProcFile(t, filepath.Join(a.procDir, "locks"), "")
 	writeFakeProcFile(t, filepath.Join(a.procDir, "12345", "stat"), fakeProcStat(12345, 77, 100, 100))
 	writeFakeProcFile(t, filepath.Join(a.procDir, "12345", "io"), "rchar: 10\nwchar: 20\n")
 	a.orphansNow = func() time.Time { return now }
@@ -146,6 +147,18 @@ func TestOrphansBusyMessageSaysUnknownProgress(t *testing.T) {
 	}
 }
 
+func TestOrphansLockWaitBusyMessageDefersToMaster(t *testing.T) {
+	_, _, trees, _, _, now := busyOrphanFixture(t)
+	trees[0].Reason = "ждёт замка"
+	msg := busyMessage(&trees[0], now, orphans.WindowResult{}, "~/work")
+	if !strings.Contains(msg, "ждёт замка, снимать — решение мастера") {
+		t.Fatalf("письмо о замке не передаёт решение мастеру: %s", msg)
+	}
+	if action := busyAction(&trees[0], orphans.WindowResult{}); action != "ждёт замка, снимать — решение мастера" {
+		t.Fatalf("строка журнала: %q", action)
+	}
+}
+
 func TestOrphansBusyObserveLogsAndMarksWithoutEmail(t *testing.T) {
 	a, cfg, trees, info, state, now := busyOrphanFixture(t)
 	sock, received := quietListener(t)
@@ -175,6 +188,7 @@ func TestOrphansRoundObserveBusyDoesNotSendEmail(t *testing.T) {
 	awake := 20 * time.Hour
 	p := &proc.Proc{Pid: 12345, UID: os.Getuid(), Session: 555, SessionID: "dead-session", Comm: "worker", Start: 77, StartRaw: "77", StartAt: now.Add(-2 * time.Hour), Args: "worker --busy"}
 	writeFakeProcFile(t, filepath.Join(a.procDir, "stat"), "btime 1000000000\n")
+	writeFakeProcFile(t, filepath.Join(a.procDir, "locks"), "")
 	writeFakeProcFile(t, filepath.Join(a.procDir, "12345", "stat"), fakeProcStat(12345, 77, 5000, 0))
 	writeFakeProcFile(t, filepath.Join(a.procDir, "12345", "io"), "rchar: 0\nwchar: 0\n")
 	a.orphansNow = func() time.Time { return now }

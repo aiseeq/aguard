@@ -48,6 +48,27 @@ func TestProgressWindowSeedsThenReapsWithoutGrowth(t *testing.T) {
 	}
 }
 
+func TestInvalidAwakeResetsProgressWindow(t *testing.T) {
+	for _, invalidAwake := range []time.Duration{-time.Hour, 0} {
+		t.Run(invalidAwake.String(), func(t *testing.T) {
+			p := mkProc(200, 1807, "worker", 2, 100)
+			p.StartRaw = "20000"
+			tree := Tree{Root: p, Members: []*proc.Proc{p}, Verdict: Reap, DeadBy: now.Add(-5 * time.Hour)}
+			key := tree.RootKey()
+			st := &State{Windows: map[string]WindowBase{key: {
+				At: now.Add(-time.Hour), Awake: invalidAwake, Known: true,
+				Counters: map[string]Counters{"200@20000": {}},
+			}}}
+			trees := []Tree{tree}
+			measurement := Measurement{Known: true, Counters: map[string]Counters{"200@20000": {}}}
+			ApplyProgress(trees, map[string]Measurement{key: measurement}, st, now, time.Hour, time.Hour)
+			if trees[0].Verdict != Wait || st.Windows[key].Awake != time.Hour {
+				t.Fatalf("база %s не сброшена: verdict=%v, base=%+v", invalidAwake, trees[0].Verdict, st.Windows[key])
+			}
+		})
+	}
+}
+
 func TestProgressCountsNewMemberAndIO(t *testing.T) {
 	root := mkProc(200, 1807, "worker", 2, 100)
 	root.StartRaw, root.Start = "20000", 20000
