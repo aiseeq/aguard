@@ -53,6 +53,8 @@ type console struct {
 	// note — строка в журнал cl: сбой консоли (claude вышел, а ввод ещё шёл; окно или терминал не вернулись) и
 	// сделанное за человека (окно доверия, trust.go).
 	note func(string)
+	// trustProcessed — test synchronization after trustWatch has examined output from the PTY.
+	trustProcessed func()
 }
 
 // openConsole — консоль на терминале cl; ввод не терминал (cl из скрипта) — nil: claude получает терминал напрямую.
@@ -137,6 +139,7 @@ func (c *console) start(cmd *exec.Cmd, home string, blockAddDir bool, addDirs ..
 	trust = newTrustWatchWithCallbacks(home, addDirs, func(win trustWindow) { c.handleTrustWindow(win, trust) }, trustWatchCallbacks{
 		pathError:   func(dir string, err error) { c.say(cllog.TrustPathResolveFailed(dir, err)) },
 		scanLimit:   func(limit int) { c.say(cllog.TrustScanLimit(limit)) },
+		processed:   c.trustProcessed,
 		blockAddDir: blockAddDir,
 	})
 	var watch io.Writer = trust

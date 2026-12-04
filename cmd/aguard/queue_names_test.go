@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/queue"
+	"github.com/aiseeq/akit/session"
 )
 
 // Тикет queue-names-table-stops: строка без табуляции в names.tsv не останавливает письма очереди.
@@ -41,23 +44,63 @@ func (b *queueBench) newHigh(t *testing.T) {
 }
 
 // namesBench — проект p в live, живы лид и админ git; мастер p по таблице — pm, его сессии нет, HIGH идёт админу с его именем.
-func namesBench(t *testing.T) (*queueBench, map[string]<-chan string) {
+type namedMailbox struct {
+	letters <-chan string
+	socket  string
+}
+
+func namesBench(t *testing.T) (*queueBench, map[string]namedMailbox) {
 	t.Helper()
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	b := newQueueBench(t, "[]", "[]")
 	b.c.Queue.Live = []string{"p"}
 	b.a.queueWorkers = func() ([]string, error) { return nil, nil }
-	return b, liveNamed(t, b.a, "lead", "git-admin")
+	letters := liveNamed(t, b.a, "lead", "git-admin")
+	mailboxes := make(map[string]namedMailbox, len(letters))
+	entries, err := os.ReadDir(b.a.reg.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		data, err := os.ReadFile(filepath.Join(b.a.reg.Dir, entry.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var info session.Info
+		if err := json.Unmarshal(data, &info); err != nil {
+			t.Fatal(err)
+		}
+		mailboxes[info.Name] = namedMailbox{letters: letters[info.Name], socket: info.SocketPath}
+	}
+	return b, mailboxes
 }
 
-// drainLetters — письма, пришедшие до 300 мс тишины.
-func drainLetters(ch <-chan string) []string {
+// drainLetters посылает барьерный кадр: сервер принимает его после всех предыдущих соединений и подтверждает чтение.
+func drainLetters(mailbox namedMailbox) []string {
 	var out []string
+	const barrier = "aguard-test-barrier"
+	conn, err := net.Dial("unix", mailbox.socket)
+	if err != nil {
+		panic(err)
+	}
+	if _, err := conn.Write([]byte(barrier)); err != nil {
+		panic(err)
+	}
+	if err := conn.Close(); err != nil {
+		panic(err)
+	}
+	for {
+		msg := <-mailbox.letters
+		if msg == barrier {
+			break
+		}
+		out = append(out, msg)
+	}
 	for {
 		select {
-		case m := <-ch:
+		case m := <-mailbox.letters:
 			out = append(out, m)
-		case <-time.After(300 * time.Millisecond):
+		default:
 			return out
 		}
 	}

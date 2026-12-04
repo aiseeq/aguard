@@ -139,6 +139,9 @@ var journalReadPollInterval = time.Second
 var journalStderrFactory = func() *cappedJournalBuffer { return &cappedJournalBuffer{} }
 var journalStopChild = stopJournalChildByDefault
 
+// journalLagWaitDelay bounds inherited stdout pipes when a journalctl child is cancelled.
+var journalLagWaitDelay = 2 * time.Second
+
 func stopJournalChildByDefault(pid int, grace time.Duration, fallback func() error) (proc.StopResult, error) {
 	return proc.StopChild(pid, grace, fallback)
 }
@@ -603,7 +606,7 @@ func readJournalLagRange(ctx context.Context, args []string, s *journalLagState)
 	childCtx, cancelChild := context.WithCancel(ctx)
 	cmd := exec.CommandContext(childCtx, "journalctl", args...)
 	cmd.Env = journalChildEnv()
-	cmd.WaitDelay = 2 * time.Second
+	cmd.WaitDelay = journalLagWaitDelay
 	stderr := journalStderrFactory()
 	cmd.Stderr = stderr
 	stdout, e := cmd.StdoutPipe()
@@ -755,7 +758,7 @@ func (a *app) journalLagLoop(ctx context.Context, keepUpdates ...<-chan time.Dur
 		childCtx, cancelChild := context.WithCancel(ctx)
 		cmd := exec.CommandContext(childCtx, "journalctl", args...)
 		cmd.Env = journalChildEnv()
-		cmd.WaitDelay = 2 * time.Second
+		cmd.WaitDelay = journalLagWaitDelay
 		stderr := journalStderrFactory()
 		cmd.Stderr = stderr
 		stdout, err := cmd.StdoutPipe()

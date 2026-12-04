@@ -20,7 +20,7 @@ import (
 )
 
 // testCheck — срок проверки в тестах act вместо 10 с конфига; оставляет время fake systemd-run записать run1.
-const testCheck = 500 * time.Millisecond
+var testCheck = 500 * time.Millisecond
 
 // Перезапуск в режиме act целиком: первая проверка (через testCheck) получает от aguard
 // «перезапустить», cl шлёт SIGTERM и поднимает claude снова с флагами сессии (dafd514: --allowedTools тоже), именем
@@ -540,8 +540,8 @@ func TestStaleSettings(t *testing.T) {
 }
 
 // Перезапуск ради файла настроек роли целиком: у живого claude --settings нет, роль его кладёт — cl спрашивает aguard
-// с stale, по «да» поднимает --resume уже с --settings. Новый процесс расходится так же (подменный systemd-run claude
-// не запускает) — cl больше не просит, строка в журнал.
+// с stale, по «да» поднимает --resume уже с --settings. Новый процесс снова расходится так же: cl передаёт stale
+// между запусками, подавляет повторный запрос и пишет об этом один раз.
 func TestSuperviseStaleSettings(t *testing.T) {
 	w := newWorld(t)
 	d := w.dir
@@ -553,9 +553,12 @@ func TestSuperviseStaleSettings(t *testing.T) {
 		`"roles":[{"names":["x-*"],"settings":[{"dirs":["`+d+`"],"file":"`+settings+`"}]}]}`)
 	run := fakeTool(t, filepath.Join(d, "bin"), "systemd-run", "D='"+d+"'\n"+
 		`if [ -e "$D/run2" ]; then printf '%s\n' "$@" > "$D/run3"; exit 9; fi
-if [ -e "$D/run1" ]; then printf '%s\n' "$@" > "$D/run2"; exec sleep 4; fi
+if [ -e "$D/run1" ]; then
+  printf '%s\n' "$@" > "$D/run2"
+  exec sh -c 'i=0; while ! grep -q "больше не прошу" "$1/restart.log" 2>/dev/null && [ ! -e "$1/run3" ] && [ "$i" -lt 3000 ]; do sleep 0.01; i=$((i+1)); done' sh "$D"
+fi
 printf '%s\n' "$@" > "$D/run1"
-exec sleep 25`) // третий запуск — петля: cl выходит с кодом 9, тест не висит
+exec sh -c 'i=0; while [ ! -e "$1/run2" ] && [ "$i" -lt 500 ]; do sleep 0.01; i=$((i+1)); done' sh "$D"`) // третий запуск — петля: cl выходит с кодом 9, тест не висит
 	t.Cleanup(func() { signal.Reset(syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGHUP) })
 	var mu sync.Mutex
 	stalePids := map[int]string{}
@@ -591,7 +594,7 @@ exec sleep 25`) // третий запуск — петля: cl выходит �
 		t.Errorf("третий запуск — петля перезапусков; журнал:\n%s", journalText)
 	}
 	if n := strings.Count(journalText, "больше не прошу"); n != 1 {
-		t.Errorf("строка петли %d раз, want 1:\n%s", n, journalText)
+		t.Errorf("строка подавления повтора %d раз, want 1:\n%s", n, journalText)
 	}
 	if len(stalePids) != 1 || len(asked) != 2 {
 		t.Errorf("stale — только у первого процесса из двух: stale %v, спрошены %v", stalePids, asked)

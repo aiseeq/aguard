@@ -41,11 +41,35 @@ func trustFiles(t *testing.T, dir string) (frame, focus, selected, hint string) 
 const readKey = `key() { timeout --foreground "$2" dd bs=1 count="$1" 2>/dev/null | od -An -tx1 | tr -d ' \n'; }; `
 
 func runTrustScript(t *testing.T, dir, script string, args ...string) (*screen, []string) {
+	return runTrustScriptMarked(t, dir, script, "", args...)
+}
+
+func runTrustScriptMarked(t *testing.T, dir, script, markerNote string, args ...string) (*screen, []string) {
 	t.Helper()
 	typer, tty, shown := outerTerminal(t)
 	var mu sync.Mutex
 	var notes []string
-	c := openConsole(tty, tty, func(s string) { mu.Lock(); notes = append(notes, s); mu.Unlock() })
+	marker := filepath.Join(t.TempDir(), "note.marker")
+	c := openConsole(tty, tty, func(s string) {
+		mu.Lock()
+		notes = append(notes, s)
+		mu.Unlock()
+		if markerNote != "" && markerNote != "processed" && strings.Contains(s, markerNote) {
+			if err := os.WriteFile(marker, nil, 0o600); err != nil {
+				t.Errorf("mark trust note: %v", err)
+			}
+		}
+	})
+	if markerNote == "processed" {
+		c.trustProcessed = func() {
+			if err := os.WriteFile(marker, nil, 0o600); err != nil {
+				t.Errorf("mark processed trust screen: %v", err)
+			}
+		}
+	}
+	if markerNote != "" {
+		args = append(args, marker)
+	}
 	cmd := exec.Command("sh", append([]string{"-c", "stty raw -echo; " + readKey + script}, args...)...)
 	finish, err := c.start(cmd, "", false, dir)
 	if err != nil {
@@ -171,10 +195,12 @@ func TestTrustEnterIgnoresReplHistory(t *testing.T) {
 			if err := os.WriteFile(repl, []byte(body), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			shown, notes := runTrustScript(t, dir,
+			shown, notes := runTrustScriptMarked(t, dir,
 				`cat "$0" "$1"; key 32 2 >/dev/null; k=$(key 3 5); [ "$k" = 1b5b42 ] || { echo "DONE-NO-DOWN-$k"; exit 0; }; `+
 					`cat "$2"; v=$(key 1 5); [ "$v" = 0d ] || { echo "DONE-NO-ENTER-$v"; exit 0; }; `+
-					`cat "$3"; k=$(key 1 2); [ -z "$k" ] && echo DONE-OK || echo DONE-EXTRA-KEY-$k`,
+					`rm -f "$4"; cat "$3"; i=0; while [ ! -e "$4" ] && [ "$i" -lt 1000 ]; do sleep 0.01; i=$((i+1)); done; `+
+					`k=$(dd iflag=nonblock bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n'); [ -z "$k" ] && echo DONE-OK || echo DONE-EXTRA-KEY-$k`,
+				"processed",
 				frame, focus, selected, repl)
 			if !shown.has("DONE-OK") {
 				t.Fatalf("после закрытия окна cl отправил клавишу в беседу: %q", shown.text())

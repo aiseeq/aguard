@@ -762,13 +762,29 @@ func TestConfirmTrustDoesNotRetryOnUnrelatedOutput(t *testing.T) {
 	if err := os.WriteFile(noise, []byte("unrelated screen redraw\r\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	marker := filepath.Join(t.TempDir(), "trust-processed")
+	timedOut := filepath.Join(t.TempDir(), "trust-timeout")
 	_, tty, shown := outerTerminal(t)
 	var mu sync.Mutex
 	var notes []string
-	c := openConsole(tty, tty, func(s string) { mu.Lock(); notes = append(notes, s); mu.Unlock() })
+	c := openConsole(tty, tty, func(s string) {
+		mu.Lock()
+		notes = append(notes, s)
+		mu.Unlock()
+		if strings.Contains(s, "выбор не встал на «Yes»") {
+			if err := os.WriteFile(timedOut, nil, 0o600); err != nil {
+				t.Errorf("mark trust timeout: %v", err)
+			}
+		}
+	})
+	c.trustProcessed = func() {
+		if err := os.WriteFile(marker, nil, 0o600); err != nil {
+			t.Errorf("mark processed trust screen: %v", err)
+		}
+	}
 	cmd := exec.Command("sh", "-c",
-		`stty raw -echo; cat "$0"; k=$(dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \n'); [ "$k" = 1b5b42 ] || { echo BAD-FIRST-DOWN-$k; exit 0; }; cat "$1"; k=$(timeout --foreground 2 dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n'); [ -z "$k" ] && echo NO-RETRY-ON-OUTPUT || echo UNEXPECTED-RETRY-$k`,
-		"testdata/trust-dialog-2.1.316.raw", noise)
+		`stty raw -echo; cat "$0"; k=$(dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \n'); [ "$k" = 1b5b42 ] || { echo BAD-FIRST-DOWN-$k; exit 0; }; rm -f "$2"; cat "$1"; i=0; while [ ! -e "$2" ] && [ "$i" -lt 1000 ]; do sleep 0.01; i=$((i+1)); done; i=0; while [ ! -e "$3" ] && [ "$i" -lt 3000 ]; do sleep 0.01; i=$((i+1)); done; k=$(dd iflag=nonblock bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n'); [ -z "$k" ] && echo NO-RETRY-ON-OUTPUT || echo UNEXPECTED-RETRY-$k`,
+		"testdata/trust-dialog-2.1.316.raw", noise, marker, timedOut)
 	finish, err := c.start(cmd, "/home/alice", false)
 	if err != nil {
 		t.Fatal(err)

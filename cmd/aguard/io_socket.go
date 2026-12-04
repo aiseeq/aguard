@@ -14,7 +14,7 @@ import (
 // в цикл замера; series, profiles и cases — через extra горутины цикла.
 
 // ioAskTimeout — сколько соединение ждёт данные от горутины цикла: меньше срока соединения linesock.
-const ioAskTimeout = 1500 * time.Millisecond
+var ioAskTimeout = 1500 * time.Millisecond
 
 // serve — сокет до остановки службы. Путь — из конфига на старте: смена — после перезапуска службы.
 func (s *ioService) serve() {

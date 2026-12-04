@@ -12,6 +12,18 @@ import (
 	"github.com/aiseeq/aguard/internal/iowatch"
 )
 
+func TestFixedWaitDefaults(t *testing.T) {
+	if ioAskTimeout != 1500*time.Millisecond {
+		t.Errorf("ioAskTimeout = %v, want 1.5s", ioAskTimeout)
+	}
+	if journalLagWaitDelay != 2*time.Second {
+		t.Errorf("journalLagWaitDelay = %v, want 2s", journalLagWaitDelay)
+	}
+	if queueExternalKillWait != 2*time.Second {
+		t.Errorf("queueExternalKillWait = %v, want 2s", queueExternalKillWait)
+	}
+}
+
 // Мера тикета io-report-rewrite: отчёт берёт случаи из памяти службы по сокету и ничего не заставляет писать.
 
 var _ = iowatch.QueryCases
@@ -115,6 +127,9 @@ func TestIOReportSocketNoServiceAccept(t *testing.T) {
 
 // Служба есть, но занята: ошибка, а не молчаливый откат к устаревшему файлу.
 func TestIOReportSocketBusyAccept(t *testing.T) {
+	oldAskTimeout := ioAskTimeout
+	ioAskTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { ioAskTimeout = oldAskTimeout })
 	s, _, socket := ioLiveService(t, t.Context())
 	now := time.Now()
 	if err := iowatch.SaveCases(s.path, []iowatch.Case{acceptCase(now, time.Hour, 3000)}); err != nil {

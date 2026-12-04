@@ -280,11 +280,10 @@ func TestCodexArmedFakeAppServer(t *testing.T) {
 	}
 	cfg := oneAccount(dir)
 	cfg.Codex, cfg.Accounts[0].Approvals, cfg.Lead = fake, approvals, "lead"
-	// consume без ответа обрывает свой срок вызова codexReadTimeout (укорочен до 2 с), а не родитель: у
-	// родителя запасной срок 15 с — без codexReadTimeout проход упрётся в него и тест краснеет по времени
-	// (порог 6 с — тройной запас над сроком вызова).
+	// consume без ответа обрывает codexReadTimeout, а не родительский срок 15 с. Предел 2 с в 20 раз больше
+	// подменённого 100 мс срока вызова, поэтому оставляет запас планировщику и краснеет, если отмена не сработала.
 	defer func(d time.Duration) { codexReadTimeout = d }(codexReadTimeout)
-	codexReadTimeout = 2 * time.Second
+	codexReadTimeout = 100 * time.Millisecond
 	ctx := context.Background()
 	hung, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -292,7 +291,7 @@ func TestCodexArmedFakeAppServer(t *testing.T) {
 	if err := a.codexRound(hung, &cfg, false); err != nil {
 		t.Fatal(err)
 	}
-	if took := time.Since(start); took > 6*time.Second {
+	if took := time.Since(start); took > 2*time.Second {
 		t.Fatalf("consume без ответа оборван не сроком вызова: %v", took)
 	}
 	if a.codexEvery(&cfg) != cfg.Fast.D() {

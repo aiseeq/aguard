@@ -39,29 +39,49 @@ func TestSuperviseWiresUserAddDirBlock(t *testing.T) {
 				t.Fatal(err)
 			}
 			marker := filepath.Join(t.TempDir(), "input.log")
+			blocked := filepath.Join(t.TempDir(), "blocked.log")
 			systemdRun := fakeTool(t, filepath.Join(t.TempDir(), "scope-bin"), "systemd-run",
 				`while [ "$1" != "--" ]; do shift; done
 shift
 exec "$@"`)
-			claude := fakeTool(t, filepath.Join(t.TempDir(), "claude-bin"), "claude",
-				"stty raw -echo\n"+
-					"cat "+shellQuote(fixture)+"\n"+
-					`k=$(timeout --foreground 5 dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \n')
+			script := "stty raw -echo\ncat " + shellQuote(fixture) + "\n"
+			if tc.wantMarker == "NO-KEY" {
+				script += `i=0
+while [ ! -e ` + shellQuote(blocked) + ` ] && [ "$i" -lt 1000 ]; do sleep 0.01; i=$((i+1)); done
+k=$(dd iflag=nonblock bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \n')
+[ -z "$k" ] && printf 'NO-KEY\n' >> ` + shellQuote(marker) + ` || printf 'UNEXPECTED-KEY-%s\n' "$k" >> ` + shellQuote(marker) + `
+`
+			} else {
+				script += `k=$(timeout --foreground 5 dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \n')
 if [ "$k" = 1b5b42 ]; then
-  printf 'DOWN\n' >> `+shellQuote(marker)+`
-  cat `+shellQuote(selected)+`
+  printf 'DOWN\n' >> ` + shellQuote(marker) + `
+  cat ` + shellQuote(selected) + `
   v=$(timeout --foreground 5 dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
-  [ "$v" = 0d ] && printf 'ENTER\n' >> `+shellQuote(marker)+`
+  [ "$v" = 0d ] && printf 'ENTER\n' >> ` + shellQuote(marker) + `
 else
-  printf 'NO-KEY\n' >> `+shellQuote(marker)+`
-fi`)
+  printf 'NO-KEY\n' >> ` + shellQuote(marker) + `
+fi
+`
+			}
+			claude := fakeTool(t, filepath.Join(t.TempDir(), "claude-bin"), "claude", script)
 			config := filepath.Join(home, "cl-config.json")
 			journal := filepath.Join(home, "cl.log")
 			write(t, config, `{"restart":{"mode":"log","journal":"`+journal+`"}}`)
 			_, tty, _ := outerTerminal(t)
 			var noteMu sync.Mutex
 			var notes []string
-			c := openConsole(tty, tty, func(s string) { noteMu.Lock(); notes = append(notes, s); noteMu.Unlock() })
+			c := openConsole(tty, tty, func(s string) {
+				noteMu.Lock()
+				notes = append(notes, s)
+				noteMu.Unlock()
+			})
+			if tc.wantMarker == "NO-KEY" {
+				c.trustProcessed = func() {
+					if err := os.WriteFile(blocked, nil, 0o600); err != nil {
+						t.Errorf("mark processed trust screen: %v", err)
+					}
+				}
+			}
 			l := launcher{systemdRun: systemdRun, claude: claude, home: home, configFile: config, name: "trust-test",
 				dir: t.TempDir(), check: time.Hour, console: c}
 			t.Cleanup(func() { signal.Reset(syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGHUP) })

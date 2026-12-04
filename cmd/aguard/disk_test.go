@@ -36,6 +36,9 @@ func TestDiskFactsStopsWaitingForGrandchildStdoutOnCancel(t *testing.T) {
 		}
 		return
 	}
+	oldKillWait := queueExternalKillWait
+	queueExternalKillWait = 25 * time.Millisecond
+	t.Cleanup(func() { queueExternalKillWait = oldKillWait })
 	if err := proc.BecomeChildSubreaper(); err != nil {
 		t.Fatal(err)
 	}

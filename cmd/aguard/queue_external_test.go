@@ -236,6 +236,9 @@ func TestQueueExternalBadDir(t *testing.T) {
 
 // Проверка 04.11: обход идёт до писем, поэтому срок общий; зависший потомок с открытыми трубами срок не отменяет.
 func TestQueueExternalSweepBudget(t *testing.T) {
+	oldKillWait := queueExternalKillWait
+	queueExternalKillWait = 25 * time.Millisecond
+	t.Cleanup(func() { queueExternalKillWait = oldKillWait })
 	b := newQueueBench(t, "[]", "[]")
 	hung := filepath.Join(b.dir, "tk-hung")
 	if err := os.WriteFile(hung, []byte("#!/bin/sh\nsleep 8\necho '[]'\n"), 0o755); err != nil {

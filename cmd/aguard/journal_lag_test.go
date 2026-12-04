@@ -238,6 +238,9 @@ func TestJournalLagLongStallKept(t *testing.T) {
 }
 
 func TestJournalLagRestartNoLossNoDup(t *testing.T) {
+	oldWaitDelay := journalLagWaitDelay
+	journalLagWaitDelay = 25 * time.Millisecond
+	t.Cleanup(func() { journalLagWaitDelay = oldWaitDelay })
 	a, _ := testIOApp(t)
 	at := time.Now().UTC().Add(-20 * time.Second).Truncate(time.Second)
 	first := lagRow(at, 10*time.Second, "journal", "svc", "1")
@@ -279,6 +282,9 @@ func TestJournalLagRestartNoLossNoDup(t *testing.T) {
 }
 
 func TestJournalLagRestartGapMarked(t *testing.T) {
+	oldWaitDelay := journalLagWaitDelay
+	journalLagWaitDelay = 25 * time.Millisecond
+	t.Cleanup(func() { journalLagWaitDelay = oldWaitDelay })
 	a, _ := testIOApp(t)
 	at := time.Now().UTC().Add(2 * time.Second).Truncate(time.Second)
 	old := at.Add(-40 * time.Minute)
@@ -754,6 +760,9 @@ func TestJournalLagLiveBadRowsOneWarning(t *testing.T) {
 }
 
 func TestJournalLagReplayMatchesLive(t *testing.T) {
+	oldWaitDelay := journalLagWaitDelay
+	journalLagWaitDelay = 25 * time.Millisecond
+	t.Cleanup(func() { journalLagWaitDelay = oldWaitDelay })
 	a, _ := testIOApp(t)
 	at := time.Now().UTC().Add(2 * time.Second).Truncate(time.Second)
 	r1 := lagRow(at, 10*time.Second, "journal", "a", "1")
