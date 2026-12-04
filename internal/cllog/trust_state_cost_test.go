@@ -53,3 +53,20 @@ func TestTrustStateLargeChunkIsLinear(t *testing.T) {
 		t.Fatalf("остаток %d байт, ждали 0", len(s.tail))
 	}
 }
+
+// Ошибка длинной строки посреди фрагмента срезает уже разобранные строки:
+// повторный Append без Reset не добавляет их событий второй раз.
+func TestTrustStateLongLineErrorDoesNotReplayParsedLines(t *testing.T) {
+	window := "2026-10-28T10:04:35+01:00 s1: подтвердил доверие к /home/alice: Claude Code не сохраняет доверие к домашней папке\n"
+	long := "2026-10-28T10:04:36+01:00 " + strings.Repeat("x", 1024*1024+1) + "\n"
+	var s TrustState
+	if err := s.Append([]byte(window + long)); err == nil {
+		t.Fatal("строка больше 1 МБ прошла без ошибки")
+	}
+	if err := s.Append([]byte(window)); err == nil {
+		t.Fatal("длинная строка в остатке прошла без ошибки")
+	}
+	if len(s.events) != 1 {
+		t.Fatalf("событий %d, ждали 1: разобранная строка добавлена повторно", len(s.events))
+	}
+}

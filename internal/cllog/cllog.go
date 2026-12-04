@@ -209,6 +209,8 @@ func (s *TrustState) Append(data []byte) error {
 			break
 		}
 		if i > 1024*1024 {
+			// Разобранные строки срезаются: повторный Append без Reset не добавит их событий снова.
+			s.tail = s.tail[:copy(s.tail, s.tail[start:])]
 			return errors.New("журнал cl: строка превышает 1 МБ")
 		}
 		s.addLine(string(s.tail[start : start+i]))
@@ -233,9 +235,12 @@ func (s *TrustState) addLine(text string) {
 	if parseErr != nil { //nolint:fallback-return,silent-error-handling // считаем bad, но сохраняем смысл reUp/SIGTERM из текста, как в TrustEvents
 		s.bad++
 	}
-	// Имена из строки считаются один раз, а не на каждое ждущее окно.
-	up := submatchName(reUp, body)
-	restart := submatchName(reRestart, body)
+	// Имена из строки считаются один раз, а не на каждое ждущее окно, и только когда окна ждут.
+	var up, restart string
+	if len(s.pending) > 0 {
+		up = submatchName(reUp, body)
+		restart = submatchName(reRestart, body)
+	}
 	remaining := s.pending[:0]
 	for _, index := range s.pending {
 		ev := s.events[index]
