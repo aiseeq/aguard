@@ -59,7 +59,8 @@ reason = "pause-процесс rootless podman: держит namespace всех 
 # alert   — шлёт сводки в сессии Claude Code.
 mode = "observe"
 interval = "5m"
-roots = ["/tmp", "/var/tmp"]
+roots = ["/tmp"]
+var_tmp = true              # отдельный обход /var/tmp; этот путь не передаётся fanotify-трекеру (btrfs-подтом может дать EXDEV)
 var_tmp_age = "168h"       # /var/tmp: возраст самого свежего файла записи; порог размера — tmp.policy.min_entry
 var_tmp_interval = "24h"  # отдельный обход /var/tmp
 fighters = ["opencode", "opencode.exe", "codex", "claude"]   # comm бойцов между создателем и сессией

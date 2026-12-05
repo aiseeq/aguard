@@ -12,65 +12,117 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/track"
 )
 
 const varTmpRoot = "/var/tmp"
+
+type varTmpKey struct {
+	Path string `json:"path"`
+	Dev  uint64 `json:"dev"`
+	Ino  uint64 `json:"ino"`
+}
+
+type varTmpSeed = varTmpKey
+
+type varTmpRootError struct {
+	Path string
+	Err  error
+}
+
+func (e varTmpRootError) Error() string {
+	return fmt.Sprintf("stat записи %s: %v", e.Path, e.Err)
+}
+func (e varTmpRootError) Unwrap() error { return e.Err }
+
+func readVarTmpRootWith(root string, uid int, statPath func(string) (os.FileInfo, error)) ([]record.Entry, []varTmpKey, []string, []varTmpRootError, error) {
+	dirs, err := os.ReadDir(root)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("прочитать корень %s: %w", root, err)
+	}
+	entries := make([]record.Entry, 0, len(dirs))
+	keys := make([]varTmpKey, 0, len(dirs))
+	present := make([]string, 0, len(dirs))
+	var entryErrors []varTmpRootError
+	for _, dir := range dirs {
+		path := filepath.Join(root, dir.Name())
+		present = append(present, path)
+		info, err := statPath(path)
+		if err != nil {
+			entryErrors = append(entryErrors, varTmpRootError{Path: path, Err: err})
+			continue
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			entryErrors = append(entryErrors, varTmpRootError{Path: path, Err: errors.New("нет uid/inode")})
+			continue
+		}
+		if int(stat.Uid) != uid {
+			continue
+		}
+		entries = append(entries, record.NewEntry(path, info.IsDir(), int(stat.Uid), stat.Ino, info.ModTime()))
+		keys = append(keys, varTmpKey{Path: path, Dev: uint64(stat.Dev), Ino: stat.Ino})
+	}
+	return entries, keys, present, entryErrors, nil
+}
 
 // varTmpGroups selects tracked /var/tmp entries by their newest regular file
 // and excludes entries in use by a process cwd or fd. It intentionally ignores
 // memory pressure: /var/tmp is disk-backed.
 func varTmpGroups(ctx context.Context, root string, items []policy.Item, now time.Time, maxAge time.Duration, minBytes int64, uid int, procRoot string,
 	yield func(context.Context) (bool, error)) ([]policy.Group, []error, error) {
+	keys := make(map[string]varTmpKey, len(items))
+	for i := range items {
+		info, err := os.Stat(items[i].Entry.Path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				items[i].Entry.UID = uid
+				continue
+			}
+			return nil, nil, fmt.Errorf("stat записи %s: %w", items[i].Entry.Path, err)
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if ok {
+			keys[items[i].Entry.Path] = varTmpKey{Path: items[i].Entry.Path, Dev: uint64(stat.Dev), Ino: stat.Ino}
+			items[i].Entry.UID = int(stat.Uid)
+		}
+	}
+	groups, errs, _, err := varTmpGroupsWithKeys(ctx, root, items, keys, now, maxAge, minBytes, uid, procRoot, yield)
+	return groups, errs, err
+}
+
+func varTmpGroupsWithKeys(ctx context.Context, root string, items []policy.Item, keys map[string]varTmpKey, now time.Time, maxAge time.Duration, minBytes int64, uid int, procRoot string,
+	yield func(context.Context) (bool, error)) ([]policy.Group, []error, []varTmpKey, error) {
 	var candidates []policy.Item
 	entryIDs := make(map[string]map[tmpFileID]struct{})
+	var seeds []varTmpSeed
 	var entryErrors []error
 	var seen int
 	for i := range items {
-		if err := ctx.Err(); err != nil {
-			return nil, entryErrors, err
-		}
-		item := items[i]
-		if !inTmpEntry(item.Entry.Path, []string{root}) {
-			continue
-		}
-		info, err := os.Stat(item.Entry.Path)
-		if err != nil {
-			entryErrors = append(entryErrors, fmt.Errorf("stat записи %s: %w", item.Entry.Path, err))
-			continue
-		}
-		stat, ok := info.Sys().(*syscall.Stat_t)
-		if !ok {
-			entryErrors = append(entryErrors, fmt.Errorf("stat записи %s: нет uid", item.Entry.Path))
-			continue
-		}
-		if int(stat.Uid) != uid {
-			continue
-		}
-		inspection, err := inspectVarTmpEntryDetails(ctx, item.Entry.Path, now.Add(-maxAge), &seen, yield)
+		check, err := inspectVarTmpItem(ctx, root, items[i], keys[items[i].Entry.Path], now.Add(-maxAge), minBytes, uid, &seen, yield)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return nil, entryErrors, err
+				return nil, entryErrors, nil, err
 			}
-			entryErrors = append(entryErrors, fmt.Errorf("самый свежий файл %s: %w", item.Entry.Path, err))
+			entryErrors = append(entryErrors, varTmpRootError{Path: items[i].Entry.Path, Err: err})
 			continue
 		}
-		if inspection.fresh || inspection.newest.IsZero() || inspection.bytes < minBytes {
+		if check.seed != nil {
+			seeds = append(seeds, *check.seed)
+		}
+		if check.item == nil {
 			continue
 		}
-		item.Entry.Bytes = inspection.bytes
-		item.DiskBacked = true
-		item.DiskLastModified = inspection.newest
-		item.IgnoreCreatorLive = true
-		candidates = append(candidates, item)
-		entryIDs[item.Entry.Path] = inspection.ids
+		candidates = append(candidates, *check.item)
+		entryIDs[check.item.Entry.Path] = check.ids
 	}
 	if len(candidates) == 0 {
-		return nil, entryErrors, nil
+		return nil, entryErrors, seeds, nil
 	}
 	holders, unknownHolders, hardlinkHolders, err := findTmpHoldersDetailed(procRoot, candidates, root)
 	if err != nil {
-		return nil, entryErrors, err
+		return nil, entryErrors, nil, err
 	}
 	byOwner := make(map[string]*policy.Group)
 	for i := range candidates {
@@ -99,7 +151,45 @@ func varTmpGroups(ctx context.Context, root string, items []policy.Item, now tim
 		groups = append(groups, *group)
 	}
 	sort.Slice(groups, func(i, j int) bool { return groups[i].Key < groups[j].Key })
-	return groups, entryErrors, nil
+	return groups, entryErrors, seeds, nil
+}
+
+type varTmpItemCheck struct {
+	item *policy.Item
+	seed *varTmpSeed
+	ids  map[tmpFileID]struct{}
+}
+
+func inspectVarTmpItem(ctx context.Context, root string, item policy.Item, key varTmpKey, freshAfter time.Time, minBytes int64, uid int,
+	seen *int, yield func(context.Context) (bool, error)) (varTmpItemCheck, error) {
+	if err := ctx.Err(); err != nil {
+		return varTmpItemCheck{}, err
+	}
+	if !inTmpEntry(item.Entry.Path, []string{root}) {
+		return varTmpItemCheck{}, nil
+	}
+	if item.Entry.UID != uid {
+		return varTmpItemCheck{}, nil
+	}
+	if key.Path == "" {
+		return varTmpItemCheck{}, fmt.Errorf("stat записи %s: ключ не получен при чтении корня", item.Entry.Path)
+	}
+	inspection, err := inspectVarTmpEntryDetails(ctx, item.Entry.Path, freshAfter, seen, yield)
+	if err != nil {
+		return varTmpItemCheck{}, fmt.Errorf("самый свежий файл %s: %w", item.Entry.Path, err)
+	}
+	if inspection.fresh || inspection.newest.IsZero() {
+		return varTmpItemCheck{}, nil
+	}
+	seed := key
+	if inspection.bytes < minBytes {
+		return varTmpItemCheck{seed: &seed}, nil
+	}
+	item.Entry.Bytes = inspection.bytes
+	item.DiskBacked = true
+	item.DiskLastModified = inspection.newest
+	item.IgnoreCreatorLive = true
+	return varTmpItemCheck{item: &item, seed: &seed, ids: inspection.ids}, nil
 }
 
 var errVarTmpFresh = errors.New("var tmp entry is fresh")

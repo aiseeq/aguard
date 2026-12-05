@@ -2,12 +2,15 @@ package track
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"strconv"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
+
+var errFanMarkCleanup = errors.New("fanotify mark cleanup failed")
 
 // Маска событий: только прямые потомки помеченных папок (метка на inode папки,
 // не FAN_MARK_FILESYSTEM) — десятки событий в минуту вместо сотен.
@@ -36,12 +39,21 @@ func handleKey(t int32, b []byte) string { return strconv.Itoa(int(t)) + ":" + f
 
 // fanMark ставит метку на папку и возвращает ключ её file handle.
 func fanMark(fd int, dir string) (string, error) {
-	if err := unix.FanotifyMark(fd, unix.FAN_MARK_ADD, fanMask, unix.AT_FDCWD, dir); err != nil {
+	return fanMarkWith(fd, dir, unix.FanotifyMark, unix.NameToHandleAt)
+}
+
+func fanMarkWith(fd int, dir string, mark func(int, uint, uint64, int, string) error,
+	nameToHandle func(int, string, int) (unix.FileHandle, int, error)) (string, error) {
+	if err := mark(fd, unix.FAN_MARK_ADD, fanMask, unix.AT_FDCWD, dir); err != nil {
 		return "", fmt.Errorf("fanotify_mark %s: %w", dir, err)
 	}
-	h, _, err := unix.NameToHandleAt(unix.AT_FDCWD, dir, 0)
+	h, _, err := nameToHandle(unix.AT_FDCWD, dir, 0)
 	if err != nil {
-		return "", fmt.Errorf("name_to_handle_at %s: %w", dir, err)
+		handleErr := fmt.Errorf("name_to_handle_at %s: %w", dir, err)
+		if removeErr := mark(fd, unix.FAN_MARK_REMOVE, fanMask, unix.AT_FDCWD, dir); removeErr != nil {
+			return "", errors.Join(errFanMarkCleanup, handleErr, fmt.Errorf("fanotify_mark remove %s: %w", dir, removeErr))
+		}
+		return "", handleErr
 	}
 	return handleKey(h.Type(), h.Bytes()), nil
 }

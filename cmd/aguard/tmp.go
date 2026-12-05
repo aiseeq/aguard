@@ -14,7 +14,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -508,7 +507,7 @@ func (a *app) tmpRoundContext(ctx context.Context, cfg *policy.Config, dry bool)
 		return err
 	}
 	st := a.loadUserState()
-	if st.Mode != cfg.Mode { // счётчики observe не должны сразу эскалировать в alert
+	if st.Mode != cfg.Mode {
 		st = &policy.UserState{Mode: cfg.Mode}
 	}
 	prev := copyAlerts(st.Alerts)
@@ -517,43 +516,36 @@ func (a *app) tmpRoundContext(ctx context.Context, cfg *policy.Config, dry bool)
 		a.warn("tmp", "часть заданий worker не прочиталась: записи без найденного задания сгруппированы прежним способом", "err", err)
 		a.note("tmp", "worker_lookup_failed", "", "", 1, "errors")
 	}
-	tmpItems, groups, factor, varTmpScanned, err := a.tmpGroups(ctx, cfg, now, items)
+	tmpItems, groups, varGroups, factor, varTmpScanned, err := a.tmpGroupsDetailed(ctx, cfg, now, items)
 	if err != nil {
 		return err
 	}
 	a.markTmpHolders(a.procRoot(), groups)
-	sums, deferred := cfg.Plan(now, groups, live, st, factor)
-	st.Forget(items)
+	sums, deferred := planTmp(cfg, now, groups, live, st, factor, tmpItems)
 	litter := make([]report.Rec, 0, len(items))
 	for i := range items {
 		it := &items[i]
-		litter = append(litter, report.Rec{Path: it.Entry.Path, Class: it.Class, Life: now.Sub(it.Entry.Born),
-			MaxBytes: it.Entry.MaxBytes, Bytes: it.Entry.Bytes, Live: true})
+		litter = append(litter, report.Rec{Path: it.Entry.Path, Class: it.Class, Life: now.Sub(it.Entry.Born), MaxBytes: it.Entry.MaxBytes, Bytes: it.Entry.Bytes, Live: true})
 	}
+	allGroups := append(append([]policy.Group(nil), groups...), varGroups...)
 	a.log.Info(fmt.Sprintf("aguard tmp %s: %s, сводок %d (записей %d), отложено записей %d, %s",
-		cfg.Mode, policy.OverText(items, groups, factor), len(sums), policy.Count(sums), policy.Count(deferred), tmpLitterLogText(litter)))
-
+		cfg.Mode, policy.OverText(items, allGroups, factor), len(sums), policy.Count(sums), policy.Count(deferred), tmpLitterLogText(litter)))
 	if dry {
-		a.printDry(cfg, groups, sums, deferred, now)
+		a.printDry(cfg, allGroups, sums, deferred, now)
 		a.caches(cfg, tmpItems, true)
 		return nil
 	}
 	var texts []byte
-	varTmpSendFailed := false
 	for i := range sums {
 		s := &sums[i]
 		msg := cfg.Message(s, now, false)
-		total := policy.LinesBytes(s.Lines)
 		texts = fmt.Appendf(texts, "=== %s %s, записей %d\n%s\n\n", now.Format(time.RFC3339), s.Target.Key(), len(s.Lines), msg)
 		if cfg.Mode != policy.ModeAlert {
-			a.log.Info("aguard tmp observe: отправил бы", "to", s.Target.Key(), "entries", len(s.Lines), "bytes", policy.HumanBytes(total))
+			a.log.Info("aguard tmp observe: отправил бы", "to", s.Target.Key(), "entries", len(s.Lines))
 			a.note("tmp", "would_send", "", s.Target.Key(), int64(len(s.Lines)), "entries")
 			continue
 		}
 		if err := a.tmpSend(cfg, s.Target, "tmp.summary", msg); err != nil {
-			if summaryHasVarTmp(s) {
-				varTmpSendFailed = true
-			}
 			quiet := a.quietFailure("tmp", err)
 			if !quiet {
 				a.log.Warn("aguard tmp: сводка не доставлена", "to", s.Target.Key(), "err", err)
@@ -562,10 +554,26 @@ func (a *app) tmpRoundContext(ctx context.Context, cfg *policy.Config, dry bool)
 			restoreTmpAlerts(st, s.Lines, prev)
 			continue
 		}
-		a.log.Info("aguard tmp: сводка", "to", s.Target.Key(), "entries", len(s.Lines), "bytes", policy.HumanBytes(total))
+		a.log.Info("aguard tmp: сводка", "to", s.Target.Key(), "entries", len(s.Lines))
 		a.note("tmp", "sent", "", s.Target.Key(), int64(len(s.Lines)), "entries")
 	}
-	a.finishVarTmpScan(now, varTmpScanned, varTmpSendFailed)
+	varTmpSendFailed := false
+	if len(varGroups) > 0 {
+		target, ok := live.ByName(cfg.Lead)
+		if !ok {
+			varTmpSendFailed = true
+			a.log.Warn("aguard tmp: живая сессия лида для /var/tmp не найдена", "lead", cfg.Lead)
+			texts = fmt.Appendf(texts, "=== %s /var/tmp, сводка не доставлена: живая сессия лида %s не найдена\n\n", now.Format(time.RFC3339), cfg.Lead)
+		} else {
+			sum := varTmpSummary(target, varGroups, now, factor)
+			msg := cfg.Message(sum, now, false)
+			texts = fmt.Appendf(texts, "=== %s %s, записей %d\n%s\n\n", now.Format(time.RFC3339), target.Key(), len(sum.Lines), msg)
+			varTmpSendFailed = a.sendVarTmpSummary(cfg, sum, now, a.tmpSend)
+		}
+	}
+	if err := a.finishVarTmpScan(now, varTmpScanned, varTmpSendFailed, dry); err != nil {
+		a.warn("tmp", "состояние обхода /var/tmp не сохранено", "err", err)
+	}
 	if len(texts) > 0 {
 		if err := os.WriteFile(filepath.Join(a.dir("tmp"), "last-summaries.txt"), texts, 0o600); err != nil {
 			a.warn("tmp", "последние сводки", "err", err)
@@ -575,43 +583,269 @@ func (a *app) tmpRoundContext(ctx context.Context, cfg *policy.Config, dry bool)
 	return a.saveUserState(st)
 }
 
-func (a *app) tmpGroups(ctx context.Context, cfg *policy.Config, now time.Time, items []policy.Item) ([]policy.Item, []policy.Group, float64, bool, error) {
-	var tmpItems, varItems []policy.Item
-	monitorVarTmp := slices.Contains(cfg.Roots, varTmpRoot) && (a.varTmpLastScan.IsZero() || now.Sub(a.varTmpLastScan) >= cfg.VarTmpInterval.D())
-	for i := range items {
-		item := &items[i]
-		if inTmpEntry(item.Entry.Path, []string{varTmpRoot}) {
-			if monitorVarTmp {
-				varItems = append(varItems, *item)
-			}
-			continue
+func varTmpSummary(target policy.Target, groups []policy.Group, now time.Time, factor float64) *policy.Summary {
+	sum := &policy.Summary{Target: target, Factor: factor, Pressure: factor < 1}
+	for i := range groups {
+		for j := range groups[i].Items {
+			sum.Lines = append(sum.Lines, policy.Line{Item: groups[i].Items[j], Rel: policy.RelNoCreator})
 		}
-		tmpItems = append(tmpItems, *item)
+	}
+	sort.SliceStable(sum.Lines, func(i, j int) bool { return sum.Lines[i].Item.GBMin(now) > sum.Lines[j].Item.GBMin(now) })
+	return sum
+}
+
+func planTmp(cfg *policy.Config, now time.Time, groups []policy.Group, live policy.Live, st *policy.UserState, factor float64, items []policy.Item) ([]policy.Summary, []policy.Summary) {
+	st.Forget(items)
+	return cfg.Plan(now, groups, live, st, factor)
+}
+
+func (a *app) sendVarTmpSummary(cfg *policy.Config, sum *policy.Summary, now time.Time,
+	send func(*policy.Config, policy.Target, guide.Kind, string) error) bool {
+	msg := cfg.Message(sum, now, false)
+	if cfg.Mode != policy.ModeAlert {
+		a.log.Info("aguard tmp observe: отправил бы", "to", sum.Target.Key(), "entries", len(sum.Lines))
+		a.note("tmp", "would_send", "", sum.Target.Key(), int64(len(sum.Lines)), "entries")
+		return false
+	}
+	if err := send(cfg, sum.Target, "tmp.summary", msg); err != nil {
+		a.log.Warn("aguard tmp: сводка /var/tmp не доставлена", "to", sum.Target.Key(), "err", err)
+		return true
+	}
+	a.log.Info("aguard tmp: сводка /var/tmp", "to", sum.Target.Key(), "entries", len(sum.Lines))
+	a.varTmpPending.Reported = appendUniqueVarTmpKeys(a.varTmpPending.Reported,
+		varTmpSummaryKeys(sum, a.varTmpPendingKeys, cfg.Policy.MaxListed)...)
+	return false
+}
+
+func varTmpSummaryKeys(sum *policy.Summary, candidates []varTmpKey, maxListed int) []varTmpKey {
+	if maxListed < 1 {
+		return nil
+	}
+	byPath := make(map[string]varTmpKey, len(candidates))
+	for _, key := range candidates {
+		byPath[key.Path] = key
+	}
+	var reported []varTmpKey
+	for i := 0; i < len(sum.Lines) && i < maxListed; i++ {
+		if key, ok := byPath[sum.Lines[i].Item.Entry.Path]; ok {
+			reported = append(reported, key)
+		}
+	}
+	return reported
+}
+
+func (a *app) varTmpScanAllowed(cfg *policy.Config, now time.Time) bool {
+	if !cfg.VarTmp {
+		return false
+	}
+	if err := a.loadVarTmpState(); err != nil {
+		a.warn("tmp", "состояние обхода /var/tmp не прочитано", "err", err)
+		return false
+	}
+	return varTmpScanDue(cfg, a.varTmpLastScan, now)
+}
+
+func (a *app) tmpGroups(ctx context.Context, cfg *policy.Config, now time.Time, items []policy.Item) ([]policy.Item, []policy.Group, float64, bool, error) {
+	tmpItems, groups, varGroups, factor, scanned, err := a.tmpGroupsDetailed(ctx, cfg, now, items)
+	return tmpItems, append(groups, varGroups...), factor, scanned, err
+}
+
+func (a *app) tmpGroupsDetailed(ctx context.Context, cfg *policy.Config, now time.Time, items []policy.Item) ([]policy.Item, []policy.Group, []policy.Group, float64, bool, error) {
+	var tmpItems []policy.Item
+	for i := range items {
+		if !inTmpEntry(items[i].Entry.Path, []string{varTmpRoot}) {
+			tmpItems = append(tmpItems, items[i])
+		}
 	}
 	factor := a.tmpFactor(cfg)
 	groups := cfg.Over(now, tmpItems, factor)
-	if !monitorVarTmp {
-		return tmpItems, groups, factor, false, nil
+	if !a.varTmpScanAllowed(cfg, now) {
+		return tmpItems, groups, nil, factor, false, nil
 	}
+	a.varTmpPendingKeys = nil
 	procRoot := a.procRoot()
 	yielder := a.pressureYielder("tmp-var-tmp", func(err error) {
 		a.warn("tmp", "замер машины для паузы обхода /var/tmp", "err", err)
 	}, cfg.Lead, cfg.SendAuth)
-	var entryErrors []error
-	var scanErr error
-	var varGroups []policy.Group
-	varGroups, entryErrors, scanErr = varTmpGroups(ctx, varTmpRoot, varItems, now, cfg.VarTmpAge.D(), int64(cfg.Policy.MinEntry), a.uid, procRoot, yielder.Wait)
-	for _, entryErr := range entryErrors {
-		a.log.Warn("aguard tmp: запись /var/tmp неизвестна, пропущена", "err", entryErr)
+	root := a.varTmpRootDir
+	if root == "" {
+		root = varTmpRoot
 	}
-	if scanErr != nil {
-		a.warn("tmp", "записи /var/tmp не проверены", "err", scanErr)
-		if ctx.Err() != nil {
-			return nil, nil, factor, false, ctx.Err()
+	statPath := a.varTmpStat
+	if statPath == nil {
+		statPath = os.Stat
+	}
+	entries, keys, present, rootErrors, err := readVarTmpRootWith(root, a.uid, statPath)
+	if err != nil {
+		a.warn("tmp", "записи /var/tmp не проверены", "err", err)
+		return tmpItems, groups, nil, factor, false, nil
+	}
+	for _, e := range rootErrors {
+		a.log.Warn("aguard tmp: запись /var/tmp неизвестна, пропущена", "path", e.Path, "err", e.Err)
+	}
+	keyByPath := make(map[string]varTmpKey, len(keys))
+	for _, key := range keys {
+		keyByPath[key.Path] = key
+	}
+	varItems := cfg.Items(entries, a.uid)
+	varGroups, walkErrors, eligible, err := varTmpGroupsWithKeys(ctx, root, varItems, keyByPath, now, cfg.VarTmpAge.D(), int64(cfg.Policy.MinEntry), a.uid, procRoot, yielder.Wait)
+	for _, e := range walkErrors {
+		a.log.Warn("aguard tmp: запись /var/tmp неизвестна, пропущена", "err", e)
+	}
+	if err != nil {
+		a.warn("tmp", "записи /var/tmp не проверены", "err", err)
+		return tmpItems, groups, nil, factor, false, nil
+	}
+	state := pruneVarTmpState(a.varTmpState, present, keyByPath)
+	if a.varTmpStateMissing {
+		state.Seeded = appendUniqueVarTmpKeys(state.Seeded, eligible...)
+		varGroups = nil
+		if a.log != nil {
+			a.log.Info(fmt.Sprintf("aguard tmp: засев /var/tmp: %d записей", len(eligible)))
 		}
-		return tmpItems, groups, factor, false, nil
+	} else {
+		known := make(map[varTmpKey]bool, len(state.Seeded)+len(state.Reported))
+		for _, k := range state.Seeded {
+			known[k] = true
+		}
+		for _, k := range state.Reported {
+			known[k] = true
+		}
+		varGroups = filterVarTmpGroups(varGroups, known, keyByPath, now)
+		for _, g := range varGroups {
+			for i := range g.Items {
+				if k, ok := keyByPath[g.Items[i].Entry.Path]; ok {
+					a.varTmpPendingKeys = append(a.varTmpPendingKeys, k)
+				}
+			}
+		}
 	}
-	return tmpItems, append(groups, varGroups...), factor, true, nil
+	state.LastScan = now
+	a.varTmpPending = &state
+	return tmpItems, groups, varGroups, factor, true, nil
+}
+
+type varTmpPersistentState struct {
+	LastScan time.Time   `json:"last_scan"`
+	Seeded   []varTmpKey `json:"seeded,omitempty"`
+	Reported []varTmpKey `json:"reported,omitempty"`
+}
+
+func (a *app) varTmpStatePath() string { return filepath.Join(a.dir("tmp"), "var-tmp-state.json") }
+
+func (a *app) loadVarTmpState() error {
+	if a.varTmpStateLoaded {
+		return nil
+	}
+	data, err := os.ReadFile(a.varTmpStatePath())
+	if errors.Is(err, os.ErrNotExist) {
+		a.varTmpStateLoaded = true
+		a.varTmpStateMissing = true
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("прочитать состояние %s: %w", a.varTmpStatePath(), err)
+	}
+	var state varTmpPersistentState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return fmt.Errorf("разобрать состояние %s: %w", a.varTmpStatePath(), err)
+	}
+	a.varTmpState, a.varTmpLastScan, a.varTmpStateLoaded = state, state.LastScan, true
+	return nil
+}
+
+func appendUniqueVarTmpKeys(base []varTmpKey, add ...varTmpKey) []varTmpKey {
+	set := make(map[varTmpKey]bool, len(base)+len(add))
+	for _, k := range base {
+		set[k] = true
+	}
+	for _, k := range add {
+		if !set[k] {
+			base = append(base, k)
+			set[k] = true
+		}
+	}
+	sort.Slice(base, func(i, j int) bool {
+		if base[i].Path != base[j].Path {
+			return base[i].Path < base[j].Path
+		}
+		if base[i].Dev != base[j].Dev {
+			return base[i].Dev < base[j].Dev
+		}
+		return base[i].Ino < base[j].Ino
+	})
+	return base
+}
+
+func pruneVarTmpState(state varTmpPersistentState, present []string, current map[string]varTmpKey) varTmpPersistentState {
+	paths := make(map[string]bool, len(present))
+	for _, p := range present {
+		paths[p] = true
+	}
+	prune := func(keys []varTmpKey) []varTmpKey {
+		out := keys[:0]
+		for _, k := range keys {
+			if !paths[k.Path] {
+				continue
+			}
+			if now, ok := current[k.Path]; ok && now != k {
+				continue
+			}
+			out = append(out, k)
+		}
+		return out
+	}
+	state.Seeded, state.Reported = prune(state.Seeded), prune(state.Reported)
+	return state
+}
+
+func filterVarTmpGroups(groups []policy.Group, known map[varTmpKey]bool, keys map[string]varTmpKey, now time.Time) []policy.Group {
+	out := make([]policy.Group, 0, len(groups))
+	for _, group := range groups {
+		kept := group.Items[:0]
+		group.Bytes, group.GBMin = 0, 0
+		for i := range group.Items {
+			item := group.Items[i]
+			key, ok := keys[item.Entry.Path]
+			if ok && known[key] {
+				continue
+			}
+			kept = append(kept, item)
+			group.Bytes += item.Entry.Bytes
+			group.GBMin += item.GBMin(now)
+		}
+		group.Items = kept
+		if len(kept) > 0 {
+			out = append(out, group)
+		}
+	}
+	return out
+}
+
+func (a *app) finishVarTmpScan(now time.Time, scanned, undelivered, dry bool) error {
+	if !scanned || undelivered || dry || a.varTmpPending == nil {
+		return nil
+	}
+	state := *a.varTmpPending
+	data, err := json.Marshal(state)
+	if err != nil {
+		return fmt.Errorf("кодировать состояние /var/tmp: %w", err)
+	}
+	path := a.varTmpStatePath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("создать каталог состояния /var/tmp: %w", err)
+	}
+	if err := record.WriteFileAtomic(path, data, 0o600); err != nil {
+		return fmt.Errorf("записать состояние /var/tmp %s: %w", path, err)
+	}
+	a.varTmpState, a.varTmpLastScan, a.varTmpStateMissing = state, now, false
+	a.varTmpPending = nil
+	a.varTmpPendingKeys = nil
+	return nil
+}
+
+func varTmpScanDue(cfg *policy.Config, lastScan, now time.Time) bool {
+	return cfg.VarTmp && (lastScan.IsZero() || now.Sub(lastScan) >= cfg.VarTmpInterval.D())
 }
 
 func summaryHasVarTmp(sum *policy.Summary) bool {
@@ -624,12 +858,6 @@ func summaryHasVarTmp(sum *policy.Summary) bool {
 		}
 	}
 	return false
-}
-
-func (a *app) finishVarTmpScan(now time.Time, scanned, undelivered bool) {
-	if scanned && !undelivered {
-		a.varTmpLastScan = now
-	}
 }
 
 func tmpLitterLogText(recs []report.Rec) string {

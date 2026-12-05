@@ -77,6 +77,7 @@ type Config struct {
 	Mode           string   `toml:"mode"`
 	Interval       Duration `toml:"interval"`
 	Roots          []string `toml:"roots"`            // корни записей, которые ведёт трекер
+	VarTmp         bool     `toml:"var_tmp"`          // отдельный обход дискового /var/tmp
 	VarTmpAge      Duration `toml:"var_tmp_age"`      // минимальный возраст записей в дисковом /var/tmp
 	VarTmpInterval Duration `toml:"var_tmp_interval"` // интервал отдельного обхода /var/tmp
 	TrackDir       string   `toml:"track_state_dir"`  // owners.jsonl и долговременный снимок
@@ -130,6 +131,7 @@ func Default(home string) Config {
 		Mode:           ModeObserve,
 		Interval:       Duration(5 * time.Minute),
 		Roots:          []string{"/tmp"},
+		VarTmp:         true,
 		VarTmpAge:      Duration(7 * 24 * time.Hour),
 		VarTmpInterval: Duration(24 * time.Hour),
 		TrackDir:       record.TrackStateDir(home, "track"),

@@ -86,7 +86,7 @@ func (a *app) trackInstances() []track.Config {
 	}
 	for i := range insts {
 		if cfgErr == nil && insts[i].Name == "track" {
-			insts[i].Roots = append([]string(nil), cfg.Tmp.Roots...)
+			insts[i].Roots = slices.DeleteFunc(slices.Clone(cfg.Tmp.Roots), func(root string) bool { return root == "/var/tmp" })
 			insts[i].Containers = nil
 			if slices.Contains(cfg.Tmp.Roots, "/tmp") {
 				insts[i].Containers = []string{"/tmp/claude-tmp"}

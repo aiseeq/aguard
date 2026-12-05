@@ -54,6 +54,14 @@ type counters struct {
 	measurePaused                               time.Duration
 }
 
+type rootMarkWarning struct{ root, err string }
+
+// The set is bounded by configured roots and the finite error set returned by fanotify syscalls.
+var warnedRootMarks = struct {
+	sync.Mutex
+	keys map[rootMarkWarning]struct{}
+}{keys: make(map[rootMarkWarning]struct{})}
+
 const runSnapshotInterval = 5 * time.Minute
 
 var snapshots = struct {
@@ -112,8 +120,9 @@ type Tracker struct {
 	log         *slog.Logger
 	entries     map[string]*record.Entry
 	statMeta    func(string) (meta, error) // подменяется только в тестах восстановления
-	watchKey    map[string]string          // ключ handle папки -> путь
-	watched     map[string]string          // путь папки -> ключ handle
+	markFn      func(int, string) (string, error)
+	watchKey    map[string]string // ключ handle папки -> путь
+	watched     map[string]string // путь папки -> ключ handle
 	containers  map[string]bool
 	started     time.Time
 	lastFull    time.Time
@@ -224,12 +233,20 @@ func runWithTombs(ctx context.Context, cfg Config, fanFD int, fan *os.File, tomb
 	defer t.owners.close()
 	t.tombs = tombs
 	t.res = newResolver(t.tombs, lg)
-	for _, d := range append(append([]string{}, cfg.Roots...), cfg.Containers...) {
-		if err := t.mark(d); err != nil && !t.containers[d] {
-			return err
+	if err := t.markRoots(); err != nil {
+		return err
+	}
+	for _, d := range cfg.Containers {
+		if err := t.mark(d); err != nil {
+			t.log.Warn("aguard слежение: метка контейнера", "path", d, "err", err)
+			if errors.Is(err, errFanMarkCleanup) {
+				return err
+			}
 		}
 	}
-	t.restore()
+	if err := t.restore(); err != nil {
+		return err
+	}
 	return t.withFinalSnapshot(func() error { return t.loop(ctx) })
 }
 
@@ -256,12 +273,16 @@ func (t *Tracker) loop(parent context.Context) error {
 		select {
 		case evs := <-evCh:
 			for i := range evs {
-				t.handle(&evs[i])
+				if err := t.handle(&evs[i]); err != nil {
+					return err
+				}
 			}
 		case err := <-readErr:
 			return err
 		case d := <-doneCh:
-			t.finishMeasure(d)
+			if err := t.finishMeasure(d); err != nil {
+				return err
+			}
 		case <-tick.C:
 			t.startMeasure(ctx, doneCh, time.Since(t.lastFull) >= t.cfg.Full)
 		case <-hourly.C:
@@ -288,7 +309,11 @@ func (t *Tracker) stopMeasure(cancel context.CancelFunc, done <-chan measureDone
 }
 
 func (t *Tracker) mark(dir string) error {
-	key, err := fanMark(t.fd, dir)
+	mark := t.markFn
+	if mark == nil {
+		mark = fanMark
+	}
+	key, err := mark(t.fd, dir)
 	if err != nil {
 		return err
 	}
@@ -297,6 +322,37 @@ func (t *Tracker) mark(dir string) error {
 	}
 	t.watched[dir] = key
 	t.watchKey[key] = dir
+	return nil
+}
+
+// markRoots пропускает корни, которые fanotify не может пометить. Если не удалось ни одного,
+// ошибка возвращается вызывающему для обычного повтора сторожа.
+func (t *Tracker) markRoots() error {
+	var firstErr error
+	marked := 0
+	for _, root := range t.cfg.Roots {
+		if err := t.mark(root); err != nil {
+			key := rootMarkWarning{root: root, err: err.Error()}
+			warnedRootMarks.Lock()
+			_, warned := warnedRootMarks.keys[key]
+			warnedRootMarks.keys[key] = struct{}{}
+			warnedRootMarks.Unlock()
+			if !warned {
+				t.log.Warn("aguard слежение: корень пропущен", "root", root, "err", err)
+			}
+			if errors.Is(err, errFanMarkCleanup) {
+				return err // RunShared/Run closes this fanotify group; the retry creates a clean group.
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		marked++
+	}
+	if marked == 0 && firstErr != nil {
+		return firstErr
+	}
 	return nil
 }
 
@@ -350,13 +406,13 @@ func (t *Tracker) dirOf(dn *dirName) (path string, watched bool, err error) {
 	return "", false, errors.New("папка не помечена")
 }
 
-func (t *Tracker) handle(fe *fevent) {
+func (t *Tracker) handle(fe *fevent) error {
 	t.st.events++
 	if fe.ovf {
 		t.st.overflow++
 		t.log.Warn("aguard слежение: переполнение очереди fanotify, полная сверка на следующем тике")
 		t.lastFull = time.Time{}
-		return
+		return nil
 	}
 	now := time.Now()
 	ownerUsed := false
@@ -373,21 +429,22 @@ func (t *Tracker) handle(fe *fevent) {
 	}()
 	switch {
 	case fe.mask&unix.FAN_RENAME != 0:
-		t.handleRename(fe, owner, now)
+		return t.handleRename(fe, owner, now)
 	case fe.mask&(unix.FAN_CREATE|unix.FAN_DELETE) != 0:
-		t.handleCreateDelete(fe, owner, now)
+		return t.handleCreateDelete(fe, owner, now)
 	}
+	return nil
 }
 
 // handleRename — переименование: внутри помеченных папок, внутрь, наружу,
 // или запись стала контейнером.
-func (t *Tracker) handleRename(fe *fevent, owner func() *record.Owner, now time.Time) {
+func (t *Tracker) handleRename(fe *fevent, owner func() *record.Owner, now time.Time) error {
 	t.st.renames++
 	od, ow, oerr := t.dirOf(fe.old)
 	nd, nw, nerr := t.dirOf(fe.new)
 	if oerr != nil && nerr != nil {
 		t.log.Warn("aguard слежение: переименование без папок", "old", oerr, "new", nerr)
-		return
+		return nil
 	}
 	op, np := "", ""
 	if oerr == nil {
@@ -403,8 +460,7 @@ func (t *Tracker) handleRename(fe *fevent, owner func() *record.Owner, now time.
 		if ow {
 			t.remove(op, record.EvDelete, np, now) // запись стала контейнером
 		}
-		t.markLogged(np)
-		return
+		return t.markLogged(np)
 	}
 	switch {
 	case ow && nw:
@@ -414,26 +470,29 @@ func (t *Tracker) handleRename(fe *fevent, owner func() *record.Owner, now time.
 	case nw:
 		t.create(np, fe.isDir(), owner(), now)
 	}
+	return nil
 }
 
 // handleCreateDelete — создание и удаление в помеченной папке.
-func (t *Tracker) handleCreateDelete(fe *fevent, owner func() *record.Owner, now time.Time) {
+func (t *Tracker) handleCreateDelete(fe *fevent, owner func() *record.Owner, now time.Time) error {
 	d, w, err := t.dirOf(fe.dn)
 	if err != nil {
 		t.log.Warn("aguard слежение: событие без папки", "err", err)
-		return
+		return nil
 	}
 	if !w {
-		return // событие от папки, с которой метку уже сняли
+		return nil // событие от папки, с которой метку уже сняли
 	}
 	p := filepath.Join(d, fe.dn.name)
 	if t.containers[p] {
 		if fe.mask&unix.FAN_CREATE != 0 && exists(p) {
-			t.markLogged(p)
+			if err := t.markLogged(p); err != nil {
+				return err
+			}
 		} else if fe.mask&unix.FAN_DELETE != 0 {
 			t.unmarkGone(p)
 		}
-		return
+		return nil
 	}
 	if fe.mask&unix.FAN_CREATE != 0 {
 		t.st.creates++
@@ -444,14 +503,19 @@ func (t *Tracker) handleCreateDelete(fe *fevent, owner func() *record.Owner, now
 		t.st.deletes++
 		t.remove(p, record.EvDelete, "", now)
 	}
+	return nil
 }
 
 // markLogged помечает появившийся контейнер; неудача — в лог, полная сверка
 // попробует снова.
-func (t *Tracker) markLogged(dir string) {
+func (t *Tracker) markLogged(dir string) error {
 	if err := t.mark(dir); err != nil {
-		t.log.Warn("aguard слежение: метка контейнера", "err", err)
+		t.log.Warn("aguard слежение: метка контейнера", "path", dir, "err", err)
+		if errors.Is(err, errFanMarkCleanup) {
+			return err
+		}
 	}
+	return nil
 }
 
 func (t *Tracker) countOwner(o *record.Owner) {
@@ -477,7 +541,9 @@ func (t *Tracker) create(path string, dir bool, o *record.Owner, now time.Time) 
 	if old := t.entries[path]; old != nil {
 		t.close(old, record.EvGone, "", now) // пропущенное удаление
 	}
-	e := &record.Entry{Path: path, Dir: dir, UID: -1, Born: now, Owner: o}
+	entry := record.NewEntry(path, dir, -1, 0, now)
+	e := &entry
+	e.Owner = o
 	if m, err := statMeta(path); err != nil { //nolint:silent-error-handling // записи на диске уже нет: uid берём у создателя
 		if o != nil {
 			e.UID = o.Proc.UID
@@ -624,14 +690,14 @@ func runMeasure(ctx context.Context, job measureJob, yield func(context.Context)
 	return d
 }
 
-func (t *Tracker) finishMeasure(d measureDone) {
+func (t *Tracker) finishMeasure(d measureDone) error {
 	t.measuring = false
 	if d.err != nil {
 		t.log.Error("aguard слежение: замер прерван", "name", t.cfg.Name, "err", d.err)
-		return
+		return nil
 	}
 	if d.aborted {
-		return // остановка демона посреди замера: неполные размеры и листинг не применяем
+		return nil // остановка демона посреди замера: неполные размеры и листинг не применяем
 	}
 	now := time.Now()
 	t.st.measurePauses += d.pauses
@@ -655,12 +721,15 @@ func (t *Tracker) finishMeasure(d measureDone) {
 		applyUsage(e, u.bytes, u.files, now)
 	}
 	if d.job.list || d.job.full {
-		t.reconcile(d.listing, d.job.start, now)
+		if err := t.reconcile(d.listing, d.job.start, now); err != nil {
+			return err
+		}
 	}
 	if d.job.full {
 		t.lastFull = now
 	}
 	t.save(now.Sub(t.lastSave) >= t.cfg.Persist)
+	return nil
 }
 
 // applyUsage обновляет размер и интеграл «размер × время». Между замерами
@@ -682,13 +751,15 @@ func applyUsage(e *record.Entry, bytes, files int64, now time.Time) {
 
 // reconcile сверяет таблицу с содержимым папок: незнакомое — запись без
 // создателя, пропавшее без события — закрыть.
-func (t *Tracker) reconcile(listing map[string][]string, scanStart, now time.Time) {
+func (t *Tracker) reconcile(listing map[string][]string, scanStart, now time.Time) error {
 	present := map[string]bool{}
 	for dir, names := range listing {
 		for _, n := range names {
 			p := filepath.Join(dir, n)
 			present[p] = true
-			t.adopt(p, now)
+			if err := t.adopt(p, now); err != nil {
+				return err
+			}
 		}
 	}
 	for p, e := range t.entries {
@@ -699,28 +770,30 @@ func (t *Tracker) reconcile(listing map[string][]string, scanStart, now time.Tim
 			t.close(e, record.EvGone, "", now)
 		}
 	}
+	return nil
 }
 
 // adopt — запись, найденная сверкой: контейнер пометить, незнакомую завести без создателя.
-func (t *Tracker) adopt(p string, now time.Time) {
+func (t *Tracker) adopt(p string, now time.Time) error {
 	if t.containers[p] {
 		if _, ok := t.watched[p]; ok {
-			return
+			return nil
 		}
-		t.markLogged(p)
-		return
+		return t.markLogged(p)
 	}
 	if t.entries[p] != nil {
-		return
+		return nil
 	}
 	m, err := statMeta(p)
 	if err != nil { //nolint:silent-error-handling // записи на диске уже нет, хотя листинг её видел: заводить нечего
-		return
+		return nil
 	}
-	e := &record.Entry{Path: p, Dir: m.dir, Ino: m.ino, UID: m.uid, Born: m.born}
+	entry := record.NewEntry(p, m.dir, m.uid, m.ino, m.born)
+	e := &entry
 	t.entries[p] = e
 	t.dirty = true
 	t.owners.write(e.Event(now, record.EvPreexisting))
+	return nil
 }
 
 // restoreMatches использует inode без btime; с btime запись новая, только если
@@ -731,7 +804,7 @@ func restoreMatches(e record.Entry, m meta) bool {
 
 // restore поднимает таблицу из самого свежего снимка: память, /run или долговременная копия.
 // Записи, которых больше нет (или inode/btime другой), закрываются как gone.
-func (t *Tracker) restore() {
+func (t *Tracker) restore() error {
 	// Экземпляры восстанавливаются по очереди, а из снимков разбирается целиком только самый свежий: на старте
 	// демона два экземпляра разом разбирали по два снимка в десятки МБ — ступень пика памяти (rss-growth-1118).
 	restoreMu.Lock()
@@ -774,7 +847,7 @@ func (t *Tracker) restore() {
 		st = mem
 	}
 	if st == nil {
-		return
+		return nil
 	}
 	t.lastFull = st.LastFull
 	now := time.Now()
@@ -791,9 +864,15 @@ func (t *Tracker) restore() {
 		}
 		t.close(&e, record.EvGone, "", now)
 		if err == nil && m.hasBorn && (e.Ino == 0 || m.ino == e.Ino) {
-			t.adopt(e.Path, now)
+			if adoptErr := t.adopt(e.Path, now); adoptErr != nil {
+				t.log.Warn("aguard слежение: контейнер после восстановления не помечен", "path", e.Path, "err", adoptErr)
+				if errors.Is(adoptErr, errFanMarkCleanup) {
+					return adoptErr
+				}
+			}
 		}
 	}
+	return nil
 }
 
 func (t *Tracker) save(persist bool) {

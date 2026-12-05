@@ -171,6 +171,13 @@ type app struct {
 	graftExecutable            func() (orphans.GraftExecutable, error)
 	graftIdentities            []orphans.GraftIdentity
 	varTmpLastScan             time.Time // последний редкий обход /var/tmp
+	varTmpRootDir              string    // подменяется в тестах; пусто — /var/tmp
+	varTmpStateLoaded          bool
+	varTmpStateMissing         bool
+	varTmpState                varTmpPersistentState
+	varTmpPending              *varTmpPersistentState
+	varTmpPendingKeys          []varTmpKey
+	varTmpStat                 func(string) (os.FileInfo, error)
 
 	queueUnsaved       *queue.State    // прошлая запись state.json не удалась: отметки живут здесь, письма не повторяются
 	codexStep          time.Duration   // шаг codex, выбранный прошлым проходом; 0 — interval

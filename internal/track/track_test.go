@@ -45,6 +45,98 @@ func TestApplyUsageIntegral(t *testing.T) {
 	}
 }
 
+func TestMarkRootsSkipsFailedRootAndWarnsOnce(t *testing.T) {
+	var logs bytes.Buffer
+	tr := &Tracker{
+		cfg:     Config{Roots: []string{"/var/tmp", "/tmp"}},
+		log:     slog.New(slog.NewTextHandler(&logs, nil)),
+		watched: map[string]string{}, watchKey: map[string]string{},
+	}
+	var marked []string
+	tr.markFn = func(_ int, root string) (string, error) {
+		if root == "/var/tmp" {
+			return "", fmt.Errorf("fanotify_mark %s: %w", root, unix.EXDEV)
+		}
+		marked = append(marked, root)
+		return "tmp-handle", nil
+	}
+	if err := tr.markRoots(); err != nil {
+		t.Fatalf("ошибка одного корня остановила сторож: %v", err)
+	}
+	if len(marked) != 1 || marked[0] != "/tmp" || tr.watched["/tmp"] != "tmp-handle" {
+		t.Fatalf("отмеченные корни = %v, watched = %v", marked, tr.watched)
+	}
+	if got := strings.Count(logs.String(), "корень пропущен"); got != 1 {
+		t.Fatalf("WARN о пропущенном корне = %d, лог: %s", got, logs.String())
+	}
+	tr2 := &Tracker{cfg: Config{Roots: []string{"/var/tmp", "/tmp"}},
+		log: slog.New(slog.NewTextHandler(&logs, nil)), watched: map[string]string{}, watchKey: map[string]string{},
+		markFn: func(_ int, root string) (string, error) {
+			if root == "/var/tmp" {
+				return "", fmt.Errorf("fanotify_mark %s: %w", root, unix.EXDEV)
+			}
+			return "tmp-handle", nil
+		}}
+	if err := tr2.markRoots(); err != nil || strings.Count(logs.String(), "корень пропущен") != 1 {
+		t.Fatalf("повторный трекер вернул %v, WARN count=%d: %s", err, strings.Count(logs.String(), "корень пропущен"), logs.String())
+	}
+}
+
+func TestFanMarkRemovesMarkWhenHandleLookupFails(t *testing.T) {
+	var calls []uint
+	mark := func(_ int, flags uint, _ uint64, _ int, _ string) error {
+		calls = append(calls, flags)
+		return nil
+	}
+	wantErr := errors.New("handle lookup failed")
+	key, err := fanMarkWith(12, "/fake", mark, func(int, string, int) (unix.FileHandle, int, error) {
+		return unix.FileHandle{}, 0, wantErr
+	})
+	if key != "" || !errors.Is(err, wantErr) {
+		t.Fatalf("fanMarkWith = %q, %v; want lookup error", key, err)
+	}
+	if len(calls) != 2 || calls[0] != unix.FAN_MARK_ADD || calls[1] != unix.FAN_MARK_REMOVE {
+		t.Fatalf("метки = %v; ожидаются ADD затем REMOVE", calls)
+	}
+}
+
+func TestFanMarkCleanupFailureRequiresFreshGroup(t *testing.T) {
+	var calls []uint
+	removeErr := errors.New("remove denied")
+	_, err := fanMarkWith(12, "/bad-handle", func(_ int, flags uint, _ uint64, _ int, _ string) error {
+		calls = append(calls, flags)
+		if flags == unix.FAN_MARK_REMOVE {
+			return removeErr
+		}
+		return nil
+	}, func(int, string, int) (unix.FileHandle, int, error) {
+		return unix.FileHandle{}, 0, unix.EXDEV
+	})
+	if !errors.Is(err, errFanMarkCleanup) || !errors.Is(err, removeErr) || len(calls) != 2 {
+		t.Fatalf("cleanup failure = %v calls=%v; expected fatal cleanup failure", err, calls)
+	}
+	tr := &Tracker{cfg: Config{Roots: []string{"/bad-handle", "/tmp"}}, log: slog.New(slog.DiscardHandler),
+		watched: map[string]string{}, watchKey: map[string]string{},
+		markFn: func(_ int, root string) (string, error) {
+			if root == "/bad-handle" {
+				return "", err
+			}
+			return "tmp-handle", nil
+		}}
+	if err := tr.markRoots(); !errors.Is(err, errFanMarkCleanup) || tr.watched["/tmp"] != "" {
+		t.Fatalf("небезопасная группа продолжила разбор событий: err=%v watched=%v", err, tr.watched)
+	}
+}
+
+func TestMarkRootsReturnsErrorWhenAllRootsFail(t *testing.T) {
+	tr := &Tracker{cfg: Config{Roots: []string{"/var/tmp"}}, log: slog.New(slog.DiscardHandler),
+		watched: map[string]string{}, watchKey: map[string]string{},
+		markFn: func(int, string) (string, error) { return "", unix.EXDEV }}
+	if err := tr.markRoots(); !errors.Is(err, unix.EXDEV) {
+		t.Fatalf("ошибка всех корней = %v, ожидался EXDEV", err)
+	}
+}
+
 func TestParseDirName(t *testing.T) {
 	h := []byte{1, 2, 3, 4, 5, 6, 7, 8}
 	body := make([]byte, 8+8)
@@ -983,5 +1075,43 @@ func TestRestorePrefersNewerRunFileOverMemory(t *testing.T) {
 	tr.restore()
 	if tr.entries["/tmp/run-newer"] == nil || tr.entries["/tmp/memory-older"] != nil {
 		t.Fatalf("restore did not select newer /run snapshot: entries=%v", tr.entries)
+	}
+}
+
+func TestContainerMarkCleanupFailurePropagatesToFreshGroup(t *testing.T) {
+	root := t.TempDir()
+	container := filepath.Join(root, "container")
+	if err := os.Mkdir(container, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Errorf("%w: test remove failed", errFanMarkCleanup)
+	tr := &Tracker{cfg: Config{}, log: slog.New(slog.DiscardHandler), watched: map[string]string{root: "root-handle"}, watchKey: map[string]string{"root-handle": root}, containers: map[string]bool{container: true}, markFn: func(int, string) (string, error) { return "", want }}
+	fe := &fevent{mask: unix.FAN_CREATE | unix.FAN_ONDIR, pidfd: -1, dn: &dirName{key: "root-handle", name: "container"}}
+	if err := tr.handle(fe); !errors.Is(err, errFanMarkCleanup) {
+		t.Fatalf("container cleanup failure did not escape event loop: %v", err)
+	}
+
+	runDir, stateDir := t.TempDir(), t.TempDir()
+	entry := record.Entry{Path: container, Dir: true, Ino: 1, Born: time.Now().Add(-time.Hour)}
+	data, err := json.Marshal(record.State{Updated: time.Now(), Entries: []record.Entry{entry}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, record.StateFile), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	owners, err := openEventLog(filepath.Join(t.TempDir(), "owners.jsonl"), 0, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owners.close()
+	tr = &Tracker{cfg: Config{RunDir: runDir, StateDir: stateDir}, owners: owners, log: slog.New(slog.DiscardHandler), entries: map[string]*record.Entry{},
+		containers: map[string]bool{container: true}, watched: map[string]string{}, watchKey: map[string]string{},
+		statMeta: func(string) (meta, error) {
+			return meta{ino: 1, born: time.Now().Add(time.Hour), hasBorn: true, dir: true}, nil
+		},
+		markFn: func(int, string) (string, error) { return "", want }}
+	if err := tr.restore(); !errors.Is(err, errFanMarkCleanup) {
+		t.Fatalf("container cleanup failure during restore did not request a fresh group: %v", err)
 	}
 }

@@ -981,6 +981,7 @@ func TestQuietIOAlertDoneDoesNotWarnOrRecordFailure(t *testing.T) {
 
 func TestQuietTmpDoesNotWarnOrRecordSendFailure(t *testing.T) {
 	a, log := quietObservedApp(t)
+	a.varTmpRootDir = t.TempDir()
 	writeQuietState(t, a, time.Now().Add(time.Hour))
 	_ = liveLead(t, a)
 	info, err := a.reg.Get(os.Getpid())

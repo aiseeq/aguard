@@ -129,6 +129,11 @@ type Entry struct {
 	MeasuredAt time.Time `json:"measured_at,omitzero"`
 }
 
+// NewEntry is the shared constructor for tracker entries discovered from disk or events.
+func NewEntry(path string, dir bool, uid int, ino uint64, born time.Time) Entry {
+	return Entry{Path: path, Dir: dir, UID: uid, Ino: ino, Born: born}
+}
+
 // Age — возраст записи на момент now.
 func (e *Entry) Age(now time.Time) time.Duration { return now.Sub(e.Born) }
 
