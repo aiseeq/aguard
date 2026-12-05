@@ -506,27 +506,90 @@ type ioTicketJob struct {
 	why          ioroute.Why
 	cases        []ioroute.Case
 	tk, lead     string
+	sendAuth     bool
 	log          bool // mode = log: только журнал «завёл бы»
 }
 
 // ioTicketer — исполнитель тикетов: одна горутина, очередь с запасом.
 type ioTicketer struct {
-	a     *app
-	queue chan ioTicketJob
+	a          *app
+	queue      chan ioTicketJob
+	retryAfter time.Duration // тесты могут ускорить ожидание; по умолчанию — disk.TicketRetry
+}
+
+type ioTicketRetry struct {
+	job ioTicketJob
+	at  time.Time
 }
 
 func (t *ioTicketer) run(ctx context.Context) {
+	var retries []ioTicketRetry
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	delay := t.retryAfter
+	if delay <= 0 {
+		delay = disk.TicketRetry
+	}
 	for {
+		now := time.Now()
+		for i := 0; i < len(retries); {
+			if now.Before(retries[i].at) {
+				i++
+				continue
+			}
+			job := retries[i].job
+			retries = append(retries[:i], retries[i+1:]...)
+			if err := t.apply(ctx, job); err != nil {
+				t.failed(job, err)
+				retries = append(retries, ioTicketRetry{job: job, at: time.Now().Add(delay)})
+			}
+		}
+		if len(retries) == 0 {
+			timerC = nil
+		} else {
+			wait := time.Until(retries[0].at)
+			for i := 1; i < len(retries); i++ {
+				retry := &retries[i]
+				if d := time.Until(retry.at); d < wait {
+					wait = d
+				}
+			}
+			if wait < 0 {
+				wait = 0
+			}
+			if timer == nil {
+				timer = time.NewTimer(wait)
+			} else {
+				timer.Stop()
+				select {
+				case <-timer.C:
+				default:
+				}
+				timer.Reset(wait)
+			}
+			timerC = timer.C
+		}
 		select {
 		case <-ctx.Done():
 			return
+		case <-timerC:
 		case job := <-t.queue:
 			if err := t.apply(ctx, job); err != nil {
-				t.a.warn("io", "тикет о фризе", "owner", job.owner, "class", job.class, "err", err)
-				t.a.note("io", "ticket_failed", job.class, job.owner, int64(len(job.cases)), "cases")
+				t.failed(job, err)
+				retries = append(retries, ioTicketRetry{job: job, at: time.Now().Add(delay)})
 			}
 		}
 	}
+}
+
+func (t *ioTicketer) failed(job ioTicketJob, err error) {
+	t.a.warn("io", "тикет о фризе", "owner", job.owner, "class", job.class, "err", err)
+	t.a.note("io", "ticket_failed", job.class, job.owner, int64(len(job.cases)), "cases")
 }
 
 // add — в очередь; полна — потеря явно, в журнал.
@@ -540,7 +603,7 @@ func (t *ioTicketer) add(job ioTicketJob) {
 }
 
 func (t *ioTicketer) apply(ctx context.Context, job ioTicketJob) error {
-	return t.a.classTicket(ctx, classTicket{watcher: "io", owner: job.owner, lead: job.lead, tk: job.tk, log: job.log,
+	return t.a.classTicket(ctx, classTicket{watcher: "io", owner: job.owner, lead: job.lead, tk: job.tk, sendAuth: job.sendAuth, log: job.log,
 		base: "io-freeze-" + job.class, title: ioTicketTitle(job), what: job.class, count: int64(len(job.cases)), unit: "cases",
 		text: func(prev, redirect string) string { return ioTicketText(job, prev, redirect) }, note: ioTicketNote(job),
 		fresh: func(closed time.Time, _ string) (int64, func(prev, redirect string) string, string) {
@@ -723,7 +786,7 @@ func (s *ioService) act(acts []ioroute.Action) {
 		}
 		if act.Kind == ioroute.Ticket {
 			s.tickets.add(ioTicketJob{owner: act.Owner, class: act.Class, why: act.Why, cases: act.Cases,
-				tk: cfg.Tk, lead: cfg.Lead, log: cfg.Mode == iowatch.ModeLog})
+				tk: cfg.Tk, lead: cfg.Lead, sendAuth: cfg.SendAuth, log: cfg.Mode == iowatch.ModeLog})
 			continue
 		}
 		var owners []string
@@ -750,7 +813,7 @@ func (s *ioService) act(acts []ioroute.Action) {
 			for _, t := range ioroute.Tickets(act.Cases) {
 				if t.Kind == ioroute.Ticket {
 					s.tickets.add(ioTicketJob{owner: t.Owner, class: t.Class, why: act.Why, cases: t.Cases,
-						tk: cfg.Tk, lead: cfg.Lead, log: cfg.Mode == iowatch.ModeLog})
+						tk: cfg.Tk, lead: cfg.Lead, sendAuth: cfg.SendAuth, log: cfg.Mode == iowatch.ModeLog})
 				}
 			}
 		})

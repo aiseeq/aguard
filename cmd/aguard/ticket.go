@@ -22,16 +22,17 @@ import (
 // classTicket — тикет класса в папке хозяина (наблюдатели io и disk, «одна логика на действие»): заметка в открытый
 // <base>[-N] или новый со ссылкой на последний закрытый. Хозяина нет — лиду; папки хозяина нет — лиду с его именем.
 type classTicket struct {
-	watcher string // io, disk: журнал и учёт
-	owner   string // "" — тикет лиду
-	lead    string
-	tk      string
-	log     bool   // mode = log: только журнал «завёл бы»
-	base    string // slug класса: io-freeze-go, disk-stale
-	title   string
-	what    string // класс для учёта «завёл бы»
-	count   int64  // находок или случаев в тикете
-	unit    string // cases, records
+	watcher  string // io, disk: журнал и учёт
+	owner    string // "" — тикет лиду
+	lead     string
+	tk       string
+	log      bool   // mode = log: только журнал «завёл бы»
+	base     string // slug класса: io-freeze-go, disk-stale
+	title    string
+	what     string // класс для учёта «завёл бы»
+	count    int64  // находок или случаев в тикете
+	unit     string // cases, records
+	sendAuth bool
 	// text — текст нового тикета: prev — последний закрытый тикет класса, redirect — «lead (за хозяин)», когда папки
 	// хозяина нет и тикет лиду.
 	text func(prev, redirect string) string
@@ -60,7 +61,7 @@ func (a *app) classTicket(ctx context.Context, t classTicket) error {
 		a.note(t.watcher, "ticket_would", t.what, who, t.count, t.unit)
 		return nil
 	}
-	open, next, prev, prevPath, err := findClassTicket(ctx, t.tk, dir, t.base)
+	open, openPath, next, prev, prevPath, err := findClassTicket(ctx, t.tk, dir, t.base)
 	if err != nil {
 		return err
 	}
@@ -83,17 +84,46 @@ func (a *app) classTicket(ctx context.Context, t classTicket) error {
 		}
 	}
 	if open != "" {
-		if err := tkRun(ctx, t.tk, dir, nil, "note", open, t.note, "--by", "aguard"); err != nil {
-			return err
-		}
-		a.note(t.watcher, "ticket_note", open, who, t.count, t.unit)
-		return nil
+		return a.classOpenTicket(ctx, t, dir, who, redirect, open, openPath)
 	}
 	args := []string{"new", next, "--prio", "MED", "--diff", "HUNT", "--by", "aguard", "--title", t.title, "--text", "-"}
 	if err := tkRun(ctx, t.tk, dir, strings.NewReader(t.text(prev, redirect)), args...); err != nil {
 		return err
 	}
 	a.note(t.watcher, "ticket_new", next, who, t.count, t.unit)
+	return nil
+}
+
+func (a *app) classOpenTicket(ctx context.Context, t classTicket, dir, who, redirect, open, openPath string) error {
+	ticketOwner := who
+	if redirect != "" {
+		ticketOwner = t.lead
+	}
+	gitCtx, cancel := context.WithTimeout(ctx, time.Minute)
+	tracked, trackErr := ticketFileTracked(gitCtx, dir, openPath)
+	cancel()
+	if trackErr == nil && !tracked {
+		if err := tkRun(ctx, t.tk, dir, nil, "note", open, t.note, "--by", "aguard"); err != nil {
+			return err
+		}
+		a.note(t.watcher, "ticket_note", open, who, t.count, t.unit)
+		return nil
+	}
+	if trackErr != nil {
+		a.warn(t.watcher, "заметка не записана: не узнать, под git ли тикет", "path", openPath, "note", t.note, "err", trackErr)
+	} else {
+		a.log.Info("aguard "+t.watcher+": заметка не записана в тикет под git", "path", openPath, "note", t.note)
+	}
+	alive, aliveErr := a.reg.Alive()
+	if aliveErr == nil {
+		aliveErr = a.sendAlive(alive, ticketOwner, t.sendAuth, ticketNoteGuideKind(t.watcher), t.note)
+	}
+	if aliveErr != nil {
+		a.warn(t.watcher, "письмо с заметкой не отправлено", "to", ticketOwner, "note", t.note, "err", aliveErr)
+		a.note(t.watcher, "ticket_note_letter_failed", open, ticketOwner, t.count, t.unit)
+		return fmt.Errorf("письмо с заметкой в тикет %s хозяину %s: %w", open, ticketOwner, aliveErr)
+	}
+	a.note(t.watcher, "ticket_note_letter", open, ticketOwner, t.count, t.unit)
 	return nil
 }
 
@@ -107,7 +137,7 @@ var tkClosed = map[string]bool{"готово": true, "отклонён": true, "
 
 // findClassTicket — открытый тикет класса (base или base-N); иначе свободный slug и последний закрытый (ссылка в новом)
 // с путём его файла.
-func findClassTicket(ctx context.Context, tk, dir, base string) (open, next, prev, prevPath string, err error) {
+func findClassTicket(ctx context.Context, tk, dir, base string) (open, openPath, next, prev, prevPath string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, tk, "ls", "--all", "--slug", base, "--json")
@@ -115,11 +145,11 @@ func findClassTicket(ctx context.Context, tk, dir, base string) (open, next, pre
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if err != nil {
-		return "", "", "", "", fmt.Errorf("tk ls в %s: %w", dir, err)
+		return "", "", "", "", "", fmt.Errorf("tk ls в %s: %w", dir, err)
 	}
 	var rows []tkRow
 	if err := json.Unmarshal(out, &rows); err != nil {
-		return "", "", "", "", fmt.Errorf("tk ls в %s: %w", dir, err)
+		return "", "", "", "", "", fmt.Errorf("tk ls в %s: %w", dir, err)
 	}
 	maxN := 0
 	for _, r := range rows {
@@ -128,16 +158,16 @@ func findClassTicket(ctx context.Context, tk, dir, base string) (open, next, pre
 			continue
 		}
 		if !tkClosed[r.Status] {
-			return r.Slug, "", "", "", nil
+			return r.Slug, r.Path, "", "", "", nil
 		}
 		if n >= maxN {
 			maxN, prev, prevPath = n, r.Slug, r.Path
 		}
 	}
 	if prev == "" {
-		return "", base, "", "", nil
+		return "", "", base, "", "", nil
 	}
-	return "", base + "-" + strconv.Itoa(maxN+1), prev, prevPath, nil
+	return "", "", base + "-" + strconv.Itoa(maxN+1), prev, prevPath, nil
 }
 
 // ticketClosedAt — время закрытия тикета: последняя строка журнала «- ГГГГ-ММ-ДД ЧЧ:ММ готово|отклонён|перенесён —»,

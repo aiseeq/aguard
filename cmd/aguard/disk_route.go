@@ -199,7 +199,8 @@ func (a *app) logOrdinaryDiskTraces(ctx context.Context, cfg *disk.Config, ts *d
 
 func (a *app) sendDiskTicketBatch(ctx context.Context, cfg *disk.Config, b *disk.TicketBatch, logOnly bool) error {
 	err := a.classTicket(ctx, classTicket{watcher: "disk", owner: b.Owner, lead: cfg.Lead, tk: cfg.Tk,
-		log: logOnly, base: b.Class, title: b.Title(), what: b.Class, count: int64(len(b.Recs)), unit: "records",
+		sendAuth: cfg.SendAuth,
+		log:      logOnly, base: b.Class, title: b.Title(), what: b.Class, count: int64(len(b.Recs)), unit: "records",
 		text: func(prev, redirect string) string { return b.Text(a.home, prev, redirect) }, note: b.Note(a.home),
 		fresh: func(closed time.Time, body string) (int64, func(prev, redirect string) string, string) {
 			f, dropped := b.Fresh(a.home, closed, body)

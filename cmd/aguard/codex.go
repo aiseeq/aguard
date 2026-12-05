@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -35,6 +36,8 @@ type codexApprovals func(ctx context.Context, path string, resetsAt time.Time) (
 // codexNoter — строка в тикет ~/git через tk.
 type codexNoter func(ctx context.Context, tk, root, ticket, text string) error
 
+var errCodexTicketTracked = errors.New("codex ticket file is tracked by git")
+
 // appServer — `codex app-server` учётки home: без CODEX_HOME codex взял бы ~/.codex, чужой лимит и чужой кредит.
 func appServer(ctx context.Context, codex, home string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, codex, "app-server")
@@ -66,6 +69,47 @@ func consumeCodex(ctx context.Context, codex, home, key string) (string, error) 
 	return string(out), nil
 }
 
+// noteTicket — `tk note` только для файла тикета вне индекса git.
+func noteTicket(ctx context.Context, tk, root, ticket, text string) error {
+	ctx, cancel := context.WithTimeout(ctx, codexReadTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, tk, "ls", "--all", "--slug", ticket, "--json")
+	cmd.WaitDelay = queueExternalKillWait
+	cmd.Dir = root
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("tk ls %s: %w", ticket, err)
+	}
+	var rows []tkRow
+	if err := json.Unmarshal(out, &rows); err != nil {
+		return fmt.Errorf("tk ls %s: %w", ticket, err)
+	}
+	path := ""
+	for _, row := range rows {
+		if row.Slug == ticket {
+			path = row.Path
+			break
+		}
+	}
+	if path == "" {
+		return fmt.Errorf("tk ls %s: ticket path not found", ticket)
+	}
+	tracked, err := ticketFileTracked(ctx, root, path)
+	if err != nil {
+		return fmt.Errorf("git tracking check for %s: %w", ticket, err)
+	}
+	if tracked {
+		return errCodexTicketTracked
+	}
+	cmd = exec.CommandContext(ctx, tk, "note", ticket, text, "--by", "aguard")
+	cmd.WaitDelay = queueExternalKillWait
+	cmd.Dir = root
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("tk note %s: %w: %s", ticket, err, out)
+	}
+	return nil
+}
+
 // approvedCodex — «да» на окно: строка ближе codexlimit.ApprovalTolerance к resetsAt (akit/codexlimit, общий с dreamstats).
 func approvedCodex(path string, resetsAt time.Time) (string, error) {
 	ap, err := codexlimit.ReadApproved(path)
@@ -74,19 +118,6 @@ func approvedCodex(path string, resetsAt time.Time) (string, error) {
 	}
 	src, _ := ap.For(resetsAt)
 	return src, nil
-}
-
-// noteTicket — `tk note <ticket> <text> --by aguard` в папке root.
-func noteTicket(ctx context.Context, tk, root, ticket, text string) error {
-	ctx, cancel := context.WithTimeout(ctx, codexReadTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, tk, "note", ticket, text, "--by", "aguard")
-	cmd.WaitDelay = queueExternalKillWait
-	cmd.Dir = root
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("tk note %s: %w: %s", ticket, err, out)
-	}
-	return nil
 }
 
 func (a *app) codexCmd(ctx context.Context, args []string) error {
@@ -462,8 +493,13 @@ func (a *app) codexDeliver(ctx context.Context, cfg *codexwatch.Config, st *code
 		if cfg.Mode == codexwatch.ModeLog {
 			a.log.Info("aguard codex: записал бы в тикет", "ticket", cfg.Ticket, "note", d.Note)
 		} else if err := a.codexNote(ctx, cfg.Tk, cfg.TicketRoot, cfg.Ticket, d.Note); err != nil {
-			a.warn("codex", "исход не записан в тикет", "ticket", cfg.Ticket, "err", err)
-			continue
+			if errors.Is(err, errCodexTicketTracked) {
+				a.log.Info("aguard codex: заметка не записана в тикет под git", "ticket", cfg.Ticket, "note", d.Note)
+				a.note("codex", "ticket_note_tracked", cfg.Ticket, "", 1, "note")
+			} else {
+				a.warn("codex", "исход не записан в тикет", "ticket", cfg.Ticket, "err", err)
+				continue
+			}
 		}
 		d.Ticket = true
 		a.log.Info(d.Message)

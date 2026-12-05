@@ -66,6 +66,13 @@ func codexGuideKind() guide.Kind {
 	return "codex.rejected"
 }
 
+func ticketNoteGuideKind(watcher string) guide.Kind {
+	if watcher == "io" {
+		return "io.ticket_note"
+	}
+	return "disk.ticket_note"
+}
+
 func remoteGuideKind(n remotebroken.Notice) guide.Kind {
 	switch {
 	case n.Summary:

@@ -183,8 +183,8 @@ func (c *Config) TicketClass(r *Record) string {
 	return ""
 }
 
-// ticketRetry — тикет не завёлся (tk упал) — находки ждут и повтор через столько.
-const ticketRetry = time.Hour
+// TicketRetry — тикет не завёлся (tk упал) — находки ждут и повтор через столько.
+const TicketRetry = time.Hour
 
 // TicketState — tickets.json: находки, ждущие тикета, и когда класс хозяина можно снова. Свой файл, сохраняется сразу
 // после тикетов: обход бывает брошен остановкой демона, а заметка уже записана.
@@ -416,7 +416,7 @@ func (t *TicketState) Due(now time.Time) []TicketBatch {
 func (t *TicketState) Done(b *TicketBatch, now time.Time, ok bool) {
 	key := ticketKey(canonicalTicketClass(b.Class), b.Owner)
 	if !ok {
-		t.Next[key] = now.Add(ticketRetry)
+		t.Next[key] = now.Add(TicketRetry)
 		return
 	}
 	remaining := remainingRecords(t.Pending[key], b.Recs)

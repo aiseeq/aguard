@@ -688,7 +688,7 @@ func (a *app) writeQueueTicketNote(ctx context.Context, tk string, t *queue.Tick
 	}
 	ctx, cancel := context.WithTimeout(ctx, queueExternalTimeout)
 	defer cancel()
-	tracked, err := queueTicketTracked(ctx, t.Dir, t.Path)
+	tracked, err := ticketFileTracked(ctx, t.Dir, t.Path)
 	if err != nil {
 		// git не ответил (нет в PATH, подмодуль, срок): писать в trunk вслепую нельзя, а повтор каждый проход
 		// ничего не даст — строка остаётся в журнале демона.
@@ -710,8 +710,8 @@ func (a *app) writeQueueTicketNote(ctx context.Context, tk string, t *queue.Tick
 	return nil
 }
 
-// queueTicketTracked — файл тикета отслеживается git в репо проекта. Папка не репо — не отслеживается.
-func queueTicketTracked(ctx context.Context, dir, path string) (bool, error) {
+// ticketFileTracked — файл тикета отслеживается git в репо проекта. Папка не репо — не отслеживается.
+func ticketFileTracked(ctx context.Context, dir, path string) (bool, error) {
 	cmd := exec.CommandContext(ctx, "git", "-C", dir, "ls-files", "--error-unmatch", "--", path)
 	cmd.WaitDelay = queueExternalKillWait
 	output, err := cmd.CombinedOutput()
