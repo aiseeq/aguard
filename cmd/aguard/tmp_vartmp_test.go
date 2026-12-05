@@ -425,6 +425,37 @@ func TestNewestRegularFileYieldsAndStopsOnCancellation(t *testing.T) {
 	}
 }
 
+// Живой обход 05.12 21:11: Yielder.Wait без паузы отвечает (false, nil), и обход /var/tmp
+// отменял сам себя на каждой записи крупнее track.YieldEvery файлов.
+func TestNewestRegularFileContinuesWhenYieldDoesNotPause(t *testing.T) {
+	dir := t.TempDir()
+	for i := range 300 {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("file-%03d", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	newest := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(filepath.Join(dir, "file-299"), newest, newest); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 299 {
+		old := newest.Add(-time.Hour)
+		if err := os.Chtimes(filepath.Join(dir, fmt.Sprintf("file-%03d", i)), old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, paused := range []bool{false, true} {
+		calls := 0
+		got, err := newestRegularFile(context.Background(), dir, new(int), func(context.Context) (bool, error) {
+			calls++
+			return paused, nil
+		})
+		if err != nil || calls == 0 || !got.Equal(newest) {
+			t.Fatalf("paused=%v: newest %v err %v yield calls %d; want %v, nil, >0", paused, got, err, calls, newest)
+		}
+	}
+}
+
 func TestVarTmpFreshFileStopsEntryWalkEarly(t *testing.T) {
 	dir := t.TempDir()
 	fresh := filepath.Join(dir, "a-fresh")

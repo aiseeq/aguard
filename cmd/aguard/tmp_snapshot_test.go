@@ -485,6 +485,8 @@ func TestTmpRoundAndReportHonorUserTmpfiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
+	// Сводки сравниваются целиком, а возраст в них — от часов прохода: часы прохода фиксированы.
+	a.now = func() time.Time { return now }
 	paths := []string{"/tmp/from-d", "/tmp/from-D", "/tmp/from-v", "/tmp/from-q", "/tmp/from-Q",
 		"/tmp/from-link", "/tmp/%h/from-spec", "relative-path", "/var/tmp/outside", "/tmp/from-quoted", "/tmp/from-arg-quote", "/tmp/from-arg-escape", "/tmp/neighbor", "/tmp/from-d2"}
 	entries := make([]record.Entry, 0, len(paths))

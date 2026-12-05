@@ -32,11 +32,17 @@ import (
 func quietTestApp(t *testing.T) *app {
 	t.Helper()
 	home := t.TempDir()
+	if err := os.Mkdir(filepath.Join(home, "var-tmp"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	return &app{
 		home: home, stateDir: filepath.Join(home, "state"), log: slog.New(slog.NewTextHandler(io.Discard, nil)), out: io.Discard,
 		quietRuntime: &quietRuntime{afterBoot: 45 * time.Minute},
 		bootTime:     func() (time.Time, error) { return time.Now().Add(-48 * time.Hour), nil },
 		bootID:       func() (string, error) { return "test-boot", nil },
+		// Пустой корень вместо настоящего /var/tmp: проход tmp в тесте не обходит чужие записи машины
+		// (05.12 гейт: обход .pnpm-store растянул TestTmpRoundAndReportHonorUserTmpfiles до 762 с).
+		varTmpRootDir: filepath.Join(home, "var-tmp"),
 	}
 }
 

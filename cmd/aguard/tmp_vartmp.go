@@ -306,15 +306,10 @@ func (walk *varTmpWalk) yieldIfNeeded() error {
 	if *walk.seen%track.YieldEvery != 0 || walk.yield == nil {
 		return nil
 	}
-	keepGoing, err := walk.yield(walk.ctx)
-	if err != nil {
+	// yield.Yielder.Wait возвращает «была пауза», а не «продолжать»: без паузы обход идёт дальше;
+	// остановка — только отменой ctx.
+	if _, err := walk.yield(walk.ctx); err != nil {
 		return err
-	}
-	if !keepGoing {
-		if err := walk.ctx.Err(); err != nil {
-			return err
-		}
-		return context.Canceled
 	}
 	return walk.ctx.Err()
 }

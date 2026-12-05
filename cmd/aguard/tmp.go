@@ -494,7 +494,7 @@ func (a *app) tmpRound(cfg *policy.Config, dry bool) error {
 
 func (a *app) tmpRoundContext(ctx context.Context, cfg *policy.Config, dry bool) error {
 	cfg = a.tmpConfig(cfg)
-	now := time.Now()
+	now := a.currentTime()
 	snap, err := a.snapshot(cfg)
 	if err != nil {
 		return err
