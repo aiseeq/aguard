@@ -105,22 +105,20 @@ func LoadStream(path string, decodeSnapshot func(io.Reader) error, applyRecord f
 	if err == nil {
 		defer jf.Close()
 		reader := bufio.NewReaderSize(jf, 32<<10)
+		record := make([]byte, 0, 32<<10)
 		for {
-			line, readErr := reader.ReadBytes('\n')
-			if readErr != nil && !errors.Is(readErr, io.EOF) {
-				return Version{}, readErr
+			var complete bool
+			record, complete, err = readJournalRecord(reader, record)
+			if err != nil {
+				return Version{}, err
 			}
-			if errors.Is(readErr, io.EOF) && len(line) != 0 {
-				break // uncommitted tail
-			}
-			if len(line) == 0 && errors.Is(readErr, io.EOF) {
+			if !complete {
 				break
 			}
-			line = line[:len(line)-1]
-			if err := applyRecord(line); err != nil {
+			if err := applyRecord(record); err != nil {
 				return Version{}, fmt.Errorf("%w: state journal %s: %w", ErrCorrupt, jpath, err)
 			}
-			validEnd += int64(len(line) + 1)
+			validEnd += int64(len(record) + 1)
 		}
 	}
 	snapshot, err := fileStamp(path)
@@ -133,6 +131,24 @@ func LoadStream(path string, decodeSnapshot func(io.Reader) error, applyRecord f
 	}
 	version = Version{Snapshot: snapshot, Journal: journal, ValidEnd: validEnd}
 	return version, nil
+}
+
+func readJournalRecord(reader *bufio.Reader, record []byte) ([]byte, bool, error) {
+	record = record[:0]
+	for {
+		part, err := reader.ReadSlice('\n')
+		if err == nil {
+			return append(record, part[:len(part)-1]...), true, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			record = append(record, part...)
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			return record, false, nil // uncommitted tail
+		}
+		return nil, false, err
+	}
 }
 
 func decodeSnapshotFile(path string, decode func(io.Reader) error) error {

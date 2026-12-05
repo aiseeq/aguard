@@ -19,10 +19,12 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/aiseeq/aguard/internal/jsonstream"
@@ -68,10 +70,11 @@ var (
 )
 
 const (
-	fileCapacityEstimateBytes = 160
-	fingerprintPrime          = uint64(1099511628211)
-	avalancheFirstShift       = 33
-	avalancheSecondShift      = 29
+	fileCapacityEstimateBytes   = 160
+	workerCapacityEstimateBytes = 400
+	fingerprintPrime            = uint64(1099511628211)
+	avalancheFirstShift         = 33
+	avalancheSecondShift        = 29
 )
 
 func listProjectSources(projects string, skip func(string, int64) bool) ([]Source, error) {
@@ -260,6 +263,161 @@ type fileJSON struct {
 	PendingError string           `json:"pending_error,omitempty"`
 }
 
+// deferredFileJSON validates persisted field types without decoding Pending,
+// which may contain a large recognizer that a later journal record replaces.
+type deferredFileJSON struct {
+	Offset       int64            `json:"offset"`
+	Seen         validatedSeen    `json:"seen"`
+	Pending      validatedPending `json:"pending"`
+	Line         int              `json:"line,omitempty"`
+	PendingAt    int64            `json:"pending_at,omitempty"`
+	OpenAt       validatedOpenAt  `json:"open_at"`
+	Cwd          string           `json:"cwd,omitempty"`
+	PendingBad   bool             `json:"pending_bad,omitempty"`
+	PendingError string           `json:"pending_error,omitempty"`
+}
+
+type validatedSeen struct{}
+
+func (*validatedSeen) UnmarshalJSON(data []byte) error {
+	return validateInt64Object(data, false)
+}
+
+type validatedOpenAt struct{}
+
+func (*validatedOpenAt) UnmarshalJSON(data []byte) error {
+	return validateInt64Object(data, true)
+}
+
+type validatedPending struct{}
+
+func (*validatedPending) UnmarshalJSON([]byte) error { return nil }
+
+// validateInt64Object checks persisted map values without allocating a Go map.
+// The enclosing journal record has already passed json.Valid.
+func validateInt64Object(data []byte, integerKeys bool) error {
+	start := skipJSONSpace(data, 0)
+	if bytes.HasPrefix(data[start:], []byte("null")) && skipJSONSpace(data, start+4) == len(data) {
+		return nil
+	}
+	if start >= len(data) || data[start] != '{' {
+		return fmt.Errorf("expected object")
+	}
+	for pos := skipJSONSpace(data, start+1); pos < len(data) && data[pos] != '}'; {
+		keyEnd := jsonStringEnd(data, pos)
+		if keyEnd < 0 {
+			return fmt.Errorf("invalid object key")
+		}
+		if integerKeys {
+			key := data[pos+1 : keyEnd-1]
+			if !validIntKey(key) {
+				return fmt.Errorf("invalid integer key %q", key)
+			}
+		}
+		pos = skipJSONSpace(data, keyEnd)
+		pos = skipJSONSpace(data, pos+1) // colon
+		valueEnd := jsonValueEnd(data, pos)
+		if valueEnd < 0 {
+			return fmt.Errorf("invalid integer value")
+		}
+		if !validInt64JSON(data[pos:valueEnd]) {
+			return fmt.Errorf("invalid integer value")
+		}
+		pos = skipJSONSpace(data, valueEnd)
+		if data[pos] == ',' {
+			pos = skipJSONSpace(data, pos+1)
+		} else {
+			break
+		}
+	}
+	return nil
+}
+
+func validInt64JSON(raw []byte) bool {
+	start := skipJSONSpace(raw, 0)
+	end := len(raw)
+	for end > start && (raw[end-1] == ' ' || raw[end-1] == '\n' || raw[end-1] == '\r' || raw[end-1] == '\t') {
+		end--
+	}
+	if bytes.Equal(raw[start:end], []byte("null")) {
+		return true
+	}
+	if start == end {
+		return false
+	}
+	negative := raw[start] == '-'
+	if negative {
+		start++
+		if start == end {
+			return false
+		}
+	}
+	limit := uint64(^uint64(0) >> 1)
+	if negative {
+		limit++
+	}
+	var value uint64
+	for ; start < end; start++ {
+		b := raw[start]
+		if b < '0' || b > '9' {
+			return false
+		}
+		digit := uint64(b - '0')
+		if value > (limit-digit)/10 {
+			return false
+		}
+		value = value*10 + digit
+	}
+	return true
+}
+
+func validIntKey(key []byte) bool {
+	if len(key) == 0 {
+		return false
+	}
+	index := 0
+	negative := false
+	if key[0] == '-' || key[0] == '+' {
+		negative = key[0] == '-'
+		index++
+	}
+	if index == len(key) {
+		return false
+	}
+	limit := uint64(^uint(0) >> 1)
+	if negative {
+		limit++
+	}
+	var value uint64
+	for ; index < len(key); index++ {
+		b := key[index]
+		if b < '0' || b > '9' {
+			if b == '\\' {
+				var decoded string
+				if err := json.Unmarshal(append(append([]byte{'"'}, key...), '"'), &decoded); err != nil {
+					return false
+				}
+				_, err := strconv.Atoi(decoded)
+				return err == nil
+			}
+			return false
+		}
+		digit := uint64(b - '0')
+		if value > (limit-digit)/10 {
+			return false
+		}
+		value = value*10 + digit
+	}
+	return true
+}
+
+func skipJSONSpace(data []byte, pos int) int {
+	for pos < len(data) && (data[pos] == ' ' || data[pos] == '\n' || data[pos] == '\r' || data[pos] == '\t') {
+		pos++
+	}
+	return pos
+}
+
 // pendingJSON decodes a recognizer snapshot while the Decoder still owns the
 // input bytes. Keeping RawMessage here would copy every pending value first.
 type pendingJSON struct {
@@ -270,20 +428,22 @@ type pendingJSON struct {
 
 func (p *pendingJSON) UnmarshalJSON(data []byte) error {
 	*p = pendingJSON{present: true}
+	p.recognizer, p.badError = decodePending(data)
+	return nil
+}
+
+func decodePending(data []byte) (*waits.Recognizer, string) {
 	if bytes.Equal(data, []byte("null")) {
-		return nil
+		return nil, ""
 	}
 	r := waits.New()
 	if err := json.Unmarshal(data, r); err != nil {
-		p.badError = err.Error()
-		return nil
+		return nil, err.Error()
 	}
-	if len(r.OpenStates()) == 0 {
-		p.badError = "снимок не содержит открытых ожиданий"
-		return nil
+	if _, ok := r.Open(); !ok {
+		return nil, "снимок не содержит открытых ожиданий"
 	}
-	p.recognizer = r
-	return nil
+	return r, ""
 }
 
 // UnmarshalJSON keeps malformed historical pending snapshots recoverable while
@@ -312,7 +472,10 @@ func decodeFile(dec *json.Decoder, raw **fileJSON) (*File, error) {
 	if *raw == nil {
 		return nil, nil
 	}
-	r := *raw
+	return fileFromJSON(*raw), nil
+}
+
+func fileFromJSON(r *fileJSON) *File {
 	f := &File{Offset: r.Offset, Seen: r.Seen, Line: r.Line, PendingAt: r.PendingAt, OpenAt: r.OpenAt, Cwd: r.Cwd, PendingBad: r.PendingBad, PendingError: r.PendingError}
 	if r.Pending.present && r.Pending.badError != "" {
 		f.PendingBad = true
@@ -320,7 +483,7 @@ func decodeFile(dec *json.Decoder, raw **fileJSON) (*File, error) {
 	} else {
 		f.Pending = r.Pending.recognizer
 	}
-	return f, nil
+	return f
 }
 
 func streamObject(dec *json.Decoder, each func(string) error) error {
@@ -386,7 +549,7 @@ func decodeStateSnapshot(reader io.Reader, st *State) error {
 				return nil
 			})
 		case strings.EqualFold(key, "workers"):
-			return decodeWorkers(dec, &st.Workers)
+			return decodeWorkers(dec, &st.Workers, 0)
 		default:
 			var discard json.RawMessage
 			return dec.Decode(&discard)
@@ -408,15 +571,12 @@ func decodeStateSnapshot(reader io.Reader, st *State) error {
 	return nil
 }
 
-func decodeWorkers(dec *json.Decoder, workers *workerCache) error {
+func decodeWorkers(dec *json.Decoder, workers *workerCache, taskCapacity int) error {
 	return streamObject(dec, func(key string) error {
 		switch {
 		case strings.EqualFold(key, "root_mod"):
 			return dec.Decode(&workers.RootMod)
 		case strings.EqualFold(key, "tasks"):
-			if workers.Tasks == nil {
-				workers.Tasks = make(map[string]*workerTask)
-			}
 			if t, err := dec.Token(); err != nil {
 				return err
 			} else if t == nil {
@@ -424,6 +584,8 @@ func decodeWorkers(dec *json.Decoder, workers *workerCache) error {
 				return nil
 			} else if d, ok := t.(json.Delim); !ok || d != '{' {
 				return fmt.Errorf("expected worker tasks object")
+			} else if workers.Tasks == nil {
+				workers.Tasks = make(map[string]*workerTask, taskCapacity)
 			}
 			return streamObjectMembers(dec, func(k string) error {
 				var task *workerTask
@@ -442,7 +604,22 @@ func decodeWorkers(dec *json.Decoder, workers *workerCache) error {
 
 func decodeWorkerSnapshot(r io.Reader, workers *workerCache) error {
 	dec := json.NewDecoder(bufio.NewReaderSize(r, 64<<10))
-	if err := decodeWorkers(dec, workers); err != nil {
+	if err := decodeWorkers(dec, workers, 0); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("multiple JSON values")
+		}
+		return err
+	}
+	return nil
+}
+
+func decodeWorkerSnapshotWithCapacity(r io.Reader, workers *workerCache, taskCapacity int) error {
+	dec := json.NewDecoder(bufio.NewReaderSize(r, 64<<10))
+	if err := decodeWorkers(dec, workers, taskCapacity); err != nil {
 		return err
 	}
 	var trailing any
@@ -482,6 +659,195 @@ func applyAgentJournal(record []byte, st *State, workers *workerCache) error {
 		return err
 	}
 	return applyAgentMerges(p.Merge, st, workers)
+}
+
+// deferredFileRecord holds the latest journal value for one file.
+type deferredFileRecord struct {
+	raw    json.RawMessage
+	active bool
+}
+
+// deferRepeatedFileSets keeps only the last full replacement for each file in
+// consecutive file-only journal records. Superseded pending recognizers are
+// validated as JSON but do not need to be decoded into their large object trees.
+func deferRepeatedFileSets(st *State) (func([]byte) error, func() error) {
+	var pending map[string]deferredFileRecord
+	var activeKeys []string
+	flush := func() error {
+		if len(activeKeys) == 0 {
+			return nil
+		}
+		if st.Files == nil {
+			st.Files = make(map[string]*File, len(activeKeys))
+		}
+		for _, key := range activeKeys {
+			file, err := decodeFileBytes(pending[key].raw)
+			if err != nil {
+				return fmt.Errorf("merge files: %w", err)
+			}
+			st.Files[key] = file
+		}
+		for _, key := range activeKeys {
+			entry := pending[key]
+			entry.active = false
+			pending[key] = entry
+		}
+		activeKeys = activeKeys[:0]
+		return nil
+	}
+	apply := func(record []byte) error {
+		deferred, err := deferFileSetRecord(record, &pending, &activeKeys)
+		if err != nil {
+			return fmt.Errorf("parse file-only journal patch: %w", err)
+		}
+		if deferred {
+			return nil
+		}
+		var patch statefile.Patch
+		if err := json.Unmarshal(record, &patch); err != nil {
+			return fmt.Errorf("decode agent journal patch: %w", err)
+		}
+		files, ok := patch.Merge["files"]
+		if ok && len(patch.Set) == 0 && len(patch.Delete) == 0 && len(patch.Merge) == 1 && len(files.Delete) == 0 && len(files.Merge) == 0 {
+			for key, raw := range files.Set {
+				if pending == nil {
+					pending = make(map[string]deferredFileRecord, len(files.Set))
+				}
+				entry := pending[key]
+				if !entry.active {
+					activeKeys = append(activeKeys, key)
+					entry.active = true
+				}
+				entry.raw = append(entry.raw[:0], raw...)
+				pending[key] = entry
+			}
+			return nil
+		}
+		if err := flush(); err != nil {
+			return err
+		}
+		return applyAgentJournal(record, st, &st.Workers)
+	}
+	return apply, flush
+}
+
+// deferFileSetRecord recognizes the canonical file-only journal patch and
+// retains bytes only for the newest value of each file. json.Valid preserves
+// the journal's syntax validation; values are decoded when the set is flushed.
+func deferFileSetRecord(record []byte, pending *map[string]deferredFileRecord, activeKeys *[]string) (bool, error) {
+	const prefix = `{"merge":{"files":{"delete":[],"set":{`
+	const suffix = `}}}}`
+	if !bytes.HasPrefix(record, []byte(prefix)) || !bytes.HasSuffix(record, []byte(suffix)) || !json.Valid(record) {
+		return false, nil
+	}
+	start := len(prefix)
+	end := len(record) - len(suffix)
+	if start == end {
+		return true, nil
+	}
+	for start < end {
+		if record[start] != '"' {
+			return false, nil
+		}
+		keyEnd := jsonStringEnd(record, start)
+		if keyEnd < 0 || keyEnd >= end || record[keyEnd] != ':' {
+			return false, nil
+		}
+		key, err := decodeJournalKey(record[start:keyEnd])
+		if err != nil {
+			return false, fmt.Errorf("decode file key: %w", err)
+		}
+		valueStart := keyEnd + 1
+		valueEnd := jsonValueEnd(record, valueStart)
+		if valueEnd < 0 || valueEnd > end {
+			return false, nil
+		}
+		if err := validateDeferredFile(record[valueStart:valueEnd]); err != nil {
+			return false, fmt.Errorf("decode file %q: %w", key, err)
+		}
+		if *pending == nil {
+			*pending = make(map[string]deferredFileRecord)
+		}
+		entry := (*pending)[key]
+		if !entry.active {
+			*activeKeys = append(*activeKeys, key)
+		}
+		entry.raw = append(entry.raw[:0], record[valueStart:valueEnd]...)
+		entry.active = true
+		(*pending)[key] = entry
+		start = valueEnd
+		if start < end {
+			if record[start] != ',' {
+				return false, nil
+			}
+			start++
+		}
+	}
+	return true, nil
+}
+
+func validateDeferredFile(data []byte) error {
+	var file *deferredFileJSON
+	return json.Unmarshal(data, &file)
+}
+
+func decodeJournalKey(raw []byte) (string, error) {
+	quoted := raw[1 : len(raw)-1]
+	if !bytes.Contains(quoted, []byte{'\\'}) && utf8.Valid(quoted) {
+		return string(quoted), nil
+	}
+	var key string
+	if err := json.Unmarshal(raw, &key); err != nil {
+		return "", fmt.Errorf("decode escaped file key: %w", err)
+	}
+	return key, nil
+}
+
+func jsonStringEnd(data []byte, start int) int {
+	for i := start + 1; i < len(data); i++ {
+		switch data[i] {
+		case '"':
+			return i + 1
+		case '\\':
+			i++
+		}
+	}
+	return -1
+}
+
+func jsonValueEnd(data []byte, start int) int {
+	if start >= len(data) {
+		return -1
+	}
+	if data[start] == '"' {
+		return jsonStringEnd(data, start)
+	}
+	if data[start] == '{' || data[start] == '[' {
+		depth := 1
+		for i := start + 1; i < len(data); i++ {
+			switch data[i] {
+			case '"':
+				i = jsonStringEnd(data, i) - 1
+				if i < 0 {
+					return -1
+				}
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1
+				}
+			}
+		}
+		return -1
+	}
+	for i := start; i < len(data); i++ {
+		if data[i] == ',' || data[i] == '}' {
+			return i
+		}
+	}
+	return len(data)
 }
 
 func applyAgentDeletes(keys []string, st *State, workers *workerCache) {
@@ -686,15 +1052,14 @@ type State struct {
 	savedNilFiles      map[string]struct{} `json:"-"`
 	savedStarted       bool                `json:"-"`
 	savedVersion       statefile.Version   `json:"-"`
-	savedWorkers       map[string][32]byte `json:"-"`
-	savedWorkerKeys    []string            `json:"-"`
+	savedWorkerKeys    []savedFileKey      `json:"-"`
 	savedWorkerVersion statefile.Version   `json:"-"`
 	savedRootMod       int64               `json:"-"`
 }
 
 type savedFileKey struct {
 	key  string
-	hash [sha256.Size]byte
+	hash uint64
 }
 
 // LoadState — состояние из файла; нет файла — пустое (первый проход).
@@ -713,14 +1078,29 @@ func LoadState(path string) (*State, error) {
 		}
 	}
 	st := &State{Files: make(map[string]*File, fileCapacity)}
-	version, err := statefile.LoadStream(path, func(r io.Reader) error { return decodeStateSnapshot(r, st) }, func(record []byte) error { return applyAgentJournal(record, st, &st.Workers) })
+	applyJournal, flushJournalFiles := deferRepeatedFileSets(st)
+	version, err := statefile.LoadStream(path, func(r io.Reader) error { return decodeStateSnapshot(r, st) }, applyJournal)
 	if err != nil {
+		return nil, fmt.Errorf("смещения ожиданий %s: %w", path, err)
+	}
+	if err := flushJournalFiles(); err != nil {
 		return nil, fmt.Errorf("смещения ожиданий %s: %w", path, err)
 	}
 	if st.Files == nil {
 		st.Files = map[string]*File{}
 	}
-	workerVersion, err := statefile.LoadStream(workerCachePath(path), func(r io.Reader) error { return decodeWorkerSnapshot(r, &st.Workers) }, func(record []byte) error { return applyAgentJournal(record, &State{}, &st.Workers) })
+	workerPath := workerCachePath(path)
+	workerCapacity := 0
+	info, statErr = os.Stat(workerPath)
+	if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+		return nil, fmt.Errorf("кеш транскриптов worker: %w", statErr)
+	}
+	if statErr == nil && info.Size() > 0 {
+		if estimated := info.Size() / workerCapacityEstimateBytes; estimated <= 100_000 {
+			workerCapacity = int(estimated)
+		}
+	}
+	workerVersion, err := statefile.LoadStream(workerPath, func(r io.Reader) error { return decodeWorkerSnapshotWithCapacity(r, &st.Workers, workerCapacity) }, func(record []byte) error { return applyAgentJournal(record, &State{}, &st.Workers) })
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("кеш транскриптов worker: %w", err)
 	}
@@ -731,7 +1111,7 @@ func LoadState(path string) (*State, error) {
 		st.hasSavedFiles = true
 		st.savedVersion = version
 	}
-	st.savedWorkers, st.savedWorkerKeys, st.savedRootMod, err = rememberWorkerHashes(&st.Workers)
+	st.savedWorkerKeys, st.savedRootMod, err = rememberWorkerHashes(&st.Workers)
 	if err != nil {
 		return nil, fmt.Errorf("отпечаток кеша worker: %w", err)
 	}
@@ -794,7 +1174,7 @@ func (st *State) changedFiles() (map[string]json.RawMessage, []string, error) {
 		if err != nil {
 			return nil, nil, fmt.Errorf("отпечаток смещения %q: %w", key, err)
 		}
-		if saved, ok := savedFileHash(st.savedFileKeys, key); ok && saved == hash {
+		if saved, ok := savedFileHash(st.savedFileKeys, key); ok && saved == hashPrefix(hash) {
 			continue
 		}
 		encoded, err := json.Marshal(file)
@@ -892,26 +1272,24 @@ func writeStateSnapshot(dst io.Writer, st *State) error {
 	return nil
 }
 
-func rememberWorkerHashes(workers *workerCache) (map[string][32]byte, []string, int64, error) {
-	hashes := make(map[string][32]byte, len(workers.Tasks))
-	keys := make([]string, 0, len(workers.Tasks))
+func rememberWorkerHashes(workers *workerCache) ([]savedFileKey, int64, error) {
+	keys := make([]savedFileKey, 0, len(workers.Tasks))
 	hasher := sha256.New()
 	var sumBuf [sha256.Size]byte
 	for key, task := range workers.Tasks {
 		hash, err := hashWorkerTask(hasher, task, &sumBuf)
 		if err != nil {
-			return nil, nil, 0, fmt.Errorf("worker task %q: %w", key, err)
+			return nil, 0, fmt.Errorf("worker task %q: %w", key, err)
 		}
-		hashes[key] = hash
-		keys = append(keys, key)
+		keys = append(keys, savedFileKey{key: key, hash: hashPrefix(hash)})
 	}
-	slices.Sort(keys)
-	return hashes, keys, workers.RootMod, nil
+	slices.SortFunc(keys, func(a, b savedFileKey) int { return strings.Compare(a.key, b.key) })
+	return keys, workers.RootMod, nil
 }
 
 func (st *State) saveWorkerPatch(path string) error {
 	sets := make(map[string]json.RawMessage)
-	changedHashes := make(map[string][32]byte)
+	changedHashes := make(map[string]uint64)
 	hasher := sha256.New()
 	var sumBuf [sha256.Size]byte
 	for key, task := range st.Workers.Tasks {
@@ -919,7 +1297,9 @@ func (st *State) saveWorkerPatch(path string) error {
 		if err != nil {
 			return fmt.Errorf("hash worker task %q: %w", key, err)
 		}
-		if old, ok := st.savedWorkers[key]; ok && old == hash {
+		i := sort.Search(len(st.savedWorkerKeys), func(i int) bool { return st.savedWorkerKeys[i].key >= key })
+		prefix := hashPrefix(hash)
+		if i < len(st.savedWorkerKeys) && st.savedWorkerKeys[i].key == key && st.savedWorkerKeys[i].hash == prefix {
 			continue
 		}
 		encoded, err := json.Marshal(task)
@@ -927,12 +1307,12 @@ func (st *State) saveWorkerPatch(path string) error {
 			return fmt.Errorf("encode worker task %q: %w", key, err)
 		}
 		sets[key] = encoded
-		changedHashes[key] = hash
+		changedHashes[key] = prefix
 	}
 	deletes := make([]string, 0)
-	for _, key := range st.savedWorkerKeys {
-		if _, ok := st.Workers.Tasks[key]; !ok {
-			deletes = append(deletes, key)
+	for _, saved := range st.savedWorkerKeys {
+		if _, ok := st.Workers.Tasks[saved.key]; !ok {
+			deletes = append(deletes, saved.key)
 		}
 	}
 	if done, err := st.saveWorkerIfUnchanged(path, sets, deletes, changedHashes); err != nil {
@@ -978,7 +1358,7 @@ func (st *State) saveWorkerPatch(path string) error {
 	return nil
 }
 
-func (st *State) saveWorkerIfUnchanged(path string, sets map[string]json.RawMessage, deletes []string, changedHashes map[string][32]byte) (bool, error) {
+func (st *State) saveWorkerIfUnchanged(path string, sets map[string]json.RawMessage, deletes []string, changedHashes map[string]uint64) (bool, error) {
 	if len(sets) != 0 || len(deletes) != 0 || st.savedRootMod != st.Workers.RootMod {
 		return false, nil
 	}
@@ -998,35 +1378,28 @@ func (st *State) saveWorkerIfUnchanged(path string, sets map[string]json.RawMess
 	return true, nil
 }
 
-func (st *State) rememberChangedWorkerHashes(changed map[string][32]byte, deleted []string) {
-	if st.savedWorkers == nil {
-		st.savedWorkers = make(map[string][32]byte, len(changed))
-	}
-	for _, key := range deleted {
-		delete(st.savedWorkers, key)
-	}
+func (st *State) rememberChangedWorkerHashes(changed map[string]uint64, deleted []string) {
 	if len(deleted) != 0 {
 		kept := st.savedWorkerKeys[:0]
-		for _, key := range st.savedWorkerKeys {
-			if _, removed := st.Workers.Tasks[key]; !removed {
-				kept = append(kept, key)
+		for _, saved := range st.savedWorkerKeys {
+			if _, removed := st.Workers.Tasks[saved.key]; !removed {
+				kept = append(kept, saved)
 			}
 		}
 		st.savedWorkerKeys = kept
 	}
 	for key, hash := range changed {
-		if _, existed := st.savedWorkers[key]; !existed {
-			st.savedWorkerKeys = append(st.savedWorkerKeys, key)
+		i := sort.Search(len(st.savedWorkerKeys), func(i int) bool { return st.savedWorkerKeys[i].key >= key })
+		if i < len(st.savedWorkerKeys) && st.savedWorkerKeys[i].key == key {
+			st.savedWorkerKeys[i].hash = hash
+		} else {
+			st.savedWorkerKeys = slices.Insert(st.savedWorkerKeys, i, savedFileKey{key: key, hash: hash})
 		}
-		st.savedWorkers[key] = hash
-	}
-	if len(changed) != 0 {
-		slices.Sort(st.savedWorkerKeys)
 	}
 	st.savedRootMod = st.Workers.RootMod
 }
 
-func hashWorkerTask(h hash.Hash, task *workerTask, sumBuf *[sha256.Size]byte) ([32]byte, error) {
+func hashWorkerTask(h hash.Hash, task *workerTask, sumBuf *[sha256.Size]byte) ([sha256.Size]byte, error) {
 	if task == nil {
 		return sha256.Sum256([]byte{0}), nil
 	}
@@ -1057,7 +1430,7 @@ func hashWorkerTask(h hash.Hash, task *workerTask, sumBuf *[sha256.Size]byte) ([
 			value = task.PruneCheckAt
 		}
 		if year := value.Year(); year < 0 || year > 9999 {
-			return [32]byte{}, fmt.Errorf("worker timestamp year %d outside JSON range", year)
+			return [sha256.Size]byte{}, fmt.Errorf("worker timestamp year %d outside JSON range", year)
 		}
 		// The JSON representation is RFC3339Nano; hashing its instant and
 		// nanosecond and offset avoids allocating a formatted string for every
@@ -1078,8 +1451,10 @@ func hashWorkerTask(h hash.Hash, task *workerTask, sumBuf *[sha256.Size]byte) ([
 		w.writeInt(source.Size)
 		w.writeInt(source.Mtime)
 	}
-	h.Sum(sumBuf[:0])
-	return *sumBuf, nil
+	full := h.Sum(sumBuf[:0])
+	var sum [sha256.Size]byte
+	copy(sum[:], full)
+	return sum, nil
 }
 
 func writeWorkerCache(w io.Writer, workers *workerCache) error {
@@ -1135,7 +1510,7 @@ func updateSavedFileHashes(st *State, sets map[string]json.RawMessage, deletes [
 				st.savedNilFiles = make(map[string]struct{})
 			}
 			st.savedNilFiles[key] = struct{}{}
-			st.savedFileKeys = setSavedFileKey(st.savedFileKeys, key, [sha256.Size]byte{})
+			st.savedFileKeys = setSavedFileKey(st.savedFileKeys, key, 0)
 			continue
 		}
 		hash, err := hashFile(hasher, file, sumBuf[:0])
@@ -1143,12 +1518,12 @@ func updateSavedFileHashes(st *State, sets map[string]json.RawMessage, deletes [
 			return fmt.Errorf("marshal pending for file %q: %w", key, err)
 		}
 		delete(st.savedNilFiles, key)
-		st.savedFileKeys = setSavedFileKey(st.savedFileKeys, key, hash)
+		st.savedFileKeys = setSavedFileKey(st.savedFileKeys, key, hashPrefix(hash))
 	}
 	return nil
 }
 
-func setSavedFileKey(keys []savedFileKey, key string, hash [sha256.Size]byte) []savedFileKey {
+func setSavedFileKey(keys []savedFileKey, key string, hash uint64) []savedFileKey {
 	i := sort.Search(len(keys), func(i int) bool { return keys[i].key >= key })
 	if i < len(keys) && keys[i].key == key {
 		keys[i].hash = hash
@@ -1160,10 +1535,10 @@ func setSavedFileKey(keys []savedFileKey, key string, hash [sha256.Size]byte) []
 	return keys
 }
 
-func savedFileHash(keys []savedFileKey, key string) ([sha256.Size]byte, bool) {
+func savedFileHash(keys []savedFileKey, key string) (uint64, bool) {
 	i := sort.Search(len(keys), func(i int) bool { return keys[i].key >= key })
 	if i == len(keys) || keys[i].key != key {
-		return [sha256.Size]byte{}, false
+		return 0, false
 	}
 	return keys[i].hash, true
 }
@@ -1186,7 +1561,7 @@ func rememberFileHashes(files map[string]*File) ([]savedFileKey, map[string]stru
 		if err != nil {
 			return nil, nil, fmt.Errorf("marshal pending for file %q: %w", key, err)
 		}
-		keys = append(keys, savedFileKey{key: key, hash: hash})
+		keys = append(keys, savedFileKey{key: key, hash: hashPrefix(hash)})
 	}
 	slices.SortFunc(keys, func(a, b savedFileKey) int { return strings.Compare(a.key, b.key) })
 	return keys, nilFiles, nil
@@ -1214,7 +1589,7 @@ func (w fileHashWriter) writeString(s string) {
 	}
 }
 
-func hashFile(h hash.Hash, file *File, sumBuf []byte) ([32]byte, error) {
+func hashFile(h hash.Hash, file *File, sumBuf []byte) ([sha256.Size]byte, error) {
 	h.Reset()
 	w := fileHashWriter{h: h, intBuf: sumBuf[:8]}
 	w.writeInt(file.Offset)
@@ -1225,7 +1600,7 @@ func hashFile(h hash.Hash, file *File, sumBuf []byte) ([32]byte, error) {
 		_, _ = h.Write(trueHashByte[:])
 		pending, err := file.Pending.MarshalJSON()
 		if err != nil {
-			return [32]byte{}, fmt.Errorf("marshal pending recognizer: %w", err)
+			return [sha256.Size]byte{}, fmt.Errorf("marshal pending recognizer: %w", err)
 		}
 		w.writeBytes(pending)
 	}
@@ -1239,9 +1614,13 @@ func hashFile(h hash.Hash, file *File, sumBuf []byte) ([32]byte, error) {
 		_, _ = h.Write(falseHashByte[:])
 	}
 	w.writeString(file.PendingError)
-	var sum [32]byte
+	var sum [sha256.Size]byte
 	copy(sum[:], h.Sum(sumBuf))
 	return sum, nil
+}
+
+func hashPrefix(hash [sha256.Size]byte) uint64 {
+	return binary.LittleEndian.Uint64(hash[:8])
 }
 
 // Map contents are hashed independent of iteration order. XOR and sum combine keyed per-entry hashes, avoiding a
