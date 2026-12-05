@@ -458,6 +458,7 @@ func TestTmpRoundAndReportHonorUserTmpfiles(t *testing.T) {
 	a.log = slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	a.out = &bytes.Buffer{}
 	a.uid = os.Getuid()
+	a.procDir = t.TempDir()
 	stat, err := proc.ReadStat("/proc", os.Getpid())
 	if err != nil {
 		t.Fatal(err)
