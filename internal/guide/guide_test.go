@@ -564,6 +564,23 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		parsed[path] = f
 		return f
 	}
+	functionsByPath := make(map[string]map[string]*ast.FuncDecl)
+	function := func(path, name string) *ast.FuncDecl {
+		byName := functionsByPath[path]
+		if byName == nil {
+			byName = make(map[string]*ast.FuncDecl)
+			ast.Inspect(parse(filepath.Join(root, filepath.FromSlash(path))), func(n ast.Node) bool {
+				if fn, ok := n.(*ast.FuncDecl); ok {
+					if byName[fn.Name.Name] == nil {
+						byName[fn.Name.Name] = fn
+					}
+				}
+				return true
+			})
+			functionsByPath[path] = byName
+		}
+		return byName[name]
+	}
 	locations := map[string][]string{
 		"orphans.stop": {"internal/orphans/stop.go:Stop"}, "orphans.term": {"internal/orphans/stop.go:term"},
 		"orphans.kill": {"internal/orphans/stop.go:Stop"}, "orphans.container": {"internal/orphans/stop.go:podmanStop"},
@@ -602,17 +619,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		for _, loc := range locs {
 			allowed[loc] = true
 			path, fnName, _ := strings.Cut(loc, ":")
-			f := parse(filepath.Join(root, filepath.FromSlash(path)))
-			found := false
-			ast.Inspect(f, func(n ast.Node) bool {
-				fn, ok := n.(*ast.FuncDecl)
-				if ok && fn.Name.Name == fnName {
-					found = true
-					return false
-				}
-				return true
-			})
-			if !found {
+			if function(path, fnName) == nil {
 				t.Errorf("%s: место %s отсутствует", id, loc)
 			}
 		}
@@ -682,13 +689,8 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 	}
 	for loc, want := range wants {
 		path, fnName, _ := strings.Cut(loc, ":")
-		f := parse(filepath.Join(root, filepath.FromSlash(path)))
 		found := false
-		ast.Inspect(f, func(n ast.Node) bool {
-			fn, ok := n.(*ast.FuncDecl)
-			if !ok || fn.Name.Name != fnName {
-				return true
-			}
+		if fn := function(path, fnName); fn != nil {
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				if call, ok := n.(*ast.CallExpr); ok {
 					switch x := call.Fun.(type) {
@@ -704,8 +706,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 				}
 				return true
 			})
-			return false
-		})
+		}
 		if !found {
 			t.Errorf("%s: ожидаемое действие %s не найдено", loc, want)
 		}
@@ -714,6 +715,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 	// функций и методов как внутри пакета, так и через импорт модулей.
 	type fnKey struct{ dir, receiver, name string }
 	functions := map[fnKey]*ast.FuncDecl{}
+	methodsByName := map[string][]fnKey{}
 	functionLocations := map[fnKey]string{}
 	direct := map[fnKey]bool{}
 	callers := map[fnKey][]fnKey{}
@@ -891,6 +893,9 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 					}
 					current = fnKey{dir, receiver, fn.Name.Name}
 					functions[current] = fn
+					if receiver != "" {
+						methodsByName[fn.Name.Name] = append(methodsByName[fn.Name.Name], current)
+					}
 					functionLocations[current] = filepath.ToSlash(rel) + ":" + fn.Name.Name
 					ast.Inspect(fn.Body, func(inner ast.Node) bool {
 						call, ok := inner.(*ast.CallExpr)
@@ -954,8 +959,8 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		// Interface dispatch conservatively reaches every same-named method in
 		// this module whose receiver type implements the interface, using the
 		// same checked package objects used while resolving the interface.
-		for candidate := range functions {
-			if candidate.receiver != "" && candidate.name == dispatch.method && implementsReceiver(candidate.receiver, dispatch.iface, pkgByDir[candidate.dir]) {
+		for _, candidate := range methodsByName[dispatch.method] {
+			if implementsReceiver(candidate.receiver, dispatch.iface, pkgByDir[candidate.dir]) {
 				callers[dispatch.caller] = append(callers[dispatch.caller], candidate)
 			}
 		}

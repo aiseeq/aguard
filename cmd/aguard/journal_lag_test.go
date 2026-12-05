@@ -1729,14 +1729,15 @@ func TestJournalLagSteadyStateSize(t *testing.T) {
 	var day14Bytes int64
 	var day14Saves int
 	a := &app{journalLagSave: func(_ string, snapshot journalLagState) error {
+		if snapshot.LastRead.Before(base.Add(13 * 24 * time.Hour)) {
+			return nil
+		}
 		encoded, err := json.Marshal(snapshot)
 		if err != nil {
 			return err
 		}
-		if !snapshot.LastRead.Before(base.Add(13 * 24 * time.Hour)) {
-			day14Bytes += int64(len(encoded))
-			day14Saves++
-		}
+		day14Bytes += int64(len(encoded))
+		day14Saves++
 		return nil
 	}}
 	const rowsPerDay = 1_440
