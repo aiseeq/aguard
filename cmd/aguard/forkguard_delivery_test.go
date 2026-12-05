@@ -547,8 +547,12 @@ func TestForkguardPCWorkerIDExtensionPointIsNotFound(t *testing.T) {
 
 func TestForkguardPCPollDoesNotBlockLocalSample(t *testing.T) {
 	a := &app{log: slog.New(slog.NewTextHandler(io.Discard, nil)), cpu: map[string]*cpuHost{"pc": {ssh: "pc"}}, stateDir: t.TempDir()}
+	a.forkguardHostname = func() (string, error) { return "laptop", nil }
+	a.forkguardInterfaceAddrs = func() ([]net.Addr, error) { return nil, nil }
+	a.forkguardResolveSSHHost = func(context.Context, string) (string, error) { return "pc.example", nil }
 	started, release := make(chan struct{}), make(chan struct{})
-	var firstPoll sync.Once
+	var firstPoll, releaseOnce sync.Once
+	releasePoll := func() { releaseOnce.Do(func() { close(release) }) }
 	a.forkguardRemoteDecisions = func(context.Context, *cpuHost, uint64) (forkguardDecisionBatch, error) {
 		firstPoll.Do(func() {
 			close(started)
@@ -566,7 +570,17 @@ func TestForkguardPCPollDoesNotBlockLocalSample(t *testing.T) {
 		sampled <- struct{}{}
 		return forkguard.Sample{At: time.Now()}, nil
 	}
-	go a.forkguardRun(ctx, cfg)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.forkguardRun(ctx, cfg)
+	}()
+	// Курсор пишется в stateDir: дождаться выхода forkguardRun (он ждёт опрос PC) до очистки TempDir.
+	t.Cleanup(func() {
+		releasePoll()
+		cancel()
+		<-done
+	})
 	select {
 	case <-started:
 	case <-time.After(time.Second):
@@ -575,11 +589,8 @@ func TestForkguardPCPollDoesNotBlockLocalSample(t *testing.T) {
 	select {
 	case <-localSample:
 	case <-time.After(100 * time.Millisecond):
-		close(release)
 		t.Fatal("local sample waited for remote ssh")
 	}
-	close(release)
-	cancel()
 }
 
 func TestForkguardPCPollDoesNotStartOnPC(t *testing.T) {
