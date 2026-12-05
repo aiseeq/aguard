@@ -924,7 +924,7 @@ func forkguardRunFixture(t *testing.T, mode, unit string, values, maxes []int64,
 	write(root, values[0], maxes[0])
 	write(unitDir, values[0], maxes[0])
 	ctx, cancel := context.WithCancel(context.Background())
-	a := &app{log: slog.New(slog.NewTextHandler(io.Discard, nil)), cgroupDir: filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(root)))), uid: 1000, forkguardExec: execute, workerJobsDir: t.TempDir()}
+	a := &app{log: slog.New(slog.NewTextHandler(io.Discard, nil)), cgroupDir: filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(root)))), uid: 1000, forkguardExec: execute, workerJobsDir: t.TempDir(), stateDir: t.TempDir()}
 	base := time.Unix(1700000000, 0)
 	var clockMu sync.Mutex
 	clockN := 0

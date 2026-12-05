@@ -46,6 +46,16 @@ func TestLoadForkguardUsesConfiguredLead(t *testing.T) {
 	}
 }
 
+func TestLoadForkguardDefaultsPCFromCPUHosts(t *testing.T) {
+	c, err := LoadForkguard(write(t, "[forkguard]\nmode = \"log\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.PC != cpuwatch.DefaultHosts()[0] || c.PC != "pc" {
+		t.Fatalf("forkguard PC host=%q, want shared CPU default %q", c.PC, cpuwatch.DefaultHosts()[0])
+	}
+}
+
 func TestLoadForkguardRejectsUnknownOwnKey(t *testing.T) {
 	path := write(t, "[forkguard]\nhrad = 100\n[io]\nunknown = 1\n")
 	if _, err := LoadForkguard(path); err == nil || !strings.Contains(err.Error(), "forkguard.hrad") {

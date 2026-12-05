@@ -131,6 +131,21 @@ func TestWouldOnlyNamesSafeActions(t *testing.T) {
 	}
 }
 
+func TestPCWorkerID(t *testing.T) {
+	for name, want := range map[string]string{
+		"worker-proj.0123456789abcdef.scope":         "proj",
+		"worker-proj.0123456789abcdef-command.scope": "proj",
+		"worker-.0123456789abcdef.scope":             "",
+		"worker-proj.0123456789abcdeg.scope":         "",
+		"worker-job-7.service":                       "",
+		"agent-proj.0123456789abcdef.scope":          "",
+	} {
+		if got := PCWorkerID(name); got != want {
+			t.Errorf("PCWorkerID(%q)=%q; want %q", name, got, want)
+		}
+	}
+}
+
 func TestWorkerRoundUsesFighterID(t *testing.T) {
 	name := "worker-round-1124-0255-termax-deal-block-1.service"
 	if got := Would(name); got != "worker stop 1124-0255-termax-deal-block --other-master" {

@@ -47,6 +47,7 @@ type Decision struct {
 	TreeCount                 int
 	Hard                      int64
 	Stopping                  bool
+	Remote                    bool `json:"-"`
 }
 type Result struct {
 	Decisions   []Decision
@@ -384,4 +385,26 @@ func Would(name string) string {
 		return "systemctl --user stop " + name
 	}
 	return ""
+}
+
+// PCWorkerID returns the tree component of an llmark worker scope. The laptop
+// resolves that tree to a live worker job before acting.
+func PCWorkerID(name string) string {
+	if !strings.HasPrefix(name, "worker-") || !strings.HasSuffix(name, ".scope") {
+		return ""
+	}
+	stem := strings.TrimSuffix(strings.TrimPrefix(name, "worker-"), ".scope")
+	if before, ok := strings.CutSuffix(stem, "-command"); ok {
+		stem = before
+	}
+	i := strings.LastIndexByte(stem, '.')
+	if i < 1 || len(stem)-i != 17 {
+		return ""
+	}
+	for _, c := range stem[i+1:] {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return ""
+		}
+	}
+	return stem[:i]
 }

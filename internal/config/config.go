@@ -83,6 +83,7 @@ type ForkguardConfig struct {
 	Rise      int64           `toml:"rise"`
 	Slice     string          `toml:"slice"`
 	SliceWarn int64           `toml:"slice_warn"`
+	PC        string          `toml:"-"`
 }
 
 func (c ForkguardConfig) Validate() error {
@@ -102,6 +103,7 @@ func (c ForkguardConfig) EngineConfig() forkguard.Config {
 // LoadForkguard reads only the forkguard table; unrelated observer settings cannot block its sampler.
 func LoadForkguard(path string) (ForkguardConfig, error) {
 	c := ForkguardConfig{Lead: "lead", Mode: "log", Interval: policy.Duration(time.Second), Window: policy.Duration(10 * time.Second), Hard: 3500, Floor: 1500, Rise: 1000, Slice: "agents.slice", SliceWarn: 80}
+	c.PC = cpuwatch.DefaultHosts()[0]
 	b, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return c, fmt.Errorf("config: %w", err)
@@ -110,6 +112,9 @@ func LoadForkguard(path string) (ForkguardConfig, error) {
 		var partial struct {
 			Lead      string          `toml:"lead"`
 			Forkguard ForkguardConfig `toml:"forkguard"`
+			CPU       struct {
+				Hosts []string `toml:"hosts"`
+			} `toml:"cpu"`
 		}
 		partial.Lead = c.Lead
 		partial.Forkguard = c
@@ -125,6 +130,11 @@ func LoadForkguard(path string) (ForkguardConfig, error) {
 		}
 		c = partial.Forkguard
 		c.Lead = partial.Lead
+		hosts := partial.CPU.Hosts
+		if len(hosts) == 0 {
+			hosts = cpuwatch.DefaultHosts()
+		}
+		c.PC = hosts[0]
 	}
 	return c, c.Validate()
 }

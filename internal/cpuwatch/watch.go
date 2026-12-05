@@ -44,10 +44,13 @@ type Config struct {
 func Default(home string) Config {
 	return Config{
 		Mode: ModeAlert, Interval: policy.Duration(time.Minute), After: policy.Duration(10 * time.Minute),
-		Repeat: policy.Duration(30 * time.Minute), Notify: 0.25, Hosts: []string{"pc"}, Workers: home + "/.local/state/worker",
+		Repeat: policy.Duration(30 * time.Minute), Notify: 0.25, Hosts: DefaultHosts(), Workers: home + "/.local/state/worker",
 		Strays: DefaultStrays(), SpinnerAfter: policy.Duration(10 * time.Minute), SpinnerCPU: 0.8, SpinnerIO: 1 << 20,
 	}
 }
+
+// DefaultHosts is the shared default for remote CPU and forkguard observers.
+func DefaultHosts() []string { return []string{"pc"} }
 
 // Validate проверяет раздел.
 func (c *Config) Validate(home string) error {

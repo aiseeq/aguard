@@ -206,6 +206,9 @@ func (a *app) workerJobs() *cpuwatch.Jobs {
 
 // workerUnitDirs — папки cgroup, где живут unit бойцов worker: app.slice (до переноса) и agents.slice своего user@.
 func (a *app) workerUnitDirs() []string {
+	if a.workerUnitsDir != "" {
+		return []string{a.workerUnitsDir}
+	}
 	base := fmt.Sprintf("/sys/fs/cgroup/user.slice/user-%d.slice/user@%d.service", a.uid, a.uid)
 	return []string{filepath.Join(base, "app.slice"), filepath.Join(base, "agents.slice")}
 }

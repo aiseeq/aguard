@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -300,27 +301,44 @@ func (a *app) remoteTasks(ctx context.Context, h *cpuHost, tasks bool) ([]cpuwat
 // cpuRemote — замер по ssh: файлы load average — в h.root, с tasks — и готовые потоки в ответ. Соединение одно на
 // много замеров (ControlPersist): ssh раз в минуту не нагружает ни ноут, ни PC.
 func (a *app) cpuRemote(ctx context.Context, h *cpuHost, tasks bool) ([]cpuwatch.Task, error) {
-	ctx, cancel := context.WithTimeout(ctx, sshTimeout)
-	defer cancel()
 	arg := "load"
 	if tasks {
 		arg = "tasks"
 	}
-	c := exec.CommandContext(ctx, "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ControlMaster=auto",
-		"-o", "ControlPath="+filepath.Join(a.dir("cpu"), "ssh-%C"), "-o", "ControlPersist=10m", h.ssh, "sh", "-s", arg)
-	c.WaitDelay = queueExternalKillWait
-	c.Stdin = strings.NewReader(cpuwatch.RemoteScript)
-	if err := os.MkdirAll(a.dir("cpu"), 0o700); err != nil { // у команды папку не завёл run
+	out, err := a.cpuSSH(ctx, h, []string{"sh", "-s", arg}, []byte(cpuwatch.RemoteScript))
+	if err != nil {
+		return nil, err
+	}
+	return cpuwatch.ParseRemote(out, h.root)
+}
+
+// cpuSSH shares cpu's ControlPersist master for all remote observers.
+func (a *app) cpuSSH(parent context.Context, h *cpuHost, args []string, input []byte) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(parent, sshTimeout)
+	defer cancel()
+	if err := os.MkdirAll(a.dir("cpu"), 0o700); err != nil {
 		return nil, fmt.Errorf("папка состояния: %w", err)
 	}
+	argv := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ControlMaster=auto", "-o", "ControlPath=" + filepath.Join(a.dir("cpu"), "ssh-%C"), "-o", "ControlPersist=10m", h.ssh}
+	argv = append(argv, args...)
+	c := exec.CommandContext(ctx, "ssh", argv...)
+	c.WaitDelay = queueExternalKillWait
+	c.Stdin = bytes.NewReader(input)
 	out, err := c.Output()
 	if ee, ok := errors.AsType[*exec.ExitError](err); ok {
+		if forkguardDecisionsCommand(args) && (bytes.Contains(ee.Stderr, []byte("unknown command")) || bytes.Contains(ee.Stderr, []byte("decisions: not found")) || bytes.Contains(ee.Stderr, []byte("forkguard decisions не принимает аргументы"))) {
+			return nil, fmt.Errorf("ssh %s: %w: %w", h.ssh, errForkguardPCUnsupported, err)
+		}
 		return nil, fmt.Errorf("ssh %s: %w: %s", h.ssh, err, strings.TrimSpace(string(ee.Stderr)))
 	}
 	if err != nil {
 		return nil, fmt.Errorf("ssh %s: %w", h.ssh, err)
 	}
-	return cpuwatch.ParseRemote(out, h.root)
+	return out, nil
+}
+
+func forkguardDecisionsCommand(args []string) bool {
+	return len(args) >= 3 && args[0] == "aguard" && args[1] == "forkguard" && args[2] == "decisions"
 }
 
 // cpuResolver — владельцы потоков на этот проход.

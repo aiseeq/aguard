@@ -459,7 +459,7 @@ func TestLettersUseOnlyThreeQuietOutcomes(t *testing.T) {
 
 func TestOnlyApprovedDeliveryChannelsAndCommands(t *testing.T) {
 	root := moduleRoot(t)
-	allowedNet := map[string]bool{"internal/restart/serve.go": true, "internal/linesock/linesock.go": true, "internal/trackfd/trackfd.go": true}
+	allowedNet := map[string]bool{"internal/restart/serve.go": true, "internal/linesock/linesock.go": true, "internal/trackfd/trackfd.go": true, "cmd/aguard/forkguard.go": true, "cmd/aguard/main.go": true}
 	commands := map[string]bool{"sh": true, "systemctl": true, "journalctl": true, "ssh": true, "git": true, "tmux": true, "systemd-run": true, "podman": true, "graft": true, "tl": true, "worker": true}
 	variableCommands := map[string]string{
 		"cmd/cl/supervise.go:compactSession":             "configured systemd-run command",
@@ -595,13 +595,14 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 			"internal/guiwatch/watch.go:journalWindow", "internal/guiwatch/watch.go:kernelJournalWindow", "cmd/aguard/disk.go:diskFacts",
 			"cmd/aguard/ticket.go:findClassTicket", "cmd/aguard/ticket.go:tkRun", "cmd/aguard/codex.go:appServer",
 			"cmd/aguard/codex.go:noteTicket", "cmd/aguard/codex_userref.go:tlUserRef", "cmd/aguard/sigguard.go:startJournal", "cmd/aguard/ceiling.go:ceilingJournalCursor",
-			"cmd/aguard/cpu.go:cpuRemote", "cmd/aguard/queue.go:writeQueueTicketNote", "cmd/aguard/queue.go:queueTicketTracked", "cmd/aguard/queue.go:queueTicketsWithTable", "cmd/aguard/queue.go:queueTicketsProject",
+			"cmd/aguard/cpu.go:cpuRemote", "cmd/aguard/cpu.go:cpuSSH", "cmd/aguard/queue.go:writeQueueTicketNote", "cmd/aguard/queue.go:queueTicketTracked", "cmd/aguard/queue.go:queueTicketsWithTable", "cmd/aguard/queue.go:queueTicketsProject",
 			"cmd/aguard/queue_wake.go:nextForQueue", "cmd/aguard/queue_wake.go:wakeCandidates", "cmd/aguard/queue_wake.go:workerOwners", "cmd/aguard/queue_external.go:readQueueExternal",
 			"cmd/aguard/cpu_stray.go:readStrays", "internal/orphans/stop.go:podmanStop",
 			"cmd/aguard/night.go:nightPauseHolds", "cmd/aguard/io_sudo.go:readJournal",
 			"cmd/aguard/ceiling.go:setCeiling", "cmd/aguard/io.go:ioSignal",
 			"cmd/aguard/night_fallback.go:start", "cmd/aguard/night_fallback.go:status", "cmd/aguard/night_fallback.go:tail", "cmd/aguard/night_fallback.go:clean",
 			"cmd/aguard/io_bench.go:startBenchChild", "cmd/aguard/io_bench.go:Stop",
+			"cmd/aguard/forkguard.go:resolveForkguardSSHHost",
 			"cmd/aguard/journal_lag.go:readJournalLag", "cmd/aguard/journal_lag.go:readJournalLagWithWarning", "cmd/aguard/journal_lag.go:readJournalLagRange", "cmd/aguard/journal_lag.go:journalLagLoop", "cmd/aguard/journal_lag.go:consumeJournalLagChild", "cmd/aguard/journal_lag.go:stopJournalChild", "cmd/aguard/journal_lag.go:stopJournalChildByDefault", "cmd/aguard/journal_lag.go:stopJournalProcess",
 		},
 	}

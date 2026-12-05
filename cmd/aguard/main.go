@@ -54,6 +54,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -86,82 +87,90 @@ import (
 const procRoot = "/proc"
 
 type app struct {
-	forkguardExec        func(context.Context, string, ...string) error
-	forkguardNow         func() time.Time
-	forkguardSampled     func(forkguard.Sample)
-	forkguardProcRoot    string
-	forkguardAlive       func() (map[string]session.Info, error)
-	forkguardSend        func(map[string]session.Info, string, bool, guide.Kind, string) error
-	home                 string
-	graftExecutable      func() (orphans.GraftExecutable, error)
-	graftIdentities      []orphans.GraftIdentity
-	cpuDayOps            *cpuDayOperations
-	cpuRoundNow          func() time.Time
-	cpuRoundSample       func(context.Context, *cpuHost, time.Time, bool) (*cpuwatch.Sample, error)
-	orphansNow           func() time.Time
-	orphansAwake         func() time.Duration
-	orphansSnapshot      func(string, int, time.Time) (*proc.Snapshot, error)
-	orphansIO            func(string, *cpuwatch.Process) error
-	orphansAlive         func() (map[string]session.Info, error)
-	orphansBusySend      func(session.Info, bool, string) error
-	orphansStop          func(context.Context, []*orphans.Tree, time.Duration, string) []orphans.Outcome
-	procDir              string // подменяется в тестах потолка; пусто — /proc
-	bgtaskSnapshot       func(string, int, time.Time) (*proc.Snapshot, error)
-	bgtaskOriginCache    bgtask.OriginCache
-	cgroupDir            string // подменяется в тестах потолка; пусто — /sys/fs/cgroup
-	ceilingAlive         map[string]session.Info
-	ceilingAliveAt       time.Time
-	ceilingAliveErr      error
-	ceilingNotified      map[string]int64
-	ceilingPIDs          map[string]map[int]time.Time
-	ceilingLimits        map[string]int64
-	ceilingShmem         map[string]int64
-	ceilingStatCache     map[string]ceilingStatCacheEntry
-	ceilingStateCache    map[string]ceilingStateCacheEntry
-	ceilingBaseline      map[string]int64
-	ceilingCursors       map[string]string
-	ceilingUnpersisted   map[string]bool
-	ceilingSeedRetries   map[string]ceilingSeedRetry
-	ceilingJournalSource func(context.Context, string, time.Time) ([]oomVictim, time.Time, error)
-	journalLagSave       func(string, journalLagState) error
-	ceilingNoticeSend    func(ceiling.State, []oomVictim, int64, int64, int64, map[string]session.Info, error) error
-	cfgPath              string
-	stateDir             string     // ~/.local/state/aguard: у каждого наблюдателя своя подпапка
-	nightSent            nightState // отправленное ночным сторожем; nil — ещё не прочитано из state.json
-	livenessSend         func(string, string, string) error
-	nightLogged          map[string]bool // mode=log: ключи, о которых уже написал «написал бы»
-	nightFb              fallbackState   // запуски запасного Сна; nil — ещё не прочитано из fallback.json
-	units                unitRunner      // запуск запасного Сна отдельным unit; nil — запасной Сон не запускается (ошибка)
-	projects             string
-	reg                  session.Registry
-	uid                  int
-	workerJobsDir        string
-	workerUnitsDir       string
-	log                  *slog.Logger
-	out                  io.Writer                                                      // вывод команд для человека и агента (dry-run, report)
-	act                  *activity.Recorder                                             // учёт срабатываний; только у демона, у команд nil
-	cpu                  map[string]*cpuHost                                            // окна наблюдателя cpu по машинам ("" — своя): живут между проходами
-	cpuRemoteRead        func(context.Context, *cpuHost, bool) ([]cpuwatch.Task, error) // тестовый источник готового SSH-ответа
-	cpuDetails           *cpuDetailBuffer
-	strayRead            strayReader                  // замер процессов без родителя; подменяется в тестах
-	trackFetch           func() (trackfd.Pair, error) // пара дескрипторов слежения; подменяется в тестах
-	trackShared          *track.SharedTombs
-	trackFanFetch        func() (int, error)
-	trackRunShared       func(context.Context, *track.Config, int, *track.Tombs) error
-	trackRunLegacy       func(context.Context, *track.Config, trackfd.Pair) error
-	trackMode            *trackModeState
-	diskState            *disk.State                             // состояние наблюдателя disk в памяти демона
-	diskWalkLoaded       bool                                    // sizes и traces загружены до первого обхода
-	diskStateMtimes      diskStateMtimes                         // версии state.json и round.json, принятые кешем
-	diskLoadRound        func(string) (*disk.State, bool, error) // подмена загрузчика в тестах
-	nightTrust           trustLogCache
-	tmpFactorForTest     func() float64 // подмена давления памяти в тестах tmp
-	queueCache           queueTicketCache
-	queueExternalAt      time.Time // последний обход внешнего трекера
-	varTmpLastScan       time.Time // последний редкий обход /var/tmp
-	queueNext            map[string]queueNextResult
-	queueWorkers         func() ([]string, error)
-	namesMem             namesMemory // таблица имён cl: прошлая удачная и письмо лиду о битой
+	forkguardExec              func(context.Context, string, ...string) error
+	forkguardNow               func() time.Time
+	forkguardSampled           func(forkguard.Sample)
+	forkguardSampleSource      func(config.ForkguardConfig) (forkguard.Sample, error)
+	forkguardRemoteDecisions   func(context.Context, *cpuHost, uint64) (forkguardDecisionBatch, error)
+	forkguardSaveCursorForTest func(string, forkguardCursor) error
+	forkguardAppendForTest     func([]forkguardEvent) error
+	forkguardPCUnavailableAt   time.Time
+	forkguardHostname          func() (string, error)
+	forkguardResolveSSHHost    func(context.Context, string) (string, error)
+	forkguardInterfaceAddrs    func() ([]net.Addr, error)
+	forkguardProcRoot          string
+	forkguardAlive             func() (map[string]session.Info, error)
+	forkguardSend              func(map[string]session.Info, string, bool, guide.Kind, string) error
+	home                       string
+	cpuDayOps                  *cpuDayOperations
+	cpuRoundNow                func() time.Time
+	cpuRoundSample             func(context.Context, *cpuHost, time.Time, bool) (*cpuwatch.Sample, error)
+	orphansNow                 func() time.Time
+	orphansAwake               func() time.Duration
+	orphansSnapshot            func(string, int, time.Time) (*proc.Snapshot, error)
+	orphansIO                  func(string, *cpuwatch.Process) error
+	orphansAlive               func() (map[string]session.Info, error)
+	orphansBusySend            func(session.Info, bool, string) error
+	orphansStop                func(context.Context, []*orphans.Tree, time.Duration, string) []orphans.Outcome
+	procDir                    string // подменяется в тестах потолка; пусто — /proc
+	bgtaskSnapshot             func(string, int, time.Time) (*proc.Snapshot, error)
+	bgtaskOriginCache          bgtask.OriginCache
+	cgroupDir                  string // подменяется в тестах потолка; пусто — /sys/fs/cgroup
+	ceilingAlive               map[string]session.Info
+	ceilingAliveAt             time.Time
+	ceilingAliveErr            error
+	ceilingNotified            map[string]int64
+	ceilingPIDs                map[string]map[int]time.Time
+	ceilingLimits              map[string]int64
+	ceilingShmem               map[string]int64
+	ceilingStatCache           map[string]ceilingStatCacheEntry
+	ceilingStateCache          map[string]ceilingStateCacheEntry
+	ceilingBaseline            map[string]int64
+	ceilingCursors             map[string]string
+	ceilingUnpersisted         map[string]bool
+	ceilingSeedRetries         map[string]ceilingSeedRetry
+	ceilingJournalSource       func(context.Context, string, time.Time) ([]oomVictim, time.Time, error)
+	journalLagSave             func(string, journalLagState) error
+	ceilingNoticeSend          func(ceiling.State, []oomVictim, int64, int64, int64, map[string]session.Info, error) error
+	cfgPath                    string
+	stateDir                   string     // ~/.local/state/aguard: у каждого наблюдателя своя подпапка
+	nightSent                  nightState // отправленное ночным сторожем; nil — ещё не прочитано из state.json
+	livenessSend               func(string, string, string) error
+	nightLogged                map[string]bool // mode=log: ключи, о которых уже написал «написал бы»
+	nightFb                    fallbackState   // запуски запасного Сна; nil — ещё не прочитано из fallback.json
+	units                      unitRunner      // запуск запасного Сна отдельным unit; nil — запасной Сон не запускается (ошибка)
+	projects                   string
+	reg                        session.Registry
+	uid                        int
+	workerJobsDir              string
+	workerUnitsDir             string
+	log                        *slog.Logger
+	out                        io.Writer                                                      // вывод команд для человека и агента (dry-run, report)
+	act                        *activity.Recorder                                             // учёт срабатываний; только у демона, у команд nil
+	cpu                        map[string]*cpuHost                                            // окна наблюдателя cpu по машинам ("" — своя): живут между проходами
+	cpuRemoteRead              func(context.Context, *cpuHost, bool) ([]cpuwatch.Task, error) // тестовый источник готового SSH-ответа
+	cpuDetails                 *cpuDetailBuffer
+	strayRead                  strayReader                  // замер процессов без родителя; подменяется в тестах
+	trackFetch                 func() (trackfd.Pair, error) // пара дескрипторов слежения; подменяется в тестах
+	trackShared                *track.SharedTombs
+	trackFanFetch              func() (int, error)
+	trackRunShared             func(context.Context, *track.Config, int, *track.Tombs) error
+	trackRunLegacy             func(context.Context, *track.Config, trackfd.Pair) error
+	trackMode                  *trackModeState
+	diskState                  *disk.State                             // состояние наблюдателя disk в памяти демона
+	diskWalkLoaded             bool                                    // sizes и traces загружены до первого обхода
+	diskStateMtimes            diskStateMtimes                         // версии state.json и round.json, принятые кешем
+	diskLoadRound              func(string) (*disk.State, bool, error) // подмена загрузчика в тестах
+	nightTrust                 trustLogCache
+	tmpFactorForTest           func() float64 // подмена давления памяти в тестах tmp
+	queueCache                 queueTicketCache
+	queueExternalAt            time.Time // последний обход внешнего трекера
+	queueNext                  map[string]queueNextResult
+	queueWorkers               func() ([]string, error)
+	namesMem                   namesMemory // таблица имён cl: прошлая удачная и письмо лиду о битой
+	graftExecutable            func() (orphans.GraftExecutable, error)
+	graftIdentities            []orphans.GraftIdentity
+	varTmpLastScan             time.Time // последний редкий обход /var/tmp
 
 	queueUnsaved       *queue.State    // прошлая запись state.json не удалась: отметки живут здесь, письма не повторяются
 	codexStep          time.Duration   // шаг codex, выбранный прошлым проходом; 0 — interval

@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,6 +30,9 @@ const forkguardStderrLimit = 300
 
 func (a *app) forkguardCmd(ctx context.Context, args []string) error {
 	cmd, rest := sub(args)
+	if cmd == "decisions" {
+		return a.forkguardDecisionsCmd(rest)
+	}
 	var runFor time.Duration
 	if cmd == "run" {
 		fl := flag.NewFlagSet("forkguard run", flag.ContinueOnError)
@@ -81,9 +85,24 @@ func (a *app) forkguardRun(ctx context.Context, c *config.ForkguardConfig) error
 	attempts := map[string]int{}
 	active := map[string]bool{}
 	disappeared := map[string]bool{}
+	var pendingDecisionEvents []forkguardEvent
 	var actionMu sync.Mutex
+	var pcPollDone chan struct{}
+	if c.PC != "" && !a.forkguardRunningOnPC(ctx, c.PC) {
+		pcPollDone = make(chan struct{})
+		go func() {
+			defer close(pcPollDone)
+			a.forkguardPCPoll(ctx, c)
+		}()
+	}
 	for {
-		s, err := a.forkguardSample(*c)
+		var s forkguard.Sample
+		var err error
+		if a.forkguardSampleSource != nil {
+			s, err = a.forkguardSampleSource(*c)
+		} else {
+			s, err = a.forkguardSample(*c)
+		}
 		if err != nil {
 			a.log.Error("aguard forkguard: sample", "err", err)
 		} else {
@@ -92,15 +111,126 @@ func (a *app) forkguardRun(ctx context.Context, c *config.ForkguardConfig) error
 			}
 			r := engine.Observe(s)
 			a.forkguardHandleResult(ctx, c, r, attempts, active, disappeared, &actionMu)
+			pendingDecisionEvents = a.forkguardAppendPending(pendingDecisionEvents, r)
 		}
 		t := time.NewTimer(c.Interval.D())
 		select {
 		case <-ctx.Done():
 			t.Stop()
+			if pcPollDone != nil {
+				<-pcPollDone
+			}
 			return nil
 		case <-t.C:
 		}
 	}
+}
+
+func (a *app) forkguardRunningOnPC(parent context.Context, pc string) bool {
+	if pc == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(parent, sshTimeout)
+	defer cancel()
+	resolve := a.forkguardResolveSSHHost
+	if resolve == nil {
+		resolve = resolveForkguardSSHHost
+	}
+	remote, err := resolve(ctx, pc)
+	if err != nil {
+		a.log.Warn("forkguard resolve PC host", "host", pc, "err", err)
+		return false
+	}
+	hostname := os.Hostname
+	if a.forkguardHostname != nil {
+		hostname = a.forkguardHostname
+	}
+	local, err := hostname()
+	if err != nil {
+		a.log.Warn("forkguard local hostname", "err", err)
+		return false
+	}
+	interfaceAddrs := a.forkguardInterfaceAddrs
+	if interfaceAddrs == nil {
+		interfaceAddrs = net.InterfaceAddrs
+	}
+	addresses, err := interfaceAddrs()
+	if err != nil {
+		a.log.Warn("forkguard local interface addresses", "err", err)
+		return forkguardSSHHostIsLocal(remote, local, nil)
+	}
+	return forkguardSSHHostIsLocal(remote, local, addresses)
+}
+
+func resolveForkguardSSHHost(ctx context.Context, alias string) (string, error) {
+	cmd := exec.CommandContext(ctx, "ssh", "-G", alias)
+	cmd.WaitDelay = queueExternalKillWait
+	output, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("ssh -G %s: %w", alias, err)
+	}
+	for line := range strings.SplitSeq(string(output), "\n") {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), " ")
+		if ok && key == "hostname" {
+			value = strings.TrimSpace(value)
+			if value != "" {
+				return value, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("ssh -G %s returned no hostname", alias)
+}
+
+func forkguardSSHHostIsLocal(remote, local string, addresses []net.Addr) bool {
+	remote = normalizeForkguardHostname(remote)
+	if remote == "" {
+		return false
+	}
+	if remote == "localhost" || remote == "::1" {
+		return true
+	}
+	if ip := net.ParseIP(remote); ip != nil {
+		if ip.IsLoopback() {
+			return true
+		}
+		for _, address := range addresses {
+			var localIP net.IP
+			switch value := address.(type) {
+			case *net.IPNet:
+				localIP = value.IP
+			case *net.IPAddr:
+				localIP = value.IP
+			}
+			if localIP != nil && ip.Equal(localIP) {
+				return true
+			}
+		}
+		return false
+	}
+	return remote == normalizeForkguardHostname(local)
+}
+
+func normalizeForkguardHostname(name string) string {
+	name = strings.ToLower(strings.TrimSpace(strings.TrimSuffix(name, ".")))
+	return strings.TrimSuffix(name, ".local")
+}
+
+func (a *app) forkguardAppendPending(pending []forkguardEvent, result forkguard.Result) []forkguardEvent {
+	pending = append(pending, forkguardEventList(result)...)
+	if len(pending) == 0 {
+		return nil
+	}
+	var err error
+	if a.forkguardAppendForTest != nil {
+		err = a.forkguardAppendForTest(pending)
+	} else {
+		err = appendForkguardEvents(a.dir("forkguard"), pending)
+	}
+	if err != nil {
+		a.log.Error("forkguard decisions append", "err", err)
+		return pending
+	}
+	return nil
 }
 
 func (a *app) forkguardHandleResult(ctx context.Context, c *config.ForkguardConfig, r forkguard.Result, attempts map[string]int, active, disappeared map[string]bool, mu *sync.Mutex) {
@@ -121,27 +251,42 @@ func (a *app) forkguardHandleResult(ctx context.Context, c *config.ForkguardConf
 func (a *app) forkguardHandleDecision(ctx context.Context, c *config.ForkguardConfig, d *forkguard.Decision, attempts map[string]int, active, disappeared map[string]bool, mu *sync.Mutex) {
 	d.Hard = c.Hard
 	key := fmt.Sprintf("%s/%d", d.Unit.Name, d.Unit.Inode)
-	if isForkguardAgentScope(d.Unit.Name) {
-		if d.TreePID == 0 {
-			d.TreePID, d.TreeName, d.TreeCount, d.TreeUnavailable = a.forkguardTreeSummary(d.Unit.Path)
-		}
-		a.log.Warn(d.LogLine())
-		if c.Mode == "act" && d.Reason != "rapid growth" {
-			a.forkguardLetter(*d, "в сессии лавина процессов, снимать её — решение сессии; диагностика: systemd-cgls "+d.Unit.Name, c.Lead)
-		}
+	if isForkguardWorkerCommandScope(d.Unit.Name) {
+		a.forkguardHandleCommandScope(c, d, key, disappeared, mu)
 		return
 	}
-	if isForkguardWorkerCommandScope(d.Unit.Name) {
-		a.log.Warn(d.LogLine())
-		if c.Mode == "act" && d.Reason != "rapid growth" {
-			a.forkguardLetter(*d, "worker command scope достиг порога; сторож его не останавливает", c.Lead)
-			mu.Lock()
-			disappeared[key] = true
-			mu.Unlock()
-		}
+	if isForkguardAgentScope(d.Unit.Name) {
+		a.forkguardHandleAgentScope(c, d)
 		return
 	}
 	command := forkguard.Would(d.Unit.Name)
+	if a.forkguardScheduleDecision(c, d, command, key, attempts, active, disappeared, mu) {
+		decision := *d
+		go a.forkguardAttempt(ctx, decision, key, attempts, active, disappeared, mu)
+	}
+}
+
+func (a *app) forkguardHandleCommandScope(c *config.ForkguardConfig, d *forkguard.Decision, key string, disappeared map[string]bool, mu *sync.Mutex) {
+	a.log.Warn(d.LogLine())
+	if c.Mode == "act" && d.Reason != "rapid growth" {
+		a.forkguardLetter(*d, "worker command scope достиг порога; сторож его не останавливает", c.Lead)
+		mu.Lock()
+		disappeared[key] = true
+		mu.Unlock()
+	}
+}
+
+func (a *app) forkguardHandleAgentScope(c *config.ForkguardConfig, d *forkguard.Decision) {
+	if d.TreePID == 0 {
+		d.TreePID, d.TreeName, d.TreeCount, d.TreeUnavailable = a.forkguardTreeSummary(d.Unit.Path)
+	}
+	a.log.Warn(d.LogLine())
+	if c.Mode == "act" && d.Reason != "rapid growth" {
+		a.forkguardLetter(*d, "в сессии лавина процессов, снимать её — решение сессии; диагностика: systemd-cgls "+d.Unit.Name, c.Lead)
+	}
+}
+
+func (a *app) forkguardScheduleDecision(c *config.ForkguardConfig, d *forkguard.Decision, command, key string, attempts map[string]int, active, disappeared map[string]bool, mu *sync.Mutex) bool {
 	d.Would = command
 	missingBeforeAction := c.Mode == "act" && d.Reason != "rapid growth" && command != "" && forkguardUnitMissing(d.Unit.Path)
 	mu.Lock()
@@ -154,15 +299,10 @@ func (a *app) forkguardHandleDecision(ctx context.Context, c *config.ForkguardCo
 	}
 	mu.Unlock()
 	a.log.Warn(d.LogLine())
-	if launch {
-		decision := *d
-		go a.forkguardAttempt(ctx, decision, key, attempts, active, disappeared, mu)
-		return
-	}
-	if missingBeforeAction {
+	if !launch && missingBeforeAction {
 		a.forkguardLetter(*d, "unit исчез до действия; команда: "+command, c.Lead)
-		return
 	}
+	return launch
 }
 
 func (a *app) forkguardTreeSummary(cgroup string) (int, string, int, string) {
@@ -238,7 +378,7 @@ func (a *app) forkguardRunCommand(ctx context.Context, unit string) error {
 	command := forkguard.Would(unit)
 	name, args, ok := strings.Cut(command, " ")
 	if !ok {
-		return fmt.Errorf("no safe action for %s", unit)
+		return fmt.Errorf("no safe action for command %q", command)
 	}
 	argv := strings.Fields(args)
 	if a.forkguardExec != nil {
@@ -335,7 +475,7 @@ func (a *app) forkguardWorkerRecipient(d forkguard.Decision) (map[string]session
 		}
 		jobsDir = filepath.Join(home, ".local/state/worker")
 	}
-	jobs := cpuwatch.Jobs{Dir: jobsDir}
+	jobs := cpuwatch.Jobs{Dir: jobsDir, Units: a.workerUnitDirs()}
 	job, err := jobs.ByUnit(d.Unit.Name)
 	if err != nil || job == nil || job.Master == "" {
 		if err != nil {
