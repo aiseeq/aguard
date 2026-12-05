@@ -66,6 +66,15 @@ func ApplyProgress(trees []Tree, measures map[string]Measurement, st *State, now
 			continue
 		}
 		if base.Awake <= 0 || awake < base.Awake {
+			// Windows are keyed by pid@start tick and pruned against each live snapshot.
+			// A valid larger awake value from an old boot can only match if both IDs
+			// collide; observable awake regressions still reset the window here.
+			// A closing sample can miss a child's progress if its parent was read
+			// before the child finished and the child exits before its own read;
+			// the child is gone from the next snapshot, so that progress is lost.
+			// We accept this bounded snapshot race: the tree still needs a complete
+			// quiet min_dead window, and retaining exited-child counters needs a
+			// separate persistent source of child history.
 			st.Windows[key] = windowBase(now, awake, m)
 			t.Verdict, t.Reason = Wait, "окно прогресса сброшено после перезагрузки или старого состояния"
 			continue
@@ -82,7 +91,7 @@ func ApplyProgress(trees []Tree, measures map[string]Measurement, st *State, now
 			}
 			continue
 		}
-		result := compareWindow(base, m, now)
+		result := compareWindow(base, m, now, window)
 		st.LastWindow[key] = result
 		st.Windows[key] = windowBase(now, awake, m)
 		switch result.Progress {
@@ -111,7 +120,7 @@ func windowBase(now time.Time, awake time.Duration, m Measurement) WindowBase {
 	return WindowBase{At: now, Awake: awake, Counters: c, Known: m.Known}
 }
 
-func compareWindow(base WindowBase, current Measurement, now time.Time) WindowResult {
+func compareWindow(base WindowBase, current Measurement, now time.Time, window time.Duration) WindowResult {
 	r := WindowResult{At: now, Progress: "unknown"}
 	if !base.Known || !current.Known {
 		return r
@@ -135,7 +144,13 @@ func compareWindow(base WindowBase, current Measurement, now time.Time) WindowRe
 		r.CPU += cpu
 		r.IO += io
 	}
-	if r.CPU >= ProgressCPUThreshold || r.IO >= ProgressIOThreshold {
+	// Scale hourly noise thresholds with the observation window so a shorter
+	// configured min_dead does not make an active tree easier to reap.
+	if window <= 0 {
+		window = time.Hour
+	}
+	factor := float64(window) / float64(time.Hour)
+	if r.CPU >= ProgressCPUThreshold*factor || float64(r.IO) >= float64(ProgressIOThreshold)*factor {
 		r.Progress = "yes"
 	}
 	return r

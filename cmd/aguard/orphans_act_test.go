@@ -27,6 +27,7 @@ func TestOrphansRoundActCallsStopOnlyForReap(t *testing.T) {
 		ioErr     bool
 		lock      bool
 		noLocks   bool
+		graft     bool
 		wantStops int
 		wantBusy  bool
 	}{
@@ -35,6 +36,7 @@ func TestOrphansRoundActCallsStopOnlyForReap(t *testing.T) {
 		{name: "unknown measurement", awake: 2 * time.Hour, ioErr: true, wantBusy: true},
 		{name: "waiting for lock", awake: 2 * time.Hour, lock: true},
 		{name: "unknown lock measurement", awake: 2 * time.Hour, noLocks: true},
+		{name: "graft wait not visible after quiet window", awake: 2 * time.Hour, graft: true, wantBusy: true},
 		{name: "window incomplete", awake: 90 * time.Minute},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -50,6 +52,14 @@ func TestOrphansRoundActCallsStopOnlyForReap(t *testing.T) {
 			writeFakeProcFile(t, filepath.Join(a.procDir, "stat"), "btime 1000000000\n")
 			writeFakeProcFile(t, filepath.Join(a.procDir, "12345", "stat"), fakeProcStat(12345, 77, tc.cpuTicks, 0))
 			writeFakeProcFile(t, filepath.Join(a.procDir, "12345", "io"), "rchar: 0\nwchar: 0\n")
+			if tc.graft {
+				if err := os.MkdirAll(filepath.Join(a.procDir, "12345", "fd"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("/usr/bin/graft", filepath.Join(a.procDir, "12345", "exe")); err != nil {
+					t.Fatal(err)
+				}
+			}
 			locks := ""
 			if tc.lock {
 				locks = "1: -> FLOCK ADVISORY WRITE 12345 08:01:42 17 0 EOF\n"
@@ -72,6 +82,9 @@ func TestOrphansRoundActCallsStopOnlyForReap(t *testing.T) {
 					At: now.Add(-time.Hour), Awake: time.Hour, Known: true,
 					Counters: map[string]orphans.Counters{"12345@77": {}},
 				}},
+			}
+			if tc.graft {
+				st.LockSince = map[string]time.Time{"12345@77": now.Add(-time.Hour)}
 			}
 			if err := st.Save(a.orphansState()); err != nil {
 				t.Fatal(err)
@@ -400,8 +413,15 @@ func TestOrphansProgressBusyIsReplacedByLockReasonAndRecovers(t *testing.T) {
 			if stops != 0 {
 				t.Fatalf("Stop вызван во время ожидания: %d", stops)
 			}
+			if len(messages) != 1 {
+				t.Fatalf("смена причины до 24 часов повторила письмо: %d", len(messages))
+			}
+			*now, *awake = base.Add(24*time.Hour), 121*time.Hour
+			if err := a.orphansRound(t.Context(), cfg, false); err != nil {
+				t.Fatal(err)
+			}
 			if len(messages) != 2 {
-				t.Fatalf("письма при Busy→ожидание: %d, ожидались progress и lock", len(messages))
+				t.Fatalf("письмо об ожидании через 24 часа: %d, ожидалось 2 всего", len(messages))
 			}
 			want := "ждёт замка, снимать — решение мастера"
 			if unknown {
@@ -415,12 +435,12 @@ func TestOrphansProgressBusyIsReplacedByLockReasonAndRecovers(t *testing.T) {
 			if err := os.WriteFile(locksPath, nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			*now, *awake = base.Add(3*time.Hour+5*time.Minute), 103*time.Hour+5*time.Minute
+			*now, *awake = base.Add(24*time.Hour+5*time.Minute), 121*time.Hour+5*time.Minute
 			if err := a.orphansRound(t.Context(), cfg, false); err != nil {
 				t.Fatal(err)
 			}
 			for elapsed := 5 * time.Minute; elapsed <= time.Hour; elapsed += 5 * time.Minute {
-				*now, *awake = base.Add(3*time.Hour+5*time.Minute+elapsed), 103*time.Hour+5*time.Minute+elapsed
+				*now, *awake = base.Add(24*time.Hour+5*time.Minute+elapsed), 121*time.Hour+5*time.Minute+elapsed
 				if err := a.orphansRound(t.Context(), cfg, false); err != nil {
 					t.Fatal(err)
 				}

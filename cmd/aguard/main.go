@@ -93,6 +93,8 @@ type app struct {
 	forkguardAlive       func() (map[string]session.Info, error)
 	forkguardSend        func(map[string]session.Info, string, bool, guide.Kind, string) error
 	home                 string
+	graftExecutable      func() (orphans.GraftExecutable, error)
+	graftIdentities      []orphans.GraftIdentity
 	cpuDayOps            *cpuDayOperations
 	cpuRoundNow          func() time.Time
 	cpuRoundSample       func(context.Context, *cpuHost, time.Time, bool) (*cpuwatch.Sample, error)
@@ -214,6 +216,9 @@ func main() {
 		codexConsume:  consumeCodex,
 		codexApproved: defaultCodexApprovals(),
 		codexNote:     noteTicket,
+	}
+	if _, err := a.refreshGraftExecutable(); err != nil {
+		lg.Warn("graft executable identity unavailable", "err", err)
 	}
 	a.strayRead = a.readStrays
 	if len(os.Args) < 2 {
@@ -470,6 +475,22 @@ type watcher struct {
 	every func(cfg *config.Config) time.Duration
 }
 
+func startTrackLoops(wg *sync.WaitGroup, ctx context.Context, a *app, instances []track.Config) {
+	if len(instances) == 0 {
+		return
+	}
+	wg.Go(func() { a.trackLoop(ctx, &instances[0], trackRetry) })
+	startTrackLoops(wg, ctx, a, instances[1:])
+}
+
+func startWatcherLoops(wg *sync.WaitGroup, ctx context.Context, a *app, watchers []watcher) {
+	if len(watchers) == 0 {
+		return
+	}
+	wg.Go(func() { a.loop(ctx, watchers[0]) })
+	startWatcherLoops(wg, ctx, a, watchers[1:])
+}
+
 // run — демон: наблюдатели в своих горутинах. Конфиг перечитывается каждый
 // проход; не прочитался — проход пропускается (по неизвестным правилам ничего
 // не делаем), пауза — по умолчанию.
@@ -520,12 +541,8 @@ func (a *app) run(ctx context.Context) error {
 	insts := a.trackInstances()
 	a.trackMode = &trackModeState{}
 	a.trackShared = track.NewSharedTombs(2*time.Minute, a.log, a.openTrackConnector)
-	for i := range insts {
-		wg.Go(func() { a.trackLoop(ctx, &insts[i], trackRetry) }) //nolint:unbounded-goroutine-fanout // экземпляров два, список задан в track.Instances
-	}
-	for _, w := range ws {
-		wg.Go(func() { a.loop(ctx, w) }) //nolint:unbounded-goroutine-fanout // наблюдателей семь, список задан в watchers
-	}
+	startTrackLoops(&wg, ctx, a, insts)
+	startWatcherLoops(&wg, ctx, a, ws)
 	wg.Go(func() { a.flushLoop(ctx) })
 	wg.Go(func() { a.restartScanCacheLoop(ctx, judge, initialCfg.Restart.ScanCacheInterval.D()) })
 	wg.Wait()

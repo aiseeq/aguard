@@ -54,6 +54,22 @@ func TestOrphanMeasurementsReadsMatchingProcessCounters(t *testing.T) {
 	}
 }
 
+func TestOrphanMeasurementsMissingTreeMemberMakesClosingSampleUnknown(t *testing.T) {
+	root := t.TempDir()
+	now := time.Unix(1_700_000_000, 0)
+	parent := &proc.Proc{Pid: 321, Ppid: 1, Start: 77, StartRaw: "77", Comm: "worker"}
+	child := &proc.Proc{Pid: 322, Ppid: parent.Pid, Start: 88, StartRaw: "88", Comm: "child"}
+	writeFakeProcFile(t, filepath.Join(root, "stat"), "btime 1000000000\n")
+	writeFakeProcFile(t, filepath.Join(root, "321", "stat"), fakeProcStat(parent.Pid, parent.Start, 0, 0))
+	writeFakeProcFile(t, filepath.Join(root, "321", "io"), "rchar: 0\nwchar: 0\n")
+	tree := orphans.Tree{Root: parent, Members: []*proc.Proc{parent, child}, Verdict: orphans.Reap}
+	snap := &proc.Snapshot{Procs: map[int]*proc.Proc{parent.Pid: parent, child.Pid: child}}
+	m := orphanMeasurements([]orphans.Tree{tree}, snap, root, t.TempDir(), now, nil, nil)[tree.RootKey()]
+	if m.Known {
+		t.Fatalf("пропавший потомок не сделал замер неизвестным: %+v", m)
+	}
+}
+
 func TestOrphanChildCPUProgressMakesTreeBusy(t *testing.T) {
 	root := t.TempDir()
 	cgroupRoot := t.TempDir()

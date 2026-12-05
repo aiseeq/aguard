@@ -105,6 +105,20 @@ func TestProgressCountsNewMemberAndIO(t *testing.T) {
 	}
 }
 
+func TestProgressThresholdsScaleToWindowLength(t *testing.T) {
+	base := WindowBase{Known: true, Counters: map[string]Counters{"p": {}}}
+	current := Measurement{Known: true, Counters: map[string]Counters{"p": {CPU: 1}}}
+	result := compareWindow(base, current, now, time.Minute)
+	if result.Progress != "yes" {
+		t.Fatalf("1 CPU second in a one minute window should exceed the scaled threshold: %+v", result)
+	}
+	current.Counters["p"] = Counters{CPU: 0.5}
+	result = compareWindow(base, current, now, time.Minute)
+	if result.Progress != "none" {
+		t.Fatalf("noise below the scaled threshold classified as progress: %+v", result)
+	}
+}
+
 func TestUnknownProgressIsBusy(t *testing.T) {
 	p := mkProc(200, 1807, "worker", 2, 100)
 	p.StartRaw = "20000"
@@ -200,6 +214,33 @@ func TestProgressWindowTransfersBaseAndRequiresFullQuietWindow(t *testing.T) {
 	ApplyProgress(trees, map[string]Measurement{key: working}, st, now.Add(2*time.Hour), 3*time.Hour, time.Hour)
 	if trees[0].Verdict != Reap || st.LastWindow[key].Progress != "none" {
 		t.Fatalf("полное окно без прогресса: verdict=%v, итог=%+v", trees[0].Verdict, st.LastWindow[key])
+	}
+}
+
+func TestProgressWindowAfterLockWaitNeedsFullNewWindow(t *testing.T) {
+	p := mkProc(200, 1807, "worker", 2, 100)
+	p.StartRaw = "20000"
+	p.Start = 20000
+	p.StartAt = now.Add(-5 * time.Hour)
+	tree := Tree{Root: p, Members: []*proc.Proc{p}, Verdict: Reap, DeadBy: now.Add(-5 * time.Hour)}
+	key := tree.RootKey()
+	st := &State{LockSince: map[string]time.Time{key: now.Add(-time.Hour)}, BusyReason: map[string]string{}}
+	locks := LockSnapshot{known: true}
+	measures := map[string]Measurement{key: {Known: true, Counters: map[string]Counters{"200@20000": {}}}}
+	trees := []Tree{tree}
+	locks.Apply(trees, st, measures, now, 2*time.Hour, time.Hour)
+	if trees[0].Verdict != Wait || !st.Windows[key].At.Equal(now) {
+		t.Fatalf("окно после замка не началось: verdict=%v, base=%+v", trees[0].Verdict, st.Windows[key])
+	}
+	trees[0].Verdict = Reap
+	ApplyProgress(trees, measures, st, now.Add(55*time.Minute), 2*time.Hour+55*time.Minute, time.Hour)
+	if trees[0].Verdict != Wait {
+		t.Fatalf("дерево снялось до полного нового часа: %v", trees[0].Verdict)
+	}
+	trees[0].Verdict = Reap
+	ApplyProgress(trees, measures, st, now.Add(time.Hour), 3*time.Hour, time.Hour)
+	if trees[0].Verdict != Reap {
+		t.Fatalf("дерево не снялось после полного нового часа: %v (%s)", trees[0].Verdict, trees[0].Reason)
 	}
 }
 

@@ -16,6 +16,8 @@ import (
 func orphanMeasurements(trees []orphans.Tree, snap *proc.Snapshot, procRoot, cgroupRoot string, now time.Time,
 	readIO func(string, *cpuwatch.Process) error, onError func(error)) map[string]orphans.Measurement {
 	stats, statErr := cpuwatch.ReadProcessStats(procRoot, now)
+	// A failed proc traversal makes every process-tree measurement unknown. Failing
+	// closed may send a review notice, but it cannot turn missing data into a reap.
 	if statErr != nil && onError != nil {
 		onError(statErr)
 	}
@@ -53,6 +55,10 @@ func orphanMeasurements(trees []orphans.Tree, snap *proc.Snapshot, procRoot, cgr
 		for _, member := range t.Members {
 			p, ok := byPID[member.Pid]
 			if !ok || uint64(p.Start) != member.Start {
+				// Either read can race with exit: the child's counters may be absent
+				// from this read and its parent's child totals if the parent was read first.
+				// Mark the whole measurement unknown so a closing window cannot reap it.
+				m.Known = false
 				continue
 			}
 			err := readIO(procRoot, p)
