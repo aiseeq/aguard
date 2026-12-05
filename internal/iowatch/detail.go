@@ -6,12 +6,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/evictors"
-	"github.com/aiseeq/akit/proc"
+	"github.com/aiseeq/aguard/internal/graftowner"
 )
 
 // DetailReader — детальная запись раз в detail: Dirty, Writeback, MemAvailable и занятый своп,
@@ -138,30 +137,11 @@ func graftScopePath(path string) string {
 	var current strings.Builder
 	for part := range strings.SplitSeq(strings.TrimPrefix(path, "/"), "/") {
 		current.WriteString("/" + part)
-		if _, ok := graftScopePID(current.String()); ok {
+		if _, ok := graftowner.ScopePID(current.String()); ok {
 			return current.String()
 		}
 	}
 	return ""
-}
-
-func graftScopePID(path string) (int, bool) {
-	base := filepath.Base(path)
-	text, ok := strings.CutPrefix(base, graftHeavyPrefix)
-	if !ok {
-		return 0, false
-	}
-	text, ok = strings.CutSuffix(text, ".scope")
-	if !ok || text == "" {
-		return 0, false
-	}
-	for i := range len(text) {
-		if text[i] < '0' || text[i] > '9' {
-			return 0, false
-		}
-	}
-	pid, err := strconv.Atoi(text)
-	return pid, err == nil && pid > 0
 }
 
 func (r *DetailReader) readGraftScope(path string) (GraftScope, error) {
@@ -173,51 +153,15 @@ func (r *DetailReader) readGraftScope(path string) (GraftScope, error) {
 			return info, fmt.Errorf("graft scope %s: %w", path, err)
 		}
 	}
-	pid, ok := graftScopePID(path)
-	if !ok {
-		return info, nil
+	chain, err := graftowner.ParentChain(r.procRoot, path)
+	if len(chain) > 0 {
+		chain = chain[1:]
 	}
-	st, err := proc.ReadStat(r.procRoot, pid)
-	if err != nil {
-		if proc.Gone(err) {
-			return info, nil
-		}
-		return info, fmt.Errorf("graft scope %s stat: %w", path, err)
-	}
-	cg, err := readProcCgroup(r.procRoot, pid)
-	if errors.Is(err, os.ErrNotExist) || err == nil && cg != path {
-		return info, nil
+	for _, process := range chain {
+		info.ParentChain = append(info.ParentChain, Process{PID: process.PID, PPID: process.PPID, Comm: process.Comm, Cgroup: process.Cgroup})
 	}
 	if err != nil {
-		return info, fmt.Errorf("graft scope %s cgroup: %w", path, err)
-	}
-	seen := map[int]bool{pid: true}
-	for parent, depth := st.Ppid, 0; parent > 1 && !seen[parent] && depth < 64; depth++ {
-		seen[parent] = true
-		parentStat, err := proc.ReadStat(r.procRoot, parent)
-		if err != nil {
-			if proc.Gone(err) {
-				break
-			}
-			return info, fmt.Errorf("родитель graft scope %s stat: %w", path, err)
-		}
-		cg, err := readProcCgroup(r.procRoot, parent)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				break
-			}
-			return info, fmt.Errorf("родитель graft scope %s cgroup: %w", path, err)
-		}
-		info.ParentChain = append(info.ParentChain, Process{PID: parent, PPID: parentStat.Ppid, Comm: parentStat.Comm, Cgroup: cg})
-		parent = parentStat.Ppid
+		return info, err
 	}
 	return info, nil
-}
-
-func readProcCgroup(root string, pid int) (string, error) {
-	b, err := os.ReadFile(filepath.Join(root, strconv.Itoa(pid), "cgroup"))
-	if err != nil {
-		return "", fmt.Errorf("прочитать cgroup pid %d: %w", pid, err)
-	}
-	return proc.ParseCgroup(string(b)), nil
 }

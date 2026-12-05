@@ -36,6 +36,17 @@ func TestReadCgroupUsageMissingCounterIsUnknownButLegacyReaderStaysCompatible(t 
 	}
 }
 
+func TestCPUAllocatorSkipsOwnerLookupForZeroDeltaLeaf(t *testing.T) {
+	calls := 0
+	leaf := "/sys/fs/cgroup/agents/graft-heavy-42.scope"
+	a := cpuAllocator{deltas: map[string]int64{leaf: 0}, by: map[Owner]float64{}, seconds: 60,
+		owner: func(*Task) Owner { calls++; return Owner{Label: "unexpected"} }}
+	a.add(&cpuNode{path: leaf})
+	if calls != 0 {
+		t.Fatalf("owner lookup calls for zero-delta leaf = %d, want 0", calls)
+	}
+}
+
 func fakeCPUOwner(t *Task) Owner {
 	switch filepath.Base(t.Cgroup) {
 	case "worker-live.service":

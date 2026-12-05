@@ -328,6 +328,43 @@ func TestLoadLimitOwnerSharesIncludeUnowned(t *testing.T) {
 	}
 }
 
+func TestLoadLimitGraftUnownedHasSeparateShareAndLegacyArchiveLoads(t *testing.T) {
+	at := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	d := loadLimitDay{}
+	d.add(at, 10, 12, []cpuwatch.Load{
+		{Owner: cpuwatch.Owner{Master: "shop-master"}, CPU: 2},
+		{CPU: 1},
+		{Owner: cpuwatch.Owner{Kind: cpuwatch.KindOther, Label: "graft-heavy без хозяина"}, CPU: 1},
+	})
+	if d.Unowned != 1 || d.GraftUnowned != 1 {
+		t.Fatalf("unowned buckets = ordinary %.1f, graft %.1f", d.Unowned, d.GraftUnowned)
+	}
+	msg := d.message(nil, 0)
+	if !strings.Contains(msg, "без хозяина — 25.0%") || !strings.Contains(msg, "graft-heavy без хозяина — 25.0%") {
+		t.Fatalf("daily message merged graft share: %s", msg)
+	}
+
+	path := filepath.Join(t.TempDir(), "days.jsonl")
+	if err := os.WriteFile(path, []byte(`{"machine":"old","date":"2026-11-26","minutes":3,"unowned":1}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := archiveCPUDay(path, "new", loadLimitDay{Date: "2026-11-27", Minutes: 1, GraftUnowned: 2}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var old, added cpuDayRecord
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(lines) != 2 || json.Unmarshal([]byte(lines[0]), &old) != nil || json.Unmarshal([]byte(lines[1]), &added) != nil {
+		t.Fatalf("archive lines = %q", b)
+	}
+	if old.Unowned != 1 || old.GraftUnowned != 0 || added.GraftUnowned != 2 {
+		t.Fatalf("legacy/current archive rows = %+v / %+v", old, added)
+	}
+}
+
 func TestLoadLimitEmptyStateDirDoesNotWriteRelativePath(t *testing.T) {
 	a := &app{home: t.TempDir(), stateDir: ""}
 	a.log = slog.New(slog.NewTextHandler(io.Discard, nil))

@@ -185,17 +185,16 @@ func (o *ioOwnerFinder) graftHeavyOwner(cul *iowatch.Culprit) (string, error) {
 	if err != nil || owner != "" {
 		return owner, err
 	}
+	chain := make([]graftowner.Process, len(cul.ParentChain))
 	for i := range cul.ParentChain {
 		parent := &cul.ParentChain[i]
-		if name, _, ok := proc.SessionScope(parent.Cgroup); ok {
-			return name, nil
-		}
-		unit := proc.ServiceUnit(parent.Cgroup)
-		if strings.HasPrefix(unit, "worker-") {
-			return o.workerOwner(unit)
-		}
+		chain[i] = graftowner.Process{PID: parent.PID, PPID: parent.PPID, Comm: parent.Comm, Cgroup: parent.Cgroup}
 	}
-	return "", nil
+	parentOwner, _, err := graftowner.ResolveParentOwner(chain, func(unit string) (string, string, error) {
+		name, err := o.workerOwner(unit)
+		return name, "", err
+	})
+	return parentOwner.Master, err
 }
 
 func (o *ioOwnerFinder) selectedProc(c *iowatch.Culprit) string {

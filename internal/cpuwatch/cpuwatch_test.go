@@ -228,6 +228,59 @@ func TestOwnerGraftHeavyTaskLabel(t *testing.T) {
 	}
 }
 
+func TestOwnerGraftHeavyFallsBackToLaunchingSession(t *testing.T) {
+	procRoot := t.TempDir()
+	heavy := t.TempDir()
+	const pid = 2532477
+	scope := userSlice + "/agents.slice/agents-graft.slice/graft-heavy-2532477.scope"
+	write(t, filepath.Join(heavy, "graft-heavy-2532477.scope"), "tree:exec:go\n")
+	write(t, filepath.Join(procRoot, "2532477", "stat"), "2532477 (graft) S 120 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1\n")
+	write(t, filepath.Join(procRoot, "2532477", "cgroup"), "0::"+scope+"\n")
+	write(t, filepath.Join(procRoot, "120", "stat"), "120 (session) S 1 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1\n")
+	write(t, filepath.Join(procRoot, "120", "cgroup"), "0::"+userSlice+"/agents.slice/agent-glint-master-99.scope\n")
+	r := &Resolver{Home: t.TempDir(), GraftHeavyDir: heavy, ProcRoot: procRoot,
+		MasterForRepo: func(string) (string, error) { return "", nil }}
+	got := r.Owner(&Task{Pid: pid, Cgroup: scope})
+	if got.Master != "glint-master" || got.Label != "tree:exec:go" {
+		t.Fatalf("graft owner with unknown repo mapping = %+v", got)
+	}
+}
+
+func TestOwnerGraftHeavyFindsWorkerJobParent(t *testing.T) {
+	procRoot := t.TempDir()
+	heavy := t.TempDir()
+	jobsDir := t.TempDir()
+	const pid = 2532477
+	scope := userSlice + "/agents.slice/agents-graft.slice/graft-heavy-2532477.scope"
+	worker := userSlice + "/app.slice/worker-job-2026-1205-cpu-owner.service"
+	write(t, filepath.Join(heavy, "graft-heavy-2532477.scope"), "tree:exec:go\n")
+	write(t, filepath.Join(procRoot, "2532477", "stat"), "2532477 (graft) S 120 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1\n")
+	write(t, filepath.Join(procRoot, "2532477", "cgroup"), "0::"+scope+"\n")
+	write(t, filepath.Join(procRoot, "120", "stat"), "120 (worker) S 1 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1\n")
+	write(t, filepath.Join(procRoot, "120", "cgroup"), "0::"+worker+"\n")
+	write(t, filepath.Join(jobsDir, "2026-1205-cpu-owner", "job.json"), `{"id":"2026-1205-cpu-owner","task":"разбор CPU","master":"cpu-master","unit":"worker-job-2026-1205-cpu-owner"}`)
+	r := &Resolver{Home: t.TempDir(), GraftHeavyDir: heavy, ProcRoot: procRoot,
+		Jobs: &Jobs{Dir: jobsDir}, MasterForRepo: func(string) (string, error) { return "", nil }}
+	got := r.Owner(&Task{Pid: pid, Cgroup: scope})
+	if got.Master != "cpu-master" || got.Kind != KindWorker || got.Label != "разбор CPU" {
+		t.Fatalf("graft owner through worker job = %+v", got)
+	}
+}
+
+func TestOwnerGraftHeavyWithoutLiveOwnerHasDistinctLabel(t *testing.T) {
+	procRoot := t.TempDir()
+	heavy := t.TempDir()
+	const pid = 2532477
+	scope := userSlice + "/agents.slice/agents-graft.slice/graft-heavy-2532477.scope"
+	write(t, filepath.Join(heavy, "graft-heavy-2532477.scope"), "tree:exec:go\n")
+	r := &Resolver{Home: t.TempDir(), GraftHeavyDir: heavy, ProcRoot: procRoot,
+		MasterForRepo: func(string) (string, error) { return "", nil }}
+	got := r.Owner(&Task{Pid: pid, Cgroup: scope})
+	if got.Master != "" || got.Label != "graft-heavy без хозяина" {
+		t.Fatalf("owner for an exited graft scope = %+v", got)
+	}
+}
+
 func TestRemoteOwner(t *testing.T) {
 	// ноут: ssh pid 500 держит сокет с локальным портом 40000 (0x9C40), его scope — сессия shop-master
 	laptop := t.TempDir()
