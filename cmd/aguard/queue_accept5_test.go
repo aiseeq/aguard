@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -333,5 +334,61 @@ func TestQueueGateCritOnlyChange(t *testing.T) {
 	}
 	if !strings.Contains(all.String(), "только CRIT: "+work+" (суббота)") {
 		t.Fatalf("строка о смене без причины: %s", all.String())
+	}
+}
+
+// Тикет под git: заметка очереди не пишется — иначе незакоммиченная правка в trunk проекта срывает graft merge ветки,
+// которая меняет тот же файл (queue-note-dirty-trunk, sc2demu 05.12 03:17). Тикет в репо, но вне git — пишется.
+func TestQueueNoteSkipsTrackedTicket(t *testing.T) {
+	b := newQueueBench(t, "[]", "[]")
+	notes, _ := b.noteTk(t)
+	repo := filepath.Join(b.dir, "repo")
+	tracked, untracked := "docs/tasks/20261205-0000-HIGH-a.md", "docs/tasks/20261205-0001-HIGH-b.md"
+	for _, p := range []string{tracked, untracked} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(repo, p)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, p), []byte("# t\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git := func(args ...string) string {
+		cmd := exec.Command("git", append([]string{"-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return string(out)
+	}
+	git("init", "-q")
+	git("add", tracked)
+	git("commit", "-q", "-m", "t")
+	ts := []queue.Ticket{{Key: "p/a", Slug: "a", Dir: repo, Path: tracked}, {Key: "p/b", Slug: "b", Dir: repo, Path: untracked}}
+	if err := b.a.queueTicketNote(context.Background(), b.c.Queue.Tk, ts, queue.PendingNote{Key: "p/a", Line: "строка"}); err != nil {
+		t.Fatal(err)
+	}
+	if n := noteCount(t, notes); n != 0 {
+		t.Fatalf("заметка в тикет под git: %d", n)
+	}
+	if status := git("status", "--porcelain", "--", tracked); status != "" {
+		t.Fatalf("trunk грязный: %q", status)
+	}
+	if err := b.a.queueTicketNote(context.Background(), b.c.Queue.Tk, ts, queue.PendingNote{Key: "p/b", Line: "строка"}); err != nil {
+		t.Fatal(err)
+	}
+	if n := noteCount(t, notes); n != 1 {
+		t.Fatalf("заметка в тикет вне git: %d", n)
+	}
+	// git не ответил: заметки нет, строка в журнале демона, ждущая заметка снимается, а не повторяется каждый проход.
+	log := b.captureLog()
+	gone := []queue.Ticket{{Key: "p/c", Slug: "c", Dir: filepath.Join(b.dir, "нет-папки"), Path: tracked}}
+	if err := b.a.queueTicketNote(context.Background(), b.c.Queue.Tk, gone, queue.PendingNote{Key: "p/c", Line: "строка"}); err != nil {
+		t.Fatalf("ошибка git повторяла бы заметку: %v", err)
+	}
+	if n := noteCount(t, notes); n != 1 {
+		t.Fatalf("заметка при ошибке git: %d", n)
+	}
+	if !strings.Contains(log.String(), "не узнать, под git ли тикет") {
+		t.Fatalf("нет строки в журнале: %s", log)
 	}
 }
