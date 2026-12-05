@@ -518,7 +518,7 @@ func (a *app) tmpRoundContext(ctx context.Context, cfg *policy.Config, dry bool)
 	if err != nil {
 		return err
 	}
-	a.markTmpHolders("/proc", groups)
+	a.markTmpHolders(a.procRoot(), groups)
 	sums, deferred := cfg.Plan(now, groups, live, st, factor)
 	st.Forget(items)
 	litter := make([]report.Rec, 0, len(items))
@@ -590,10 +590,7 @@ func (a *app) tmpGroups(ctx context.Context, cfg *policy.Config, now time.Time, 
 	if !monitorVarTmp {
 		return tmpItems, groups, factor, false, nil
 	}
-	procRoot := a.procDir
-	if procRoot == "" {
-		procRoot = "/proc"
-	}
+	procRoot := a.procRoot()
 	yielder := a.pressureYielder("tmp-var-tmp", func(err error) {
 		a.warn("tmp", "замер машины для паузы обхода /var/tmp", "err", err)
 	}, cfg.Lead, cfg.SendAuth)
@@ -780,7 +777,7 @@ func (a *app) tmpReport(cfg *policy.Config, since time.Duration) error {
 		a.warn("tmp", "часть заданий worker не прочиталась: записи без найденного задания сгруппированы прежним способом", "err", err)
 	}
 	groups := cfg.Over(now, items, factor)
-	a.markTmpHolders("/proc", groups)
+	a.markTmpHolders(a.procRoot(), groups)
 	fmt.Fprintf(a.out, "\n6. Сейчас (режим %s): %s.\n", cfg.Mode, policy.OverText(items, groups, factor))
 	for gi := range groups {
 		for ii := range groups[gi].Items {
@@ -837,7 +834,7 @@ func (a *app) tmpSendTest(cfg *policy.Config, to string, dry bool) error {
 		a.warn("tmp", "часть заданий worker не прочиталась: записи без найденного задания сгруппированы прежним способом", "err", err)
 	}
 	groups := cfg.Over(now, items, factor)
-	a.markTmpHolders("/proc", groups)
+	a.markTmpHolders(a.procRoot(), groups)
 	planned, _ := cfg.Plan(now, groups, live, st, factor)
 	for i := range planned {
 		if planned[i].Target.Key() == target.Key() {
