@@ -116,6 +116,10 @@ type Item struct {
 	HoldsThreshold    bool
 	OwnerGBMin        float64
 	OwnerThresholdGBM float64
+	DiskBacked        bool
+	DiskLastModified  time.Time
+	UnknownHolders    int
+	IgnoreCreatorLive bool
 }
 
 // GBMin — текущий размер записи, умноженный на её возраст.

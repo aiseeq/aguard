@@ -257,6 +257,18 @@ func TestTmpfilesDirectoryQuotedFields(t *testing.T) {
 	}
 }
 
+func TestTmpfilesDirectoryConfiguredRootsAndTmpDefault(t *testing.T) {
+	if got, reason, err := tmpfilesDirectory("d /var/tmp/old 0700 - - -"); err != nil || got != "" || reason != "путь вне корня сводки tmp" {
+		t.Fatalf("обычный tmpfiles parser неожиданно принял /var/tmp: path=%q reason=%q err=%v", got, reason, err)
+	}
+	if got, reason, err := tmpfilesDirectory("d /tmp/old 0700 - - -"); err != nil || got != "/tmp/old" || reason != "" {
+		t.Fatalf("обычный tmpfiles parser изменил /tmp: path=%q reason=%q err=%v", got, reason, err)
+	}
+	if got, reason, err := tmpfilesDirectoryIn("d /var/tmp/old 0700 - - -", []string{"/tmp", "/var/tmp"}); err != nil || got != "/var/tmp/old" || reason != "" {
+		t.Fatalf("настроенный tmpfiles parser не принял /var/tmp: path=%q reason=%q err=%v", got, reason, err)
+	}
+}
+
 func TestTmpfilesEscapeTruncatedHex(t *testing.T) {
 	if _, _, err := tmpfilesEscape(`\x4`, 0); err == nil || err.Error() != `неполная C escape-последовательность \x` {
 		t.Fatalf("обрезанный \\x4: ожидалась ошибка неполного escape, получили %v", err)
@@ -505,10 +517,13 @@ func TestTmpRoundAndReportHonorUserTmpfiles(t *testing.T) {
 			t.Errorf("путь из правила каталога попал в сводку: %s\n%s", path, summary)
 		}
 	}
-	for _, path := range []string{"/tmp/from-link", "/tmp/%h/from-spec", "relative-path", "/var/tmp/outside", "/tmp/neighbor", "/tmp/from-d2"} {
+	for _, path := range []string{"/tmp/from-link", "/tmp/%h/from-spec", "relative-path", "/tmp/neighbor", "/tmp/from-d2"} {
 		if !hasPath(summary, path) {
 			t.Errorf("путь не из применимого правила отсутствует в сводке: %s", path)
 		}
+	}
+	if hasPath(summary, "/var/tmp/outside") {
+		t.Errorf("путь вне настроенных корней попал в сводку: %s", summary)
 	}
 
 	a.out = &bytes.Buffer{}
@@ -517,7 +532,7 @@ func TestTmpRoundAndReportHonorUserTmpfiles(t *testing.T) {
 	}
 	reportText := a.out.(*bytes.Buffer).String()
 	if !strings.Contains(reportText, "живых 6 ") {
-		t.Fatalf("tmp report должен учитывать шесть путей без правила каталога: %s", reportText)
+		t.Fatalf("tmp report должен учитывать шесть записей трекера без правила каталога: %s", reportText)
 	}
 	a.out = &bytes.Buffer{}
 	if err := a.tmpSendTest(&cfg, "lead", true); err != nil {

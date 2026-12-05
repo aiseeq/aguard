@@ -821,7 +821,7 @@ func socketOwner(procRoot string, port int) (int, error) {
 // holdsSocket — среди открытых файлов процесса (папка fd) есть сокет из inodes. Процесс ушёл — нет.
 func holdsSocket(fdDir string, inodes map[string]bool) (bool, error) {
 	found := false
-	err := procscan.ReadFDLinks(fdDir, func(link string) {
+	_, err := procscan.ReadFDLinks(fdDir, func(link string) {
 		if inodes[link] {
 			found = true
 		}

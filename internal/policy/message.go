@@ -96,20 +96,55 @@ func (c *Config) Message(s *Summary, now time.Time, test bool) string {
 	if test {
 		b.WriteString(TestMark + "\n\n")
 	}
-	onlyLiveJobs := len(s.Lines) > 0
-	onlyBusy := len(s.Lines) > 0
+	onlyLiveJobs, onlyBusy := messageKinds(s)
+	writeMessageIntro(&b, s, onlyLiveJobs, onlyBusy)
+	listed := writeMessageLines(&b, c, s, now)
+	if rest := len(s.Lines) - listed + s.Unlisted; rest > 0 {
+		fmt.Fprintf(&b, "\nИ ещё записей: %d (меньше по мере).\n", rest)
+	}
+	writeMessageThreshold(&b, c, s)
+	if !onlyLiveJobs {
+		fmt.Fprintf(&b, " Сводка раз в %s; не убранное за %d сводки уходит выше: сессия-создатель, админ пространства, %s.",
+			HumanAge(c.Interval.D()), c.Escalation.After, c.Lead)
+	}
+	return b.String()
+}
+
+func messageKinds(s *Summary) (onlyLiveJobs, onlyBusy bool) {
+	onlyLiveJobs, onlyBusy = len(s.Lines) > 0, len(s.Lines) > 0
 	for i := range s.Lines {
 		onlyLiveJobs = onlyLiveJobs && s.Lines[i].Rel == RelWorkerLive
 		onlyBusy = onlyBusy && s.Lines[i].Item.Busy
 	}
+	return onlyLiveJobs, onlyBusy
+}
+
+func writeMessageIntro(b *strings.Builder, s *Summary, onlyLiveJobs, onlyBusy bool) {
 	if onlyLiveJobs {
 		b.WriteString("aguard: временные папки заданий worker.\n")
-	} else if onlyBusy {
+		return
+	}
+	if onlyBusy {
 		b.WriteString("aguard: занятые временные записи; дождитесь завершения использующих их процессов.\n")
-	} else {
+		return
+	}
+	allDisk, anyDisk := len(s.Lines) > 0, false
+	for i := range s.Lines {
+		allDisk = allDisk && s.Lines[i].Item.DiskBacked
+		anyDisk = anyDisk || s.Lines[i].Item.DiskBacked
+	}
+	switch {
+	case allDisk:
+		b.WriteString("aguard: сводка по старым временным записям на диске /var/tmp.\n")
+	case anyDisk:
+		b.WriteString("aguard: сводка по временным записям: /tmp — tmpfs (оперативка), /var/tmp — диск.\n")
+	default:
 		b.WriteString("aguard: сводка по временным записям. /tmp и /tmp/claude-tmp — tmpfs, то есть оперативка; " +
 			"записи ниже держат её дольше порога. Ненужное удалите, нужное перенесите на диск в scratchpad сессии.\n")
 	}
+}
+
+func writeMessageLines(b *strings.Builder, c *Config, s *Summary, now time.Time) int {
 	listed := 0
 	section := ""
 	for i := range s.Lines {
@@ -124,52 +159,65 @@ func (c *Config) Message(s *Summary, now time.Time, test bool) string {
 		listed++
 		e := &l.Item.Entry
 		if l.Rel == RelWorkerLive {
-			fmt.Fprintf(&b, "%d. задание %s идёт, папку уберёт worker — %s, %s, возраст %s",
+			fmt.Fprintf(b, "%d. задание %s идёт, папку уберёт worker — %s, %s, возраст %s",
 				listed, l.WorkerJobID, e.Path, HumanBytes(e.Bytes), HumanAge(now.Sub(e.Born)))
 			if l.PreviousBytes > 0 {
-				fmt.Fprintf(&b, ", при прошлом письме %s", HumanBytes(l.PreviousBytes))
+				fmt.Fprintf(b, ", при прошлом письме %s", HumanBytes(l.PreviousBytes))
 			}
 			b.WriteString("\n")
 			continue
 		}
-		fmt.Fprintf(&b, "%d. %s — %s", listed, e.Path, HumanBytes(e.Bytes))
-		if e.Dir {
-			fmt.Fprintf(&b, ", файлов %d", e.Files)
+		if l.Item.DiskBacked {
+			age := now.Sub(l.Item.DiskLastModified)
+			fmt.Fprintf(b, "%d. %s — запись не менялась %s, занимает %s на диске; создал: %s",
+				listed, e.Path, HumanAge(age), HumanBytes(e.Bytes), CreatorText(e.Owner))
+			if l.Item.UnknownHolders > 0 {
+				fmt.Fprintf(b, "; держатели проверены не все (%d процессов недоступны)", l.Item.UnknownHolders)
+			}
+			b.WriteByte('\n')
+			b.WriteString("   действие: " + action(l) + "\n")
+			continue
 		}
-		fmt.Fprintf(&b, ", возраст %s, мера %s ГБ·мин; создал: %s", HumanAge(now.Sub(e.Born)),
-			FormatGBMin(l.Item.GBMin(now)), CreatorText(e.Owner))
+		fmt.Fprintf(b, "%d. %s — %s", listed, e.Path, HumanBytes(e.Bytes))
+		if e.Dir {
+			fmt.Fprintf(b, ", файлов %d", e.Files)
+		}
+		fmt.Fprintf(b, ", возраст %s, мера %s ГБ·мин; создал: %s", HumanAge(now.Sub(e.Born)),
+			FormatGBMin(l.Item.GBMin(now)), CreatorText(l.Item.Entry.Owner))
 		if l.Item.ThresholdKnown {
-			fmt.Fprintf(&b, "; у владельца %s ГБ·мин при пороге %s ГБ·мин",
+			fmt.Fprintf(b, "; у владельца %s ГБ·мин при пороге %s ГБ·мин",
 				FormatGBMin(l.Item.OwnerGBMin), FormatGBMin(l.Item.OwnerThresholdGBM))
 		}
 		if l.Item.Busy {
-			fmt.Fprintf(&b, "; занята: %s (pid %d)", l.Item.BusyCommand, l.Item.BusyPid)
+			fmt.Fprintf(b, "; занята: %s (pid %d)", l.Item.BusyCommand, l.Item.BusyPid)
 		}
 		if l.Item.Fighter != "" {
 			b.WriteString(", боец " + l.Item.Fighter)
 		}
-		b.WriteString("\n   действие: " + action(l))
-		b.WriteString("\n")
+		b.WriteString("\n   действие: " + action(l) + "\n")
 	}
-	if rest := len(s.Lines) - listed; rest > 0 {
-		fmt.Fprintf(&b, "\nИ ещё записей: %d (меньше по мере).\n", rest)
+	return listed
+}
+
+func writeMessageThreshold(b *strings.Builder, c *Config, s *Summary) {
+	allDisk := len(s.Lines) > 0
+	for i := range s.Lines {
+		allDisk = allDisk && s.Lines[i].Item.DiskBacked
+	}
+	if allDisk {
+		return
 	}
 	budget := FormatGBMin(c.Policy.BudgetGBM)
 	if s.Pressure {
-		fmt.Fprintf(&b, "\nПорог %s ГБ·мин на владельца сейчас ужесточён до ×%s: память под давлением.",
+		fmt.Fprintf(b, "\nПорог %s ГБ·мин на владельца сейчас ужесточён до ×%s: память под давлением.",
 			budget, strconv.FormatFloat(s.Factor, 'f', -1, 64))
-	} else {
-		minutes := func(gb float64) string {
-			return HumanAge(time.Duration(c.Policy.BudgetGBM / gb * float64(time.Minute)))
-		}
-		fmt.Fprintf(&b, "\nПорог %s ГБ·мин на владельца (1 ГБ на %s ≈ 100 МБ на %s ≈ 10 МБ на %s).",
-			budget, minutes(1), minutes(100.0/1024), minutes(10.0/1024))
+		return
 	}
-	if !onlyLiveJobs {
-		fmt.Fprintf(&b, " Сводка раз в %s; не убранное за %d сводки уходит выше: сессия-создатель, админ пространства, %s.",
-			HumanAge(c.Interval.D()), c.Escalation.After, c.Lead)
+	minutes := func(gb float64) string {
+		return HumanAge(time.Duration(c.Policy.BudgetGBM / gb * float64(time.Minute)))
 	}
-	return b.String()
+	fmt.Fprintf(b, "\nПорог %s ГБ·мин на владельца (1 ГБ на %s ≈ 100 МБ на %s ≈ 10 МБ на %s).",
+		budget, minutes(1), minutes(100.0/1024), minutes(10.0/1024))
 }
 
 func action(l *Line) string {

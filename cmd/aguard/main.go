@@ -156,6 +156,7 @@ type app struct {
 	tmpFactorForTest     func() float64 // подмена давления памяти в тестах tmp
 	queueCache           queueTicketCache
 	queueExternalAt      time.Time // последний обход внешнего трекера
+	varTmpLastScan       time.Time // последний редкий обход /var/tmp
 	queueNext            map[string]queueNextResult
 	queueWorkers         func() ([]string, error)
 	namesMem             namesMemory // таблица имён cl: прошлая удачная и письмо лиду о битой
@@ -559,7 +560,7 @@ func (a *app) watchers(mw *memwatch.Watcher, judge *restart.Judge) []watcher {
 	return []watcher{
 		{"orphans", func(ctx context.Context, c *config.Config) error { return a.orphansRound(ctx, &c.Orphans, false) },
 			func(c *config.Config) time.Duration { return c.Orphans.Interval.D() }},
-		{"tmp", func(_ context.Context, c *config.Config) error { return a.tmpRound(&c.Tmp, false) },
+		{"tmp", func(ctx context.Context, c *config.Config) error { return a.tmpRoundContext(ctx, &c.Tmp, false) },
 			func(c *config.Config) time.Duration { return c.Tmp.Interval.D() }},
 		{"memory", func(_ context.Context, c *config.Config) error { return a.memoryRound(mw, &c.Memory, false) },
 			func(c *config.Config) time.Duration { return c.Memory.Interval.D() }},

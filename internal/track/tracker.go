@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -540,6 +541,9 @@ func (t *Tracker) startMeasureMode(ctx context.Context, done chan<- measureDone,
 	now := time.Now()
 	job := measureJob{start: now, full: full}
 	for _, e := range t.entries {
+		if e.Path == "/var/tmp" || strings.HasPrefix(e.Path, "/var/tmp/") {
+			continue // отдельный суточный обход tmp-наблюдателя; tracker не замеряет содержимое
+		}
 		// молодые и ещё ни разу не замеренные (найденные сверкой) — каждый тик
 		if full || now.Sub(e.Born) < t.cfg.Young || e.MeasuredAt.IsZero() {
 			job.items = append(job.items, usage{path: e.Path, ino: e.Ino})

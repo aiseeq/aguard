@@ -64,6 +64,9 @@ type inoKey struct {
 // чтения NVMe на lstat, не замер) ~25 мс; у обхода disk 1024 файла: на файл там ещё FIEMAP, вдвое больше вызовов.
 const yieldEvery = 256
 
+// YieldEvery is the maximum number of walked entries between pressure checks.
+const YieldEvery = yieldEvery
+
 // pacer — уступка занятой машине внутри одного замера: перед каждой записью и папкой-контейнером и каждые yieldEvery
 // записей каталога внутри обхода (счёт — на весь замер); паузы и их время — в итог замера.
 type pacer struct {

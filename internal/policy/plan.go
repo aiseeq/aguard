@@ -104,10 +104,12 @@ type Line struct {
 
 // Summary — одна сводка одному адресату.
 type Summary struct {
-	Target   Target
-	Lines    []Line
-	Pressure bool
-	Factor   float64
+	Target         Target
+	Lines          []Line
+	Unlisted       int
+	UnlistedVarTmp int
+	Pressure       bool
+	Factor         float64
 	// NextAt — для отложенной сводки: когда верхней ступени можно повторить
 	// (самый ранний срок среди её строк).
 	NextAt time.Time
@@ -197,21 +199,43 @@ func (c *Config) Plan(now time.Time, groups []Group, live Live, st *UserState, f
 	}
 	sendB, deferB := newSummaries(factor), newSummaries(factor)
 	var busy []busyNotice
+	var items []*Item
 	for _, g := range groups {
 		for i := range g.Items {
 			it := &g.Items[i]
-			if it.WorkerLive {
+			if it.WorkerLive && !it.IgnoreCreatorLive {
 				continue
 			}
-			if notice := c.planItem(now, it, live, st, sendB, deferB); notice != nil {
-				busy = append(busy, *notice)
-			}
+			items = append(items, it)
+		}
+	}
+	// Unnamed rows get room before repeats so a full summary cannot starve
+	// the tail of the candidate list on every pass.
+	sort.SliceStable(items, func(i, j int) bool {
+		left, right := st.Alerts[EntryKey(items[i])], st.Alerts[EntryKey(items[j])]
+		leftSent, rightSent := 0, 0
+		if left != nil {
+			leftSent = left.Sent
+		}
+		if right != nil {
+			rightSent = right.Sent
+		}
+		return leftSent < rightSent
+	})
+	for _, it := range items {
+		if notice := c.planItem(now, it, live, st, sendB, deferB); notice != nil {
+			busy = append(busy, *notice)
 		}
 	}
 	for i := range busy {
 		notice := &busy[i]
 		if (notice.line.Item.Busy && hasActionLine(sendB.by[notice.target.Key()])) || notice.state.LastTarget != notice.target.Key() ||
 			notice.state.LastSent.IsZero() || now.Sub(notice.state.LastSent) >= c.Escalation.TopRepeat.D() {
+			if dst := sendB.by[notice.target.Key()]; dst != nil && len(dst.Lines) >= c.Policy.MaxListed {
+				dst.noteUnlisted(notice.line)
+				deferB.add(notice.target, notice.line, time.Time{})
+				continue
+			}
 			sendB.add(notice.target, notice.line, time.Time{})
 			notice.state.LastTarget, notice.state.LastSent = notice.target.Key(), now
 			continue
@@ -243,6 +267,9 @@ func (c *Config) planItem(now time.Time, it *Item, live Live, st *UserState, sen
 }
 
 func creatorProcessAlive(it *Item, live Live) bool {
+	if it.IgnoreCreatorLive {
+		return false
+	}
 	if it.Entry.Owner == nil || it.Entry.Owner.Proc.Pid <= 0 || it.Entry.Owner.Proc.Start == "" {
 		return false
 	}
@@ -279,6 +306,11 @@ func (c *Config) planUnheldItem(now time.Time, it *Item, as *AlertState, steps [
 		deferB.add(s.t, line, as.LastSent.Add(c.Escalation.TopRepeat.D())) // верхняя ступень уже знает
 		return nil
 	}
+	if dst := sendB.by[s.t.Key()]; dst != nil && len(dst.Lines) >= c.Policy.MaxListed {
+		dst.noteUnlisted(line)
+		deferB.add(s.t, line, time.Time{})
+		return nil
+	}
 	sendB.add(s.t, line, time.Time{})
 	as.Sent++
 	as.LastTarget = s.t.Key()
@@ -292,7 +324,7 @@ func (c *Config) planWorkerLive(now time.Time, groups []Group, live Live, st *Us
 	for _, g := range groups {
 		for i := range g.Items {
 			it := &g.Items[i]
-			if !it.WorkerLive {
+			if !it.WorkerLive || it.IgnoreCreatorLive {
 				continue
 			}
 			key := EntryKey(it)
@@ -316,6 +348,7 @@ func (c *Config) planWorkerLive(now time.Time, groups []Group, live Live, st *Us
 			}
 			dst := sendB.by[t.Key()]
 			if dst != nil && len(dst.Lines) >= c.Policy.MaxListed {
+				dst.noteUnlisted(line)
 				line.DeferredReason = DeferredWorkerNoRoom
 				deferB.add(t, line, liveWorkerNextAt(as))
 				continue
@@ -403,6 +436,13 @@ func (b *summaries) add(t Target, l Line, next time.Time) {
 	s.Lines = append(s.Lines, l)
 	if !next.IsZero() && (s.NextAt.IsZero() || next.Before(s.NextAt)) {
 		s.NextAt = next
+	}
+}
+
+func (s *Summary) noteUnlisted(line Line) {
+	s.Unlisted++
+	if line.Item.DiskBacked {
+		s.UnlistedVarTmp++
 	}
 }
 

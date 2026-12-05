@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/procscan"
@@ -21,49 +22,122 @@ type tmpHolder struct {
 	pid     int
 }
 
+type tmpFileID struct {
+	device uint64
+	inode  uint64
+}
+
 // findTmpHolders проверяет только переданные записи и делает один проход по
 // списку процессов. Сокетные inode сопоставляются с /proc/net/unix.
-func findTmpHolders(procRoot string, entries []policy.Item) (map[string]tmpHolder, error) {
+func findTmpHolders(procRoot string, entries []policy.Item, varRoot string) (map[string]tmpHolder, bool, error) {
+	holders, unknown, _, err := findTmpHoldersDetailed(procRoot, entries, varRoot)
+	return holders, unknown > 0, err
+}
+
+func findTmpHoldersDetailed(procRoot string, entries []policy.Item, varRoot string) (map[string]tmpHolder, int, map[tmpFileID]tmpHolder, error) {
 	holders := make(map[string]tmpHolder)
 	if len(entries) == 0 {
-		return holders, nil
+		return holders, 0, nil, nil
 	}
 	paths := tmpEntryPaths(entries)
+	var tmpPaths, varTmpPaths []string
+	for _, path := range paths {
+		if varRoot != "" && inTmpEntry(path, []string{varRoot}) {
+			varTmpPaths = append(varTmpPaths, path)
+		} else {
+			tmpPaths = append(tmpPaths, path)
+		}
+	}
 	socketPaths, err := readTmpUnixSockets(procRoot, paths)
 	if err != nil {
-		return nil, err
+		return nil, 0, nil, err
 	}
 	procs, err := os.ReadDir(procRoot)
 	if err != nil {
-		return nil, fmt.Errorf("список процессов: %w", err)
+		return nil, 0, nil, fmt.Errorf("список процессов: %w", err)
 	}
+	unknownHolders := 0
+	hardlinkHolders := make(map[tmpFileID]tmpHolder)
 	for _, ent := range procs {
 		pid, err := strconv.Atoi(ent.Name())
 		if err != nil || !ent.IsDir() {
 			continue
 		}
-		procDir := filepath.Join(procRoot, ent.Name())
-		used, err := tmpProcessEntries(procDir, paths, socketPaths)
+		processHolders, unknown, processLinks, err := findTmpProcessHolders(filepath.Join(procRoot, ent.Name()), pid, paths, tmpPaths, varTmpPaths, socketPaths)
 		if err != nil {
-			return nil, fmt.Errorf("pid %d: %w", pid, err)
+			return nil, 0, nil, err
 		}
-		if len(used) == 0 {
-			continue
+		if unknown {
+			unknownHolders++
 		}
-		command, err := tmpProcessCommand(procDir)
-		if err != nil {
-			if proc.Gone(err) {
-				continue
-			}
-			return nil, fmt.Errorf("pid %d command: %w", pid, err)
-		}
-		for entry := range used {
+		for entry, holder := range processHolders {
 			if _, exists := holders[entry]; !exists {
-				holders[entry] = tmpHolder{command: command, pid: pid}
+				holders[entry] = holder
+			}
+		}
+		for id, holder := range processLinks {
+			if _, exists := hardlinkHolders[id]; !exists {
+				hardlinkHolders[id] = holder
 			}
 		}
 	}
-	return holders, nil
+	return holders, unknownHolders, hardlinkHolders, nil
+}
+
+func findTmpProcessHolders(procDir string, pid int, paths, tmpPaths, varTmpPaths []string,
+	socketPaths map[string]string) (map[string]tmpHolder, bool, map[tmpFileID]tmpHolder, error) {
+	uid, uidErr := tmpProcessUID(procDir)
+	sameUID := uidErr == nil && uid == os.Getuid()
+	relevantPaths := paths
+	if !sameUID {
+		// Для /var/tmp неизвестным держателем считается только процесс
+		// демона; обычный /tmp учитывает доступные процессы любого uid.
+		relevantPaths = tmpPaths
+	}
+	if len(relevantPaths) == 0 {
+		return nil, false, nil, nil
+	}
+	used, unknown, processLinks, err := tmpProcessEntries(procDir, relevantPaths, socketPaths, sameUID)
+	if err != nil {
+		return nil, false, nil, fmt.Errorf("pid %d: %w", pid, err)
+	}
+	if len(used) == 0 && len(processLinks) == 0 {
+		return nil, sameUID && len(varTmpPaths) > 0 && unknown, nil, nil
+	}
+	command, err := tmpProcessCommand(procDir)
+	if err != nil {
+		if proc.Gone(err) {
+			return nil, sameUID && len(varTmpPaths) > 0 && unknown, nil, nil
+		}
+		command = "?"
+	}
+	holders := make(map[string]tmpHolder, len(used))
+	for entry := range used {
+		holders[entry] = tmpHolder{command: command, pid: pid}
+	}
+	linkHolders := make(map[tmpFileID]tmpHolder, len(processLinks))
+	for id := range processLinks {
+		linkHolders[id] = tmpHolder{command: command, pid: pid}
+	}
+	return holders, sameUID && len(varTmpPaths) > 0 && unknown, linkHolders, nil
+}
+
+func tmpProcessUID(procDir string) (int, error) {
+	status, err := os.ReadFile(filepath.Join(procDir, "status"))
+	if err != nil {
+		return 0, fmt.Errorf("читать status процесса: %w", err)
+	}
+	for line := range strings.SplitSeq(string(status), "\n") {
+		if after, ok := strings.CutPrefix(line, "Uid:"); ok {
+			fields := strings.Fields(after)
+			if len(fields) == 0 {
+				break
+			}
+			uid, err := strconv.Atoi(fields[0])
+			return uid, err
+		}
+	}
+	return 0, errors.New("status процесса без Uid")
 }
 
 func tmpEntryPaths(entries []policy.Item) []string {
@@ -112,8 +186,10 @@ func parseTmpUnixSocket(line string, paths []string) (inode, path string, ok boo
 	return inode, path, inTmpEntry(path, paths)
 }
 
-func tmpProcessEntries(procDir string, paths []string, sockets map[string]string) (map[string]bool, error) {
+func tmpProcessEntries(procDir string, paths []string, sockets map[string]string, sameUID bool) (map[string]bool, bool, map[tmpFileID]struct{}, error) {
 	used := map[string]bool{}
+	hardlinks := map[tmpFileID]struct{}{}
+	unknown := false
 	mark := func(path string) {
 		for _, entry := range paths {
 			if inTmpEntry(path, []string{entry}) {
@@ -123,11 +199,13 @@ func tmpProcessEntries(procDir string, paths []string, sockets map[string]string
 	}
 	if cwd, err := os.Readlink(filepath.Join(procDir, "cwd")); err == nil {
 		mark(strings.TrimSuffix(cwd, " (deleted)"))
-	} else if !proc.Gone(err) && !os.IsPermission(err) {
-		return nil, fmt.Errorf("cwd: %w", err)
+	} else if os.IsPermission(err) {
+		unknown = true
+	} else if !proc.Gone(err) {
+		return nil, false, nil, fmt.Errorf("cwd: %w", err)
 	}
 	fdDir := filepath.Join(procDir, "fd")
-	err := procscan.ReadFDLinks(fdDir, func(link string) {
+	fdUnknown, err := procscan.ReadFDLinksWithPath(fdDir, func(fdPath, link string) {
 		if inode, ok := tmpSocketInode(link); ok {
 			if path := sockets[inode]; path != "" {
 				mark(path)
@@ -136,11 +214,25 @@ func tmpProcessEntries(procDir string, paths []string, sockets map[string]string
 		}
 		link = strings.TrimSuffix(link, " (deleted)")
 		mark(link)
+		if sameUID && !inTmpEntry(link, paths) {
+			info, statErr := os.Stat(fdPath)
+			if statErr != nil {
+				if !proc.Gone(statErr) {
+					unknown = true
+				}
+				return
+			}
+			stat, ok := info.Sys().(*syscall.Stat_t)
+			if !ok || stat.Nlink <= 1 || !info.Mode().IsRegular() {
+				return
+			}
+			hardlinks[tmpFileID{device: uint64(stat.Dev), inode: stat.Ino}] = struct{}{}
+		}
 	})
 	if err != nil {
-		return nil, fmt.Errorf("fd: %w", err)
+		return nil, false, nil, fmt.Errorf("fd: %w", err)
 	}
-	return used, nil
+	return used, unknown || fdUnknown, hardlinks, nil
 }
 
 func tmpSocketInode(link string) (string, bool) {
@@ -202,14 +294,24 @@ func markTmpHolders(groups []policy.Group, holders map[string]tmpHolder) {
 }
 
 func (a *app) markTmpHolders(procRoot string, groups []policy.Group) {
+	a.markTmpHoldersExceptRoot(procRoot, groups, varTmpRoot)
+}
+
+func (a *app) markTmpHoldersExceptRoot(procRoot string, groups []policy.Group, excludedRoot string) {
 	var entries []policy.Item
 	for gi := range groups {
-		entries = append(entries, groups[gi].Items...)
+		for ii := range groups[gi].Items {
+			item := &groups[gi].Items[ii]
+			if inTmpEntry(item.Entry.Path, []string{excludedRoot}) {
+				continue
+			}
+			entries = append(entries, *item)
+		}
 	}
 	if len(entries) == 0 {
 		return
 	}
-	holders, err := findTmpHolders(procRoot, entries)
+	holders, _, err := findTmpHolders(procRoot, entries, "")
 	if err != nil {
 		a.warn("tmp", "занятость записей не проверена", "err", err)
 		return

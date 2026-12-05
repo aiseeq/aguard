@@ -91,7 +91,7 @@ func TestTmpInUseFindsOpenFileAndUnixListenerThenReleases(t *testing.T) {
 		{Entry: record.Entry{Path: socketEntry}},
 	}
 	scanStarted := time.Now()
-	holders, err := findTmpHolders("/proc", items)
+	holders, _, err := findTmpHolders("/proc", items, "")
 	t.Logf("findTmpHolders (/proc live): %s", time.Since(scanStarted))
 	if err != nil {
 		t.Fatal(err)
@@ -133,7 +133,7 @@ func TestTmpInUseFindsOpenFileAndUnixListenerThenReleases(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	holders, err = findTmpHolders("/proc", items)
+	holders, _, err = findTmpHolders("/proc", items, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +153,7 @@ func TestTmpInUseDetectsCwd(t *testing.T) {
 	if err := os.Symlink(entry, filepath.Join(procDir, "cwd")); err != nil {
 		t.Fatal(err)
 	}
-	holders, err := findTmpHolders(procRoot, []policy.Item{{Entry: record.Entry{Path: entry}}})
+	holders, _, err := findTmpHolders(procRoot, []policy.Item{{Entry: record.Entry{Path: entry}}}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,12 +168,95 @@ func TestTmpInUseDetectsDeletedFD(t *testing.T) {
 	if err := os.Symlink(entry+" (deleted)", filepath.Join(procDir, "fd", "3")); err != nil {
 		t.Fatal(err)
 	}
-	holders, err := findTmpHolders(procRoot, []policy.Item{{Entry: record.Entry{Path: entry}}})
+	holders, _, err := findTmpHolders(procRoot, []policy.Item{{Entry: record.Entry{Path: entry}}}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if holders[entry].pid != 42002 {
 		t.Fatalf("fd на удалённый файл не найден: %+v", holders)
+	}
+}
+
+func TestTmpInUseForeignUIDFilterOnlyAppliesToVarTmp(t *testing.T) {
+	tmpRoot, varRoot, procRoot := t.TempDir(), t.TempDir(), t.TempDir()
+	tmpEntry := filepath.Join(tmpRoot, "tmp-entry")
+	varEntry := filepath.Join(varRoot, "var-entry")
+	for _, path := range []string{tmpEntry, varEntry} {
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	varFile := filepath.Join(varEntry, "held")
+	if err := os.WriteFile(varFile, []byte("held"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	foreignUID := os.Getuid() + 1
+	foreignTmp := filepath.Join(procRoot, "401")
+	if err := os.Mkdir(foreignTmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFakeTmpUID(t, foreignTmp, foreignUID)
+	if err := os.WriteFile(filepath.Join(foreignTmp, "comm"), []byte("holder\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(foreignTmp, "cmdline"), []byte("holder\x00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(tmpEntry, filepath.Join(foreignTmp, "cwd")); err != nil {
+		t.Fatal(err)
+	}
+	foreignVar := filepath.Join(procRoot, "402")
+	if err := os.MkdirAll(filepath.Join(foreignVar, "fd"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFakeTmpUID(t, foreignVar, foreignUID)
+	if err := os.WriteFile(filepath.Join(foreignVar, "comm"), []byte("foreign-holder\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(foreignVar, "cmdline"), []byte("foreign-holder\x00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(varFile, filepath.Join(foreignVar, "fd", "3")); err != nil {
+		t.Fatal(err)
+	}
+	items := []policy.Item{{Entry: record.Entry{Path: tmpEntry}}, {Entry: record.Entry{Path: varEntry}}}
+	holders, unknown, err := findTmpHolders(procRoot, items, varEntry)
+	if err != nil || unknown {
+		t.Fatalf("foreign holder scan: unknown=%v err=%v", unknown, err)
+	}
+	if holders[tmpEntry].pid != 401 {
+		t.Fatalf("чужой uid не учтён для /tmp: %+v", holders)
+	}
+	if _, ok := holders[varEntry]; ok {
+		t.Fatalf("чужой uid учтён для /var/tmp: %+v", holders)
+	}
+	groups := []policy.Group{{Items: []policy.Item{{Entry: record.Entry{Path: tmpEntry}}, {Entry: record.Entry{Path: varEntry}}}}}
+	a := &app{}
+	a.markTmpHoldersExceptRoot(procRoot, groups, varRoot)
+	if !groups[0].Items[0].Busy || groups[0].Items[1].Busy {
+		t.Fatalf("общий поиск повторно учёл держателя /var/tmp или пропустил /tmp: tmp=%+v var=%+v", groups[0].Items[0], groups[0].Items[1])
+	}
+
+	ownVar := filepath.Join(procRoot, "403")
+	if err := os.MkdirAll(filepath.Join(ownVar, "fd"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFakeTmpUID(t, ownVar, os.Getuid())
+	if err := os.WriteFile(filepath.Join(ownVar, "comm"), []byte("holder\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ownVar, "cmdline"), []byte("holder\x00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(varFile, filepath.Join(ownVar, "fd", "4")); err != nil {
+		t.Fatal(err)
+	}
+	holders, unknown, err = findTmpHolders(procRoot, items, varEntry)
+	if err != nil || unknown {
+		t.Fatalf("own holder scan: unknown=%v err=%v", unknown, err)
+	}
+	if holders[tmpEntry].pid != 401 || holders[varEntry].pid != 403 {
+		t.Fatalf("держатели двух корней = %+v; ожидаются /tmp:401, /var/tmp:403", holders)
 	}
 }
 
@@ -187,6 +270,9 @@ func fakeTmpProc(t *testing.T, procRoot string, pid int) string {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(procDir, "cmdline"), []byte("holder\x00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(procDir, "status"), fmt.Appendf(nil, "Name:\tholder\nUid:\t%d\t%d\t%d\t%d\n", os.Getuid(), os.Getuid(), os.Getuid(), os.Getuid()), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return procDir

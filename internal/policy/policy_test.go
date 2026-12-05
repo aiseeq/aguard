@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -634,6 +635,36 @@ func TestLiveWorkerJobTmpRouting(t *testing.T) {
 	}
 }
 
+func TestVarTmpWorkerLiveCreatorDoesNotSuppressUnheldEntry(t *testing.T) {
+	c := cfg()
+	master := Target{Name: "alpha-master", Pid: 14, Socket: "/s/14.sock"}
+	live := newLive(master)
+	live.worker["worker-J.service"] = WorkerJob{ID: "J", Master: master.Name, Cwd: home + "/work/project", Live: true}
+	item := Item{
+		Entry:        entry("/var/tmp/old-worker-entry", gib, 9*24*time.Hour, nil),
+		WorkerMaster: master.Name, WorkerCwd: home + "/work/project", WorkerJobID: "J",
+		WorkerLive: true, IgnoreCreatorLive: true,
+	}
+	groups := []Group{{Key: "worker-J", Class: ClassUnknown, Items: []Item{item}}}
+	send, _ := c.Plan(t0, groups, live, &UserState{}, 1)
+	if len(send) != 1 || len(send[0].Lines) != 1 {
+		t.Fatalf("неудерживаемая запись /var/tmp подавлена живым заданием: %+v", send)
+	}
+	line := send[0].Lines[0]
+	if line.Item.Entry.Path != item.Entry.Path || line.Rel == RelWorkerLive || strings.Contains(c.Message(&send[0], t0, false), "задание J идёт") {
+		t.Fatalf("запись /var/tmp ушла в маршрут живого задания: %+v", line)
+	}
+
+	tmp := item
+	tmp.Entry.Path = "/tmp/live-worker-entry"
+	tmp.IgnoreCreatorLive = false
+	tmpState := &UserState{}
+	tmpSend, tmpDeferred := c.Plan(t0, []Group{{Key: "worker-J", Class: ClassUnknown, Items: []Item{tmp}}}, live, tmpState, 1)
+	if len(tmpSend) != 0 || len(tmpDeferred) != 1 || tmpDeferred[0].Lines[0].Rel != RelWorkerLive {
+		t.Fatalf("маршрут живого /tmp изменился: send=%+v deferred=%+v", tmpSend, tmpDeferred)
+	}
+}
+
 func TestLiveWorkerRepeatPolicy(t *testing.T) {
 	c := cfg()
 	master := Target{Name: "alpha-master", Pid: 14, Socket: "/s/14.sock"}
@@ -918,6 +949,78 @@ func TestMessage(t *testing.T) {
 	if !strings.Contains(short, "ужесточён до ×0.25") {
 		t.Error("нет пометки давления")
 	}
+}
+
+func TestMessageVarTmpUsesDiskAgeTextAndTmpKeepsMemoryText(t *testing.T) {
+	c := cfg()
+	lastModified := t0.Add(-9 * 24 * time.Hour)
+	varTmp := Summary{Target: tLead, Lines: []Line{{Item: Item{
+		Entry: entry("/var/tmp/old", gib, 20*24*time.Hour, nil), DiskBacked: true, DiskLastModified: lastModified,
+	}, Rel: RelNoCreator}}}
+	got := c.Message(&varTmp, t0, false)
+	if !strings.Contains(got, "не менялась 9 д, занимает 1.0 ГБ на диске") || strings.Contains(got, "оператив") ||
+		strings.Contains(got, "ГБ·мин") || strings.Contains(got, "давлен") {
+		t.Fatalf("текст /var/tmp должен описывать диск и возраст:\n%s", got)
+	}
+	tmp := Summary{Target: tLead, Lines: []Line{{Item: Item{Entry: entry("/tmp/old", gib, time.Hour, nil)}, Rel: RelNoCreator}}}
+	if got := c.Message(&tmp, t0, false); !strings.Contains(got, "оперативка") || !strings.Contains(got, "ГБ·мин") {
+		t.Fatalf("текст /tmp изменился:\n%s", got)
+	}
+}
+
+func TestPlanOnlyMarksListedRowsAndDrainsPendingRowsNextSummary(t *testing.T) {
+	c := cfg()
+	c.Policy.MaxListed = 15
+	live := newLive(tLead)
+	items := make([]Item, 20)
+	for i := range items {
+		items[i] = Item{Entry: entry(fmt.Sprintf("/tmp/item-%02d", i), gib, time.Hour, plainOwner("go", me)),
+			Class: ClassNonAgent, OwnerKey: "writer"}
+	}
+	items[19].Entry.Path = "/var/tmp/unlisted"
+	items[19].DiskBacked = true
+	group := []Group{{Key: "writer", Class: ClassNonAgent, Items: items}}
+	st := &UserState{}
+	send, deferred := c.Plan(t0, group, live, st, 1)
+	if len(send) != 1 || len(send[0].Lines) != 15 || countLines(deferred) != 5 {
+		t.Fatalf("первая сводка отправлено/отложено = %d/%d, want 15/5", countLines(send), countLines(deferred))
+	}
+	if send[0].Unlisted != 5 || send[0].UnlistedVarTmp != 1 {
+		t.Fatalf("неучтённый хвост сводки: unlisted=%d varTmp=%d, want 5/1", send[0].Unlisted, send[0].UnlistedVarTmp)
+	}
+	if msg := c.Message(&send[0], t0, false); !strings.Contains(msg, "И ещё записей: 5") {
+		t.Fatalf("сводка не сообщает о непоказанном хвосте из пяти записей:\n%s", msg)
+	}
+	for i := range items {
+		got := st.Alerts[EntryKey(&items[i])].Sent
+		want := 0
+		if i < 15 {
+			want = 1
+		}
+		if got != want {
+			t.Fatalf("строка %d отмечена %d раз, want %d", i, got, want)
+		}
+	}
+	send, _ = c.Plan(t0.Add(time.Minute), group, live, st, 1)
+	listed := map[string]bool{}
+	for _, sum := range send {
+		for _, line := range sum.Lines {
+			listed[line.Item.Entry.Path] = true
+		}
+	}
+	for i := 15; i < 20; i++ {
+		if !listed[items[i].Entry.Path] || st.Alerts[EntryKey(&items[i])].Sent != 1 {
+			t.Fatalf("отложенная строка %s не попала в следующую сводку", items[i].Entry.Path)
+		}
+	}
+}
+
+func countLines(sums []Summary) int {
+	total := 0
+	for i := range sums {
+		total += len(sums[i].Lines)
+	}
+	return total
 }
 
 func TestHumanFormats(t *testing.T) {

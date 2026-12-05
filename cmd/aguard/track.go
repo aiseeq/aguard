@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"time"
 
@@ -84,6 +85,13 @@ func (a *app) trackInstances() []track.Config {
 		a.warn("track", "конфиг для письма о pressure", "err", cfgErr)
 	}
 	for i := range insts {
+		if cfgErr == nil && insts[i].Name == "track" {
+			insts[i].Roots = append([]string(nil), cfg.Tmp.Roots...)
+			insts[i].Containers = nil
+			if slices.Contains(cfg.Tmp.Roots, "/tmp") {
+				insts[i].Containers = []string{"/tmp/claude-tmp"}
+			}
+		}
 		name := insts[i].Name
 		insts[i].Yield = a.pressureYielder("track", func(err error) {
 			a.warn("track", "замер машины для паузы замера", "name", name, "err", err)

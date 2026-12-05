@@ -5,6 +5,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -13,6 +14,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -379,6 +381,10 @@ func tmpfilesEscape(line string, i int) (string, int, error) {
 
 // tmpfilesDirectory разбирает тип и путь правила, возвращая причину пропуска.
 func tmpfilesDirectory(line string) (path, reason string, err error) {
+	return tmpfilesDirectoryIn(line, []string{tmpSummaryRoot})
+}
+
+func tmpfilesDirectoryIn(line string, roots []string) (path, reason string, err error) {
 	fields, err := tmpfilesFields(line)
 	if err != nil {
 		return "", "", err
@@ -411,14 +417,21 @@ func tmpfilesDirectory(line string) (path, reason string, err error) {
 		return "", "путь не абсолютный", nil
 	}
 	path = filepath.Clean(path)
-	rel, err := filepath.Rel(tmpSummaryRoot, path)
-	if err != nil {
-		return "", "", fmt.Errorf("путь %q: проверить корень сводки tmp: %w", path, err)
+	root := ""
+	for _, candidate := range roots {
+		rel, relErr := filepath.Rel(candidate, path)
+		if relErr != nil {
+			return "", "", fmt.Errorf("путь %q: проверить корень сводки tmp: %w", path, relErr)
+		}
+		if rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			root = candidate
+			break
+		}
 	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if root == "" {
 		return "", "путь вне корня сводки tmp", nil
 	}
-	if rel == "." { // d /tmp — сама папка сводки: исключить её значило бы молча выключить всю сводку
+	if path == root { // d /tmp — сама папка сводки: исключить её значило бы молча выключить всю сводку
 		return "", "корень сводки tmp", nil
 	}
 	return path, "", nil
@@ -451,7 +464,7 @@ func (a *app) tmpConfig(cfg *policy.Config) *policy.Config {
 			if line == "" || strings.HasPrefix(line, "#") {
 				continue
 			}
-			path, reason, parseErr := tmpfilesDirectory(line)
+			path, reason, parseErr := tmpfilesDirectoryIn(line, cfg.Roots)
 			if parseErr != nil {
 				a.log.Debug("aguard tmp: строка user-tmpfiles.d пропущена", "path", name, "line", lineNo, "reason", parseErr.Error(), "text", line)
 				continue
@@ -474,6 +487,10 @@ func (a *app) tmpConfig(cfg *policy.Config) *policy.Config {
 
 // tmpRound — один проход: учёт, план, доставка (или запись в observe), кеши.
 func (a *app) tmpRound(cfg *policy.Config, dry bool) error {
+	return a.tmpRoundContext(context.Background(), cfg, dry)
+}
+
+func (a *app) tmpRoundContext(ctx context.Context, cfg *policy.Config, dry bool) error {
 	cfg = a.tmpConfig(cfg)
 	now := time.Now()
 	snap, err := a.snapshot(cfg)
@@ -497,8 +514,10 @@ func (a *app) tmpRound(cfg *policy.Config, dry bool) error {
 		a.warn("tmp", "часть заданий worker не прочиталась: записи без найденного задания сгруппированы прежним способом", "err", err)
 		a.note("tmp", "worker_lookup_failed", "", "", 1, "errors")
 	}
-	factor := a.tmpFactor(cfg)
-	groups := cfg.Over(now, items, factor)
+	tmpItems, groups, factor, varTmpScanned, err := a.tmpGroups(ctx, cfg, now, items)
+	if err != nil {
+		return err
+	}
 	a.markTmpHolders("/proc", groups)
 	sums, deferred := cfg.Plan(now, groups, live, st, factor)
 	st.Forget(items)
@@ -513,10 +532,11 @@ func (a *app) tmpRound(cfg *policy.Config, dry bool) error {
 
 	if dry {
 		a.printDry(cfg, groups, sums, deferred, now)
-		a.caches(cfg, items, true)
+		a.caches(cfg, tmpItems, true)
 		return nil
 	}
 	var texts []byte
+	varTmpSendFailed := false
 	for i := range sums {
 		s := &sums[i]
 		msg := cfg.Message(s, now, false)
@@ -528,6 +548,9 @@ func (a *app) tmpRound(cfg *policy.Config, dry bool) error {
 			continue
 		}
 		if err := a.tmpSend(cfg, s.Target, "tmp.summary", msg); err != nil {
+			if summaryHasVarTmp(s) {
+				varTmpSendFailed = true
+			}
 			quiet := a.quietFailure("tmp", err)
 			if !quiet {
 				a.log.Warn("aguard tmp: сводка не доставлена", "to", s.Target.Key(), "err", err)
@@ -539,13 +562,74 @@ func (a *app) tmpRound(cfg *policy.Config, dry bool) error {
 		a.log.Info("aguard tmp: сводка", "to", s.Target.Key(), "entries", len(s.Lines), "bytes", policy.HumanBytes(total))
 		a.note("tmp", "sent", "", s.Target.Key(), int64(len(s.Lines)), "entries")
 	}
+	a.finishVarTmpScan(now, varTmpScanned, varTmpSendFailed)
 	if len(texts) > 0 {
 		if err := os.WriteFile(filepath.Join(a.dir("tmp"), "last-summaries.txt"), texts, 0o600); err != nil {
 			a.warn("tmp", "последние сводки", "err", err)
 		}
 	}
-	a.caches(cfg, items, false)
+	a.caches(cfg, tmpItems, false)
 	return a.saveUserState(st)
+}
+
+func (a *app) tmpGroups(ctx context.Context, cfg *policy.Config, now time.Time, items []policy.Item) ([]policy.Item, []policy.Group, float64, bool, error) {
+	var tmpItems, varItems []policy.Item
+	monitorVarTmp := slices.Contains(cfg.Roots, varTmpRoot) && (a.varTmpLastScan.IsZero() || now.Sub(a.varTmpLastScan) >= cfg.VarTmpInterval.D())
+	for i := range items {
+		item := &items[i]
+		if inTmpEntry(item.Entry.Path, []string{varTmpRoot}) {
+			if monitorVarTmp {
+				varItems = append(varItems, *item)
+			}
+			continue
+		}
+		tmpItems = append(tmpItems, *item)
+	}
+	factor := a.tmpFactor(cfg)
+	groups := cfg.Over(now, tmpItems, factor)
+	if !monitorVarTmp {
+		return tmpItems, groups, factor, false, nil
+	}
+	procRoot := a.procDir
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	yielder := a.pressureYielder("tmp-var-tmp", func(err error) {
+		a.warn("tmp", "замер машины для паузы обхода /var/tmp", "err", err)
+	}, cfg.Lead, cfg.SendAuth)
+	var entryErrors []error
+	var scanErr error
+	var varGroups []policy.Group
+	varGroups, entryErrors, scanErr = varTmpGroups(ctx, varTmpRoot, varItems, now, cfg.VarTmpAge.D(), int64(cfg.Policy.MinEntry), a.uid, procRoot, yielder.Wait)
+	for _, entryErr := range entryErrors {
+		a.log.Warn("aguard tmp: запись /var/tmp неизвестна, пропущена", "err", entryErr)
+	}
+	if scanErr != nil {
+		a.warn("tmp", "записи /var/tmp не проверены", "err", scanErr)
+		if ctx.Err() != nil {
+			return nil, nil, factor, false, ctx.Err()
+		}
+		return tmpItems, groups, factor, false, nil
+	}
+	return tmpItems, append(groups, varGroups...), factor, true, nil
+}
+
+func summaryHasVarTmp(sum *policy.Summary) bool {
+	if sum.UnlistedVarTmp > 0 {
+		return true
+	}
+	for i := range sum.Lines {
+		if sum.Lines[i].Item.DiskBacked {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *app) finishVarTmpScan(now time.Time, scanned, undelivered bool) {
+	if scanned && !undelivered {
+		a.varTmpLastScan = now
+	}
 }
 
 func tmpLitterLogText(recs []report.Rec) string {

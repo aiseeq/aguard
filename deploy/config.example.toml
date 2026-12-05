@@ -59,6 +59,9 @@ reason = "pause-процесс rootless podman: держит namespace всех 
 # alert   — шлёт сводки в сессии Claude Code.
 mode = "observe"
 interval = "5m"
+roots = ["/tmp", "/var/tmp"]
+var_tmp_age = "168h"       # /var/tmp: возраст самого свежего файла записи; порог размера — tmp.policy.min_entry
+var_tmp_interval = "24h"  # отдельный обход /var/tmp
 fighters = ["opencode", "opencode.exe", "codex", "claude"]   # comm бойцов между создателем и сессией
 ignore = ["/tmp/.X11-unix", "/tmp/.ICE-unix", "/tmp/.font-unix", "/tmp/cc-socks"]
 

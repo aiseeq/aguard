@@ -97,6 +97,22 @@ func TestMeasurePausedSameResult(t *testing.T) {
 	}
 }
 
+func TestTrackerDoesNotMeasureVarTmpEntries(t *testing.T) {
+	now := time.Now()
+	tr := &Tracker{
+		cfg: Config{Young: time.Minute},
+		entries: map[string]*record.Entry{
+			"/var/tmp/aguard-measure-sentinel": {Path: "/var/tmp/aguard-measure-sentinel", Born: now.Add(-time.Hour), MeasuredAt: now},
+		},
+	}
+	done := make(chan measureDone, 1)
+	tr.startMeasureMode(context.Background(), done, false, false)
+	if tr.measuring {
+		<-done
+		t.Fatal("tracker started a content measurement for /var/tmp")
+	}
+}
+
 // Отмена в паузе (остановка демона): замер выходит сразу, обход дальше не идёт (ни во вложенной папке, ни в
 // записи-родителе), итог помечен прерванным.
 func TestMeasureCancelInPause(t *testing.T) {

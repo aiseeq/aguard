@@ -109,6 +109,8 @@ reason = "pause"
 [tmp]
 mode = "alert"
 interval = "2m"
+roots = ["/tmp", "/var/tmp"]
+var_tmp_age = "168h"
 [tmp.policy]
 min_entry = "2MB"
 budget_gb_min = 6
@@ -127,6 +129,9 @@ interval = "30s"
 	}
 	if c.Tmp.Mode != policy.ModeAlert || c.Tmp.Interval.D() != 2*time.Minute || c.Tmp.Policy.MinEntry != policy.Size(2<<20) {
 		t.Errorf("tmp разобран неверно: %+v", c.Tmp)
+	}
+	if len(c.Tmp.Roots) != 2 || c.Tmp.Roots[0] != "/tmp" || c.Tmp.Roots[1] != "/var/tmp" || c.Tmp.VarTmpAge.D() != 7*24*time.Hour {
+		t.Errorf("корни/срок tmp разобраны неверно: roots=%v age=%v", c.Tmp.Roots, c.Tmp.VarTmpAge.D())
 	}
 	if c.Tmp.Policy.MinOwner != policy.Size(5<<20) || c.Tmp.Escalation.After != 2 {
 		t.Error("значения tmp по умолчанию потерялись")
