@@ -10,13 +10,16 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/orphans"
 	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/aguard/internal/worktree"
 	"github.com/aiseeq/akit/proc"
 	"github.com/aiseeq/akit/session"
 	"golang.org/x/sys/unix"
@@ -93,11 +96,16 @@ func (a *app) orphansRound(ctx context.Context, cfg *orphans.Config, dry bool) e
 		a.warn("orphans", "состояние сброшено", "err", err)
 	}
 	trees := orphans.Plan(snap, cfg, st.Seen)
+	graftExecutable, graftErr := a.refreshGraftExecutable()
+	warnGraftExecutable(a, graftErr)
 	var locks orphans.LockSnapshot
 	if len(trees) > 0 {
 		var locksErr error
 		locks, locksErr = orphans.ReadLocks(root)
 		warnOrphanLocks(a, locksErr)
+		if graftErr = locks.AddGraftWaitState(root, a.home, graftExecutable); graftErr != nil {
+			a.log.Warn("aguard orphans: ожидание очереди graft неизвестно", "err", graftErr)
+		}
 	}
 	measures := orphanMeasurements(trees, snap, root, a.cgroupRoot(), now, a.orphansIO, func(err error) {
 		a.log.Warn("aguard orphans: замер прогресса неизвестен", "err", err)
@@ -134,9 +142,43 @@ func (a *app) orphansRound(ctx context.Context, cfg *orphans.Config, dry bool) e
 	return st.Save(a.orphansState())
 }
 
+func currentGraftExecutable() (orphans.GraftExecutable, error) {
+	path, err := exec.LookPath("graft")
+	if err != nil {
+		return orphans.GraftExecutable{}, fmt.Errorf("find graft in PATH: %w", err)
+	}
+	return orphans.IdentifyGraftExecutable(path)
+}
+
+func (a *app) refreshGraftExecutable() (orphans.GraftExecutable, error) {
+	identify := a.graftExecutable
+	if identify == nil {
+		identify = currentGraftExecutable
+	}
+	current, err := identify()
+	if err == nil && current.Valid {
+		identity := orphans.GraftIdentity{Device: current.Device, Inode: current.Inode}
+		if found := slices.Index(a.graftIdentities, identity); found >= 0 {
+			a.graftIdentities = slices.Delete(a.graftIdentities, found, found+1)
+		}
+		a.graftIdentities = append(a.graftIdentities, identity)
+		if len(a.graftIdentities) > 16 {
+			a.graftIdentities = slices.Clone(a.graftIdentities[len(a.graftIdentities)-16:])
+		}
+	}
+	current.Seen = slices.Clone(a.graftIdentities)
+	return current, err
+}
+
 func warnOrphanLocks(a *app, err error) {
 	if err != nil {
 		a.log.Warn("aguard orphans: ожидание замка неизвестно", "err", err)
+	}
+}
+
+func warnGraftExecutable(a *app, err error) {
+	if err != nil {
+		a.log.Warn("graft executable identity unavailable", "err", err)
 	}
 }
 
@@ -172,8 +214,7 @@ func (a *app) busyDue(st *orphans.State, t *orphans.Tree, now time.Time) bool {
 	}
 	key := t.RootKey()
 	last := st.Busy[key]
-	lockReason := t.Reason == orphans.ReasonLockWait || t.Reason == orphans.ReasonLockUnknown
-	return last.IsZero() || now.Sub(last) >= 24*time.Hour || (lockReason && st.BusyReason[key] != t.Reason)
+	return last.IsZero() || now.Sub(last) >= 24*time.Hour
 }
 
 func (a *app) orphansBusyObserve(cfg *orphans.Config, trees []orphans.Tree, info map[string]orphans.SessionInfo,
@@ -233,7 +274,10 @@ func busyAction(t *orphans.Tree, result orphans.WindowResult) string {
 	if t.Reason == orphans.ReasonLockWait {
 		return "ждёт замка, снимать — решение мастера"
 	}
-	if t.Reason == orphans.ReasonLockUnknown {
+	if t.Reason == orphans.ReasonLockUnknown || t.Reason == orphans.ReasonGraftUnknown {
+		if t.Reason == orphans.ReasonGraftUnknown {
+			return "ожидание graft неизвестно, снимать — решение мастера"
+		}
 		return "ожидание замка неизвестно, снимать — решение мастера"
 	}
 	return busyDelta(result) + "; " + busyCommand(t)
@@ -263,8 +307,12 @@ func busyMessage(t *orphans.Tree, now time.Time, result orphans.WindowResult, cw
 			t.Root.Comm, t.Root.Pid, clip(t.Root.Args), policy.HumanAge(now.Sub(t.Root.StartAt)),
 			t.Session.Pid, t.Session.ID, cwd)
 	}
-	if t.Reason == orphans.ReasonLockUnknown {
-		return fmt.Sprintf("aguard orphans: ожидание замка неизвестно, снятие не выполнялось.\nПроцесс: %s pid %d (%s), живёт %s.\nСессия %d %s умерла; cwd %s.\nПроверить замки вручную перед решением о снятии.",
+	if t.Reason == orphans.ReasonLockUnknown || t.Reason == orphans.ReasonGraftUnknown {
+		what := "ожидание замка неизвестно"
+		if t.Reason == orphans.ReasonGraftUnknown {
+			what = "ожидание graft неизвестно"
+		}
+		return fmt.Sprintf("aguard orphans: %s, снятие не выполнялось.\nПроцесс: %s pid %d (%s), живёт %s.\nСессия %d %s умерла; cwd %s.\nПроверить ожидание вручную перед решением о снятии.", what,
 			t.Root.Comm, t.Root.Pid, clip(t.Root.Args), policy.HumanAge(now.Sub(t.Root.StartAt)),
 			t.Session.Pid, t.Session.ID, cwd)
 	}
@@ -332,7 +380,15 @@ func (a *app) recipient(cfg *orphans.Config, cwd string, alive map[string]sessio
 			return "", fmt.Sprintf("%s молчит до %s", a.tilde(key), until)
 		}
 	}
-	_, to := orphans.LongestPrefix(cfg.Admins, cwd)
+	to := ""
+	if cwd != "" {
+		if table, err := a.namesTable("orphans"); err == nil {
+			to = projectRecipient(cwd, a.home, table)
+		}
+	}
+	if to == "" {
+		_, to = orphans.LongestPrefix(cfg.Admins, cwd)
+	}
 	if to == "" {
 		to = cfg.Lead
 	}
@@ -348,6 +404,21 @@ func (a *app) recipient(cfg *orphans.Config, cwd string, alive map[string]sessio
 	return "", fmt.Sprintf("ни %s, ни %s нет в живых", to, cfg.Lead)
 }
 
+func projectRecipient(cwd, home string, table map[string]string) string {
+	// Resolve worktrees from cwd and each parent, including nested directories.
+	for dir := filepath.Clean(cwd); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+		if repo, err := worktree.Repo(dir); err == nil && repo != "" {
+			if to := names.For(repo, home, table); to != "" {
+				return to
+			}
+		}
+		if to := names.For(dir, home, table); to != "" {
+			return to
+		}
+	}
+	return ""
+}
+
 func recipientText(to, note string) string {
 	switch {
 	case to == "":
@@ -361,7 +432,7 @@ func recipientText(to, note string) string {
 
 func (a *app) orphansMessage(cfg *orphans.Config, lines []string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "aguard orphans: снял процессы умерших сессий Claude Code (жили после смерти сессии дольше %s). Отвечать не нужно.\n",
+	fmt.Fprintf(&b, "aguard orphans: снял процессы умерших сессий Claude Code (полное окно %s без прогресса). Отвечать не нужно.\n",
 		policy.HumanAge(cfg.MinDead.D()))
 	for _, l := range lines {
 		b.WriteString("- " + l + "\n")

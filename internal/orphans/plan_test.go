@@ -1,6 +1,7 @@
 package orphans
 
 import (
+	"maps"
 	"strconv"
 	"strings"
 	"testing"
@@ -273,10 +274,15 @@ func TestConfigValidate(t *testing.T) {
 }
 
 func TestPruneState(t *testing.T) {
+	old := now.Add(-8 * 24 * time.Hour)
 	st := &State{
-		Seen:      map[string]time.Time{"1/a": now.Add(-8 * 24 * time.Hour), "2/b": now.Add(-8 * 24 * time.Hour)},
-		Logged:    map[string]time.Time{"200@1": now, "999@1": now},
-		LockSince: map[string]time.Time{"200@1": now, "999@1": now},
+		Seen:       map[string]time.Time{"1/a": old, "2/b": old},
+		Logged:     map[string]time.Time{"200@1": now, "999@1": now},
+		Windows:    map[string]WindowBase{"200@1": {At: now}, "999@1": {At: now}},
+		LastWindow: map[string]WindowResult{"200@1": {At: now}, "999@1": {At: now}},
+		Busy:       map[string]time.Time{"200@1": now, "999@1": now},
+		BusyReason: map[string]string{"200@1": "работает", "999@1": "работает"},
+		LockSince:  map[string]time.Time{"200@1": now, "999@1": now},
 	}
 	root := &proc.Proc{Pid: 200, StartRaw: "1"}
 	st.Prune([]Tree{{Root: root, Session: SessionKey{2, "b"}}}, now)
@@ -291,6 +297,39 @@ func TestPruneState(t *testing.T) {
 	}
 	if _, ok := st.LockSince["999@1"]; ok {
 		t.Error("время ожидания ушедшего корня должно забыться")
+	}
+	for name, keys := range map[string]map[string]bool{
+		"windows":     {"200@1": true},
+		"last window": {"200@1": true},
+		"busy":        {"200@1": true},
+		"busy reason": {"200@1": true},
+	} {
+		var got map[string]bool
+		switch name {
+		case "windows":
+			got = map[string]bool{}
+			for k := range st.Windows {
+				got[k] = true
+			}
+		case "last window":
+			got = map[string]bool{}
+			for k := range st.LastWindow {
+				got[k] = true
+			}
+		case "busy":
+			got = map[string]bool{}
+			for k := range st.Busy {
+				got[k] = true
+			}
+		case "busy reason":
+			got = map[string]bool{}
+			for k := range st.BusyReason {
+				got[k] = true
+			}
+		}
+		if !maps.Equal(got, keys) {
+			t.Errorf("Prune %s left %v, want %v", name, got, keys)
+		}
 	}
 }
 
