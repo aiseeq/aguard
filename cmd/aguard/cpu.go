@@ -198,6 +198,7 @@ func (a *app) cpuDayReport() error {
 			total += value
 		}
 		total += row.Unowned
+		total += row.GraftUnowned
 		fmt.Fprintf(a.writer(), "прошлые сутки %s (%s): %d мин, эпизодов %d, самый долгий %d мин, порог %.2f", row.Machine, row.Date, row.Minutes, row.Episodes, row.Longest, row.Threshold)
 		for _, owner := range slices.Sorted(maps.Keys(row.Owners)) {
 			pct := 0.0
@@ -208,6 +209,9 @@ func (a *app) cpuDayReport() error {
 		}
 		if row.Unowned > 0 {
 			fmt.Fprintf(a.writer(), "; без хозяина %.1f%%", row.Unowned*100/total)
+		}
+		if row.GraftUnowned > 0 {
+			fmt.Fprintf(a.writer(), "; graft-heavy без хозяина %.1f%%", row.GraftUnowned*100/total)
 		}
 		fmt.Fprintln(a.writer())
 	}

@@ -41,6 +41,7 @@ type loadLimitDay struct {
 	LastRound      time.Time            `json:"last_round"`
 	Owners         map[string]float64   `json:"owners,omitempty"`
 	Unowned        float64              `json:"unowned,omitempty"`
+	GraftUnowned   float64              `json:"graft_unowned,omitempty"`
 	Sent           map[string]bool      `json:"sent,omitempty"`
 }
 
@@ -75,6 +76,8 @@ func (d *loadLimitDay) add(at time.Time, threshold float64, la1 float64, loads [
 	for _, l := range loads {
 		if l.CPU > 0 && l.Owner.Master != "" {
 			d.Owners[l.Owner.Master] += l.CPU
+		} else if l.CPU > 0 && l.Owner.Label == "graft-heavy без хозяина" {
+			d.GraftUnowned += l.CPU
 		} else if l.CPU > 0 {
 			d.Unowned += l.CPU
 		}
@@ -226,14 +229,15 @@ func (a *app) archivePendingCPUDays(h *cpuHost) error {
 }
 
 type cpuDayRecord struct {
-	Machine   string             `json:"machine"`
-	Date      string             `json:"date"`
-	Minutes   int                `json:"minutes"`
-	Episodes  int                `json:"episodes"`
-	Longest   int                `json:"longest"`
-	Threshold float64            `json:"threshold"`
-	Owners    map[string]float64 `json:"owners,omitempty"`
-	Unowned   float64            `json:"unowned,omitempty"`
+	Machine      string             `json:"machine"`
+	Date         string             `json:"date"`
+	Minutes      int                `json:"minutes"`
+	Episodes     int                `json:"episodes"`
+	Longest      int                `json:"longest"`
+	Threshold    float64            `json:"threshold"`
+	Owners       map[string]float64 `json:"owners,omitempty"`
+	Unowned      float64            `json:"unowned,omitempty"`
+	GraftUnowned float64            `json:"graft_unowned,omitempty"`
 }
 
 func archiveCPUDay(path, machine string, day loadLimitDay) error {
@@ -262,7 +266,7 @@ func archiveCPUDay(path, machine string, day loadLimitDay) error {
 			return nil
 		}
 	}
-	rows = append(rows, cpuDayRecord{Machine: machine, Date: day.Date, Minutes: day.Minutes, Episodes: day.Episodes, Longest: day.Longest, Threshold: day.Threshold, Owners: day.Owners, Unowned: day.Unowned})
+	rows = append(rows, cpuDayRecord{Machine: machine, Date: day.Date, Minutes: day.Minutes, Episodes: day.Episodes, Longest: day.Longest, Threshold: day.Threshold, Owners: day.Owners, Unowned: day.Unowned, GraftUnowned: day.GraftUnowned})
 	seen, kept := 0, make([]cpuDayRecord, 0, len(rows))
 	for i := len(rows) - 1; i >= 0; i-- {
 		if rows[i].Machine == machine {
@@ -392,6 +396,7 @@ func (d loadLimitDay) message(past []pastLoadRow, skipped int) string {
 		total += d.Owners[name]
 	}
 	total += d.Unowned
+	total += d.GraftUnowned
 	if len(owners) > 0 {
 		b.WriteString("Главные владельцы по ядро-минутам:\n")
 		for _, n := range owners {
@@ -404,6 +409,9 @@ func (d loadLimitDay) message(past []pastLoadRow, skipped int) string {
 	}
 	if d.Unowned > 0 {
 		fmt.Fprintf(&b, "без хозяина — %.1f%%\n", d.Unowned*100/total)
+	}
+	if d.GraftUnowned > 0 {
+		fmt.Fprintf(&b, "graft-heavy без хозяина — %.1f%%\n", d.GraftUnowned*100/total)
 	}
 	b.WriteString("Допуски graft с --past-load:\n")
 	for _, r := range past {

@@ -138,6 +138,9 @@ func (a *cpuAllocator) add(n *cpuNode) {
 		a.by[o] += float64(used) / 1e6 / a.seconds
 	}
 	if len(n.children) == 0 {
+		if rem <= 0 {
+			return
+		}
 		if strings.HasSuffix(filepath.Base(n.path), ".slice") {
 			a.by[Owner{Kind: KindOther, Label: "cgroup " + filepath.Base(n.path) + " (хозяин неизвестен)"}] += float64(rem) / 1e6 / a.seconds
 		} else {

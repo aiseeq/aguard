@@ -656,22 +656,15 @@ func (r *Resolver) fail(err error) bool {
 func (r *Resolver) Owner(t *Task) Owner {
 	graftScope := filepath.Base(t.Cgroup)
 	if strings.HasPrefix(graftScope, "graft-heavy-") && strings.HasSuffix(graftScope, ".scope") {
-		if b, err := os.ReadFile(filepath.Join(r.GraftHeavyDir, graftScope)); err == nil {
-			kind := strings.TrimSpace(string(b))
-			master, task, e := graftowner.Resolve(kind, r.Home, r.MasterForRepo)
-			if e == nil && master != "" {
-				return Owner{Master: master, Kind: KindOther, Label: kind}
-			}
-			if task != "" {
-				return Owner{Kind: KindOther, Label: graftScope}
-			}
-		}
-		return Owner{Kind: KindOther, Label: graftScope}
+		return r.graftHeavyOwner(t, graftScope)
 	}
 	if name, _, ok := proc.SessionScope(t.Cgroup); ok {
 		return Owner{Master: name, Kind: KindSession}
 	}
 	if u := proc.ServiceUnit(t.Cgroup); strings.HasPrefix(u, "worker-") {
+		if r.Jobs == nil {
+			return Owner{Kind: KindWorker, Label: strings.TrimSuffix(u, ".service")}
+		}
 		v, err := r.Jobs.ByUnit(u)
 		if !r.fail(err) && v != nil {
 			return Owner{Master: v.Master, Kind: KindWorker, Label: v.Task}
@@ -690,6 +683,43 @@ func (r *Resolver) Owner(t *Task) Owner {
 	return other(t)
 }
 
+func (r *Resolver) graftHeavyOwner(t *Task, scope string) Owner {
+	kind := ""
+	if b, err := os.ReadFile(filepath.Join(r.GraftHeavyDir, scope)); err == nil {
+		kind = strings.TrimSpace(string(b))
+		master, _, e := graftowner.Resolve(kind, r.Home, r.MasterForRepo)
+		r.fail(e)
+		if e == nil && master != "" {
+			return Owner{Master: master, Kind: KindOther, Label: kind}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		r.fail(fmt.Errorf("graft scope %s: %w", scope, err))
+	}
+	chain, err := graftowner.ParentChain(r.ProcRoot, t.Cgroup)
+	r.fail(err)
+	parentOwner, found, parentErr := graftowner.ResolveParentOwner(chain, func(unit string) (string, string, error) {
+		if r.Jobs == nil {
+			return "", "", nil
+		}
+		job, err := r.Jobs.ByUnit(unit)
+		if err != nil {
+			return "", "", err
+		}
+		if job == nil {
+			return "", "", nil
+		}
+		return job.Master, job.Task, nil
+	})
+	r.fail(parentErr)
+	if found && parentOwner.Master != "" {
+		if parentOwner.Worker {
+			return Owner{Master: parentOwner.Master, Kind: KindWorker, Label: parentOwner.Label}
+		}
+		return Owner{Master: parentOwner.Master, Kind: KindOther, Label: kind}
+	}
+	return Owner{Kind: KindOther, Label: "graft-heavy без хозяина"}
+}
+
 // RemoteOwner — владелец потока t на чужой машине (PC): scope бойца и фермы по имени, сессия ssh — по ssh-клиенту
 // на ноуте, чей локальный порт в SSH_CONNECTION.
 func (r *Resolver) RemoteOwner(t *Task) Owner {
@@ -697,6 +727,9 @@ func (r *Resolver) RemoteOwner(t *Task) Owner {
 	if m := pcSpot.FindStringSubmatch(u); m != nil {
 		if strings.HasPrefix(u, "farm-") {
 			return Owner{Master: farmMaster, Kind: KindFarm}
+		}
+		if r.Jobs == nil {
+			return Owner{Kind: KindWorker, Label: u}
 		}
 		jobs, err := r.Jobs.ByTree(m[1])
 		r.fail(err) // что прочиталось — в ответе и при сбое
@@ -737,6 +770,9 @@ func (r *Resolver) StrayOwner(remote bool, d *Detail, comm string) Owner {
 		o = r.Owner(t)
 	}
 	if o.Master != "" {
+		return o
+	}
+	if r.Jobs == nil {
 		return o
 	}
 	v, err := r.Jobs.ByPath(d.Cwd)
