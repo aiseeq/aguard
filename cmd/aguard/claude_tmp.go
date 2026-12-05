@@ -71,7 +71,11 @@ func (a *app) claudeTmpHooks(cfg *config.Config) prune.Hooks {
 		Yield: func(ctx context.Context) error { return yielder.WaitSafe(ctx) },
 		Live:  func(context.Context) (map[string]bool, error) { return a.claudeTmpLive(cfg) },
 		References: func(ctx context.Context, since time.Time, pause func(context.Context) error) (*prune.References, error) {
-			return prune.NewReferences(ctx, c.Home, c.Projects, since, pause)
+			refs, err := prune.NewReferencesState(ctx, c.Home, c.Projects, filepath.Join(a.dir("claude-tmp"), "transcripts.json"), since, pause)
+			if refs != nil && refs.IndexDropped() != "" {
+				a.warn("claude-tmp", "индекс транскриптов отброшен, прочитаны все заново", "reason", refs.IndexDropped())
+			}
+			return refs, err
 		},
 	}
 }
@@ -96,18 +100,14 @@ func (a *app) claudeTmpLive(cfg *config.Config) (map[string]bool, error) {
 }
 
 func (a *app) logClaudeTmpReport(r prune.Report) {
-	var deleted, bytes, skipped int64
+	deleted, bytes, skipped := r.ItemTotals()
 	for _, it := range r.Items {
 		switch {
 		case it.Removed:
-			deleted++
-			bytes += it.Bytes
 			a.log.Info("aguard claude-tmp: удалил", "path", it.Path, "bytes", it.Bytes)
 		case it.Reason == "удалил бы":
-			skipped++
 			a.log.Info("aguard claude-tmp: удалил бы", "path", it.Path, "bytes", it.Bytes)
 		default:
-			skipped++
 			a.log.Info("aguard claude-tmp: пропущен", "path", it.Path, "bytes", it.Bytes, "reason", it.Reason)
 		}
 	}
@@ -129,7 +129,8 @@ func (a *app) logClaudeTmpReport(r prune.Report) {
 			outsideSkipped++
 		}
 	}
-	summary := fmt.Sprintf("aguard claude-tmp: проход удалено %d, освобождено %d байт, пропущено %d, по ссылкам %d; вне claude-1000 записей %d, удалено %d, пропущено %d, освобождено %d байт", deleted, bytes, skipped, r.Linked, outsideCount, outsideDeleted, outsideSkipped, outsideBytes)
+	ownerless, ownerlessBytes := r.OwnerlessScratchpads()
+	summary := fmt.Sprintf("aguard claude-tmp: проход удалено %d, освобождено %d байт, пропущено %d, по ссылкам %d; s/ без хозяина %d, %d байт; вне claude-1000 записей %d, удалено %d, пропущено %d, освобождено %d байт", deleted, bytes, skipped, r.Linked, ownerless, ownerlessBytes, outsideCount, outsideDeleted, outsideSkipped, outsideBytes)
 	if r.Err != nil {
 		a.log.Error(summary, "err", r.Err)
 	} else {
