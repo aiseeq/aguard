@@ -134,7 +134,7 @@ func TestTicketWalkSkipsVanishedFileButFailsOnBadRoot(t *testing.T) {
 	}
 	h := baseHooks(t, now)
 	h.References = func(ctx context.Context, since time.Time, y func(context.Context) error) (*References, error) {
-		return NewReferences(ctx, c.Home, c.Projects, since, y)
+		return NewReferencesState(ctx, c.Home, c.Projects, "", since, y)
 	}
 	r := Run(context.Background(), c, h)
 	if r.Err == nil || !exists(t, filepath.Join(c.Root, "-project", oldID)) {
@@ -359,7 +359,7 @@ func TestOldTranscriptDoesNotProtectSession(t *testing.T) {
 	h := baseHooks(t, now)
 	h.Live = func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }
 	h.References = func(ctx context.Context, since time.Time, y func(context.Context) error) (*References, error) {
-		return NewReferences(ctx, c.Home, c.Projects, since, y)
+		return NewReferencesState(ctx, c.Home, c.Projects, "", since, y)
 	}
 	r := Run(context.Background(), c, h)
 	if r.Err != nil {
@@ -445,7 +445,7 @@ func TestReferencesRefreshTranscriptAppendBeforeDeletion(t *testing.T) {
 		if err := os.Chtimes(path, old, old); err != nil {
 			return nil, err
 		}
-		refs, err := NewReferences(ctx, c.Home, c.Projects, since, y)
+		refs, err := NewReferencesState(ctx, c.Home, c.Projects, "", since, y)
 		if err != nil {
 			return nil, err
 		}
@@ -485,7 +485,7 @@ func TestReferencesRefreshDropsClosedTicketReference(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	refs, err := NewReferences(t.Context(), c, projects, now.Add(-7*24*time.Hour), nil)
+	refs, err := NewReferencesState(t.Context(), c, projects, "", now.Add(-7*24*time.Hour), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -521,7 +521,7 @@ func TestFreshOwnTranscriptFilenameProtectsSession(t *testing.T) {
 	}
 	h := baseHooks(t, now)
 	h.References = func(ctx context.Context, since time.Time, y func(context.Context) error) (*References, error) {
-		return NewReferences(ctx, c.Home, c.Projects, since, y)
+		return NewReferencesState(ctx, c.Home, c.Projects, "", since, y)
 	}
 	r := Run(context.Background(), c, h)
 	if r.Err != nil {
@@ -561,7 +561,7 @@ func TestReferencesRefreshDetectsOlderMtimeReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	refs, err := NewReferences(t.Context(), home, projects, now.Add(-7*24*time.Hour), nil)
+	refs, err := NewReferencesState(t.Context(), home, projects, "", now.Add(-7*24*time.Hour), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -596,20 +596,16 @@ func TestReferencesRefreshDoesNotReadUnchangedTranscripts(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	refs, err := NewReferences(t.Context(), home, projects, now.Add(-7*24*time.Hour), nil)
+	refs, err := NewReferencesState(t.Context(), home, projects, "", now.Add(-7*24*time.Hour), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	reads := 0
-	refs.readTranscript = func(ctx context.Context, path string, yield func(context.Context) error, ids map[string]bool) error {
-		reads++
-		return scanFreshTranscript(ctx, path, yield, ids)
-	}
+	before := refs.TranscriptBytesRead()
 	if err := refs.Refresh(t.Context(), nil); err != nil {
 		t.Fatal(err)
 	}
-	if reads != 0 {
-		t.Fatalf("unchanged transcript reads=%d, want 0", reads)
+	if read := refs.TranscriptBytesRead() - before; read != 0 {
+		t.Fatalf("unchanged transcript read %d bytes, want 0", read)
 	}
 }
 

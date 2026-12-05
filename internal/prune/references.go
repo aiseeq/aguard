@@ -1,11 +1,10 @@
 package prune
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -17,7 +16,6 @@ import (
 const transcriptOverlap = 512 // project component is capped by NAME_MAX; keeps full paths across read chunks.
 
 var scratchpadIDRE = regexp.MustCompile(`(?i)claude-tmp/claude-1000/[^/\\\s"'<>]+/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:/|["'<>!#\\\s,})\x60.:;\]|&*?])`)
-var outsideNameRE = regexp.MustCompile(`(?i)claude-tmp/([a-z0-9._-]+)`)
 
 type referenceFile struct {
 	mtime time.Time
@@ -25,32 +23,44 @@ type referenceFile struct {
 	info  os.FileInfo
 }
 
-// References holds the initial ticket/transcript view and paths' mtimes. Refresh stats paths,
-// but reads only files created or modified since their last indexed version.
+// References holds the open-ticket view and the transcript index. Refresh stats paths, rereads only tickets
+// changed since their last indexed version and reads only what was appended to transcripts.
 type References struct {
-	home, projects   string
-	since            time.Time
-	ticketFiles      map[string]referenceFile
-	transcriptFiles  map[string]referenceFile
-	ticketByFile     map[string]map[string]bool
-	transcriptByFile map[string]map[string]bool
-	ticketIDs        map[string]bool
-	transcriptIDs    map[string]bool
-	readTranscript   func(context.Context, string, func(context.Context) error, map[string]bool) error
+	home, projects, state string
+	since                 time.Time
+	ticketFiles           map[string]referenceFile
+	ticketByFile          map[string]map[string]bool
+	ticketIDs             map[string]bool
+	transcriptIDs         map[string]bool
+	owners                map[string]map[string]bool
+	index                 *transcriptIndex
 }
 
-func NewReferences(ctx context.Context, home, projects string, since time.Time, yield func(context.Context) error) (*References, error) {
+// NewReferencesState reads open tickets and transcripts; the transcript index is kept in the file state
+// between passes ("" keeps it in memory only).
+// The index is saved even when the pass stops early, so a long first read goes on from where it stopped.
+func NewReferencesState(ctx context.Context, home, projects, state string, since time.Time, yield func(context.Context) error) (*References, error) {
+	index, err := loadTranscriptIndex(state)
+	if err != nil {
+		return nil, err
+	}
 	r := &References{
-		home: home, projects: projects, since: since,
-		ticketFiles: map[string]referenceFile{}, transcriptFiles: map[string]referenceFile{},
-		ticketByFile: map[string]map[string]bool{}, transcriptByFile: map[string]map[string]bool{},
-		ticketIDs: map[string]bool{}, transcriptIDs: map[string]bool{},
+		home: home, projects: projects, state: state, since: since,
+		ticketFiles: map[string]referenceFile{}, ticketByFile: map[string]map[string]bool{},
+		ticketIDs: map[string]bool{}, transcriptIDs: map[string]bool{}, owners: map[string]map[string]bool{},
+		index: index,
 	}
 	if err := r.scanTickets(ctx, yield); err != nil {
 		return nil, err
 	}
-	if err := r.scanTranscripts(ctx, yield, true); err != nil {
-		return nil, err
+	scanErr := r.scanTranscripts(ctx, yield)
+	if state != "" {
+		if err := index.save(state); err != nil {
+			return nil, errors.Join(scanErr, err)
+		}
+	}
+	if scanErr != nil {
+		return nil, scanErr
 	}
 	return r, nil
 }
@@ -59,11 +69,20 @@ func (r *References) TicketIDs() map[string]bool { return r.ticketIDs }
 
 func (r *References) TranscriptIDs() map[string]bool { return r.transcriptIDs }
 
+// ScratchpadOwners maps "claude-1000/s/<N>" to the sessions whose main or subagent transcripts name it.
+func (r *References) ScratchpadOwners() map[string]map[string]bool { return r.owners }
+
+// IndexDropped says why the saved transcript index was not used and every transcript was read again ("" if it was used).
+func (r *References) IndexDropped() string { return r.index.dropped }
+
+// TranscriptBytesRead counts transcript bytes read since the snapshot was made, refreshes included.
+func (r *References) TranscriptBytesRead() int64 { return r.index.bytesRead }
+
 func (r *References) Refresh(ctx context.Context, yield func(context.Context) error) error {
 	if err := r.scanTickets(ctx, yield); err != nil {
 		return err
 	}
-	return r.scanTranscripts(ctx, yield, false)
+	return r.scanTranscripts(ctx, yield)
 }
 
 func (r *References) scanTickets(ctx context.Context, yield func(context.Context) error) error {
@@ -98,42 +117,11 @@ func (r *References) scanTickets(ctx context.Context, yield func(context.Context
 	return nil
 }
 
-func (r *References) scanTranscripts(ctx context.Context, yield func(context.Context) error, initial bool) error {
-	seen := map[string]bool{}
-	err := walkTranscriptFiles(ctx, r.projects, r.since, yield, func(path string, info fs.FileInfo) error {
-		seen[path] = true
-		old, known := r.transcriptFiles[path]
-		if known && !referenceFileChanged(old, info) {
-			return nil
-		}
-		ids := map[string]bool{}
-		reader := r.readTranscript
-		if reader == nil {
-			reader = scanFreshTranscript
-		}
-		if err := reader(ctx, path, yield, ids); err != nil {
-			if !initial && errors.Is(err, fs.ErrNotExist) {
-				return nil
-			}
-			return err
-		}
-		r.transcriptFiles[path] = newReferenceFile(info)
-		r.transcriptByFile[path] = ids
-		if id := transcriptFilenameID(path); id != "" {
-			r.transcriptByFile[path][id] = true
-		}
-		return nil
-	})
-	if err != nil {
+func (r *References) scanTranscripts(ctx context.Context, yield func(context.Context) error) error {
+	if err := r.index.update(ctx, r.projects, yield); err != nil {
 		return err
 	}
-	for path := range r.transcriptFiles {
-		if !seen[path] {
-			delete(r.transcriptFiles, path)
-			delete(r.transcriptByFile, path)
-		}
-	}
-	r.transcriptIDs = unionReferenceIDs(r.transcriptByFile)
+	r.transcriptIDs, r.owners = r.index.mentions(r.since), r.index.owners()
 	return nil
 }
 
@@ -272,59 +260,8 @@ func walkTicketTree(ctx context.Context, root string, yield func(context.Context
 	return nil
 }
 
-func walkTranscriptFiles(ctx context.Context, projects string, since time.Time, yield func(context.Context) error, visit func(string, fs.FileInfo) error) error {
-	dirs, err := os.ReadDir(projects)
-	if err != nil {
-		return fmt.Errorf("read transcript projects %s: %w", projects, err)
-	}
-	for _, project := range dirs {
-		if !project.IsDir() || project.Type()&fs.ModeSymlink != 0 {
-			continue
-		}
-		dir := filepath.Join(projects, project.Name())
-		files, err := os.ReadDir(dir)
-		if err != nil {
-			return fmt.Errorf("read transcript directory %s: %w", dir, err)
-		}
-		for _, file := range files {
-			if file.IsDir() || file.Type()&fs.ModeSymlink != 0 || !strings.HasSuffix(file.Name(), ".jsonl") {
-				continue
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if yield != nil {
-				if err := yield(ctx); err != nil {
-					return err
-				}
-			}
-			path := filepath.Join(dir, file.Name())
-			info, err := file.Info()
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				return fmt.Errorf("stat transcript %s: %w", path, err)
-			}
-			if info.ModTime().Before(since) {
-				continue
-			}
-			if err := visit(path, info); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func freshTranscriptIDs(ctx context.Context, projects string, since time.Time, yield func(context.Context) error) (map[string]bool, error) {
-	ids := map[string]bool{}
-	err := walkTranscriptFiles(ctx, projects, since, yield, func(path string, _ fs.FileInfo) error {
-		return scanFreshTranscript(ctx, path, yield, ids)
-	})
-	return ids, err
-}
-
+// scanFreshTranscript adds to ids what one whole transcript names: session UUIDs of claude-1000 paths and
+// claude-1000/s/<N> scratchpads.
 func scanFreshTranscript(ctx context.Context, path string, yield func(context.Context) error, ids map[string]bool) (retErr error) {
 	in, err := os.Open(path)
 	if err != nil {
@@ -335,46 +272,27 @@ func scanFreshTranscript(ctx context.Context, path string, yield func(context.Co
 			retErr = errors.Join(retErr, fmt.Errorf("close transcript %s: %w", path, err))
 		}
 	}()
-	reader := bufio.NewReaderSize(in, 64*1024)
-	var carry []byte
-	buffer := make([]byte, 0, 64*1024+transcriptOverlap+1)
-	for {
-		chunk, readErr := reader.ReadSlice('\n')
-		if len(chunk) != 0 || errors.Is(readErr, io.EOF) {
-			buffer = buffer[:0]
-			buffer = append(buffer, carry...)
-			buffer = append(buffer, chunk...)
-			if errors.Is(readErr, io.EOF) {
-				buffer = append(buffer, '\n')
-			}
-			for _, match := range scratchpadIDRE.FindAllSubmatchIndex(buffer, -1) {
-				if !ids[string(buffer[match[2]:match[3]])] {
-					ids[strings.ToLower(string(buffer[match[2]:match[3]]))] = true
-				}
-			}
-			if len(buffer) > transcriptOverlap {
-				carry = append(carry[:0], buffer[len(buffer)-transcriptOverlap:]...)
-			} else {
-				carry = append(carry[:0], buffer...)
-			}
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if yield != nil {
-			if err := yield(ctx); err != nil {
-				return err
-			}
-		}
-		if errors.Is(readErr, bufio.ErrBufferFull) {
-			continue
-		}
-		if errors.Is(readErr, io.EOF) {
-			return nil
-		}
-		if readErr != nil {
-			return fmt.Errorf("read transcript %s: %w", path, readErr)
-		}
+	return scanTranscriptStream(ctx, path, in, yield, func(buffer []byte, _ int64) {
+		collectTranscriptRefs(buffer, ids, map[string]bool{})
+	})
+}
+
+// collectTranscriptRefs adds to mentions every claude-1000/s/<N> scratchpad the text names by the rule of
+// eachScratchpadMention and the session UUIDs of claude-1000 paths, and to scratchpads every claude-1000/s/<N>
+// named as "scratchpadDirectory". The last two need "-1000/" in the text.
+func collectTranscriptRefs(buffer []byte, mentions, scratchpads map[string]bool) {
+	eachScratchpadMention(buffer, func(name []byte) bool {
+		mentions[scratchpadRefPrefix+string(name)] = true
+		return true
+	})
+	if !bytes.Contains(buffer, []byte("-1000/")) {
+		return
+	}
+	for _, match := range scratchpadIDRE.FindAllSubmatchIndex(buffer, -1) {
+		mentions[strings.ToLower(string(buffer[match[2]:match[3]]))] = true
+	}
+	for _, match := range scratchpadDirectoryRE.FindAllSubmatchIndex(buffer, -1) {
+		scratchpads[scratchpadRefPrefix+string(buffer[match[2]:match[3]])] = true
 	}
 }
 
@@ -390,15 +308,7 @@ func collectTicketFile(path string, ids map[string]bool) error {
 	for _, id := range uuidInTextRE.FindAllString(content, -1) {
 		ids[strings.ToLower(id)] = true
 	}
-	for _, match := range outsideNameRE.FindAllStringSubmatchIndex(content, -1) {
-		start, end := match[2], match[3]
-		name := strings.TrimRight(strings.ToLower(content[start:end]), ".")
-		if name == "" {
-			continue
-		}
-		if end < len(content) && content[end] == '*' && strings.HasSuffix(name, "-") && (end+1 == len(content) || content[end+1] != '*') {
-			name += "*"
-		}
+	for _, name := range outsideRefs(strings.ToLower(content)) {
 		ids["outside:"+name] = true
 	}
 	return nil

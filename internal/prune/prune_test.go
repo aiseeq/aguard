@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -18,6 +19,66 @@ import (
 	"github.com/aiseeq/aguard/internal/policy"
 	"golang.org/x/sys/unix"
 )
+
+func TestReportItemTotalsCountBytesForEveryRemoval(t *testing.T) {
+	gotRemoved, gotBytes, gotSkipped := (Report{Items: []Candidate{
+		{Removed: true, Bytes: 7},
+		{Removed: true, Bytes: 11},
+		{Removed: true, Bytes: 19},
+		{Reason: "живая сессия", Bytes: 23},
+	}}).ItemTotals()
+	if gotRemoved != 3 || gotBytes != 37 || gotSkipped != 1 {
+		t.Fatalf("removed totals=(%d,%d,%d), want (3,37,1)", gotRemoved, gotBytes, gotSkipped)
+	}
+}
+
+func TestRemovedSessionReportsMeasuredBytesThroughRun(t *testing.T) {
+	c, now := world(t)
+	project := filepath.Join(c.Root, "-bytes-check")
+	id := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	session := filepath.Join(project, id)
+	if err := os.MkdirAll(session, 0700); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("measured session payload")
+	if err := os.WriteFile(filepath.Join(session, "transcript.jsonl"), payload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := now.Add(-10 * 24 * time.Hour)
+	if err := os.Chtimes(filepath.Join(session, "transcript.jsonl"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	future := now.Add(10 * 24 * time.Hour)
+	c.Mode, c.Window = ModeAct, windowAround(future)
+	h := baseHooks(t, future)
+	r := Run(context.Background(), c, h)
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	if exists(t, session) {
+		t.Fatal("eligible session was not removed")
+	}
+	var removed *Candidate
+	for i := range r.Items {
+		if r.Items[i].ID == id && r.Items[i].Removed {
+			removed = &r.Items[i]
+			break
+		}
+	}
+	if removed == nil || removed.Bytes != int64(len(payload)) {
+		t.Fatalf("removed session bytes=%v, want %d; report=%+v", removed, len(payload), r.Items)
+	}
+	count, bytes, _ := r.ItemTotals()
+	var actualCount int64
+	for _, item := range r.Items {
+		if item.Removed {
+			actualCount++
+		}
+	}
+	if count != actualCount || bytes < int64(len(payload)) {
+		t.Fatalf("removal summary=(%d,%d), want %d removals including at least %d bytes", count, bytes, actualCount, len(payload))
+	}
+}
 
 func makeOutside(t *testing.T, c Config, name string, mtime time.Time) string {
 	t.Helper()
@@ -149,7 +210,7 @@ func TestOutsideModeAgeTicketAndExactName(t *testing.T) {
 	h := outsideHooks(baseHooks(t, now), now)
 	h.ProcRoot = emptyProcRoot(t)
 	h.References = func(ctx context.Context, since time.Time, y func(context.Context) error) (*References, error) {
-		return NewReferences(ctx, c.Home, c.Projects, since, y)
+		return NewReferencesState(ctx, c.Home, c.Projects, "", since, y)
 	}
 	r := Run(context.Background(), c, h)
 	if r.Err != nil {
@@ -184,7 +245,7 @@ func TestOutsideTicketPunctuationAndWildcardProtectNames(t *testing.T) {
 	h := outsideHooks(baseHooks(t, now), now)
 	h.ProcRoot = emptyProcRoot(t)
 	h.References = func(ctx context.Context, since time.Time, y func(context.Context) error) (*References, error) {
-		return NewReferences(ctx, c.Home, c.Projects, since, y)
+		return NewReferencesState(ctx, c.Home, c.Projects, "", since, y)
 	}
 	r := Run(context.Background(), c, h)
 	if r.Err != nil {
@@ -213,7 +274,7 @@ func TestOutsideLogReportsTicketAndProcessProtections(t *testing.T) {
 	h := outsideHooks(baseHooks(t, now), now)
 	h.ProcRoot = proc
 	h.References = func(ctx context.Context, since time.Time, yield func(context.Context) error) (*References, error) {
-		return NewReferences(ctx, c.Home, c.Projects, since, yield)
+		return NewReferencesState(ctx, c.Home, c.Projects, "", since, yield)
 	}
 	c.Mode, c.OutsideMode = ModeAct, ModeLog
 	r := Run(context.Background(), c, h)
@@ -1353,6 +1414,806 @@ func TestOutsideProcessChildCwdAndOpenFile(t *testing.T) {
 const oldID = "12345678-1234-4234-8234-123456789abc"
 const otherID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 
+func TestGlintProbesUsesAgePerChildDirectory(t *testing.T) {
+	c, now := world(t)
+	probeRoot := filepath.Join(filepath.Dir(c.Root), "glint-probes")
+	fresh := filepath.Join(probeRoot, "fresh")
+	oldA := filepath.Join(probeRoot, "old-a")
+	oldB := filepath.Join(probeRoot, "old-b")
+	for _, dir := range []string{fresh, oldA, oldB} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "data"), []byte("payload"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chtimes(filepath.Join(fresh, "data"), now.Add(9*24*time.Hour), now.Add(9*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{oldA, oldB} {
+		if err := os.Chtimes(filepath.Join(dir, "data"), now.Add(-10*24*time.Hour), now.Add(-10*24*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	future := now.Add(10 * 24 * time.Hour)
+	c.Mode, c.OutsideMode, c.Window = ModeLog, ModeAct, windowAround(future)
+	r := Run(context.Background(), c, baseHooks(t, future))
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	if !exists(t, probeRoot) || !exists(t, fresh) || exists(t, oldA) || exists(t, oldB) {
+		t.Fatalf("glint-probes should retain root and fresh child, and remove stale children: report=%+v", r.Outside)
+	}
+}
+
+func TestGlintProbesNestedTicketProtectsOnlyLinkedChildAndRootFilesAge(t *testing.T) {
+	c, now := world(t)
+	probeRoot := filepath.Join(filepath.Dir(c.Root), "glint-probes")
+	needed := filepath.Join(probeRoot, "needed")
+	stale := filepath.Join(probeRoot, "stale")
+	for _, dir := range []string{needed, stale} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "data"), []byte("payload"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(filepath.Join(dir, "data"), now.Add(-10*24*time.Hour), now.Add(-10*24*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rootFile := filepath.Join(probeRoot, "old-root-file")
+	if err := os.WriteFile(rootFile, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(rootFile, now.Add(-10*24*time.Hour), now.Add(-10*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	future := now.Add(10 * 24 * time.Hour)
+	c.Mode, c.OutsideMode, c.Window = ModeLog, ModeAct, windowAround(future)
+	probeTickets(t, c, "claude-tmp/glint-probes/needed\n")
+	h := baseHooks(t, future)
+	h.Tickets = func(context.Context) (map[string]bool, error) {
+		return openTicketIDs(context.Background(), c.Home, nil)
+	}
+	r := Run(context.Background(), c, h)
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	if !exists(t, needed) || exists(t, stale) || exists(t, rootFile) || !exists(t, probeRoot) {
+		t.Fatalf("nested reference/root file handling: outside=%+v", r.Outside)
+	}
+}
+
+func TestScratchpadScanRemovesOldAndProtectsLiveCwd(t *testing.T) {
+	c, now := world(t)
+	for _, id := range []string{oldID, otherID} {
+		if err := os.Chtimes(filepath.Join(c.Root, "-project", id, "scratch.txt"), now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sRoot := filepath.Join(c.Root, "s")
+	deadID, liveID := "123456789012", "210987654321"
+	for _, id := range []string{deadID, liveID, "notdigits", "12345"} {
+		path := filepath.Join(sRoot, id)
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "scratch"), []byte("payload"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ownScratchpads(t, c, deadSession, now, deadID, liveID)
+	future := now.Add(10 * 24 * time.Hour)
+	c.Mode, c.Window = ModeAct, windowAround(future)
+	h := baseHooks(t, future)
+	proc := addTestProc(t, h.ProcRoot, "4242", os.Getuid())
+	task := filepath.Join(proc, "task", "4242")
+	if err := os.MkdirAll(task, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, link := range []string{filepath.Join(proc, "cwd"), filepath.Join(task, "cwd")} {
+		if err := os.Symlink(filepath.Join(sRoot, liveID), link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(task, "status"), []byte("State:\tS (sleeping)\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h.Live = func(context.Context) (map[string]bool, error) {
+		return map[string]bool{oldID: true, otherID: true}, nil
+	}
+	c.Mode = ModeLog
+	logged := Run(context.Background(), c, h)
+	if logged.Err != nil {
+		t.Fatal(logged.Err)
+	}
+	reasons := map[string]string{}
+	for _, item := range logged.Items {
+		reasons[item.ID] = item.Reason
+	}
+	if reasons["claude-1000/s/"+deadID] != "удалил бы" || reasons["claude-1000/s/"+liveID] != "открытый файл или cwd живого процесса" {
+		t.Fatalf("log pass must see the live cwd at selection: %+v", logged.Items)
+	}
+	c.Mode = ModeAct
+	r := Run(context.Background(), c, h)
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	if exists(t, filepath.Join(sRoot, deadID)) || !exists(t, filepath.Join(sRoot, liveID)) {
+		t.Fatalf("stale scratchpad should be removed and live cwd retained: %+v", r.Items)
+	}
+	for _, id := range []string{"notdigits", "12345"} {
+		if !exists(t, filepath.Join(sRoot, id)) {
+			t.Fatalf("malformed scratchpad directory %q was touched", id)
+		}
+	}
+	for _, item := range r.Items {
+		if name := filepath.Base(item.Path); name == "notdigits" || name == "12345" {
+			t.Fatalf("malformed scratchpad directory %q is not a scratchpad and must stay out of the report: %+v", name, item)
+		}
+	}
+	var sawDead, sawLive bool
+	for _, item := range r.Items {
+		if item.ID == "claude-1000/s/"+deadID {
+			sawDead = item.Removed && item.Bytes > 0
+		}
+		if item.ID == "claude-1000/s/"+liveID {
+			sawLive = item.Reason == "открытый файл или cwd живого процесса"
+		}
+	}
+	if !sawDead || !sawLive {
+		t.Fatalf("scratchpad report missing removal bytes or cwd protection: %+v", r.Items)
+	}
+}
+
+func makeProbe(t *testing.T, dir string, mtime time.Time) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "data"), []byte("payload"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(filepath.Join(dir, "data"), mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func ticketHooks(t *testing.T, c Config, now time.Time) Hooks {
+	h := baseHooks(t, now)
+	h.Tickets = func(ctx context.Context) (map[string]bool, error) { return openTicketIDs(ctx, c.Home, nil) }
+	return h
+}
+
+func TestScratchpadTicketReferenceProtectsExactDir(t *testing.T) {
+	c, now := world(t)
+	old := now.Add(-10 * 24 * time.Hour)
+	sRoot := filepath.Join(c.Root, "s")
+	linked, plain, prefixOfLonger := filepath.Join(sRoot, "123456789012"), filepath.Join(sRoot, "210987654321"), filepath.Join(sRoot, "111111111111")
+	for _, dir := range []string{linked, plain, prefixOfLonger} {
+		makeProbe(t, dir, old)
+	}
+	ownScratchpads(t, c, deadSession, old, "123456789012", "210987654321", "111111111111")
+	probeTickets(t, c, "Писал в /home/u/.cache/claude-tmp/claude-1000/s/123456789012/scratchpad/out.txt\n"+
+		"сессия claude-tmp/claude-1000/-project/"+oldID+"/x\nclaude-tmp/claude-1000/s/1111111111119\nclaude-tmp/claude-1000/s/\n")
+	future := now.Add(10 * 24 * time.Hour)
+	c.Mode, c.OutsideMode, c.Window = ModeAct, ModeLog, windowAround(future)
+	r := Run(context.Background(), c, ticketHooks(t, c, future))
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	if !exists(t, linked) || exists(t, plain) || exists(t, prefixOfLonger) {
+		t.Fatalf("only the scratchpad named by the ticket stays: linked=%v plain=%v prefix=%v items=%+v", exists(t, linked), exists(t, plain), exists(t, prefixOfLonger), r.Items)
+	}
+	for _, item := range r.Items {
+		if item.Path == linked && item.Reason != "ссылка из открытого тикета" {
+			t.Fatalf("linked scratchpad reason=%q", item.Reason)
+		}
+	}
+}
+
+func TestGlintProbesParentReferenceDoesNotProtectChildren(t *testing.T) {
+	c, now := world(t)
+	old := now.Add(-10 * 24 * time.Hour)
+	probeRoot := filepath.Join(filepath.Dir(c.Root), "glint-probes")
+	stale, kept := filepath.Join(probeRoot, "stale"), filepath.Join(probeRoot, "keep-1")
+	makeProbe(t, stale, old)
+	makeProbe(t, kept, old)
+	probeTickets(t, c, "весь каталог claude-tmp/glint-probes, ещё claude-tmp/glint-probes/ и claude-tmp/glint-*\n"+
+		"а эти нужны: claude-tmp/glint-probes/keep-*\n")
+	future := now.Add(10 * 24 * time.Hour)
+	c.Mode, c.OutsideMode, c.Window = ModeLog, ModeAct, windowAround(future)
+	r := Run(context.Background(), c, ticketHooks(t, c, future))
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	if !exists(t, probeRoot) || exists(t, stale) || !exists(t, kept) {
+		t.Fatalf("parent reference must not protect children, own-level wildcard must: root=%v stale=%v kept=%v outside=%+v", exists(t, probeRoot), exists(t, stale), exists(t, kept), r.Outside)
+	}
+}
+
+func TestGlintProbesRootFileAgesByMtimeNotCtime(t *testing.T) {
+	c, now := world(t)
+	old := now.Add(-10 * 24 * time.Hour)
+	probeRoot := filepath.Join(filepath.Dir(c.Root), "glint-probes")
+	childDir := filepath.Join(probeRoot, "copied-dir")
+	makeProbe(t, childDir, old)
+	rootFile := filepath.Join(probeRoot, "copied-file.json")
+	topFile := filepath.Join(filepath.Dir(c.Root), "copied-top-file")
+	for _, file := range []string{rootFile, topFile} {
+		if err := os.WriteFile(file, []byte("old"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		// Chtimes sets an old mtime and a current ctime, as cp -p or tar extraction does.
+		if err := os.Chtimes(file, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.Mode, c.OutsideMode = ModeLog, ModeAct
+	r := Run(context.Background(), c, baseHooks(t, now))
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	if exists(t, rootFile) || !exists(t, childDir) || !exists(t, topFile) || !exists(t, probeRoot) {
+		t.Fatalf("root file of glint-probes ages by mtime, other entries by ctime: rootFile=%v childDir=%v topFile=%v outside=%+v", exists(t, rootFile), exists(t, childDir), exists(t, topFile), r.Outside)
+	}
+}
+
+// dryRunHooks builds the hooks of a read-only pass with the same reference snapshot as the
+// daemon (cmd/aguard claudeTmpHooks): open tickets and fresh transcripts under c.Home and c.Projects.
+func dryRunHooks(c Config, procRoot string, now time.Time) Hooks {
+	return Hooks{
+		Now:     nowFunc(now),
+		SetIdle: func() (func() error, error) { return func() error { return nil }, nil },
+		Live:    func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil },
+		References: func(ctx context.Context, since time.Time, pause func(context.Context) error) (*References, error) {
+			return NewReferencesState(ctx, c.Home, c.Projects, "", since, pause)
+		},
+		ProcRoot: procRoot,
+	}
+}
+
+type dryRunCount struct {
+	entries int
+	bytes   int64
+}
+
+// dryRunTotals counts what a log pass would remove in glint-probes and claude-1000/s.
+func dryRunTotals(r Report) (glint, scratch dryRunCount) {
+	for _, item := range r.Outside {
+		if strings.HasPrefix(item.ID, "glint-probes/") && item.Reason == "удалил бы" {
+			glint.entries++
+			glint.bytes += item.Bytes
+		}
+	}
+	for _, item := range r.Items {
+		if strings.HasPrefix(item.ID, "claude-1000/s/") && item.Reason == "удалил бы" {
+			scratch.entries++
+			scratch.bytes += item.Bytes
+		}
+	}
+	return glint, scratch
+}
+
+func ticketRefs(t *testing.T, body string) map[string]bool {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "ticket.md")
+	if err := os.WriteFile(path, []byte("Статус: открыт\n"+body+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]bool{}
+	if err := collectTicketFile(path, ids); err != nil {
+		t.Fatal(err)
+	}
+	return ids
+}
+
+func TestTicketReferenceReadsWholePathComponent(t *testing.T) {
+	for _, tc := range []struct {
+		body          string
+		protects, not []string
+	}{
+		{"claude-tmp/glint-probes/needed+data", []string{"glint-probes/needed+data"}, []string{"glint-probes/needed"}},
+		{"claude-tmp/glint-probes/a-b-c/out", []string{"glint-probes/a-b-c"}, []string{"glint-probes/a-b", "glint-probes/a"}},
+		{"claude-tmp/glint-probes/v1.2.json", []string{"glint-probes/v1.2.json"}, []string{"glint-probes/v1", "glint-probes/v1.2"}},
+		{"claude-tmp/glint-probes/snake_case_1", []string{"glint-probes/snake_case_1"}, []string{"glint-probes/snake"}},
+		{"claude-tmp/glint-probes/k=v", []string{"glint-probes/k=v"}, []string{"glint-probes/k"}},
+		{"claude-tmp/glint-probes/Проба-ёж", []string{"glint-probes/проба-ёж"}, []string{"glint-probes/проба"}},
+		{"«claude-tmp/glint-probes/ёлка»", []string{"glint-probes/ёлка"}, nil},
+		{`"claude-tmp/glint-probes/my probe"`, []string{"glint-probes/my probe"}, []string{"glint-probes/my probe\""}},
+		{"`~/.cache/claude-tmp/glint-probes/my probe/out.json` и дальше", []string{"glint-probes/my probe"}, nil},
+		{"см. claude-tmp/glint-probes/end.", []string{"glint-probes/end", "glint-probes/end."}, nil},
+		{"(claude-tmp/glint-probes/paren)", []string{"glint-probes/paren"}, nil},
+		{"**claude-tmp/glint-probes/run**", []string{"glint-probes/run", "glint-probes/run*", "glint-probes/run**", "glint-probes/run-1"}, []string{"glint-probes/other"}},
+		{"claude-tmp/glint-probes/literal*", []string{"glint-probes/literal*", "glint-probes/literal-1"}, []string{"glint-probes/other", "literal*"}},
+		{"claude-tmp/glint-probes/*", []string{"glint-probes/*", "glint-probes/run-1", "glint-probes/other"}, []string{"rev", "claude-1000/s/123456789012"}},
+		{"claude-tmp/glint-probes/run-*", []string{"glint-probes/run-1"}, []string{"glint-probes/other"}},
+		{"claude-tmp/glint-probes/needed", []string{"glint-probes/needed"}, []string{"glint-probes/needed2"}},
+		{"приёмка: glint-probes/tscpar/accept.sh", []string{"glint-probes/tscpar"}, []string{"glint-probes/tscpa", "glint-probes/tscpar2"}},
+		{"xglint-probes/tscpar", nil, []string{"glint-probes/tscpar"}},
+		{"(glint-probes/paren) [glint-probes/sq] {glint-probes/cur}", []string{"glint-probes/paren", "glint-probes/sq", "glint-probes/cur"}, nil},
+		{"`glint-probes/my probe/out.json`", []string{"glint-probes/my probe"}, nil},
+		{"см. /tmp/claude-1000/s/123456789012/x", []string{"claude-1000/s/123456789012"}, []string{"claude-1000/s/12345678901"}},
+		{"glint-probes/* целиком", []string{"glint-probes/any"}, nil},
+		{"claude-tmp/claude-1000/s/123456789012abc", []string{"claude-1000/s/123456789012abc"}, []string{"claude-1000/s/123456789012"}},
+		{"claude-tmp/claude-1000/s/1234567890123", nil, []string{"claude-1000/s/123456789012"}},
+		{"claude-tmp/claude-1000/s/123456789012/x", []string{"claude-1000/s/123456789012"}, []string{"claude-1000/s/12345678901"}},
+	} {
+		refs := ticketRefs(t, tc.body)
+		for _, id := range tc.protects {
+			if !outsideTicketLinked(id, refs) {
+				t.Errorf("%q must protect %q; refs=%v", tc.body, id, refs)
+			}
+		}
+		for _, id := range tc.not {
+			if outsideTicketLinked(id, refs) {
+				t.Errorf("%q must not protect %q; refs=%v", tc.body, id, refs)
+			}
+		}
+	}
+}
+
+func TestTicketReferenceExactComponentThroughRun(t *testing.T) {
+	c, now := world(t)
+	old := now.Add(-10 * 24 * time.Hour)
+	probeRoot := filepath.Join(filepath.Dir(c.Root), "glint-probes")
+	plusName, needed, needed2 := filepath.Join(probeRoot, "needed+data"), filepath.Join(probeRoot, "needed"), filepath.Join(probeRoot, "needed2")
+	scratch := filepath.Join(c.Root, "s", "123456789012")
+	for _, dir := range []string{plusName, needed, needed2, scratch} {
+		makeProbe(t, dir, old)
+	}
+	ownScratchpads(t, c, deadSession, old, "123456789012")
+	probeTickets(t, c, "claude-tmp/glint-probes/needed+data claude-tmp/glint-probes/needed\nclaude-tmp/claude-1000/s/123456789012abc\n")
+	future := now.Add(10 * 24 * time.Hour)
+	c.Mode, c.OutsideMode, c.Window = ModeAct, ModeAct, windowAround(future)
+	r := Run(context.Background(), c, ticketHooks(t, c, future))
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	if !exists(t, plusName) || !exists(t, needed) || exists(t, needed2) || exists(t, scratch) {
+		t.Fatalf("whole-component references: needed+data=%v needed=%v needed2=%v s=%v outside=%+v items=%+v",
+			exists(t, plusName), exists(t, needed), exists(t, needed2), exists(t, scratch), r.Outside, r.Items)
+	}
+}
+
+func writeTranscript(t *testing.T, c Config, id, body string, mtime time.Time) {
+	t.Helper()
+	path := filepath.Join(c.Projects, "-project", id+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const deadSession = "44444444-4444-4444-8444-444444444444"
+
+func scratchpadAttachment(n string) string {
+	return `{"type":"attachment","attachment":{"scratchpadDirectory":"/home/u/.cache/claude-tmp/claude-1000/s/` + n + `/scratchpad"}}` + "\n"
+}
+
+// ownScratchpads writes the main transcript of session that records each scratchpad as its scratchpadDirectory.
+func ownScratchpads(t *testing.T, c Config, session string, mtime time.Time, scratchpads ...string) {
+	t.Helper()
+	var body strings.Builder
+	for _, n := range scratchpads {
+		body.WriteString(scratchpadAttachment(n))
+	}
+	writeTranscript(t, c, session, body.String(), mtime)
+}
+
+func writeSubagentTranscript(t *testing.T, c Config, parent, body string, mtime time.Time) {
+	t.Helper()
+	path := filepath.Join(c.Projects, "-project", parent, "subagents", "agent-a1b2c3.jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestScratchpadGoesOnlyWithKnownDeadOwner: an old claude-1000/s/<N> goes only when a main or subagent transcript
+// names it as scratchpadDirectory and none of those sessions is live; with no such transcript it stays and is counted.
+func TestScratchpadGoesOnlyWithKnownDeadOwner(t *testing.T) {
+	c, now := world(t)
+	old := now.Add(-10 * 24 * time.Hour)
+	future := now.Add(10 * 24 * time.Hour)
+	sRoot := filepath.Join(c.Root, "s")
+	const (
+		fresh, liveOwned, deadOwned, nobody = "123456789012", "333333333333", "444444444444", "210987654321"
+		subFresh, subLive, subDead          = "555555555555", "666666666666", "777777777777"
+		unknownSession                      = "888888888888"
+	)
+	for _, n := range []string{fresh, liveOwned, deadOwned, nobody, subFresh, subLive, subDead, unknownSession} {
+		makeProbe(t, filepath.Join(sRoot, n), old)
+	}
+	freshID, liveID := "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+	liveParent, liveParent2, deadParent := "55555555-5555-4555-8555-555555555555", "66666666-6666-4666-8666-666666666666", "77777777-7777-4777-8777-777777777777"
+	writeTranscript(t, c, freshID, `{"message":"tmp: claude-tmp/claude-1000/s/`+fresh+`/scratchpad/out.txt"}`+"\n", future.Add(-time.Hour))
+	ownScratchpads(t, c, liveID, old, liveOwned)
+	ownScratchpads(t, c, deadSession, old, deadOwned)
+	writeSubagentTranscript(t, c, liveParent, scratchpadAttachment(subFresh), future.Add(-time.Hour))
+	writeSubagentTranscript(t, c, liveParent2, scratchpadAttachment(subLive), old)
+	writeSubagentTranscript(t, c, deadParent, scratchpadAttachment(subDead), old)
+	writeTranscript(t, c, "notes", scratchpadAttachment(unknownSession), old)
+	c.Mode, c.OutsideMode, c.Window = ModeAct, ModeLog, windowAround(future)
+	h := dryRunHooks(c, emptyProcRoot(t), future)
+	h.Live = func(context.Context) (map[string]bool, error) {
+		return map[string]bool{liveID: true, liveParent: true, liveParent2: true, oldID: true, otherID: true}, nil
+	}
+	r := Run(context.Background(), c, h)
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	reasons := map[string]string{}
+	for _, item := range r.Items {
+		reasons[filepath.Base(item.Path)] = item.Reason
+	}
+	for n, want := range map[string]string{
+		fresh: "упоминание в свежем транскрипте", liveOwned: "scratchpad живой сессии", nobody: ReasonScratchpadNoOwner,
+		subFresh: "упоминание в свежем транскрипте", subLive: "scratchpad живой сессии",
+		unknownSession: "сомнение: транскрипт-хозяин без id сессии",
+	} {
+		if !exists(t, filepath.Join(sRoot, n)) || reasons[n] != want {
+			t.Errorf("s/%s must stay with reason %q, got %q (exists=%v)", n, want, reasons[n], exists(t, filepath.Join(sRoot, n)))
+		}
+	}
+	for _, n := range []string{deadOwned, subDead} {
+		if exists(t, filepath.Join(sRoot, n)) || reasons[n] != "удалил" {
+			t.Errorf("s/%s of a dead session named by its transcript must go: reason=%q", n, reasons[n])
+		}
+	}
+	if count, bytes := r.OwnerlessScratchpads(); count != 2 || bytes != 14 {
+		t.Errorf("ownerless scratchpads (%s and %s) count=%d bytes=%d, want 2 and 14", fresh, nobody, count, bytes)
+	}
+}
+
+// TestFreshScratchpadWithoutOwnerIsCounted: the ownerless count covers entries kept for any reason, fresh ones too.
+func TestFreshScratchpadWithoutOwnerIsCounted(t *testing.T) {
+	c, now := world(t)
+	makeProbe(t, filepath.Join(c.Root, "s", "123456789012"), now)
+	c.Mode, c.OutsideMode = ModeLog, ModeLog
+	r := Run(context.Background(), c, baseHooks(t, now))
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	if count, bytes := r.OwnerlessScratchpads(); count != 1 || bytes != 7 {
+		t.Fatalf("fresh ownerless scratchpad count=%d bytes=%d, want 1 and 7: %+v", count, bytes, r.Items)
+	}
+}
+
+// TestScratchpadOfLiveSessionSurvivesStaleIndex: the two cases of review 5. An old s/<N> has a dead owner in the
+// index, and a live session names it too, but the saved index does not show that: its transcript was rewritten
+// with the same length and mtime, or its index entry was emptied. The direct read of live transcripts keeps it.
+func TestScratchpadOfLiveSessionSurvivesStaleIndex(t *testing.T) {
+	const n, liveSession = "123456789012", "99999999-9999-4999-8999-999999999999"
+	for _, tc := range []struct {
+		name  string
+		live  string // transcript of the live session before the index is built
+		after func(t *testing.T, c Config, state string, old time.Time)
+	}{
+		{"same length and mtime rewrite", strings.Repeat("x", len(scratchpadAttachment(n))-1) + "\n", func(t *testing.T, c Config, _ string, old time.Time) {
+			writeTranscript(t, c, liveSession, scratchpadAttachment(n), old)
+		}},
+		{"emptied index entry", scratchpadAttachment(n), func(t *testing.T, _ Config, state string, _ time.Time) {
+			tamperIndex(t, state, false, func(files map[string]map[string]any) {
+				for _, entry := range files {
+					if entry["session"] == liveSession {
+						entry["scratchpads"], entry["mentions"] = map[string]any{}, map[string]any{}
+					}
+				}
+			})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, now := world(t)
+			old := now.Add(-10 * 24 * time.Hour)
+			future := now.Add(10 * 24 * time.Hour)
+			scratch := filepath.Join(c.Root, "s", n)
+			makeProbe(t, scratch, old)
+			ownScratchpads(t, c, deadSession, old, n)
+			writeTranscript(t, c, liveSession, tc.live, old)
+			state := filepath.Join(t.TempDir(), "transcripts.json")
+			if _, err := NewReferencesState(t.Context(), c.Home, c.Projects, state, future.Add(-7*24*time.Hour), nil); err != nil {
+				t.Fatal(err)
+			}
+			tc.after(t, c, state, old)
+			c.Mode, c.OutsideMode, c.Window = ModeAct, ModeLog, windowAround(future)
+			h := dryRunHooks(c, emptyProcRoot(t), future)
+			h.References = func(ctx context.Context, since time.Time, pause func(context.Context) error) (*References, error) {
+				return NewReferencesState(ctx, c.Home, c.Projects, state, since, pause)
+			}
+			h.Live = func(context.Context) (map[string]bool, error) {
+				return map[string]bool{liveSession: true, oldID: true, otherID: true}, nil
+			}
+			r := Run(context.Background(), c, h)
+			if r.Err != nil {
+				t.Fatal(r.Err)
+			}
+			if !exists(t, scratch) {
+				t.Fatalf("scratchpad named by a live session was removed: %+v", r.Items)
+			}
+		})
+	}
+}
+
+// TestScratchpadNamedOnlyInOldLiveTranscriptStays: only the direct read sees an old transcript of a live session that
+// names the scratchpad without owning it.
+func TestScratchpadNamedOnlyInOldLiveTranscriptStays(t *testing.T) {
+	const n, liveSession = "123456789012", "99999999-9999-4999-8999-999999999999"
+	c, now := world(t)
+	old := now.Add(-10 * 24 * time.Hour)
+	future := now.Add(10 * 24 * time.Hour)
+	scratch, other := filepath.Join(c.Root, "s", n), filepath.Join(c.Root, "s", "210987654321")
+	makeProbe(t, scratch, old)
+	makeProbe(t, other, old)
+	ownScratchpads(t, c, deadSession, old, n, "210987654321")
+	writeTranscript(t, c, liveSession, `{"message":"cat /home/u/.cache/claude-tmp/claude-1000/s/`+n+`/scratchpad/out.txt and claude-tmp/claude-1000/s/2109876543210"}`+"\n", old)
+	c.Mode, c.OutsideMode, c.Window = ModeLog, ModeLog, windowAround(future)
+	h := dryRunHooks(c, emptyProcRoot(t), future)
+	h.Live = func(context.Context) (map[string]bool, error) {
+		return map[string]bool{liveSession: true, oldID: true, otherID: true}, nil
+	}
+	logged := Run(context.Background(), c, h)
+	if logged.Err != nil {
+		t.Fatal(logged.Err)
+	}
+	for _, item := range logged.Items {
+		if filepath.Base(item.Path) == n && item.Reason != "упоминание в транскрипте живой сессии" {
+			t.Fatalf("log pass must read live transcripts directly too: reason=%q", item.Reason)
+		}
+	}
+	c.Mode = ModeAct
+	r := Run(context.Background(), c, h)
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	reasons := map[string]string{}
+	for _, item := range r.Items {
+		reasons[filepath.Base(item.Path)] = item.Reason
+	}
+	if !exists(t, scratch) || reasons[n] != "упоминание в транскрипте живой сессии" {
+		t.Fatalf("scratchpad named in an old live transcript: exists=%v reason=%q", exists(t, scratch), reasons[n])
+	}
+	if exists(t, other) {
+		t.Fatalf("a longer number must not keep s/210987654321: %+v", r.Items)
+	}
+}
+
+// TestScratchpadMentionRule: the one rule of the index and of the direct check (decision of the master, return 7):
+// s/<N> with a component boundary left of "s" and the end of <N> right of it, any prefix or none.
+func TestScratchpadMentionRule(t *testing.T) {
+	const n = "123456789012"
+	for _, tc := range []struct {
+		text string
+		want []string
+	}{
+		{"cat /tmp/claude-tmp/claude-1000/s/" + n + "/output\n", []string{n}},
+		{"claude-tmp/claude-1000/s/" + n + "\n", []string{n}},
+		{"see claude-1000/s/" + n + "/output\n", []string{n}},
+		{"s/" + n + "/output\n", []string{n}},
+		{"ls s/" + n + ".\n", []string{n}},
+		{`{"m":"s/` + n + `"}` + "\n", []string{n}},
+		{"(s/" + n + ")\n", []string{n}},
+		{"`s/" + n + "`\n", []string{n}},
+		{"путь:s/" + n + "\n", []string{n}},
+		{`{"m":"one\ns/` + n + `/x"}` + "\n", []string{n}},
+		{`{"m":"\tclaude-1000/s/` + n + `"}` + "\n", []string{n}},
+		{`{"m":"\u0022s/` + n + `"}` + "\n", []string{n}},
+		{"xs/" + n + "/output\n", nil},
+		{"tests/" + n + "\n", nil},
+		{"_s/" + n + "\n", nil},
+		{"-s/" + n + "\n", nil},
+		{".s/" + n + "\n", nil},
+		{"яs/" + n + "\n", nil},
+		{"9s/" + n + "\n", nil},
+		{`{"m":"\\ns/` + n + `"}` + "\n", nil},
+		{"s/" + n + "3\n", nil},
+		{"s/" + n + "x\n", nil},
+		{"s/12345678901\n", nil},
+		{"s/" + n, nil},
+		{"s/111111111111 s/222222222222/a\n", []string{"111111111111", "222222222222"}},
+	} {
+		var got []string
+		eachScratchpadMention([]byte(tc.text), func(name []byte) bool {
+			got = append(got, string(name))
+			return true
+		})
+		if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+			t.Errorf("%q: got %v, want %v", tc.text, got, tc.want)
+		}
+	}
+}
+
+// TestFreshTranscriptShortScratchpadPathKeepsScratchpad: a fresh transcript naming s/<N> in any short form keeps
+// the old scratchpad of a known dead owner in act; "xs/<N>" and a longer number do not.
+func TestFreshTranscriptShortScratchpadPathKeepsScratchpad(t *testing.T) {
+	const n, writer = "123456789012", "55555555-5555-4555-8555-555555555555"
+	for _, tc := range []struct {
+		line string
+		keep bool
+	}{
+		{`{"message":"cat claude-1000/s/` + n + `/output"}`, true},
+		{`{"message":"cat s/` + n + `/output"}`, true},
+		{`{"message":"one\ns/` + n + `/output"}`, true},
+		{`{"message":"cat xs/` + n + `/output"}`, false},
+		{`{"message":"cat s/` + n + `3/output"}`, false},
+	} {
+		c, now := world(t)
+		old := now.Add(-10 * 24 * time.Hour)
+		future := now.Add(10 * 24 * time.Hour)
+		scratch := filepath.Join(c.Root, "s", n)
+		makeProbe(t, scratch, old)
+		ownScratchpads(t, c, deadSession, old, n)
+		writeTranscript(t, c, writer, tc.line+"\n", future.Add(-time.Hour))
+		c.Mode, c.OutsideMode, c.Window = ModeAct, ModeLog, windowAround(future)
+		h := dryRunHooks(c, emptyProcRoot(t), future)
+		h.Live = func(context.Context) (map[string]bool, error) {
+			return map[string]bool{oldID: true, otherID: true}, nil
+		}
+		r := Run(context.Background(), c, h)
+		if r.Err != nil {
+			t.Fatal(r.Err)
+		}
+		reason := ""
+		for _, item := range r.Items {
+			if filepath.Base(item.Path) == n {
+				reason = item.Reason
+			}
+		}
+		if tc.keep && (!exists(t, scratch) || reason != "упоминание в свежем транскрипте") {
+			t.Fatalf("%s: scratchpad named in a fresh transcript: exists=%v reason=%q", tc.line, exists(t, scratch), reason)
+		}
+		if !tc.keep && exists(t, scratch) {
+			t.Fatalf("%s: must not keep s/%s: reason=%q", tc.line, n, reason)
+		}
+	}
+}
+
+// TestLiveTranscriptShortScratchpadPathKeepsScratchpad: the direct check reads s/<N> without a leading "/" in the
+// transcript of a live session too. The transcript is older than the age window, so the index does not count
+// its mention and only the direct check can keep the entry.
+func TestLiveTranscriptShortScratchpadPathKeepsScratchpad(t *testing.T) {
+	const n, liveSession = "123456789012", "99999999-9999-4999-8999-999999999999"
+	for _, tc := range []struct {
+		line string
+		keep bool
+	}{
+		{`{"message":"s/` + n + `/output"}`, true},
+		{`{"message":"see claude-1000/s/` + n + `"}`, true},
+		{`{"message":"xs/` + n + `/output"}`, false},
+		{`{"message":"s/` + n + `3"}`, false},
+	} {
+		c, now := world(t)
+		old := now.Add(-10 * 24 * time.Hour)
+		future := now.Add(10 * 24 * time.Hour)
+		scratch := filepath.Join(c.Root, "s", n)
+		makeProbe(t, scratch, old)
+		ownScratchpads(t, c, deadSession, old, n)
+		writeTranscript(t, c, liveSession, tc.line+"\n", old)
+		c.Mode, c.OutsideMode, c.Window = ModeAct, ModeLog, windowAround(future)
+		h := dryRunHooks(c, emptyProcRoot(t), future)
+		h.Live = func(context.Context) (map[string]bool, error) {
+			return map[string]bool{liveSession: true, oldID: true, otherID: true}, nil
+		}
+		r := Run(context.Background(), c, h)
+		if r.Err != nil {
+			t.Fatal(r.Err)
+		}
+		reason := ""
+		for _, item := range r.Items {
+			if filepath.Base(item.Path) == n {
+				reason = item.Reason
+			}
+		}
+		if tc.keep && (!exists(t, scratch) || reason != "упоминание в транскрипте живой сессии") {
+			t.Fatalf("%s: scratchpad named in a live transcript: exists=%v reason=%q", tc.line, exists(t, scratch), reason)
+		}
+		if !tc.keep && exists(t, scratch) {
+			t.Fatalf("%s: must not keep s/%s: reason=%q", tc.line, n, reason)
+		}
+	}
+}
+
+// TestScratchpadOwnerTurnsLiveBeforeRemoval: liveness is asked again right before an s/<N> goes.
+func TestScratchpadOwnerTurnsLiveBeforeRemoval(t *testing.T) {
+	c, now := world(t)
+	old := now.Add(-10 * 24 * time.Hour)
+	future := now.Add(10 * 24 * time.Hour)
+	scratch := filepath.Join(c.Root, "s", "444444444444")
+	makeProbe(t, scratch, old)
+	ownScratchpads(t, c, deadSession, old, "444444444444")
+	c.Mode, c.OutsideMode, c.Window = ModeAct, ModeLog, windowAround(future)
+	h := dryRunHooks(c, emptyProcRoot(t), future)
+	calls := 0
+	h.Live = func(context.Context) (map[string]bool, error) {
+		calls++
+		return map[string]bool{deadSession: calls > 1, oldID: true, otherID: true}, nil
+	}
+	r := Run(context.Background(), c, h)
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	if !exists(t, scratch) {
+		t.Fatalf("scratchpad of a session that became live was removed: %+v", r.Items)
+	}
+}
+
+// TestGlintProbesStarReferenceReadsLiteralAndWildcard: "literal*" keeps the entry of that name and its
+// wildcard matches; "glint-probes/*" keeps every child.
+func TestGlintProbesStarReferenceReadsLiteralAndWildcard(t *testing.T) {
+	for _, tc := range []struct {
+		ticket     string
+		keep, gone []string
+	}{
+		{"нужен claude-tmp/glint-probes/literal* целиком", []string{"literal*", "literal-2"}, []string{"other"}},
+		{"всё в claude-tmp/glint-probes/*", []string{"literal*", "literal-2", "other"}, nil},
+	} {
+		t.Run(tc.ticket, func(t *testing.T) {
+			c, now := world(t)
+			old := now.Add(-10 * 24 * time.Hour)
+			probeRoot := filepath.Join(filepath.Dir(c.Root), "glint-probes")
+			for _, name := range append(append([]string(nil), tc.keep...), tc.gone...) {
+				makeProbe(t, filepath.Join(probeRoot, name), old)
+			}
+			probeTickets(t, c, tc.ticket+"\n")
+			future := now.Add(10 * 24 * time.Hour)
+			c.Mode, c.OutsideMode, c.Window = ModeLog, ModeAct, windowAround(future)
+			r := Run(context.Background(), c, ticketHooks(t, c, future))
+			if r.Err != nil {
+				t.Fatal(r.Err)
+			}
+			for _, name := range tc.keep {
+				if !exists(t, filepath.Join(probeRoot, name)) {
+					t.Errorf("%q must keep %q: %+v", tc.ticket, name, r.Outside)
+				}
+			}
+			for _, name := range tc.gone {
+				if exists(t, filepath.Join(probeRoot, name)) {
+					t.Errorf("%q must not keep %q", tc.ticket, name)
+				}
+			}
+		})
+	}
+}
+
+func TestDryRunHooksReadRealTickets(t *testing.T) {
+	c, now := world(t)
+	probeRoot := filepath.Join(filepath.Dir(c.Root), "glint-probes")
+	for _, dir := range []string{filepath.Join(probeRoot, "linked"), filepath.Join(probeRoot, "loose"), filepath.Join(c.Root, "s", "123456789012"), filepath.Join(c.Root, "s", "210987654321")} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "data"), []byte("payload"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ownScratchpads(t, c, deadSession, now, "123456789012", "210987654321")
+	probeTickets(t, c, "claude-tmp/glint-probes/linked/out.json\nclaude-tmp/claude-1000/s/123456789012/x\n")
+	future := now.Add(10 * 24 * time.Hour)
+	c.Mode, c.OutsideMode, c.Window = ModeLog, ModeLog, windowAround(future)
+	r := Run(context.Background(), c, dryRunHooks(c, emptyProcRoot(t), future))
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	glint, scratch := dryRunTotals(r)
+	if glint.entries != 1 || scratch.entries != 1 || glint.bytes != 7 || scratch.bytes != 7 {
+		t.Fatalf("dry run must honour ticket links: glint=%+v s=%+v items=%+v outside=%+v", glint, scratch, r.Items, r.Outside)
+	}
+}
+
+func nowFunc(now time.Time) func() time.Time { return func() time.Time { return now } }
+
 func world(t *testing.T) (Config, time.Time) {
 	t.Helper()
 	base := t.TempDir()
@@ -1895,5 +2756,161 @@ func TestOutsideMountinfoEINVALExecRace(t *testing.T) {
 	}
 	if got := outsideReasonFor(r.Outside, path); !strings.Contains(got, "сомнение: ошибка чтения /proc") {
 		t.Fatalf("причина %q, хотим сомнение /proc", got)
+	}
+}
+
+// TestScratchpadNamedRightBeforeRemovalStays: a live transcript that names the scratchpad only after selection is
+// still read directly right before removal.
+func TestScratchpadNamedRightBeforeRemovalStays(t *testing.T) {
+	const n, liveSession = "123456789012", "99999999-9999-4999-8999-999999999999"
+	c, now := world(t)
+	old := now.Add(-10 * 24 * time.Hour)
+	future := now.Add(10 * 24 * time.Hour)
+	scratch := filepath.Join(c.Root, "s", n)
+	makeProbe(t, scratch, old)
+	ownScratchpads(t, c, deadSession, old, n)
+	writeTranscript(t, c, liveSession, `{"message":"nothing yet"}`+"\n", old)
+	c.Mode, c.OutsideMode, c.Window = ModeAct, ModeLog, windowAround(future)
+	h := dryRunHooks(c, emptyProcRoot(t), future)
+	calls := 0
+	h.Live = func(context.Context) (map[string]bool, error) {
+		calls++
+		if calls == 2 {
+			writeTranscript(t, c, liveSession, `{"message":"use /tmp/x/claude-tmp/claude-1000/s/`+n+`"}`+"\n", old)
+		}
+		return map[string]bool{liveSession: true, oldID: true, otherID: true}, nil
+	}
+	r := Run(context.Background(), c, h)
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	if calls < 2 || !exists(t, scratch) {
+		t.Fatalf("mention written before removal was missed: calls=%d items=%+v", calls, r.Items)
+	}
+}
+
+// TestShortTicketPathProtectsGlintProbe: a ticket path without "claude-tmp/" keeps the entry it names when a
+// component boundary stands left of it; "xglint-probes/..." is another name and keeps nothing.
+func TestShortTicketPathProtectsGlintProbe(t *testing.T) {
+	for _, tc := range []struct {
+		ticket string
+		keep   bool
+	}{
+		{"Скрипт приёмки: glint-probes/tscpar/accept.sh\n", true},
+		{"не то: xglint-probes/tscpar/accept.sh\n", false},
+	} {
+		t.Run(tc.ticket, func(t *testing.T) {
+			c, now := world(t)
+			old := now.Add(-10 * 24 * time.Hour)
+			probe := filepath.Join(filepath.Dir(c.Root), "glint-probes", "tscpar")
+			makeProbe(t, probe, old)
+			probeTickets(t, c, tc.ticket)
+			future := now.Add(10 * 24 * time.Hour)
+			c.Mode, c.OutsideMode, c.Window = ModeLog, ModeAct, windowAround(future)
+			r := Run(context.Background(), c, ticketHooks(t, c, future))
+			if r.Err != nil {
+				t.Fatal(r.Err)
+			}
+			if exists(t, probe) != tc.keep {
+				t.Fatalf("%q: tscpar exists=%v, want %v: %+v", tc.ticket, exists(t, probe), tc.keep, r.Outside)
+			}
+		})
+	}
+}
+
+// TestLiveTranscriptSearchErrorKeepsScratchpad: a directory that cannot be read, or a transcript listed and gone
+// before it is opened, is a doubt that keeps the entry, not "no mention".
+func TestLiveTranscriptSearchErrorKeepsScratchpad(t *testing.T) {
+	const liveSession = "99999999-9999-4999-8999-999999999999"
+	projects := filepath.Join(t.TempDir(), "projects")
+	project := filepath.Join(projects, "-p")
+	if err := os.MkdirAll(project, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	transcript := filepath.Join(project, liveSession+".jsonl")
+	for _, tc := range []struct {
+		name    string
+		readDir func(string) ([]fs.DirEntry, error)
+	}{
+		{"projects unreadable", func(path string) ([]fs.DirEntry, error) {
+			if path == projects {
+				return nil, fs.ErrPermission
+			}
+			return os.ReadDir(path)
+		}},
+		{"project unreadable", func(path string) ([]fs.DirEntry, error) {
+			if path == project {
+				return nil, fs.ErrPermission
+			}
+			return os.ReadDir(path)
+		}},
+		{"transcript gone after listing", func(path string) ([]fs.DirEntry, error) {
+			entries, err := os.ReadDir(path)
+			if path == project {
+				if rmErr := os.Remove(transcript); rmErr != nil {
+					t.Fatal(rmErr)
+				}
+			}
+			return entries, err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(transcript, []byte(`{"message":"nothing"}`+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			p := &scanPass{ctx: t.Context(), cfg: Config{Projects: projects}, live: map[string]bool{liveSession: true}, readDir: tc.readDir}
+			reason, err := p.liveTranscriptReason("claude-1000/s/123456789012")
+			if err != nil || !strings.HasPrefix(reason, "сомнение: прямая проверка") {
+				t.Fatalf("search error must keep the entry: reason=%q err=%v", reason, err)
+			}
+		})
+	}
+}
+
+// TestIndexRebuildPassKeepsScratchpads: a pass that dropped a damaged index removes no s/<N>; the next one does.
+func TestIndexRebuildPassKeepsScratchpads(t *testing.T) {
+	const n = "123456789012"
+	c, now := world(t)
+	old := now.Add(-10 * 24 * time.Hour)
+	future := now.Add(10 * 24 * time.Hour)
+	scratch := filepath.Join(c.Root, "s", n)
+	makeProbe(t, scratch, old)
+	ownScratchpads(t, c, deadSession, old, n)
+	state := filepath.Join(t.TempDir(), "transcripts.json")
+	if _, err := NewReferencesState(t.Context(), c.Home, c.Projects, state, future.Add(-7*24*time.Hour), nil); err != nil {
+		t.Fatal(err)
+	}
+	tamperIndex(t, state, false, func(files map[string]map[string]any) {
+		for _, entry := range files {
+			entry["tail"] = 1.0
+		}
+	})
+	c.Mode, c.OutsideMode, c.Window = ModeAct, ModeLog, windowAround(future)
+	h := dryRunHooks(c, emptyProcRoot(t), future)
+	h.References = func(ctx context.Context, since time.Time, pause func(context.Context) error) (*References, error) {
+		return NewReferencesState(ctx, c.Home, c.Projects, state, since, pause)
+	}
+	h.Live = func(context.Context) (map[string]bool, error) {
+		return map[string]bool{oldID: true, otherID: true}, nil
+	}
+	first := Run(context.Background(), c, h)
+	if first.Err != nil {
+		t.Fatal(first.Err)
+	}
+	reason := ""
+	for _, item := range first.Items {
+		if filepath.Base(item.Path) == n {
+			reason = item.Reason
+		}
+	}
+	if !exists(t, scratch) || reason != ReasonIndexRebuilt {
+		t.Fatalf("pass that rebuilt the index: exists=%v reason=%q", exists(t, scratch), reason)
+	}
+	second := Run(context.Background(), c, h)
+	if second.Err != nil {
+		t.Fatal(second.Err)
+	}
+	if exists(t, scratch) {
+		t.Fatalf("next pass with a sound index must remove the dead owner's scratchpad: %+v", second.Items)
 	}
 }
