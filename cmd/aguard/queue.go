@@ -675,22 +675,54 @@ func (a *app) writePendingQueueNotes(ctx context.Context, tk string, tickets []q
 
 func (a *app) queueTicketNote(ctx context.Context, tk string, tickets []queue.Ticket, n queue.PendingNote) error {
 	for i := range tickets {
-		t := &tickets[i]
-		if t.Key != n.Key {
-			continue
+		if tickets[i].Key == n.Key {
+			return a.writeQueueTicketNote(ctx, tk, &tickets[i], n)
 		}
-		if t.Transfer != "" || t.External { // файла тикета нет, записывать некуда
-			return nil
-		}
-		cmd := exec.CommandContext(ctx, tk, "note", t.Slug, n.Line, "--by", "aguard")
-		cmd.WaitDelay = queueExternalKillWait
-		cmd.Dir = t.Dir
-		if output, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(output)))
-		}
-		return nil
 	}
 	return fmt.Errorf("тикет %s не найден", n.Key)
+}
+
+func (a *app) writeQueueTicketNote(ctx context.Context, tk string, t *queue.Ticket, n queue.PendingNote) error {
+	if t.Transfer != "" || t.External { // файла тикета нет, записывать некуда
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, queueExternalTimeout)
+	defer cancel()
+	tracked, err := queueTicketTracked(ctx, t.Dir, t.Path)
+	if err != nil {
+		// git не ответил (нет в PATH, подмодуль, срок): писать в trunk вслепую нельзя, а повтор каждый проход
+		// ничего не даст — строка остаётся в журнале демона.
+		a.warn("queue", "заметка не записана: не узнать, под git ли тикет", "key", n.Key, "path", t.Path, "line", n.Line, "err", err)
+		return nil
+	}
+	if tracked {
+		// Тикет под git: заметка осталась бы незакоммиченной правкой в trunk проекта и сорвала бы graft merge
+		// ветки, меняющей тот же файл (sc2demu 05.12 03:17). graft в такой тикет из чужого дерева тоже не пишет.
+		a.log.Info("aguard queue: заметка не записана в тикет под git", "key", n.Key, "path", t.Path, "line", n.Line)
+		return nil
+	}
+	cmd := exec.CommandContext(ctx, tk, "note", t.Slug, n.Line, "--by", "aguard")
+	cmd.WaitDelay = queueExternalKillWait
+	cmd.Dir = t.Dir
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
+
+// queueTicketTracked — файл тикета отслеживается git в репо проекта. Папка не репо — не отслеживается.
+func queueTicketTracked(ctx context.Context, dir, path string) (bool, error) {
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "ls-files", "--error-unmatch", "--", path)
+	cmd.WaitDelay = queueExternalKillWait
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		return true, nil
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && (exit.ExitCode() == 1 || exit.ExitCode() == 128 && strings.Contains(string(output), "not a git repository")) {
+		return false, nil
+	}
+	return false, fmt.Errorf("git ls-files %s: %w: %s", path, err, strings.TrimSpace(string(output)))
 }
 
 func queueFingerprintDirs(cfg *queue.Config) ([]string, error) {
