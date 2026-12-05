@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/queuegate"
 )
 
 type Row struct {
@@ -468,8 +469,11 @@ func deliverySelfCancelled(author string, d delivery, to string) bool {
 	return author != "" && (strings.EqualFold(author, d.To) || strings.EqualFold(author, to))
 }
 
+// deliveryRecipientResting — снятие ждёт конца отдыха получателя или проекта; лиду — без ожидания.
+// Снятый вопрос (q-…) идёт сразу: админ вносит его карточку в док и в выходной, снять её он должен тогда же.
+// CRIT здесь не исключение: до правки q-tickets-weekend-gate его снятие тоже ждало.
 func deliveryRecipientResting(t Ticket, to string, v View) bool {
-	return v.restingSessions[to] || to != v.Lead && restingDir(t.Dir, v)
+	return !queuegate.Question(t.Slug) && (v.restingSessions[to] || to != v.Lead && restingDir(t.Dir, v))
 }
 
 func (s *State) dropDelivery(key string) {
@@ -718,7 +722,7 @@ func restingDir(dir string, v View) bool { return v.Rest.Covers(dir, v.Now) }
 // restOpen — тикет, который в день отдыха идёт как в будний: CRIT и вопрос пользователю (q-…, dev-process masters.md):
 // вопрос мастера проходит ворота и в выходные — ответ «а» на карточку 39 дока вопросов ~/work, 23.11.
 func restOpen(t Ticket) bool {
-	return NormPrio(t.Prio) == "CRIT" || strings.HasPrefix(t.Slug, "q-")
+	return NormPrio(t.Prio) == "CRIT" || queuegate.Question(t.Slug)
 }
 
 func underRoot(dir, root string) bool {
@@ -1015,7 +1019,7 @@ func (s *State) backNotices(t Ticket, st *ticketState, v View) []Notice {
 // пользователю»: админ кладёт туда цитату). Без него до заказчика доходит только заголовок, и ответ теряется
 // (q-close-carry-answer). Письма идут построчно, поэтому ответ — одной строкой.
 func questionAnswer(t Ticket) string {
-	if !strings.HasPrefix(t.Slug, "q-") || t.Status != "готово" {
+	if !queuegate.Question(t.Slug) || t.Status != "готово" {
 		return ""
 	}
 	answer := strings.Join(strings.Fields(t.Check), " ")
@@ -1043,9 +1047,8 @@ func (s *State) cancelNotices(t Ticket, st *ticketState, v View) []Notice {
 		return nil
 	}
 	line := cancelLine(t)
-	if !restOpen(t) && (v.restingSessions[to] || to != v.Lead && restingDir(t.Dir, v)) {
-		// Отдыхающая сессия и проект на дне отдыха по проекту не работают; срок 7 суток переносится на конец отдыха, лиду — без ожидания.
-		// Снятый вопрос (q-…) идёт сразу: админ вносит его карточку в док и в выходной, снять её он должен тогда же.
+	if deliveryRecipientResting(t, to, v) {
+		// Отдыхающая сессия и проект на дне отдыха по проекту не работают; срок 7 суток переносится на конец отдыха.
 		st.CancelAt = v.Rest.End(v.Now)
 		return nil
 	}

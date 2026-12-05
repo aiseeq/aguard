@@ -896,3 +896,49 @@ func TestCritCopyAloneDoesNotCreateDelivery(t *testing.T) {
 		t.Fatalf("crit_copy записан как доставка: %+v", s.Delivered)
 	}
 }
+
+// Снятие CRIT в день отдыха по-прежнему ждёт конца отдыха: исключение — только вопрос (q-…), ревью q-weekend-gate 05.12.
+func TestCancelCritInRestWaits(t *testing.T) {
+	w := newWorld(ModeOn)
+	w.now = at("2026-11-07T10:00:00+01:00")
+	w.rest = cyRest("/h/work")
+	w.live["executor-a"], w.free["executor-a"] = true, true
+	s := seeded(w)
+	tk := cancelTicket()
+	tk.Dir, tk.Prio = "/h/work/project", "CRIT"
+	step(s, []Ticket{tk}, w)
+	tk.Status, tk.CancelAuthor, tk.CancelJournalRead = "отклонён", "executor-b", true
+	if ns := step(s, []Ticket{tk}, w); has(ns, KindCancel, "executor-a") {
+		t.Fatalf("снятие CRIT в день отдыха отложено: %+v", ns)
+	}
+}
+
+// Будильник по вопросу q-MED доставлен в день отдыха, вопрос снят до взятия — письмо о снятии сразу, а не после отдыха.
+func TestDeliveredQuestionCancelInRestGoes(t *testing.T) {
+	w := newWorld(ModeOn)
+	w.now = at("2026-11-07T10:00:00+01:00")
+	w.rest = cyRest("/m")
+	w.live["m-master"], w.free["m-master"] = true, true
+	tk := tick("MED", "открыт")
+	tk.Dir, tk.Slug = "/m", "q-release-tree"
+	s := seeded(w)
+	view := w.view()
+	view.WakeFree = func(string) bool { return true }
+	view.Session = func(string) string { return "session-1" }
+	view.Next = func(string, string) (Ticket, bool, error) { return tk, true, nil }
+	ns := s.Step([]Ticket{tk}, view)
+	if !has(ns, KindWake, "m-master") {
+		t.Fatalf("вопрос в день отдыха будит мастера: %+v", ns)
+	}
+	s.Confirm(ns[0], view)
+	if _, ok := s.Delivered[tk.Key]; !ok {
+		t.Fatalf("доставка не сохранена: %+v", s.Delivered)
+	}
+	rejected := tk
+	rejected.Status, rejected.CancelAuthor, rejected.CancelJournalRead = "отклонён", "other-author", true
+	view.Alive = func(name string) bool { return name == "m-master" }
+	view.Next = func(string, string) (Ticket, bool, error) { return Ticket{}, false, nil }
+	if ns := s.Step([]Ticket{rejected}, view); !has(ns, KindCancel, "m-master") {
+		t.Fatalf("снятие доставленного вопроса в день отдыха — сразу: %+v", ns)
+	}
+}
