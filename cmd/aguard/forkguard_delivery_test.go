@@ -35,6 +35,57 @@ func TestForkguardPCSeedSkipsOldDecisions(t *testing.T) {
 	}
 }
 
+// решение с id задачи, записанное на PC до первого контакта ноута, может быть часовой давности: письмо лиду без
+// worker stop; после засева такое же новое решение останавливает задачу (forkguard-pc-seed-stale)
+func TestForkguardPCFirstContactDecisionNotifiesWithoutStop(t *testing.T) {
+	a, source := forkguardDeliveryFixture(t)
+	a.workerJobsDir = t.TempDir()
+	event := func(n uint64) forkguardEvent {
+		return forkguardEvent{Number: n, Decision: pcWorkerDecision("worker-proj.0123456789abcdef.scope"), TaskID: "1206-0828-fix-bug"}
+	}
+	*source = forkguardDecisionBatch{Epoch: "pc-epoch", Current: 2, Events: []forkguardEvent{event(1), event(2)}}
+	var calls []string
+	var recipients, messages []string
+	a.forkguardAlive = func() (map[string]session.Info, error) { return map[string]session.Info{"lead": {Name: "lead"}}, nil }
+	failNext := true // лид недоступен на первом опросе: письмо о событии 1 падает, курсор уже засеян
+	a.forkguardSend = func(_ map[string]session.Info, to string, _ bool, _ guide.Kind, msg string) error {
+		if failNext {
+			failNext = false
+			return errors.New("lead is not running")
+		}
+		recipients, messages = append(recipients, to), append(messages, msg)
+		return nil
+	}
+	a.forkguardExec = func(_ context.Context, name string, args ...string) error {
+		calls = append(calls, strings.Join(append([]string{name}, args...), " "))
+		return nil
+	}
+	cfg := &config.ForkguardConfig{PC: "pc", Mode: "act", Lead: "lead"}
+	a.forkguardConsumePC(context.Background(), cfg)
+	a.forkguardConsumePC(context.Background(), cfg) // повтор после сбоя — события те же, всё ещё старые
+	if len(calls) != 0 || len(recipients) != 2 || recipients[0] != "lead" || readForkguardCursor(t, a).Last != 2 {
+		t.Fatalf("first contact calls=%v recipients=%v cursor=%+v", calls, recipients, readForkguardCursor(t, a))
+	}
+	for _, msg := range messages {
+		if !strings.Contains(msg, "1206-0828-fix-bug") || !strings.Contains(msg, "действие не выполнено") {
+			t.Fatalf("stale letter must name the task and say no action: %q", msg)
+		}
+	}
+	*source = forkguardDecisionBatch{Epoch: "pc-epoch", Current: 3, Events: []forkguardEvent{event(1), event(2), event(3)}}
+	a.forkguardConsumePC(context.Background(), cfg)
+	if len(calls) != 1 || calls[0] != "worker stop 1206-0828-fix-bug --other-master" {
+		t.Fatalf("after seed calls=%v", calls)
+	}
+	// новая эпоха на PC (пропал decision-state.json): нумерация заново, её событие 1 — свежее, со stop
+	*source = forkguardDecisionBatch{Epoch: "pc-epoch-2", Current: 0}
+	a.forkguardConsumePC(context.Background(), cfg)
+	*source = forkguardDecisionBatch{Epoch: "pc-epoch-2", Current: 1, Events: []forkguardEvent{event(1)}}
+	a.forkguardConsumePC(context.Background(), cfg)
+	if len(calls) != 2 {
+		t.Fatalf("new epoch event must act: calls=%v cursor=%+v", calls, readForkguardCursor(t, a))
+	}
+}
+
 func TestForkguardPCUnseededGapIsDeliveredInsteadOfSeeded(t *testing.T) {
 	t.Run("gap is reported", func(t *testing.T) {
 		a, source := forkguardDeliveryFixture(t)
@@ -753,7 +804,7 @@ func TestForkguardPCWorkerActionRequiresActAndTaskID(t *testing.T) {
 				return nil
 			}
 			event := forkguardEvent{Decision: pcWorkerDecision("worker-proj.0123456789abcdef.scope"), TaskID: tc.id}
-			if err := a.forkguardHandlePCEvent(&config.ForkguardConfig{Mode: tc.mode, Lead: "lead"}, event); err != nil {
+			if err := a.forkguardHandlePCEvent(&config.ForkguardConfig{Mode: tc.mode, Lead: "lead"}, event, false); err != nil {
 				t.Fatal(err)
 			}
 			if tc.wantStop {
@@ -787,6 +838,7 @@ func TestForkguardPCWorkerFallsBackToLeadWithoutOwner(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			a.forkguardConsumePC(context.Background(), &config.ForkguardConfig{PC: "pc", Mode: "act", Lead: "lead"}) // first contact seeds
 			*source = forkguardDecisionBatch{Epoch: "pc-epoch", Current: 1, Events: []forkguardEvent{{Number: 1, Decision: pcWorkerDecision("worker-proj.0123456789abcdef.scope"), TaskID: "1206-0828-fix-bug"}}}
 			var logOutput bytes.Buffer
 			a.log = slog.New(slog.NewTextHandler(&logOutput, nil))

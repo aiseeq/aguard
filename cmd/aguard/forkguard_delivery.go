@@ -47,6 +47,10 @@ type forkguardCursor struct {
 	Epoch  string `json:"epoch,omitempty"`
 	Last   uint64 `json:"last"`
 	Seeded bool   `json:"seeded"`
+	// StaleUpTo — последний номер журнала PC на первом контакте: события до него записаны до первого опроса ноутом,
+	// возможно часы назад, — письмо лиду без действия. Граница в курсоре, а не в памяти: повтор после сбоя доставки
+	// посреди первого пакета тоже не останавливает задачу по старому решению (forkguard-pc-seed-stale).
+	StaleUpTo uint64 `json:"stale_up_to,omitempty"`
 }
 
 type forkguardDecisionState struct {
@@ -417,7 +421,7 @@ func (a *app) forkguardConsumePC(ctx context.Context, c *config.ForkguardConfig)
 				return
 			}
 		}
-		if err := a.forkguardHandlePCEvent(c, event); err != nil {
+		if err := a.forkguardHandlePCEvent(c, event, event.Number <= cursor.StaleUpTo); err != nil {
 			a.log.Warn("forkguard PC decision delivery", "number", event.Number, "err", err)
 			return
 		}
@@ -454,7 +458,7 @@ func (a *app) forkguardAcceptPCBatch(path string, cursor *forkguardCursor, batch
 		cursor.Epoch, cursor.Seeded = batch.Epoch, true
 		cursor.Last = batch.Current
 		if len(batch.Events) > 0 || batch.MissingFrom != 0 {
-			cursor.Last = 0
+			cursor.Last, cursor.StaleUpTo = 0, batch.Current
 		}
 		if err := a.saveForkguardCursor(path, *cursor); err != nil {
 			a.log.Error("forkguard PC cursor save", "err", err)
@@ -475,7 +479,8 @@ func (a *app) forkguardAcceptPCBatch(path string, cursor *forkguardCursor, batch
 		return true
 	}
 	a.log.Warn("forkguard PC decision epoch changed; reseeding", "previous", cursor.Epoch, "current", batch.Epoch, "number", batch.Current)
-	cursor.Epoch, cursor.Last = batch.Epoch, batch.Current
+	// граница старых событий — номер прежней эпохи; новая эпоха нумерует заново, её события не старые
+	cursor.Epoch, cursor.Last, cursor.StaleUpTo = batch.Epoch, batch.Current, 0
 	if err := a.saveForkguardCursor(path, *cursor); err != nil {
 		a.log.Error("forkguard PC cursor save", "err", err)
 	}
@@ -583,7 +588,8 @@ func (a *app) saveForkguardCursor(path string, cursor forkguardCursor) error {
 	return saveForkguardCursor(path, cursor)
 }
 
-func (a *app) forkguardHandlePCEvent(c *config.ForkguardConfig, event forkguardEvent) error {
+// stale — событие записано до первого опроса ноутом (forkguardCursor.StaleUpTo): письмо лиду с id задачи, без действия.
+func (a *app) forkguardHandlePCEvent(c *config.ForkguardConfig, event forkguardEvent, stale bool) error {
 	if event.Line != "" {
 		a.log.Warn(event.Line)
 		return nil
@@ -600,12 +606,14 @@ func (a *app) forkguardHandlePCEvent(c *config.ForkguardConfig, event forkguardE
 		a.log.Warn(d.LogLine())
 		return nil
 	}
-	if event.TaskID != "" && forkguardValidPCWorkerTaskID(event.TaskID) {
+	validID := event.TaskID != "" && forkguardValidPCWorkerTaskID(event.TaskID)
+	stop := validID && c.Mode == "act" && !event.Disappeared && !stale
+	if validID {
 		d.Would = "worker stop " + event.TaskID + " --other-master"
-		d.Stopping = c.Mode == "act" && !event.Disappeared
+		d.Stopping = stop
 	}
 	a.log.Warn(d.LogLine())
-	if c.Mode == "act" && !event.Disappeared && forkguardValidPCWorkerTaskID(event.TaskID) {
+	if stop {
 		// Stop выполняем до курсора: повторный stop неактивной задачи идемпотентен, а курсор заранее мог бы потерять остановку при сбое.
 		return a.forkguardStopPCWorker(d, event.TaskID, c.Lead)
 	}
@@ -614,6 +622,9 @@ func (a *app) forkguardHandlePCEvent(c *config.ForkguardConfig, event forkguardE
 		return err
 	}
 	msg := fmt.Sprintf("Сторож процессов на PC: %s. Причина: %s. current=%d, max=%s.", d.Unit.Name, d.Reason, d.Unit.Current, limitStringForkguard(d.Unit.Max))
+	if stale && validID {
+		msg += fmt.Sprintf(" Задача %s: решение записано на PC до первого опроса ноутом, действие не выполнено (команда была бы: %s).", event.TaskID, d.Would)
+	}
 	if c.Lead == "" {
 		return errors.New("forkguard lead is not configured")
 	}
