@@ -88,6 +88,8 @@ const procRoot = "/proc"
 
 type app struct {
 	forkguardExec              func(context.Context, string, ...string) error
+	forkguardDescForTest       func(context.Context, string) (string, error)
+	forkguardDescBudget        time.Duration
 	forkguardNow               func() time.Time
 	forkguardSampled           func(forkguard.Sample)
 	forkguardSampleSource      func(config.ForkguardConfig) (forkguard.Sample, error)
