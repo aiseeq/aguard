@@ -645,7 +645,8 @@ func (a *app) forkguardStopPCWorker(d forkguard.Decision, id, lead string) error
 // цифр, «.», «_», «-»; без «/», чтобы id из Description или события PC не вёл в чужой каталог
 // задач и не останавливал чужую задачу (ревью 4).
 func forkguardValidPCWorkerTaskID(id string) bool {
-	if len(id) < len("0102-1504-x") {
+	// слаг может быть пустым: taskIDBase даёт «MMDD-HHMM-», если в имени задачи не осталось допустимых знаков
+	if len(id) < len("0102-1504-") {
 		return false
 	}
 	for i, r := range id {
@@ -656,7 +657,8 @@ func forkguardValidPCWorkerTaskID(id string) bool {
 			}
 			continue
 		}
-		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '.' && r != '_' && r != '-' {
+		// \p{N} llmark slugRe — вся категория чисел (Ⅻ, ²), не только десятичные цифры
+		if !unicode.IsLetter(r) && !unicode.IsNumber(r) && r != '.' && r != '_' && r != '-' {
 			return false
 		}
 	}
