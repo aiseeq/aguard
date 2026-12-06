@@ -20,6 +20,49 @@ import (
 	"github.com/aiseeq/aguard/internal/record"
 )
 
+func BenchmarkVarTmpGroupsWithKeys(b *testing.B) {
+	const entryCount = 200
+	const filesPerEntry = 100
+	root, procRoot := b.TempDir(), b.TempDir()
+	items := make([]policy.Item, 0, entryCount)
+	keys := make(map[string]varTmpKey, entryCount)
+	stamp := time.Now().Add(-30 * 24 * time.Hour)
+	for entryIndex := range entryCount {
+		path := filepath.Join(root, fmt.Sprintf("entry-%03d", entryIndex))
+		if err := os.Mkdir(path, 0o700); err != nil {
+			b.Fatal(err)
+		}
+		for fileIndex := range filesPerEntry {
+			file := filepath.Join(path, fmt.Sprintf("file-%03d", fileIndex))
+			if entryIndex > 0 && fileIndex == 0 {
+				if err := os.Link(filepath.Join(root, "entry-000", "file-000"), file); err != nil {
+					b.Fatal(err)
+				}
+				continue
+			}
+			if err := os.WriteFile(file, []byte("benchmark payload"), 0o600); err != nil {
+				b.Fatal(err)
+			}
+			if err := os.Chtimes(file, stamp, stamp); err != nil {
+				b.Fatal(err)
+			}
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			b.Fatal(err)
+		}
+		stat := info.Sys().(*syscall.Stat_t)
+		items = append(items, policy.Item{Entry: record.Entry{Path: path, Dir: true, UID: os.Getuid()}, OwnerKey: "benchmark"})
+		keys[path] = varTmpKey{Path: path, Dev: uint64(stat.Dev), Ino: stat.Ino}
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, _, err := varTmpGroupsWithKeys(context.Background(), root, items, keys, time.Now(), 7*24*time.Hour, 1, os.Getuid(), procRoot, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestVarTmpGroupsAgeAndLiveProcess(t *testing.T) {
 	root, procRoot := t.TempDir(), t.TempDir()
 	now := time.Now().Truncate(time.Second)
@@ -400,7 +443,7 @@ func TestUnlistedVarTmpCandidateRetriesAfterSendFailure(t *testing.T) {
 
 func writeFakeTmpUID(t *testing.T, procDir string, uid int) {
 	t.Helper()
-	text := fmt.Sprintf("Name:\tfake\nUid:\t%d\t%d\t%d\t%d\n", uid, uid, uid, uid)
+	text := fmt.Sprintf("Name:	fake\nUid:	%d	%d	%d	%d\n", uid, uid, uid, uid)
 	if err := os.WriteFile(filepath.Join(procDir, "status"), []byte(text), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1067,5 +1110,48 @@ func TestVarTmpOneInitialStatAndVanishingEntryDoesNotStopScan(t *testing.T) {
 	data, err := os.ReadFile(a.varTmpStatePath())
 	if err != nil || json.Unmarshal(data, &state) != nil || !state.LastScan.Equal(now) {
 		t.Fatalf("время успешного обхода не сохранено: state=%+v err=%v", state, err)
+	}
+}
+
+// Внешнюю ссылку удалили после поиска держателей: у файла записи одна ссылка, но открытый fd держит тот же inode —
+// держатель находится без отбора по Nlink (ревью 1 var-tmp-pass-memory).
+func TestVarTmpHardlinkHolderMatchesSingleLinkInode(t *testing.T) {
+	entryPath := filepath.Join(t.TempDir(), "old")
+	if err := os.Mkdir(entryPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	held := filepath.Join(entryPath, "held")
+	if err := os.WriteFile(held, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(held)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stat := info.Sys().(*syscall.Stat_t)
+	holders := map[tmpFileID]tmpHolder{{device: uint64(stat.Dev), inode: stat.Ino}: {pid: 451, command: "holder"}}
+	seen := 0
+	holder, live, err := findVarTmpHardlinkHolder(context.Background(), entryPath, holders, &seen, nil)
+	if err != nil || !live || holder.pid != 451 {
+		t.Fatalf("держатель inode с одной ссылкой не найден: holder=%+v live=%v err=%v", holder, live, err)
+	}
+	if _, _, err := findVarTmpHardlinkHolder(context.Background(), filepath.Join(entryPath, "gone"), holders, &seen, nil); err == nil {
+		t.Fatal("исчезнувшая запись не вернула ошибку второго обхода")
+	}
+}
+
+// Быстрый путь без filepath.Rel держит границу компонента: «/var/tmp/ab» не внутри «/var/tmp/a» (ревью 1 var-tmp-pass-memory).
+func TestInTmpEntryPrefixKeepsComponentBoundary(t *testing.T) {
+	for path, want := range map[string]bool{
+		"/var/tmp/a":     true,
+		"/var/tmp/a/b":   true,
+		"/var/tmp/ab":    false,
+		"/var/tmp/ab/c":  false,
+		"/var/tmp":       false,
+		"/var/tmp/a/../": false,
+	} {
+		if got := inTmpEntry(path, []string{"/var/tmp/a"}); got != want {
+			t.Errorf("inTmpEntry(%q, /var/tmp/a) = %v, want %v", path, got, want)
+		}
 	}
 }

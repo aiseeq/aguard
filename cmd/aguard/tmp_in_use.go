@@ -273,12 +273,39 @@ func fallbackTmpCommand(comm string) string {
 
 func inTmpEntry(path string, entries []string) bool {
 	for _, entry := range entries {
+		if tmpPathIsClean(path) && tmpPathIsClean(entry) {
+			if path == entry || (strings.HasPrefix(path, entry) && len(path) > len(entry) && path[len(entry)] == filepath.Separator) {
+				return true
+			}
+			continue
+		}
 		rel, err := filepath.Rel(entry, path)
 		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return true
 		}
 	}
 	return false
+}
+
+func tmpPathIsClean(path string) bool {
+	if path == "" || path == "." || path == ".." {
+		return false
+	}
+	start := 0
+	if filepath.IsAbs(path) {
+		start = 1
+	}
+	for i := start; i <= len(path); i++ {
+		if i != len(path) && path[i] != filepath.Separator {
+			continue
+		}
+		part := path[start:i]
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+		start = i + 1
+	}
+	return true
 }
 
 func markTmpHolders(groups []policy.Group, holders map[string]tmpHolder) {

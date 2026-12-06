@@ -95,7 +95,6 @@ func varTmpGroups(ctx context.Context, root string, items []policy.Item, now tim
 func varTmpGroupsWithKeys(ctx context.Context, root string, items []policy.Item, keys map[string]varTmpKey, now time.Time, maxAge time.Duration, minBytes int64, uid int, procRoot string,
 	yield func(context.Context) (bool, error)) ([]policy.Group, []error, []varTmpKey, error) {
 	var candidates []policy.Item
-	entryIDs := make(map[string]map[tmpFileID]struct{})
 	var seeds []varTmpSeed
 	var entryErrors []error
 	var seen int
@@ -115,7 +114,6 @@ func varTmpGroupsWithKeys(ctx context.Context, root string, items []policy.Item,
 			continue
 		}
 		candidates = append(candidates, *check.item)
-		entryIDs[check.item.Entry.Path] = check.ids
 	}
 	if len(candidates) == 0 {
 		return nil, entryErrors, seeds, nil
@@ -131,9 +129,21 @@ func varTmpGroupsWithKeys(ctx context.Context, root string, items []policy.Item,
 			item.Busy, item.BusyCommand, item.BusyPid = true, holder.command, holder.pid
 			continue
 		}
-		if holder, live := matchingTmpHardlink(entryIDs[item.Entry.Path], hardlinkHolders); live {
-			item.Busy, item.BusyCommand, item.BusyPid = true, holder.command, holder.pid
-			continue
+		if len(hardlinkHolders) > 0 {
+			holder, live, err := findVarTmpHardlinkHolder(ctx, item.Entry.Path, hardlinkHolders, &seen, yield)
+			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return nil, entryErrors, nil, err
+				}
+				// запись не перечиталась (исчезла, нет доступа) — как ошибка первого обхода: только эта запись
+				// выпадает из сводки, проход идёт дальше (ревью 1 var-tmp-pass-memory)
+				entryErrors = append(entryErrors, varTmpRootError{Path: item.Entry.Path, Err: err})
+				continue
+			}
+			if live {
+				item.Busy, item.BusyCommand, item.BusyPid = true, holder.command, holder.pid
+				continue
+			}
 		}
 		item.UnknownHolders = unknownHolders
 		g := byOwner[item.OwnerKey]
@@ -157,7 +167,6 @@ func varTmpGroupsWithKeys(ctx context.Context, root string, items []policy.Item,
 type varTmpItemCheck struct {
 	item *policy.Item
 	seed *varTmpSeed
-	ids  map[tmpFileID]struct{}
 }
 
 func inspectVarTmpItem(ctx context.Context, root string, item policy.Item, key varTmpKey, freshAfter time.Time, minBytes int64, uid int,
@@ -189,7 +198,7 @@ func inspectVarTmpItem(ctx context.Context, root string, item policy.Item, key v
 	item.DiskBacked = true
 	item.DiskLastModified = inspection.newest
 	item.IgnoreCreatorLive = true
-	return varTmpItemCheck{item: &item, seed: &seed, ids: inspection.ids}, nil
+	return varTmpItemCheck{item: &item, seed: &seed}, nil
 }
 
 var errVarTmpFresh = errors.New("var tmp entry is fresh")
@@ -198,7 +207,6 @@ type varTmpInspection struct {
 	newest time.Time
 	bytes  int64
 	fresh  bool
-	ids    map[tmpFileID]struct{}
 }
 
 func newestRegularFile(ctx context.Context, path string, seen *int, yield func(context.Context) (bool, error)) (time.Time, error) {
@@ -229,16 +237,46 @@ func inspectVarTmpEntryDetails(ctx context.Context, path string, freshAfter time
 	if !freshAfter.IsZero() && walk.newest.After(freshAfter) {
 		return varTmpInspection{newest: walk.newest, fresh: true}, nil
 	}
-	return varTmpInspection{newest: walk.newest, bytes: walk.bytes, fresh: walk.fresh, ids: walk.ids}, nil
+	return varTmpInspection{newest: walk.newest, bytes: walk.bytes, fresh: walk.fresh}, nil
 }
 
-func matchingTmpHardlink(ids map[tmpFileID]struct{}, holders map[tmpFileID]tmpHolder) (tmpHolder, bool) {
-	for id := range ids {
-		if holder, ok := holders[id]; ok {
-			return holder, true
+// findVarTmpHardlinkHolder — держатель записи по inode: процесс держит файл записи по другой (жёсткой) ссылке.
+// Совпадение ищется сразу по карте держателей, без множества inode всей записи и без отбора по Nlink: внешнюю
+// ссылку могли удалить после поиска держателей, а открытый fd остался (ревью 1 var-tmp-pass-memory).
+func findVarTmpHardlinkHolder(ctx context.Context, path string, holders map[tmpFileID]tmpHolder, seen *int,
+	yield func(context.Context) (bool, error)) (tmpHolder, bool, error) {
+	walk := varTmpWalk{ctx: ctx, path: path, seen: seen, yield: yield}
+	var found tmpHolder
+	matched := false
+	err := filepath.WalkDir(path, func(name string, entry fs.DirEntry, walkErr error) error {
+		if err := walk.yieldIfNeeded(); err != nil {
+			return err
 		}
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+			if holder, live := holders[tmpFileID{device: uint64(stat.Dev), inode: stat.Ino}]; live {
+				found, matched = holder, true
+				return filepath.SkipAll
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return tmpHolder{}, false, err
 	}
-	return tmpHolder{}, false
+	return found, matched, nil
 }
 
 type varTmpWalk struct {
@@ -252,7 +290,6 @@ type varTmpWalk struct {
 	bytes        int64
 	fresh        bool
 	entryErr     error
-	ids          map[tmpFileID]struct{}
 }
 
 func (walk *varTmpWalk) visit(name string, entry fs.DirEntry, walkErr error) error {
@@ -276,12 +313,6 @@ func (walk *varTmpWalk) visit(name string, entry fs.DirEntry, walkErr error) err
 		walk.rootModified = info.ModTime()
 	}
 	if !entry.IsDir() && info.Mode().IsRegular() {
-		if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-			if walk.ids == nil {
-				walk.ids = make(map[tmpFileID]struct{})
-			}
-			walk.ids[tmpFileID{device: uint64(stat.Dev), inode: stat.Ino}] = struct{}{}
-		}
 		if info.ModTime().After(walk.newest) {
 			walk.newest = info.ModTime()
 		}
