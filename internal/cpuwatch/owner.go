@@ -35,9 +35,10 @@ const farmMaster = "llmark-master"
 
 // Owner — чья нагрузка. Master пуст — писать некому (система, рабочий стол, неизвестный unit), только сводка лиду.
 type Owner struct {
-	Master string
-	Kind   string
-	Label  string // задание бойца, unit, процесс
+	Master     string
+	Kind       string
+	Label      string // задание бойца, unit, процесс
+	GraftHeavy bool   // нагрузка из scope graft-heavy
 }
 
 // Job — задание worker (~/.local/state/worker/<id>/job.json).
@@ -655,7 +656,7 @@ func (r *Resolver) fail(err error) bool {
 // Owner — владелец потока t на ноуте.
 func (r *Resolver) Owner(t *Task) Owner {
 	graftScope := filepath.Base(t.Cgroup)
-	if strings.HasPrefix(graftScope, "graft-heavy-") && strings.HasSuffix(graftScope, ".scope") {
+	if isGraftHeavyScope(graftScope) {
 		return r.graftHeavyOwner(t, graftScope)
 	}
 	if name, _, ok := proc.SessionScope(t.Cgroup); ok {
@@ -683,6 +684,10 @@ func (r *Resolver) Owner(t *Task) Owner {
 	return other(t)
 }
 
+func isGraftHeavyScope(scope string) bool {
+	return strings.HasPrefix(scope, "graft-heavy-") && strings.HasSuffix(scope, ".scope")
+}
+
 func (r *Resolver) graftHeavyOwner(t *Task, scope string) Owner {
 	kind := ""
 	if b, err := os.ReadFile(filepath.Join(r.GraftHeavyDir, scope)); err == nil {
@@ -690,7 +695,7 @@ func (r *Resolver) graftHeavyOwner(t *Task, scope string) Owner {
 		master, _, e := graftowner.Resolve(kind, r.Home, r.MasterForRepo)
 		r.fail(e)
 		if e == nil && master != "" {
-			return Owner{Master: master, Kind: KindOther, Label: kind}
+			return Owner{Master: master, Kind: KindOther, Label: kind, GraftHeavy: true}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		r.fail(fmt.Errorf("graft scope %s: %w", scope, err))
@@ -713,11 +718,13 @@ func (r *Resolver) graftHeavyOwner(t *Task, scope string) Owner {
 	r.fail(parentErr)
 	if found && parentOwner.Master != "" {
 		if parentOwner.Worker {
+			// без GraftHeavy: Owner — ключ сложения долей (cgroup.go), флаг разделил бы задачу бойца на две строки;
+			// метка задачи бойца без «:» в «Задачи graft» не попадает
 			return Owner{Master: parentOwner.Master, Kind: KindWorker, Label: parentOwner.Label}
 		}
-		return Owner{Master: parentOwner.Master, Kind: KindOther, Label: kind}
+		return Owner{Master: parentOwner.Master, Kind: KindOther, Label: kind, GraftHeavy: true}
 	}
-	return Owner{Kind: KindOther, Label: "graft-heavy без хозяина"}
+	return Owner{Kind: KindOther, Label: "graft-heavy без хозяина", GraftHeavy: true}
 }
 
 // RemoteOwner — владелец потока t на чужой машине (PC): scope бойца и фермы по имени, сессия ssh — по ssh-клиенту

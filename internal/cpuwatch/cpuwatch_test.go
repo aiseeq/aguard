@@ -540,9 +540,31 @@ func TestLeadMessageUsesTopEightCPUOwnersAndRemainder(t *testing.T) {
 	}
 }
 
+func TestGraftTaskLabelsOnlyIncludeGraftHeavyLoads(t *testing.T) {
+	now := time.Now()
+	loads := []Load{
+		{Owner: Owner{Master: "shop-master", Kind: KindOther, Label: "dbus-:1.45-org.a11y.atspi.Registry@0.service"}},
+		{Owner: Owner{Master: "shop-master", Kind: KindOther, Label: "shop:gate", GraftHeavy: true}},
+		{Owner: Owner{Master: "other-master", Kind: KindOther, Label: "shop:other", GraftHeavy: true}},
+	}
+	v := &Verdict{Since: now.Add(-time.Minute), Loads: loads}
+	m := Master{Name: "shop-master", N: 2, Parts: loads[:2]}
+
+	masterMessage := MasterMessage("ноут", v, &m, now, true)
+	masterLabels := strings.SplitN(masterMessage, "Задачи graft: ", 2)
+	if len(masterLabels) != 2 || masterLabels[1] != "shop:gate." {
+		t.Errorf("письмо мастеру должно включать только graft-heavy задачи его мастера: %s", masterMessage)
+	}
+	leadMessage := LeadMessage("ноут", v, nil, now)
+	leadLabels := strings.SplitN(leadMessage, "Задачи graft: ", 2)
+	if len(leadLabels) != 2 || leadLabels[1] != "shop:gate, shop:other." {
+		t.Errorf("сводка лиду должна включать только graft-heavy задачи: %s", leadMessage)
+	}
+}
+
 func TestGraftTaskLabelInMasterAndLeadMessages(t *testing.T) {
 	now := time.Now()
-	load := Load{Owner: Owner{Master: "shop-master", Kind: KindOther, Label: "shop:e2e-admin"}, N: 2, CPU: 1}
+	load := Load{Owner: Owner{Master: "shop-master", Kind: KindOther, Label: "shop:e2e-admin", GraftHeavy: true}, N: 2, CPU: 1}
 	v := &Verdict{Since: now.Add(-time.Minute), Loads: []Load{load}, Threads: 4, Runnable: 5, Avg1: 6}
 	m := Master{Name: "shop-master", N: 2, Parts: []Load{load}}
 	for label, message := range map[string]string{

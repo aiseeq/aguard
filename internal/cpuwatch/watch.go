@@ -410,7 +410,7 @@ func graftTaskLabels(loads []Load, master string) []string {
 	seen := map[string]bool{}
 	var labels []string
 	for _, load := range loads {
-		if (master != "" && load.Owner.Master != master) || load.Owner.Label == "" || !strings.Contains(load.Owner.Label, ":") {
+		if (master != "" && load.Owner.Master != master) || !load.Owner.GraftHeavy || load.Owner.Label == "" || !strings.Contains(load.Owner.Label, ":") {
 			continue
 		}
 		if !seen[load.Owner.Label] {
