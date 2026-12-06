@@ -216,8 +216,9 @@ func normalizeForkguardHostname(name string) string {
 	return strings.TrimSuffix(name, ".local")
 }
 
-func (a *app) forkguardAppendPending(ctx context.Context, pending []forkguardEvent, result forkguard.Result) []forkguardEvent {
-	events := forkguardEventList(result)
+// forkguardAttachPCTaskIDs — id задачи бойца из Description scope PC для решений одной выборки: один общий срок
+// на все чтения; что не успело — без id, одной строкой журнала со счётом пропущенных.
+func (a *app) forkguardAttachPCTaskIDs(ctx context.Context, events []forkguardEvent) {
 	budget := a.forkguardDescBudget
 	if budget <= 0 {
 		budget = 3 * time.Second
@@ -265,6 +266,11 @@ func (a *app) forkguardAppendPending(ctx context.Context, pending []forkguardEve
 	if skipped != 0 {
 		a.log.Warn("forkguard PC worker descriptions skipped at deadline", "count", skipped, "err", deadlineErr)
 	}
+}
+
+func (a *app) forkguardAppendPending(ctx context.Context, pending []forkguardEvent, result forkguard.Result) []forkguardEvent {
+	events := forkguardEventList(result)
+	a.forkguardAttachPCTaskIDs(ctx, events)
 	pending = append(pending, events...)
 	if len(pending) == 0 {
 		return nil
