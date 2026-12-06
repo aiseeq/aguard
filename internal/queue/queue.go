@@ -19,6 +19,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/akit/queuegate"
+	"github.com/aiseeq/akit/taskstate"
 )
 
 type Row struct {
@@ -1108,7 +1109,7 @@ func (s *State) cleanup(active map[string]bool, now time.Time) {
 	}
 }
 func closed(s string) bool {
-	return s == "готово" || s == "отклонён" || s == StatusTransferred
+	return taskstate.ClosedStatus(s) || s == StatusTransferred
 }
 func alive(v View, n string) bool { return n != "" && v.Alive != nil && v.Alive(n) }
 func firstAlive(v View, names ...string) string {
