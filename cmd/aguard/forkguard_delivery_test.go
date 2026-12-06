@@ -546,6 +546,13 @@ func TestForkguardPCWorkerTaskIDFromDescription(t *testing.T) {
 		"worker job 1205-1827-fix-bug":             "1205-1827-fix-bug",
 		"worker job 1205-1827-fix-bug command":     "1205-1827-fix-bug",
 		"Description=worker job 1205-1827-fix-bug": "",
+		"worker job ../worker/1205-1827-fix-bug":   "",
+		"worker job 1205-1827-../../x":             "",
+		"worker job 1205-1827-a/b":                 "",
+		"worker job 42":                            "",
+		"worker job 1205-18x7-fix-bug":             "",
+		"worker job 1205_1827-fix-bug":             "",
+		"worker job 1205-1827-задача.v2_x":         "1205-1827-задача.v2_x",
 		"worker job 1205-1827-fix-bug\tcommand":    "",
 		"worker job 1205-1827-fix-bug  command":    "",
 		" worker job 1205-1827-fix-bug":            "",
@@ -580,7 +587,7 @@ func TestForkguardPCEventJSONCompatibility(t *testing.T) {
 	if err := json.Unmarshal(oldJSON, &newLaptop); err != nil || newLaptop.TaskID != "" {
 		t.Fatalf("old PC event on new laptop: event=%+v err=%v", newLaptop, err)
 	}
-	encoded, err := json.Marshal(forkguardEvent{Number: 2, Decision: newLaptop.Decision, TaskID: "42"})
+	encoded, err := json.Marshal(forkguardEvent{Number: 2, Decision: newLaptop.Decision, TaskID: "1206-0828-fix-bug"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -610,13 +617,13 @@ func TestForkguardPCDescriptionReadOncePerDecisionAndFailureIsLogged(t *testing.
 			if fail {
 				return "", errors.New("injected systemctl failure")
 			}
-			return "worker job 42 command", nil
+			return "worker job 1206-0828-fix-bug command", nil
 		}
 		var saved []forkguardEvent
 		a.forkguardAppendForTest = func(events []forkguardEvent) error { saved = append(saved, events...); return nil }
 		r := forkguard.Result{Decisions: []forkguard.Decision{{Unit: forkguard.Unit{Name: "worker-proj.0123456789abcdef.scope"}, Reason: "hard threshold"}}}
 		a.forkguardAppendPending(context.Background(), nil, r)
-		wantID := "42"
+		wantID := "1206-0828-fix-bug"
 		if fail {
 			wantID = ""
 		}
@@ -637,6 +644,33 @@ func TestForkguardPCDescriptionsShareOneDeadline(t *testing.T) {
 		"late success": func() (string, error) { return "worker job 1205-1827-fix-bug", nil },
 	} {
 		t.Run(name, func(t *testing.T) { testForkguardPCDescriptionsShareOneDeadline(t, late) })
+	}
+}
+
+// Срок прошёл по часам, а таймер контекста ещё не отменил чтение: успешный ответ тоже не даёт id (ревью 4).
+func TestForkguardPCDescriptionLateByClockHasNoTaskID(t *testing.T) {
+	var logOutput bytes.Buffer
+	a := &app{log: slog.New(slog.NewTextHandler(&logOutput, nil)), forkguardDescBudget: time.Minute}
+	a.forkguardDescForTest = func(ctx context.Context, _ string) (string, error) {
+		if ctx.Err() != nil {
+			t.Fatal("context already done; the test must model a timer that has not fired yet")
+		}
+		a.now = func() time.Time { return time.Now().Add(time.Hour) }
+		return "worker job 1205-1827-fix-bug", nil
+	}
+	var saved []forkguardEvent
+	a.forkguardAppendForTest = func(events []forkguardEvent) error {
+		saved = append(saved, events...)
+		return nil
+	}
+	a.forkguardAppendPending(context.Background(), nil, forkguard.Result{Decisions: []forkguard.Decision{
+		{Unit: forkguard.Unit{Name: "worker-a.0123456789abcdef.scope"}, Reason: "hard threshold"},
+	}})
+	if len(saved) != 1 || saved[0].TaskID != "" {
+		t.Fatalf("late-by-clock description stored a task id: %+v", saved)
+	}
+	if !strings.Contains(logOutput.String(), "forkguard PC worker descriptions skipped at deadline") || !strings.Contains(logOutput.String(), "count=1") {
+		t.Fatalf("late-by-clock read missing from the skipped count: %s", logOutput.String())
 	}
 }
 
@@ -685,18 +719,18 @@ func TestForkguardPCWorkerActionRequiresActAndTaskID(t *testing.T) {
 		name, mode, id string
 		wantStop       bool
 	}{
-		{name: "act with id", mode: "act", id: "42", wantStop: true},
-		{name: "log with id", mode: "log", id: "42"},
+		{name: "act with id", mode: "act", id: "1206-0828-fix-bug", wantStop: true},
+		{name: "log with id", mode: "log", id: "1206-0828-fix-bug"},
 		{name: "act without id", mode: "act"},
 		{name: "act invalid id", mode: "act", id: "settle"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, _ := forkguardDeliveryFixture(t)
 			a.workerJobsDir = t.TempDir()
-			if err := os.MkdirAll(filepath.Join(a.workerJobsDir, "42"), 0700); err != nil {
+			if err := os.MkdirAll(filepath.Join(a.workerJobsDir, "1206-0828-fix-bug"), 0700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(a.workerJobsDir, "42", "job.json"), []byte(`{"id":"42","master":"owner"}`), 0600); err != nil {
+			if err := os.WriteFile(filepath.Join(a.workerJobsDir, "1206-0828-fix-bug", "job.json"), []byte(`{"id":"1206-0828-fix-bug","master":"owner"}`), 0600); err != nil {
 				t.Fatal(err)
 			}
 			a.forkguardAlive = func() (map[string]session.Info, error) {
@@ -720,7 +754,7 @@ func TestForkguardPCWorkerActionRequiresActAndTaskID(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.wantStop {
-				if len(calls) != 2 || strings.Join(calls[0], " ") != "worker stop 42 --other-master" || strings.Join(calls[1], " ") != "worker stop 42 --other-master" || len(recipients) != 1 || recipients[0] != "owner" {
+				if len(calls) != 2 || strings.Join(calls[0], " ") != "worker stop 1206-0828-fix-bug --other-master" || strings.Join(calls[1], " ") != "worker stop 1206-0828-fix-bug --other-master" || len(recipients) != 1 || recipients[0] != "owner" {
 					t.Fatalf("calls=%v recipients=%v", calls, recipients)
 				}
 			} else if len(calls) != 0 || len(recipients) != 1 || recipients[0] != "lead" {
@@ -743,14 +777,14 @@ func TestForkguardPCWorkerFallsBackToLeadWithoutOwner(t *testing.T) {
 			jobs := t.TempDir()
 			a.workerJobsDir = jobs
 			if tc.write {
-				if err := os.MkdirAll(filepath.Join(jobs, "42"), 0700); err != nil {
+				if err := os.MkdirAll(filepath.Join(jobs, "1206-0828-fix-bug"), 0700); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(filepath.Join(jobs, "42", "job.json"), []byte(`{"id":"42"}`), 0600); err != nil {
+				if err := os.WriteFile(filepath.Join(jobs, "1206-0828-fix-bug", "job.json"), []byte(`{"id":"1206-0828-fix-bug"}`), 0600); err != nil {
 					t.Fatal(err)
 				}
 			}
-			*source = forkguardDecisionBatch{Epoch: "pc-epoch", Current: 1, Events: []forkguardEvent{{Number: 1, Decision: pcWorkerDecision("worker-proj.0123456789abcdef.scope"), TaskID: "42"}}}
+			*source = forkguardDecisionBatch{Epoch: "pc-epoch", Current: 1, Events: []forkguardEvent{{Number: 1, Decision: pcWorkerDecision("worker-proj.0123456789abcdef.scope"), TaskID: "1206-0828-fix-bug"}}}
 			var logOutput bytes.Buffer
 			a.log = slog.New(slog.NewTextHandler(&logOutput, nil))
 			a.forkguardAlive = func() (map[string]session.Info, error) {
@@ -764,7 +798,7 @@ func TestForkguardPCWorkerFallsBackToLeadWithoutOwner(t *testing.T) {
 				return errors.New("injected send failure after attempt")
 			}
 			a.forkguardConsumePC(context.Background(), &config.ForkguardConfig{PC: "pc", Mode: "act", Lead: "lead"})
-			if len(recipients) != 1 || recipients[0] != "lead" || len(messages) != 1 || !strings.Contains(messages[0], "действие выполнено: worker stop 42 --other-master") {
+			if len(recipients) != 1 || recipients[0] != "lead" || len(messages) != 1 || !strings.Contains(messages[0], "действие выполнено: worker stop 1206-0828-fix-bug --other-master") {
 				t.Fatalf("fallback recipients=%v messages=%v", recipients, messages)
 			}
 			if got := readForkguardCursor(t, a); got.Last != 1 {

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/cpuwatch"
@@ -640,7 +641,25 @@ func (a *app) forkguardStopPCWorker(d forkguard.Decision, id, lead string) error
 	return nil
 }
 
+// forkguardValidPCWorkerTaskID — id задачи llmark (taskIDBase, tool/cmd/worker/job.go): «MMDD-HHMM-» и слаг из букв,
+// цифр, «.», «_», «-»; без «/», чтобы id из Description или события PC не вёл в чужой каталог
+// задач и не останавливал чужую задачу (ревью 4).
 func forkguardValidPCWorkerTaskID(id string) bool {
+	if len(id) < len("0102-1504-x") {
+		return false
+	}
+	for i, r := range id {
+		if i < 10 {
+			// «MMDD-HHMM-»: цифры, дефисы на местах 4 и 9; байт i совпадает с руной — тут только ASCII
+			if (i == 4 || i == 9) != (r == '-') || r != '-' && (r < '0' || r > '9') {
+				return false
+			}
+			continue
+		}
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '.' && r != '_' && r != '-' {
+			return false
+		}
+	}
 	return slices.Contains(cpuwatch.JobIDs("worker-"+id+".service"), id)
 }
 

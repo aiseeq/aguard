@@ -243,7 +243,9 @@ func (a *app) forkguardAppendPending(ctx context.Context, pending []forkguardEve
 		// срок вышел, а exec вернул «signal: killed», не ошибку контекста: такое чтение тоже пропущено по сроку
 		// и идёт в общий счёт, а не отдельной строкой журнала (ревью 2)
 		// ответ, пришедший уже после срока, тоже не берётся: решение без id, в общем счёте (ревью 3)
-		timedOut := readCtx.Err() != nil
+		// и по часам: срок прошёл, а таймер контекста ещё не успел отменить readCtx (ревью 4)
+		readDeadline, _ := readCtx.Deadline()
+		timedOut := readCtx.Err() != nil || !a.currentTime().Before(readDeadline)
 		cancel()
 		if timedOut || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			skipped++
