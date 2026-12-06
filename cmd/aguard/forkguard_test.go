@@ -843,6 +843,9 @@ func TestForkguardHandlerLogsStoppingOnlyInAct(t *testing.T) {
 }
 
 func TestForkguardCommandWaitDelayClosesInheritedStderr(t *testing.T) {
+	oldKillWait := queueExternalKillWait
+	queueExternalKillWait = 100 * time.Millisecond
+	t.Cleanup(func() { queueExternalKillWait = oldKillWait })
 	bin := t.TempDir()
 	worker := filepath.Join(bin, "worker")
 	if err := os.WriteFile(worker, []byte("#!/bin/sh\n(sleep 3) &\nprintf 'failure\\n' >&2\nexit 1\n"), 0755); err != nil {
@@ -852,12 +855,15 @@ func TestForkguardCommandWaitDelayClosesInheritedStderr(t *testing.T) {
 	a := &app{}
 	started := time.Now()
 	err := a.forkguardRunCommand(context.Background(), "worker-job-42.service")
-	if err == nil || time.Since(started) > 3*time.Second {
+	if err == nil || time.Since(started) > time.Second {
 		t.Fatalf("command err=%v elapsed=%s", err, time.Since(started))
 	}
 }
 
 func TestForkguardWaitDelayWithSuccessfulExitDoesNotRetry(t *testing.T) {
+	oldKillWait := queueExternalKillWait
+	queueExternalKillWait = 100 * time.Millisecond
+	t.Cleanup(func() { queueExternalKillWait = oldKillWait })
 	bin := t.TempDir()
 	worker := filepath.Join(bin, "worker")
 	countFile := filepath.Join(bin, "calls")
@@ -868,7 +874,11 @@ func TestForkguardWaitDelayWithSuccessfulExitDoesNotRetry(t *testing.T) {
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	a := &app{log: slog.New(slog.NewTextHandler(io.Discard, nil)), workerJobsDir: t.TempDir()}
 	d := forkguard.Decision{Unit: forkguard.Unit{Name: "worker-job-42.service"}, Would: "worker stop 42 --other-master"}
+	started := time.Now()
 	a.forkguardAttempt(context.Background(), d, "unit", map[string]int{}, map[string]bool{}, map[string]bool{}, &sync.Mutex{})
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("forkguard command waited for inherited stderr: %s", elapsed)
+	}
 	got, err := os.ReadFile(countFile)
 	if err != nil || string(got) != "x" {
 		t.Fatalf("worker invocations=%q err=%v, want one invocation", got, err)

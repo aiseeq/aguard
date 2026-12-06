@@ -443,7 +443,7 @@ func (a *app) forkguardExecCommand(ctx context.Context, name string, args ...str
 		return a.forkguardExec(ctx, name, args...)
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.WaitDelay = 2 * time.Second
+	cmd.WaitDelay = queueExternalKillWait
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	err := cmd.Run()
