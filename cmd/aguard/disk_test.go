@@ -761,7 +761,8 @@ func TestDiskMeasureContinuesAfterPressureErrorPause(t *testing.T) {
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
 	warned := false
-	yielder := yield.New(procRoot, func(error) { warned = true })
+	const testPause = 10 * time.Millisecond
+	yielder := yield.NewWithPause(procRoot, func(error) { warned = true }, testPause)
 	var sawCanceled bool
 	measure := func(ctx context.Context, _ []string, checkpoint func()) map[string]disk.Usage {
 		checkpoint()
@@ -771,7 +772,7 @@ func TestDiskMeasureContinuesAfterPressureErrorPause(t *testing.T) {
 	usage, err := a.measureDiskEntriesWith(t.Context(), []string{"fixture"}, "test", time.Now(), yielder.Wait, measure, func() (time.Duration, int) {
 		return yielder.Paused, yielder.Pauses
 	})
-	if err != nil || !warned || sawCanceled || len(usage) != 1 || yielder.Pauses != 1 || yielder.Paused < 2*time.Second || !strings.Contains(logged.String(), "pauses=1") {
+	if err != nil || !warned || sawCanceled || len(usage) != 1 || yielder.Pauses != 1 || yielder.Paused < testPause || !strings.Contains(logged.String(), "pauses=1") {
 		t.Fatalf("disk did not continue after pressure-error pause: err=%v warned=%v canceled=%v usage=%v pauses=%d duration=%v log=%s", err, warned, sawCanceled, usage, yielder.Pauses, yielder.Paused, logged.String())
 	}
 }

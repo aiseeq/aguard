@@ -20,7 +20,7 @@ import (
 )
 
 // testCheck — срок проверки в тестах act вместо 10 с конфига; оставляет время fake systemd-run записать run1.
-var testCheck = 500 * time.Millisecond
+var testCheck = 250 * time.Millisecond
 
 // Перезапуск в режиме act целиком: первая проверка (через testCheck) получает от aguard
 // «перезапустить», cl шлёт SIGTERM и поднимает claude снова с флагами сессии (dafd514: --allowedTools тоже), именем

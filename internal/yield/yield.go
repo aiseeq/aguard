@@ -35,7 +35,14 @@ type Yielder struct {
 
 // New — уступка по машине procRoot; warn получает первую ошибку замера.
 func New(procRoot string, warn func(error)) *Yielder {
-	return newWith(pressure.NewMeter(procRoot), warn)
+	return NewWithPause(procRoot, warn, Pause)
+}
+
+// NewWithPause — New с заданной длительностью паузы.
+func NewWithPause(procRoot string, warn func(error), pause time.Duration) *Yielder {
+	y := newWith(pressure.NewMeter(procRoot), warn)
+	y.pause = pause
+	return y
 }
 
 // NewObserved reports every pressure fault and recovery to a long-lived owner. This keeps
