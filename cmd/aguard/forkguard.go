@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -111,7 +112,7 @@ func (a *app) forkguardRun(ctx context.Context, c *config.ForkguardConfig) error
 			}
 			r := engine.Observe(s)
 			a.forkguardHandleResult(ctx, c, r, attempts, active, disappeared, &actionMu)
-			pendingDecisionEvents = a.forkguardAppendPending(pendingDecisionEvents, r)
+			pendingDecisionEvents = a.forkguardAppendPending(ctx, pendingDecisionEvents, r)
 		}
 		t := time.NewTimer(c.Interval.D())
 		select {
@@ -215,8 +216,54 @@ func normalizeForkguardHostname(name string) string {
 	return strings.TrimSuffix(name, ".local")
 }
 
-func (a *app) forkguardAppendPending(pending []forkguardEvent, result forkguard.Result) []forkguardEvent {
-	pending = append(pending, forkguardEventList(result)...)
+func (a *app) forkguardAppendPending(ctx context.Context, pending []forkguardEvent, result forkguard.Result) []forkguardEvent {
+	events := forkguardEventList(result)
+	budget := a.forkguardDescBudget
+	if budget <= 0 {
+		budget = 3 * time.Second
+	}
+	deadline := time.Now().Add(budget)
+	if parentDeadline, ok := ctx.Deadline(); ok && parentDeadline.Before(deadline) {
+		deadline = parentDeadline
+	}
+	skipped := 0
+	var deadlineErr error
+	for i := range events {
+		if events[i].Decision.Reason == "" || events[i].Disappeared || forkguard.PCWorkerID(cpuwatch.UnescapeUnit(events[i].Decision.Unit.Name)) == "" {
+			continue
+		}
+		remaining := time.Until(deadline)
+		if ctx.Err() != nil || remaining <= 0 {
+			skipped++
+			continue
+		}
+		waitDelay := min(2*time.Second, remaining/2)
+		readCtx, cancel := context.WithTimeout(ctx, remaining-waitDelay)
+		description, err := a.forkguardPCWorkerDescription(readCtx, events[i].Decision.Unit.Name, waitDelay)
+		// срок вышел, а exec вернул «signal: killed», не ошибку контекста: такое чтение тоже пропущено по сроку
+		// и идёт в общий счёт, а не отдельной строкой журнала (ревью 2)
+		// ответ, пришедший уже после срока, тоже не берётся: решение без id, в общем счёте (ревью 3)
+		timedOut := readCtx.Err() != nil
+		cancel()
+		if timedOut || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			skipped++
+			if deadlineErr == nil {
+				deadlineErr = cmp.Or(err, readCtx.Err())
+			}
+			continue
+		}
+		if err != nil {
+			a.log.Warn("forkguard PC worker description", "unit", events[i].Decision.Unit.Name, "err", err)
+			continue
+		}
+		if id, ok := forkguardPCWorkerTaskID(events[i].Decision.Unit.Name, description); ok {
+			events[i].TaskID = id
+		}
+	}
+	if skipped != 0 {
+		a.log.Warn("forkguard PC worker descriptions skipped at deadline", "count", skipped, "err", deadlineErr)
+	}
+	pending = append(pending, events...)
 	if len(pending) == 0 {
 		return nil
 	}
@@ -380,23 +427,39 @@ func (a *app) forkguardRunCommand(ctx context.Context, unit string) error {
 	if !ok {
 		return fmt.Errorf("no safe action for command %q", command)
 	}
-	argv := strings.Fields(args)
+	return a.forkguardExecCommand(ctx, name, strings.Fields(args)...)
+}
+
+func (a *app) forkguardExecCommand(ctx context.Context, name string, args ...string) error {
 	if a.forkguardExec != nil {
-		return a.forkguardExec(ctx, name, argv...)
+		return a.forkguardExec(ctx, name, args...)
 	}
-	cmd := exec.CommandContext(ctx, name, argv...)
+	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.WaitDelay = 2 * time.Second
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	if errors.Is(err, exec.ErrWaitDelay) {
-		a.log.Warn("forkguard command exited successfully but stderr remained open", "command", command)
+		a.log.Warn("forkguard command exited successfully but stderr remained open", "command", strings.Join(append([]string{name}, args...), " "))
 		return nil
 	}
 	if err != nil && stderr.Len() > 0 {
 		return fmt.Errorf("%w: stderr=%q", err, truncateForkguardStderr(stderr.String()))
 	}
 	return err
+}
+
+func (a *app) forkguardPCWorkerDescription(ctx context.Context, unit string, waitDelay time.Duration) (string, error) {
+	if a.forkguardDescForTest != nil {
+		return a.forkguardDescForTest(ctx, unit)
+	}
+	cmd := exec.CommandContext(ctx, "systemctl", "--user", "show", "-p", "Description", "--value", unit)
+	cmd.WaitDelay = waitDelay
+	output, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("systemctl --user show Description %s: %w", unit, err)
+	}
+	return strings.TrimSpace(string(output)), nil
 }
 
 func (a *app) forkguardLetter(d forkguard.Decision, outcome, lead string) {

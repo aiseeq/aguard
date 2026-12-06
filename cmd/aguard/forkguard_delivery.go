@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -18,6 +19,7 @@ import (
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/forkguard"
+	"github.com/aiseeq/akit/session"
 )
 
 const forkguardDecisionLogLimit int64 = 1 << 20
@@ -27,6 +29,7 @@ var errForkguardPCUnsupported = errors.New("PC does not support forkguard decisi
 type forkguardEvent struct {
 	Number      uint64             `json:"number"`
 	Decision    forkguard.Decision `json:"decision"`
+	TaskID      string             `json:"task_id,omitempty"`
 	Disappeared bool               `json:"disappeared,omitempty"`
 	Line        string             `json:"line,omitempty"`
 }
@@ -596,7 +599,15 @@ func (a *app) forkguardHandlePCEvent(c *config.ForkguardConfig, event forkguardE
 		a.log.Warn(d.LogLine())
 		return nil
 	}
+	if event.TaskID != "" && forkguardValidPCWorkerTaskID(event.TaskID) {
+		d.Would = "worker stop " + event.TaskID + " --other-master"
+		d.Stopping = c.Mode == "act" && !event.Disappeared
+	}
 	a.log.Warn(d.LogLine())
+	if c.Mode == "act" && !event.Disappeared && forkguardValidPCWorkerTaskID(event.TaskID) {
+		// Stop выполняем до курсора: повторный stop неактивной задачи идемпотентен, а курсор заранее мог бы потерять остановку при сбое.
+		return a.forkguardStopPCWorker(d, event.TaskID, c.Lead)
+	}
 	alive, err := a.forkguardSessions()
 	if err != nil {
 		return err
@@ -608,11 +619,97 @@ func (a *app) forkguardHandlePCEvent(c *config.ForkguardConfig, event forkguardE
 	return a.forkguardSendLetter(alive, c.Lead, msg)
 }
 
-// forkguardPCWorkerTaskID is the extension point for a future llmark scope
-// Description/name task id. Current PC unit names do not identify a task.
+func (a *app) forkguardStopPCWorker(d forkguard.Decision, id, lead string) error {
+	if !forkguardValidPCWorkerTaskID(id) {
+		return fmt.Errorf("invalid PC worker task id %q", id)
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		err := a.forkguardExecCommand(ctx, "worker", "stop", id, "--other-master")
+		cancel()
+		if err == nil {
+			a.log.Warn("forkguard PC worker stop complete", "unit", d.Unit.Name, "attempt", attempt, "task_id", id)
+			a.forkguardPCWorkerLetter(d, id, "действие выполнено: worker stop "+id+" --other-master", lead)
+			return nil
+		}
+		a.log.Error("forkguard PC worker stop failed", "unit", d.Unit.Name, "attempt", attempt, "task_id", id, "err", err)
+		if attempt == 2 {
+			a.forkguardPCWorkerLetter(d, id, "действие не выполнено после двух попыток: "+err.Error()+"; команда: worker stop "+id+" --other-master", lead)
+		}
+	}
+	return nil
+}
+
+func forkguardValidPCWorkerTaskID(id string) bool {
+	return slices.Contains(cpuwatch.JobIDs("worker-"+id+".service"), id)
+}
+
+func (a *app) forkguardPCWorkerLetter(d forkguard.Decision, id, outcome, lead string) {
+	alive, to, ok := a.forkguardPCWorkerRecipient(id)
+	if !ok || to == "" {
+		a.log.Warn("forkguard PC worker owner unavailable; falling back to lead", "task_id", id, "lead", lead)
+		to = lead
+		if to == "" {
+			a.log.Warn("forkguard PC worker lead is not configured", "task_id", id)
+			return
+		}
+		var err error
+		alive, err = a.forkguardSessions()
+		if err != nil {
+			a.log.Warn("forkguard session registry", "err", err)
+			return
+		}
+	}
+	msg := fmt.Sprintf("Сторож процессов на PC: %s. Причина: %s. current=%d, max=%s, рост=%d. %s.", d.Unit.Name, d.Reason, d.Unit.Current, limitStringForkguard(d.Unit.Max), d.Growth, outcome)
+	msg += " Перезапуск: проверьте задачу и повторите команду владельца."
+	if err := a.forkguardSendLetter(alive, to, msg); err != nil {
+		a.log.Warn("forkguard letter failed", "unit", d.Unit.Name, "to", to, "err", err)
+	}
+}
+
+func (a *app) forkguardPCWorkerRecipient(id string) (map[string]session.Info, string, bool) {
+	jobsDir := a.workerJobsDir
+	if jobsDir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			a.log.Warn("forkguard worker home", "err", err)
+			return nil, "", false
+		}
+		jobsDir = filepath.Join(home, ".local/state/worker")
+	}
+	jobs := cpuwatch.Jobs{Dir: jobsDir}
+	job, err := jobs.ByID(id)
+	if err != nil || job == nil || job.Master == "" {
+		a.log.Warn("forkguard PC worker owner", "task_id", id, "err", err, "owner_missing", job == nil || job.Master == "")
+		return nil, "", false
+	}
+	alive, err := a.forkguardSessions()
+	if err != nil {
+		a.log.Warn("forkguard session registry", "err", err)
+		return nil, "", false
+	}
+	return alive, job.Master, true
+}
+
 func forkguardPCWorkerTaskID(unit string, descriptions ...string) (string, bool) {
-	_, _ = unit, descriptions
-	return "", false
+	if forkguard.PCWorkerID(cpuwatch.UnescapeUnit(unit)) == "" || len(descriptions) != 1 {
+		return "", false
+	}
+	// значение уже без «Description=» и пробелов по краям (systemctl show --value, TrimSpace при чтении);
+	// id — только из двух форм llmark побуквенно: «worker job <id>» и «worker job <id> command», разделитель —
+	// один пробел; любой другой хвост, таб, вторая строка или префикс — чужая форма, без id (ревью 2 и 3)
+	rest, ok := strings.CutPrefix(descriptions[0], "worker job ")
+	if !ok {
+		return "", false
+	}
+	id, tail, hasTail := strings.Cut(rest, " ")
+	if hasTail && tail != "command" {
+		return "", false
+	}
+	if id == "" || strings.ContainsAny(id, " \t\r\n") || !forkguardValidPCWorkerTaskID(id) {
+		return "", false
+	}
+	return id, true
 }
 
 func isPCWorkerScope(unit string) bool {
