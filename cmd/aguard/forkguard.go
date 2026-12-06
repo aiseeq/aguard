@@ -27,7 +27,29 @@ import (
 	"github.com/aiseeq/akit/session"
 )
 
-const forkguardStderrLimit = 300
+type forkguardLetterRequest struct {
+	decision forkguard.Decision
+	outcome  string
+	lead     string
+}
+
+type forkguardLetterQueue struct {
+	mu          sync.Mutex
+	queue       []forkguardLetterRequest
+	running     bool
+	inFlight    bool
+	closing     bool
+	stopped     bool
+	dropped     int
+	done        chan struct{}
+	stopTimeout time.Duration
+}
+
+const (
+	forkguardStderrLimit       = 300
+	forkguardLetterQueueLimit  = 64
+	forkguardLetterStopTimeout = 10 * time.Second
+)
 
 func (a *app) forkguardCmd(ctx context.Context, args []string) error {
 	cmd, rest := sub(args)
@@ -82,6 +104,13 @@ func (a *app) forkguardCmd(ctx context.Context, args []string) error {
 }
 
 func (a *app) forkguardRun(ctx context.Context, c *config.ForkguardConfig) error {
+	if a.forkguardActions == nil {
+		a.forkguardActions = &sync.WaitGroup{}
+	}
+	if a.forkguardLetters == nil {
+		a.forkguardLetters = &forkguardLetterQueue{}
+	}
+	defer a.forkguardWaitLetters()
 	engine := forkguard.New(c.EngineConfig())
 	attempts := map[string]int{}
 	active := map[string]bool{}
@@ -301,6 +330,152 @@ func (a *app) forkguardHandleResult(ctx context.Context, c *config.ForkguardConf
 	for i := range r.Disappeared {
 		a.forkguardHandleDisappearance(c, &r.Disappeared[i], attempts, active, disappeared, mu)
 	}
+	a.forkguardLogDroppedLetters()
+}
+
+func (a *app) forkguardLogDroppedLetters() {
+	letters := a.forkguardLetters
+	if letters == nil {
+		return
+	}
+	letters.mu.Lock()
+	dropped := letters.dropped
+	letters.dropped = 0
+	letters.mu.Unlock()
+	a.forkguardLogDroppedCount(dropped)
+}
+
+func (a *app) forkguardLogDroppedCount(dropped int) {
+	if dropped > 0 {
+		a.log.Warn("forkguard letters dropped", "count", dropped)
+	}
+}
+
+func (a *app) forkguardEnqueueLetter(d forkguard.Decision, outcome, lead string) {
+	letters := a.forkguardLetters
+	if letters == nil {
+		letters = &forkguardLetterQueue{}
+		a.forkguardLetters = letters
+	}
+	letters.mu.Lock()
+	if letters.closing || letters.stopped || len(letters.queue)+forkguardLetterBoolInt(letters.inFlight) >= forkguardLetterQueueLimit {
+		letters.dropped++
+		letters.mu.Unlock()
+		return
+	}
+	letters.queue = append(letters.queue, forkguardLetterRequest{decision: d, outcome: outcome, lead: lead})
+	if !letters.running {
+		letters.running = true
+		letters.done = make(chan struct{})
+		go a.forkguardDrainLetters(letters)
+	}
+	letters.mu.Unlock()
+}
+
+func (a *app) forkguardDrainLetters(letters *forkguardLetterQueue) {
+	for {
+		letters.mu.Lock()
+		if letters.stopped || len(letters.queue) == 0 {
+			letters.running = false
+			letters.inFlight = false
+			close(letters.done)
+			letters.mu.Unlock()
+			return
+		}
+		request := letters.queue[0]
+		letters.queue[0] = forkguardLetterRequest{}
+		letters.queue = letters.queue[1:]
+		letters.inFlight = true
+		letters.mu.Unlock()
+		a.forkguardLetter(request.decision, request.outcome, request.lead)
+		letters.mu.Lock()
+		letters.inFlight = false
+		letters.mu.Unlock()
+	}
+}
+
+func (a *app) forkguardWaitLetters() {
+	letters := a.forkguardLetters
+	if letters == nil {
+		return
+	}
+	letters.mu.Lock()
+	if letters.stopped {
+		dropped := letters.dropped
+		letters.dropped = 0
+		letters.mu.Unlock()
+		a.forkguardLogDroppedCount(dropped)
+		return
+	}
+	timeout := letters.stopTimeout
+	letters.mu.Unlock()
+	if timeout <= 0 {
+		timeout = forkguardLetterStopTimeout
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	actionsDone := make(chan struct{})
+	if a.forkguardActions == nil {
+		close(actionsDone)
+	} else {
+		go func() {
+			a.forkguardActions.Wait()
+			close(actionsDone)
+		}()
+	}
+	select {
+	case <-actionsDone:
+	case <-timer.C:
+		a.forkguardStopLetters(letters)
+		return
+	}
+	letters.mu.Lock()
+	letters.closing = true
+	if !letters.running {
+		dropped := letters.dropped
+		letters.dropped = 0
+		letters.mu.Unlock()
+		a.forkguardLogDroppedCount(dropped)
+		return
+	}
+	done := letters.done
+	letters.mu.Unlock()
+	select {
+	case <-done:
+		letters.mu.Lock()
+		unsent, dropped := len(letters.queue), letters.dropped
+		letters.dropped = 0
+		letters.mu.Unlock()
+		a.forkguardLogDroppedCount(dropped)
+		a.forkguardLogUnsentLetters(unsent)
+	case <-timer.C:
+		a.forkguardStopLetters(letters)
+	}
+}
+
+func (a *app) forkguardStopLetters(letters *forkguardLetterQueue) {
+	letters.mu.Lock()
+	unsent := len(letters.queue) + forkguardLetterBoolInt(letters.inFlight)
+	dropped := letters.dropped
+	letters.dropped = 0
+	letters.queue = nil
+	letters.stopped = true
+	letters.mu.Unlock()
+	a.forkguardLogDroppedCount(dropped)
+	a.forkguardLogUnsentLetters(unsent)
+}
+
+func forkguardLetterBoolInt(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
+}
+
+func (a *app) forkguardLogUnsentLetters(unsent int) {
+	if unsent > 0 {
+		a.log.Warn("forkguard letters not sent", "count", unsent)
+	}
 }
 
 func (a *app) forkguardHandleDecision(ctx context.Context, c *config.ForkguardConfig, d *forkguard.Decision, attempts map[string]int, active, disappeared map[string]bool, mu *sync.Mutex) {
@@ -317,14 +492,19 @@ func (a *app) forkguardHandleDecision(ctx context.Context, c *config.ForkguardCo
 	command := forkguard.Would(d.Unit.Name)
 	if a.forkguardScheduleDecision(c, d, command, key, attempts, active, disappeared, mu) {
 		decision := *d
-		go a.forkguardAttempt(ctx, decision, key, attempts, active, disappeared, mu)
+		if a.forkguardActions == nil {
+			a.forkguardActions = &sync.WaitGroup{}
+		}
+		a.forkguardActions.Go(func() {
+			a.forkguardAttempt(ctx, decision, key, attempts, active, disappeared, mu)
+		})
 	}
 }
 
 func (a *app) forkguardHandleCommandScope(c *config.ForkguardConfig, d *forkguard.Decision, key string, disappeared map[string]bool, mu *sync.Mutex) {
 	a.log.Warn(d.LogLine())
 	if c.Mode == "act" && d.Reason != "rapid growth" {
-		a.forkguardLetter(*d, "worker command scope достиг порога; сторож его не останавливает", c.Lead)
+		a.forkguardEnqueueLetter(*d, "worker command scope достиг порога; сторож его не останавливает", c.Lead)
 		mu.Lock()
 		disappeared[key] = true
 		mu.Unlock()
@@ -337,7 +517,7 @@ func (a *app) forkguardHandleAgentScope(c *config.ForkguardConfig, d *forkguard.
 	}
 	a.log.Warn(d.LogLine())
 	if c.Mode == "act" && d.Reason != "rapid growth" {
-		a.forkguardLetter(*d, "в сессии лавина процессов, снимать её — решение сессии; диагностика: systemd-cgls "+d.Unit.Name, c.Lead)
+		a.forkguardEnqueueLetter(*d, "в сессии лавина процессов, снимать её — решение сессии; диагностика: systemd-cgls "+d.Unit.Name, c.Lead)
 	}
 }
 
@@ -355,7 +535,7 @@ func (a *app) forkguardScheduleDecision(c *config.ForkguardConfig, d *forkguard.
 	mu.Unlock()
 	a.log.Warn(d.LogLine())
 	if !launch && missingBeforeAction {
-		a.forkguardLetter(*d, "unit исчез до действия; команда: "+command, c.Lead)
+		a.forkguardEnqueueLetter(*d, "unit исчез до действия; команда: "+command, c.Lead)
 	}
 	return launch
 }
@@ -395,7 +575,7 @@ func (a *app) forkguardHandleDisappearance(c *config.ForkguardConfig, d *forkgua
 		if command != "" {
 			outcome += "; команда: " + command
 		}
-		a.forkguardLetter(*d, outcome, c.Lead)
+		a.forkguardEnqueueLetter(*d, outcome, c.Lead)
 	}
 }
 
@@ -419,12 +599,12 @@ func (a *app) forkguardAttempt(parent context.Context, d forkguard.Decision, key
 		cancel()
 		if err == nil {
 			a.log.Warn("forkguard action complete", "unit", d.Unit.Name, "attempt", attempt, "command", d.Would)
-			a.forkguardLetter(d, "действие выполнено: "+d.Would, "")
+			a.forkguardEnqueueLetter(d, "действие выполнено: "+d.Would, "")
 			return
 		}
 		a.log.Error("forkguard action failed", "unit", d.Unit.Name, "attempt", attempt, "command", d.Would, "err", err)
 		if attempt == 2 {
-			a.forkguardLetter(d, "действие не выполнено после двух попыток: "+err.Error()+"; команда: "+d.Would, "")
+			a.forkguardEnqueueLetter(d, "действие не выполнено после двух попыток: "+err.Error()+"; команда: "+d.Would, "")
 		}
 	}
 }

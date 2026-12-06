@@ -67,6 +67,50 @@ func TestEventsMaxImmediateAndDisappearance(t *testing.T) {
 	}
 }
 
+func TestHardThresholdDisappearanceIsReported(t *testing.T) {
+	e := New(testConfig())
+	at := time.Now()
+	u := Unit{Name: "worker-job-42.service", Inode: 7, Current: DefaultHard}
+	r := e.Observe(Sample{At: at, Units: []Unit{u}})
+	if len(r.Decisions) != 1 || r.Decisions[0].Reason != "hard threshold" {
+		t.Fatalf("hard decision: %+v", r.Decisions)
+	}
+	r = e.Observe(Sample{At: at.Add(time.Second)})
+	if len(r.Disappeared) != 1 || r.Disappeared[0].Reason != "hard threshold" {
+		t.Fatalf("hard disappearance: %+v", r.Disappeared)
+	}
+}
+
+// решение по pids.events, затем rapid growth перезаписывает lastReason: исчезновение всё равно передаётся (обработчик
+// чистит attempts); одно rapid growth без решения — не передаётся (ревью 2 fork-act-review6-leftovers)
+func TestDisappearanceAfterDecisionSurvivesRapidGrowth(t *testing.T) {
+	cfg := testConfig()
+	cfg.Hard, cfg.Floor, cfg.Rise, cfg.Window = 3500, 100, 1000, time.Second
+	for _, decide := range []bool{true, false} {
+		e := New(cfg)
+		at := time.Now()
+		u := Unit{Name: "worker-job-42.service", Inode: 7, Current: 100, EventsMax: 1}
+		e.Observe(Sample{At: at, Units: []Unit{u}})
+		if decide {
+			u.EventsMax = 2
+		}
+		u.Current = 1200
+		r := e.Observe(Sample{At: at.Add(time.Second), Units: []Unit{u}})
+		if got := len(r.Decisions) == 1 && r.Decisions[0].Reason == "pids.events max increased"; got != decide {
+			t.Fatalf("decide=%v events decision: %+v", decide, r.Decisions)
+		}
+		u.Current = 2300
+		r = e.Observe(Sample{At: at.Add(2 * time.Second), Units: []Unit{u}})
+		if len(r.Decisions) != 1 || r.Decisions[0].Reason != "rapid growth" {
+			t.Fatalf("decide=%v rapid decision: %+v", decide, r.Decisions)
+		}
+		r = e.Observe(Sample{At: at.Add(3 * time.Second)})
+		if got := len(r.Disappeared) == 1; got != decide {
+			t.Fatalf("decide=%v disappearance: %+v", decide, r.Disappeared)
+		}
+	}
+}
+
 func TestRapidGrowthDoesNotConsumeLaterAction(t *testing.T) {
 	cfg := testConfig()
 	cfg.Hard, cfg.Floor, cfg.Rise, cfg.Window = 3500, 100, 1000, time.Second

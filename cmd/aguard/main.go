@@ -103,6 +103,8 @@ type app struct {
 	forkguardProcRoot          string
 	forkguardAlive             func() (map[string]session.Info, error)
 	forkguardSend              func(map[string]session.Info, string, bool, guide.Kind, string) error
+	forkguardLetters           *forkguardLetterQueue
+	forkguardActions           *sync.WaitGroup
 	home                       string
 	cpuDayOps                  *cpuDayOperations
 	cpuRoundNow                func() time.Time

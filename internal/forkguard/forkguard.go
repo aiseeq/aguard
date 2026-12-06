@@ -202,7 +202,8 @@ func (e *Engine) observeUnits(s Sample, res *Result) int64 {
 		}
 		if st.wasRelevant {
 			res.Lines = append(res.Lines, fmt.Sprintf("forkguard unit disappeared: unit=%s inode=%d last_current=%d last_max=%d last_events_max=%d", key.name, key.inode, st.last.Current, st.last.Max, st.last.EventsMax))
-			if st.lastReason == "pids.events max increased" || st.lastReason == "new unit has pids.events max" {
+			// решение (hard или pids.events) было — даже если позже rapid growth перезаписал lastReason: обработчик чистит attempts
+			if st.decided {
 				res.Disappeared = append(res.Disappeared, Decision{Unit: st.last, Reason: st.lastReason})
 			}
 		}

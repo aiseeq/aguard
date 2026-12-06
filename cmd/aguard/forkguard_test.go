@@ -143,6 +143,7 @@ func TestForkguardCommandScopeOnlyNotifiesInActAndNeverRunsSystemctl(t *testing.
 			cfg := config.ForkguardConfig{Mode: tc.mode, Lead: "configured-lead"}
 			d := forkguard.Decision{Unit: forkguard.Unit{Name: tc.unit, Current: 3500, Max: 4096}, Reason: tc.reason}
 			a.forkguardHandleDecision(context.Background(), &cfg, &d, map[string]int{}, map[string]bool{}, map[string]bool{}, &sync.Mutex{})
+			a.forkguardWaitLetters()
 			wantSends := 0
 			if tc.wantTo != "" {
 				wantSends = 1
@@ -445,6 +446,8 @@ func TestForkguardRunDisappearanceDuringActionSendsOneLetter(t *testing.T) {
 	var startedOnce sync.Once
 	var callsMu sync.Mutex
 	calls := 0
+	letterSent := make(chan struct{})
+	var letterSentOnce sync.Once
 	a, cfg, runCtx, cancel := forkguardRunFixture(t, "act", unit, []int64{100, 4096}, []int64{0, 1}, func(ctx context.Context, name string, args ...string) error {
 		startedOnce.Do(func() { close(started) })
 		<-release
@@ -469,6 +472,7 @@ func TestForkguardRunDisappearanceDuringActionSendsOneLetter(t *testing.T) {
 		callsMu.Lock()
 		calls++
 		callsMu.Unlock()
+		letterSentOnce.Do(func() { close(letterSent) })
 		return nil
 	}
 	unitDir := filepath.Join(a.cgroupDir, "user.slice", "user-1000.slice", "user@1000.service", "agents.slice", unit)
@@ -485,6 +489,7 @@ func TestForkguardRunDisappearanceDuringActionSendsOneLetter(t *testing.T) {
 		}
 		if sampleN == 4 {
 			cancel()
+			close(release)
 		}
 	}
 	if err := a.forkguardRun(runCtx, &cfg); err != nil {
@@ -495,16 +500,10 @@ func TestForkguardRunDisappearanceDuringActionSendsOneLetter(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("worker action did not start")
 	}
-	close(release)
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		callsMu.Lock()
-		n := calls
-		callsMu.Unlock()
-		if n != 0 {
-			break
-		}
-		time.Sleep(time.Millisecond)
+	select {
+	case <-letterSent:
+	case <-time.After(time.Second):
+		t.Fatal("letter was not sent after action completion")
 	}
 	callsMu.Lock()
 	defer callsMu.Unlock()
@@ -731,6 +730,7 @@ func TestForkguardCommandScopeDisappearanceDoesNotRepeatLetter(t *testing.T) {
 	mu := &sync.Mutex{}
 	a.forkguardHandleDecision(context.Background(), &cfg, &d, attempts, active, disappeared, mu)
 	a.forkguardHandleDisappearance(&cfg, &d, attempts, active, disappeared, mu)
+	a.forkguardWaitLetters()
 	if sends != 1 {
 		t.Fatalf("letters=%d, want one", sends)
 	}
@@ -781,6 +781,7 @@ func TestForkguardSecondFailureNotifiesOwner(t *testing.T) {
 	d := forkguard.Decision{Unit: forkguard.Unit{Name: "worker-job-42.service", Current: 4096}, Would: "worker stop 42 --other-master", Reason: "hard threshold"}
 	attempts, active := map[string]int{}, map[string]bool{"unit": true}
 	a.forkguardAttempt(context.Background(), d, "unit", attempts, active, map[string]bool{}, &sync.Mutex{})
+	a.forkguardWaitLetters()
 	if !strings.Contains(message, "действие не выполнено после двух попыток") || !strings.Contains(message, "injected failure") {
 		t.Fatalf("second failure letter=%q", message)
 	}
@@ -956,6 +957,280 @@ func forkguardRunFixture(t *testing.T, mode, unit string, values, maxes []int64,
 	}
 	cfg := config.ForkguardConfig{Mode: mode, Interval: 1000000, Window: 10000000000, Hard: 3500, Floor: 1000, Rise: 1000, Slice: "agents.slice", SliceWarn: 80}
 	return a, cfg, ctx, cancel
+}
+
+func TestForkguardHandleResultDoesNotWaitForLetterBeforeWorkerAction(t *testing.T) {
+	jobs := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(jobs, "42"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(jobs, "42", "job.json"), []byte(`{"id":"42","master":"master"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	letterStarted, releaseLetter := make(chan struct{}), make(chan struct{})
+	var blockLetter sync.Once
+	defer func() {
+		select {
+		case <-releaseLetter:
+		default:
+			close(releaseLetter)
+		}
+	}()
+	actionStarted := make(chan struct{})
+	a := &app{
+		log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		workerJobsDir: jobs,
+		forkguardAlive: func() (map[string]session.Info, error) {
+			return map[string]session.Info{"master": {Name: "master"}}, nil
+		},
+		forkguardSend: func(map[string]session.Info, string, bool, guide.Kind, string) error {
+			blockLetter.Do(func() {
+				close(letterStarted)
+				<-releaseLetter
+			})
+			return nil
+		},
+		forkguardExec: func(context.Context, string, ...string) error {
+			close(actionStarted)
+			return nil
+		},
+	}
+	cfg := config.ForkguardConfig{Mode: "act", Lead: "master"}
+	resultDone := make(chan struct{})
+	go func() {
+		a.forkguardHandleResult(context.Background(), &cfg, forkguard.Result{Decisions: []forkguard.Decision{
+			{Unit: forkguard.Unit{Name: "worker-42-command.scope"}, Reason: "hard threshold"},
+			{Unit: forkguard.Unit{Name: "worker-job-42.service", Path: jobs}, Reason: "hard threshold"},
+		}}, map[string]int{}, map[string]bool{}, map[string]bool{}, &sync.Mutex{})
+		close(resultDone)
+	}()
+	select {
+	case <-letterStarted:
+	case <-time.After(time.Second):
+		t.Fatal("letter send did not start")
+	}
+	select {
+	case <-actionStarted:
+	case <-time.After(time.Second):
+		t.Fatal("worker stop did not start while letter was blocked")
+	}
+	select {
+	case <-resultDone:
+	case <-time.After(time.Second):
+		t.Fatal("decision pass waited for blocked letter")
+	}
+	close(releaseLetter)
+}
+
+func TestForkguardLetterQueueBoundDropsAndWorkerAction(t *testing.T) {
+	jobs := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(jobs, "42"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(jobs, "42", "job.json"), []byte(`{"id":"42","master":"master"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var logOutput bytes.Buffer
+	letterStarted, releaseLetter := make(chan struct{}), make(chan struct{})
+	var blockLetter sync.Once
+	defer func() {
+		select {
+		case <-releaseLetter:
+		default:
+			close(releaseLetter)
+		}
+	}()
+	actionStarted := make(chan struct{})
+	a := &app{
+		log:               slog.New(slog.NewTextHandler(&logOutput, nil)),
+		workerJobsDir:     jobs,
+		forkguardProcRoot: t.TempDir(),
+		forkguardAlive: func() (map[string]session.Info, error) {
+			return map[string]session.Info{"master": {Name: "master"}, "demo": {Name: "demo"}}, nil
+		},
+		forkguardSend: func(map[string]session.Info, string, bool, guide.Kind, string) error {
+			blockLetter.Do(func() {
+				close(letterStarted)
+				<-releaseLetter
+			})
+			return nil
+		},
+		forkguardExec: func(context.Context, string, ...string) error {
+			close(actionStarted)
+			return nil
+		},
+	}
+	cfg := config.ForkguardConfig{Mode: "act", Lead: "master"}
+	decisions := make([]forkguard.Decision, 0, 70)
+	for range 69 {
+		decisions = append(decisions, forkguard.Decision{Unit: forkguard.Unit{Name: "agent-demo-123.scope"}, Reason: "hard threshold"})
+	}
+	decisions = append(decisions, forkguard.Decision{Unit: forkguard.Unit{Name: "worker-job-42.service", Path: jobs}, Reason: "hard threshold"})
+	attempts, active, disappeared := map[string]int{}, map[string]bool{}, map[string]bool{}
+	mu := &sync.Mutex{}
+	resultDone := make(chan struct{})
+	go func() {
+		a.forkguardHandleResult(context.Background(), &cfg, forkguard.Result{Decisions: decisions}, attempts, active, disappeared, mu)
+		close(resultDone)
+	}()
+	select {
+	case <-letterStarted:
+	case <-time.After(time.Second):
+		t.Fatal("letter send did not start")
+	}
+	select {
+	case <-actionStarted:
+	case <-time.After(time.Second):
+		t.Fatal("worker stop did not start while letter was blocked")
+	}
+	select {
+	case <-resultDone:
+	case <-time.After(time.Second):
+		t.Fatal("decision pass waited for blocked letter")
+	}
+	a.forkguardLetters.mu.Lock()
+	outstanding := len(a.forkguardLetters.queue) + forkguardLetterBoolInt(a.forkguardLetters.inFlight)
+	a.forkguardLetters.mu.Unlock()
+	if outstanding > forkguardLetterQueueLimit {
+		t.Fatalf("outstanding letters=%d, want at most %d", outstanding, forkguardLetterQueueLimit)
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		actionRunning := active["worker-job-42.service/0"]
+		mu.Unlock()
+		if !actionRunning {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	mu.Lock()
+	actionRunning := active["worker-job-42.service/0"]
+	mu.Unlock()
+	if actionRunning {
+		t.Fatal("worker stop action did not finish")
+	}
+	if got := strings.Count(logOutput.String(), "forkguard letters dropped"); got != 1 || !strings.Contains(logOutput.String(), "count=") {
+		t.Fatalf("drop warning lines=%d without count, want one; log=%s", got, logOutput.String())
+	}
+	close(releaseLetter)
+	a.forkguardWaitLetters()
+}
+
+func TestForkguardWaitLettersHonorsSharedTimeout(t *testing.T) {
+	var logOutput bytes.Buffer
+	started, release := make(chan struct{}), make(chan struct{})
+	var blockLetter sync.Once
+	a := &app{
+		log:              slog.New(slog.NewTextHandler(&logOutput, nil)),
+		forkguardLetters: &forkguardLetterQueue{stopTimeout: 25 * time.Millisecond},
+		forkguardAlive: func() (map[string]session.Info, error) {
+			return map[string]session.Info{"demo": {Name: "demo"}}, nil
+		},
+	}
+	a.forkguardSend = func(map[string]session.Info, string, bool, guide.Kind, string) error {
+		blockLetter.Do(func() {
+			close(started)
+			<-release
+		})
+		return nil
+	}
+	for range 4 {
+		a.forkguardEnqueueLetter(forkguard.Decision{Unit: forkguard.Unit{Name: "agent-demo-123.scope"}}, "blocked", "lead")
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("blocked sender did not start")
+	}
+	waitDone := make(chan struct{})
+	go func() {
+		a.forkguardWaitLetters()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(250 * time.Millisecond):
+		close(release)
+		<-waitDone
+		t.Fatalf("letter queue shutdown exceeded injected timeout")
+	}
+	close(release)
+	select {
+	case <-a.forkguardLetters.done:
+	case <-time.After(time.Second):
+		t.Fatal("letter drain did not stop after release")
+	}
+	if !strings.Contains(logOutput.String(), "forkguard letters not sent") || !strings.Contains(logOutput.String(), "count=") {
+		t.Fatalf("missing counted unsent-letter warning: %s", logOutput.String())
+	}
+}
+
+func TestForkguardEngineHardDisappearanceClearsAttempts(t *testing.T) {
+	cfg := config.ForkguardConfig{Mode: "act", Hard: 3500, Floor: 100, Rise: 1000, Window: 1000000000}
+	engine := forkguard.New(cfg.EngineConfig())
+	at := time.Now()
+	unit := forkguard.Unit{Name: "worker-job-42.service", Path: t.TempDir(), Inode: 7, Current: 3500}
+	hard := engine.Observe(forkguard.Sample{At: at, Units: []forkguard.Unit{unit}})
+	if len(hard.Decisions) != 1 || hard.Decisions[0].Reason != "hard threshold" {
+		t.Fatalf("hard decision: %+v", hard.Decisions)
+	}
+	started, release, actionDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	a := &app{log: slog.New(slog.NewTextHandler(io.Discard, nil)), forkguardExec: func(context.Context, string, ...string) error {
+		close(started)
+		<-release
+		return nil
+	}}
+	attempts, active, disappeared := map[string]int{}, map[string]bool{}, map[string]bool{}
+	mu := &sync.Mutex{}
+	a.forkguardHandleResult(context.Background(), &cfg, hard, attempts, active, disappeared, mu)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("hard action did not start")
+	}
+	for i, current := range []int64{100, 1200, 2300} {
+		result := engine.Observe(forkguard.Sample{At: at.Add(time.Duration(i+1) * time.Second), Units: []forkguard.Unit{{Name: unit.Name, Path: unit.Path, Inode: unit.Inode, Current: current}}})
+		if current == 2300 && (len(result.Decisions) != 1 || result.Decisions[0].Reason != "rapid growth") {
+			t.Fatalf("rapid growth decision: %+v", result.Decisions)
+		}
+		a.forkguardHandleResult(context.Background(), &cfg, result, attempts, active, disappeared, mu)
+	}
+	gone := engine.Observe(forkguard.Sample{At: at.Add(4 * time.Second)})
+	if len(gone.Disappeared) != 1 {
+		t.Fatalf("engine disappearance after hard and rapid growth: %+v", gone)
+	}
+	a.forkguardHandleResult(context.Background(), &cfg, gone, attempts, active, disappeared, mu)
+	close(release)
+	go func() {
+		for {
+			mu.Lock()
+			finished := !active["worker-job-42.service/7"]
+			mu.Unlock()
+			if finished {
+				close(actionDone)
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	select {
+	case <-actionDone:
+	case <-time.After(time.Second):
+		t.Fatal("worker action did not finish")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(attempts) != 0 || len(active) != 0 || len(disappeared) != 0 {
+		t.Fatalf("stale state after engine disappearance: attempts=%v active=%v disappeared=%v", attempts, active, disappeared)
+	}
 }
 
 func waitForkguardCalls(t *testing.T, calls *[][]string, mu *sync.Mutex, want int) {
