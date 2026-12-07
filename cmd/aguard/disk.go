@@ -641,8 +641,8 @@ func (a *app) diskTraces(ctx context.Context, cfg *config.Config, st *disk.State
 		_, err := os.Lstat(path)
 		return !errors.Is(err, fs.ErrNotExist)
 	}
-	recs := st.AccountWithTickets(&cfg.Disk, now, traces, free, a.home, exists, owners.AdminOf, tickets.TraceTickets,
-		disk.UnknownTo(listed, usage, facts))
+	recs := st.AccountWithTickets(&cfg.Disk, now, traces, free, a.home, exists, owners.AdminOf,
+		tickets.TraceTicketSent, disk.UnknownTo(listed, usage, facts))
 	if !listed {
 		return recs, nil
 	}

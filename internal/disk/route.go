@@ -189,10 +189,11 @@ const TicketRetry = time.Hour
 // TicketState — tickets.json: находки, ждущие тикета, и когда класс хозяина можно снова. Свой файл, сохраняется сразу
 // после тикетов: обход бывает брошен остановкой демона, а заметка уже записана.
 type TicketState struct {
-	Next         map[string]time.Time `json:"next"`                     // класс и хозяин -> не раньше
-	Pending      map[string][]Record  `json:"pending,omitempty"`        // класс и хозяин -> находки до тикета
-	TraceTickets map[string]bool      `json:"trace_tickets,omitempty"`  // путь -> тикет уже записан за эту жизнь следа
-	TraceLogNext map[string]time.Time `json:"trace_log_next,omitempty"` // хозяин -> следующий log «завёл бы»
+	Next            map[string]time.Time `json:"next"`                        // класс и хозяин -> не раньше
+	Pending         map[string][]Record  `json:"pending,omitempty"`           // класс и хозяин -> находки до тикета
+	TraceTickets    map[string]bool      `json:"trace_tickets,omitempty"`     // путь -> тикет уже записан за эту жизнь следа
+	TraceTicketBorn map[string]time.Time `json:"trace_ticket_born,omitempty"` // Born следа при отправке; отсутствует у старых отметок
+	TraceLogNext    map[string]time.Time `json:"trace_log_next,omitempty"`    // хозяин -> следующий log «завёл бы»
 }
 
 // TicketBatch — находки одного класса и хозяина: в один тикет или одну заметку.
@@ -226,6 +227,9 @@ func LoadTickets(path string) (*TicketState, error) {
 	}
 	if t.TraceTickets == nil {
 		t.TraceTickets = map[string]bool{}
+	}
+	if t.TraceTicketBorn == nil {
+		t.TraceTicketBorn = map[string]time.Time{}
 	}
 	if t.TraceLogNext == nil {
 		t.TraceLogNext = map[string]time.Time{}
@@ -283,7 +287,7 @@ func (t *TicketState) Add(c *Config, recs []Record) bool {
 		if class == "" {
 			continue
 		}
-		if r.Kind == KindTrace && r.Trace != nil && worktreeTicket(r.Trace) && t.TraceTickets[r.Path] {
+		if r.Kind == KindTrace && r.Trace != nil && worktreeTicket(r.Trace) && t.TraceTicketSent(r.Path, r.Trace.Born) {
 			continue
 		}
 		class = canonicalTicketClass(class)
@@ -302,6 +306,15 @@ func (t *TicketState) Add(c *Config, recs []Record) bool {
 		added = true
 	}
 	return added
+}
+
+// TraceTicketSent treats a mark without a stored birth time as sent for every birth at that path.
+func (t *TicketState) TraceTicketSent(path string, born time.Time) bool {
+	if !t.TraceTickets[path] {
+		return false
+	}
+	markedBorn, ok := t.TraceTicketBorn[path]
+	return !ok || markedBorn.Equal(born)
 }
 
 // TraceWalk — что полный обход этого прохода знает о следах; только по нему сверяются отметки и очередь тикетных
@@ -365,6 +378,7 @@ func (t *TicketState) Reconcile(w *TraceWalk) bool {
 	for path := range t.TraceTickets {
 		if _, ok := w.Current[path]; !ok && !w.Unknown[path] {
 			delete(t.TraceTickets, path)
+			delete(t.TraceTicketBorn, path)
 			changed = true
 		}
 	}

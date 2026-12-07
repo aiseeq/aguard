@@ -649,7 +649,7 @@ func (s *State) Account(c *Config, now time.Time, traces []Trace, free int64, ho
 // даёт), unknown — записи, которых обход не знает (UnknownTo): не увиденный среди следов, такой след не исчезает.
 // nil — всё известно.
 func (s *State) AccountWithTickets(c *Config, now time.Time, traces []Trace, free int64, home string, exists func(string) bool,
-	admin func(owner string) string, sent map[string]bool, unknown func(path string) bool) []Record {
+	admin func(owner string) string, sent func(path string, born time.Time) bool, unknown func(path string) bool) []Record {
 	if s.Traces == nil {
 		s.Traces = map[string]Trace{}
 	}
@@ -669,10 +669,10 @@ func (s *State) AccountWithTickets(c *Config, now time.Time, traces []Trace, fre
 		if !known {
 			out = append(out, rec(Record{Kind: KindTrace, Path: t.Path, Bytes: t.Bytes, EncodedBytes: t.EncodedBytes,
 				Since: t.Born, Owner: t.Owner, Why: t.Why, Trace: &t}))
-			if c.TraceMode == ModeLog && worktreeTicket(&t) && !sent[t.Path] {
+			if c.TraceMode == ModeLog && worktreeTicket(&t) && !ticketWasSent(sent, t) {
 				s.TraceLogged[t.Path] = now
 			}
-		} else if worktreeTicket(&t) && !sent[t.Path] {
+		} else if worktreeTicket(&t) && !ticketWasSent(sent, t) {
 			repeat := Record{Kind: KindTrace, Path: t.Path, Bytes: t.Bytes, EncodedBytes: t.EncodedBytes,
 				Since: t.Born, Owner: t.Owner, Why: t.Why, Trace: &t}
 			if c.TraceMode == ModeLog {
@@ -709,6 +709,10 @@ func (s *State) AccountWithTickets(c *Config, now time.Time, traces []Trace, fre
 			Owner: g.Owner, Why: g.Why, Text: g.Text(home)}))
 	}
 	return out
+}
+
+func ticketWasSent(sent func(path string, born time.Time) bool, trace Trace) bool {
+	return sent != nil && sent(trace.Path, trace.Born)
 }
 
 // traceLogDue — повторный след попадает в log при смене основания или раз в сутки.

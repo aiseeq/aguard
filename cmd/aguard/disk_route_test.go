@@ -317,7 +317,7 @@ func TestDiskTraceModeSendsOnlyTicketableWorktrees(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		recs := st.AccountWithTickets(&cfg, at, traces, 0, a.home, func(string) bool { return true }, func(string) string { return "admin" }, tickets.TraceTickets, nil)
+		recs := st.AccountWithTickets(&cfg, at, traces, 0, a.home, func(string) bool { return true }, func(string) string { return "admin" }, tickets.TraceTicketSent, nil)
 		tracesOnly := recs[:0]
 		for _, r := range recs {
 			if r.Kind == disk.KindTrace {
@@ -879,7 +879,7 @@ func TestDiskTraceDisappearanceClearsRetryAndAllowsSamePathAgain(t *testing.T) {
 	if len(ts.Pending[disk.TicketTrace+" lead"]) != 1 {
 		t.Fatalf("сбой tk не оставил пакет: %+v", ts.Pending)
 	}
-	gone := st.AccountWithTickets(&cfg, now.Add(time.Minute), nil, 0, a.home, func(string) bool { return false }, func(string) string { return "admin" }, ts.TraceTickets, nil)
+	gone := st.AccountWithTickets(&cfg, now.Add(time.Minute), nil, 0, a.home, func(string) bool { return false }, func(string) string { return "admin" }, ts.TraceTicketSent, nil)
 	if len(gone) != 1 || gone[0].Kind != disk.KindTraceGone {
 		t.Fatalf("исчезнувший след: %+v", gone)
 	}
@@ -896,7 +896,7 @@ func TestDiskTraceDisappearanceClearsRetryAndAllowsSamePathAgain(t *testing.T) {
 
 	trace.Word, trace.Note = "would remove", "would remove: merged"
 	returned := st.AccountWithTickets(&cfg, now.Add(2*time.Minute), []disk.Trace{trace}, 0, a.home,
-		func(string) bool { return true }, func(string) string { return "admin" }, ts.TraceTickets, nil)
+		func(string) bool { return true }, func(string) string { return "admin" }, ts.TraceTicketSent, nil)
 	if len(returned) != 1 || returned[0].Kind != disk.KindTrace {
 		t.Fatalf("возврат с нетикетным вердиктом: %+v", returned)
 	}
@@ -906,7 +906,7 @@ func TestDiskTraceDisappearanceClearsRetryAndAllowsSamePathAgain(t *testing.T) {
 	// Пауза повтора после сбоя tk (час) — пауза хозяина: чистка пакета её не сняла, check уходит после неё.
 	trace.Word, trace.Note = "check", "check: conflict"
 	check := st.AccountWithTickets(&cfg, now.Add(time.Hour+3*time.Minute), []disk.Trace{trace}, 0, a.home,
-		func(string) bool { return true }, func(string) string { return "admin" }, ts.TraceTickets, nil)
+		func(string) bool { return true }, func(string) string { return "admin" }, ts.TraceTicketSent, nil)
 	if len(check) != 1 || check[0].Kind != disk.KindTrace {
 		t.Fatalf("переход обратно к check не выдал находку: %+v", check)
 	}
@@ -924,7 +924,7 @@ func TestDiskTraceDisappearanceClearsRetryAndAllowsSamePathAgain(t *testing.T) {
 		t.Fatalf("возвращённый check не отправлен: %+v", ts)
 	}
 	if gone := st.AccountWithTickets(&cfg, now.Add(time.Hour+4*time.Minute), nil, 0, a.home,
-		func(string) bool { return false }, func(string) string { return "admin" }, ts.TraceTickets, nil); len(gone) != 1 || gone[0].Kind != disk.KindTraceGone {
+		func(string) bool { return false }, func(string) string { return "admin" }, ts.TraceTicketSent, nil); len(gone) != 1 || gone[0].Kind != disk.KindTraceGone {
 		t.Fatalf("исчезновение уже отмеченного следа: %+v", gone)
 	} else if err := a.diskRoute(t.Context(), &cfg, st, gone, now.Add(time.Hour+4*time.Minute), &disk.TraceWalk{Current: st.Traces}); err != nil {
 		t.Fatal(err)
@@ -937,7 +937,7 @@ func TestDiskTraceDisappearanceClearsRetryAndAllowsSamePathAgain(t *testing.T) {
 		t.Fatalf("исчезновение не сняло отметку: %+v", ts.TraceTickets)
 	}
 	again := st.AccountWithTickets(&cfg, now.Add(time.Hour+5*time.Minute), []disk.Trace{trace}, 0, a.home,
-		func(string) bool { return true }, func(string) string { return "admin" }, ts.TraceTickets, nil)
+		func(string) bool { return true }, func(string) string { return "admin" }, ts.TraceTicketSent, nil)
 	if len(again) != 1 || again[0].Kind != disk.KindTrace {
 		t.Fatalf("возврат после исчезновения не выдал новую находку: %+v", again)
 	}

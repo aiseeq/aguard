@@ -219,9 +219,13 @@ func markSentDiskTraces(ts *disk.TicketState, recs []disk.Record) {
 	if ts.TraceTickets == nil {
 		ts.TraceTickets = map[string]bool{}
 	}
+	if ts.TraceTicketBorn == nil {
+		ts.TraceTicketBorn = map[string]time.Time{}
+	}
 	for i := range recs {
 		if r := &recs[i]; r.Kind == disk.KindTrace && r.Trace != nil && disk.IsWorktreeTicketTrace(r.Trace) {
 			ts.TraceTickets[r.Path] = true
+			ts.TraceTicketBorn[r.Path] = r.Trace.Born
 		}
 	}
 }

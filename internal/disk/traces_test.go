@@ -314,7 +314,8 @@ func TestAccountWorktreeTicketTransition(t *testing.T) {
 		if err := json.Unmarshal(b, &restarted); err != nil {
 			t.Fatal(err)
 		}
-		if got := restarted.AccountWithTickets(c, now.Add(time.Hour), []Trace{current}, 0, "/home/u", exists, admin, sent, nil); len(got) != 0 {
+		if got := restarted.AccountWithTickets(c, now.Add(time.Hour), []Trace{current}, 0, "/home/u", exists, admin,
+			func(p string, _ time.Time) bool { return sent[p] }, nil); len(got) != 0 {
 			t.Errorf("повтор после перезапуска для %q: %+v", previousWord, got)
 		}
 	}
@@ -337,7 +338,8 @@ func TestAccountWorktreeTicketOscillationAndReturn(t *testing.T) {
 		t.Fatalf("нетикетная причина: %+v", got)
 	}
 	trace.Word, trace.Note = "check", "check: holds the worktree /w/nested"
-	if got := s.AccountWithTickets(c, now.Add(2*time.Minute), []Trace{trace}, 0, "/home/u", exists, admin, sent, nil); len(got) != 0 {
+	if got := s.AccountWithTickets(c, now.Add(2*time.Minute), []Trace{trace}, 0, "/home/u", exists, admin,
+		func(p string, _ time.Time) bool { return sent[p] }, nil); len(got) != 0 {
 		t.Fatalf("колебание причин повторно записало тикет: %+v", got)
 	}
 	b, err := json.Marshal(s)
@@ -348,13 +350,15 @@ func TestAccountWorktreeTicketOscillationAndReturn(t *testing.T) {
 	if err := json.Unmarshal(b, &restarted); err != nil {
 		t.Fatal(err)
 	}
-	if got := restarted.AccountWithTickets(c, now.Add(3*time.Minute), []Trace{trace}, 0, "/home/u", exists, admin, sent, nil); len(got) != 0 {
+	if got := restarted.AccountWithTickets(c, now.Add(3*time.Minute), []Trace{trace}, 0, "/home/u", exists, admin,
+		func(p string, _ time.Time) bool { return sent[p] }, nil); len(got) != 0 {
 		t.Fatalf("колебание после рестарта повторило тикет: %+v", got)
 	}
 	if got := restarted.Account(c, now.Add(4*time.Minute), nil, 0, "/home/u", exists, admin); len(got) != 0 {
 		t.Fatalf("исчезновение пути, который ещё существует: %+v", got)
 	}
-	if got := restarted.AccountWithTickets(c, now.Add(5*time.Minute), []Trace{trace}, 0, "/home/u", exists, admin, sent, nil); len(got) != 1 {
+	if got := restarted.AccountWithTickets(c, now.Add(5*time.Minute), []Trace{trace}, 0, "/home/u", exists, admin,
+		func(p string, _ time.Time) bool { return sent[p] }, nil); len(got) != 1 {
 		t.Fatalf("возврат следа не стал новой находкой: %+v", got)
 	}
 }

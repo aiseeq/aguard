@@ -107,9 +107,54 @@ func TestAccountFiltersTicketAlreadySentInTicketStore(t *testing.T) {
 	trace := Trace{Path: path, Class: ClassWorktree, Word: "check", Note: "check: conflict", Owner: "owner"}
 	s := &State{Traces: map[string]Trace{path: trace}}
 	got := s.AccountWithTickets(c, time.Now(), []Trace{trace}, 0, "/home/u", func(string) bool { return true },
-		func(string) string { return "admin" }, map[string]bool{path: true}, nil)
+		func(string) string { return "admin" }, func(p string, _ time.Time) bool { return p == path }, nil)
 	if len(got) != 0 {
 		t.Fatalf("Account повторно выдал отправленный след: %+v", got)
+	}
+}
+
+func TestAccountAllowsRecreatedTraceWithNewBornAfterTicket(t *testing.T) {
+	c := traceConfig(t, "/home/u")
+	path := "/w/recreated-after-ticket"
+	born := time.Date(2026, 12, 2, 8, 0, 0, 0, time.UTC)
+	trace := Trace{Path: path, Born: born, Class: ClassWorktree, Word: "check", Note: "check: conflict", Owner: "owner"}
+	s := &State{Traces: map[string]Trace{path: trace}}
+	tickets := &TicketState{
+		TraceTickets:    map[string]bool{path: true},
+		TraceTicketBorn: map[string]time.Time{path: born},
+	}
+	now := born.Add(time.Hour)
+	admin := func(string) string { return "admin" }
+	got := s.AccountWithTickets(c, now, []Trace{trace}, 0, "/home/u", func(string) bool { return true }, admin,
+		tickets.TraceTicketSent, nil)
+	if len(got) != 0 {
+		t.Fatalf("тот же след повторно выдал тикет: %+v", got)
+	}
+
+	trace.Born = born.Add(2 * time.Hour)
+	got = s.AccountWithTickets(c, now.Add(time.Hour), []Trace{trace}, 0, "/home/u", func(string) bool { return true }, admin,
+		tickets.TraceTicketSent, nil)
+	if len(got) != 1 || got[0].Kind != KindTrace || !got[0].Since.Equal(trace.Born) {
+		t.Fatalf("новое рождение по тому же пути не выдало строку trace: %+v", got)
+	}
+	if !tickets.Add(c, got) {
+		t.Fatal("тикет нового следа не попал в очередь")
+	}
+	if pending := tickets.Due(now.Add(2 * time.Hour)); len(pending) != 1 || len(pending[0].Recs) != 1 || !pending[0].Recs[0].Trace.Born.Equal(trace.Born) {
+		t.Fatalf("в очереди нет тикета нового следа: %+v", pending)
+	}
+}
+
+func TestLegacyPathOnlyTraceTicketMarkSuppressesSameTrace(t *testing.T) {
+	c := traceConfig(t, "/home/u")
+	path := "/w/legacy-mark"
+	trace := Trace{Path: path, Born: time.Date(2026, 12, 2, 8, 0, 0, 0, time.UTC), Class: ClassWorktree,
+		Word: "check", Note: "check: conflict", Owner: "owner"}
+	s := &State{Traces: map[string]Trace{path: trace}}
+	got := s.AccountWithTickets(c, time.Now(), []Trace{trace}, 0, "/home/u", func(string) bool { return true },
+		func(string) string { return "admin" }, func(p string, _ time.Time) bool { return p == path }, nil)
+	if len(got) != 0 {
+		t.Fatalf("старая отметка без Born повторно выдала тикет: %+v", got)
 	}
 }
 
@@ -132,7 +177,8 @@ func TestAccountKeepsTracesUnknownToWalk(t *testing.T) {
 		t.Fatalf("неизвестный обходу след убран из учтённых: %+v", s.Traces)
 	}
 	sent := map[string]bool{kept.Path: true}
-	if got := s.AccountWithTickets(c, now.Add(time.Hour), []Trace{kept}, 0, "/home/u", exists, admin, sent, nil); len(got) != 0 {
+	if got := s.AccountWithTickets(c, now.Add(time.Hour), []Trace{kept}, 0, "/home/u", exists, admin,
+		func(p string, _ time.Time) bool { return sent[p] }, nil); len(got) != 0 {
 		t.Fatalf("полный обход заново учёл сохранённый след: %+v", got)
 	}
 }
