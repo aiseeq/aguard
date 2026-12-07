@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +20,8 @@ import (
 	"github.com/aiseeq/aguard/internal/guide"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/proc"
+	"github.com/aiseeq/akit/session"
 )
 
 func BenchmarkVarTmpGroupsWithKeys(b *testing.B) {
@@ -902,6 +906,132 @@ func TestVarTmpSummaryReportedOnlyAfterSuccessfulAlertSend(t *testing.T) {
 	}
 	if len(failedApp.varTmpPending.Reported) != 0 {
 		t.Fatalf("неуспешная отправка добавила Reported: %+v", failedApp.varTmpPending.Reported)
+	}
+}
+
+func TestVarTmpRoundContextSendsNewExpiredUnheldEntryOnce(t *testing.T) {
+	root, procRoot, stateDir := t.TempDir(), t.TempDir(), t.TempDir()
+	now := time.Now().Truncate(time.Second)
+	sock := filepath.Join(t.TempDir(), "lead.sock")
+	listener, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	received := make(chan string, 2)
+	stopAccept := make(chan struct{})
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			message, readErr := io.ReadAll(conn)
+			_ = conn.Close()
+			if readErr != nil {
+				received <- "read error: " + readErr.Error()
+			} else {
+				received <- string(message)
+			}
+			select {
+			case <-stopAccept:
+				return
+			default:
+			}
+		}
+	}()
+	defer close(stopAccept)
+
+	stat, err := proc.ReadStat("/proc", os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &app{uid: os.Getuid(), procDir: procRoot, stateDir: stateDir, varTmpRootDir: root,
+		reg: session.Registry{Dir: filepath.Join(t.TempDir(), "sessions"), ProcRoot: "/proc"},
+		log: slog.New(slog.DiscardHandler), now: func() time.Time { return now }}
+	if err := os.MkdirAll(a.reg.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	info, err := json.Marshal(session.Info{Pid: os.Getpid(), ProcStart: stat.Start, Name: "lead", SocketPath: sock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a.reg.Dir, fmt.Sprintf("%d.json", os.Getpid())), info, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := policy.Default(t.TempDir())
+	cfg.Mode = policy.ModeAlert
+	cfg.VarTmpAge = policy.Duration(7 * 24 * time.Hour)
+	cfg.Policy.MinEntry, cfg.Policy.MinOwner = 1, 1
+	cfg.RunDir, cfg.TrackDir = t.TempDir(), t.TempDir()
+	for _, dir := range []string{cfg.RunDir, cfg.TrackDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		b, err := json.Marshal(record.State{Updated: now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, record.StateFile), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.tmpRoundContext(context.Background(), &cfg, false); err != nil {
+		t.Fatalf("первичный засев /var/tmp: %v", err)
+	}
+
+	makeOld := func(name string) string {
+		t.Helper()
+		path := filepath.Join(root, name)
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(path, "data")
+		if err := os.WriteFile(file, []byte("old entry"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stamp := now.Add(-8 * 24 * time.Hour)
+		if err := os.Chtimes(file, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	unheld := makeOld("new-unheld")
+	held := makeOld("new-held")
+	procDir := fakeTmpProc(t, procRoot, 781)
+	writeFakeTmpUID(t, procDir, os.Getuid())
+	if err := os.WriteFile(filepath.Join(procDir, "comm"), []byte("holder\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(procDir, "cmdline"), []byte("holder\x00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(held, filepath.Join(procDir, "cwd")); err != nil {
+		t.Fatal(err)
+	}
+
+	a.varTmpLastScan = now.Add(-25 * time.Hour)
+	if err := a.tmpRoundContext(context.Background(), &cfg, false); err != nil {
+		t.Fatalf("обход и отправка /var/tmp: %v", err)
+	}
+	select {
+	case message := <-received:
+		if !strings.Contains(message, unheld) || strings.Contains(message, held) {
+			t.Fatalf("письмо должно содержать только незанятую запись %q: %s", unheld, message)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("письмо лиду не пришло")
+	}
+
+	a.varTmpLastScan = now.Add(-25 * time.Hour)
+	if err := a.tmpRoundContext(context.Background(), &cfg, false); err != nil {
+		t.Fatalf("повторный проход /var/tmp: %v", err)
+	}
+	select {
+	case message := <-received:
+		t.Fatalf("повторный проход повторно отправил письмо: %s", message)
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 
