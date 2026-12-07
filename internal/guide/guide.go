@@ -61,7 +61,7 @@ var letters = []Letter{
 	{Kind: "names.broken", Observer: "names_table", To: "лид", When: "таблица имён не читается или повреждена", Next: "исправьте указанную строку таблицы; следующий проход перечитает файл", Quiet: QuietWait},
 	{Kind: "io.machine", Observer: "io_route", To: "лид", When: "обнаружен общий ущерб машины от фризов", Next: "изучите `aguard io report -since 168h` и разберите главные cgroup", Quiet: QuietLose},
 	{Kind: "io.urgent", Observer: "io_route", To: "владельцу виновника", When: "вред продолжается сейчас у хозяина", Next: "проверьте нагрузку и `aguard io report -since 168h`", Quiet: QuietLose},
-	{Kind: "io.cross", Observer: "io_route", To: "лид", When: "один класс фризит у разных хозяев", Next: "сверьте тикеты `io-freeze-*` и общую причину класса", Quiet: QuietLose},
+	{Kind: "io.cross", Observer: "io_route", To: "лид", When: "один класс фризит у разных хозяев; классы-обёртки из `[io] wrappers` (bash, claude, node…) не считаются", Next: "сверьте тикеты `io-freeze-*` и общую причину класса", Quiet: QuietLose},
 	{Kind: "io.offline", Observer: "io_route", To: "лид", When: "срочный вред продолжается, а хозяин не в сети", Next: "проверьте `aguard io report -since 168h` и тикет хозяина", Quiet: QuietLose},
 	{Kind: "io.victim", Observer: "io_route", To: "лид", When: "возможная жертва вытеснения памяти вызывает фриз", Next: "проверьте cgroup и тикет владельца; подробности — `aguard io report -since 168h`", Quiet: QuietLose},
 	{Kind: "io.no_owner", Observer: "io_route", To: "лид", When: "срочный вред есть, но хозяин не установлен", Next: "найдите виновника через `aguard io report -since 168h`", Quiet: QuietLose},
