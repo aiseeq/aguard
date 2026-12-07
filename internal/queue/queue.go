@@ -205,6 +205,7 @@ func NormPrio(p string) string {
 
 type Ticket struct {
 	Key, Project, Slug, Title, Prio, Status, Back, Master, Admin string
+	ClosedBy                                                     string // session or --doer that made the latest terminal transition
 	Dir                                                          string
 	Executor                                                     string // для «в работе»: tk next показывает его только исполнителю
 	Path                                                         string // путь тикета относительно проекта
@@ -998,6 +999,12 @@ func (s *State) backNotices(t Ticket, st *ticketState, v View) []Notice {
 	if t.Back == "" || st.BackSent || st.BackLost {
 		return nil
 	}
+	// закрыл сам заказчик — письмо ему ничего не скажет (back-notice-self-close). checker в tk ls — автор последней
+	// записи «готово», поэтому только для «готово»; q-тикет — всегда письмо: в нём ответ пользователя (questionAnswer).
+	if t.Status == "готово" && !queuegate.Question(t.Slug) && sameActor(t.ClosedBy, t.Back) {
+		st.BackSent = true
+		return nil
+	}
 	if v.restingSessions[t.Back] {
 		st.Closed = v.Rest.End(v.Now) // срок 7 суток не идёт, пока получатель на дне отдыха
 		return nil
@@ -1014,6 +1021,12 @@ func (s *State) backNotices(t Ticket, st *ticketState, v View) []Notice {
 		return []Notice{notice(t, v, KindBack, t.Back, line)}
 	}
 	return nil
+}
+
+func sameActor(a, b string) bool {
+	a = strings.TrimSpace(a)
+	a = strings.TrimPrefix(strings.ToLower(a), "session ")
+	return a != "" && strings.EqualFold(a, b)
 }
 
 // questionAnswer — хвост письма о закрытии q-тикета: ответ пользователя из tk done --check (`work-supervisor`, «Ответы

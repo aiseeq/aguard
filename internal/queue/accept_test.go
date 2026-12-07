@@ -330,6 +330,36 @@ func TestBack(t *testing.T) {
 	}
 }
 
+func TestBackNotifiesUnlessClosedByBack(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, slug string
+		closedBy           string
+		want               bool
+	}{
+		{name: "заказчик сам закрыл", status: "готово", closedBy: "c-master", want: false},
+		{name: "закрыла другая сессия", status: "готово", closedBy: "other-session", want: true},
+		// checker в tk ls — автор последнего «готово», для «отклонён» он устаревший или пустой
+		{name: "отклонён — письмо как раньше", status: "отклонён", closedBy: "c-master", want: true},
+		// q-тикет несёт ответ пользователя заказчику
+		{name: "q-тикет — письмо с ответом", status: "готово", slug: "q-answer", closedBy: "c-master", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(ModeOn)
+			w.live["c-master"], w.free["c-master"] = true, true
+			s := seeded(w)
+			tk := tick("MED", tc.status)
+			if tc.slug != "" {
+				tk.Slug = tc.slug
+			}
+			tk.Back, tk.ClosedBy = "c-master", tc.closedBy
+			ns := step(s, []Ticket{tk}, w)
+			if got := has(ns, KindBack, "c-master"); got != tc.want {
+				t.Fatalf("письмо заказчику: got=%v want=%v notices=%+v", got, tc.want, ns)
+			}
+		})
+	}
+}
+
 func TestBackExpires(t *testing.T) {
 	w := newWorld(ModeOn)
 	s := seeded(w)

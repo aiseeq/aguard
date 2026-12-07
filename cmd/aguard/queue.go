@@ -27,16 +27,18 @@ import (
 )
 
 type queueTicketJSON struct {
-	Repo     string `json:"repo"`
-	Prio     string `json:"prio"`
-	Back     string `json:"back"`
-	Status   string `json:"status"`
-	Path     string `json:"path"`
-	Slug     string `json:"slug"`
-	Title    string `json:"title"`
-	Executor string `json:"executor"`
-	Check    string `json:"check"` // tk done --check: у q-тикета — ответ пользователя для письма заказчику
-	Journal  bool   `json:"journal"`
+	Repo           string `json:"repo"`
+	Prio           string `json:"prio"`
+	Back           string `json:"back"`
+	Status         string `json:"status"`
+	Path           string `json:"path"`
+	Slug           string `json:"slug"`
+	Title          string `json:"title"`
+	Executor       string `json:"executor"`
+	Checker        string `json:"checker"`
+	CheckerSession string `json:"checker_session"`
+	Check          string `json:"check"` // tk done --check: у q-тикета — ответ пользователя для письма заказчику
+	Journal        bool   `json:"journal"`
 	// Actors — время последней записи журнала по авторам, «2006-01-02 15:04» местного (akit tk v1.47.0).
 	Actors map[string]string `json:"actors"`
 	// BlockedBy — тикеты, поставленные перед этим (tk set --blocks): slug той же папки или git|work/<проект>/<slug>.
@@ -944,7 +946,11 @@ func (a *app) queueTicketFromJSON(c *config.Config, root string, rootMode bool, 
 		ticketPath = filepath.Join("docs", "tasks", filepath.Base(filepath.FromSlash(r.Path)))
 	}
 	actorNotes := a.queueActorNotes(r)
-	return queue.Ticket{Key: key, Project: filepath.Base(project), Dir: project, Path: ticketPath, Slug: r.Slug, Title: r.Title, Prio: r.Prio, Status: r.Status, Back: r.Back, Master: master, Admin: admin, Created: created, Executor: r.Executor, Check: r.Check, Journal: r.Journal,
+	closedBy := r.CheckerSession
+	if closedBy == "" {
+		closedBy = r.Checker
+	}
+	return queue.Ticket{Key: key, Project: filepath.Base(project), Dir: project, Path: ticketPath, Slug: r.Slug, Title: r.Title, Prio: r.Prio, Status: r.Status, Back: r.Back, Master: master, Admin: admin, Created: created, Executor: r.Executor, ClosedBy: closedBy, Check: r.Check, Journal: r.Journal,
 		MasterNote: actorNotes[master], ActorNotes: actorNotes, BlockedBy: r.BlockedBy, Overdue: r.Overdue, WaitDue: r.Due != ""}, true
 }
 
