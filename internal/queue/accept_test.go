@@ -334,12 +334,15 @@ func TestBackNotifiesUnlessClosedByBack(t *testing.T) {
 	for _, tc := range []struct {
 		name, status, slug string
 		closedBy           string
+		cancelAuthor       string
+		cancelJournalRead  bool
 		want               bool
 	}{
 		{name: "заказчик сам закрыл", status: "готово", closedBy: "c-master", want: false},
 		{name: "закрыла другая сессия", status: "готово", closedBy: "other-session", want: true},
-		// checker в tk ls — автор последнего «готово», для «отклонён» он устаревший или пустой
-		{name: "отклонён — письмо как раньше", status: "отклонён", closedBy: "c-master", want: true},
+		{name: "отклонил сам заказчик", status: "отклонён", cancelAuthor: "session c-master", cancelJournalRead: true, want: false},
+		{name: "отклонил другой автор", status: "отклонён", cancelAuthor: "other-author", cancelJournalRead: true, want: true},
+		{name: "автор отклонения неизвестен", status: "отклонён", want: true},
 		// q-тикет несёт ответ пользователя заказчику
 		{name: "q-тикет — письмо с ответом", status: "готово", slug: "q-answer", closedBy: "c-master", want: true},
 	} {
@@ -352,6 +355,7 @@ func TestBackNotifiesUnlessClosedByBack(t *testing.T) {
 				tk.Slug = tc.slug
 			}
 			tk.Back, tk.ClosedBy = "c-master", tc.closedBy
+			tk.CancelAuthor, tk.CancelJournalRead = tc.cancelAuthor, tc.cancelJournalRead
 			ns := step(s, []Ticket{tk}, w)
 			if got := has(ns, KindBack, "c-master"); got != tc.want {
 				t.Fatalf("письмо заказчику: got=%v want=%v notices=%+v", got, tc.want, ns)

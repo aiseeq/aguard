@@ -485,6 +485,24 @@ func TestNeedsCancelJournalRequiresWorkingAndUnsentState(t *testing.T) {
 	}
 }
 
+func TestNeedsCancelJournalForPendingBackNotice(t *testing.T) {
+	s := seeded(newWorld(ModeOn))
+	tk := Ticket{Key: "p/x", Status: "отклонён", Back: "back", Slug: "x"}
+	s.Tickets[tk.Key] = &ticketState{}
+	if !s.NeedsCancelJournal(tk) {
+		t.Fatal("автора нужно прочитать для ожидающего письма заказчику")
+	}
+	tk.Slug = "q-x"
+	if s.NeedsCancelJournal(tk) {
+		t.Fatal("журнал отклонения q-тикета для письма заказчику читать не нужно")
+	}
+	tk.Slug = "x"
+	s.Tickets[tk.Key].BackSent = true
+	if s.NeedsCancelJournal(tk) {
+		t.Fatal("после письма заказчику журнал повторно читать не нужно")
+	}
+}
+
 func TestDeliveredWakeCancellationLifecycle(t *testing.T) {
 	w := newWorld(ModeOn)
 	w.live["m-master"], w.free["m-master"] = true, true

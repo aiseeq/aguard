@@ -304,6 +304,9 @@ func (a *app) queueNotices(ctx context.Context, c *config.Config, judge *restart
 	view := queueView(ctx, c, alive, judge, now, a, frozen, frozenErr)
 	a.queueBootGrace(&view, c.Queue.BootGrace.D())
 	notices := before.Step(tickets, view)
+	// A first-seen rejected ticket has no state when its journal is read above. Cache the result after Step creates it,
+	// so later passes can recover CancelAuthor without reading the journal again.
+	rememberQueueCancelJournals(&before, tickets)
 	if dry {
 		for _, n := range notices {
 			fmt.Fprintf(a.out, "%s %s %s: %s\n", n.Kind, n.To, n.Key, n.Line)
@@ -324,6 +327,14 @@ func (a *app) queueNotices(ctx context.Context, c *config.Config, judge *restart
 		a.queueUnsaved = nil
 	}
 	return nil
+}
+
+func rememberQueueCancelJournals(state *queue.State, tickets []queue.Ticket) {
+	for i := range tickets {
+		if tickets[i].Status == "отклонён" && tickets[i].CancelJournalRead {
+			state.RememberCancelJournal(tickets[i].Key, tickets[i].CancelAuthor, tickets[i].CancelReason)
+		}
+	}
 }
 
 func queueNoticeTickets(cached, external []queue.Ticket) []queue.Ticket {

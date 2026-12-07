@@ -742,6 +742,9 @@ func (s *State) NeedsCancelJournal(t Ticket) bool {
 	if t.Status != "отклонён" {
 		return false
 	}
+	if t.Back != "" && !queuegate.Question(t.Slug) && (st == nil || !st.BackSent && !st.BackLost && !st.CancelJournalRead) {
+		return true
+	}
 	if st != nil && st.Working && st.Executor != "" {
 		return !st.CancelSent && !st.CancelLost && !st.CancelJournalRead
 	}
@@ -752,7 +755,7 @@ func (s *State) NeedsCancelJournal(t Ticket) bool {
 // CancelJournal returns the author and reason cached for a rejected ticket.
 func (s *State) CancelJournal(key string) (string, string, bool) {
 	st := s.Tickets[key]
-	if st != nil && st.Working && st.CancelJournalRead {
+	if st != nil && st.CancelJournalRead {
 		return st.CancelAuthor, st.CancelReason, true
 	}
 	if d, ok := s.Delivered[key]; ok && d.CancelJournalRead {
@@ -1100,9 +1103,10 @@ func (s *State) backNotices(t Ticket, st *ticketState, v View) []Notice {
 	if t.Back == "" || st.BackSent || st.BackLost {
 		return nil
 	}
-	// закрыл сам заказчик — письмо ему ничего не скажет (back-notice-self-close). checker в tk ls — автор последней
-	// записи «готово», поэтому только для «готово»; q-тикет — всегда письмо: в нём ответ пользователя (questionAnswer).
-	if t.Status == "готово" && !queuegate.Question(t.Slug) && sameActor(t.ClosedBy, t.Back) {
+	// Закрыл или отклонил сам заказчик — письмо ему ничего не скажет. Для «отклонён» автор известен только
+	// после чтения журнала; если он неизвестен, письмо остаётся. q-тикет — всегда письмо: в нём ответ пользователя.
+	if !queuegate.Question(t.Slug) && ((t.Status == "готово" && sameActor(t.ClosedBy, t.Back)) ||
+		(t.Status == "отклонён" && t.CancelJournalRead && sameActor(t.CancelAuthor, t.Back))) {
 		st.BackSent = true
 		return nil
 	}

@@ -633,6 +633,70 @@ func TestQueueCancelJournalReadsOnlyTrackedPendingRejections(t *testing.T) {
 	}
 }
 
+func TestQueueFirstSeenRejectedByBackReadsJournalBeforeStep(t *testing.T) {
+	b := newQueueBench(t, "[]", "[]")
+	ticket := queue.Ticket{Key: "p/20261207-1200-reject", Project: "p", Slug: "reject", Title: "title", Prio: "MED",
+		Status: "отклонён", Back: "back", Dir: b.dir, Path: "tasks/reject.md"}
+	writeCancelAuthorJournal(t, ticket, "session back")
+
+	state := queue.State{Seeded: true}
+	tickets := []queue.Ticket{ticket}
+	b.a.queueCancelJournals(&state, tickets)
+	if !tickets[0].CancelJournalRead || tickets[0].CancelAuthor != "session back" {
+		t.Fatalf("первый проход не прочитал автора до Step: %+v", tickets[0])
+	}
+	notices := state.Step(tickets, queue.View{Now: time.Now(), Alive: func(string) bool { return true }, Free: func(string) bool { return true }})
+	if len(notices) != 0 || !state.Tickets[ticket.Key].BackSent {
+		t.Fatalf("первое отклонение заказчиком должно подавить письмо: notices=%+v state=%+v", notices, state.Tickets[ticket.Key])
+	}
+}
+
+func TestQueueCancelJournalAuthorSurvivesUntilBackDecision(t *testing.T) {
+	b := newQueueBench(t, "[]", "[]")
+	ticket := queue.Ticket{Key: "p/20261207-1201-reject", Project: "p", Slug: "reject", Title: "title", Prio: "MED",
+		Status: "отклонён", Back: "back-old", Dir: b.dir, Path: "tasks/reject.md"}
+	writeCancelAuthorJournal(t, ticket, "session back-new")
+
+	state := queue.State{Seeded: true}
+	tickets := []queue.Ticket{ticket}
+	b.a.queueCancelJournals(&state, tickets)
+	first := state.Step(tickets, queue.View{Now: time.Now(), Alive: func(string) bool { return false }, Free: func(string) bool { return true }})
+	if len(first) != 0 {
+		t.Fatalf("письмо ждёт доступного заказчика: %+v", first)
+	}
+	rememberQueueCancelJournals(&state, tickets)
+	if author, _, ok := state.CancelJournal(ticket.Key); !ok || author != "session back-new" {
+		t.Fatalf("автор не сохранён после создания состояния: %q %v", author, ok)
+	}
+	if err := os.Remove(filepath.Join(ticket.Dir, filepath.FromSlash(ticket.Path))); err != nil {
+		t.Fatal(err)
+	}
+
+	second := ticket
+	second.Back, second.CancelAuthor, second.CancelReason, second.CancelJournalRead = "back-new", "", "", false
+	pass2 := []queue.Ticket{second}
+	b.a.queueCancelJournals(&state, pass2)
+	if !pass2[0].CancelJournalRead || pass2[0].CancelAuthor != "session back-new" {
+		t.Fatalf("автор не восстановлен из кеша во втором проходе: %+v", pass2[0])
+	}
+	notices := state.Step(pass2, queue.View{Now: time.Now().Add(time.Minute), Alive: func(string) bool { return true }, Free: func(string) bool { return true }})
+	if len(notices) != 0 || !state.Tickets[ticket.Key].BackSent {
+		t.Fatalf("новый Back совпал с автором отклонения: notices=%+v state=%+v", notices, state.Tickets[ticket.Key])
+	}
+}
+
+func writeCancelAuthorJournal(t *testing.T, ticket queue.Ticket, author string) {
+	t.Helper()
+	path := filepath.Join(ticket.Dir, filepath.FromSlash(ticket.Path))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf("## Журнал\n- 2026-12-07 12:00 отклонён — %s — причина\n", author)
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestQueueCancelJournalResultIsCachedAndErrorsClearPartialFields(t *testing.T) {
 	b := newQueueBench(t, "[]", "[]")
 	state := queue.State{Seeded: true}
