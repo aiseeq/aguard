@@ -20,7 +20,8 @@ func TestSaveWalkMatchesMarshal(t *testing.T) {
 			"/tmp/<&>":      {{At: at, Bytes: 1}},
 		},
 		LastWalk: at, LastWalkFree: 123, LastWindow: "2026-11-28",
-		Traces: map[string]Trace{"/var/tmp/x": {Path: "/var/tmp/x", Class: "dir", Kind: "k", Owner: "o", Why: "w"}},
+		Traces:      map[string]Trace{"/var/tmp/x": {Path: "/var/tmp/x", Class: "dir", Kind: "k", Owner: "o", Why: "w"}},
+		TraceLogged: map[string]time.Time{"/var/tmp/x": at},
 	}
 	cases := map[string]State{
 		"полное":         full,
@@ -39,12 +40,13 @@ func TestSaveWalkMatchesMarshal(t *testing.T) {
 			t.Fatal(err)
 		}
 		want, err := json.Marshal(struct {
-			Sizes        map[string][]Point `json:"sizes"`
-			LastWalk     time.Time          `json:"last_walk"`
-			LastWalkFree int64              `json:"last_walk_free"`
-			LastWindow   string             `json:"last_window,omitempty"`
-			Traces       map[string]Trace   `json:"traces,omitempty"`
-		}{s.Sizes, s.LastWalk, s.LastWalkFree, s.LastWindow, s.Traces})
+			Sizes        map[string][]Point   `json:"sizes"`
+			LastWalk     time.Time            `json:"last_walk"`
+			LastWalkFree int64                `json:"last_walk_free"`
+			LastWindow   string               `json:"last_window,omitempty"`
+			Traces       map[string]Trace     `json:"traces,omitempty"`
+			TraceLogged  map[string]time.Time `json:"trace_logged,omitempty"`
+		}{s.Sizes, s.LastWalk, s.LastWalkFree, s.LastWindow, s.Traces, s.TraceLogged})
 		if err != nil {
 			t.Fatal(err)
 		}

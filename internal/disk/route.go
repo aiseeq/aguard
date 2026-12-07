@@ -240,6 +240,13 @@ func LoadTickets(path string) (*TicketState, error) {
 		newKey := ticketKey(TicketTrace, owner)
 		t.Pending[newKey] = append(t.Pending[newKey], recs...)
 		delete(t.Pending, key)
+	}
+	for _, key := range slices.Sorted(maps.Keys(t.Next)) {
+		class, owner, _ := strings.Cut(key, " ")
+		if class != TicketTraceAlert {
+			continue
+		}
+		newKey := ticketKey(TicketTrace, owner)
 		if next := t.Next[key]; next.After(t.Next[newKey]) {
 			t.Next[newKey] = next
 		}

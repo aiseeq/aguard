@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -231,6 +232,25 @@ func TestTicketBatchOncePerDay(t *testing.T) {
 }
 
 // tk упал — находки ждут, повтор через час; класс тикета следа — от trace_min.
+func TestLoadTicketsMigratesAlertNextWithoutPending(t *testing.T) {
+	path := t.TempDir() + "/tickets.json"
+	oldNext := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	data := fmt.Sprintf(`{"next":{"disk-trace-alert owner":%q}}`, oldNext.Format(time.RFC3339Nano))
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ts, err := LoadTickets(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ts.Next[ticketKey(TicketTrace, "owner")]; !got.Equal(oldNext) {
+		t.Fatalf("пауза старого alert не перенесена без очереди: got %v, want %v", got, oldNext)
+	}
+	if _, ok := ts.Next[ticketKey(TicketTraceAlert, "owner")]; ok {
+		t.Fatal("старый ключ disk-trace-alert остался")
+	}
+}
+
 func TestTicketRetryAndTraceMin(t *testing.T) {
 	c := routeConfig()
 	ts, err := LoadTickets(t.TempDir() + "/нет.json")

@@ -49,7 +49,8 @@ type Trace struct {
 	Path     string `json:"path"`
 	Class    string `json:"class"` // scratchpad, worktree или dir класса каталога
 	Kind     string `json:"kind"`
-	Producer string `json:"producer,omitempty"` // сессия, ветка или боец
+	Producer string `json:"producer,omitempty"` // сессия или боец, определённые слежением
+	Branch   string `json:"branch,omitempty"`   // ветка из вердикта graft worktree clean
 	Word     string `json:"word,omitempty"`     // вердикт graft worktree clean
 	Command  string `json:"command,omitempty"`  // команда создателя по слежению
 	Note     string `json:"note,omitempty"`     // подробность: вердикт graft и т. п.
@@ -164,7 +165,7 @@ func (c *Config) scratchTrace(t *Trace, now time.Time, f *Facts) bool {
 }
 
 func (c *Config) worktreeTrace(t *Trace, now time.Time, v Verdict) bool {
-	t.Class, t.Cleanup, t.Word, t.Note = ClassWorktree, worktreeClean, v.Word, v.Word+": "+v.Reason
+	t.Class, t.Cleanup, t.Word, t.Note, t.Branch = ClassWorktree, worktreeClean, v.Word, v.Word+": "+v.Reason, v.Branch
 	if t.Producer == "" {
 		t.Producer = v.Branch
 	}

@@ -74,6 +74,27 @@ func TestFindTraces(t *testing.T) {
 	}
 }
 
+func TestWorktreeBranchSurvivesTrackedProducerInTicketText(t *testing.T) {
+	c := traceConfig(t, "/home/u")
+	path := "/home/u/.cache/worktrees/repo/topic"
+	now := time.Now()
+	traces := c.FindTraces(now, []string{path}, map[string]Usage{path: {Bytes: 1 << 20}},
+		&Facts{Created: map[string]Creator{path: {Session: "creator-master"}},
+			Verdicts: map[string]Verdict{path: {Branch: "topic/important", Word: "check", Reason: "conflict"}}},
+		func(string) (string, string) { return "owner", "names" })
+	if len(traces) != 1 {
+		t.Fatalf("следы: %+v", traces)
+	}
+	trace := traces[0]
+	if trace.Producer != "creator-master" {
+		t.Fatalf("снимок создателя должен остаться Producer: %+v", trace)
+	}
+	r := Record{Kind: KindTrace, Path: path, Trace: &trace}
+	if text := r.What("/home/u"); !strings.Contains(text, "topic/important") {
+		t.Fatalf("ветка из вердикта потерялась в тексте тикета: %s", text)
+	}
+}
+
 func TestFindings(t *testing.T) {
 	c := traceConfig(t, "/home/u")
 	now := time.Date(2026, 10, 26, 12, 0, 0, 0, time.UTC)

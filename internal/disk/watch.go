@@ -55,13 +55,14 @@ type Record struct {
 	// Delta — рост: за сутки (grew), с прошлого обхода (fast); у fast без записи — убыль свободного места.
 	Delta int64 `json:"delta,omitempty"`
 	// Since — от какого замера рост (grew, fast) или последнее изменение (stale).
-	Since time.Time `json:"since"`
-	Owner string    `json:"owner"`
-	Why   string    `json:"why"` // откуда хозяин: config, session, project, worktree, names, admin, lead
-	Free  int64     `json:"free"`
-	Admin string    `json:"admin,omitempty"` // через кого сигнал хозяину: админ его пространства, иначе лид
-	Trace *Trace    `json:"trace,omitempty"` // trace, trace_gone
-	Text  string    `json:"text,omitempty"`  // finding: находка словами
+	Since   time.Time `json:"since"`
+	Owner   string    `json:"owner"`
+	Why     string    `json:"why"` // откуда хозяин: config, session, project, worktree, names, admin, lead
+	Free    int64     `json:"free"`
+	Admin   string    `json:"admin,omitempty"`    // через кого сигнал хозяину: админ его пространства, иначе лид
+	Trace   *Trace    `json:"trace,omitempty"`    // trace, trace_gone
+	SkipLog bool      `json:"skip_log,omitempty"` // повтор тикетного trace не попадает в журнал до суток
+	Text    string    `json:"text,omitempty"`     // finding: находка словами
 }
 
 // Point — замер.
@@ -78,8 +79,9 @@ type State struct {
 	LastWalk     time.Time            `json:"last_walk"`
 	LastWalkFree int64                `json:"last_walk_free"`
 	LastWindow   string               `json:"last_window,omitempty"`
-	Told         map[string]time.Time `json:"told"`             // вид и путь -> когда записан
-	Traces       map[string]Trace     `json:"traces,omitempty"` // учтённые следы, путь -> последний замер
+	Told         map[string]time.Time `json:"told"`                   // вид и путь -> когда записан
+	Traces       map[string]Trace     `json:"traces,omitempty"`       // учтённые следы, путь -> последний замер
+	TraceLogged  map[string]time.Time `json:"trace_logged,omitempty"` // последняя строка тикетного следа в режиме log
 	// Letters — письма о быстрой убыли: хозяин и запись -> последнее письмо (route.go); моложе fast_every.
 	Letters map[string]FastTold `json:"letters,omitempty"`
 }
@@ -277,6 +279,7 @@ func Load(path string) (*State, error) {
 		return nil, fmt.Errorf("состояние disk: %w", err)
 	}
 	if err == nil {
+		// В старом state.json нет отметки trace_logged: первый обход может повторить строку; tickets.json отсекает уже отправленные следы.
 		if err := json.Unmarshal(b, s); err != nil {
 			return nil, fmt.Errorf("состояние disk %s: %w", path, err)
 		}
@@ -325,7 +328,8 @@ func loadFrequent(path string) (roundState, bool, error) {
 
 // SaveWalk пишет только данные обхода атомарно, потоком: Sizes — по записи, Traces — по следу. Состояние обхода —
 // десятки МБ JSON (35 МБ 28.11), и json.Marshal целиком держал буфер 64–82 МБ — максимум памяти демона в 14:41
-// (rss-growth-1118). Байты те же, что у json.Marshal полей sizes, last_walk, last_walk_free, last_window, traces.
+// (rss-growth-1118). Байты те же, что у json.Marshal полей sizes, last_walk, last_walk_free, last_window, traces,
+// trace_logged.
 func (s *State) SaveWalk(path string) error {
 	head, err := json.Marshal(struct {
 		LastWalk     time.Time `json:"last_walk"`
@@ -346,6 +350,12 @@ func (s *State) SaveWalk(path string) error {
 			w.Raw([]byte(`,"traces":`))
 			if err := jsonstream.Map(w, s.Traces); err != nil {
 				return fmt.Errorf("traces: %w", err)
+			}
+		}
+		if len(s.TraceLogged) > 0 {
+			w.Raw([]byte(`,"trace_logged":`))
+			if err := jsonstream.Map(w, s.TraceLogged); err != nil {
+				return fmt.Errorf("trace_logged: %w", err)
 			}
 		}
 		w.Raw([]byte("}"))
@@ -643,6 +653,9 @@ func (s *State) AccountWithTickets(c *Config, now time.Time, traces []Trace, fre
 	if s.Traces == nil {
 		s.Traces = map[string]Trace{}
 	}
+	if s.TraceLogged == nil {
+		s.TraceLogged = map[string]time.Time{}
+	}
 	var out []Record
 	rec := func(r Record) Record {
 		r.At, r.Free, r.Admin = now, free, admin(r.Owner)
@@ -656,10 +669,19 @@ func (s *State) AccountWithTickets(c *Config, now time.Time, traces []Trace, fre
 		if !known {
 			out = append(out, rec(Record{Kind: KindTrace, Path: t.Path, Bytes: t.Bytes, EncodedBytes: t.EncodedBytes,
 				Since: t.Born, Owner: t.Owner, Why: t.Why, Trace: &t}))
+			if c.TraceMode == ModeLog && worktreeTicket(&t) && !sent[t.Path] {
+				s.TraceLogged[t.Path] = now
+			}
 		} else if worktreeTicket(&t) && !sent[t.Path] {
-			// Старые записи журнала и следы с иным вердиктом получают тикет при переходе в этот класс.
-			out = append(out, rec(Record{Kind: KindTrace, Path: t.Path, Bytes: t.Bytes, EncodedBytes: t.EncodedBytes,
-				Since: t.Born, Owner: t.Owner, Why: t.Why, Trace: &t}))
+			repeat := Record{Kind: KindTrace, Path: t.Path, Bytes: t.Bytes, EncodedBytes: t.EncodedBytes,
+				Since: t.Born, Owner: t.Owner, Why: t.Why, Trace: &t}
+			if c.TraceMode == ModeLog {
+				repeat.SkipLog = !traceLogDue(s.TraceLogged[t.Path], s.Traces[t.Path], t, now)
+				if !repeat.SkipLog {
+					s.TraceLogged[t.Path] = now
+				}
+			}
+			out = append(out, rec(repeat))
 		}
 		s.Traces[t.Path] = t
 	}
@@ -669,6 +691,7 @@ func (s *State) AccountWithTickets(c *Config, now time.Time, traces []Trace, fre
 		}
 		t := s.Traces[path]
 		delete(s.Traces, path)
+		delete(s.TraceLogged, path)
 		if !exists(path) { // путь на месте, но уже не след (сессия ожила, ветка в работе) — не уборка
 			out = append(out, rec(Record{Kind: KindTraceGone, Path: path, Bytes: t.Bytes, EncodedBytes: t.EncodedBytes,
 				Since: t.Born, Owner: t.Owner, Why: t.Why, Trace: &t}))
@@ -686,6 +709,18 @@ func (s *State) AccountWithTickets(c *Config, now time.Time, traces []Trace, fre
 			Owner: g.Owner, Why: g.Why, Text: g.Text(home)}))
 	}
 	return out
+}
+
+// traceLogDue — повторный след попадает в log при смене основания или раз в сутки.
+func traceLogDue(last time.Time, previous, current Trace, now time.Time) bool {
+	return traceReasonChanged(previous, current) || last.IsZero() || now.Sub(last) >= repeatDaily
+}
+
+// traceReasonChanged — смена сути ticketable следа: размер и время замера не создают новую строку журнала.
+func traceReasonChanged(previous, current Trace) bool {
+	return !previous.Born.Equal(current.Born) || previous.Class != current.Class || previous.Kind != current.Kind || previous.Producer != current.Producer ||
+		previous.Branch != current.Branch || previous.Word != current.Word || previous.Note != current.Note ||
+		previous.Owner != current.Owner
 }
 
 // baseline — самый ранний прошлый замер за последние сутки, а если за сутки их нет — последний: от него считается рост.

@@ -216,14 +216,14 @@ func (a *app) diskRound(ctx context.Context, cfg *config.Config) error {
 		traceRecs, walk = a.diskTraces(ctx, cfg, st, owners, now, free, usage, err == nil)
 		recs = append(recs, traceRecs...)
 	}
-	for i := range recs {
-		a.log.Info("aguard disk: " + recs[i].Line(a.home))
-	}
+	journal := a.diskLogRecords(recs)
 	if err := a.diskRoute(ctx, &cfg.Disk, st, recs, now, walk); err != nil {
 		a.warn("disk", "маршрут находок", "err", err)
 	}
 	store := disk.NewStore(a.dir("disk"))
-	if err := store.Append(recs); err != nil {
+	// Принятый риск: журнал пишется до state.json, поэтому сбой сохранения state может повторить строку trace.
+	// Обратный порядок теряет её при сбое между state.json и журналом; атомарной общей записи этих файлов нет.
+	if err := store.Append(journal); err != nil {
 		return err
 	}
 	if usage != nil {
@@ -236,6 +236,19 @@ func (a *app) diskRound(ctx context.Context, cfg *config.Config) error {
 		return err
 	}
 	return store.Rotate(now, cfg.Disk.Keep.D())
+}
+
+// diskLogRecords writes user visible lines and returns records for the journal.
+func (a *app) diskLogRecords(recs []disk.Record) []disk.Record {
+	journal := make([]disk.Record, 0, len(recs))
+	for i := range recs {
+		if recs[i].SkipLog {
+			continue
+		}
+		a.log.Info("aguard disk: " + recs[i].Line(a.home))
+		journal = append(journal, recs[i])
+	}
+	return journal
 }
 
 func (a *app) measureDiskEntries(ctx context.Context, cfg *config.Config, entries []string, reason disk.WalkReason, started time.Time, yielder *yield.Yielder) (map[string]disk.Usage, error) {

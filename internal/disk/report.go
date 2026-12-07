@@ -68,6 +68,9 @@ func traceLine(r *Record, path string) string {
 	if t.Producer != "" {
 		fmt.Fprintf(&b, ", оставил %s", t.Producer)
 	}
+	if t.Branch != "" && t.Branch != t.Producer {
+		fmt.Fprintf(&b, ", ветка %s", t.Branch)
+	}
 	if t.Command != "" {
 		fmt.Fprintf(&b, " (%s)", t.Command)
 	}
