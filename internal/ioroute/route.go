@@ -20,8 +20,12 @@ type Config struct {
 	MachineN      int           // столько случаев за SeriesWindow от MachineOwners разных хозяев — общий вред, письмо лиду
 	MachineOwners int
 	CrossWindow   time.Duration // класс у двух разных хозяев за столько — письмо лиду, раз за CrossWindow на класс
+	Wrappers      []string      // процессы-обёртки из [io] wrappers
 	Lead          string
 }
+
+// IsWrapper reports whether a normalized process name is configured as a wrapper.
+func IsWrapper(name string, wrappers []string) bool { return slices.Contains(wrappers, name) }
 
 // Case — случай для маршрута. Owner — сессия-хозяин cgroup, TicketOwner — хозяин тикета (пусто — Owner).
 // Class — что фризило (служба, главный процесс), общий для разных хозяев; Generic — класс без имени процесса (session, worker): в сверку
@@ -228,7 +232,7 @@ func (r *Router) machineCheck(now time.Time) []Action {
 // crossCheck — один класс у разных хозяев за CrossWindow: общая причина, лиду раз за окно на класс.
 func (r *Router) crossCheck(c Case, now time.Time) []Action {
 	owner := c.ticketOwner()
-	if owner == "" || c.Generic || c.Class == "" || r.cfg.CrossWindow <= 0 {
+	if owner == "" || c.Generic || c.Class == "" || IsWrapper(c.Class, r.cfg.Wrappers) || r.cfg.CrossWindow <= 0 {
 		return nil
 	}
 	m := r.cross[c.Class]

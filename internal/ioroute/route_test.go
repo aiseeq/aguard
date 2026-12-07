@@ -145,6 +145,39 @@ func TestTicketOwnerRoutesTicketsAndCrossCheck(t *testing.T) {
 	}
 }
 
+func TestCrossCheckSkipsConfiguredWrappers(t *testing.T) {
+	cfg := testConfig()
+	cfg.Wrappers = []string{"bash"}
+	for _, tc := range []struct {
+		class     string
+		wantCross bool
+	}{
+		{class: "bash", wantCross: false},
+		{class: "go", wantCross: true},
+	} {
+		t.Run(tc.class, func(t *testing.T) {
+			r := New(cfg)
+			first := at(0, 3, "host-a", tc.class)
+			acts := r.Route(first, alive("host-a", "host-b", "lead"))
+			if len(tickets(acts)) != 1 || len(letters(acts)) != 0 {
+				t.Fatalf("первый случай изменил тикет хозяину или отправил письмо: %+v", acts)
+			}
+			second := at(60, 3, "host-b", tc.class)
+			acts = r.Route(second, alive("host-a", "host-b", "lead"))
+			if len(tickets(acts)) != 1 {
+				t.Errorf("тикет хозяину пропал: %+v", acts)
+			}
+			gotCross := false
+			for _, act := range letters(acts) {
+				gotCross = gotCross || act.To == "lead" && act.Why == WhyCross
+			}
+			if gotCross != tc.wantCross {
+				t.Errorf("cross письмо лиду = %v, want %v; actions: %+v", gotCross, tc.wantCross, acts)
+			}
+		})
+	}
+}
+
 func TestTicketOwnerWithoutCgroupOwnerGetsTicket(t *testing.T) {
 	c := at(0, 3, "", "tl")
 	c.TicketOwner = "akit-master"

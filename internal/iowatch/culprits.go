@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/aiseeq/aguard/internal/ioroute"
 	"github.com/aiseeq/akit/proc"
 )
 
@@ -209,7 +210,7 @@ func (c *Culprits) MainProc(main string) string {
 // версию вместо имени comm.
 func (c *Culprits) LeafProc(main string, wrappers []string) string {
 	root := c.MainProc(main)
-	if root == "" || !isWrapper(ProcBase(root), wrappers) {
+	if root == "" || !ioroute.IsWrapper(ProcBase(root), wrappers) {
 		return ""
 	}
 	type candidate struct {
@@ -220,7 +221,7 @@ func (c *Culprits) LeafProc(main string, wrappers []string) string {
 	byBase := map[string]candidate{}
 	for _, name := range slices.Sorted(maps.Keys(c.procIO)) {
 		value := c.procIO[name]
-		if c.procCgroup[name] != main || value <= 0 || isWrapper(ProcBase(name), wrappers) {
+		if c.procCgroup[name] != main || value <= 0 || ioroute.IsWrapper(ProcBase(name), wrappers) {
 			continue
 		}
 		base := ProcBase(name)
@@ -245,10 +246,6 @@ func (c *Culprits) LeafProc(main string, wrappers []string) string {
 		return ""
 	}
 	return selected.largest
-}
-
-func isWrapper(name string, wrappers []string) bool {
-	return slices.Contains(wrappers, name)
 }
 
 // ForeignOver — cgroup чужого uid (не Readable, не главная) с наибольшим I/O по io.stat (запись и чтение), если

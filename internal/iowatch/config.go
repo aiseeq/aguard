@@ -66,7 +66,7 @@ type Config struct {
 // Route — пороги маршрута случаев.
 func (c *Config) Route() ioroute.Config {
 	return ioroute.Config{UrgentMin: c.UrgentMin.D(), SeriesN: c.SeriesN, SeriesWindow: c.SeriesWindow.D(), Repeat: c.AlertEvery.D(),
-		MachineN: c.MachineN, MachineOwners: c.MachineOwners, CrossWindow: c.CrossWindow.D(), Lead: c.Lead}
+		MachineN: c.MachineN, MachineOwners: c.MachineOwners, CrossWindow: c.CrossWindow.D(), Wrappers: c.Wrappers, Lead: c.Lead}
 }
 
 func Default() Config {
