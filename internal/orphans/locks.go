@@ -422,7 +422,7 @@ func (s *LockSnapshot) MarkUnknown() { s.known = false }
 
 // Apply tracks continuous lock waits separately from progress windows. A tree
 // becomes Busy for a lock only after the full configured interval has elapsed.
-func (s LockSnapshot) Apply(trees []Tree, st *State, measures map[string]Measurement, now time.Time, awake, minDead time.Duration) {
+func (s LockSnapshot) Apply(trees []Tree, st *State, measures map[string]Measurement, now time.Time, awake, minDead time.Duration, bootID string) {
 	if st.Windows == nil {
 		st.Windows = make(map[string]WindowBase)
 	}
@@ -436,11 +436,11 @@ func (s LockSnapshot) Apply(trees []Tree, st *State, measures map[string]Measure
 		st.LockSince = make(map[string]time.Time)
 	}
 	for i := range trees {
-		s.applyTree(&trees[i], st, measures, now, awake, minDead)
+		s.applyTree(&trees[i], st, measures, now, awake, minDead, bootID)
 	}
 }
 
-func (s LockSnapshot) applyTree(t *Tree, st *State, measures map[string]Measurement, now time.Time, awake, minDead time.Duration) {
+func (s LockSnapshot) applyTree(t *Tree, st *State, measures map[string]Measurement, now time.Time, awake, minDead time.Duration, bootID string) {
 	key := t.RootKey()
 	if t.Verdict == Skip {
 		delete(st.LockSince, key)
@@ -450,7 +450,7 @@ func (s LockSnapshot) applyTree(t *Tree, st *State, measures map[string]Measurem
 	graftUnknown := s.treeGraftWaitUnknown(*t)
 	unknown := !s.known || graftUnknown
 	if s.known && !waiting && !unknown {
-		resetAfterLockWait(t, st, key, measures[key], now, awake)
+		resetAfterLockWait(t, st, key, measures[key], now, awake, bootID)
 		return
 	}
 	since, exists := st.LockSince[key]
@@ -468,18 +468,18 @@ func (s LockSnapshot) applyTree(t *Tree, st *State, measures map[string]Measurem
 		if st.Windows == nil {
 			st.Windows = make(map[string]WindowBase)
 		}
-		st.Windows[key] = windowBase(now, awake, measures[key])
+		st.Windows[key] = windowBase(now, awake, measures[key], bootID)
 	}
 }
 
-func resetAfterLockWait(t *Tree, st *State, key string, measurement Measurement, now time.Time, awake time.Duration) {
+func resetAfterLockWait(t *Tree, st *State, key string, measurement Measurement, now time.Time, awake time.Duration, bootID string) {
 	_, hadLockWait := st.LockSince[key]
 	delete(st.LockSince, key)
 	if !hadLockWait {
 		return
 	}
 	t.Verdict, t.Reason = Wait, "окно прогресса начато после ожидания замка"
-	st.Windows[key] = windowBase(now, awake, measurement)
+	st.Windows[key] = windowBase(now, awake, measurement, bootID)
 	delete(st.LastWindow, key)
 	// Keep the last notice timestamp: the next closed progress window must
 	// not resend an earlier progress email inside its 24-hour interval.

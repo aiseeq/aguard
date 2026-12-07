@@ -95,6 +95,10 @@ func (a *app) orphansRound(ctx context.Context, cfg *orphans.Config, dry bool) e
 	if err != nil { // битое состояние — начать заново: сроки смерти отсчитаются с этого прохода, то есть позже, не раньше
 		a.warn("orphans", "состояние сброшено", "err", err)
 	}
+	bootID, bootIDErr := a.systemBootID()
+	if bootIDErr != nil {
+		a.warn("orphans", "не удалось прочитать boot_id", "err", bootIDErr)
+	}
 	trees := orphans.Plan(snap, cfg, st.Seen)
 	graftExecutable, graftErr := a.refreshGraftExecutable()
 	warnGraftExecutable(a, graftErr)
@@ -110,8 +114,8 @@ func (a *app) orphansRound(ctx context.Context, cfg *orphans.Config, dry bool) e
 	measures := orphanMeasurements(trees, snap, root, a.cgroupRoot(), now, a.orphansIO, func(err error) {
 		a.log.Warn("aguard orphans: замер прогресса неизвестен", "err", err)
 	})
-	orphans.ApplyProgress(trees, measures, st, now, awake, cfg.MinDead.D())
-	locks.Apply(trees, st, measures, now, awake, cfg.MinDead.D())
+	orphans.ApplyProgress(trees, measures, st, now, awake, cfg.MinDead.D(), bootID)
+	locks.Apply(trees, st, measures, now, awake, cfg.MinDead.D(), bootID)
 	info := a.describe(trees)
 	counts := map[orphans.Verdict]int{}
 	for i := range trees {

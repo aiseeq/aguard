@@ -14,6 +14,10 @@ import (
 	"github.com/aiseeq/akit/proc"
 )
 
+func applyOrphansProgress(trees []orphans.Tree, measures map[string]orphans.Measurement, st *orphans.State, now time.Time, awake, window time.Duration) {
+	orphans.ApplyProgress(trees, measures, st, now, awake, window, "test-boot")
+}
+
 func writeFakeProcFile(t *testing.T, path, value string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -86,11 +90,11 @@ func TestOrphanChildCPUProgressMakesTreeBusy(t *testing.T) {
 	write(0)
 	m := orphanMeasurements([]orphans.Tree{tree}, snap, root, cgroupRoot, now, nil, nil)
 	trees := []orphans.Tree{tree}
-	orphans.ApplyProgress(trees, m, st, now, time.Hour, time.Hour)
+	applyOrphansProgress(trees, m, st, now, time.Hour, time.Hour)
 	write(6000) // 60 секунд по 100 тиков в секунду
 	trees[0].Verdict = orphans.Reap
 	m = orphanMeasurements(trees, snap, root, cgroupRoot, now.Add(time.Hour), nil, nil)
-	orphans.ApplyProgress(trees, m, st, now.Add(time.Hour), 2*time.Hour, time.Hour)
+	applyOrphansProgress(trees, m, st, now.Add(time.Hour), 2*time.Hour, time.Hour)
 	if trees[0].Verdict != orphans.Busy || st.LastWindow[tree.RootKey()].CPU != 60 {
 		t.Fatalf("прирост CPU детей не учтён: verdict=%v, окно=%+v", trees[0].Verdict, st.LastWindow[tree.RootKey()])
 	}
@@ -114,12 +118,12 @@ func TestOrphanCstimeProgressAndAwakeWindow(t *testing.T) {
 	awake := 10 * time.Hour
 	write(0, 0, 0)
 	trees := []orphans.Tree{tree}
-	orphans.ApplyProgress(trees, measureAt(start), st, start, awake, time.Hour)
+	applyOrphansProgress(trees, measureAt(start), st, start, awake, time.Hour)
 
 	// Растёт только cstime: 60 секунд дочернего CPU за окно.
 	write(0, 6000, 0)
 	measure := measureAt(start.Add(time.Hour))
-	orphans.ApplyProgress(trees, measure, st, start.Add(time.Hour), awake+time.Hour, time.Hour)
+	applyOrphansProgress(trees, measure, st, start.Add(time.Hour), awake+time.Hour, time.Hour)
 	if trees[0].Verdict != orphans.Busy || st.LastWindow[tree.RootKey()].CPU != 60 {
 		t.Fatalf("рост cstime не учтён: verdict=%v, окно=%+v", trees[0].Verdict, st.LastWindow[tree.RootKey()])
 	}
@@ -128,16 +132,16 @@ func TestOrphanCstimeProgressAndAwakeWindow(t *testing.T) {
 	st = &orphans.State{}
 	trees[0].Verdict = orphans.Reap
 	write(0, 0, 0)
-	orphans.ApplyProgress(trees, measureAt(start), st, start, awake, time.Hour)
+	applyOrphansProgress(trees, measureAt(start), st, start, awake, time.Hour)
 	write(400, 0, 204800) // 4 секунды CPU и 200 КиБ IO за пять минут.
 	measure = measureAt(start.Add(time.Hour))
 	trees[0].Verdict = orphans.Reap
-	orphans.ApplyProgress(trees, measure, st, start.Add(time.Hour), awake+5*time.Minute, time.Hour)
+	applyOrphansProgress(trees, measure, st, start.Add(time.Hour), awake+5*time.Minute, time.Hour)
 	if trees[0].Verdict == orphans.Reap || st.Windows[tree.RootKey()].Awake != awake {
 		t.Fatalf("стенные часы преждевременно закрыли окно: verdict=%v, base=%+v", trees[0].Verdict, st.Windows[tree.RootKey()])
 	}
 	trees[0].Verdict = orphans.Reap
-	orphans.ApplyProgress(trees, measure, st, start.Add(2*time.Hour), awake+time.Hour, time.Hour)
+	applyOrphansProgress(trees, measure, st, start.Add(2*time.Hour), awake+time.Hour, time.Hour)
 	if trees[0].Verdict != orphans.Reap {
 		t.Fatalf("полный час бодрствования без дальнейшего прироста: %v (%s)", trees[0].Verdict, trees[0].Reason)
 	}
@@ -154,10 +158,10 @@ func TestOrphanAwakeClockResetWaits(t *testing.T) {
 	writeFakeProcFile(t, filepath.Join(procRoot, "323", "io"), "rchar: 0\nwchar: 0\n")
 	measure := orphanMeasurements([]orphans.Tree{tree}, snap, procRoot, cgroupRoot, start, nil, nil)
 	st := &orphans.State{Windows: map[string]orphans.WindowBase{
-		tree.RootKey(): {At: start.Add(-2 * time.Hour), Awake: 8 * time.Hour, Known: true, Counters: map[string]orphans.Counters{}},
+		tree.RootKey(): {At: start.Add(-2 * time.Hour), Awake: 8 * time.Hour, BootID: "test-boot", Known: true, Counters: map[string]orphans.Counters{}},
 	}}
 	trees := []orphans.Tree{tree}
-	orphans.ApplyProgress(trees, measure, st, start, 2*time.Hour, time.Hour)
+	applyOrphansProgress(trees, measure, st, start, 2*time.Hour, time.Hour)
 	if trees[0].Verdict != orphans.Wait || st.Windows[tree.RootKey()].Awake != 2*time.Hour {
 		t.Fatalf("после перезагрузки база не сброшена: verdict=%v, base=%+v", trees[0].Verdict, st.Windows[tree.RootKey()])
 	}
@@ -211,7 +215,7 @@ func TestContainerOrphanMissingCPUStatIsUnknownAndBusy(t *testing.T) {
 	first := orphanMeasurements([]orphans.Tree{tree}, snap, t.TempDir(), cgroupRoot, now, nil, nil)[tree.RootKey()]
 	st := &orphans.State{}
 	trees := []orphans.Tree{tree}
-	orphans.ApplyProgress(trees, map[string]orphans.Measurement{tree.RootKey(): first}, st, now, time.Hour, time.Hour)
+	applyOrphansProgress(trees, map[string]orphans.Measurement{tree.RootKey(): first}, st, now, time.Hour, time.Hour)
 	if err := os.Remove(filepath.Join(path, "cpu.stat")); err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +224,7 @@ func TestContainerOrphanMissingCPUStatIsUnknownAndBusy(t *testing.T) {
 		t.Fatal("отсутствующий cpu.stat должен давать неизвестный замер")
 	}
 	trees[0].Verdict = orphans.Reap
-	orphans.ApplyProgress(trees, map[string]orphans.Measurement{tree.RootKey(): current}, st, now.Add(time.Hour), 2*time.Hour, time.Hour)
+	applyOrphansProgress(trees, map[string]orphans.Measurement{tree.RootKey(): current}, st, now.Add(time.Hour), 2*time.Hour, time.Hour)
 	if trees[0].Verdict != orphans.Busy {
 		t.Fatalf("неизвестный замер контейнера: %v", trees[0].Verdict)
 	}
@@ -251,11 +255,11 @@ func TestContainerProgressVerdictsAndLinksPasta(t *testing.T) {
 			st := &orphans.State{}
 			trees := []orphans.Tree{container, pastaTree}
 			measure := orphanMeasurements(trees[:1], snap, procRoot, cgroupRoot, now, nil, nil)
-			orphans.ApplyProgress(trees[:1], measure, st, now, time.Hour, time.Hour)
+			applyOrphansProgress(trees[:1], measure, st, now, time.Hour, time.Hour)
 			writeFakeProcFile(t, filepath.Join(path, "cpu.stat"), fmt.Sprintf("usage_usec %d\n", tc.last))
 			measure = orphanMeasurements(trees[:1], snap, procRoot, cgroupRoot, now.Add(time.Hour), nil, nil)
 			trees[0].Verdict = orphans.Reap
-			orphans.ApplyProgress(trees, measure, st, now.Add(time.Hour), 2*time.Hour, time.Hour)
+			applyOrphansProgress(trees, measure, st, now.Add(time.Hour), 2*time.Hour, time.Hour)
 			if trees[0].Verdict != tc.want {
 				t.Fatalf("контейнер: %v (%s), ожидался %v", trees[0].Verdict, trees[0].Reason, tc.want)
 			}

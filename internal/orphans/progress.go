@@ -32,6 +32,7 @@ type Measurement struct {
 type WindowBase struct {
 	At       time.Time           `json:"at"`
 	Awake    time.Duration       `json:"awake"`
+	BootID   string              `json:"boot_id,omitempty"`
 	Counters map[string]Counters `json:"counters"`
 	Known    bool                `json:"known"`
 }
@@ -45,7 +46,7 @@ type WindowResult struct {
 }
 
 // ApplyProgress переводит Reap в Wait/Busy/Reap по счётчикам и связывает pasta.
-func ApplyProgress(trees []Tree, measures map[string]Measurement, st *State, now time.Time, awake, window time.Duration) {
+func ApplyProgress(trees []Tree, measures map[string]Measurement, st *State, now time.Time, awake, window time.Duration, bootID string) {
 	if st.Windows == nil {
 		st.Windows = map[string]WindowBase{}
 	}
@@ -61,21 +62,21 @@ func ApplyProgress(trees []Tree, measures map[string]Measurement, st *State, now
 		m := measures[key]
 		base, ok := st.Windows[key]
 		if !ok {
-			st.Windows[key] = windowBase(now, awake, m)
+			st.Windows[key] = windowBase(now, awake, m, bootID)
 			t.Verdict, t.Reason = Wait, "окно прогресса начато"
 			continue
 		}
-		if base.Awake <= 0 || awake < base.Awake {
+		if shouldResetProgressWindow(base, awake, bootID) {
 			// Windows are keyed by pid@start tick and pruned against each live snapshot.
-			// A valid larger awake value from an old boot can only match if both IDs
-			// collide; observable awake regressions still reset the window here.
+			// A missing or changed boot ID, or an awake regression, starts a new window.
 			// A closing sample can miss a child's progress if its parent was read
 			// before the child finished and the child exits before its own read;
 			// the child is gone from the next snapshot, so that progress is lost.
 			// We accept this bounded snapshot race: the tree still needs a complete
 			// quiet min_dead window, and retaining exited-child counters needs a
 			// separate persistent source of child history.
-			st.Windows[key] = windowBase(now, awake, m)
+			st.Windows[key] = windowBase(now, awake, m, bootID)
+			delete(st.LastWindow, key)
 			t.Verdict, t.Reason = Wait, "окно прогресса сброшено после перезагрузки или старого состояния"
 			continue
 		}
@@ -93,7 +94,7 @@ func ApplyProgress(trees []Tree, measures map[string]Measurement, st *State, now
 		}
 		result := compareWindow(base, m, now, window)
 		st.LastWindow[key] = result
-		st.Windows[key] = windowBase(now, awake, m)
+		st.Windows[key] = windowBase(now, awake, m, bootID)
 		switch result.Progress {
 		case "none":
 			deadAt := t.DeadBy
@@ -114,10 +115,15 @@ func ApplyProgress(trees []Tree, measures map[string]Measurement, st *State, now
 	LinkPasta(trees)
 }
 
-func windowBase(now time.Time, awake time.Duration, m Measurement) WindowBase {
+func shouldResetProgressWindow(base WindowBase, awake time.Duration, bootID string) bool {
+	bootChanged := bootID != "" && (base.BootID == "" || base.BootID != bootID)
+	return bootChanged || base.Awake <= 0 || awake < base.Awake
+}
+
+func windowBase(now time.Time, awake time.Duration, m Measurement, bootID string) WindowBase {
 	c := make(map[string]Counters, len(m.Counters))
 	maps.Copy(c, m.Counters)
-	return WindowBase{At: now, Awake: awake, Counters: c, Known: m.Known}
+	return WindowBase{At: now, Awake: awake, BootID: bootID, Counters: c, Known: m.Known}
 }
 
 func compareWindow(base WindowBase, current Measurement, now time.Time, window time.Duration) WindowResult {

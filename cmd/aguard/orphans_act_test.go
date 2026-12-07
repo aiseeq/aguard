@@ -79,7 +79,7 @@ func TestOrphansRoundActCallsStopOnlyForReap(t *testing.T) {
 			st := &orphans.State{
 				Seen: map[string]time.Time{(orphans.SessionKey{Pid: 555, ID: "dead-session"}).String(): now.Add(-5 * time.Hour)},
 				Windows: map[string]orphans.WindowBase{"12345@77": {
-					At: now.Add(-time.Hour), Awake: time.Hour, Known: true,
+					At: now.Add(-time.Hour), Awake: time.Hour, BootID: "test-boot", Known: true,
 					Counters: map[string]orphans.Counters{"12345@77": {}},
 				}},
 			}
@@ -140,7 +140,7 @@ func TestOrphansActWaitedLockRequiresFreshFullWindow(t *testing.T) {
 	key := "12345@77"
 	st := &orphans.State{
 		Seen:    map[string]time.Time{(orphans.SessionKey{Pid: 555, ID: "dead-session"}).String(): now.Add(-5 * time.Hour)},
-		Windows: map[string]orphans.WindowBase{key: {At: now.Add(-55 * time.Minute), Awake: awake - 55*time.Minute, Known: true, Counters: map[string]orphans.Counters{key: {}}}},
+		Windows: map[string]orphans.WindowBase{key: {At: now.Add(-55 * time.Minute), Awake: awake - 55*time.Minute, BootID: "test-boot", Known: true, Counters: map[string]orphans.Counters{key: {}}}},
 	}
 	if err := st.Save(a.orphansState()); err != nil {
 		t.Fatal(err)
@@ -273,7 +273,7 @@ func newLongLockWaitRound(t *testing.T, unknown bool) (*app, *orphans.Config, *t
 	key := "12345@77"
 	st := &orphans.State{
 		Seen:    map[string]time.Time{(orphans.SessionKey{Pid: 555, ID: "dead-session"}).String(): clock.Add(-100 * time.Hour)},
-		Windows: map[string]orphans.WindowBase{key: {At: clock.Add(-2 * time.Hour), Awake: awake - 2*time.Hour, Known: true, Counters: map[string]orphans.Counters{key: {}}}},
+		Windows: map[string]orphans.WindowBase{key: {At: clock.Add(-2 * time.Hour), Awake: awake - 2*time.Hour, BootID: "test-boot", Known: true, Counters: map[string]orphans.Counters{key: {}}}},
 	}
 	if err := st.Save(a.orphansState()); err != nil {
 		t.Fatal(err)

@@ -125,8 +125,8 @@ func TestGraftIdentityIsRefreshedAfterBinaryReplacement(t *testing.T) {
 	snapshot := orphans.LockSnapshot{}
 	snapshot.AddUnknownGraftWaiters(unknown)
 	state := &orphans.State{}
-	snapshot.Apply(trees, state, nil, time.Unix(1_800_000_000, 0), time.Hour, time.Hour)
-	snapshot.Apply(trees, state, nil, time.Unix(1_800_000_000, 0).Add(time.Hour), 2*time.Hour, time.Hour)
+	snapshot.Apply(trees, state, nil, time.Unix(1_800_000_000, 0), time.Hour, time.Hour, "test-boot")
+	snapshot.Apply(trees, state, nil, time.Unix(1_800_000_000, 0).Add(time.Hour), 2*time.Hour, time.Hour, "test-boot")
 	if trees[0].Verdict != orphans.Busy {
 		t.Fatalf("new graft wait could be stopped after quiet window: %+v", trees[0])
 	}
@@ -155,7 +155,7 @@ func TestGraftIdentityIsRefreshedAfterBinaryReplacement(t *testing.T) {
 	key := "72@77"
 	state = &orphans.State{
 		Seen:    map[string]time.Time{(orphans.SessionKey{Pid: 555, ID: "dead-session"}).String(): now.Add(-4 * time.Hour)},
-		Windows: map[string]orphans.WindowBase{key: {At: now.Add(-2 * time.Hour), Awake: time.Hour, Known: true, Counters: map[string]orphans.Counters{key: {}}}},
+		Windows: map[string]orphans.WindowBase{key: {At: now.Add(-2 * time.Hour), Awake: time.Hour, BootID: "test-boot", Known: true, Counters: map[string]orphans.Counters{key: {}}}},
 	}
 	if err := state.Save(a.orphansState()); err != nil {
 		t.Fatal(err)
@@ -255,7 +255,7 @@ func TestOrphansActUsesSeenGraftIdentityWhenPATHLookupFails(t *testing.T) {
 	key := "73@77"
 	state := &orphans.State{
 		Seen:    map[string]time.Time{(orphans.SessionKey{Pid: 555, ID: "dead-session"}).String(): now.Add(-4 * time.Hour)},
-		Windows: map[string]orphans.WindowBase{key: {At: now.Add(-2 * time.Hour), Awake: time.Hour, Known: true, Counters: map[string]orphans.Counters{key: {}}}},
+		Windows: map[string]orphans.WindowBase{key: {At: now.Add(-2 * time.Hour), Awake: time.Hour, BootID: "test-boot", Known: true, Counters: map[string]orphans.Counters{key: {}}}},
 	}
 	if err := state.Save(a.orphansState()); err != nil {
 		t.Fatal(err)
@@ -344,7 +344,7 @@ func TestOrphansRoundRemembersGraftIdentityWithoutOrphanTrees(t *testing.T) {
 	key := "74@78"
 	state := &orphans.State{
 		Seen:    map[string]time.Time{(orphans.SessionKey{Pid: 556, ID: "dead-session-B"}).String(): now.Add(-4 * time.Hour)},
-		Windows: map[string]orphans.WindowBase{key: {At: now.Add(-2 * time.Hour), Awake: time.Hour, Known: true, Counters: map[string]orphans.Counters{key: {}}}},
+		Windows: map[string]orphans.WindowBase{key: {At: now.Add(-2 * time.Hour), Awake: time.Hour, BootID: "test-boot", Known: true, Counters: map[string]orphans.Counters{key: {}}}},
 	}
 	if err := state.Save(a.orphansState()); err != nil {
 		t.Fatal(err)
@@ -587,7 +587,7 @@ func TestOrphansRoundObserveBusyDoesNotSendEmail(t *testing.T) {
 	rootKey := "12345@77"
 	state := &orphans.State{
 		Seen:    map[string]time.Time{(orphans.SessionKey{Pid: 555, ID: "dead-session"}).String(): now.Add(-5 * time.Hour)},
-		Windows: map[string]orphans.WindowBase{rootKey: {At: now.Add(-time.Hour), Awake: awake - time.Hour, Known: true, Counters: map[string]orphans.Counters{"12345@77": {}}}},
+		Windows: map[string]orphans.WindowBase{rootKey: {At: now.Add(-time.Hour), Awake: awake - time.Hour, BootID: "test-boot", Known: true, Counters: map[string]orphans.Counters{"12345@77": {}}}},
 	}
 	if err := state.Save(a.orphansState()); err != nil {
 		t.Fatal(err)

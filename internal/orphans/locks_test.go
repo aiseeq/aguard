@@ -102,8 +102,8 @@ func TestReadGraftWaitersFindsOpenQueueFilesInFakeProc(t *testing.T) {
 	snapshot := LockSnapshot{known: true}
 	snapshot.AddWaiters(got)
 	trees := []Tree{tree}
-	snapshot.Apply(trees, st, nil, time.Unix(100, 0), 2*time.Hour, time.Hour)
-	snapshot.Apply(trees, st, nil, time.Unix(100, 0).Add(time.Hour), 3*time.Hour, time.Hour)
+	snapshot.Apply(trees, st, nil, time.Unix(100, 0), 2*time.Hour, time.Hour, "test-boot")
+	snapshot.Apply(trees, st, nil, time.Unix(100, 0).Add(time.Hour), 3*time.Hour, time.Hour, "test-boot")
 	if trees[0].Verdict != Busy || trees[0].Reason != ReasonLockWait {
 		t.Fatalf("graft queue waiter was not protected: %+v", trees[0])
 	}
@@ -188,8 +188,8 @@ func TestGraftWithoutVisibleWaitIsProtectedButOrdinaryTreeCanReap(t *testing.T) 
 		snapshot := LockSnapshot{known: true}
 		snapshot.AddUnknownGraftWaiters(graftUnknown)
 		now := time.Unix(100, 0)
-		snapshot.Apply(trees, state, nil, now, time.Hour, time.Hour)
-		snapshot.Apply(trees, state, nil, now.Add(time.Hour), 2*time.Hour, time.Hour)
+		snapshot.Apply(trees, state, nil, now, time.Hour, time.Hour, "test-boot")
+		snapshot.Apply(trees, state, nil, now.Add(time.Hour), 2*time.Hour, time.Hour, "test-boot")
 		if trees[0].Verdict != tc.wantVerdict || trees[0].Reason != tc.wantReason {
 			t.Fatalf("pid %d: got %+v; wanted verdict=%v reason=%q", tc.pid, trees[0], tc.wantVerdict, tc.wantReason)
 		}
@@ -332,8 +332,8 @@ func TestGraftHardlinkIdentityAndQueueLocationAndDescendant(t *testing.T) {
 	snapshot := LockSnapshot{known: true, graftUnknownWaiters: unknown}
 	state := &State{}
 	now := time.Unix(100, 0)
-	snapshot.Apply(trees, state, nil, now, time.Hour, time.Hour)
-	snapshot.Apply(trees, state, nil, now.Add(time.Hour), 2*time.Hour, time.Hour)
+	snapshot.Apply(trees, state, nil, now, time.Hour, time.Hour, "test-boot")
+	snapshot.Apply(trees, state, nil, now.Add(time.Hour), 2*time.Hour, time.Hour, "test-boot")
 	if trees[0].Verdict != Busy || trees[0].Reason != ReasonGraftUnknown {
 		t.Fatalf("hardlinked graft wait was not protected after quiet window: %+v", trees[0])
 	}
@@ -469,7 +469,7 @@ func TestAllowedGraftQueueFdMustBelongToGraftOrDescendant(t *testing.T) {
 	p := &proc.Proc{Pid: 70, StartRaw: "70"}
 	trees := []Tree{{Root: p, Members: []*proc.Proc{p}, Verdict: Reap}}
 	snapshot := LockSnapshot{known: true, graftUnknownWaiters: unknown}
-	snapshot.Apply(trees, &State{}, nil, time.Unix(100, 0), time.Hour, time.Hour)
+	snapshot.Apply(trees, &State{}, nil, time.Unix(100, 0), time.Hour, time.Hour, "test-boot")
 	if trees[0].Verdict != Reap {
 		t.Fatalf("ordinary tree was protected by unrelated queue fd: %+v", trees[0])
 	}
@@ -515,7 +515,7 @@ func TestUnreadableProcRootMakesLockSnapshotUnknown(t *testing.T) {
 	p := &proc.Proc{Pid: 321, StartRaw: "1"}
 	tree := Tree{Root: p, Members: []*proc.Proc{p}, Verdict: Reap}
 	trees := []Tree{tree}
-	snapshot.Apply(trees, &State{}, nil, time.Unix(100, 0), 2*time.Hour, time.Hour)
+	snapshot.Apply(trees, &State{}, nil, time.Unix(100, 0), 2*time.Hour, time.Hour, "test-boot")
 	if trees[0].Verdict == Reap {
 		t.Fatalf("неизвестный proc-снимок разрешил снятие: %+v", trees[0])
 	}
@@ -532,7 +532,7 @@ func TestLockApplyResetsWindowAndOnlyChangesReap(t *testing.T) {
 			measure := Measurement{Known: true, Counters: map[string]Counters{"321@1": {CPU: 2}}}
 			snapshot := LockSnapshot{known: true, waiters: map[int]struct{}{321: {}}}
 			trees := []Tree{tree}
-			snapshot.Apply(trees, st, map[string]Measurement{key: measure}, now, 2*time.Hour, time.Hour)
+			snapshot.Apply(trees, st, map[string]Measurement{key: measure}, now, 2*time.Hour, time.Hour, "test-boot")
 			if verdict == Skip && !st.Windows[key].At.Equal(now.Add(-time.Hour)) {
 				t.Fatalf("исключённое дерево изменило базу окна: %+v", st.Windows[key])
 			}
@@ -547,7 +547,7 @@ func TestLockApplyResetsWindowAndOnlyChangesReap(t *testing.T) {
 			}
 			if verdict != Skip {
 				trees[0].Verdict, trees[0].Reason = verdict, "original"
-				snapshot.Apply(trees, st, map[string]Measurement{key: measure}, now.Add(time.Hour), 3*time.Hour, time.Hour)
+				snapshot.Apply(trees, st, map[string]Measurement{key: measure}, now.Add(time.Hour), 3*time.Hour, time.Hour, "test-boot")
 				wantReason := ReasonLockWait
 				if trees[0].Verdict != Busy || trees[0].Reason != wantReason {
 					t.Fatalf("долгое ожидание не стало Busy: %+v", trees[0])
@@ -570,7 +570,7 @@ func TestLockWaitEndKeepsBusyRepeatDeadline(t *testing.T) {
 		LockSince:  map[string]time.Time{key: now.Add(-2 * time.Hour)},
 	}
 	trees := []Tree{{Root: p, Members: []*proc.Proc{p}, Verdict: Busy, Reason: ReasonLockWait}}
-	LockSnapshot{known: true}.Apply(trees, st, map[string]Measurement{key: {Known: true}}, now, 2*time.Hour, time.Hour)
+	LockSnapshot{known: true}.Apply(trees, st, map[string]Measurement{key: {Known: true}}, now, 2*time.Hour, time.Hour, "test-boot")
 	if !st.Busy[key].Equal(lastNotice) || st.BusyReason[key] != "" {
 		t.Fatalf("потерян срок письма после ожидания замка: busy=%v reason=%q", st.Busy[key], st.BusyReason[key])
 	}
@@ -585,8 +585,8 @@ func TestLockWaitTracksNonRootMember(t *testing.T) {
 	st := &State{}
 	locks := LockSnapshot{known: true, waiters: map[int]struct{}{child.Pid: {}}}
 	now := time.Unix(100, 0)
-	locks.Apply(trees, st, nil, now, time.Hour, time.Hour)
-	locks.Apply(trees, st, nil, now.Add(time.Hour), 2*time.Hour, time.Hour)
+	locks.Apply(trees, st, nil, now, time.Hour, time.Hour, "test-boot")
+	locks.Apply(trees, st, nil, now.Add(time.Hour), 2*time.Hour, time.Hour, "test-boot")
 	if trees[0].Verdict != Busy || trees[0].Reason != ReasonLockWait {
 		t.Fatalf("ожидающий потомок не удержал дерево: %+v", trees[0])
 	}
@@ -600,16 +600,16 @@ func TestLockApplyChecksPOSIXAndSavedConmonDescendants(t *testing.T) {
 	st := &State{}
 	now := time.Unix(100, 0)
 	locks := LockSnapshot{known: true, waiters: map[int]struct{}{200: {}}}
-	locks.Apply(trees, st, nil, now, time.Hour, time.Hour)
-	locks.Apply(trees, st, nil, now.Add(time.Hour), 2*time.Hour, time.Hour)
+	locks.Apply(trees, st, nil, now, time.Hour, time.Hour, "test-boot")
+	locks.Apply(trees, st, nil, now.Add(time.Hour), 2*time.Hour, time.Hour, "test-boot")
 	if trees[0].Verdict != Busy || trees[0].Reason != ReasonLockWait {
 		t.Fatalf("ожидание потомка conmon не распознано: %+v", trees[0])
 	}
 
 	posix := LockSnapshot{known: true, waiters: map[int]struct{}{100: {}}}
 	trees[0].Verdict = Reap
-	posix.Apply(trees, st, nil, now.Add(2*time.Hour), 3*time.Hour, time.Hour)
-	posix.Apply(trees, st, nil, now.Add(3*time.Hour), 4*time.Hour, time.Hour)
+	posix.Apply(trees, st, nil, now.Add(2*time.Hour), 3*time.Hour, time.Hour, "test-boot")
+	posix.Apply(trees, st, nil, now.Add(3*time.Hour), 4*time.Hour, time.Hour, "test-boot")
 	if trees[0].Verdict != Busy {
 		t.Fatalf("ожидание POSIX не распознано: %+v", trees[0])
 	}
@@ -621,7 +621,7 @@ func TestUnknownLockSnapshotOnlyChangesReap(t *testing.T) {
 	for _, verdict := range []Verdict{Reap, Wait, Busy, Skip} {
 		trees := []Tree{{Root: p, Members: []*proc.Proc{p}, Verdict: verdict, Reason: "original"}}
 		st := &State{}
-		LockSnapshot{}.Apply(trees, st, nil, time.Unix(100, 0), time.Hour, time.Hour)
+		LockSnapshot{}.Apply(trees, st, nil, time.Unix(100, 0), time.Hour, time.Hour, "test-boot")
 		if verdict == Reap && (trees[0].Verdict != Wait || !st.LockSince[key].Equal(time.Unix(100, 0))) {
 			t.Fatalf("неизвестный замер не начал отсчёт: %+v", trees[0])
 		}
@@ -632,7 +632,7 @@ func TestUnknownLockSnapshotOnlyChangesReap(t *testing.T) {
 			t.Fatalf("не сброшена база для %v: %+v", verdict, st.Windows[key])
 		}
 		if verdict != Skip {
-			LockSnapshot{}.Apply(trees, st, nil, time.Unix(100, 0).Add(time.Hour), 2*time.Hour, time.Hour)
+			LockSnapshot{}.Apply(trees, st, nil, time.Unix(100, 0).Add(time.Hour), 2*time.Hour, time.Hour, "test-boot")
 			wantReason := ReasonLockUnknown
 			if trees[0].Verdict != Busy || trees[0].Reason != wantReason {
 				t.Fatalf("долгое неизвестное ожидание: %+v", trees[0])
