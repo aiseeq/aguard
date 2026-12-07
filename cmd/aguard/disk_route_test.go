@@ -853,6 +853,71 @@ func TestDiskTraceDeferredRetryWaitsForAlertMode(t *testing.T) {
 	}
 }
 
+func TestDiskTraceTicketMarkStoresBornAndAllowsRecreatedTrace(t *testing.T) {
+	a, _ := diskRouteApp(t)
+	dir := t.TempDir()
+	tk, calls := fakeTk(t, dir, `[]`)
+	cfg := alertDiskConfig()
+	cfg.Tk, cfg.TraceMode, cfg.TraceMin = tk, disk.ModeAlert, 1<<30
+	path := filepath.Join(a.home, "w", "same")
+	born := time.Date(2026, 12, 2, 8, 0, 0, 0, time.UTC)
+	trace := disk.Trace{Path: path, Born: born, Class: disk.ClassWorktree, Word: "check", Note: "check: conflict", Owner: "lead"}
+	st := &disk.State{Traces: map[string]disk.Trace{path: trace}}
+	now := born.Add(time.Hour)
+	rec := disk.Record{At: now, Kind: disk.KindTrace, Path: path, Owner: "lead", Trace: &trace}
+	if err := a.diskRoute(t.Context(), &cfg, st, []disk.Record{rec}, now, nil); err != nil {
+		t.Fatal(err)
+	}
+	tsPath := filepath.Join(a.dir("disk"), "tickets.json")
+	ts, err := disk.LoadTickets(tsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ts.TraceTickets[path] || !ts.TraceTicketBorn[path].Equal(born) {
+		t.Fatalf("успешная отправка не сохранила отметку с Born следа: %+v", ts)
+	}
+	firstCalls, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	trace.Born = born.Add(2 * time.Hour)
+	got := st.AccountWithTickets(&cfg, now.Add(time.Hour), []disk.Trace{trace}, 0, a.home,
+		func(string) bool { return true }, func(string) string { return "admin" }, ts.TraceTicketSent, nil)
+	if len(got) != 1 || got[0].Kind != disk.KindTrace || got[0].Trace == nil || !got[0].Trace.Born.Equal(trace.Born) {
+		t.Fatalf("новое рождение по тому же пути не выдало строку trace: %+v", got)
+	}
+	if err := a.diskRoute(t.Context(), &cfg, st, got, now.Add(time.Hour), nil); err != nil {
+		t.Fatal(err)
+	}
+	ts, err = disk.LoadTickets(tsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := ts.Pending[disk.TicketTrace+" lead"]
+	if len(pending) != 1 || pending[0].Trace == nil || !pending[0].Trace.Born.Equal(trace.Born) {
+		t.Fatalf("новый след не попал в очередь тикета: %+v", pending)
+	}
+	// Успешный пакет задаёт суточную паузу класса: даём её пройти, чтобы проверить реальную повторную отправку.
+	if err := a.diskRoute(t.Context(), &cfg, st, nil, now.Add(25*time.Hour), nil); err != nil {
+		t.Fatal(err)
+	}
+	afterCalls, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterCalls) <= len(firstCalls) {
+		t.Fatalf("тикет нового следа не отправлен через tk: до %q, после %q", firstCalls, afterCalls)
+	}
+	ts, err = disk.LoadTickets(tsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ts.TraceTicketBorn[path].Equal(trace.Born) {
+		t.Fatalf("после отправки нового следа отметка хранит Born %v, нужно %v", ts.TraceTicketBorn[path], trace.Born)
+	}
+}
+
 func TestDiskTraceDisappearanceClearsRetryAndAllowsSamePathAgain(t *testing.T) {
 	a, _ := diskRouteApp(t)
 	dir := t.TempDir()

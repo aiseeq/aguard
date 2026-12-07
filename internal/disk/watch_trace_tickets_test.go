@@ -151,8 +151,9 @@ func TestLegacyPathOnlyTraceTicketMarkSuppressesSameTrace(t *testing.T) {
 	trace := Trace{Path: path, Born: time.Date(2026, 12, 2, 8, 0, 0, 0, time.UTC), Class: ClassWorktree,
 		Word: "check", Note: "check: conflict", Owner: "owner"}
 	s := &State{Traces: map[string]Trace{path: trace}}
+	tickets := &TicketState{TraceTickets: map[string]bool{path: true}}
 	got := s.AccountWithTickets(c, time.Now(), []Trace{trace}, 0, "/home/u", func(string) bool { return true },
-		func(string) string { return "admin" }, func(p string, _ time.Time) bool { return p == path }, nil)
+		func(string) string { return "admin" }, tickets.TraceTicketSent, nil)
 	if len(got) != 0 {
 		t.Fatalf("старая отметка без Born повторно выдала тикет: %+v", got)
 	}
