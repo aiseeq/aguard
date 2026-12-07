@@ -301,6 +301,10 @@ func graftFDState(pidDir string, fds []os.DirEntry, readlink func(string) (strin
 
 func graftTicketFile(path, home string) (bool, error) {
 	path = filepath.Clean(strings.TrimSuffix(path, " (deleted)"))
+	base := filepath.Base(path)
+	if strings.Contains(base, ".lock.") && strings.HasSuffix(base, ".lwaiter") {
+		return true, nil
+	}
 	cacheRoots := []string{filepath.Join(home, ".cache")}
 	userCache, err := os.UserCacheDir()
 	if err != nil {

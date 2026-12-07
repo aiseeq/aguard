@@ -475,6 +475,83 @@ func TestAllowedGraftQueueFdMustBelongToGraftOrDescendant(t *testing.T) {
 	}
 }
 
+func TestGraftLockWaiterFilesProtectGraftAcrossLocations(t *testing.T) {
+	procRoot, home := t.TempDir(), t.TempDir()
+	userCache := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", userCache)
+	t.Setenv("GOCACHE", filepath.Join(t.TempDir(), "go-build"))
+
+	commonDir := filepath.Join(t.TempDir(), "git-common-dir")
+	makeFakeGitDir(t, commonDir)
+	paths := []string{
+		filepath.Join(commonDir, "graft-locks", "deploy-target.lock.123.lwaiter"),
+		filepath.Join(userCache, "graft", "testdb", "pg.lock.123.lwaiter"),
+		os.Getenv("GOCACHE") + ".graft-trim.lock.123.lwaiter",
+	}
+	for i, path := range paths {
+		pid := fmt.Sprint(80 + i)
+		fdDir := filepath.Join(procRoot, pid, "fd")
+		if err := os.MkdirAll(fdDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/usr/bin/graft", filepath.Join(procRoot, pid, "exe")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(path, filepath.Join(fdDir, "3")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// These names have a waiter suffix but do not identify a lock waiter,
+	// and an unrelated process must not become a graft waiter by holding one.
+	for pid, target := range map[string]string{
+		"90": filepath.Join(userCache, "graft", "testdb", "pg.lwaiter"),
+		"91": filepath.Join(userCache, "graft", "testdb", "pg.lock.123.lwaiter"),
+	} {
+		fdDir := filepath.Join(procRoot, pid, "fd")
+		if err := os.MkdirAll(fdDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		exe := "/usr/bin/graft"
+		if pid == "91" {
+			exe = "/usr/bin/worker"
+		}
+		if err := os.Symlink(exe, filepath.Join(procRoot, pid, "exe")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(fdDir, "3")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	snapshot := LockSnapshot{known: true}
+	if err := snapshot.AddGraftWaitState(procRoot, home, GraftExecutable{}); err != nil {
+		t.Fatal(err)
+	}
+	waiters, unknown := snapshot.waiters, snapshot.graftUnknownWaiters
+	for pid := 80; pid < 83; pid++ {
+		if _, ok := waiters[pid]; !ok {
+			t.Errorf("graft PID %d holding .lwaiter was not recognized: %v", pid, waiters)
+		}
+		if _, ok := unknown[pid]; ok {
+			t.Errorf("graft PID %d with visible waiter was marked unknown: %v", pid, unknown)
+		}
+		p := &proc.Proc{Pid: pid, StartRaw: fmt.Sprint(pid)}
+		trees := []Tree{{Root: p, Members: []*proc.Proc{p}, Verdict: Reap}}
+		state := &State{}
+		now := time.Now()
+		snapshot.Apply(trees, state, nil, now, time.Hour, time.Hour, "test-boot")
+		snapshot.Apply(trees, state, nil, now.Add(time.Hour), 2*time.Hour, time.Hour, "test-boot")
+		if trees[0].Verdict != Busy || trees[0].Reason != ReasonLockWait {
+			t.Errorf("graft PID %d was not retained for lock wait: %+v", pid, trees[0])
+		}
+	}
+	for _, pid := range []int{90, 91} {
+		if _, ok := waiters[pid]; ok {
+			t.Errorf("PID %d was incorrectly recognized as a graft waiter: %v", pid, waiters)
+		}
+	}
+}
+
 func TestDeletedGraftExeIsRecognized(t *testing.T) {
 	procRoot := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(procRoot, "71", "fd"), 0o700); err != nil {
