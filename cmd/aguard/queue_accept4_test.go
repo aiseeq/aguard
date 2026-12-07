@@ -685,6 +685,46 @@ func TestQueueCancelJournalAuthorSurvivesUntilBackDecision(t *testing.T) {
 	}
 }
 
+func TestQueueNoticesRemembersFirstSeenRejectedBackAuthor(t *testing.T) {
+	const ticketsJSON = `[{"repo":"p","slug":"reject","status":"отклонён","prio":"MED","title":"title","path":"docs/tasks/20261207-1202-reject.md","back":"back"}]`
+	b := newQueueBench(t, ticketsJSON, "[]")
+	ticket := queue.Ticket{Key: "p/20261207-1202-reject", Project: "p", Slug: "reject", Title: "title", Prio: "MED",
+		Status: "отклонён", Back: "back", Dir: filepath.Join(b.dir, "git", "p"), Path: "docs/tasks/20261207-1202-reject.md"}
+	writeCancelAuthorJournal(t, ticket, "session back")
+	ctx := context.Background()
+	judge := restart.NewJudge(b.dir)
+	now := time.Now()
+	if err := b.a.queueNotices(ctx, b.c, judge, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if n := b.journal(t, queue.KindBack); n != 0 {
+		t.Fatalf("занятому/недоступному заказчику письмо ушло в первом проходе: %d", n)
+	}
+	state, err := queue.LoadState(b.statePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if author, _, ok := state.CancelJournal(ticket.Key); !ok || author != "session back" {
+		t.Fatalf("queueNotices не сохранил автора после первого Step: %q %v", author, ok)
+	}
+	if err := os.Remove(filepath.Join(ticket.Dir, filepath.FromSlash(ticket.Path))); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.a.queueNotices(ctx, b.c, judge, false, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if n := b.journal(t, queue.KindBack); n != 0 {
+		t.Fatalf("после удаления журнала queueNotices отправил письмо самому автору отклонения: %d", n)
+	}
+	state, err = queue.LoadState(b.statePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if author, _, ok := state.CancelJournal(ticket.Key); !ok || author != "session back" {
+		t.Fatalf("второй проход потерял сохранённого автора: %q %v", author, ok)
+	}
+}
+
 func writeCancelAuthorJournal(t *testing.T, ticket queue.Ticket, author string) {
 	t.Helper()
 	path := filepath.Join(ticket.Dir, filepath.FromSlash(ticket.Path))

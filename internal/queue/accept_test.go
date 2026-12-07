@@ -343,6 +343,7 @@ func TestBackNotifiesUnlessClosedByBack(t *testing.T) {
 		{name: "отклонил сам заказчик", status: "отклонён", cancelAuthor: "session c-master", cancelJournalRead: true, want: false},
 		{name: "отклонил другой автор", status: "отклонён", cancelAuthor: "other-author", cancelJournalRead: true, want: true},
 		{name: "автор отклонения неизвестен", status: "отклонён", want: true},
+		{name: "q-тикет отклонил сам заказчик", status: "отклонён", slug: "q-answer", cancelAuthor: "session c-master", cancelJournalRead: true, want: true},
 		// q-тикет несёт ответ пользователя заказчику
 		{name: "q-тикет — письмо с ответом", status: "готово", slug: "q-answer", closedBy: "c-master", want: true},
 	} {
