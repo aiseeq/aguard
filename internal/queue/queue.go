@@ -271,7 +271,7 @@ type View struct {
 	Rest                 Rest // дни отдыха папок: из строк идут только CRIT
 
 	restingSessions map[string]bool // сессии этих папок в такой день, считает Step
-	blockers        map[string]bool // папка + "\x00" + slug каждого тикета прохода → движется ли он (blockerMoving); считает Step
+	blockers        map[string]bool // папка + "\x00" + slug каждого тикета прохода → движется ли он; считает Step
 }
 
 func (v View) bootGrace() bool {
@@ -298,6 +298,9 @@ type mark struct {
 type ticketState struct {
 	Prio              string    `json:"prio"`
 	Seen              time.Time `json:"seen"`
+	HighWaiting       bool      `json:"high_waiting,omitempty"`
+	HighUnblockedAt   time.Time `json:"high_unblocked_at,omitzero"`
+	HighChecked       bool      `json:"high_checked,omitempty"`
 	Closed            time.Time `json:"closed,omitzero"`
 	BackSent          bool      `json:"back_sent,omitempty"`
 	BackLost          bool      `json:"back_lost,omitempty"`
@@ -317,9 +320,12 @@ type ticketState struct {
 	CritCopy          mark      `json:"crit_copy,omitzero"`
 	High              mark      `json:"high,omitzero"`
 	Admin             mark      `json:"admin,omitzero"`
-	Taken             bool      `json:"taken,omitempty"`
-	Unreachable       bool      `json:"unreachable,omitempty"`
-	Notes             []string  `json:"notes,omitempty"`
+	// HighAdminSentAt — подтверждённая доставка high_admin (Confirm, не ConfirmUnsent и не посев): только она
+	// глушит письмо по зависимому HIGH (голова цепочки); отметка Admin бывает и без письма (посев, режим log).
+	HighAdminSentAt time.Time `json:"high_admin_sent_at,omitzero"`
+	Taken           bool      `json:"taken,omitempty"`
+	Unreachable     bool      `json:"unreachable,omitempty"`
+	Notes           []string  `json:"notes,omitempty"`
 }
 type Wake struct {
 	Ticket  string    `json:"ticket"`
@@ -387,6 +393,7 @@ func (s *State) Step(ts []Ticket, v View) []Notice {
 		out = append(out, s.stepDelivered(ts[i], v)...)
 		out = append(out, s.stepTicket(ts[i], v, wasSeed, active)...)
 	}
+	out = suppressHighAdminChains(ts, v, out, s.Tickets)
 	s.cleanupDelivered(ts)
 	s.Seeded = true
 	out = append(out, s.wakeNotices(ts, v, out)...)
@@ -541,6 +548,9 @@ func (s *State) prepareTicket(t Ticket, v View, seeded bool, active map[string]b
 	t.Prio = NormPrio(t.Prio)
 	working := ticketWorking(t)
 	st := s.Tickets[t.Key]
+	if st != nil && (t.Status != "открыт" || st.Prio == "HIGH" && t.Prio != "HIGH") {
+		clearHighWait(st)
+	}
 	resetCancelOnReopen(st, t, working)
 	if !s.trackable(t, st, v, working) {
 		return nil, false
@@ -624,6 +634,63 @@ func blockedByMoving(t Ticket, v View) (waiting bool, missing []string) {
 		}
 	}
 	return false, missing
+}
+
+// suppressHighAdminChains leaves one high_admin email per open HIGH blocker chain. A notice in log mode does not
+// count as an email; an earlier confirmed send does, while its blocker remains open.
+func suppressHighAdminChains(ts []Ticket, v View, notices []Notice, states map[string]*ticketState) []Notice {
+	current := make(map[string]bool)
+	for i := range notices {
+		n := notices[i]
+		if n.Kind == KindHighAdmin && n.Serious {
+			current[n.Key] = true
+		}
+	}
+	out := make([]Notice, 0, len(notices))
+	for i := range notices {
+		n := notices[i]
+		if n.Kind != KindHighAdmin || !n.Serious {
+			out = append(out, n)
+			continue
+		}
+		if !hasNotifiedHighBlocker(ts, n.Key, v, current, states) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func hasNotifiedHighBlocker(ts []Ticket, key string, v View, current map[string]bool, states map[string]*ticketState) bool {
+	for i := range ts {
+		if ts[i].Key != key {
+			continue
+		}
+		for _, ref := range ts[i].BlockedBy {
+			dir, slug, valid := blockerLocation(ref, ts[i], v.Home)
+			if valid && hasNotifiedOpenHigh(ts, dir, slug, current, states) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func hasNotifiedOpenHigh(ts []Ticket, dir, slug string, current map[string]bool, states map[string]*ticketState) bool {
+	for i := range ts {
+		b := &ts[i]
+		if b.Dir != dir || b.Slug != slug || b.Status != "открыт" || NormPrio(b.Prio) != "HIGH" || b.Journal {
+			continue
+		}
+		if current[b.Key] || previouslySentHighAdmin(states[b.Key]) {
+			return true
+		}
+	}
+	return false
+}
+
+func previouslySentHighAdmin(st *ticketState) bool {
+	return st != nil && !st.HighAdminSentAt.IsZero() && !st.HighAdminSentAt.Before(st.Seen)
 }
 
 func resetCancelOnReopen(st *ticketState, t Ticket, working bool) {
@@ -752,7 +819,7 @@ func (s *State) captureTransfers(ts []Ticket, now time.Time) {
 			// и resetCritAttempt выравнивает Prio. Так снимок берётся один раз, а вечные строки .transferred.jsonl карту не растят.
 			continue
 		}
-		s.Transferred[ext] = TransferMarks{At: now, Seen: src.Seen, Taken: src.Taken, High: src.High, Admin: src.Admin,
+		s.Transferred[ext] = TransferMarks{At: now, Seen: src.Seen, Taken: src.Taken, High: src.High, Admin: src.Admin, HighAdminSentAt: src.HighAdminSentAt,
 			Crit: src.Crit, CritTo: src.CritTo, CritCopy: src.CritCopy}
 	}
 }
@@ -762,14 +829,15 @@ const transferKeep = 7 * 24 * time.Hour
 
 // TransferMarks — отметки писем перенесённого тикета: внешняя задача продолжает ту же работу.
 type TransferMarks struct {
-	At       time.Time `json:"at"`
-	Seen     time.Time `json:"seen,omitzero"`
-	Taken    bool      `json:"taken,omitempty"`
-	High     mark      `json:"high,omitzero"`
-	Admin    mark      `json:"admin,omitzero"`
-	Crit     mark      `json:"crit,omitzero"`
-	CritTo   string    `json:"crit_to,omitempty"`
-	CritCopy mark      `json:"crit_copy,omitzero"`
+	At              time.Time `json:"at"`
+	Seen            time.Time `json:"seen,omitzero"`
+	Taken           bool      `json:"taken,omitempty"`
+	High            mark      `json:"high,omitzero"`
+	Admin           mark      `json:"admin,omitzero"`
+	HighAdminSentAt time.Time `json:"high_admin_sent_at,omitzero"`
+	Crit            mark      `json:"crit,omitzero"`
+	CritTo          string    `json:"crit_to,omitempty"`
+	CritCopy        mark      `json:"crit_copy,omitzero"`
 }
 
 // inherit — новая внешняя задача берёт отметки перенесённого тикета. Чего у тикета не было (письмо ждало свободного
@@ -778,7 +846,7 @@ func (m TransferMarks) inherit(st *ticketState) {
 	if !m.Seen.IsZero() {
 		st.Seen = m.Seen
 	}
-	st.Taken, st.High, st.Admin = m.Taken, m.High, m.Admin
+	st.Taken, st.High, st.Admin, st.HighAdminSentAt = m.Taken, m.High, m.Admin, m.HighAdminSentAt
 	st.Crit, st.CritTo, st.CritCopy = m.Crit, m.CritTo, m.CritCopy
 }
 
@@ -920,6 +988,31 @@ func critTaken(t Ticket) bool {
 	return t.Started
 }
 
+func updateHighWaiting(st *ticketState, waiting bool, now time.Time) {
+	if waiting {
+		st.HighWaiting = true
+		st.HighUnblockedAt = time.Time{}
+	} else if st.HighWaiting {
+		st.HighWaiting = false
+		st.HighUnblockedAt = now
+	}
+}
+
+func clearHighWait(st *ticketState) {
+	st.HighWaiting = false
+	st.HighUnblockedAt = time.Time{}
+	st.HighChecked = false
+}
+
+func checkHighWait(st *ticketState, t Ticket, v View, waiting bool) {
+	if !st.HighChecked {
+		if len(t.BlockedBy) > 0 && !waiting {
+			st.HighUnblockedAt = v.Now
+		}
+		st.HighChecked = true
+	}
+}
+
 func (s *State) highNotices(t Ticket, st *ticketState, v View) []Notice {
 	if t.Status != "открыт" {
 		st.Taken = true
@@ -929,9 +1022,13 @@ func (s *State) highNotices(t Ticket, st *ticketState, v View) []Notice {
 		st.Taken = true
 	} else if st.Taken {
 		st.Seen, st.Taken = v.Now, false
+		clearHighWait(st)
 	}
 	serious := v.Serious != nil && v.Serious(t.Project)
 	age := v.Now.Sub(st.Seen)
+	waiting, missing := blockedByMoving(t, v)
+	checkHighWait(st, t, v, waiting)
+	updateHighWaiting(st, waiting, v.Now)
 	// Вошёл в live моложе 4 ч: журнальная отметка админу не считается, срок идёт как у боевого. Старше — учтён.
 	if serious && st.Admin.Mode == ModeLog && age < highWait {
 		st.Admin = mark{}
@@ -947,8 +1044,12 @@ func (s *State) highNotices(t Ticket, st *ticketState, v View) []Notice {
 		line := fmt.Sprintf("aguard: HIGH %s/%s — %s. tk next", t.Project, t.Slug, t.Title)
 		out = append(out, notice(t, v, KindHigh, t.Master, line))
 	}
-	if age >= highWait && !t.Started && !masterNoted(t, v.Now) {
-		waiting, missing := blockedByMoving(t, v)
+	adminSince := st.Seen
+	if st.HighUnblockedAt.After(adminSince) {
+		adminSince = st.HighUnblockedAt
+	}
+	adminAge := v.Now.Sub(adminSince)
+	if adminAge >= highWait && !t.Started && !masterNoted(t, v.Now) {
 		if !waiting {
 			var reason strings.Builder
 			reason.WriteString("не взят за 4 ч, мастер " + t.Master)
@@ -1160,6 +1261,9 @@ func (s *State) confirm(n Notice, v View, sent bool) {
 	m := mark{At: v.Now, Mode: mode}
 	if st != nil {
 		confirmTicketNotice(st, n, v, m)
+		if sent && n.Serious && n.Kind == KindHighAdmin {
+			st.HighAdminSentAt = v.Now
+		}
 	}
 	if sent && n.Serious {
 		if deliveredKind(n.Kind) && n.Key != "" {

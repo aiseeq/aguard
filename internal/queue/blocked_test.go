@@ -68,10 +68,270 @@ func TestHighAdminBlockedByMoving(t *testing.T) {
 		}
 		b.Status = "готово"
 		w.now = w.now.Add(time.Minute)
+		if ns := step(s, []Ticket{x, b}, w); has(ns, KindHighAdmin, "git-admin") {
+			t.Fatalf("через минуту после закрытия блокера письма нет: %+v", ns)
+		}
+		w.now = w.now.Add(4 * time.Hour)
 		if ns := step(s, []Ticket{x, b}, w); !has(ns, KindHighAdmin, "git-admin") {
-			t.Fatalf("блокер закрыт — письмо: %+v", ns)
+			t.Fatalf("через 4 ч после закрытия блокера письмо есть: %+v", ns)
 		}
 	})
+}
+
+func TestHighAdminOnlyAtHeadOfBlockedHighChain(t *testing.T) {
+	w := newWorld(ModeOn)
+	w.live["git-admin"], w.free["git-admin"] = true, true
+	s := seeded(w)
+	a := tick("HIGH", "открыт")
+	a.Key, a.Slug = "m/20261104-0950-a", "a"
+	b := tick("HIGH", "открыт")
+	b.Key, b.Slug, b.BlockedBy = "m/20261104-0951-b", "b", []string{"a"}
+	step(s, []Ticket{a, b}, w)
+	w.now = w.now.Add(5 * time.Hour)
+	ns := step(s, []Ticket{a, b}, w)
+	var adminKeys []string
+	for _, n := range ns {
+		if n.Kind == KindHighAdmin {
+			adminKeys = append(adminKeys, n.Key)
+		}
+	}
+	if len(adminKeys) != 1 || adminKeys[0] != a.Key {
+		t.Fatalf("письмо только по голове цепочки %q, получено %v: %+v", a.Key, adminKeys, ns)
+	}
+}
+
+func TestHighAdminGraceResetsWhenTakenAndReopened(t *testing.T) {
+	w := newWorld(ModeOn)
+	w.live["git-admin"], w.free["git-admin"] = true, true
+	s := seeded(w)
+	x := tick("HIGH", "открыт")
+	x.BlockedBy = []string{"y"}
+	b := tick("MED", "в работе")
+	b.Key, b.Slug, b.Executor = "m/20261104-0900-y", "y", "m-master"
+	step(s, []Ticket{x, b}, w)
+	w.now = w.now.Add(5 * time.Hour)
+	b.Status = "готово"
+	step(s, []Ticket{x, b}, w)
+	w.now = w.now.Add(3*time.Hour + 59*time.Minute)
+	x.Started = true
+	step(s, []Ticket{x, b}, w)
+	w.now = w.now.Add(2 * time.Minute)
+	step(s, []Ticket{x, b}, w)
+	x.Started = false
+	if ns := step(s, []Ticket{x, b}, w); has(ns, KindHighAdmin, "git-admin") {
+		t.Fatalf("после переоткрытия срок начался заново: %+v", ns)
+	}
+	w.now = w.now.Add(4*time.Hour + time.Minute)
+	if ns := step(s, []Ticket{x, b}, w); !has(ns, KindHighAdmin, "git-admin") {
+		t.Fatalf("после нового срока письмо админу есть: %+v", ns)
+	}
+}
+
+func TestHighJournalDoesNotBlockAdminChain(t *testing.T) {
+	w := newWorld(ModeOn)
+	w.live["git-admin"], w.free["git-admin"] = true, true
+	s := seeded(w)
+	a := tick("HIGH", "открыт")
+	a.Key, a.Slug, a.Journal = "m/20261104-0950-a", "a", true
+	b := tick("HIGH", "открыт")
+	b.Key, b.Slug, b.BlockedBy = "m/20261104-0951-b", "b", []string{"a"}
+	step(s, []Ticket{a, b}, w)
+	w.now = w.now.Add(5 * time.Hour)
+	if ns := step(s, []Ticket{a, b}, w); !has(ns, KindHighAdmin, "git-admin") {
+		t.Fatalf("журнальный блокер не удерживает письмо зависимого HIGH: %+v", ns)
+	}
+}
+
+func TestHighLegacyStateGetsUnblockedGraceOnFirstCheck(t *testing.T) {
+	w := newWorld(ModeOn)
+	w.live["git-admin"], w.free["git-admin"] = true, true
+	x := tick("HIGH", "открыт")
+	x.BlockedBy = []string{"y"}
+	b := tick("MED", "готово")
+	b.Key, b.Slug = "m/20261104-0900-y", "y"
+	s := &State{Tickets: map[string]*ticketState{
+		x.Key: {Prio: "HIGH", Seen: w.now.Add(-12 * time.Hour)},
+	}}
+	if ns := step(s, []Ticket{x, b}, w); has(ns, KindHighAdmin, "git-admin") {
+		t.Fatalf("старое состояние получает льготу при первой оценке: %+v", ns)
+	}
+	w.now = w.now.Add(4*time.Hour - time.Minute)
+	if ns := step(s, []Ticket{x, b}, w); has(ns, KindHighAdmin, "git-admin") {
+		t.Fatalf("до конца льготного срока письма нет: %+v", ns)
+	}
+	w.now = w.now.Add(2 * time.Minute)
+	if ns := step(s, []Ticket{x, b}, w); !has(ns, KindHighAdmin, "git-admin") {
+		t.Fatalf("после льготного срока письмо есть: %+v", ns)
+	}
+}
+
+func TestHighAdminWeekendGraceStartsFromWorkday(t *testing.T) {
+	loc := time.FixedZone("UTC", 0)
+	w := newWorld(ModeOn)
+	w.now = time.Date(2026, 11, 6, 10, 0, 0, 0, loc) // Friday
+	w.rest = Rest{Roots: []string{"/h/m"}, Zone: loc}
+	w.live["git-admin"], w.free["git-admin"] = true, true
+	s := seeded(w)
+	x := tick("HIGH", "открыт")
+	x.Dir, x.BlockedBy = "/h/m", []string{"y"}
+	b := tick("MED", "в работе")
+	b.Key, b.Slug, b.Dir, b.Executor = "m/20261104-0900-y", "y", "/h/m", "m-master"
+	step(s, []Ticket{x, b}, w)
+	b.Status = "готово"
+	w.now = time.Date(2026, 11, 6, 11, 0, 0, 0, loc)
+	step(s, []Ticket{x, b}, w)
+	w.now = time.Date(2026, 11, 7, 10, 0, 0, 0, loc) // субботний проход переносит Seen на понедельник
+	step(s, []Ticket{x, b}, w)
+	w.now = time.Date(2026, 11, 9, 0, 0, 0, 0, loc) // Monday, rest moves Seen to now
+	if ns := step(s, []Ticket{x, b}, w); has(ns, KindHighAdmin, "git-admin") {
+		t.Fatalf("после выходных срок начинается заново: %+v", ns)
+	}
+	w.now = w.now.Add(3*time.Hour + 59*time.Minute)
+	if ns := step(s, []Ticket{x, b}, w); has(ns, KindHighAdmin, "git-admin") {
+		t.Fatalf("в первые четыре рабочих часа письма нет: %+v", ns)
+	}
+	w.now = w.now.Add(2 * time.Minute)
+	if ns := step(s, []Ticket{x, b}, w); !has(ns, KindHighAdmin, "git-admin") {
+		t.Fatalf("после четырёх рабочих часов письмо есть: %+v", ns)
+	}
+}
+
+func TestHighAdminChainDoesNotMuteForLogOnlyHead(t *testing.T) {
+	w := newWorld(ModeLog)
+	w.live["git-admin"] = true
+	a := tick("HIGH", "открыт")
+	a.Key, a.Slug = "m/20261104-0950-a", "a"
+	b := tick("HIGH", "открыт")
+	b.Key, b.Slug, b.BlockedBy = "m/20261104-0951-b", "b", []string{"a"}
+	s := &State{Tickets: map[string]*ticketState{
+		a.Key: {Prio: "HIGH", Seen: w.now.Add(-5 * time.Hour), Admin: mark{At: w.now.Add(-time.Hour), Mode: ModeLog}, HighChecked: true},
+		b.Key: {Prio: "HIGH", Seen: w.now.Add(-5 * time.Hour), HighChecked: true},
+	}}
+	ns := s.Step([]Ticket{a, b}, w.view())
+	if !has(ns, KindHighAdmin, "git-admin") {
+		t.Fatalf("зависимый получает письмо при журнальной отметке головы: %+v", ns)
+	}
+}
+
+func TestHighAdminChainDoesNotMuteForFrozenDeadHead(t *testing.T) {
+	w := newWorld(ModeOn)
+	w.home = "/h"
+	w.live["git-admin"], w.live["dead-master"] = true, false
+	a := tick("HIGH", "открыт")
+	a.Key, a.Slug, a.Dir, a.Master = "a/20261104-0950-a", "a", "/h/git/frozen", "dead-master"
+	b := tick("HIGH", "открыт")
+	b.Key, b.Slug, b.Dir, b.Master, b.BlockedBy = "b/20261104-0951-b", "b", "/h/git/main", "dead-master", []string{"git/frozen/a"}
+	s := &State{Tickets: map[string]*ticketState{
+		b.Key: {Prio: "HIGH", Seen: w.now.Add(-5 * time.Hour), HighChecked: true},
+	}}
+	v := w.view()
+	v.Frozen = func(dir string) (bool, error) { return dir == a.Dir, nil }
+	ns := s.Step([]Ticket{a, b}, v)
+	if !has(ns, KindHighAdmin, "git-admin") || len(ns) != 1 || ns[0].Key != b.Key {
+		t.Fatalf("зависимый получает письмо, замороженная голова — нет: %+v", ns)
+	}
+}
+
+func TestHighAdminDeadMasterChainSendsOnlyDependentNotice(t *testing.T) {
+	w := newWorld(ModeOn)
+	w.live["dead-master"] = false
+	w.live["git-admin"] = true
+	a := tick("HIGH", "открыт")
+	a.Key, a.Slug, a.Master = "m/20261104-0950-a", "a", "dead-master"
+	b := tick("HIGH", "открыт")
+	b.Key, b.Slug, b.Master, b.BlockedBy = "m/20261104-0951-b", "b", "dead-master", []string{"a"}
+	s := &State{Tickets: map[string]*ticketState{
+		a.Key: {Prio: "HIGH", Seen: w.now.Add(-5 * time.Hour), HighChecked: true},
+		b.Key: {Prio: "HIGH", Seen: w.now.Add(-5 * time.Hour), HighChecked: true},
+	}}
+	ns := s.Step([]Ticket{a, b}, w.view())
+	var keys []string
+	for _, n := range ns {
+		if n.Kind == KindHighAdmin {
+			keys = append(keys, n.Key)
+		}
+	}
+	if len(keys) != 1 || keys[0] != a.Key {
+		t.Fatalf("одно письмо по голове цепочки %q, получено %v: %+v", a.Key, keys, ns)
+	}
+}
+
+func TestHighAdminSeedMarkDoesNotMuteDependent(t *testing.T) {
+	w := newWorld(ModeOn)
+	w.live["git-admin"] = true
+	s := &State{}
+	a := tick("HIGH", "открыт")
+	a.Key, a.Slug = "m/20261104-0950-a", "a"
+	if ns := step(s, []Ticket{a}, w); has(ns, KindHighAdmin, "git-admin") {
+		t.Fatalf("посев головы не отправляет письмо: %+v", ns)
+	}
+	if !s.Tickets[a.Key].Admin.At.Equal(w.now) {
+		t.Fatalf("посев отметил Admin: %+v", s.Tickets[a.Key])
+	}
+	b := tick("HIGH", "открыт")
+	b.Key, b.Slug, b.BlockedBy = "m/20261104-0951-b", "b", []string{"a"}
+	step(s, []Ticket{a, b}, w)
+	w.now = w.now.Add(4*time.Hour + time.Minute)
+	if ns := step(s, []Ticket{a, b}, w); !has(ns, KindHighAdmin, "git-admin") {
+		t.Fatalf("письмо по зависимому после четырёх часов: %+v", ns)
+	}
+}
+
+func TestHighAdminPriorPeriodMarkDoesNotMuteDependent(t *testing.T) {
+	w := newWorld(ModeOn)
+	w.live["git-admin"] = true
+	s := seeded(w)
+	a := tick("HIGH", "открыт")
+	a.Key, a.Slug = "m/20261104-0950-a", "a"
+	step(s, []Ticket{a}, w)
+	w.now = w.now.Add(5 * time.Hour)
+	if ns := step(s, []Ticket{a}, w); !has(ns, KindHighAdmin, "git-admin") {
+		t.Fatalf("голова получила настоящее письмо: %+v", ns)
+	}
+	a.Status, a.Executor = "в работе", "m-master"
+	step(s, []Ticket{a}, w)
+	w.now = w.now.Add(time.Minute)
+	a.Status, a.Executor = "открыт", ""
+	step(s, []Ticket{a}, w)
+	b := tick("HIGH", "открыт")
+	b.Key, b.Slug, b.BlockedBy = "m/20261104-0951-b", "b", []string{"a"}
+	step(s, []Ticket{a, b}, w)
+	w.now = w.now.Add(4*time.Hour + time.Minute)
+	if ns := step(s, []Ticket{a, b}, w); !has(ns, KindHighAdmin, "git-admin") {
+		t.Fatalf("старое письмо головы не глушит письмо нового периода по B: %+v", ns)
+	}
+}
+
+func TestHighAdminWaitResetsAcrossPriorityExit(t *testing.T) {
+	w := newWorld(ModeOn)
+	w.live["git-admin"], w.free["git-admin"] = true, true
+	s := seeded(w)
+	x := tick("HIGH", "открыт")
+	x.BlockedBy = []string{"y"}
+	b := tick("MED", "в работе")
+	b.Key, b.Slug, b.Executor = "m/20261104-0900-y", "y", "m-master"
+	step(s, []Ticket{x, b}, w)
+	w.now = w.now.Add(5 * time.Hour)
+	x.Prio = "CRIT"
+	b.Status = "готово"
+	step(s, []Ticket{x, b}, w)
+	st := s.Tickets[x.Key]
+	if st.HighWaiting || !st.HighUnblockedAt.IsZero() || st.HighChecked {
+		t.Fatalf("при выходе из HIGH очищены ожидание и признак проверки: %+v", st)
+	}
+	w.now = w.now.Add(time.Hour)
+	x.Prio = "HIGH"
+	if ns := step(s, []Ticket{x, b}, w); has(ns, KindHighAdmin, "git-admin") {
+		t.Fatalf("после возврата в HIGH таймер начинается заново: %+v", ns)
+	}
+	w.now = w.now.Add(4*time.Hour - time.Minute)
+	if ns := step(s, []Ticket{x, b}, w); has(ns, KindHighAdmin, "git-admin") {
+		t.Fatalf("до нового четырёхчасового срока письма нет: %+v", ns)
+	}
+	w.now = w.now.Add(2 * time.Minute)
+	if ns := step(s, []Ticket{x, b}, w); !has(ns, KindHighAdmin, "git-admin") {
+		t.Fatalf("после нового срока письмо есть: %+v", ns)
+	}
 }
 
 func TestHighAdminCrossProjectBlockers(t *testing.T) {
@@ -124,5 +384,26 @@ func TestHighAdminCrossProjectBlockers(t *testing.T) {
 	})
 	if dir, id, ok := blockerLocation("work/project/task", Ticket{}, home); !ok || dir != home+"/work/project" || id != "task" {
 		t.Fatalf("work-ссылка разобрана как %q, %q, %v", dir, id, ok)
+	}
+}
+
+// Старый state.json: у головы отметка Admin ModeOn без подтверждённой доставки (посев прежней версией, режим log) —
+// зависимый не глушится (ревью 4).
+func TestHighAdminLegacyAdminMarkDoesNotMuteDependent(t *testing.T) {
+	w := newWorld(ModeOn)
+	w.live["git-admin"] = true
+	s := seeded(w)
+	a := tick("HIGH", "открыт")
+	a.Key, a.Slug = "m/20261104-0950-a", "a"
+	step(s, []Ticket{a}, w)
+	st := s.Tickets[a.Key]
+	st.Admin = mark{At: w.now, Mode: ModeOn}
+	st.HighAdminSentAt = time.Time{}
+	b := tick("HIGH", "открыт")
+	b.Key, b.Slug, b.BlockedBy = "m/20261104-0951-b", "b", []string{"a"}
+	step(s, []Ticket{a, b}, w)
+	w.now = w.now.Add(4*time.Hour + time.Minute)
+	if ns := step(s, []Ticket{a, b}, w); !has(ns, KindHighAdmin, "git-admin") {
+		t.Fatalf("отметка Admin без доставки не глушит письмо по B: %+v", ns)
 	}
 }
