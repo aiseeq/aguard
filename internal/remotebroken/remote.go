@@ -99,10 +99,11 @@ type summary struct {
 	At time.Time `json:"at"` // когда ушла сводка этого окна; ноль — ещё не уходила
 	// Last — последнее событие по машине, переживает смену окна: тишина от него не короче repeat — новая поломка,
 	// о ней лиду письмо first.
-	Last   time.Time       `json:"last,omitzero"`
-	Owners map[string]bool `json:"owners"`
-	First  time.Time       `json:"first"`
-	Reason string          `json:"reason"`
+	Last    time.Time       `json:"last,omitzero"`
+	Owners  map[string]bool `json:"owners"`
+	First   time.Time       `json:"first"`
+	Reason  string          `json:"reason,omitempty"`
+	Reasons []string        `json:"reasons,omitempty"`
 }
 
 // State — смещение журнала и отметки писем.
@@ -221,13 +222,36 @@ func Owner(e Event, worker func(string) (string, error), session func(int) (stri
 	return lead, nil
 }
 
-// queueReasons — причины перехода на ноут, при которых PC исправен: graft или worker не дождались места в очереди
-// тяжёлых задач PC и штатно ушли на ноут (graft-master, тикет pc-busy-fallback). Поломка — связь, запуск, отправка
-// дерева, уборка, карантин, сбой самой задачи (лид 02.11 03:3x, тикет remote-queue-not-broken).
-// Сверка — с начала причины: подстрока в середине (текст файла карантина, вывод задачи) поломку не прячет.
-var queueReasons = []string{"run exited 125: pc: не впущен очередью graft ", "run exited 125: worker: очередь PC дольше "}
+// expectedReasons — штатные переходы на ноут при исправном PC: очередь, go.work вне дерева и занятый замок.
+// Поломка — связь, запуск, отправка дерева, уборка, карантин, сбой самой задачи. Сверяем начало причины,
+// чтобы совпавшая подстрока в тексте карантина или задачи не скрывала поломку.
+var expectedReasons = []string{
+	"run exited 125: pc: не впущен очередью graft ",
+	"run exited 125: worker: очередь PC дольше ",
+}
 
-// Queued — событие о занятой очереди PC, а не о сломанном пути.
+var queueReasons = expectedReasons[:2]
+
+const treeLockPrefix = "run exited 125: pc: замок дерева "
+
+// Expected — штатный отказ переноса на PC, а не поломка удалённого пути.
+func Expected(e Event) bool {
+	for _, r := range expectedReasons {
+		if strings.HasPrefix(e.Reason, r) {
+			return true
+		}
+	}
+	if after, ok := strings.CutPrefix(e.Reason, treeLockPrefix); ok {
+		tree, timeout, ok := strings.Cut(after, " не освободился за ")
+		if ok && strings.TrimSpace(tree) != "" && strings.TrimSpace(timeout) != "" {
+			return true
+		}
+	}
+	return strings.HasPrefix(e.Reason, "run exited 125: worker: go.work ") &&
+		strings.Contains(e.Reason, " вне дерева: на PC не переносится")
+}
+
+// Queued — событие о занятой очереди PC.
 func Queued(e Event) bool {
 	for _, r := range queueReasons {
 		if strings.HasPrefix(e.Reason, r) {
@@ -237,16 +261,16 @@ func Queued(e Event) bool {
 	return false
 }
 
-// SplitQueued делит события на поломки и переходы по очереди, порядок сохраняется.
-func SplitQueued(events []Event) (broken, queued []Event) {
+// SplitExpected делит события на поломки и штатные отказы переноса, порядок сохраняется.
+func SplitExpected(events []Event) (broken, expected []Event) {
 	for i := range events {
-		if Queued(events[i]) {
-			queued = append(queued, events[i])
+		if Expected(events[i]) {
+			expected = append(expected, events[i])
 		} else {
 			broken = append(broken, events[i])
 		}
 	}
-	return broken, queued
+	return broken, expected
 }
 
 // Message — письмо об одном событии в одну строку, время местное.
@@ -303,8 +327,9 @@ func (s *State) applyEvent(e Event, owner, lead string, now time.Time, repeat ti
 	x := s.Summaries[e.Host]
 	last := x.Last
 	if x.Owners == nil || (x.At.IsZero() && e.At.Sub(x.First) >= repeat) || (!x.At.IsZero() && now.Sub(x.At) >= repeat) {
-		x = summary{Owners: map[string]bool{}, First: e.At, Reason: e.Reason}
+		x = summary{Owners: map[string]bool{}, First: e.At}
 	}
+	addSummaryReason(&x, e.Reason)
 	if !x.Owners[owner] {
 		newOwner[e.Host] = true
 	}
@@ -320,12 +345,34 @@ func (s *State) applyEvent(e Event, owner, lead string, now time.Time, repeat ti
 	return out
 }
 
+func addSummaryReason(x *summary, reason string) {
+	if x.Reason != "" { // миграция состояния, записанного до списка причин
+		if len(x.Reasons) == 0 {
+			x.Reasons = []string{x.Reason} // прежняя версия хранила одну причину; «; » бывает внутри текста ssh
+		}
+		x.Reason = ""
+	}
+	if slices.Contains(x.Reasons, reason) {
+		return
+	}
+	x.Reasons = append(x.Reasons, reason)
+}
+
 func (s *State) applySummary(host string, newOwner bool, lead string, now time.Time) (Notice, bool) {
 	x := s.Summaries[host]
 	if len(x.Owners) < 2 || !newOwner || !x.At.IsZero() { // один мастер, повтор владельца или сводка этого окна уже ушла
 		return Notice{}, false
 	}
-	msg := fmt.Sprintf("%s: путь сломан у %d мастеров (%s), первая в %s, причина %s", strings.ToUpper(host), len(x.Owners), joinNames(slices.Sorted(maps.Keys(x.Owners))), x.First.Local().Format("15:04"), x.Reason)
+	reasonLabel := "причины"
+	if len(x.Reasons) == 1 {
+		reasonLabel = "причина"
+	}
+	shown := x.Reasons
+	msgReasons := strings.Join(shown[:min(len(shown), 5)], "; ")
+	if len(shown) > 5 {
+		msgReasons += fmt.Sprintf("; ещё %d", len(shown)-5)
+	}
+	msg := fmt.Sprintf("%s: путь сломан у %d мастеров (%s), первая в %s, %s %s", strings.ToUpper(host), len(x.Owners), joinNames(slices.Sorted(maps.Keys(x.Owners))), x.First.Local().Format("15:04"), reasonLabel, msgReasons)
 	x.At = now
 	s.Summaries[host] = x
 	return Notice{To: lead, Key: "summary:" + host, Message: msg, Count: len(x.Owners), Summary: true}, true

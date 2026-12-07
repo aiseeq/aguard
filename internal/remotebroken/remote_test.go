@@ -282,22 +282,110 @@ func TestReadNewWaitsForLineEnd(t *testing.T) {
 	}
 }
 
-// Переход на ноут по очереди PC — не поломка: письма и сводки не будет; ssh и сбой отправки — поломка.
-func TestSplitQueuedKeepsOnlyBroken(t *testing.T) {
+// Штатные переходы на ноут не входят в письма и сводки; настоящие сбои остаются.
+func TestSplitExpectedKeepsOnlyBroken(t *testing.T) {
 	at := time.Date(2026, 11, 2, 3, 24, 45, 0, time.Local)
 	ev := func(reason string) Event {
 		return Event{At: at, Project: "/home/u/git/sc2demu", Task: "exec", Host: "pc", Reason: reason}
 	}
 	events := []Event{
 		ev("run exited 125: pc: не впущен очередью graft за 176 с — шаг уходит на ноут (код 125)"),
+		ev("run exited 125: worker: go.work /tmp/job/go.work вне дерева: на PC не переносится"),
+		ev("run exited 125: pc: замок дерева w-arch-tick-p1-103 не освободился за 180 с — шаг уходит на ноут (код 125)"),
 		ev("ssh: Could not resolve hostname fedora-pc.local: Name or service not known"),
+		ev("run exited 125: worker: another failure; run exited 125: worker: go.work /tmp/job/go.work вне дерева: на PC не переносится"),
+		ev("run exited 125: pc: замок дерева w-other: неожиданная ошибка"),
 		ev("run exited 125: worker: очередь PC дольше 1ms"),
 		ev("run exited 125: worker: отправка дерева на PC: exit status 24"),
 		ev("run exited 125: worker: уборка не подтверждена: PC в карантине (текст: очередь PC дольше 1ms)"),
 	}
-	broken, queued := SplitQueued(events)
-	if len(broken) != 3 || len(queued) != 2 || !strings.HasPrefix(broken[0].Reason, "ssh:") ||
-		!strings.Contains(broken[1].Reason, "отправка дерева") || !strings.Contains(broken[2].Reason, "карантине") {
-		t.Fatalf("broken %v, queued %v", broken, queued)
+	broken, expected := SplitExpected(events)
+	if len(broken) != 5 || len(expected) != 4 || !strings.HasPrefix(broken[0].Reason, "ssh:") ||
+		!strings.Contains(broken[1].Reason, "another failure") || !strings.Contains(broken[2].Reason, "неожиданная ошибка") ||
+		!strings.Contains(broken[3].Reason, "отправка дерева") || !strings.Contains(broken[4].Reason, "карантине") {
+		t.Fatalf("broken %v, expected %v", broken, expected)
 	}
+	state := State{}
+	var notices []Notice
+	for i := range broken {
+		notices = append(notices, state.Apply([]Event{broken[i]}, []string{"master-a"}, "lead", at.Add(time.Duration(i)*time.Minute), time.Hour)...)
+	}
+	for _, n := range notices {
+		if n.To == "lead" && n.Key == "first:pc" {
+			return // настоящая поломка по-прежнему создаёт копию лиду
+		}
+	}
+	t.Fatal("настоящая поломка не создала копию лиду")
+}
+
+func TestSummaryExcludesGoworkWhenMixedWithFailure(t *testing.T) {
+	e, _ := Parse([]byte(sample))
+	e2 := e
+	e2.Project = "/other/project"
+	e2.Reason = "run exited 125: worker: go.work /tmp/job/go.work вне дерева: на PC не переносится"
+	broken, _ := SplitExpected([]Event{e, e2})
+	if len(broken) != 1 || broken[0].Reason != e.Reason {
+		t.Fatalf("штатный go.work попал в список поломок: %+v", broken)
+	}
+	owners := make([]string, len(broken))
+	for i := range broken {
+		owners[i] = "master-b"
+		if broken[i].Reason == e2.Reason {
+			owners[i] = "master-a"
+		}
+	}
+	s := State{}
+	got := s.Apply(broken, owners, "lead", e.At, time.Hour)
+	for _, n := range got {
+		if n.Summary {
+			t.Fatalf("штатный go.work учтён в сводке поломок: %s", n.Message)
+		}
+		if n.To == "lead" && n.Key == "first:pc" {
+			return
+		}
+	}
+	t.Fatalf("настоящая поломка не создала копию лиду: %+v", got)
+}
+
+func TestSummaryListsDifferentReasonsOnce(t *testing.T) {
+	e, _ := Parse([]byte(sample))
+	e2 := e
+	e2.Project = "/other/project"
+	e2.Reason = "run exited 125: worker: отправка дерева на PC: exit status 24"
+	e3 := e2 // повтор события с той же причиной не должен дублировать её
+	s := State{}
+	got := s.Apply([]Event{e, e2, e3}, []string{"master-a", "master-b", "master-b"}, "lead", e.At, time.Hour)
+	for _, n := range got {
+		if n.Summary {
+			if !strings.Contains(n.Message, "путь сломан у 2 мастеров") ||
+				strings.Count(n.Message, e.Reason) != 1 || strings.Count(n.Message, e2.Reason) != 1 {
+				t.Fatalf("сводка не перечислила разные причины ровно по одному разу: %s", n.Message)
+			}
+			return
+		}
+	}
+	t.Fatalf("нет сводки лиду: %+v", got)
+}
+
+func TestSummaryReasonListIsBounded(t *testing.T) {
+	e, _ := Parse([]byte(sample))
+	events := make([]Event, 7)
+	owners := make([]string, 7)
+	for i := range events {
+		events[i] = e
+		events[i].Project = "/project/" + string(rune('a'+i))
+		events[i].Reason = "failure reason " + string(rune('a'+i))
+		owners[i] = "master-" + string(rune('a'+i))
+	}
+	s := State{}
+	got := s.Apply(events, owners, "lead", e.At, time.Hour)
+	for _, n := range got {
+		if n.Summary {
+			if strings.Count(n.Message, "failure reason ") != 5 || !strings.Contains(n.Message, "ещё 2") {
+				t.Fatalf("сводка не ограничила число причин: %s", n.Message)
+			}
+			return
+		}
+	}
+	t.Fatalf("нет сводки лиду: %+v", got)
 }

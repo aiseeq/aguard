@@ -14,9 +14,8 @@ import (
 	"github.com/aiseeq/akit/session"
 )
 
-// Проход remote: переход на ноут по очереди PC — строка «не поломка» без письма, ssh — «написал бы»; смещение
-// журнала после прохода — конец файла, события очереди в состояние писем не попадают.
-func TestRemoteRoundQueuedNotBroken(t *testing.T) {
+// Штатные переходы на ноут не создают писем владельцу или лиду; ssh остаётся настоящей поломкой.
+func TestRemoteRoundExpectedFallbacksNotBroken(t *testing.T) {
 	dir := t.TempDir()
 	var logs strings.Builder
 	a := &app{home: dir, stateDir: filepath.Join(dir, "state"), uid: 1000,
@@ -33,6 +32,8 @@ func TestRemoteRoundQueuedNotBroken(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := `{"at":"2026-11-02T03:24:45+01:00","project":"/home/u/git/sc2demu","task":"exec","host":"pc","reason":"run exited 125: pc: не впущен очередью graft за 176 с — шаг уходит на ноут (код 125)"}
+{"at":"2026-11-02T03:24:50+01:00","project":"/home/u/git/other","task":"exec","host":"pc","reason":"run exited 125: worker: go.work /tmp/job/go.work вне дерева: на PC не переносится"}
+{"at":"2026-11-02T03:24:55+01:00","project":"/home/u/git/third","task":"exec","host":"pc","reason":"run exited 125: pc: замок дерева w-arch-tick-p1-103 не освободился за 180 с — шаг уходит на ноут (код 125)"}
 {"at":"2026-11-02T03:25:00+01:00","project":"/home/u/git/graft","task":"exec","host":"pc","reason":"ssh: connect to host fedora-pc.local port 1: No route to host"}
 `
 	if err := os.WriteFile(file, []byte(lines), 0o600); err != nil {
@@ -42,7 +43,9 @@ func TestRemoteRoundQueuedNotBroken(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := logs.String()
-	if strings.Count(out, "очередь PC, не поломка") != 1 || !strings.Contains(out, "написал бы") || strings.Contains(out, "sc2demu на pc не дошла") {
+	if strings.Count(out, "очередь PC, не поломка") != 1 || !strings.Contains(out, "написал бы") ||
+		strings.Contains(out, "other на pc не дошла") || strings.Contains(out, "third на pc не дошла") ||
+		strings.Contains(out, "sc2demu на pc не дошла") {
 		t.Fatalf("журнал прохода:\n%s", out)
 	}
 	st, err := remotebroken.LoadState(filepath.Join(a.dir("remote"), "state.json"))
@@ -53,8 +56,8 @@ func TestRemoteRoundQueuedNotBroken(t *testing.T) {
 		t.Fatalf("смещение %d, файл %d", st.Offset, len(lines))
 	}
 	for key := range st.Sent {
-		if strings.Contains(key, "sc2demu") {
-			t.Fatalf("событие очереди в состоянии писем: %q", key)
+		if strings.Contains(key, "sc2demu") || strings.Contains(key, "other") || strings.Contains(key, "third") {
+			t.Fatalf("штатное событие в состоянии писем: %q", key)
 		}
 	}
 }
