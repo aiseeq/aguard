@@ -646,6 +646,7 @@ func suppressHighAdminChains(ts []Ticket, v View, notices []Notice, states map[s
 			current[n.Key] = true
 		}
 	}
+	sent := selectedHighAdminNotices(ts, v.Home, current, states)
 	out := make([]Notice, 0, len(notices))
 	for i := range notices {
 		n := notices[i]
@@ -653,37 +654,82 @@ func suppressHighAdminChains(ts []Ticket, v View, notices []Notice, states map[s
 			out = append(out, n)
 			continue
 		}
-		if !hasNotifiedHighBlocker(ts, n.Key, v, current, states) {
+		if sent[n.Key] {
 			out = append(out, n)
 		}
 	}
 	return out
 }
 
-func hasNotifiedHighBlocker(ts []Ticket, key string, v View, current map[string]bool, states map[string]*ticketState) bool {
-	for i := range ts {
-		if ts[i].Key != key {
-			continue
-		}
-		for _, ref := range ts[i].BlockedBy {
-			dir, slug, valid := blockerLocation(ref, ts[i], v.Home)
-			if valid && hasNotifiedOpenHigh(ts, dir, slug, current, states) {
-				return true
-			}
-		}
-		return false
-	}
-	return false
+type highAdminLocation struct{ dir, slug string }
+
+type highAdminResolver struct {
+	home       string
+	current    map[string]bool
+	states     map[string]*ticketState
+	tickets    map[string]*Ticket
+	byLocation map[highAdminLocation][]*Ticket
+	state      map[string]uint8 // 1 — обходится, 2 — результат сохранён
+	result     map[string]bool
 }
 
-func hasNotifiedOpenHigh(ts []Ticket, dir, slug string, current map[string]bool, states map[string]*ticketState) bool {
+// selectedHighAdminNotices resolves suppression against notices that survive suppression.
+func selectedHighAdminNotices(ts []Ticket, home string, current map[string]bool, states map[string]*ticketState) map[string]bool {
+	r := newHighAdminResolver(ts, home, current, states)
+	keys := slices.Sorted(maps.Keys(current))
+	// Sorted traversal makes blocker resolution deterministic.
+	for i := len(keys) - 1; i >= 0; i-- {
+		r.sent(keys[i])
+	}
+	return r.result
+}
+
+func newHighAdminResolver(ts []Ticket, home string, current map[string]bool, states map[string]*ticketState) *highAdminResolver {
+	r := &highAdminResolver{
+		home: home, current: current, states: states,
+		tickets: make(map[string]*Ticket, len(ts)), byLocation: make(map[highAdminLocation][]*Ticket, len(ts)),
+		state: make(map[string]uint8, len(current)), result: make(map[string]bool, len(current)),
+	}
 	for i := range ts {
-		b := &ts[i]
-		if b.Dir != dir || b.Slug != slug || b.Status != "открыт" || NormPrio(b.Prio) != "HIGH" || b.Journal {
+		t := &ts[i]
+		r.tickets[t.Key] = t
+		if t.Status == "открыт" && NormPrio(t.Prio) == "HIGH" && !t.Journal {
+			loc := highAdminLocation{t.Dir, t.Slug}
+			r.byLocation[loc] = append(r.byLocation[loc], t)
+		}
+	}
+	for loc := range r.byLocation {
+		slices.SortFunc(r.byLocation[loc], func(a, b *Ticket) int { return strings.Compare(a.Key, b.Key) })
+	}
+	return r
+}
+
+func (r *highAdminResolver) sent(key string) bool {
+	if r.state[key] == 1 {
+		return false // обратное ребро цикла не подавляет письмо
+	}
+	if r.state[key] == 2 {
+		return r.result[key]
+	}
+	r.state[key] = 1
+	r.result[key] = !r.mutedByBlocker(r.tickets[key])
+	r.state[key] = 2
+	return r.result[key]
+}
+
+func (r *highAdminResolver) mutedByBlocker(t *Ticket) bool {
+	for _, ref := range t.BlockedBy {
+		dir, slug, ok := blockerLocation(ref, *t, r.home)
+		if !ok {
 			continue
 		}
-		if current[b.Key] || previouslySentHighAdmin(states[b.Key]) {
-			return true
+		for _, blocker := range r.byLocation[highAdminLocation{dir, slug}] {
+			if previouslySentHighAdmin(r.states[blocker.Key]) {
+				return true
+			}
+			if r.current[blocker.Key] && r.sent(blocker.Key) {
+				return true
+			}
 		}
 	}
 	return false

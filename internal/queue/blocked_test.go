@@ -1,6 +1,10 @@
 package queue
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -232,7 +236,7 @@ func TestHighAdminChainDoesNotMuteForFrozenDeadHead(t *testing.T) {
 	}
 }
 
-func TestHighAdminDeadMasterChainSendsOnlyDependentNotice(t *testing.T) {
+func TestHighAdminDeadMasterChainSendsOnlyHeadNotice(t *testing.T) {
 	w := newWorld(ModeOn)
 	w.live["dead-master"] = false
 	w.live["git-admin"] = true
@@ -254,6 +258,241 @@ func TestHighAdminDeadMasterChainSendsOnlyDependentNotice(t *testing.T) {
 	if len(keys) != 1 || keys[0] != a.Key {
 		t.Fatalf("одно письмо по голове цепочки %q, получено %v: %+v", a.Key, keys, ns)
 	}
+}
+
+func TestHighAdminPreviousPassConfirmMutesDependent(t *testing.T) {
+	w := newWorld(ModeOn)
+	w.live["git-admin"] = true
+	s := seeded(w)
+	a := tick("HIGH", "открыт")
+	a.Key, a.Slug = "m/20261104-0950-a", "a"
+	b := tick("HIGH", "открыт")
+	b.Key, b.Slug, b.BlockedBy = "m/20261104-0951-b", "b", []string{"a"}
+	step(s, []Ticket{a, b}, w)
+	w.now = w.now.Add(5 * time.Hour)
+	ns := s.Step([]Ticket{a, b}, w.view())
+	var headNotice *Notice
+	for i := range ns {
+		if ns[i].Kind == KindHighAdmin && ns[i].Key == a.Key {
+			headNotice = &ns[i]
+		}
+	}
+	if headNotice == nil {
+		t.Fatalf("первый проход должен выдать письмо по голове A: %+v", ns)
+	}
+	s.Confirm(*headNotice, w.view())
+	if ns = s.Step([]Ticket{a, b}, w.view()); has(ns, KindHighAdmin, "git-admin") {
+		t.Fatalf("подтверждённое в прошлом проходе письмо по A глушит письмо B: %+v", ns)
+	}
+}
+
+func TestHighAdminConfirmUnsentDoesNotMuteDependent(t *testing.T) {
+	w := newWorld(ModeOn)
+	s := seeded(w)
+	a := tick("HIGH", "открыт")
+	a.Key, a.Slug = "m/20261104-0950-a", "a"
+	step(s, []Ticket{a}, w)
+	n := Notice{Kind: KindHighAdmin, Key: a.Key, Serious: true, To: "git-admin"}
+	s.ConfirmUnsent(n, w.view())
+	if !s.Tickets[a.Key].HighAdminSentAt.IsZero() {
+		t.Fatalf("ConfirmUnsent записал подтверждённую доставку: %+v", s.Tickets[a.Key])
+	}
+}
+
+func TestHighAdminStateSaveLoadPreservesWaitFields(t *testing.T) {
+	w := newWorld(ModeOn)
+	at := w.now.Add(-time.Hour)
+	s := &State{Seeded: true, Tickets: map[string]*ticketState{
+		"m/task": {HighWaiting: true, HighUnblockedAt: at, HighChecked: true, HighAdminSentAt: at.Add(time.Minute)},
+	}}
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := s.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := loaded.Tickets["m/task"]
+	if got == nil || !got.HighWaiting || !got.HighUnblockedAt.Equal(at) || !got.HighChecked || !got.HighAdminSentAt.Equal(at.Add(time.Minute)) {
+		t.Fatalf("поля HIGH не пережили Save/Load: %+v", got)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		t.Fatal(err)
+	}
+	var tickets map[string]json.RawMessage
+	if err := json.Unmarshal(raw["tickets"], &tickets); err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(tickets["m/task"], &fields); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"high_waiting", "high_unblocked_at", "high_checked", "high_admin_sent_at"} {
+		if _, ok := fields[name]; !ok {
+			t.Errorf("в state.json отсутствует поле %q: %s", name, b)
+		}
+	}
+}
+
+func TestHighAdminCycleSendsNotice(t *testing.T) {
+	w := newWorld(ModeOn)
+	w.live["git-admin"] = true
+	s := seeded(w)
+	a := tick("HIGH", "открыт")
+	a.Key, a.Slug, a.BlockedBy = "m/20261104-0950-a", "a", []string{"b"}
+	b := tick("HIGH", "открыт")
+	b.Key, b.Slug, b.BlockedBy = "m/20261104-0951-b", "b", []string{"a"}
+	step(s, []Ticket{a, b}, w)
+	w.now = w.now.Add(5 * time.Hour)
+	ns := step(s, []Ticket{a, b}, w)
+	var keys []string
+	for _, n := range ns {
+		if n.Kind == KindHighAdmin {
+			keys = append(keys, n.Key)
+		}
+	}
+	if !slices.Contains(keys, a.Key) {
+		t.Fatalf("в цикле A ↔ B должно уйти письмо по A при обходе с B, получено %v: %+v", keys, ns)
+	}
+}
+
+func TestHighAdminCycleSuppressedCandidateDoesNotMuteTail(t *testing.T) {
+	w := newWorld(ModeOn)
+	w.live["git-admin"] = true
+	s := seeded(w)
+	a := tick("HIGH", "открыт")
+	a.Key, a.Slug, a.BlockedBy = "m/20261104-0950-a", "a", []string{"b"}
+	b := tick("HIGH", "открыт")
+	b.Key, b.Slug, b.BlockedBy = "m/20261104-0951-b", "b", []string{"a"}
+	c := tick("HIGH", "открыт")
+	c.Key, c.Slug, c.BlockedBy = "m/20261104-0952-c", "c", []string{"b"}
+	ts := []Ticket{a, b, c}
+	step(s, ts, w)
+	s.Tickets[a.Key].Seen = w.now.Add(-5 * time.Hour)
+	s.Tickets[b.Key].Seen = w.now.Add(-5 * time.Hour)
+	s.Tickets[a.Key].HighUnblockedAt = w.now.Add(-5 * time.Hour)
+	s.Tickets[b.Key].HighUnblockedAt = w.now.Add(-5 * time.Hour)
+	s.Tickets[c.Key].Seen = w.now.Add(-3 * time.Hour)
+	s.Tickets[c.Key].HighUnblockedAt = w.now.Add(-3 * time.Hour)
+	s.Tickets[a.Key].Admin, s.Tickets[b.Key].Admin, s.Tickets[c.Key].Admin = mark{}, mark{}, mark{}
+	ns := s.Step(ts, w.view())
+	var cycle *Notice
+	for i := range ns {
+		if ns[i].Kind == KindHighAdmin {
+			if cycle != nil {
+				t.Fatalf("первый проход отправил несколько писем: %+v", ns)
+			}
+			cycle = &ns[i]
+		}
+	}
+	if cycle == nil || cycle.Key != a.Key {
+		t.Fatalf("первый проход цикла должен отправить A, получено %+v", ns)
+	}
+	s.Confirm(*cycle, w.view())
+	w.now = w.now.Add(2 * time.Hour)
+	ns = s.Step(ts, w.view())
+	if !has(ns, KindHighAdmin, "git-admin") || len(highAdminKeys(ns)) != 1 || highAdminKeys(ns)[0] != c.Key {
+		t.Fatalf("подавленный B не должен глушить C; цикл не повторяется: %+v", ns)
+	}
+}
+
+func TestHighAdminCycleExternalConfirmedBlockerSuppressesCycle(t *testing.T) {
+	w := newWorld(ModeOn)
+	w.live["git-admin"] = true
+	s := seeded(w)
+	a := tick("HIGH", "открыт")
+	a.Key, a.Slug, a.BlockedBy = "m/20261104-0950-a", "a", []string{"b", "c"}
+	b := tick("HIGH", "открыт")
+	b.Key, b.Slug, b.BlockedBy = "m/20261104-0951-b", "b", []string{"a"}
+	c := tick("HIGH", "открыт")
+	c.Key, c.Slug = "m/20261104-0952-c", "c"
+	ts := []Ticket{a, b, c}
+	step(s, ts, w)
+	for _, ticket := range ts[:2] {
+		s.Tickets[ticket.Key].Seen = w.now.Add(-5 * time.Hour)
+		s.Tickets[ticket.Key].HighUnblockedAt = w.now.Add(-5 * time.Hour)
+		s.Tickets[ticket.Key].Admin = mark{}
+	}
+	s.Tickets[c.Key].HighAdminSentAt = w.now
+	ns := s.Step(ts, w.view())
+	for _, key := range highAdminKeys(ns) {
+		if key == a.Key {
+			t.Fatalf("подтверждённый внешний блокер должен подавить письмо A: %+v", ns)
+		}
+	}
+}
+
+func TestHighAdminThreeTicketCycleMakesProgress(t *testing.T) {
+	w := newWorld(ModeOn)
+	w.live["git-admin"] = true
+	s := seeded(w)
+	a := tick("HIGH", "открыт")
+	a.Key, a.Slug, a.BlockedBy = "m/20261104-0950-a", "a", []string{"b"}
+	b := tick("HIGH", "открыт")
+	b.Key, b.Slug, b.BlockedBy = "m/20261104-0951-b", "b", []string{"c"}
+	c := tick("HIGH", "открыт")
+	c.Key, c.Slug, c.BlockedBy = "m/20261104-0952-c", "c", []string{"a"}
+	ts := []Ticket{a, b, c}
+	step(s, ts, w)
+	for pass := range 3 {
+		for _, ticket := range ts {
+			st := s.Tickets[ticket.Key]
+			st.Seen = w.now.Add(-10 * time.Hour)
+			st.HighUnblockedAt = w.now.Add(-10 * time.Hour)
+			st.Admin = mark{}
+		}
+		ns := step(s, ts, w)
+		confirmedInCycle := false
+		for _, ticket := range ts {
+			if previouslySentHighAdmin(s.Tickets[ticket.Key]) {
+				confirmedInCycle = true
+			}
+		}
+		if len(highAdminKeys(ns)) == 0 && !confirmedInCycle {
+			t.Fatalf("проход %d не отправил и не сохранил подтверждённое письмо в цикле: %+v", pass+1, ns)
+		}
+		w.now = w.now.Add(5 * time.Hour)
+	}
+}
+
+func TestHighAdminIntersectingCyclesMakeProgress(t *testing.T) {
+	w := newWorld(ModeOn)
+	w.live["git-admin"] = true
+	s := seeded(w)
+	a := tick("HIGH", "открыт")
+	a.Key, a.Slug, a.BlockedBy = "m/20261104-0950-a", "a", []string{"b"}
+	b := tick("HIGH", "открыт")
+	b.Key, b.Slug, b.BlockedBy = "m/20261104-0951-b", "b", []string{"a", "c"}
+	c := tick("HIGH", "открыт")
+	c.Key, c.Slug, c.BlockedBy = "m/20261104-0952-c", "c", []string{"b"}
+	ts := []Ticket{a, b, c}
+	step(s, ts, w)
+	for _, ticket := range ts {
+		st := s.Tickets[ticket.Key]
+		st.Seen = w.now.Add(-5 * time.Hour)
+		st.HighUnblockedAt = w.now.Add(-5 * time.Hour)
+		st.Admin = mark{}
+	}
+	ns := s.Step(ts, w.view())
+	if len(highAdminKeys(ns)) == 0 {
+		t.Fatalf("пересекающиеся циклы A ↔ B и B ↔ C должны отправить хотя бы одно письмо: %+v", ns)
+	}
+}
+
+func highAdminKeys(ns []Notice) []string {
+	var keys []string
+	for _, n := range ns {
+		if n.Kind == KindHighAdmin {
+			keys = append(keys, n.Key)
+		}
+	}
+	return keys
 }
 
 func TestHighAdminSeedMarkDoesNotMuteDependent(t *testing.T) {
