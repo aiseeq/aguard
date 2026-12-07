@@ -921,6 +921,17 @@ func TestForkguardPCPollDoesNotBlockLocalSample(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
 	var firstPoll, releaseOnce sync.Once
 	releasePoll := func() { releaseOnce.Do(func() { close(release) }) }
+	cursorSaveStarted, releaseCursorSave, cursorSaveFinished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var cursorSaveOnce sync.Once
+	releaseCursorWrite := func() { cursorSaveOnce.Do(func() { close(releaseCursorSave) }) }
+	var cursorSaveStartedOnce sync.Once
+	a.forkguardSaveCursorForTest = func(path string, cursor forkguardCursor) error {
+		cursorSaveStartedOnce.Do(func() { close(cursorSaveStarted) })
+		<-releaseCursorSave
+		err := saveForkguardCursor(path, cursor)
+		close(cursorSaveFinished)
+		return err
+	}
 	a.forkguardRemoteDecisions = func(context.Context, *cpuHost, uint64) (forkguardDecisionBatch, error) {
 		firstPoll.Do(func() {
 			close(started)
@@ -930,7 +941,6 @@ func TestForkguardPCPollDoesNotBlockLocalSample(t *testing.T) {
 	}
 	cfg := &config.ForkguardConfig{PC: "pc", Interval: policy.Duration(time.Millisecond)}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	localSample := make(chan struct{}, 1)
 	a.forkguardSampled = func(forkguard.Sample) { localSample <- struct{}{} }
 	sampled := make(chan struct{}, 3)
@@ -943,9 +953,10 @@ func TestForkguardPCPollDoesNotBlockLocalSample(t *testing.T) {
 		defer close(done)
 		a.forkguardRun(ctx, cfg)
 	}()
-	// Курсор пишется в stateDir: дождаться выхода forkguardRun (он ждёт опрос PC) до очистки TempDir.
+	// Курсор пишется в stateDir. Разблокировать все I/O перед TempDir cleanup, в том числе при падении теста.
 	t.Cleanup(func() {
 		releasePoll()
+		releaseCursorWrite()
 		cancel()
 		<-done
 	})
@@ -958,6 +969,29 @@ func TestForkguardPCPollDoesNotBlockLocalSample(t *testing.T) {
 	case <-localSample:
 	case <-time.After(100 * time.Millisecond):
 		t.Fatal("local sample waited for remote ssh")
+	}
+	releasePoll()
+	select {
+	case <-cursorSaveStarted:
+	case <-time.After(time.Second):
+		t.Fatal("PC poll did not start saving its cursor")
+	}
+	cancel()
+	select {
+	case <-done:
+		t.Fatal("forkguardRun returned while the PC cursor write was still blocked")
+	default:
+	}
+	releaseCursorWrite()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("forkguardRun did not wait for the PC cursor write")
+	}
+	select {
+	case <-cursorSaveFinished:
+	default:
+		t.Fatal("forkguardRun returned before the PC cursor write finished")
 	}
 }
 
