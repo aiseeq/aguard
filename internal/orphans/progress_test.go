@@ -60,7 +60,7 @@ func TestInvalidAwakeResetsProgressWindow(t *testing.T) {
 			tree := Tree{Root: p, Members: []*proc.Proc{p}, Verdict: Reap, DeadBy: now.Add(-5 * time.Hour)}
 			key := tree.RootKey()
 			st := &State{Windows: map[string]WindowBase{key: {
-				At: now.Add(-time.Hour), Awake: invalidAwake, Known: true,
+				At: now.Add(-time.Hour), Awake: invalidAwake, BootID: "test-boot", Known: true,
 				Counters: map[string]Counters{"200@20000": {}},
 			}}}
 			trees := []Tree{tree}
@@ -274,7 +274,7 @@ func TestProgressClockResetSeedsNewWindowAndWaits(t *testing.T) {
 	tree := Tree{Root: p, Members: []*proc.Proc{p}, Verdict: Reap, DeadBy: now.Add(-5 * time.Hour)}
 	key := tree.RootKey()
 	st := &State{Windows: map[string]WindowBase{
-		key: {At: now.Add(-5 * time.Hour), Awake: 9 * time.Hour, Known: true, Counters: map[string]Counters{"200@20000": {}}},
+		key: {At: now.Add(-5 * time.Hour), Awake: 9 * time.Hour, BootID: "test-boot", Known: true, Counters: map[string]Counters{"200@20000": {}}},
 	}}
 	awake := 2 * time.Hour
 	trees := []Tree{tree}
@@ -337,7 +337,8 @@ func TestProgressWindowResetDropsPreviousResult(t *testing.T) {
 	}
 
 	trees[0].Verdict = Wait
-	ApplyProgress(trees, measure, st, now.Add(30*time.Minute), 30*time.Minute, time.Hour, "new-boot")
+	// база после сброса — awake 2 ч: 2 ч 30 мин — окно ещё не закрыто, но и не откат awake.
+	ApplyProgress(trees, measure, st, now.Add(30*time.Minute), 2*time.Hour+30*time.Minute, time.Hour, "new-boot")
 	if trees[0].Verdict == Busy {
 		t.Fatalf("до закрытия нового окна применён результат прошлого окна: %+v", trees[0])
 	}
