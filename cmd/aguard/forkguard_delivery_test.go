@@ -866,6 +866,53 @@ func TestForkguardPCWorkerFallsBackToLeadWithoutOwner(t *testing.T) {
 	}
 }
 
+func TestForkguardPCWorkerFallsBackToLeadWhenOwnerLetterFails(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		ownerError bool
+	}{
+		{name: "owner letter fails", ownerError: true},
+		{name: "owner letter succeeds"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _ := forkguardDeliveryFixture(t)
+			jobs := t.TempDir()
+			a.workerJobsDir = jobs
+			if err := os.MkdirAll(filepath.Join(jobs, "1206-0828-fix-bug"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(jobs, "1206-0828-fix-bug", "job.json"), []byte(`{"id":"1206-0828-fix-bug","master":"owner"}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			a.forkguardAlive = func() (map[string]session.Info, error) {
+				return map[string]session.Info{"owner": {Name: "owner"}, "lead": {Name: "lead"}}, nil
+			}
+			var recipients, messages []string
+			a.forkguardSend = func(_ map[string]session.Info, to string, _ bool, _ guide.Kind, msg string) error {
+				recipients = append(recipients, to)
+				messages = append(messages, msg)
+				if tc.ownerError && to == "owner" {
+					return errors.New("owner session unavailable")
+				}
+				return nil
+			}
+
+			a.forkguardPCWorkerLetter(pcWorkerDecision("worker-proj.0123456789abcdef.scope"), "1206-0828-fix-bug", "действие выполнено", "lead")
+
+			if tc.ownerError {
+				if len(recipients) != 2 || recipients[0] != "owner" || recipients[1] != "lead" {
+					t.Fatalf("recipients=%v; want owner then lead", recipients)
+				}
+				if !strings.HasPrefix(messages[1], messages[0]) || !strings.Contains(messages[1], "хозяину owner не доставлено: owner session unavailable") {
+					t.Fatalf("fallback message=%q; original=%q", messages[1], messages[0])
+				}
+			} else if len(recipients) != 1 || recipients[0] != "owner" {
+				t.Fatalf("recipients=%v; want only owner", recipients)
+			}
+		})
+	}
+}
+
 func TestForkguardPCPollDoesNotBlockLocalSample(t *testing.T) {
 	a := &app{log: slog.New(slog.NewTextHandler(io.Discard, nil)), cpu: map[string]*cpuHost{"pc": {ssh: "pc"}}, stateDir: t.TempDir()}
 	a.forkguardHostname = func() (string, error) { return "laptop", nil }

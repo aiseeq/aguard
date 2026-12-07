@@ -696,6 +696,12 @@ func (a *app) forkguardPCWorkerLetter(d forkguard.Decision, id, outcome, lead st
 	msg += " Перезапуск: проверьте задачу и повторите команду владельца."
 	if err := a.forkguardSendLetter(alive, to, msg); err != nil {
 		a.log.Warn("forkguard letter failed", "unit", d.Unit.Name, "to", to, "err", err)
+		if to != lead && lead != "" {
+			fallback := fmt.Sprintf("%s хозяину %s не доставлено: %v.", msg, to, err)
+			if leadErr := a.forkguardSendLetter(alive, lead, fallback); leadErr != nil {
+				a.log.Warn("forkguard letter failed", "unit", d.Unit.Name, "to", lead, "err", leadErr)
+			}
+		}
 	}
 }
 
