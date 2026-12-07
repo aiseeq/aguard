@@ -120,6 +120,37 @@ func TestSuperviseCompact(t *testing.T) {
 	})
 }
 
+func TestCompactWaitsPastNoticeTimeout(t *testing.T) {
+	oldTimeout := compactTimeout
+	compactTimeout = 40 * time.Millisecond
+	t.Cleanup(func() { compactTimeout = oldTimeout })
+
+	w := newWorld(t)
+	d := w.dir
+	write(t, w.claude, "#!/bin/sh\nsleep 0.2\necho compact-done\n")
+	if err := os.Chmod(w.claude, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	journalFile := filepath.Join(d, "restart.log")
+	write(t, filepath.Join(d, "config.json"), `{"restart":{"journal":"`+journalFile+`"}}`)
+	run := fakeTool(t, filepath.Join(d, "bin"), "systemd-run", `while [ "$1" != "--" ]; do shift; done
+shift
+exec "$@"`)
+	l := launcher{systemdRun: run, claude: w.claude, home: d, configFile: filepath.Join(d, "config.json")}
+	stop, err := l.compactSession(make(chan os.Signal), "test-compact", nil, outcome{name: "x-master", sessionID: "s1"})
+	if err != nil || stop != 0 {
+		t.Fatalf("compactSession = (%v, %v), want (0, nil)", stop, err)
+	}
+	journalText := strings.Join(readLines(t, journalFile), "\n")
+	if !strings.Contains(journalText, "сжатие идёт дольше 40ms, жду") {
+		t.Errorf("нет уведомления о долгом сжатии:\n%s", journalText)
+	}
+	if !strings.Contains(journalText, "x-master: /compact --resume s1") || !strings.Contains(journalText, "сжал, поднимаю") ||
+		strings.Contains(journalText, "остановлено сигналом") {
+		t.Errorf("нет обычного результата завершившегося сжатия:\n%s", journalText)
+	}
+}
+
 // superviseCompact — сжатие в act целиком: aguard отвечает answer; подъём — --resume s1 и line, в журнале — lostLine
 // (пусто — строк о таймерах нет).
 func superviseCompact(t *testing.T, answer string, line []string, lostLine string) {

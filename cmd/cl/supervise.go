@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -82,8 +81,8 @@ const (
 	eventReset = "сброс"
 )
 
-// compactTimeout — срок на `claude -p … /compact`: сжатие большой беседы идёт минуты, дольше — зависло.
-const compactTimeout = 10 * time.Minute
+// compactTimeout — срок, после которого cl сообщает, что /compact всё ещё идёт.
+var compactTimeout = 10 * time.Minute
 
 // supervise запускает claude и поднимает его снова с той же беседой, если он вышел по сигналу перезапуска от cl.
 // Любой другой выход (/exit, Ctrl+C, Ctrl+D, закрытие вкладки, сбой) — выход cl с кодом claude.
@@ -194,7 +193,7 @@ func (l launcher) compactSession(sigs <-chan os.Signal, unit string, keep []stri
 	cmd.Env = env
 	var output bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &output, &output
-	fmt.Fprintln(os.Stderr, "cl: сжимаю беседу (/compact) и подниму её снова — до", compactTimeout)
+	fmt.Fprintln(os.Stderr, "cl: сжимаю беседу (/compact), подниму её снова после завершения")
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
 		return 0, fmt.Errorf("сжатие не запустилось: %w", err)
@@ -226,11 +225,10 @@ func (l launcher) compactSession(sigs <-chan os.Signal, unit string, keep []stri
 				}
 			}
 		case <-timer.C:
-			// claude мог выйти сам в последний миг, и горутина Wait его уже прибрала: это не отказ остановки
-			_, err := proc.StopChild(cmd.Process.Pid, 0, func() error { return cmd.Process.Kill() })
-			if err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, fs.ErrNotExist) {
-				journal(cfg.Restart.Journal, time.Now(), fmt.Sprintf("%s: сжатие дольше %v, не убил: %v", out.name, compactTimeout, err))
-			}
+			line := fmt.Sprintf("%s: сжатие идёт дольше %v, жду", out.name, compactTimeout)
+			fmt.Fprintln(os.Stderr, "cl:", line)
+			journal(cfg.Restart.Journal, time.Now(), line)
+			timer.Reset(compactTimeout)
 		}
 	}
 }

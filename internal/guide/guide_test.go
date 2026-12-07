@@ -690,7 +690,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		"cmd/aguard/forkguard.go:forkguardExecCommand": "CommandContext",
 
 		"cmd/cl/supervise.go:signalChild": "SignalChild", "cmd/cl/supervise.go:watch": "signalChild",
-		"cmd/cl/supervise.go:compactSession": "StopChild", "cmd/cl/console.go:start": "stopChild",
+		"cmd/cl/supervise.go:compactSession": "signalChild", "cmd/cl/console.go:start": "stopChild",
 		"cmd/cl/console.go:stopChild": "StopChild", "internal/track/check.go:Check": "stopChild",
 		"internal/track/check.go:stopChild":                   "StopChild",
 		"cmd/aguard/journal_lag.go:stopJournalProcess":        "journalStopChild",
