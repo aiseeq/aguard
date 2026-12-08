@@ -39,6 +39,18 @@ func TestKernelOverWithMainRoutesKernelWithoutOwnerTicket(t *testing.T) {
 	if !letterToLead {
 		t.Fatalf("urgent kernel case: no letter to lead: %+v", acts)
 	}
+	writer := iowatch.Case{DurMS: 3000, Culprits: &iowatch.Culprit{Main: "/user.slice/clickhouse.service", MainWrite: 1033 << 20,
+		KernelWrite: 1236 << 20}}
+	writerRoute, err := (&ioOwnerFinder{units: map[string]string{"clickhouse.service": "akit-master"}}).routeCase(&writer)
+	if err != nil || writerRoute.Class != "clickhouse" || writerRoute.Owner != "akit-master" || writerRoute.NoTicket {
+		t.Fatalf("real kernel-over main writer lost its route: %+v, err=%v", writerRoute, err)
+	}
+	statWriter := iowatch.Case{DurMS: 3000, Culprits: &iowatch.Culprit{Main: "/system.slice/docker.service", MainValue: 5 << 20, MainWrite: 5 << 20,
+		CgroupWrite: []iowatch.Ranked{{Name: "docker.service", Value: 107 << 20}}, KernelWrite: 200 << 20}}
+	statRoute, err := (&ioOwnerFinder{units: map[string]string{"docker.service": "docker-master"}}).routeCase(&statWriter)
+	if err != nil || statRoute.Class != "docker" || statRoute.Owner != "docker-master" {
+		t.Fatalf("io.stat writer lost its route: %+v, err=%v", statRoute, err)
+	}
 	control := c
 	control.Culprits = &iowatch.Culprit{Main: "chrome.service", MainValue: 800 << 20,
 		MainWrite: 800 << 20, KernelWrite: 200 << 20, DeviceWrite: 1000 << 20}

@@ -192,6 +192,24 @@ func (c *Culprit) KernelOver() bool {
 	return c != nil && (c.MainValue > 0 && c.KernelWrite > c.MainValue || c.Foreign.Value > 0 && c.KernelWrite > c.Foreign.Value || c.Main == "" && c.MainValue == 0 && c.KernelWrite > 0) && c.KernelWrite >= c.Foreign.Value
 }
 
+// KernelBackground означает, что фон ядра перевешивает и главная cgroup сама писала меньше половины KernelWrite.
+// Для главной учитывается io.stat и мера CgroupDirty, если она выбрана владельцем writeback.
+func (c *Culprit) KernelBackground() bool {
+	if c == nil || c.SnapshotDeletion() || !c.KernelOver() {
+		return false
+	}
+	mainWrite := max(c.MainWrite, cgroupIOStatWrite(c.CgroupWrite, c.Main))
+	if owner := kernelDirtyWritebackOwner(c.CgroupDirty, c.CgroupWrite, c.CgroupOwn); owner != "" && CgroupName(owner) == CgroupName(c.Main) {
+		for _, dirty := range c.CgroupDirty {
+			if dirty.Name == owner {
+				mainWrite = max(mainWrite, dirty.Value)
+				break
+			}
+		}
+	}
+	return mainWrite >= 0 && mainWrite < c.KernelWrite-mainWrite
+}
+
 // cleanerBusyMS — CPU btrfs-cleaner за окно, с которого он виновник фона ядра: за 17 дней (до 03.11) поток набрал
 // 498 с, в среднем ~1 мс на 10-секундное окно, а при удалении снапшотов 03.11 01:22 — 2,4 с за минуту.
 const cleanerBusyMS = 100
@@ -794,15 +812,22 @@ func kernelWritebackMain(cul *Culprit, sum *Culprits) (string, bool) {
 	if cul.SnapshotDeletion() {
 		return "", false
 	}
-	dirty := Rank(sum.CgroupDirty, 2)
-	if len(dirty) > 0 && dirty[0].Value >= writebackOwnerMin && dirty[0].Value >= 2*dirtyValue(dirty, 1) &&
-		dirty[0].Value >= maxOtherCgroupWrite(cul.CgroupWrite, cul.CgroupOwn, dirty[0].Name) {
-		return cgroupNameOrPath(sum, dirty[0].Name), false
+	if owner := kernelDirtyWritebackOwner(Rank(sum.CgroupDirty, 2), cul.CgroupWrite, cul.CgroupOwn); owner != "" {
+		return cgroupNameOrPath(sum, owner), false
 	}
+	dirty := Rank(sum.CgroupDirty, 2)
 	if writer, ok := strongWritebackCgroup(cul.CgroupWrite, cul.CgroupOwn, dirtyValue(dirty, 0)); ok {
 		return cgroupNameOrPath(sum, writer), true
 	}
 	return "", false
+}
+
+func kernelDirtyWritebackOwner(dirty, writes []Ranked, own map[string]int64) string {
+	if len(dirty) > 0 && dirty[0].Value >= writebackOwnerMin && dirty[0].Value >= 2*dirtyValue(dirty, 1) &&
+		dirty[0].Value >= maxOtherCgroupWrite(writes, own, dirty[0].Name) {
+		return dirty[0].Name
+	}
+	return ""
 }
 
 func cgroupIOStatWrite(items []Ranked, main string) int64 {

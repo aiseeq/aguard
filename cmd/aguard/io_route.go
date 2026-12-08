@@ -89,7 +89,7 @@ func (o *ioOwnerFinder) routeAttribution(c *iowatch.Case) (ioroute.Case, error) 
 	}
 	// Фон ядра больше всего I/O главной: главная не виновник, класс и маршрут — как у фона ядра без главной
 	// (неделя 01–08.12: 70 из 107 случаев с главной, грязных страниц у cgroup — единицы МБ при гигабайтах фона).
-	if cul.KernelOver() {
+	if cul.KernelBackground() {
 		rc.Class, rc.Generic = "kernel", true
 		return rc, nil
 	}

@@ -173,9 +173,40 @@ func (r *processReader) keepProcess(pid int, p Process, entry *procEntry, s *Ste
 	r.collect(p)
 }
 
+// procDepth — число известных предков процесса в r.procs; переиспользованный pid может замкнуть цепочку, поэтому
+// шагов не больше, чем процессов.
+func (r *processReader) procDepth(pid int) int {
+	d := 0
+	for e := r.procs[pid]; e != nil && e.ppid > 0 && d < len(r.procs); d++ {
+		if e = r.procs[e.ppid]; e == nil {
+			break
+		}
+	}
+	return d
+}
+
 func (r *processReader) forgetUnseen() {
+	var gone []int
 	for pid, e := range r.procs {
 		if e.pass != r.pass {
+			gone = append(gone, pid)
+		}
+	}
+	if len(gone) > 1 {
+		// Внуки раньше родителей: итог ушедших детей переносится вверх по цепочке, порядок map не влияет.
+		depths := make(map[int]int, len(gone))
+		for _, pid := range gone {
+			depths[pid] = r.procDepth(pid)
+		}
+		slices.SortFunc(gone, func(a, b int) int {
+			if da, db := depths[a], depths[b]; da != db {
+				return db - da
+			}
+			return a - b
+		})
+	}
+	for _, pid := range gone {
+		if e := r.procs[pid]; e != nil && e.pass != r.pass {
 			r.forget(pid, e)
 		}
 	}

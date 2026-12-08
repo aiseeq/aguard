@@ -1950,32 +1950,44 @@ func TestSummarizeKernelOverClassAndMainWriterControl(t *testing.T) {
 			MainWrite: 195 << 20, MainRead: 175 << 20, KernelWrite: 1096 << 20, DeviceWrite: 1291 << 20}},
 		{Start: now.Add(time.Minute), DurMS: 3000, Culprits: &Culprit{Main: "/system.slice/app.service", MainValue: 800 << 20,
 			MainWrite: 800 << 20, KernelWrite: 200 << 20, DeviceWrite: 1000 << 20}},
+		{Start: now.Add(2 * time.Minute), DurMS: 3000, Culprits: &Culprit{Main: "/system.slice/clickhouse.service", MainValue: 1033 << 20,
+			MainWrite: 1033 << 20, KernelWrite: 1236 << 20}},
+		{Start: now.Add(3 * time.Minute), DurMS: 3000, Culprits: &Culprit{Main: "/system.slice/docker.service", MainValue: 5 << 20,
+			MainWrite: 5 << 20, CgroupWrite: []Ranked{{Name: "docker.service", Value: 107 << 20}}, KernelWrite: 200 << 20}},
+		{Start: now.Add(4 * time.Minute), DurMS: 3000, Culprits: &Culprit{Main: "/user.slice/agent.service", MainValue: 10 << 20,
+			MainWrite: 10 << 20, CgroupDirty: []Ranked{{Name: "agent.service", Value: 300 << 20}},
+			CgroupWrite: []Ranked{{Name: "agent.service", Value: 20 << 20}}, CgroupOwn: map[string]int64{"agent.service": 20 << 20}, KernelWrite: 500 << 20}},
 	}
 	s := Summarize(cases, now, now.Add(time.Hour), 0)
 	got := map[string]int{}
 	for _, row := range s.Main {
 		got[row.Name] = row.Cases
 	}
-	if got["фон ядра"] != 1 || got["com.google.Chrome"] != 0 || got["app.service"] != 1 {
+	if got["фон ядра"] != 1 || got["com.google.Chrome"] != 0 || got["app.service"] != 1 || got["clickhouse.service"] != 1 ||
+		got["docker.service"] != 1 || got["agent.service"] != 1 {
 		t.Fatalf("main classes = %+v", s.Main)
 	}
 }
 
-func TestForgetCarriesGrandchildExitAccountingToGrandparent(t *testing.T) {
-	r := &processReader{pass: 10, exited: map[int]*exitedChildren{}}
-	bash := &procEntry{ppid: 10, read: 10, write: 20}
-	r.forget(30, &procEntry{ppid: 20, read: 30, write: 40}) // внук уже был приписан bash
-	r.forget(20, bash)                                      // bash уходит до применения exited
-	if _, ok := r.exited[20]; ok {
-		t.Fatalf("осиротевший вычет остался: %+v", r.exited)
-	}
-	if got := r.exited[10]; got == nil || got.read != 40 || got.write != 60 {
-		t.Fatalf("вычет у claude = %+v, want read=40 write=60", got)
-	}
-	r.all = []Process{{PID: 10, ReadBytes: 100, WriteBytes: 120}}
-	r.applyExited()
-	if got := r.all[0]; got.ReadBytes != 60 || got.WriteBytes != 60 || !got.Children {
-		t.Fatalf("claude получил повторный I/O внука: %+v", got)
+func TestForgetUnseenCarriesGrandchildExitAccountingBottomUp(t *testing.T) {
+	for range 50 {
+		r := &processReader{pass: 10, exited: map[int]*exitedChildren{}, procs: map[int]*procEntry{
+			10: {ppid: 1, read: 10, write: 20, pass: 9},
+			20: {ppid: 10, read: 0, write: 0, pass: 9}, // bash без своего I/O
+			30: {ppid: 20, read: 30, write: 40, pass: 9},
+		}}
+		r.forgetUnseen() // порядок map не должен влиять на перенос к init
+		if _, ok := r.exited[20]; ok || r.exited[10] != nil {
+			t.Fatalf("осиротевший вычет остался: %+v", r.exited)
+		}
+		if got := r.exited[1]; got == nil || got.read != 40 || got.write != 60 {
+			t.Fatalf("вычет у init = %+v, want read=40 write=60", got)
+		}
+		r.all = []Process{{PID: 1, ReadBytes: 100, WriteBytes: 120}}
+		r.applyExited()
+		if got := r.all[0]; got.ReadBytes != 60 || got.WriteBytes != 60 || !got.Children {
+			t.Fatalf("дед получил повторный I/O внука: %+v", got)
+		}
 	}
 }
 
