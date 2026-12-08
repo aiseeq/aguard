@@ -186,8 +186,8 @@ func TestTicketClassAndSlugN(t *testing.T) {
 	for in, want := range map[string]string{"adream.service": "adream", "com.google.Chrome": "com-google-chrome", "tab(2164408).scope": "tab",
 		"plocate-updatedb": "plocate-updatedb", "": "", "dream-evals-1525968.scope": "dream-evals", "docker-99b2d0ff9fc9": "docker",
 		"worker-io-3346494.scope": "worker-io", "session-c836.scope": "session-c836", "go": "go", "sc2-replay-sort.service": "sc2-replay-sort"} {
-		if got := ticketClass(in); got != want {
-			t.Errorf("ticketClass(%q) = %q, want %q", in, got, want)
+		if got := ioroute.TicketClass(in); got != want {
+			t.Errorf("TicketClass(%q) = %q, want %q", in, got, want)
 		}
 	}
 	for slug, want := range map[string]int{"io-freeze-go": 1, "io-freeze-go-2": 2, "io-freeze-gopls": 0, "io-freeze-go-x": 0, "io-freeze-go-1": 0} {

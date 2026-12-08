@@ -147,7 +147,7 @@ func TestTicketOwnerRoutesTicketsAndCrossCheck(t *testing.T) {
 
 func TestCrossCheckSkipsConfiguredWrappers(t *testing.T) {
 	cfg := testConfig()
-	cfg.Wrappers = []string{"bash"}
+	cfg.Wrappers = []string{"Bash"}
 	for _, tc := range []struct {
 		class     string
 		wantCross bool

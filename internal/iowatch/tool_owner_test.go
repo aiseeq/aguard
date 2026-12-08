@@ -28,6 +28,31 @@ func TestLeafProcFromMainCgroup(t *testing.T) {
 	}
 }
 
+func TestLeafProcNormalizesConfiguredWrapperName(t *testing.T) {
+	main := "/agents/bash.service"
+	c := SumCulprits([]Step{{Processes: []Process{
+		{PID: 1, Comm: "bash", WriteBytes: 1000, Cgroup: main},
+		{PID: 2, Comm: "python", WriteBytes: 300, Cgroup: main},
+	}}})
+	if got := c.LeafProc(main, []string{"Bash"}); got != "python(2)" {
+		t.Fatalf("лист при wrapper Bash = %q, want python(2)", got)
+	}
+}
+
+func TestConfigRoutePassesWrappers(t *testing.T) {
+	cfg := Default()
+	cfg.Wrappers = []string{"Bash", "python3.12"}
+	got := cfg.Route().Wrappers
+	if len(got) != len(cfg.Wrappers) {
+		t.Fatalf("Route().Wrappers = %v, want %v", got, cfg.Wrappers)
+	}
+	for i := range got {
+		if got[i] != cfg.Wrappers[i] {
+			t.Fatalf("Route().Wrappers = %v, want %v", got, cfg.Wrappers)
+		}
+	}
+}
+
 func TestLeafProcEmptyWhenMainIsNotWrapper(t *testing.T) {
 	main := "/agents/worker.service"
 	c := SumCulprits([]Step{{Processes: []Process{
