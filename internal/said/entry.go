@@ -159,7 +159,7 @@ func Append(path string, entries []Entry) error {
 
 // Candidates — прежние записи той же области (или global), у которых больше всего общих слов с текстом: кандидаты
 // на supersedes. Отменённые уже (есть более поздняя запись с supersedes на них) не предлагаются.
-func Candidates(entries []Entry, scope, text string, limit int) []Entry {
+func Candidates(entries []Entry, scope, text, session string, limit int) []Entry {
 	words := map[string]bool{}
 	for _, w := range strings.FieldsFunc(strings.ToLower(text), notWord) {
 		if len([]rune(w)) >= 4 {
@@ -173,7 +173,7 @@ func Candidates(entries []Entry, scope, text string, limit int) []Entry {
 		}
 	}
 	type scored struct{ i, n int }
-	var list []scored
+	var matched, recentSameSession []scored
 	for i := range entries {
 		e := &entries[i]
 		if gone[e.Ref] || (e.Scope != scope && e.Scope != "global" && scope != "global") {
@@ -186,17 +186,25 @@ func Candidates(entries []Entry, scope, text string, limit int) []Entry {
 			}
 		}
 		if n >= 2 {
-			list = append(list, scored{i, n})
+			matched = append(matched, scored{i: i, n: n})
+		} else if session != "" && e.Session == session {
+			recentSameSession = append(recentSameSession, scored{i: i})
 		}
 	}
-	slices.SortStableFunc(list, func(a, b scored) int {
+	slices.SortStableFunc(matched, func(a, b scored) int {
 		if a.n != b.n {
 			return b.n - a.n
 		}
 		return entries[b.i].Time.Compare(entries[a.i].Time)
 	})
-	out := make([]Entry, 0, min(limit, len(list)))
-	for _, s := range list[:min(limit, len(list))] {
+	slices.SortStableFunc(recentSameSession, func(a, b scored) int {
+		return entries[b.i].Time.Compare(entries[a.i].Time)
+	})
+	out := make([]Entry, 0, min(limit, len(matched)+3))
+	for _, s := range matched[:min(limit, len(matched))] {
+		out = append(out, entries[s.i])
+	}
+	for _, s := range recentSameSession[:min(3, max(0, limit-len(out)), len(recentSameSession))] {
 		out = append(out, entries[s.i])
 	}
 	return out

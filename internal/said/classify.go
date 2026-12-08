@@ -37,6 +37,7 @@ func (c *Config) OnCodex() bool { return c.Model != "opus" }
 type Item struct {
 	Kind       string `json:"kind"`
 	Quote      string `json:"quote"`
+	About      string `json:"about,omitempty"`
 	Scope      string `json:"scope"`
 	Words      string `json:"words"`
 	Supersedes string `json:"supersedes"`
@@ -128,7 +129,7 @@ func (c *Config) Classify(ctx context.Context, model Model, p *Pending, home str
 	rec := Record{At: now, Said: ev.At, Session: ev.Session, Name: ev.Name, Ref: ref, Chars: len([]rune(ev.Text)),
 		Attempt: p.Attempts}
 	project := tilde(projectDir(ev.Cwd), home)
-	candidates := Candidates(prior, project, ev.Text, c.Candidates)
+	candidates := Candidates(prior, project, ev.Text, ev.Session, c.Candidates)
 	ctx, cancel := context.WithTimeout(ctx, c.Timeout.D())
 	defer cancel()
 	start := time.Now()
@@ -168,8 +169,12 @@ func (c *Config) Classify(ctx context.Context, model Model, p *Pending, home str
 			it.Supersedes = ""
 		}
 		rec.Items = append(rec.Items, it)
+		words := strings.ToLower(squash(it.Words))
+		if it.Kind == KindDecision {
+			words = strings.TrimSpace(words + " " + strings.ToLower(squash(it.About)))
+		}
 		entries = append(entries, Entry{Time: ev.At.Local(), Session: ev.Session, Name: ev.Name, Project: project,
-			Scope: it.Scope, Kind: it.Kind, Words: strings.ToLower(squash(it.Words)), Quote: strings.TrimSpace(it.Quote),
+			Scope: it.Scope, Kind: it.Kind, Words: words, Quote: strings.TrimSpace(it.Quote),
 			Ref: ref, Supersedes: it.Supersedes})
 	}
 	return rec, entries
