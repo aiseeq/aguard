@@ -241,6 +241,30 @@ func TestAnswerAccountDialogTranscriptAndOrdinaryScreen(t *testing.T) {
 	}
 }
 
+// Ответ модели после записи окна учётки снимает застой: окно закрыто, довода account-dialog больше нет.
+func TestAnswerAccountDialogClearedByModelReply(t *testing.T) {
+	now := time.Now()
+	ts := now.UTC().Format(time.RFC3339Nano)
+	dialog := `{"type":"assistant","timestamp":"` + ts + `","isApiErrorMessage":true,"apiError":"stored_login_refused","error":"invalid_request"}`
+	reply := `{"type":"assistant","timestamp":"` + ts + `","message":{"content":[{"type":"text","text":"ответ"}]}}`
+	w := newSessionWorld(t, worldTimes{now: now, turnAgo: 20 * time.Minute, ttyAgo: 30 * time.Minute}, dialog, reply)
+	w.link(t, 4248)
+	cfg, cc := Default(t.TempDir(), t.TempDir()), DefaultCompact()
+	j := NewJudge(t.TempDir())
+	j.paths = &w.p
+	a := j.Answer(&cfg, &cc, Request{V: Version, Pid: 4248}, now)
+	if a.Error != "" {
+		t.Fatalf("ошибка ответа: %s", a.Error)
+	}
+	for label, reasons := range map[string][]Reason{
+		"restart": a.Against, "compact": a.CompactAgainst, "reset": a.ResetAgainst,
+	} {
+		if slices.ContainsFunc(reasons, func(r Reason) bool { return r.Code == "account-dialog" }) {
+			t.Errorf("%s: ответ модели после окна учётки не снял довод account-dialog: %+v", label, reasons)
+		}
+	}
+}
+
 // Ответ проходит через JSON целиком: поля вердикта не затеняются полями ответа с тем же именем.
 func TestAnswerJSONRoundTrip(t *testing.T) {
 	in := Answer{V: Version, Verdict: Verdict{Restart: true, ArgsStale: true}, Stale: "файл настроек роли: нет → /x.json"}
