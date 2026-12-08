@@ -1969,6 +1969,21 @@ func TestSummarizeKernelOverClassAndMainWriterControl(t *testing.T) {
 	}
 }
 
+// Переиспользованный pid может замкнуть цепочку предков: глубина конечна, проход не виснет.
+func TestProcDepthStopsOnReusedPIDCycle(t *testing.T) {
+	r := &processReader{procs: map[int]*procEntry{20: {ppid: 30}, 30: {ppid: 20}}}
+	done := make(chan int, 1)
+	go func() { done <- r.procDepth(20) }()
+	select {
+	case d := <-done:
+		if d > len(r.procs) {
+			t.Fatalf("глубина %d больше числа процессов %d", d, len(r.procs))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("procDepth не вышел из цикла предков")
+	}
+}
+
 func TestForgetUnseenCarriesGrandchildExitAccountingBottomUp(t *testing.T) {
 	for range 50 {
 		r := &processReader{pass: 10, exited: map[int]*exitedChildren{}, procs: map[int]*procEntry{
