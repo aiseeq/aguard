@@ -10,6 +10,6 @@ while IFS= read -r line; do
       printf '%s\n' "$line" >> "$FAKE_CODEX_CALLS"
       id=$(sed -n 's/.*"id":\([0-9]*\).*/\1/p' <<<"$line")
       [[ "$FAKE_CODEX_OUTCOME" == "hang" ]] || printf '{"id":%s,"result":{"outcome":"%s"}}\n' "$id" "$FAKE_CODEX_OUTCOME" ;;
-    *'"id":2'*) printf '{"id":2,"result":%s}\n' "$(cat "${FAKE_CODEX_ANSWER:-$CODEX_HOME/answer.json}")" ;;
+    *'"id":2'*) printf '{"id":2,"result":%s}\n' "$(<"${FAKE_CODEX_ANSWER:-$CODEX_HOME/answer.json}")" ;;
   esac
 done
