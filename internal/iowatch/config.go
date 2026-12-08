@@ -42,7 +42,7 @@ type Config struct {
 	CrossWindow   policy.Duration   `toml:"cross_window"`   // класс у двух хозяев за столько — письмо лиду, раз за окно на класс
 	Owners        map[string]string `toml:"owners"`         // служба (unit) → сессия-хозяин; agent-*.scope и бойцы worker — сами
 	Tools         map[string]string `toml:"tools"`          // имя процесса → сессия-хозяин инструмента; например tl = "akit-master"
-	Wrappers      []string          `toml:"wrappers"`       // процессы-обёртки для выбора листового процесса
+	Wrappers      []string          `toml:"wrappers"`       // имена обёрток; сравниваются после нормализации регистра, точек и хвостов -N
 	Tk            string            `toml:"tk"`             // путь к tk: тикеты хозяевам
 	QuietBytes    int64             `toml:"quiet_bytes"`    // обмен с диском меньше — случай тихий (простой без трафика)
 	CasesKeep     policy.Duration   `toml:"cases_keep"`     // срок сводок случаев

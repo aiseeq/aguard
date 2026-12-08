@@ -315,7 +315,7 @@ machine_n = 6        # столько несрочных случаев за ser
 machine_owners = 3
 cross_window = "24h" # класс (служба, главный процесс) у двух хозяев за окно — письмо лиду, раз за окно на класс; классы из wrappers не считаются
 tk = "~/bin/tk"      # тикеты io-freeze-<класс> в проекты хозяев
-wrappers = ["codex", "claude", "bash", "sh", "node", "worker", "python3", "timeout", "conmon"]
+wrappers = ["codex", "claude", "bash", "sh", "node", "worker", "python3", "timeout", "conmon"] # имена сравниваются после нормализации регистра, точек и хвостов -N
 # Список заменяет умолчание целиком; [] выключает выбор листа и снова включает письмо io.cross по этим классам.
 # [io.owners]        # служба → сессия-хозяин; agent-*.scope, бойцы worker и временные scope с scratchpad сессии — сами
 # "adream.service" = "dream-master"

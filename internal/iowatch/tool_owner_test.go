@@ -39,6 +39,20 @@ func TestLeafProcNormalizesConfiguredWrapperName(t *testing.T) {
 	}
 }
 
+func TestLeafProcPythonVersionWrapperNormalization(t *testing.T) {
+	main := "/agents/python.service"
+	c := SumCulprits([]Step{{Processes: []Process{
+		{PID: 1, Comm: "python3.12", WriteBytes: 1000, Cgroup: main},
+		{PID: 2, Comm: "worker", WriteBytes: 300, Cgroup: main},
+	}}})
+	if got := c.LeafProc(main, []string{"python3.12"}); got != "worker(2)" {
+		t.Fatalf("python3.12 wrapper did not expose leaf: %q", got)
+	}
+	if got := c.LeafProc(main, []string{"python3"}); got != "" {
+		t.Fatalf("python3 incorrectly matched python3.12: %q", got)
+	}
+}
+
 func TestConfigRoutePassesWrappers(t *testing.T) {
 	cfg := Default()
 	cfg.Wrappers = []string{"Bash", "python3.12"}

@@ -54,6 +54,57 @@ func TestShortCaseTicketNoLetter(t *testing.T) {
 	}
 }
 
+func TestWrapperNormalizationIsConsistentAcrossLeafAndCross(t *testing.T) {
+	for _, tc := range []struct {
+		wrapper string
+		leaf    bool
+		cross   bool
+	}{
+		{"python3.12", true, false},
+		{"python3", false, true},
+	} {
+		t.Run(tc.wrapper, func(t *testing.T) {
+			wrappers := []string{tc.wrapper}
+			if got := IsWrapper("python3.12", wrappers); got != tc.leaf {
+				t.Errorf("IsWrapper(%q) = %v, want %v", "python3.12", got, tc.leaf)
+			}
+			cfg := testConfig()
+			cfg.Wrappers = wrappers
+			r := New(cfg)
+			for i, owner := range []string{"alice", "bob"} {
+				c := at(float64(i), 3, owner, TicketClass("python3.12"))
+				var hasCross bool
+				for _, a := range r.Route(c, alive("alice", "bob", "lead")) {
+					hasCross = hasCross || a.Why == WhyCross
+				}
+				if i == 1 && hasCross != tc.cross {
+					t.Errorf("crossCheck wrapper %q produced cross=%v, want %v", tc.wrapper, hasCross, tc.cross)
+				}
+			}
+		})
+	}
+}
+
+func TestEmptyWrapperNeverMatchesEmptyClass(t *testing.T) {
+	if IsWrapper("", []string{""}) {
+		t.Fatal("empty wrapper matched an empty process class")
+	}
+	if IsWrapper("!!!", []string{"!!!"}) {
+		t.Fatal("wrapper normalizing to empty matched an empty process class")
+	}
+	cfg := testConfig()
+	cfg.Wrappers = []string{""}
+	r := New(cfg)
+	for _, owner := range []string{"alice", "bob"} {
+		c := at(0, 3, owner, "")
+		for _, a := range r.Route(c, alive("alice", "bob", "lead")) {
+			if a.Why == WhyCross {
+				t.Fatalf("empty class emitted cross action: %+v", a)
+			}
+		}
+	}
+}
+
 func TestNoTicketRetainsCrossAndSuppressesDelayedTickets(t *testing.T) {
 	cfg := testConfig()
 	r := New(cfg)

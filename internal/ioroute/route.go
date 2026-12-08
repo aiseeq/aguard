@@ -44,11 +44,18 @@ type Config struct {
 	Lead          string
 }
 
-// IsWrapper reports whether the process name matches a configured wrapper after class normalization.
+// IsWrapper reports whether a process name matches a configured wrapper after class normalization.
 func IsWrapper(name string, wrappers []string) bool {
-	name = TicketClass(name)
+	return IsWrapperClass(TicketClass(name), wrappers)
+}
+
+// IsWrapperClass compares a class that has already passed through TicketClass with configured wrapper names.
+func IsWrapperClass(class string, wrappers []string) bool {
+	if class == "" {
+		return false
+	}
 	for _, wrapper := range wrappers {
-		if TicketClass(wrapper) == name {
+		if normalized := TicketClass(wrapper); normalized != "" && normalized == class {
 			return true
 		}
 	}
@@ -260,7 +267,7 @@ func (r *Router) machineCheck(now time.Time) []Action {
 // crossCheck — один класс у разных хозяев за CrossWindow: общая причина, лиду раз за окно на класс.
 func (r *Router) crossCheck(c Case, now time.Time) []Action {
 	owner := c.ticketOwner()
-	if owner == "" || c.Generic || c.Class == "" || IsWrapper(c.Class, r.cfg.Wrappers) || r.cfg.CrossWindow <= 0 {
+	if owner == "" || c.Generic || c.Class == "" || IsWrapperClass(c.Class, r.cfg.Wrappers) || r.cfg.CrossWindow <= 0 {
 		return nil
 	}
 	m := r.cross[c.Class]
