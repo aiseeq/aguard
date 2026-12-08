@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,7 +15,7 @@ import (
 )
 
 func TestRunRetentionTrashReferencesAndLog(t *testing.T) {
-	now := time.Date(2026, 12, 8, 0, 30, 0, 0, time.Local)
+	now := time.Now().Add(31 * 24 * time.Hour)
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
 	data := filepath.Join(root, "agent-data")
@@ -256,5 +257,194 @@ func TestInvalidTrashDirectoryIsReportedAndSkipped(t *testing.T) {
 		if skipped[path] == "" {
 			t.Errorf("invalid trash directory %s lacks a reported reason: %#v", path, r.TrashSkipped)
 		}
+	}
+}
+
+func TestMonthAgeIncludesEntryDirectoryBirth(t *testing.T) {
+	root := t.TempDir()
+	entry := filepath.Join(root, "month", "demo", "moved")
+	if err := os.MkdirAll(entry, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(entry, "old")
+	if err := os.WriteFile(file, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Add(10 * 24 * time.Hour)
+	old := now.Add(-60 * 24 * time.Hour)
+	if err := os.Chtimes(file, old, old); err != nil {
+		t.Fatal(err)
+	}
+	c := Config{Root: root, Mode: ModeLog, MonthAge: policy.Duration(30 * 24 * time.Hour), TicketAge: policy.Duration(time.Hour), TrashAge: policy.Duration(time.Hour)}
+	r := Run(context.Background(), c, Hooks{Now: func() time.Time { return now }})
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	if len(r.Items) != 0 {
+		t.Fatalf("newly appeared directory considered old by file mtime: %+v", r.Items)
+	}
+}
+
+func TestMovedTicketEntryUsesChangeTimeInsteadOfOldBirth(t *testing.T) {
+	root := t.TempDir()
+	from := filepath.Join(root, "ticket", "demo", "moved")
+	to := filepath.Join(root, "month", "demo", "moved")
+	if err := os.MkdirAll(from, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(from, "old")
+	if err := os.WriteFile(file, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	old := now.Add(-60 * 24 * time.Hour)
+	if err := os.Chtimes(file, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(to), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(from, to); err != nil {
+		t.Fatal(err)
+	}
+	change := now.Add(-time.Hour)
+	readTimes := func(path string) (time.Time, time.Time, error) {
+		if path == to {
+			return old, change, nil
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			return time.Time{}, time.Time{}, err
+		}
+		return info.ModTime(), info.ModTime(), nil
+	}
+	c := Config{
+		Root: root, Mode: ModeLog,
+		MonthAge: policy.Duration(30 * 24 * time.Hour), TicketAge: policy.Duration(time.Hour), TrashAge: policy.Duration(time.Hour),
+	}
+	r := Run(context.Background(), c, Hooks{Now: func() time.Time { return now }, DirectoryTime: readTimes})
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	if len(r.Items) != 0 {
+		t.Fatalf("entry with recent change time was considered expired after rename: %+v", r.Items)
+	}
+}
+
+func TestVanishedEntryDoesNotStopPassOrTrashCleanup(t *testing.T) {
+	now := time.Now().Add(60 * 24 * time.Hour)
+	root := t.TempDir()
+	for _, name := range []string{"a-error", "b-expired"} {
+		p := filepath.Join(root, "month", "demo", name)
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		f := filepath.Join(p, "file")
+		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		old := now.Add(-60 * 24 * time.Hour)
+		if err := os.Chtimes(f, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	trash := filepath.Join(root, ".trash", now.AddDate(0, 0, -9).Format("2006-01-02"), "old")
+	if err := os.MkdirAll(trash, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	first := true
+	c := Config{Root: root, Mode: ModeLog, MonthAge: policy.Duration(30 * 24 * time.Hour), TicketAge: policy.Duration(time.Hour), TrashAge: policy.Duration(7 * 24 * time.Hour)}
+	r := Run(context.Background(), c, Hooks{Now: func() time.Time { return now }, Yield: func(context.Context) error {
+		if first {
+			first = false
+			return os.RemoveAll(filepath.Join(root, "month", "demo", "a-error"))
+		}
+		return nil
+	}})
+	if r.Err != nil {
+		t.Fatalf("vanished entry aborted pass: %v", r.Err)
+	}
+	if len(r.EntryErrors) != 0 {
+		t.Fatalf("entry errors = %+v", r.EntryErrors)
+	}
+	if len(r.Items) != 1 || !strings.HasSuffix(r.Items[0].Path, "b-expired") {
+		t.Fatalf("remaining entries not inspected: %+v", r.Items)
+	}
+	if len(r.TrashRemoved) != 1 {
+		t.Fatalf("trash cleanup did not run: %+v", r.TrashRemoved)
+	}
+}
+
+func TestTrashDestinationConflictDoesNotStopPass(t *testing.T) {
+	now := time.Now().Add(60 * 24 * time.Hour)
+	root := t.TempDir()
+	for _, name := range []string{"a-conflict", "b-movable"} {
+		p := filepath.Join(root, "month", "demo", name)
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(p, "file")
+		if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		old := now.Add(-60 * 24 * time.Hour)
+		if err := os.Chtimes(file, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	conflict := filepath.Join(root, ".trash", now.Format("2006-01-02"), "month", "demo", "a-conflict")
+	if err := os.MkdirAll(conflict, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(conflict, "existing"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := Config{Root: root, Mode: ModeAct, MonthAge: policy.Duration(30 * 24 * time.Hour), TicketAge: policy.Duration(time.Hour), TrashAge: policy.Duration(7 * 24 * time.Hour)}
+	r := Run(context.Background(), c, Hooks{Now: func() time.Time { return now }})
+	if r.Err != nil {
+		t.Fatalf("conflict aborted pass: %v", r.Err)
+	}
+	if len(r.EntryErrors) != 1 || !strings.Contains(r.EntryErrors[0].Reason, "move") {
+		t.Fatalf("conflict not reported per entry: %+v", r.EntryErrors)
+	}
+	moved := filepath.Join(root, ".trash", now.Format("2006-01-02"), "month", "demo", "b-movable")
+	if _, err := os.Stat(moved); err != nil {
+		t.Fatalf("later entry not moved: %v", err)
+	}
+}
+
+func TestTicketStatusComesFromHeaderBeforeFirstSection(t *testing.T) {
+	status, _, err := parseTicket("Статус: в работе\n## Описание\nСтатус: готово\n## Журнал\n- 2026-01-01 10:00 готово — stale\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != "в работе" {
+		t.Fatalf("status = %q", status)
+	}
+}
+
+func TestWorkAdminArchiveUsesUnresolvedSiblingPath(t *testing.T) {
+	home := t.TempDir()
+	linkRoot := filepath.Join(home, "git", "tasks", "admin-work")
+	target := filepath.Join(home, "work", "docs", "admin-work")
+	if err := os.MkdirAll(filepath.Dir(linkRoot), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, linkRoot); err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(home, "work", "docs", "tasks-archive")
+	roots := ticketRoots(Config{Home: home}, "admin-work")
+	found := false
+	for _, root := range roots {
+		if root == want {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("unresolved sibling archive %s absent from %#v", want, roots)
 	}
 }

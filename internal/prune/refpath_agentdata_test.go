@@ -21,3 +21,22 @@ func TestOutsideRefsAgentDataEntries(t *testing.T) {
 		t.Fatalf("claude-tmp or agent-data refs changed: %#v", got)
 	}
 }
+
+func TestOutsideRefsAgentDataStopsAtWhitespaceInsideOrAfterQuotes(t *testing.T) {
+	for _, input := range []string{
+		`"/home/aisee/agent-data/ticket/x/y и дальше"`,
+		"`/home/aisee/agent-data/ticket/x/y --flag`",
+		"/home/aisee/agent-data/ticket/x/y --flag",
+	} {
+		got := outsideRefs(input)
+		found := false
+		for _, id := range got {
+			if id == "agent-data:ticket/x/y" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%q did not protect entry: %#v", input, got)
+		}
+	}
+}

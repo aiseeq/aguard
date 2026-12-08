@@ -41,6 +41,16 @@ func (a *app) agentDataRound(ctx context.Context, cfg *config.Config) error {
 	}
 	passCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
+	restoreIdle, idleErr := prune.SetThreadIdle()
+	if idleErr != nil {
+		a.warn("agent-data", "низкий приоритет IO", "err", idleErr)
+	} else {
+		defer func() {
+			if err := restoreIdle(); err != nil {
+				a.warn("agent-data", "восстановление приоритета IO", "err", err)
+			}
+		}()
+	}
 	r := agentdata.Run(passCtx, c, agentdata.Hooks{
 		Now:   time.Now,
 		Yield: func(ctx context.Context) error { return yielder.WaitSafe(ctx) },
@@ -67,6 +77,9 @@ func (a *app) agentDataRound(ctx context.Context, cfg *config.Config) error {
 	}
 	for _, skipped := range r.TrashSkipped {
 		a.log.Info("aguard agent-data: пропущена папка корзины с некорректным именем", "path", skipped.Path, "reason", skipped.Reason)
+	}
+	for _, entryErr := range r.EntryErrors {
+		a.log.Warn("aguard agent-data: ошибка записи", "path", entryErr.Path, "err", entryErr.Reason)
 	}
 	if r.Err != nil {
 		return r.Err
@@ -97,6 +110,9 @@ func (a *app) writeAgentDataSummary(day, mode string, r agentdata.Report) error 
 	for _, skipped := range r.TrashSkipped {
 		fmt.Fprintf(&b, "пропущено\t%s\t%s\n", skipped.Path, skipped.Reason)
 	}
+	for _, entryErr := range r.EntryErrors {
+		fmt.Fprintf(&b, "ошибка\t%s\t%s\n", entryErr.Path, entryErr.Reason)
+	}
 	if r.Err != nil {
 		fmt.Fprintf(&b, "ошибка\t%s\n", r.Err)
 	}
@@ -104,7 +120,21 @@ func (a *app) writeAgentDataSummary(day, mode string, r agentdata.Report) error 
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("create agent-data summary directory: %w", err)
 	}
-	if err := record.WriteFileAtomic(path, []byte(b.String()), 0o600); err != nil {
+	old, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("read agent-data summary %s: %w", path, err)
+	}
+	content := b.String()
+	if len(old) > 0 && content != "" {
+		if old[len(old)-1] != '\n' {
+			old = append(old, '\n')
+		}
+		old = append(old, '\n')
+		old = append(old, content...)
+	} else if len(old) == 0 {
+		old = []byte(content)
+	}
+	if err := record.WriteFileAtomic(path, old, 0o600); err != nil {
 		return fmt.Errorf("write agent-data summary %s: %w", path, err)
 	}
 	return nil

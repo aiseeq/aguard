@@ -109,7 +109,7 @@ func collectProcTargets(ctx context.Context, procRoot, scopeRoot string, uid int
 		if err != nil || !proc.IsDir() {
 			continue
 		}
-		if err := procYield(ctx, yield); err != nil {
+		if err := Yield(ctx, yield); err != nil {
 			return targets, err
 		}
 		base := filepath.Join(procRoot, proc.Name())
@@ -267,7 +267,7 @@ func collectProcessTargets(ctx context.Context, base, scopeRoot string, targets 
 }
 
 func addProcTarget(ctx context.Context, procPath string, targets procTargets, processDevices, selfDevices map[uint64]uint64, yield func(context.Context) error) error {
-	if err := procYield(ctx, yield); err != nil {
+	if err := Yield(ctx, yield); err != nil {
 		return err
 	}
 	id, err := openProcTarget(procPath)
@@ -298,7 +298,7 @@ func collectFDTargets(ctx context.Context, base, scopeRoot string, processDevice
 		return fmt.Errorf("read process links %s: %w", fdDir, err)
 	}
 	for _, entry := range entries {
-		if err := procYield(ctx, yield); err != nil {
+		if err := Yield(ctx, yield); err != nil {
 			return err
 		}
 		fdInfoPath := filepath.Join(base, "fdinfo", entry.Name())
@@ -374,7 +374,7 @@ func readMountDevices(ctx context.Context, path string, yield func(context.Conte
 	devices := map[uint64]uint64{}
 	s := bufio.NewScanner(f)
 	for s.Scan() {
-		if err := procYield(ctx, yield); err != nil {
+		if err := Yield(ctx, yield); err != nil {
 			return nil, err
 		}
 		fields := strings.Fields(s.Text())
@@ -417,7 +417,7 @@ func collectMapPaths(ctx context.Context, mapsPath, scopeRoot string, paths map[
 	s := bufio.NewScanner(f)
 	s.Buffer(make([]byte, 4096), 1024*1024)
 	for s.Scan() {
-		if err := procYield(ctx, yield); err != nil {
+		if err := Yield(ctx, yield); err != nil {
 			return err
 		}
 		fields := strings.Fields(s.Text())
@@ -454,7 +454,7 @@ func collectUnixSocketPaths(ctx context.Context, tablePath, scopeRoot string, pa
 	defer f.Close()
 	s := bufio.NewScanner(f)
 	for s.Scan() {
-		if err := procYield(ctx, yield); err != nil {
+		if err := Yield(ctx, yield); err != nil {
 			return err
 		}
 		fields := strings.Fields(s.Text())
@@ -478,7 +478,7 @@ func collectUnixSocketPaths(ctx context.Context, tablePath, scopeRoot string, pa
 
 func statScopedPaths(ctx context.Context, paths map[string]struct{}, targets procTargets, yield func(context.Context) error) error {
 	for path := range paths {
-		if err := procYield(ctx, yield); err != nil {
+		if err := Yield(ctx, yield); err != nil {
 			return err
 		}
 		id, err := openProcTarget(path)
@@ -525,7 +525,8 @@ func decodeProcPath(path string) string {
 	return r.Replace(path)
 }
 
-func procYield(ctx context.Context, yield func(context.Context) error) error {
+// Yield checks cancellation and invokes the optional machine-yield callback.
+func Yield(ctx context.Context, yield func(context.Context) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

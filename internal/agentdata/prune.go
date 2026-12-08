@@ -11,9 +11,12 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/policy"
+	cleanupprune "github.com/aiseeq/aguard/internal/prune"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -35,9 +38,10 @@ type Config struct {
 }
 
 type Hooks struct {
-	Now        func() time.Time
-	Yield      func(context.Context) error
-	References func(context.Context) (map[string]bool, error)
+	Now           func() time.Time
+	Yield         func(context.Context) error
+	References    func(context.Context) (map[string]bool, error)
+	DirectoryTime func(string) (birth, change time.Time, err error)
 }
 
 type Item struct {
@@ -47,10 +51,13 @@ type Item struct {
 
 type Report struct {
 	Items        []Item
+	EntryErrors  []EntryError
 	TrashRemoved []string
 	TrashSkipped []TrashSkip
 	Err          error
 }
+
+type EntryError struct{ Path, Reason string }
 
 type TrashSkip struct {
 	Path   string
@@ -106,7 +113,10 @@ func scanEntries(ctx context.Context, c Config, now time.Time, refs map[string]b
 				continue
 			}
 			if err := scanProject(ctx, c, now, term, project.Name(), refs, h, report); err != nil {
-				return err
+				if errors.Is(err, fs.ErrNotExist) {
+					continue
+				}
+				report.EntryErrors = append(report.EntryErrors, EntryError{Path: filepath.Join(termRoot, project.Name()), Reason: err.Error()})
 			}
 		}
 	}
@@ -125,7 +135,11 @@ func scanProject(ctx context.Context, c Config, now time.Time, term, project str
 		}
 		item, eligible, err := inspectEntry(ctx, c, now, term, project, entry.Name(), refs, h)
 		if err != nil {
-			return err
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			report.EntryErrors = append(report.EntryErrors, EntryError{Path: filepath.Join(root, entry.Name()), Reason: err.Error()})
+			continue
 		}
 		if eligible {
 			report.Items = append(report.Items, item)
@@ -145,7 +159,7 @@ func inspectEntry(ctx context.Context, c Config, now time.Time, term, project, n
 			return Item{}, false, err
 		}
 	}
-	expired, reason, err := entryExpiration(ctx, c, now, term, project, name, path, h.Yield)
+	expired, reason, err := entryExpiration(ctx, c, now, term, project, name, path, h.Yield, h.DirectoryTime)
 	if err != nil || !expired {
 		return Item{}, false, err
 	}
@@ -163,7 +177,7 @@ func inspectEntry(ctx context.Context, c Config, now time.Time, term, project, n
 	return item, true, nil
 }
 
-func entryExpiration(ctx context.Context, c Config, now time.Time, term, project, name, path string, yield func(context.Context) error) (bool, string, error) {
+func entryExpiration(ctx context.Context, c Config, now time.Time, term, project, name, path string, yield func(context.Context) error, directoryTime func(string) (time.Time, time.Time, error)) (bool, string, error) {
 	if term == "ticket" {
 		status, closed, found, err := ticketStatus(c, project, name)
 		if err != nil {
@@ -176,7 +190,7 @@ func entryExpiration(ctx context.Context, c Config, now time.Time, term, project
 			return true, fmt.Sprintf("тикет %s закрыт %s", name, closed.Local().Format("02.01")), nil
 		}
 	}
-	latest, err := newestMtime(ctx, path, yield)
+	latest, err := newestMtime(ctx, path, yield, directoryTime)
 	if err != nil {
 		return false, "", fmt.Errorf("inspect %s: %w", path, err)
 	}
@@ -186,9 +200,12 @@ func entryExpiration(ctx context.Context, c Config, now time.Time, term, project
 	return true, "последняя правка " + latest.Local().Format("02.01"), nil
 }
 
-func newestMtime(ctx context.Context, root string, yield func(context.Context) error) (time.Time, error) {
-	var latest time.Time
-	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+func newestMtime(ctx context.Context, root string, yield func(context.Context) error, directoryTime func(string) (time.Time, time.Time, error)) (time.Time, error) {
+	latest, err := entryDirectoryAge(root, directoryTime)
+	if err != nil {
+		return time.Time{}, err
+	}
+	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -205,6 +222,9 @@ func newestMtime(ctx context.Context, root string, yield func(context.Context) e
 		}
 		info, err := entry.Info()
 		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
 			return err
 		}
 		if !info.IsDir() && info.ModTime().After(latest) {
@@ -213,6 +233,28 @@ func newestMtime(ctx context.Context, root string, yield func(context.Context) e
 		return nil
 	})
 	return latest, err
+}
+
+func entryDirectoryAge(path string, readTimes func(string) (time.Time, time.Time, error)) (time.Time, error) {
+	if readTimes == nil {
+		readTimes = readDirectoryTimes
+	}
+	_, change, err := readTimes(path)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return change, nil
+}
+
+func readDirectoryTimes(path string) (time.Time, time.Time, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return time.Time{}, time.Time{}, fmt.Errorf("stat entry directory %s: %w", path, err)
+	}
+	if stat, ok := info.Sys().(*unix.Stat_t); ok {
+		return time.Time{}, time.Unix(stat.Ctim.Sec, stat.Ctim.Nsec), nil
+	}
+	return time.Time{}, info.ModTime(), nil
 }
 
 func ticketRoots(c Config, project string) []string {
@@ -241,7 +283,7 @@ func ticketRoots(c Config, project string) []string {
 		if real, err := filepath.EvalSymlinks(root); err == nil {
 			resolved = real
 		}
-		expanded = append(expanded, root, filepath.Join(resolved, "archive"), filepath.Clean(filepath.Join(resolved, "..", "tasks-archive")))
+		expanded = append(expanded, root, filepath.Join(root, "archive"), filepath.Clean(filepath.Join(root, "..", "tasks-archive")), filepath.Join(resolved, "archive"), filepath.Clean(filepath.Join(resolved, "..", "tasks-archive")))
 	}
 	return expanded
 }
@@ -306,19 +348,21 @@ func parseTicket(body string) (string, time.Time, error) {
 	lines := strings.Split(body, "\n")
 	status := ""
 	journal := false
+	headerDone := false
 	var closed time.Time
 	for _, line := range lines {
 		trim := strings.TrimSpace(line)
 		if strings.HasPrefix(trim, "## ") {
-			if strings.EqualFold(trim, "## Журнал") {
-				journal = true
-				continue
-			}
 			if journal {
 				break
 			}
+			if strings.EqualFold(trim, "## Журнал") {
+				journal = true
+			}
+			headerDone = true
+			continue
 		}
-		if !journal && strings.HasPrefix(trim, "Статус:") {
+		if status == "" && !headerDone && strings.HasPrefix(trim, "Статус:") {
 			status = strings.TrimSpace(strings.TrimPrefix(trim, "Статус:"))
 		}
 		if journal && (status == "готово" || status == "отклонён") {
@@ -359,21 +403,37 @@ func pruneTrash(ctx context.Context, c Config, now time.Time, yield func(context
 		if now.Sub(parsed) <= c.TrashAge.D() {
 			continue
 		}
-		if err := ctx.Err(); err != nil {
+		if err := cleanupprune.Yield(ctx, yield); err != nil {
 			return err
-		}
-		if yield != nil {
-			if err := yield(ctx); err != nil {
-				return err
-			}
 		}
 		path := filepath.Join(root, date.Name())
 		if c.Mode == ModeAct {
-			if err := os.RemoveAll(path); err != nil {
-				return fmt.Errorf("remove expired trash %s: %w", path, err)
+			if err := pruneTrashDate(ctx, path, yield, report); err != nil {
+				if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, fs.ErrNotExist) {
+					continue
+				}
+				report.EntryErrors = append(report.EntryErrors, EntryError{path, err.Error()})
+				continue
 			}
 		}
 		report.TrashRemoved = append(report.TrashRemoved, path)
 	}
 	return nil
+}
+
+func pruneTrashDate(ctx context.Context, path string, yield func(context.Context) error, report *Report) error {
+	children, err := os.ReadDir(path)
+	if err != nil {
+		return fmt.Errorf("read trash date directory %s: %w", path, err)
+	}
+	for _, child := range children {
+		if err := cleanupprune.Yield(ctx, yield); err != nil {
+			return err
+		}
+		childPath := filepath.Join(path, child.Name())
+		if err := os.RemoveAll(childPath); err != nil {
+			report.EntryErrors = append(report.EntryErrors, EntryError{childPath, err.Error()})
+		}
+	}
+	return os.Remove(path)
 }
