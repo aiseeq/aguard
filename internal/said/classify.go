@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -118,6 +119,29 @@ func Input(p *Pending, home string, candidates []Entry) string {
 	return b.String()
 }
 
+// shortAnswerWords — сколько своих слов пользователя в цитате ещё считается коротким согласием или выбором («Да, норм,
+// вписывай», «ага, действуйте», «1 — делай»): предмет такого ответа назван только в вопросе агента.
+const shortAnswerWords = 5
+
+// quotedRe — вставленный в реплику кусок в кавычках: обычно цитата вопроса агента, на который отвечает пользователь.
+var quotedRe = regexp.MustCompile(`"[^"]*"|«[^»]*»|“[^”]*”|„[^“”]*[“”]`)
+
+// shortAnswer — цитата — короткий ответ: своих слов пользователя после вставленного вопроса агента (до последнего «?»
+// и в кавычках) не больше shortAnswerWords. Длина, а не поиск предмета в цитате: предмет — пересказ модели в других
+// словоформах, его совпадение с цитатой по словам не проверить.
+func shortAnswer(quote string) bool {
+	if i := strings.LastIndex(quote, "?"); i >= 0 {
+		quote = quote[i+1:]
+	}
+	n := 0
+	for _, w := range strings.FieldsFunc(strings.ToLower(quotedRe.ReplaceAllString(quote, " ")), notWord) {
+		if strings.Trim(w, "-_") != "" {
+			n++
+		}
+	}
+	return n <= shortAnswerWords
+}
+
 // squash — пробелы схлопнуты: цитата сверяется с репликой без учёта переносов и двойных пробелов.
 func squash(s string) string { return strings.Join(strings.Fields(s), " ") }
 
@@ -168,11 +192,11 @@ func (c *Config) Classify(ctx context.Context, model Model, p *Pending, home str
 		if !known[it.Supersedes] {
 			it.Supersedes = ""
 		}
-		rec.Items = append(rec.Items, it)
-		words := strings.ToLower(squash(it.Words))
-		if it.Kind == KindDecision {
-			words = strings.TrimSpace(words + " " + strings.ToLower(squash(it.About)))
+		if it.Kind != KindDecision || !shortAnswer(it.Quote) {
+			it.About = "" // предмет назван словами пользователя: about модели — пересказ, в запись не идёт
 		}
+		rec.Items = append(rec.Items, it)
+		words := strings.TrimSpace(strings.ToLower(squash(it.Words + " " + it.About)))
 		entries = append(entries, Entry{Time: ev.At.Local(), Session: ev.Session, Name: ev.Name, Project: project,
 			Scope: it.Scope, Kind: it.Kind, Words: words, Quote: strings.TrimSpace(it.Quote),
 			Ref: ref, Supersedes: it.Supersedes})

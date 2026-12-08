@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -150,6 +151,45 @@ func TestClassifyShortAgreementWritesAboutIntoWords(t *testing.T) {
 	}
 }
 
+// TestClassifyAboutOnlyForShortAnswer — about модели идёт в words только у короткого согласия (своих слов пользователя
+// после вставленного вопроса агента — не больше shortAnswerWords); у реплики, где предмет назван самим пользователем,
+// пересказ модели в запись не идёт (01baeeab:332#1).
+func TestClassifyAboutOnlyForShortAnswer(t *testing.T) {
+	c := Default()
+	text := "\"❓ Разрешения кабинета: вносим три правки?\" - да\nВопросы мне не задавайте, я в это время буду спать."
+	p := &Pending{Event: Event{At: time.Now(), Text: text, Cwd: "/h/work", Session: "session01", Name: "work-admin", Line: 9}}
+	out := `{"items":[
+		{"kind":"decision","quote":"\"❓ Разрешения кабинета: вносим три правки?\" - да","about":"правки разрешений до приёмки","scope":"project","words":"кабинет разрешения"},
+		{"kind":"decision","quote":"Вопросы мне не задавайте, я в это время буду спать.","about":"не задавать вопрос о выкатке TEST","scope":"project","words":"вопросы сон"}]}`
+	rec, entries := c.Classify(context.Background(), fake(out, nil), p, "/h", nil, time.Now())
+	if len(entries) != 2 || len(rec.Items) != 2 {
+		t.Fatalf("entries = %+v, items = %+v", entries, rec.Items)
+	}
+	if entries[0].Words != "кабинет разрешения правки разрешений до приёмки" || rec.Items[0].About == "" {
+		t.Errorf("короткое согласие после вставленного вопроса без предмета: %+v / %+v", entries[0], rec.Items[0])
+	}
+	if entries[1].Words != "вопросы сон" || rec.Items[1].About != "" {
+		t.Errorf("about модели попал в запись реплики, где предмет назван пользователем: %+v / %+v", entries[1], rec.Items[1])
+	}
+}
+
+func TestShortAnswer(t *testing.T) {
+	for quote, want := range map[string]bool{
+		"да":                 true,
+		"Да, норм, вписывай": true,
+		"ага, действуйте":    true,
+		`"Даёшь «да» на этот план?" - да, а.`:                         true,
+		`"Завести в Jira задачу релиза" - да`:                         true,
+		"Вопросы мне не задавайте, я в это время буду спать.":         false,
+		"Естественно только саге и до 7 утра завтра":                  false,
+		"Разрешаю запускать задачи без проверги нагруженности машины": false,
+	} {
+		if got := shortAnswer(quote); got != want {
+			t.Errorf("shortAnswer(%q) = %v, want %v", quote, got, want)
+		}
+	}
+}
+
 func TestClassifyNextSameSessionClarificationGetsPriorCandidate(t *testing.T) {
 	c := Default()
 	prior := []Entry{{Time: time.Now().Add(-time.Minute), Session: "01baeeab-session", Scope: "~/work", Kind: KindDecision,
@@ -193,9 +233,76 @@ func TestCandidatesSameSessionFallbackLeavesRoomForWordMatches(t *testing.T) {
 	}
 }
 
+// TestCandidatesSameSessionReservedAmongManyWordMatches — объём настоящего said.tsv (07.12, 01baeeab:398): 19 записей
+// других сессий с общими словами не вытесняют исходную запись той же сессии без совпадения слов.
+func TestCandidatesSameSessionReservedAmongManyWordMatches(t *testing.T) {
+	base := time.Date(2026, 12, 7, 9, 0, 0, 0, time.Local)
+	var entries []Entry
+	for i := range 6 { // ранние записи той же сессии: места им не нужны, если есть поздние
+		entries = append(entries, Entry{Time: base.Add(time.Duration(i) * time.Minute), Session: "current",
+			Scope: "~/work", Kind: KindDecision, Words: "отчёт клиенту формат", Quote: "старое решение",
+			Ref: fmt.Sprintf("current:%d", 10+i)})
+	}
+	entries = append(entries, Entry{Time: base.Add(time.Hour), Session: "other-top", Scope: "~/work", Kind: KindRule,
+		Words: "сага выкатка только утра завтра", Quote: "только саге до утра завтра", Ref: "top:1"})
+	for i := range 20 {
+		entries = append(entries, Entry{Time: base.Add(2*time.Hour + time.Duration(i)*time.Minute),
+			Session: fmt.Sprintf("other-%d", i), Scope: "~/work", Kind: KindDecision,
+			Words: "только завтра проверка", Quote: "проверить только завтра", Ref: fmt.Sprintf("other:%d", i)})
+	}
+	entries = append(entries,
+		Entry{Time: base.Add(14 * time.Hour), Session: "current", Scope: "~/work", Kind: KindDecision,
+			Words: "вопросы сон ночь", Quote: "Вопросы мне не задавайте, я в это время буду спать.", Ref: "01baeeab:332"},
+		Entry{Time: base.Add(14 * time.Hour), Session: "current", Scope: "~/work", Kind: KindDecision,
+			Words: "запуск задач нагрузка машины", Quote: "Разрешаю запускать задачи без проверги нагруженности машины",
+			Ref: "01baeeab:332#2"})
+
+	candidates := Candidates(entries, "~/work", "Естественно только саге и до 7 утра завтра", "current", 8)
+	got := map[string]bool{}
+	for i := range candidates {
+		got[candidates[i].Ref] = true
+	}
+	if len(candidates) != 8 {
+		t.Errorf("кандидатов %d, нужно 8: %v", len(candidates), got)
+	}
+	for _, ref := range []string{"01baeeab:332#2", "01baeeab:332", "current:15", "top:1"} {
+		if !got[ref] {
+			t.Errorf("%s не в кандидатах: %v", ref, got)
+		}
+	}
+	if got["current:14"] {
+		t.Errorf("четвёртая запись той же сессии без совпадения слов заняла место отбора по словам: %v", got)
+	}
+}
+
+// TestCandidatesSameSessionWordMatchDoesNotUseReserve — запись той же сессии, вошедшая в отбор по словам, места под
+// поздние записи сессии не тратит: его получает следующая поздняя запись сессии.
+func TestCandidatesSameSessionWordMatchDoesNotUseReserve(t *testing.T) {
+	base := time.Now().Add(-time.Hour)
+	entries := []Entry{
+		{Time: base, Session: "current", Scope: "~/work", Words: "unrelated", Quote: "a", Ref: "current:1"},
+		{Time: base.Add(time.Minute), Session: "current", Scope: "~/work", Words: "unrelated", Quote: "b", Ref: "current:2"},
+		{Time: base.Add(2 * time.Minute), Session: "current", Scope: "~/work", Words: "unrelated", Quote: "c", Ref: "current:3"},
+		{Time: base.Add(3 * time.Minute), Session: "current", Scope: "~/work", Words: "orbit silver amber", Quote: "d",
+			Ref: "current:4"},
+		{Time: base.Add(4 * time.Minute), Session: "other", Scope: "~/work", Words: "orbit silver", Quote: "e", Ref: "other:1"},
+	}
+	candidates := Candidates(entries, "~/work", "orbit silver amber", "current", 8)
+	var refs []string
+	for i := range candidates {
+		refs = append(refs, candidates[i].Ref)
+	}
+	want := []string{"current:4", "other:1", "current:3", "current:2", "current:1"}
+	if !slices.Equal(refs, want) {
+		t.Errorf("кандидаты %v, нужно %v", refs, want)
+	}
+}
+
 func TestPromptKeepsConstraintsAcrossItems(t *testing.T) {
 	for _, phrase := range []string{"общее условие, ограничение и исключение", "повтори относящееся к ней", "quote каждой находки",
-		"следующая реплика в той же сессии уточняет", "ограничение по проекту или сроку"} {
+		"следующая реплика в той же сессии уточняет", "ограничение по проекту или сроку",
+		"Перенос условия не сливает и не убирает находки", "все сроки, условия и исключения",
+		"от вставленного вопроса с его кавычками до ответа"} {
 		if !strings.Contains(Prompt, phrase) {
 			t.Errorf("prompt misses cross-item boundary instruction %q", phrase)
 		}

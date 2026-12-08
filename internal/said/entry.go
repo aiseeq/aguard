@@ -157,9 +157,53 @@ func Append(path string, entries []Entry) error {
 	return nil
 }
 
+// sessionReserve — сколько мест кандидатов всегда оставлено под самые поздние записи той же сессии: уточнение
+// следующей репликой («только саге и до 7 утра») часто не имеет общих слов с исходной записью.
+const sessionReserve = 3
+
 // Candidates — прежние записи той же области (или global), у которых больше всего общих слов с текстом: кандидаты
-// на supersedes. Отменённые уже (есть более поздняя запись с supersedes на них) не предлагаются.
+// на supersedes. Отменённые уже (есть более поздняя запись с supersedes на них) не предлагаются. До sessionReserve
+// мест — самым поздним записям той же сессии, не вошедшим в отбор по словам: на настоящем said.tsv (07.12) записей
+// других сессий с общими словами больше предела, и исходная запись уточнения иначе не попадает в кандидаты.
 func Candidates(entries []Entry, scope, text, session string, limit int) []Entry {
+	matched, sameSession := scoreCandidates(entries, scope, text, session)
+	reserve := min(sessionReserve, max(0, limit))
+	byWords := map[int]bool{} // отбор по словам на местах, не оставленных сессии
+	for _, s := range matched[:min(limit-reserve, len(matched))] {
+		byWords[s.i] = true
+	}
+	var recent []int
+	pick := map[int]bool{}
+	for _, i := range sameSession {
+		if len(recent) == reserve {
+			break
+		}
+		if !byWords[i] {
+			recent = append(recent, i)
+			pick[i] = true
+		}
+	}
+	out := make([]Entry, 0, min(limit, len(matched)+len(recent)))
+	for _, s := range matched { // свободные места сессии — следующим по словам
+		if len(out) == limit-len(recent) {
+			break
+		}
+		if !pick[s.i] {
+			out = append(out, entries[s.i])
+		}
+	}
+	for _, i := range recent {
+		out = append(out, entries[i])
+	}
+	return out
+}
+
+// scored — индекс записи и число её общих слов с текстом.
+type scored struct{ i, n int }
+
+// scoreCandidates — записи области, ещё не отменённые: с двумя и больше общими словами (по убыванию счёта, затем
+// времени) и индексы записей той же сессии (от поздних к ранним).
+func scoreCandidates(entries []Entry, scope, text, session string) (matched []scored, sameSession []int) {
 	words := map[string]bool{}
 	for _, w := range strings.FieldsFunc(strings.ToLower(text), notWord) {
 		if len([]rune(w)) >= 4 {
@@ -172,23 +216,16 @@ func Candidates(entries []Entry, scope, text, session string, limit int) []Entry
 			gone[entries[i].Supersedes] = true
 		}
 	}
-	type scored struct{ i, n int }
-	var matched, recentSameSession []scored
 	for i := range entries {
 		e := &entries[i]
 		if gone[e.Ref] || (e.Scope != scope && e.Scope != "global" && scope != "global") {
 			continue
 		}
-		n := 0
-		for _, w := range strings.FieldsFunc(strings.ToLower(e.Words+" "+e.Quote), notWord) {
-			if words[w] {
-				n++
-			}
-		}
-		if n >= 2 {
+		if n := commonWords(words, e.Words+" "+e.Quote); n >= 2 {
 			matched = append(matched, scored{i: i, n: n})
-		} else if session != "" && e.Session == session {
-			recentSameSession = append(recentSameSession, scored{i: i})
+		}
+		if session != "" && e.Session == session {
+			sameSession = append(sameSession, i)
 		}
 	}
 	slices.SortStableFunc(matched, func(a, b scored) int {
@@ -197,17 +234,19 @@ func Candidates(entries []Entry, scope, text, session string, limit int) []Entry
 		}
 		return entries[b.i].Time.Compare(entries[a.i].Time)
 	})
-	slices.SortStableFunc(recentSameSession, func(a, b scored) int {
-		return entries[b.i].Time.Compare(entries[a.i].Time)
-	})
-	out := make([]Entry, 0, min(limit, len(matched)+3))
-	for _, s := range matched[:min(limit, len(matched))] {
-		out = append(out, entries[s.i])
+	slices.SortStableFunc(sameSession, func(a, b int) int { return entries[b].Time.Compare(entries[a].Time) })
+	return matched, sameSession
+}
+
+// commonWords — сколько слов s (с повторами) есть среди words.
+func commonWords(words map[string]bool, s string) int {
+	n := 0
+	for _, w := range strings.FieldsFunc(strings.ToLower(s), notWord) {
+		if words[w] {
+			n++
+		}
 	}
-	for _, s := range recentSameSession[:min(3, max(0, limit-len(out)), len(recentSameSession))] {
-		out = append(out, entries[s.i])
-	}
-	return out
+	return n
 }
 
 func notWord(r rune) bool {
