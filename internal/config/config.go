@@ -80,6 +80,9 @@ type Config struct {
 type AgentWritesConfig struct {
 	Mode     string          `toml:"mode"` // log — писать дневную сводку; off — выключить
 	Interval policy.Duration `toml:"interval"`
+	// MinAge — сколько запись должна прожить от создания, чтобы попасть в сводку:
+	// временные записи (go-build*, файлы на минуты) в неё не идут. 0 — без порога.
+	MinAge policy.Duration `toml:"min_age"`
 }
 
 func (c AgentWritesConfig) Validate() error {
@@ -88,6 +91,9 @@ func (c AgentWritesConfig) Validate() error {
 	}
 	if c.Interval.D() <= 0 {
 		return errors.New("agent_writes.interval должен быть > 0")
+	}
+	if c.MinAge.D() < 0 {
+		return errors.New("agent_writes.min_age должен быть >= 0")
 	}
 	return nil
 }
@@ -183,7 +189,7 @@ func Default(home string) Config {
 		},
 		Orphans:     orphans.Default(home),
 		Tmp:         policy.Default(home),
-		AgentWrites: AgentWritesConfig{Mode: "log", Interval: policy.Duration(5 * time.Minute)},
+		AgentWrites: AgentWritesConfig{Mode: "log", Interval: policy.Duration(5 * time.Minute), MinAge: policy.Duration(30 * time.Minute)},
 		Memory:      memwatch.Default(),
 		Restart:     restart.Default(home, record.RuntimeDir()),
 		Waits:       waits.Default(),

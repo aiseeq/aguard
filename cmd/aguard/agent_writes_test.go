@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/disk"
+	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/record"
 )
 
@@ -93,7 +95,8 @@ func TestAgentWriteSummaryFiltersAndSeeds(t *testing.T) {
 		{T: after, Ev: record.EvCreate, Path: filepath.Join(a.home, "agent-data", "ticket", "task"), Owner: session},
 		{T: after, Ev: record.EvCreate, Path: filepath.Join(a.home, "agent-data", "month", "task"), Owner: session},
 		{T: after, Ev: record.EvCreate, Path: filepath.Join(tmpRoot, "claude-tmp", "session", "file"), Owner: session},
-		// событие до засева, дописанное в журнал позже, — засеяно
+		// события до засева, дописанные в журнал позже (запись пересоздана перед засевом), — засеяны
+		{T: now.Add(-2 * time.Second), Ev: record.EvDelete, Path: seeded},
 		{T: now.Add(-time.Second), Ev: record.EvCreate, Path: seeded, Owner: session},
 	}
 	for _, event := range events {
@@ -234,12 +237,21 @@ func TestAgentWriteStateDropsMissingPathsAndDeduplicates(t *testing.T) {
 	for range 1000 {
 		writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: now.Add(time.Minute), Ev: record.EvCreate, Path: removed, Owner: owner})
 	}
+	// запись дожила порог (здесь 0) и попала в состояние дня, потом удалена
+	runAgentWrites(t, a, ownerDir, now.Add(90*time.Second))
+	statePath := filepath.Join(a.stateDir, "agent-writes", "state.json")
+	state, err := readAgentWritesState(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Events) != 1 {
+		t.Fatalf("тысяча create одного пути дала %d событий; ожидалось одно", len(state.Events))
+	}
 	if err := os.Remove(removed); err != nil {
 		t.Fatal(err)
 	}
 	runAgentWrites(t, a, ownerDir, now.Add(2*time.Minute))
-	statePath := filepath.Join(a.stateDir, "agent-writes", "state.json")
-	state, err := readAgentWritesState(statePath)
+	state, err = readAgentWritesState(statePath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,13 +259,15 @@ func TestAgentWriteStateDropsMissingPathsAndDeduplicates(t *testing.T) {
 		t.Fatalf("удалённый временный путь остался в состоянии: %d событий", len(state.Events))
 	}
 
+	// живой путь, созданный заново после удаления, дважды доживает порог за день — в состоянии одна пара
 	live := filepath.Join(a.home, "live-repeated")
 	if err := os.WriteFile(live, []byte("live"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for range 3 {
-		writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: now.Add(3 * time.Minute), Ev: record.EvCreate, Path: live, Owner: owner})
-	}
+	writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: now.Add(3 * time.Minute), Ev: record.EvCreate, Path: live, Owner: owner})
+	runAgentWrites(t, a, ownerDir, now.Add(3*time.Minute+30*time.Second))
+	writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: now.Add(3*time.Minute + 40*time.Second), Ev: record.EvDelete, Path: live})
+	writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: now.Add(3*time.Minute + 50*time.Second), Ev: record.EvCreate, Path: live, Owner: owner})
 	runAgentWrites(t, a, ownerDir, now.Add(4*time.Minute))
 	state, err = readAgentWritesState(statePath)
 	if err != nil {
@@ -491,5 +505,170 @@ func TestAgentWriteOverwriteSplitAcrossRoundsIsNotNew(t *testing.T) {
 	runAgentWrites(t, a, ownerDir, now.Add(2*time.Minute))
 	if report := readAgentWriteReport(t, a, "2026-12-08"); strings.Contains(report, ".claude.json") {
 		t.Fatalf("перезапись, разорванная между кругами, посчитана новой записью:\n%s", report)
+	}
+}
+
+// Возврат 4, п. 1: в сводку — только запись, прожившая порог от создания. Временная запись
+// (удалена через 10 минут) не попадает ни в одну версию сводки, прожившая порог — попадает.
+func TestAgentWriteSummaryNeedsMinAge(t *testing.T) {
+	a, ownerDir, varTmp, _ := makeAgentWriteApp(t)
+	cfg := config.AgentWritesConfig{Mode: "log", MinAge: policy.Duration(30 * time.Minute)}
+	run := func(now time.Time) {
+		t.Helper()
+		if _, err := a.agentWritesRoundWithOwners(now, cfg, nil, []string{ownerDir}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	at := func(h, m int) time.Time { return time.Date(2026, 12, 8, h, m, 0, 0, time.Local) }
+	run(at(10, 0))
+	session := &record.Owner{Session: &record.Session{Name: "builder"}}
+	short := filepath.Join(a.home, "go-build-short")
+	long := filepath.Join(a.home, "long-lived")
+	varShort := filepath.Join(varTmp, "var-short")
+	varLong := filepath.Join(varTmp, "var-long")
+	for _, p := range []string{short, long, varShort, varLong} {
+		if err := os.Mkdir(p, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range []string{short, long} {
+		writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: at(10, 1), Ev: record.EvCreate, Path: p, Owner: session})
+	}
+	check := func(when string, want, omit []string) {
+		t.Helper()
+		report := readAgentWriteReport(t, a, "2026-12-08")
+		for _, name := range want {
+			if !strings.Contains(report, name) {
+				t.Fatalf("%s: в сводке нет %q:\n%s", when, name, report)
+			}
+		}
+		for _, name := range omit {
+			if strings.Contains(report, name) {
+				t.Fatalf("%s: в сводке временная или не дожившая до порога запись %q:\n%s", when, name, report)
+			}
+		}
+	}
+	all := []string{"go-build-short", "long-lived", "var-short", "var-long"}
+	run(at(10, 5)) // /var/tmp-записи впервые видны в этом круге
+	check("10:05", nil, all)
+	if err := os.Remove(short); err != nil {
+		t.Fatal(err)
+	}
+	writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: at(10, 11), Ev: record.EvDelete, Path: short})
+	if err := os.Remove(varShort); err != nil {
+		t.Fatal(err)
+	}
+	run(at(10, 15))
+	check("10:15", nil, all)
+	run(at(10, 30))
+	check("10:30", nil, all)
+	run(at(10, 31))
+	check("10:31", []string{"сессия Claude builder → long-lived"}, []string{"go-build-short", "var-short", "var-long"})
+	run(at(10, 36))
+	check("10:36", []string{"сессия Claude builder → long-lived", "→ нет → var-long"}, []string{"go-build-short", "var-short"})
+}
+
+// Возврат 4, п. 1: запись, созданная в 23:50 и дожившая до 00:20, — в сводку прошлого дня,
+// которая дописывается после полуночи; удалённая в 00:00 — ни в одну.
+func TestAgentWriteLateRecordMaturesIntoPreviousDay(t *testing.T) {
+	a, ownerDir, _, _ := makeAgentWriteApp(t)
+	cfg := config.AgentWritesConfig{Mode: "log", MinAge: policy.Duration(30 * time.Minute)}
+	run := func(now time.Time) {
+		t.Helper()
+		if _, err := a.agentWritesRoundWithOwners(now, cfg, nil, []string{ownerDir}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(time.Date(2026, 12, 7, 23, 40, 0, 0, time.Local))
+	session := &record.Owner{Session: &record.Session{Name: "night"}}
+	kept := filepath.Join(a.home, "late-kept")
+	temp := filepath.Join(a.home, "late-temp")
+	for _, p := range []string{kept, temp} {
+		if err := os.Mkdir(p, 0700); err != nil {
+			t.Fatal(err)
+		}
+		writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: time.Date(2026, 12, 7, 23, 50, 0, 0, time.Local), Ev: record.EvCreate, Path: p, Owner: session})
+	}
+	run(time.Date(2026, 12, 7, 23, 55, 0, 0, time.Local))
+	if report := readAgentWriteReport(t, a, "2026-12-07"); strings.Contains(report, "late-") {
+		t.Fatalf("23:55: запись моложе порога уже в сводке:\n%s", report)
+	}
+	if err := os.Remove(temp); err != nil {
+		t.Fatal(err)
+	}
+	writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: time.Date(2026, 12, 8, 0, 0, 0, 0, time.Local), Ev: record.EvDelete, Path: temp})
+	run(time.Date(2026, 12, 8, 0, 5, 0, 0, time.Local))
+	if report := readAgentWriteReport(t, a, "2026-12-07"); strings.Contains(report, "late-") {
+		t.Fatalf("00:05: запись моложе порога уже в сводке прошлого дня:\n%s", report)
+	}
+	run(time.Date(2026, 12, 8, 0, 20, 0, 0, time.Local))
+	run(time.Date(2026, 12, 8, 0, 25, 0, 0, time.Local))
+	report := readAgentWriteReport(t, a, "2026-12-07")
+	if !strings.Contains(report, "сессия Claude night → late-kept") {
+		t.Fatalf("запись 23:50, дожившая до 00:20, не дописана в сводку прошлого дня:\n%s", report)
+	}
+	if strings.Contains(report, "late-temp") {
+		t.Fatalf("временная запись попала в сводку прошлого дня:\n%s", report)
+	}
+	if report := readAgentWriteReport(t, a, "2026-12-08"); strings.Contains(report, "late-") {
+		t.Fatalf("вчерашняя запись попала в сводку нового дня:\n%s", report)
+	}
+}
+
+// Возврат 4, п. 2: трекер не знал исходного файла переименования (переполнение очереди,
+// перезапуск) и записал gone и create с тем же временем — это перезапись, а не новая запись.
+func TestAgentWriteCreateAfterGoneSameTimeIsOverwrite(t *testing.T) {
+	a, ownerDir, _, _ := makeAgentWriteApp(t)
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	claudeJSON := filepath.Join(a.home, ".claude.json")
+	if err := os.WriteFile(claudeJSON, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runAgentWrites(t, a, ownerDir, now)
+	t1 := now.Add(time.Minute)
+	session := &record.Owner{Session: &record.Session{Name: "saver"}}
+	writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: t1, Ev: record.EvGone, Path: claudeJSON, Owner: session})
+	writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: t1, Ev: record.EvCreate, Path: claudeJSON, Owner: session})
+	runAgentWrites(t, a, ownerDir, now.Add(2*time.Minute))
+	if report := readAgentWriteReport(t, a, "2026-12-08"); strings.Contains(report, ".claude.json") {
+		t.Fatalf("сохранение .claude.json (gone и create с тем же временем) посчитано новой записью:\n%s", report)
+	}
+}
+
+// Возврат 4, п. 3: битый state.json откладывается в .bad, состояние засевается заново,
+// в журнал — строка; сводка не останавливается.
+func TestAgentWriteBrokenStateIsSetAsideAndReseeded(t *testing.T) {
+	a, ownerDir, _, _ := makeAgentWriteApp(t)
+	var logs strings.Builder
+	a.log = slog.New(slog.NewTextHandler(&logs, nil))
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	statePath := filepath.Join(a.stateDir, "agent-writes", "state.json")
+	if err := os.MkdirAll(filepath.Dir(statePath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, []byte(`{"date":"2026-12-08","seen":`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.agentWritesRoundWithOwners(now, config.AgentWritesConfig{Mode: "log"}, nil, []string{ownerDir}); err != nil {
+		t.Fatalf("битый state.json остановил сводку: %v", err)
+	}
+	if b, err := os.ReadFile(statePath + ".bad"); err != nil || string(b) != `{"date":"2026-12-08","seen":` {
+		t.Fatalf("битый state.json не отложен в .bad: %q, %v", b, err)
+	}
+	st, err := readAgentWritesState(statePath)
+	if err != nil || !st.Seeded {
+		t.Fatalf("состояние не засеяно заново: %+v, %v", st, err)
+	}
+	if !strings.Contains(logs.String(), "state.json.bad") {
+		t.Fatalf("в журнале нет строки об отложенном состоянии:\n%s", logs.String())
+	}
+	file := filepath.Join(a.home, "after-reseed")
+	if err := os.WriteFile(file, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: now.Add(time.Minute), Ev: record.EvCreate, Path: file, Owner: &record.Owner{Session: &record.Session{Name: "reseed"}}})
+	runAgentWrites(t, a, ownerDir, now.Add(2*time.Minute))
+	if report := readAgentWriteReport(t, a, "2026-12-08"); !strings.Contains(report, "сессия Claude reseed → after-reseed") {
+		t.Fatalf("после засева заново сводка не пишется:\n%s", report)
 	}
 }
