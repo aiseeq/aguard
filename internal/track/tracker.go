@@ -31,6 +31,7 @@ import (
 // Config — настройки одного экземпляра слежения.
 type Config struct {
 	Name        string        // для журнала
+	CreateOnly  bool          // только события создания и список прямых потомков; размеры записей не замеряются
 	Roots       []string      // помечаемые папки; их прямые потомки — записи
 	Containers  []string      // папки-контейнеры: сами не запись, их потомки — записи
 	StateDir    string        // журнал и долговременный снимок (диск)
@@ -110,28 +111,29 @@ func PublishSnapshot(runDir string, s *record.State) {
 
 // Tracker — состояние сторожа. Все поля меняет только главная горутина.
 type Tracker struct {
-	cfg         Config
-	fd          int      // группа fanotify: fanotify_mark
-	fan         *os.File // она же: чтение через опрос среды, Close будит читателя
-	done        chan struct{}
-	res         *Resolver
-	tombs       *Tombs
-	owners      *eventLog // owners.jsonl
-	log         *slog.Logger
-	entries     map[string]*record.Entry
-	statMeta    func(string) (meta, error) // подменяется только в тестах восстановления
-	markFn      func(int, string) (string, error)
-	watchKey    map[string]string // ключ handle папки -> путь
-	watched     map[string]string // путь папки -> ключ handle
-	containers  map[string]bool
-	started     time.Time
-	lastFull    time.Time
-	fullLogged  bool
-	lastSave    time.Time
-	lastRunSave time.Time
-	measuring   bool
-	dirty       bool // таблица менялась после последнего снимка
-	st          counters
+	cfg           Config
+	fd            int      // группа fanotify: fanotify_mark
+	fan           *os.File // она же: чтение через опрос среды, Close будит читателя
+	done          chan struct{}
+	res           *Resolver
+	tombs         *Tombs
+	owners        *eventLog // owners.jsonl
+	log           *slog.Logger
+	entries       map[string]*record.Entry
+	statMeta      func(string) (meta, error) // подменяется только в тестах восстановления
+	markFn        func(int, string) (string, error)
+	watchKey      map[string]string // ключ handle папки -> путь
+	watched       map[string]string // путь папки -> ключ handle
+	unmarkedRoots []string          // корни, на которые fanotify не удалось поставить пометку
+	containers    map[string]bool
+	started       time.Time
+	lastFull      time.Time
+	fullLogged    bool
+	lastSave      time.Time
+	lastRunSave   time.Time
+	measuring     bool
+	dirty         bool // таблица менялась после последнего снимка
+	st            counters
 }
 
 type measureJob struct {
@@ -330,8 +332,10 @@ func (t *Tracker) mark(dir string) error {
 func (t *Tracker) markRoots() error {
 	var firstErr error
 	marked := 0
+	t.unmarkedRoots = nil
 	for _, root := range t.cfg.Roots {
 		if err := t.mark(root); err != nil {
+			t.unmarkedRoots = append(t.unmarkedRoots, root)
 			key := rootMarkWarning{root: root, err: err.Error()}
 			warnedRootMarks.Lock()
 			_, warned := warnedRootMarks.keys[key]
@@ -607,6 +611,9 @@ func (t *Tracker) startMeasureMode(ctx context.Context, done chan<- measureDone,
 	now := time.Now()
 	job := measureJob{start: now, full: full}
 	for _, e := range t.entries {
+		if t.cfg.CreateOnly {
+			continue
+		}
 		if e.Path == "/var/tmp" || strings.HasPrefix(e.Path, "/var/tmp/") {
 			continue // отдельный суточный обход tmp-наблюдателя; tracker не замеряет содержимое
 		}
@@ -877,7 +884,7 @@ func (t *Tracker) restore() error {
 
 func (t *Tracker) save(persist bool) {
 	now := time.Now()
-	s := record.State{Updated: now, Started: t.started, LastFull: t.lastFull, Roots: t.cfg.Roots, Containers: t.cfg.Containers}
+	s := record.State{Updated: now, Started: t.started, LastFull: t.lastFull, Roots: t.cfg.Roots, UnmarkedRoots: t.unmarkedRoots, Containers: t.cfg.Containers}
 	es := make([]*record.Entry, 0, len(t.entries))
 	for _, e := range t.entries {
 		es = append(es, e)
@@ -901,7 +908,7 @@ func (t *Tracker) save(persist bool) {
 
 func (t *Tracker) writeRunSnapshot() {
 	now := time.Now()
-	s := record.State{Updated: now, Started: t.started, LastFull: t.lastFull, Roots: t.cfg.Roots, Containers: t.cfg.Containers}
+	s := record.State{Updated: now, Started: t.started, LastFull: t.lastFull, Roots: t.cfg.Roots, UnmarkedRoots: t.unmarkedRoots, Containers: t.cfg.Containers}
 	es := make([]*record.Entry, 0, len(t.entries))
 	for _, e := range t.entries {
 		es = append(es, e)
@@ -936,6 +943,7 @@ func cloneLinks(in []record.Link) []record.Link {
 func cloneState(s *record.State, es []*record.Entry) *record.State {
 	out := *s
 	out.Roots = cloneStrings(s.Roots)
+	out.UnmarkedRoots = cloneStrings(s.UnmarkedRoots)
 	out.Containers = cloneStrings(s.Containers)
 	out.NoBorn = cloneStrings(s.NoBorn)
 	out.Entries = make([]record.Entry, 0, len(es))

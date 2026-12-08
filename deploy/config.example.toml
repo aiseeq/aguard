@@ -87,6 +87,11 @@ max = "1G"
 clean_older = "72h"
 clean = true
 
+# ── agent_writes: дневная сводка новых записей агентов вне структуры ────────
+[agent_writes]
+mode = "log"               # log — локальный файл сводки; off — выключить
+interval = "5m"
+
 # ── memory: пики памяти сессий ───────────────────────────────────────────────
 # Пики сессий: ~/.local/state/aguard/memory/<день>.jsonl,
 # сводка — aguard memory report. Настройка потолка сессии — в конфиге cl.

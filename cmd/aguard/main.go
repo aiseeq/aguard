@@ -176,6 +176,7 @@ type app struct {
 	graftIdentities            []orphans.GraftIdentity
 	varTmpLastScan             time.Time // последний редкий обход /var/tmp
 	varTmpRootDir              string    // подменяется в тестах; пусто — /var/tmp
+	agentWritesTmpRootDir      string    // подменяется в тестах; пусто — /tmp
 	varTmpStateLoaded          bool
 	varTmpStateMissing         bool
 	varTmpState                varTmpPersistentState
@@ -599,6 +600,10 @@ func (a *app) watchers(mw *memwatch.Watcher, judge *restart.Judge) []watcher {
 			func(c *config.Config) time.Duration { return c.Orphans.Interval.D() }},
 		{"tmp", func(ctx context.Context, c *config.Config) error { return a.tmpRoundContext(ctx, &c.Tmp, false) },
 			func(c *config.Config) time.Duration { return c.Tmp.Interval.D() }},
+		{"agent-writes", func(_ context.Context, c *config.Config) error {
+			return a.agentWritesRound(a.currentTime(), c.AgentWrites, c.Disk.Traces)
+		},
+			func(c *config.Config) time.Duration { return c.AgentWrites.Interval.D() }},
 		{"memory", func(_ context.Context, c *config.Config) error { return a.memoryRound(mw, &c.Memory, false) },
 			func(c *config.Config) time.Duration { return c.Memory.Interval.D() }},
 		{"waits", func(_ context.Context, c *config.Config) error { return a.waitsRound(&c.Waits, false) },

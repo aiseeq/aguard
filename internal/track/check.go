@@ -163,5 +163,11 @@ func Instances(home string) []Config {
 	for _, d := range []string{".cache/sc2go-scene-orders", ".cache/farm-hard", ".local/state/worker", ".cache/moment-frame"} {
 		home2.Containers = append(home2.Containers, filepath.Join(home, d))
 	}
-	return []Config{tmp, home2}
+	// Agent writes are direct children only. CreateOnly prevents even a young-entry size probe;
+	// reconciliation lists only these root directories and never descends into children.
+	agentWrites := base("track-agent-writes")
+	agentWrites.Roots = []string{home, filepath.Join(home, "Documents"), filepath.Join(home, "agent-data")}
+	agentWrites.CreateOnly = true
+	agentWrites.Full = 24 * time.Hour
+	return []Config{tmp, home2, agentWrites}
 }

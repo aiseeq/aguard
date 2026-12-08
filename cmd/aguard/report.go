@@ -111,6 +111,7 @@ func (a *app) reportSpecs(cfg *config.Config) []activity.Spec {
 	return []activity.Spec{
 		{Name: "orphans", Mode: cfg.Orphans.Mode, Looped: true},
 		{Name: "tmp", Mode: cfg.Tmp.Mode, Looped: true},
+		{Name: "agent-writes", Mode: cfg.AgentWrites.Mode, Looped: cfg.AgentWrites.Mode != "off"},
 		{Name: "memory", Looped: true, Extra: a.memoryLines},
 		{Name: "ceiling", Looped: true},
 		{Name: "waits", Looped: true, Extra: a.waitsLines},

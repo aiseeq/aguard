@@ -66,6 +66,9 @@ func TestMarkRootsSkipsFailedRootAndWarnsOnce(t *testing.T) {
 	if len(marked) != 1 || marked[0] != "/tmp" || tr.watched["/tmp"] != "tmp-handle" {
 		t.Fatalf("отмеченные корни = %v, watched = %v", marked, tr.watched)
 	}
+	if len(tr.unmarkedRoots) != 1 || tr.unmarkedRoots[0] != "/var/tmp" {
+		t.Fatalf("неотмеченные корни = %v", tr.unmarkedRoots)
+	}
 	if got := strings.Count(logs.String(), "корень пропущен"); got != 1 {
 		t.Fatalf("WARN о пропущенном корне = %d, лог: %s", got, logs.String())
 	}

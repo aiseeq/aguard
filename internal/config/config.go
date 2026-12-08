@@ -45,11 +45,12 @@ type Config struct {
 	SendAuth bool              `toml:"send_auth"` // слать peerToken первой строкой
 	Admins   map[string]string `toml:"admins"`    // префикс cwd сессии -> имя админа пространства
 
-	Orphans orphans.Config  `toml:"orphans"` // процессы умерших сессий (бывший procguard)
-	Tmp     policy.Config   `toml:"tmp"`     // записи в /tmp (бывший tmpguard)
-	Memory  memwatch.Config `toml:"memory"`  // пики памяти сессий
-	Restart restart.Config  `toml:"restart"` // можно ли cl перезапустить сессию
-	Waits   waits.Config    `toml:"waits"`   // отказы и ожидания агентов по транскриптам
+	Orphans     orphans.Config    `toml:"orphans"`      // процессы умерших сессий (бывший procguard)
+	Tmp         policy.Config     `toml:"tmp"`          // записи в /tmp (бывший tmpguard)
+	AgentWrites AgentWritesConfig `toml:"agent_writes"` // дневная сводка новых записей агентов вне структуры
+	Memory      memwatch.Config   `toml:"memory"`       // пики памяти сессий
+	Restart     restart.Config    `toml:"restart"`      // можно ли cl перезапустить сессию
+	Waits       waits.Config      `toml:"waits"`        // отказы и ожидания агентов по транскриптам
 	// Agentwaits — ожидания, которые агенты заводят сами: циклы sleep, wfor, фоновые команды, ответы сессий.
 	Agentwaits agentwait.Config `toml:"agentwaits"`
 	// Compact — своё сжатие сессий в простое, пока кэш подсказки жив.
@@ -71,6 +72,22 @@ type Config struct {
 	Ceiling   ceilingwatch.Config   `toml:"ceiling"`
 	Quiet     QuietConfig           `toml:"quiet"`
 	Forkguard ForkguardConfig       `toml:"forkguard"`
+}
+
+// AgentWritesConfig управляет локальным журналом новых агентских записей.
+type AgentWritesConfig struct {
+	Mode     string          `toml:"mode"` // log — писать дневную сводку; off — выключить
+	Interval policy.Duration `toml:"interval"`
+}
+
+func (c AgentWritesConfig) Validate() error {
+	if c.Mode != "log" && c.Mode != "off" {
+		return errors.New("agent_writes.mode = log или off")
+	}
+	if c.Interval.D() <= 0 {
+		return errors.New("agent_writes.interval должен быть > 0")
+	}
+	return nil
 }
 
 type ForkguardConfig struct {
@@ -162,30 +179,31 @@ func Default(home string) Config {
 			filepath.Join(home, "work"): "work-admin",
 			filepath.Join(home, "git"):  "git-admin",
 		},
-		Orphans:    orphans.Default(home),
-		Tmp:        policy.Default(home),
-		Memory:     memwatch.Default(),
-		Restart:    restart.Default(home, record.RuntimeDir()),
-		Waits:      waits.Default(),
-		Agentwaits: agentwait.Default(),
-		Compact:    restart.DefaultCompact(),
-		Disk:       disk.Default(),
-		Btrfs:      btrfswatch.Default(),
-		ClaudeTmp:  prune.Config{Mode: prune.ModeLog, OutsideMode: prune.ModeLog, Age: policy.Duration(7 * 24 * time.Hour), Window: prune.DefaultWindow},
-		Said:       said.Default(),
-		Bgtask:     bgtask.Default(),
-		Cpu:        cpuwatch.Default(home),
-		IO:         ioDefault(),
-		GUI:        guiwatch.Default(),
-		Remote:     remotebroken.Default(home),
-		Codex:      codexwatch.Default(home),
-		Queue:      queue.Default(home),
-		Night:      night.Default(home),
-		Liveness:   liveness.Default(),
-		Sigguard:   sigguard.Default(),
-		Ceiling:    ceilingwatch.Default(),
-		Quiet:      QuietConfig{AfterBoot: policy.Duration(45 * time.Minute)},
-		Forkguard:  ForkguardConfig{Mode: "log", Interval: policy.Duration(time.Second), Window: policy.Duration(10 * time.Second), Hard: 3500, Floor: 1500, Rise: 1000, Slice: "agents.slice", SliceWarn: 80},
+		Orphans:     orphans.Default(home),
+		Tmp:         policy.Default(home),
+		AgentWrites: AgentWritesConfig{Mode: "log", Interval: policy.Duration(5 * time.Minute)},
+		Memory:      memwatch.Default(),
+		Restart:     restart.Default(home, record.RuntimeDir()),
+		Waits:       waits.Default(),
+		Agentwaits:  agentwait.Default(),
+		Compact:     restart.DefaultCompact(),
+		Disk:        disk.Default(),
+		Btrfs:       btrfswatch.Default(),
+		ClaudeTmp:   prune.Config{Mode: prune.ModeLog, OutsideMode: prune.ModeLog, Age: policy.Duration(7 * 24 * time.Hour), Window: prune.DefaultWindow},
+		Said:        said.Default(),
+		Bgtask:      bgtask.Default(),
+		Cpu:         cpuwatch.Default(home),
+		IO:          ioDefault(),
+		GUI:         guiwatch.Default(),
+		Remote:      remotebroken.Default(home),
+		Codex:       codexwatch.Default(home),
+		Queue:       queue.Default(home),
+		Night:       night.Default(home),
+		Liveness:    liveness.Default(),
+		Sigguard:    sigguard.Default(),
+		Ceiling:     ceilingwatch.Default(),
+		Quiet:       QuietConfig{AfterBoot: policy.Duration(45 * time.Minute)},
+		Forkguard:   ForkguardConfig{Mode: "log", Interval: policy.Duration(time.Second), Window: policy.Duration(10 * time.Second), Hard: 3500, Floor: 1500, Rise: 1000, Slice: "agents.slice", SliceWarn: 80},
 	}
 }
 
@@ -282,6 +300,9 @@ func (c *Config) finish(home string, uid int) error {
 }
 
 func (c *Config) finishRemaining(home string) error {
+	if err := c.AgentWrites.Validate(); err != nil {
+		return err
+	}
 	if err := c.Forkguard.Validate(); err != nil {
 		return err
 	}
