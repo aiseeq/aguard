@@ -431,7 +431,7 @@ func (c *Config) validateTraces(home string) error {
 			return fmt.Errorf("disk.traces[%d]: нужны dir и kind", i)
 		}
 		t.Dir = filepath.Clean(policy.ExpandHome(t.Dir, home))
-		if !slices.Contains(c.Containers, t.Dir) {
+		if !t.Reference && !slices.Contains(c.Containers, t.Dir) {
 			c.Containers = append(c.Containers, t.Dir)
 		}
 	}

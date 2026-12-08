@@ -2,6 +2,9 @@ package disk
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +21,79 @@ func traceConfig(t *testing.T, home string) *Config {
 		t.Fatal(err)
 	}
 	return c
+}
+
+func TestReferenceTraceClassIsNotWalkedOrReported(t *testing.T) {
+	home := t.TempDir()
+	cache := filepath.Join(home, ".cache")
+	refDir, deepRefDir := filepath.Join(cache, "x"), filepath.Join(cache, "a", "b")
+	rootAncestor := filepath.Join(cache, "a")
+	normalDir := filepath.Join(cache, "normal")
+	refChild, deepRefChild := filepath.Join(refDir, "large-cache"), filepath.Join(deepRefDir, "child")
+	normalChild := filepath.Join(normalDir, "large-trace")
+	for _, dir := range []string{refChild, deepRefChild, normalChild} {
+		mkdir(t, dir)
+	}
+	c := Default()
+	c.Roots = []string{"~/.cache"}
+	c.Containers = nil
+	c.Traces = []TraceClass{
+		{Dir: "~/.cache/x", Kind: "кэш", What: "крупный кэш", Owner: "cache-owner", Cleanup: "очистка", Lifetime: policy.Duration(24 * time.Hour), Reference: true},
+		{Dir: "~/.cache/a/b", Kind: "кэш", What: "вложенный кэш", Owner: "cache-owner", Cleanup: "очистка", Lifetime: policy.Duration(24 * time.Hour), Reference: true},
+		{Dir: "~/.cache/normal", Kind: "прогон", What: "обычный след", Owner: "trace-owner", Cleanup: "удаление", Lifetime: policy.Duration(24 * time.Hour)},
+	}
+	if err := c.Validate(home); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(c.Containers, refDir) || !slices.Contains(c.Containers, normalDir) {
+		t.Fatalf("контейнеры после Validate: %v", c.Containers)
+	}
+	entries, err := c.Entries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(entries, refDir) || !slices.Contains(entries, rootAncestor) {
+		t.Fatalf("справочная папка или её предок пропали из обычных записей корня: %v", entries)
+	}
+	if slices.Contains(entries, refChild) || slices.Contains(entries, deepRefChild) {
+		t.Fatalf("дети справочных папок попали в записи: %v", entries)
+	}
+	if !slices.Contains(entries, normalChild) {
+		t.Fatalf("обычная строка не раскрыта как прежде: %v", entries)
+	}
+	for _, child := range []string{refChild, deepRefChild} {
+		if err := os.WriteFile(filepath.Join(child, "payload"), []byte("reference"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Now()
+	usage := map[string]Usage{
+		refChild: {Bytes: 2 * gb}, deepRefChild: {Bytes: 2 * gb},
+		normalChild: {Bytes: 2 * gb, Changed: now.Add(-48 * time.Hour)},
+	}
+	owner := func(string) (string, string) { return "owner", "test" }
+	traces := c.FindTraces(now, entries, usage, &Facts{}, owner)
+	if len(traces) != 1 || traces[0].Path != normalChild {
+		t.Fatalf("следы: %+v", traces)
+	}
+	findings := c.Findings(now, traces)
+	if len(findings) != 1 || findings[0].Class != normalDir {
+		t.Fatalf("находки, включая просрочку: %+v", findings)
+	}
+	records := (&State{Told: map[string]time.Time{}}).AccountWithTickets(&c, now, traces, 0, home, func(string) bool { return true },
+		func(string) string { return "admin" }, nil, nil)
+	for _, record := range records {
+		if record.Path == refDir || record.Path == refChild || record.Path == deepRefDir || record.Path == deepRefChild {
+			t.Fatalf("справочная запись или тикет создан: %+v", record)
+		}
+	}
+	var regularTicket bool
+	for i := range records {
+		regularTicket = regularTicket || c.TicketClass(&records[i]) == TicketTrace
+	}
+	if !regularTicket {
+		t.Fatalf("обычная крупная строка утратила disk-trace: %+v", records)
+	}
 }
 
 func TestFindTraces(t *testing.T) {

@@ -678,6 +678,17 @@ func (a *app) diskTracesNow(ctx context.Context, cfg *config.Config, all bool) e
 		b.WriteByte('\n')
 	}
 	if all {
+		for _, tc := range cfg.Disk.Traces {
+			if !tc.Reference {
+				continue
+			}
+			lifetime := "без срока"
+			if tc.Lifetime.D() > 0 {
+				lifetime = policy.HumanAge(tc.Lifetime.D())
+			}
+			fmt.Fprintf(&b, "%s → %s (справочная: %s; уборка: %q; срок: %s)\n",
+				tc.Dir, tc.Owner, tc.What, tc.Cleanup, lifetime)
+		}
 		sort.Slice(traces, func(i, j int) bool { return traces[i].Bytes > traces[j].Bytes })
 		for i := range traces {
 			t := &traces[i]

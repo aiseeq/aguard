@@ -36,12 +36,13 @@ const (
 
 // TraceClass — папка, где каждый ребёнок — один след (раздел [[disk.traces]]).
 type TraceClass struct {
-	Dir      string          `toml:"dir"`
-	Kind     string          `toml:"kind"`     // род следа
-	What     string          `toml:"what"`     // что это, для находки
-	Owner    string          `toml:"owner"`    // сессия-хозяин
-	Cleanup  string          `toml:"cleanup"`  // уборка хозяина: что и когда; пусто — нет
-	Lifetime policy.Duration `toml:"lifetime"` // срок по уборке хозяина; 0 — срока нет
+	Dir       string          `toml:"dir"`
+	Kind      string          `toml:"kind"`      // род следа
+	What      string          `toml:"what"`      // что это, для находки
+	Owner     string          `toml:"owner"`     // сессия-хозяин
+	Cleanup   string          `toml:"cleanup"`   // уборка хозяина: что и когда; пусто — нет
+	Lifetime  policy.Duration `toml:"lifetime"`  // срок по уборке хозяина; 0 — срока нет
+	Reference bool            `toml:"reference"` // справочное место: не обходить и не создавать находки
 }
 
 // Trace — след.
