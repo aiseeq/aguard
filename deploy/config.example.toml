@@ -235,6 +235,21 @@ mode = "log"           # log — отчёт «удалил бы»; act — уд�
 outside_mode = "log"   # независимый режим записей вне claude-1000; по умолчанию безопасный log
 age = "168h"           # возраст по самому свежему mtime внутри каталога; минимум 24h
 
+# Уборка /home/aisee/agent-data: правило сроков — ~/.claude/CLAUDE.md,
+# «Команды и ожидание», пункт о /home/aisee/agent-data/<срок>/<проект>/<имя>/.
+# Каждый день в локальном окне до 01:40; log только пишет сводку, act переносит записи в .trash.
+[agent_data]
+root = "/home/aisee/agent-data"
+mode = "log"
+window = "00:00-01:40"
+month_age = "720h"
+ticket_age = "336h"
+trash_age = "168h"
+
+# Для нестандартных проектов можно задать каталоги тикетов по проекту:
+# [agent_data.ticket_roots]
+# my-project = ["/home/aisee/git/my-project/docs/tasks", "/home/aisee/git/my-project/docs/tasks-archive"]
+
 # Отказы agent-signal-guard (journalctl -u agent-signal-guard-log) — авария: письмо сессии-отправителю (по root),
 # мастеру бойца (worker-*) или лиду. Строки одного root за window — одно письмо; старше stale — только учёт.
 [sigguard]

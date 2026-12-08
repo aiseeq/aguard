@@ -14,6 +14,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"github.com/aiseeq/aguard/internal/agentdata"
 	"github.com/aiseeq/aguard/internal/agentwait"
 	"github.com/aiseeq/aguard/internal/bgtask"
 	"github.com/aiseeq/aguard/internal/btrfswatch"
@@ -57,6 +58,7 @@ type Config struct {
 	Disk      disk.Config           `toml:"disk"`       // рост папок кэшей и состояний, остатки временного
 	Btrfs     btrfswatch.Config     `toml:"btrfs"`      // запас Btrfs, заполнение метаданных и квоты
 	ClaudeTmp prune.Config          `toml:"claude_tmp"` // уборка старых scratchpad-сессий
+	AgentData agentdata.Config      `toml:"agent_data"` // уборка записей ticket/ и month/
 	Said      said.Config           `toml:"said"`       // указатель сказанного пользователем
 	Bgtask    bgtask.Config         `toml:"bgtask"`     // забытые фоновые задачи Bash: письмо владельцу
 	Cpu       cpuwatch.Config       `toml:"cpu"`        // перегрузка процессора ноута и PC: письмо тем, чья она
@@ -172,6 +174,7 @@ func Default(home string) Config {
 		Disk:       disk.Default(),
 		Btrfs:      btrfswatch.Default(),
 		ClaudeTmp:  prune.Config{Mode: prune.ModeLog, OutsideMode: prune.ModeLog, Age: policy.Duration(7 * 24 * time.Hour), Window: prune.DefaultWindow},
+		AgentData:  agentdata.Config{Mode: agentdata.ModeLog, MonthAge: policy.Duration(30 * 24 * time.Hour), TicketAge: policy.Duration(14 * 24 * time.Hour), TrashAge: policy.Duration(7 * 24 * time.Hour), Window: "00:00-01:40"},
 		Said:       said.Default(),
 		Bgtask:     bgtask.Default(),
 		Cpu:        cpuwatch.Default(home),
@@ -278,7 +281,32 @@ func (c *Config) finish(home string, uid int) error {
 	if err := c.finishClaudeTmp(home); err != nil {
 		return err
 	}
+	if err := c.finishAgentData(home); err != nil {
+		return err
+	}
 	return c.finishRemaining(home)
+}
+
+func (c *Config) finishAgentData(home string) error {
+	if c.AgentData.Root == "" {
+		c.AgentData.Root = filepath.Join(home, "agent-data")
+	}
+	if c.AgentData.Home == "" {
+		c.AgentData.Home = home
+	}
+	if c.AgentData.Window == "" {
+		c.AgentData.Window = "00:00-01:40"
+	}
+	if c.AgentData.Mode != agentdata.ModeLog && c.AgentData.Mode != agentdata.ModeAct {
+		return fmt.Errorf("agent_data.mode = %q: log или act", c.AgentData.Mode)
+	}
+	if c.AgentData.MonthAge <= 0 || c.AgentData.TicketAge <= 0 || c.AgentData.TrashAge <= 0 {
+		return errors.New("agent_data: сроки month_age, ticket_age, trash_age должны быть положительными")
+	}
+	if !prune.ValidWindow(c.AgentData.Window) {
+		return fmt.Errorf("agent_data.window = %q: ожидается HH:MM-HH:MM", c.AgentData.Window)
+	}
+	return nil
 }
 
 func (c *Config) finishRemaining(home string) error {

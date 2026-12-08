@@ -16,6 +16,7 @@ import (
 
 const (
 	refRoot             = "claude-tmp/"
+	agentDataRefRoot    = "agent-data/"
 	scratchpadRefPrefix = "claude-1000/s/"
 	glintRefPrefix      = "glint-probes/"
 )
@@ -54,8 +55,48 @@ func outsideRefs(text string) []string {
 		ids = append(ids, refsWithQuote(text, start, at)...)
 		offset = start
 	}
+	for offset := 0; ; {
+		at := strings.Index(text[offset:], agentDataRefRoot)
+		if at < 0 {
+			break
+		}
+		at += offset
+		start := at + len(agentDataRefRoot)
+		for _, id := range agentDataRefsAt(text, start, refQuoteBefore(text, at)) {
+			ids = append(ids, "agent-data:"+id)
+		}
+		offset = start
+	}
 	for _, prefix := range []string{glintRefPrefix, scratchpadRefPrefix} {
 		ids = append(ids, shortRefs(text, prefix)...)
+	}
+	return ids
+}
+
+// agentDataRefsAt returns the dated entry path (term/project/name), even when
+// the text continues with a filename below that entry.
+func agentDataRefsAt(text string, start int, closer rune) []string {
+	pos := start
+	parts := make([]string, 0, 2)
+	for range 2 {
+		variants, end := componentVariants(text, pos, closer)
+		if len(variants) == 0 {
+			return nil
+		}
+		if end >= len(text) || text[end] != '/' {
+			return nil
+		}
+		parts = append(parts, variants[0])
+		pos = end + 1
+	}
+	last, _ := componentVariants(text, pos, closer)
+	if len(last) == 0 {
+		return nil
+	}
+	prefix := strings.Join(parts, "/") + "/"
+	ids := make([]string, 0, len(last))
+	for _, v := range last {
+		ids = append(ids, prefix+v)
 	}
 	return ids
 }
