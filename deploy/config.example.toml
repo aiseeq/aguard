@@ -200,7 +200,8 @@ tell = ["git-admin"]            # дополнительно к lead; повто
 
 # Следы работы агентов (задание лида 26.10 13:43 CET): папки, где каждый ребёнок — один след; уборка и срок — по
 # коду хозяина (sc2go tools/repo/scene-orders.sh, llmark farm/worker prune, ~/.claude/improve/moment-frame.sh).
-# reference = true показывает место в `aguard disk traces --all`, не обходя его и не создавая находок или тикетов.
+# reference = true показывает место в `aguard disk traces --all`: его дети не обходятся как следы и не дают находок
+# или тикетов; если папка лежит в корне обхода (~/.cache/go-build), она остаётся там обычной записью.
 [[disk.traces]]
 dir = "~/.cache/sc2go-scene-orders"
 kind = "неудача"
@@ -238,6 +239,21 @@ lifetime = "24h"
 mode = "log"           # log — отчёт «удалил бы»; act — удаление после проверки
 outside_mode = "log"   # независимый режим записей вне claude-1000; по умолчанию безопасный log
 age = "168h"           # возраст по самому свежему mtime внутри каталога; минимум 24h
+
+# Уборка /home/aisee/agent-data: правило сроков — ~/.claude/CLAUDE.md,
+# «Команды и ожидание», пункт о /home/aisee/agent-data/<срок>/<проект>/<имя>/.
+# Каждый день в локальном окне до 01:40; log только пишет сводку, act переносит записи в .trash.
+[agent_data]
+root = "/home/aisee/agent-data"
+mode = "log"
+window = "00:00-01:40"
+month_age = "720h"
+ticket_age = "336h"
+trash_age = "168h"
+
+# Для нестандартных проектов можно задать каталоги тикетов по проекту:
+# [agent_data.ticket_roots]
+# my-project = ["/home/aisee/git/my-project/docs/tasks", "/home/aisee/git/my-project/docs/tasks-archive"]
 
 # Отказы agent-signal-guard (journalctl -u agent-signal-guard-log) — авария: письмо сессии-отправителю (по root),
 # мастеру бойца (worker-*) или лиду. Строки одного root за window — одно письмо; старше stale — только учёт.
@@ -304,7 +320,7 @@ machine_n = 6        # столько несрочных случаев за ser
 machine_owners = 3
 cross_window = "24h" # класс (служба, главный процесс) у двух хозяев за окно — письмо лиду, раз за окно на класс; классы из wrappers не считаются
 tk = "~/bin/tk"      # тикеты io-freeze-<класс> в проекты хозяев
-wrappers = ["codex", "claude", "bash", "sh", "node", "worker", "python3", "timeout", "conmon"]
+wrappers = ["codex", "claude", "bash", "sh", "node", "worker", "python3", "timeout", "conmon"] # имена сравниваются после нормализации регистра, точек и хвостов -N
 # Список заменяет умолчание целиком; [] выключает выбор листа и снова включает письмо io.cross по этим классам.
 # [io.owners]        # служба → сессия-хозяин; agent-*.scope, бойцы worker и временные scope с scratchpad сессии — сами
 # "adream.service" = "dream-master"

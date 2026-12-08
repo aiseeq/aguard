@@ -302,7 +302,7 @@ func (r *Resolver) fromTomb(o *record.Owner, pid int) int {
 	if !ok {
 		return 0
 	}
-	o.Proc.Comm, o.Proc.Args, o.Proc.Cwd, o.Proc.UID = t.comm, t.args, t.cwd, t.uid
+	o.Proc.Comm, o.Proc.Args, o.Proc.Cwd, o.Proc.UID = t.comm, t.args, "", t.uid
 	o.Proc.State = record.ProcReaped
 	return t.ppid
 }

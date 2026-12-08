@@ -41,7 +41,8 @@ type Answer struct {
 	Profiles []Profile              `json:"profiles,omitempty"`
 	Cases    []Case                 `json:"cases,omitempty"`
 	// Coverage — учёт покрытия замера на момент ответа cases (всегда в ответе cases; нет — служба старее учёта).
-	Coverage *CoverRecord `json:"coverage,omitempty"`
+	Coverage     *CoverRecord `json:"coverage,omitempty"`
+	SeriesSource SeriesRows   `json:"-"`
 }
 
 // CheckRequest — версия и вид запроса; since — разобранное время (ноль — не задано).
@@ -68,7 +69,9 @@ func CheckRequest(req Request) (since time.Time, err error) {
 // голова — поля до списков, затем списки и coverage в порядке полей Answer.
 func (a Answer) StreamJSON(w io.Writer) error {
 	series, profiles, cases, coverage := a.Series, a.Profiles, a.Cases, a.Coverage
+	seriesSource := a.SeriesSource
 	a.Series, a.Profiles, a.Cases, a.Coverage = nil, nil, nil, nil
+	a.SeriesSource = nil
 	head, err := json.Marshal(a)
 	if err != nil {
 		return fmt.Errorf("голова ответа: %w", err)
@@ -77,6 +80,19 @@ func (a Answer) StreamJSON(w io.Writer) error {
 	sw.Raw(head[:len(head)-1]) // без «}»: в голове всегда есть v
 	if err := streamList(sw, "series", series); err != nil {
 		return err
+	}
+	if len(seriesSource) != 0 {
+		sw.Raw([]byte(`,"series":[`))
+		for i := range seriesSource {
+			if i != 0 {
+				sw.Raw([]byte(","))
+			}
+			row := MachineSecondFileRowOf(seriesSource[i].second())
+			if err := sw.Value(&row); err != nil {
+				return fmt.Errorf("series, строка %d: %w", i, err)
+			}
+		}
+		sw.Raw([]byte("]"))
 	}
 	if err := streamList(sw, "profiles", profiles); err != nil {
 		return err

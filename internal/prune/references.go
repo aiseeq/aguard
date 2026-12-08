@@ -67,6 +67,25 @@ func NewReferencesState(ctx context.Context, home, projects, state string, since
 
 func (r *References) TicketIDs() map[string]bool { return r.ticketIDs }
 
+// OpenTicketAgentDataReferences indexes agent-data entry paths named by open tickets.
+func OpenTicketAgentDataReferences(ctx context.Context, home string, yield func(context.Context) error) (map[string]bool, error) {
+	refs := map[string]bool{}
+	err := walkTicketFiles(ctx, home, yield, func(path string, _ fs.FileInfo) error {
+		ids := map[string]bool{}
+		if err := collectTicketFile(path, ids); err != nil {
+			return err
+		}
+		for id := range ids {
+			const prefix = "outside:agent-data:"
+			if after, ok := strings.CutPrefix(id, prefix); ok {
+				refs[strings.ToLower(after)] = true
+			}
+		}
+		return nil
+	})
+	return refs, err
+}
+
 func (r *References) TranscriptIDs() map[string]bool { return r.transcriptIDs }
 
 // ScratchpadOwners maps "claude-1000/s/<N>" to the sessions whose main or subagent transcripts name it.
@@ -155,9 +174,14 @@ func ticketRootPatterns(home string) []string {
 	return []string{
 		filepath.Join(home, "docs", "tasks"),
 		filepath.Join(home, "git", "*", "docs", "tasks"),
+		filepath.Join(home, "git", "*", "docs", "tasks-archive"),
 		filepath.Join(home, "work", "*", "docs", "tasks"),
+		filepath.Join(home, "work", "*", "docs", "tasks-archive"),
 		filepath.Join(home, "git", "tasks"),
 		filepath.Join(home, "work", "tasks"),
+		filepath.Join(home, "docs", "tasks-archive"),
+		filepath.Join(home, "git", "docs", "tasks-archive"),
+		filepath.Join(home, "work", "docs", "tasks-archive"),
 	}
 }
 

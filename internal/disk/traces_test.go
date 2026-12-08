@@ -96,6 +96,39 @@ func TestReferenceTraceClassIsNotWalkedOrReported(t *testing.T) {
 	}
 }
 
+// Справочная строка с папкой, совпадающей с корнем обхода: дети корня — обычные записи, но следами этой строки не становятся.
+func TestReferenceTraceOnWalkRootGivesNoTraces(t *testing.T) {
+	home := t.TempDir()
+	child := filepath.Join(home, ".cache", "big")
+	mkdir(t, child)
+	c := Default()
+	c.Roots = []string{"~/.cache"}
+	c.Containers = nil
+	c.Traces = []TraceClass{{Dir: "~/.cache", Kind: "кэш", What: "весь кэш", Owner: "cache-owner", Lifetime: policy.Duration(time.Hour), Reference: true}}
+	if err := c.Validate(home); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := c.Entries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(entries, child) {
+		t.Fatalf("ребёнок корня пропал из записей: %v", entries)
+	}
+	now := time.Now()
+	usage := map[string]Usage{child: {Bytes: 2 * gb, Changed: now.Add(-48 * time.Hour)}}
+	traces := c.FindTraces(now, entries, usage, &Facts{}, func(string) (string, string) { return "owner", "test" })
+	if len(traces) != 0 {
+		t.Fatalf("справочная строка на корне дала следы: %+v", traces)
+	}
+	if f := c.Findings(now, traces); len(f) != 0 {
+		t.Fatalf("находки по справочной строке: %+v", f)
+	}
+	if line := c.Traces[0].ReferenceLine(home); !strings.HasPrefix(line, "~/.cache → cache-owner (справочная") {
+		t.Fatalf("строка справочного места: %q", line)
+	}
+}
+
 func TestFindTraces(t *testing.T) {
 	home := "/home/u"
 	c := traceConfig(t, home)

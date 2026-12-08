@@ -131,7 +131,7 @@ func (o *ioOwnerFinder) routeAttribution(c *iowatch.Case) (ioroute.Case, error) 
 	if owner, ok := o.units[unit]; ok {
 		// Служба хозяина ([io] owners) с чужим инструментом (tl, graft в adream.service) — тикет владельцу инструмента
 		// и класс по процессу; свой процесс службы — класс по службе, как раньше (io-tool-owner-low).
-		rc.Class, rc.Owner = ticketClass(iowatch.CgroupName(cul.Main)), owner
+		rc.Class, rc.Owner = ioroute.TicketClass(iowatch.CgroupName(cul.Main)), owner
 		toolOwner, err := o.toolOwnerOf(cul)
 		if toolOwner != "" && toolOwner != owner {
 			rc.Class, rc.Generic = o.processClass(cul, rc.Class)
@@ -139,7 +139,7 @@ func (o *ioOwnerFinder) routeAttribution(c *iowatch.Case) (ioroute.Case, error) 
 		}
 		return rc, err
 	}
-	rc.Class = ticketClass(iowatch.CgroupName(cul.Main))
+	rc.Class = ioroute.TicketClass(iowatch.CgroupName(cul.Main))
 	owner, err := o.byProcess(cul.ProcessDetails[cul.MainProc])
 	rc.Owner = owner
 	toolOwner, toolErr := o.toolOwnerOf(cul)
@@ -162,7 +162,7 @@ func (o *ioOwnerFinder) routeGraftHeavy(c *iowatch.Case) (ioroute.Case, error) {
 		owner, err = o.byProcess(cul.ProcessDetails[cul.MainProc])
 	}
 	rc.Owner = owner
-	rc.Class = ticketClass(iowatch.CgroupName(cul.Main))
+	rc.Class = ioroute.TicketClass(iowatch.CgroupName(cul.Main))
 	toolOwner, toolErr := o.toolOwnerOf(cul)
 	if owner != "" || toolOwner != "" {
 		rc.Class, rc.Generic = o.processClass(cul, rc.Class)
@@ -475,28 +475,10 @@ func (o *ioOwnerFinder) nameFor(dir string) (string, error) {
 }
 
 func byProc(main, generic string) (string, bool) {
-	if c := ticketClass(iowatch.ProcBase(main)); c != "" {
+	if c := ioroute.TicketClass(iowatch.ProcBase(main)); c != "" {
 		return c, false
 	}
 	return generic, true
-}
-
-var (
-	classUnsafe = regexp.MustCompile(`[^a-z0-9]+`)
-	// classTail — номер экземпляра в имени unit: -<pid>, (<pid>), -<hex id>; один класс у всех экземпляров.
-	classTail = regexp.MustCompile(`(?:[-@][0-9]+|\([0-9]+\)|-[0-9a-f]{12,})$`)
-)
-
-// ticketClass — класс для slug тикета: имя unit без типа и номера экземпляра, строчные латиница и цифры через дефис,
-// до 32 знаков.
-func ticketClass(name string) string {
-	name = strings.TrimSuffix(strings.TrimSuffix(name, ".service"), ".scope")
-	name = classTail.ReplaceAllString(name, "")
-	s := strings.Trim(classUnsafe.ReplaceAllString(strings.ToLower(name), "-"), "-")
-	if len(s) > 32 {
-		s = strings.TrimRight(s[:32], "-")
-	}
-	return s
 }
 
 // ioTicketJob — тикет хозяину: заметка в открытый io-freeze-<класс>[-N] или новый. tk, lead, log — из конфига на

@@ -618,6 +618,8 @@ func (a *app) watchers(mw *memwatch.Watcher, judge *restart.Judge) []watcher {
 			func(c *config.Config) time.Duration { return c.Btrfs.Interval.D() }},
 		{"claude-tmp", func(ctx context.Context, c *config.Config) error { return a.claudeTmpRound(ctx, c) },
 			func(*config.Config) time.Duration { return 10 * time.Minute }},
+		{"agent-data", func(ctx context.Context, c *config.Config) error { return a.agentDataRound(ctx, c) },
+			func(*config.Config) time.Duration { return 10 * time.Minute }},
 		{"said", func(ctx context.Context, c *config.Config) error { return a.saidRound(ctx, c, false) },
 			func(c *config.Config) time.Duration { return c.Said.Interval.D() }},
 		{"bgtask", func(_ context.Context, c *config.Config) error { return a.bgtaskRound(&c.Bgtask, false) },

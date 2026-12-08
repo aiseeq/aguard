@@ -148,6 +148,9 @@ func InWindow(window string, now time.Time) bool {
 	return m >= start || m < end
 }
 
+// ValidWindow reports whether window is a valid local HH:MM-HH:MM interval.
+func ValidWindow(window string) bool { _, _, ok := windowBounds(window); return ok }
+
 // WindowKey identifies the local calendar date on which an overnight window began.
 func WindowKey(window string, now time.Time) string {
 	start, _, ok := windowBounds(window)

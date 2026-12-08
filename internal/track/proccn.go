@@ -23,11 +23,11 @@ import (
 // события fanotify, всё равно получил цепочку предков.
 
 type tomb struct {
-	ppid            int
-	comm, args, cwd string
-	uid             int
-	exited          time.Time
-	seen            time.Time // когда завели запись: без события выхода её снимает проверка /proc
+	ppid       int
+	comm, args string
+	uid        int
+	exited     time.Time
+	seen       time.Time // когда завели запись: без события выхода её снимает проверка /proc
 }
 
 // Tombs — таблица процессов из proc connector.
@@ -236,7 +236,7 @@ func (t *Tombs) handle(cn []byte) {
 		x := &tomb{ppid: u(1), uid: -1, seen: time.Now()}
 		t.mu.Lock()
 		if p := t.m[u(1)]; p != nil { // без exec ребёнок остаётся копией родителя
-			x.comm, x.args, x.cwd, x.uid = p.comm, p.args, p.cwd, p.uid
+			x.comm, x.args, x.uid = p.comm, p.args, p.uid
 		}
 		t.m[u(3)] = x
 		t.mu.Unlock()
@@ -252,7 +252,7 @@ func (t *Tombs) handle(cn []byte) {
 			x = &tomb{uid: -1, seen: time.Now()}
 			t.m[pid] = x
 		}
-		x.comm, x.args, x.cwd, x.uid = d.comm, d.args, d.cwd, d.uid
+		x.comm, x.args, x.uid = d.comm, d.args, d.uid
 		x.seen = time.Now() // exec — процесс жив сейчас: обход, начатый раньше, эту запись не пометит
 		t.mu.Unlock()
 	case procEvExit: // process_pid, process_tgid, exit_code, exit_signal, parent_pid, parent_tgid

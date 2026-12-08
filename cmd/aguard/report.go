@@ -121,6 +121,7 @@ func (a *app) reportSpecs(cfg *config.Config) []activity.Spec {
 		{Name: "disk", Mode: cfg.Disk.Mode, Looped: true},
 		{Name: "btrfs", Looped: true},
 		{Name: "claude-tmp", Mode: cfg.ClaudeTmp.Mode, Looped: true},
+		{Name: "agent-data", Mode: cfg.AgentData.Mode, Looped: true},
 		{Name: "claude-tmp outside", Mode: cfg.ClaudeTmp.OutsideMode, Looped: true},
 		{Name: "said", Mode: cfg.Said.Mode, Looped: cfg.Said.Mode != said.ModeOff},
 		{Name: "bgtask", Mode: cfg.Bgtask.Mode, Looped: cfg.Bgtask.Mode != bgtask.ModeOff},

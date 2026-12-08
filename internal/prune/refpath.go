@@ -16,6 +16,7 @@ import (
 
 const (
 	refRoot             = "claude-tmp/"
+	agentDataRefRoot    = "agent-data/"
 	scratchpadRefPrefix = "claude-1000/s/"
 	glintRefPrefix      = "glint-probes/"
 )
@@ -54,10 +55,71 @@ func outsideRefs(text string) []string {
 		ids = append(ids, refsWithQuote(text, start, at)...)
 		offset = start
 	}
+	for offset := 0; ; {
+		at := strings.Index(text[offset:], agentDataRefRoot)
+		if at < 0 {
+			break
+		}
+		at += offset
+		start := at + len(agentDataRefRoot)
+		for _, id := range agentDataRefsAt(text, start, at) {
+			ids = append(ids, "agent-data:"+id)
+		}
+		offset = start
+	}
 	for _, prefix := range []string{glintRefPrefix, scratchpadRefPrefix} {
 		ids = append(ids, shortRefs(text, prefix)...)
 	}
 	return ids
+}
+
+// agentDataRefsAt returns the dated entry path (term/project/name), even when
+// the text continues with a filename below that entry.
+func agentDataRefsAt(text string, start, tokenEnd int) []string {
+	var ids []string
+	for _, closer := range []rune{0, refQuoteBefore(text, tokenEnd)} {
+		if closer == 0 && len(ids) > 0 {
+			break
+		}
+		pos := start
+		parts := make([]string, 0, 2)
+		valid := true
+		for range 2 {
+			variants, end := componentVariants(text, pos, closer)
+			if len(variants) == 0 || end >= len(text) || text[end] != '/' {
+				valid = false
+				break
+			}
+			parts = append(parts, variants[0])
+			pos = end + 1
+		}
+		if !valid {
+			continue
+		}
+		last, _ := componentVariants(text, pos, closer)
+		prefix := strings.Join(parts, "/") + "/"
+		for _, name := range last {
+			if closer != 0 {
+				if fields := strings.Fields(name); len(fields) > 1 {
+					name = fields[0]
+				}
+			}
+			ids = append(ids, prefix+name)
+		}
+	}
+	return uniqueStrings(ids)
+}
+
+func uniqueStrings(values []string) []string {
+	seen := make(map[string]bool, len(values))
+	out := values[:0]
+	for _, value := range values {
+		if !seen[value] {
+			seen[value] = true
+			out = append(out, value)
+		}
+	}
+	return out
 }
 
 // shortRefs reads "<top>/<entry>" written without "claude-tmp/" (decision of the master, return 6): prefix is

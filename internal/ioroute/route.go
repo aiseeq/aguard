@@ -7,9 +7,29 @@ package ioroute
 
 import (
 	"maps"
+	"regexp"
 	"slices"
+	"strings"
 	"time"
 )
+
+var (
+	classUnsafe = regexp.MustCompile(`[^a-z0-9]+`)
+	// classTail — номер экземпляра в имени unit: -<pid>, (<pid>), -<hex id>; один класс у всех экземпляров.
+	classTail = regexp.MustCompile(`(?:[-@][0-9]+|\([0-9]+\)|-[0-9a-f]{12,})$`)
+)
+
+// TicketClass — класс для slug тикета: имя unit без типа и номера экземпляра, строчные латиница и цифры через дефис,
+// до 32 знаков.
+func TicketClass(name string) string {
+	name = strings.TrimSuffix(strings.TrimSuffix(name, ".service"), ".scope")
+	name = classTail.ReplaceAllString(name, "")
+	s := strings.Trim(classUnsafe.ReplaceAllString(strings.ToLower(name), "-"), "-")
+	if len(s) > 32 {
+		s = strings.TrimRight(s[:32], "-")
+	}
+	return s
+}
 
 // Config — пороги маршрута.
 type Config struct {
@@ -24,8 +44,23 @@ type Config struct {
 	Lead          string
 }
 
-// IsWrapper reports whether a normalized process name is configured as a wrapper.
-func IsWrapper(name string, wrappers []string) bool { return slices.Contains(wrappers, name) }
+// IsWrapper reports whether a process name matches a configured wrapper after class normalization.
+func IsWrapper(name string, wrappers []string) bool {
+	return IsWrapperClass(TicketClass(name), wrappers)
+}
+
+// IsWrapperClass compares a class that has already passed through TicketClass with configured wrapper names.
+func IsWrapperClass(class string, wrappers []string) bool {
+	if class == "" {
+		return false
+	}
+	for _, wrapper := range wrappers {
+		if normalized := TicketClass(wrapper); normalized != "" && normalized == class {
+			return true
+		}
+	}
+	return false
+}
 
 // Case — случай для маршрута. Owner — сессия-хозяин cgroup, TicketOwner — хозяин тикета (пусто — Owner).
 // Class — что фризило (служба, главный процесс), общий для разных хозяев; Generic — класс без имени процесса (session, worker): в сверку
@@ -232,7 +267,7 @@ func (r *Router) machineCheck(now time.Time) []Action {
 // crossCheck — один класс у разных хозяев за CrossWindow: общая причина, лиду раз за окно на класс.
 func (r *Router) crossCheck(c Case, now time.Time) []Action {
 	owner := c.ticketOwner()
-	if owner == "" || c.Generic || c.Class == "" || IsWrapper(c.Class, r.cfg.Wrappers) || r.cfg.CrossWindow <= 0 {
+	if owner == "" || c.Generic || c.Class == "" || IsWrapperClass(c.Class, r.cfg.Wrappers) || r.cfg.CrossWindow <= 0 {
 		return nil
 	}
 	m := r.cross[c.Class]

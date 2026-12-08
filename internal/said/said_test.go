@@ -3,6 +3,7 @@ package said
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -130,6 +131,77 @@ func TestClassify(t *testing.T) {
 	}
 }
 
+func TestClassifyShortAgreementWritesAboutIntoWords(t *testing.T) {
+	c := Default()
+	p := &Pending{Event: Event{At: time.Now(), Text: "да", Cwd: "/h/git/x", Session: "session01", Name: "x-master", Line: 9},
+		InReply: "❓ Вписываем правило о позднем ответе на вопрос в общий CLAUDE.md?"}
+	out := `{"items":[{"kind":"decision","quote":"да","about":"правило о позднем ответе на вопрос в общий CLAUDE.md","scope":"project","words":"поздний ответ правило"}]}`
+	_, entries := c.Classify(context.Background(), fake(out, nil), p, "/h", nil, time.Now())
+	if len(entries) != 1 {
+		t.Fatalf("entries = %+v", entries)
+	}
+	if entries[0].Quote != "да" {
+		t.Errorf("quote changed: %q", entries[0].Quote)
+	}
+	for _, word := range []string{"позднем ответе", "claude", "md"} {
+		if !strings.Contains(entries[0].Words, word) {
+			t.Errorf("words %q does not name agreement subject %q", entries[0].Words, word)
+		}
+	}
+}
+
+func TestClassifyNextSameSessionClarificationGetsPriorCandidate(t *testing.T) {
+	c := Default()
+	prior := []Entry{{Time: time.Now().Add(-time.Minute), Session: "01baeeab-session", Scope: "~/work", Kind: KindDecision,
+		Words: "запуск задач проверка нагрузки загруженность машины ресурсы", Quote: "Разрешаю запускать задачи без проверки нагруженности машины",
+		Ref: "01baeeab:332#2"}}
+	p := &Pending{Event: Event{At: time.Now(), Text: "Естественно только саге и до 7 утра завтра", Cwd: "/h/work", Session: "01baeeab-session",
+		Name: "work-admin", Line: 398}, InReply: "Что делаем с проверкой нагрузки?"}
+	var gotInput string
+	model := func(_ context.Context, input string) (oneshot.Result, error) {
+		gotInput = input
+		return oneshot.Result{Text: `{"items":[{"kind":"decision","quote":"Естественно только саге и до 7 утра завтра","scope":"project","words":"саге проверка нагрузки до утра","supersedes":"01baeeab:332#2"}]}`}, nil
+	}
+	_, entries := c.Classify(context.Background(), model, p, "/h", prior, time.Now())
+	if !strings.Contains(gotInput, "01baeeab:332#2") {
+		t.Fatalf("prior same-session entry absent from candidates: %s", gotInput)
+	}
+	if len(entries) != 1 || entries[0].Supersedes != "01baeeab:332#2" {
+		t.Fatalf("clarification not linked: %+v", entries)
+	}
+}
+
+func TestCandidatesSameSessionFallbackLeavesRoomForWordMatches(t *testing.T) {
+	base := time.Now().Add(-time.Hour)
+	entries := make([]Entry, 0, 21)
+	for i := range 20 {
+		entries = append(entries, Entry{Time: base.Add(time.Duration(i) * time.Minute), Session: "current",
+			Scope: "~/work", Words: "unrelated topic", Quote: "old note", Ref: fmt.Sprintf("current:%02d", i)})
+	}
+	entries = append(entries, Entry{Time: base.Add(30 * time.Minute), Session: "other", Scope: "~/work",
+		Words: "orbit silver amber", Quote: "matching record", Ref: "other:1"})
+
+	candidates := Candidates(entries, "~/work", "orbit silver amber", "current", 8)
+	if len(candidates) != 4 || candidates[0].Ref != "other:1" {
+		t.Fatalf("word-matching record should lead, with at most three session fallbacks: %+v", candidates)
+	}
+	wantFallbacks := []string{"current:19", "current:18", "current:17"}
+	for i, ref := range wantFallbacks {
+		if candidates[i+1].Ref != ref {
+			t.Errorf("fallback %d = %q, want latest %q", i, candidates[i+1].Ref, ref)
+		}
+	}
+}
+
+func TestPromptKeepsConstraintsAcrossItems(t *testing.T) {
+	for _, phrase := range []string{"общее условие, ограничение и исключение", "повтори относящееся к ней", "quote каждой находки",
+		"следующая реплика в той же сессии уточняет", "ограничение по проекту или сроку"} {
+		if !strings.Contains(Prompt, phrase) {
+			t.Errorf("prompt misses cross-item boundary instruction %q", phrase)
+		}
+	}
+}
+
 func TestWorktreeProject(t *testing.T) {
 	c := Default()
 	home := t.TempDir()
@@ -215,7 +287,7 @@ func TestAppendRead(t *testing.T) {
 		t.Fatalf("прочитано %+v bad=%d err=%v", got, bad, err)
 	}
 	// отменённая запись не предлагается, прочие — по общим словам
-	cands := Candidates(got, "~/git/x", "луна дёшево гонять", 8)
+	cands := Candidates(got, "~/git/x", "луна дёшево гонять", "", 8)
 	if len(cands) != 1 || cands[0].Ref != "s1:6" {
 		t.Errorf("кандидаты %+v", cands)
 	}
