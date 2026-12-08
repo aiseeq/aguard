@@ -115,8 +115,10 @@ func TestAgentWriteSummaryFiltersAndSeeds(t *testing.T) {
 	if !strings.Contains(report, "сессия Claude luna → new-log") {
 		t.Fatalf("сводка не содержит новую запись:\n%s", report)
 	}
+	// Путь временной папки теста (TMPDIR) сам может содержать проверяемые слова: например, /tmp/claude-tmp у graft install.
+	body := strings.ReplaceAll(report, os.TempDir(), "<tmp>")
 	for _, omit := range []string{"user-file", "ticket", "month", "claude-tmp", "old-before-seed"} {
-		if strings.Contains(report, omit) {
+		if strings.Contains(body, omit) {
 			t.Fatalf("сводка содержит исключённое %q:\n%s", omit, report)
 		}
 	}
