@@ -115,6 +115,30 @@ func TestCollectAddsEarlierQuotedQuestionToModelContext(t *testing.T) {
 	}
 }
 
+// Заголовок ❓ отделён от самих правок пустой строкой (живой случай): блок идёт до следующего ❓ или конца сообщения.
+func TestCollectQuotedQuestionKeepsBodyAfterBlankLine(t *testing.T) {
+	c := Default()
+	c.Context = 400
+	st := &State{Last: map[string]string{}}
+	c.Collect(st, []Event{
+		{Kind: evAgent, Name: "x-master", Session: "s1", Text: "❓ Разрешения кабинета: вносим три правки?\n\n1. Задачи — без подтверждения.\n2. Новый секрет — только если значение уже наше.\nСрок — до приёмки.\n\n❓ Второй вопрос?\nЕго условие."},
+		{Kind: evAgent, Name: "x-master", Session: "s1", Text: "Поправка к строке поиска."},
+		{Kind: evUser, Name: "x-master", Session: "s1", Text: "\"❓ Разрешения кабинета: вносим три правки?\" - да"},
+	})
+	if len(st.Pending) != 1 || len(st.Pending[0].QuestionContext) != 1 {
+		t.Fatalf("цитируемый вопрос не добавлен: %+v", st.Pending)
+	}
+	block := st.Pending[0].QuestionContext[0]
+	for _, want := range []string{"Задачи — без подтверждения", "только если значение уже наше", "Срок — до приёмки"} {
+		if !strings.Contains(block, want) {
+			t.Errorf("блок вопроса без %q: %q", want, block)
+		}
+	}
+	if strings.Contains(block, "Второй вопрос") {
+		t.Errorf("блок захватил следующий вопрос: %q", block)
+	}
+}
+
 func TestCollectQuestionStateBoundedAcrossSessionsAndMessages(t *testing.T) {
 	c := Default()
 	c.Context = 32

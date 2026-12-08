@@ -347,7 +347,8 @@ func tailContext(s string, limit int) string {
 	return string(r[max(0, len(r)-limit):])
 }
 
-// questionBlocks returns the last bounded question paragraphs, each no longer than Context.
+// questionBlocks — последние блоки вопросов агента: от строки с ❓ до следующей такой строки или конца сообщения
+// (за заголовком ❓ сами пункты часто идут после пустой строки), каждый не длиннее Context.
 func questionBlocks(s string, limit int) []string {
 	if limit <= 0 {
 		return nil
@@ -360,7 +361,7 @@ func questionBlocks(s string, limit int) []string {
 			continue
 		}
 		start, end := i, i+1
-		for end < len(lines) && strings.TrimSpace(lines[end]) != "" {
+		for end < len(lines) && !strings.Contains(lines[end], "❓") {
 			end++
 		}
 		block := strings.TrimSpace(strings.Join(lines[start:end], "\n"))
@@ -369,7 +370,7 @@ func questionBlocks(s string, limit int) []string {
 		if block != "" {
 			blocks = append(blocks, block)
 		}
-		i = end + 1
+		i = end
 	}
 	return blocks[max(0, len(blocks)-maxQuestionBlocks):]
 }
