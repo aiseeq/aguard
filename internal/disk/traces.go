@@ -202,7 +202,7 @@ func IsWorktreeTicketTrace(t *Trace) bool { return worktreeTicket(t) }
 
 func (c *Config) classTrace(t *Trace, now time.Time) bool {
 	dir := filepath.Dir(t.Path)
-	i := slices.IndexFunc(c.Traces, func(tc TraceClass) bool { return tc.Dir == dir })
+	i := slices.IndexFunc(c.Traces, func(tc TraceClass) bool { return !tc.Reference && tc.Dir == dir }) // справочная строка следов не даёт, даже если её папка — корень обхода
 	if i < 0 {
 		return false
 	}
@@ -319,6 +319,15 @@ func (g *Finding) Text(home string) string {
 		fmt.Fprintf(&b, "; уборка: %s", g.Cleanup)
 	}
 	return b.String()
+}
+
+// ReferenceLine — строка справочного места для `aguard disk traces --all`; путь — от ~, как у находок.
+func (tc *TraceClass) ReferenceLine(home string) string {
+	lifetime := "без срока"
+	if tc.Lifetime.D() > 0 {
+		lifetime = policy.HumanAge(tc.Lifetime.D())
+	}
+	return fmt.Sprintf("%s → %s (справочная: %s; уборка: %q; срок: %s)", short(tc.Dir, home), tc.Owner, tc.What, tc.Cleanup, lifetime)
 }
 
 func short(path, home string) string {

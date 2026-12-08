@@ -195,7 +195,8 @@ tell = ["git-admin"]            # дополнительно к lead; повто
 
 # Следы работы агентов (задание лида 26.10 13:43 CET): папки, где каждый ребёнок — один след; уборка и срок — по
 # коду хозяина (sc2go tools/repo/scene-orders.sh, llmark farm/worker prune, ~/.claude/improve/moment-frame.sh).
-# reference = true показывает место в `aguard disk traces --all`, не обходя его и не создавая находок или тикетов.
+# reference = true показывает место в `aguard disk traces --all`: его дети не обходятся как следы и не дают находок
+# или тикетов; если папка лежит в корне обхода (~/.cache/go-build), она остаётся там обычной записью.
 [[disk.traces]]
 dir = "~/.cache/sc2go-scene-orders"
 kind = "неудача"
