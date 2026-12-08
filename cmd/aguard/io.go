@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/iowatch"
+	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/akit/timearg"
 	"golang.org/x/sys/unix"
 )
@@ -219,7 +220,7 @@ func (a *app) ioDump(dir string) error {
 		return err
 	}
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
-		entries, err := os.ReadDir(dir)
+		entries, err := noatime.ReadDir(dir)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("прочитать папку снимков %s: %w", dir, err)
 		}

@@ -19,6 +19,7 @@ import (
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/daily"
 	"github.com/aiseeq/aguard/internal/names"
+	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/aguard/internal/orphans"
 	"github.com/aiseeq/aguard/internal/queue"
 	"github.com/aiseeq/aguard/internal/restart"
@@ -773,7 +774,7 @@ func queueFingerprintDirs(cfg *queue.Config) ([]string, error) {
 // queueTaskRepos mirrors tk taskRepos(root, root): root and direct child directories with docs/tasks,
 // excluding a .git marker that is not itself a directory.
 func queueTaskRepos(root string) ([]string, error) {
-	entries, err := os.ReadDir(root)
+	entries, err := noatime.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return []string{root}, nil
 	}

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/cpuwatch"
+	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/akit/pressure"
 	"github.com/aiseeq/akit/session"
@@ -698,7 +699,7 @@ func knownProjectPaths(home string) ([]string, error) {
 	var known []string
 	for _, base := range []string{"git", "work"} {
 		root := filepath.Join(home, base)
-		entries, err := os.ReadDir(root)
+		entries, err := noatime.ReadDir(root)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}

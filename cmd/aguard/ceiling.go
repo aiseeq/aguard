@@ -22,6 +22,7 @@ import (
 	"github.com/aiseeq/aguard/internal/ceiling"
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/meminfo"
+	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/akit/proc"
 	"github.com/aiseeq/akit/session"
 	"golang.org/x/sys/unix"
@@ -31,7 +32,7 @@ type ceilingState = ceiling.State
 
 var oomMemcgRE = regexp.MustCompile(`oom_memcg=([^ ,]+)`)
 var oomVictimRE = regexp.MustCompile(`Killed process ([0-9]+) \(([^)]+)\).*anon-rss:\s*([0-9]+)kB`)
-var ceilingReadDir = os.ReadDir
+var ceilingReadDir = noatime.ReadDir
 var ceilingOpenEvents = os.Open
 var ceilingReadEventValues = readCeilingValuesFrom
 var ceilingReadStat = readCeilingValues

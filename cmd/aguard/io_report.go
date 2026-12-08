@@ -15,6 +15,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/guiwatch"
 	"github.com/aiseeq/aguard/internal/iowatch"
+	"github.com/aiseeq/aguard/internal/noatime"
 )
 
 // Сводки случаев фриза: строка и разбор случая, итог за период (`aguard io report`) и перевод
@@ -784,7 +785,7 @@ func (a *app) ioImport(dir, path string, live, remove bool) error {
 	if err != nil {
 		return err
 	}
-	entries, err := os.ReadDir(dir)
+	entries, err := noatime.ReadDir(dir)
 	if err != nil {
 		return fmt.Errorf("папка снимков: %w", err)
 	}

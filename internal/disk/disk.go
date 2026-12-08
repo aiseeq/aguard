@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/record"
 )
@@ -221,7 +222,7 @@ func (c *Config) Entries() ([]string, error) {
 	}
 	var out []string
 	for _, dir := range append(slices.Clone(c.Roots), containers...) {
-		des, err := os.ReadDir(dir)
+		des, err := noatime.ReadDir(dir)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -283,7 +284,7 @@ func walkEntry(ctx context.Context, path string, visit func(p string, d fs.DirEn
 			errs = append(errs, err)
 		}
 	}
-	werr := filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
+	werr := noatime.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
 		if cerr := ctx.Err(); cerr != nil { // остановка: обход в 2 млн файлов держал бы её минуту
 			return cerr
 		}

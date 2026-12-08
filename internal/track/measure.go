@@ -7,6 +7,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/noatime"
 	"golang.org/x/sys/unix"
 )
 
@@ -134,7 +135,7 @@ func measure(path string, ino uint64, p *pacer) (usage, error) {
 	}
 	add(&st)
 	if st.Mode&unix.S_IFMT == unix.S_IFDIR {
-		fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+		fd, err := noatime.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 		if err != nil { //nolint:silent-error-handling // папку удалили или закрыли права во время замера: в размере — сама папка, как у нечитаемой вложенной
 			return u, nil
 		}
@@ -166,7 +167,7 @@ func walkFD(fd int, dev uint64, add func(*unix.Stat_t), p *pacer) error {
 		}
 		add(&st)
 		if st.Mode&unix.S_IFMT == unix.S_IFDIR {
-			child, err := unix.Openat(fd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+			child, err := noatime.Openat(fd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 			if err != nil { //nolint:silent-error-handling // вложенную папку удалили или она нечитаема: в размере — сама папка, без содержимого
 				continue
 			}
@@ -180,10 +181,11 @@ func walkFD(fd int, dev uint64, add func(*unix.Stat_t), p *pacer) error {
 
 // listDir — имена прямых потомков папки; ошибка, если папки нет.
 func listDir(dir string) ([]string, error) {
-	f, err := os.Open(dir)
+	fd, err := noatime.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("папка %s: %w", dir, err)
 	}
+	f := os.NewFile(uintptr(fd), dir)
 	defer f.Close()
 	names, err := f.Readdirnames(-1)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {

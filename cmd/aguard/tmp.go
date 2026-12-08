@@ -23,6 +23,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/guide"
+	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/report"
@@ -930,7 +931,7 @@ func (c *cleaned) fail(err error) {
 func cleanOld(root string, cutoff time.Time, uid int) cleaned {
 	var c cleaned
 	var dirs []string
-	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+	walkErr := noatime.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
 				c.fail(err)

@@ -26,6 +26,7 @@ import (
 	"github.com/aiseeq/aguard/internal/guide"
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/names"
+	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/statefile"
@@ -139,7 +140,7 @@ func (a *app) diskProjects() (map[string]string, error) {
 	}
 	dirs := slices.Collect(maps.Keys(table))
 	for _, space := range []string{"git", "work"} {
-		des, err := os.ReadDir(filepath.Join(a.home, space))
+		des, err := noatime.ReadDir(filepath.Join(a.home, space))
 		if err != nil {
 			a.warn("disk", "папки проектов", "err", err)
 			continue

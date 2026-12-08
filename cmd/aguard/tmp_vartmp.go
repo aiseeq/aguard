@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/track"
@@ -37,7 +38,7 @@ func (e varTmpRootError) Error() string {
 func (e varTmpRootError) Unwrap() error { return e.Err }
 
 func readVarTmpRootWith(root string, uid int, statPath func(string) (os.FileInfo, error)) ([]record.Entry, []varTmpKey, []string, []varTmpRootError, error) {
-	dirs, err := os.ReadDir(root)
+	dirs, err := noatime.ReadDir(root)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("прочитать корень %s: %w", root, err)
 	}
@@ -221,7 +222,7 @@ func inspectVarTmpEntry(ctx context.Context, path string, freshAfter time.Time, 
 
 func inspectVarTmpEntryDetails(ctx context.Context, path string, freshAfter time.Time, seen *int, yield func(context.Context) (bool, error)) (varTmpInspection, error) {
 	walk := varTmpWalk{ctx: ctx, path: path, freshAfter: freshAfter, seen: seen, yield: yield}
-	err := filepath.WalkDir(path, walk.visit)
+	err := noatime.WalkDir(path, walk.visit)
 	if errors.Is(err, errVarTmpFresh) {
 		return varTmpInspection{newest: walk.newest, fresh: true}, nil
 	}
@@ -248,7 +249,7 @@ func findVarTmpHardlinkHolder(ctx context.Context, path string, holders map[tmpF
 	walk := varTmpWalk{ctx: ctx, path: path, seen: seen, yield: yield}
 	var found tmpHolder
 	matched := false
-	err := filepath.WalkDir(path, func(name string, entry fs.DirEntry, walkErr error) error {
+	err := noatime.WalkDir(path, func(name string, entry fs.DirEntry, walkErr error) error {
 		if err := walk.yieldIfNeeded(); err != nil {
 			return err
 		}

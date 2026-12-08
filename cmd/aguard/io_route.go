@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"os"
 	"path/filepath"
 	"regexp"
 	"runtime/debug"
@@ -23,6 +22,7 @@ import (
 	"github.com/aiseeq/aguard/internal/ioroute"
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/names"
+	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/aguard/internal/worktree"
 	"github.com/aiseeq/akit/proc"
 )
@@ -330,7 +330,7 @@ func (o *ioOwnerFinder) keepToolIndex(index map[string][]string, err error) (map
 // visibleDirs — папки внутри dir без скрытых (.venv, .git) и зависимостей (vendor, node_modules): их bin — чужие
 // программы, а не инструменты проекта. Нет dir — пусто.
 func visibleDirs(dir string) ([]string, error) {
-	entries, err := os.ReadDir(dir)
+	entries, err := noatime.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -348,7 +348,7 @@ func visibleDirs(dir string) ([]string, error) {
 
 // addBuiltTools — исполняемые обычные файлы bin в index; симлинк (bin/rg -> /usr/bin/rg) — не инструмент проекта.
 func addBuiltTools(index map[string][]string, bin, project string) error {
-	entries, err := os.ReadDir(bin)
+	entries, err := noatime.ReadDir(bin)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return nil
 	}

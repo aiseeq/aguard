@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/aiseeq/aguard/internal/record"
 )
 
@@ -94,6 +96,50 @@ func TestMeasurePausedSameResult(t *testing.T) {
 	}
 	if paused.aborted || paused.pauses != 8 || paused.paused < 8*time.Millisecond || plain.pauses != 0 {
 		t.Fatalf("паузы: %d за %v (без уступки %d), aborted %v", paused.pauses, paused.paused, plain.pauses, paused.aborted)
+	}
+}
+
+func TestFullMeasureDoesNotUpdateDirectoryAtime(t *testing.T) {
+	root := t.TempDir()
+	child := filepath.Join(root, "child")
+	if err := os.Mkdir(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(child, "file"), []byte("content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Force relatime to update on a filesystem that implements it: atime is older than mtime.
+	now := time.Now()
+	atime := now.Add(-48 * time.Hour)
+	mtime := now.Add(-24 * time.Hour)
+	for _, path := range []string{root, child, filepath.Join(child, "file")} {
+		if err := os.Chtimes(path, atime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := make(map[string]time.Time)
+	for _, path := range []string{root, child, filepath.Join(child, "file")} {
+		var st unix.Stat_t
+		if err := unix.Stat(path, &st); err != nil {
+			t.Fatal(err)
+		}
+		before[path] = time.Unix(st.Atim.Sec, st.Atim.Nsec)
+	}
+
+	job := measureJob{full: true, items: []usage{{path: root}}, dirs: []string{root}}
+	done := runMeasure(context.Background(), job, nil)
+	if done.aborted || done.err != nil || len(done.usages) != 1 || len(done.listing) != 1 {
+		t.Fatalf("полный замер не завершился: %+v", done)
+	}
+	for path, want := range before {
+		var st unix.Stat_t
+		if err := unix.Stat(path, &st); err != nil {
+			t.Fatal(err)
+		}
+		got := time.Unix(st.Atim.Sec, st.Atim.Nsec)
+		if !got.Equal(want) {
+			t.Errorf("замер изменил atime %s: было %s, стало %s", path, want, got)
+		}
 	}
 }
 

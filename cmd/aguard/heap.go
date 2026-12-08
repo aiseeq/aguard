@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/aguard/internal/record"
 )
 
@@ -168,7 +169,7 @@ func (a *app) writeGoroutineProfile(now time.Time) (string, error) {
 
 // pruneHWMSnapshots — удалить снимки роста пика старше hwmKeep; сбой — строка журнала, снимки не мешают работе.
 func (a *app) pruneHWMSnapshots(now time.Time) {
-	entries, err := os.ReadDir(a.dir("debug"))
+	entries, err := noatime.ReadDir(a.dir("debug"))
 	if errors.Is(err, fs.ErrNotExist) {
 		return
 	}
