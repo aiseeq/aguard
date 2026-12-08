@@ -6,6 +6,8 @@ go_fix:
   enabled: true
 # staticcheck SA валит гейт только на строках, изменённых относительно HEAD (graft v2.136.0, тикет staticcheck-enable).
 staticcheck: {enabled: true}
+# Предел гейта поднят с 1m0s (встроенного): срезы 1–7 тикета gate-over-limit сняли быстрое без ослабления тестов; остаток — test ~40 с, glint ~15 с по всему дереву, медиана гейта 63–69 с (08.12).
+limits: {gate: 1m30s}
 
 tasks:
   test:
