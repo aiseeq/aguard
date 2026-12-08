@@ -46,8 +46,9 @@ type facts struct {
 	Children   []string
 	Transcript transcriptFacts
 	// Prompt — поле ввода по экрану терминала; PromptErr — почему экран не прочитался.
-	Prompt    screen.Prompt
-	PromptErr string
+	Prompt        screen.Prompt
+	PromptErr     string
+	AccountDialog bool // на экране открыто окно выбора учётки
 	// Suggestion — текст в поле не набран, а это серая подсказка Claude Code (prompt suggestion): по тексту экрана
 	// её не отличить, но после отправки последней реплики typed поле пусто, а ввода в терминал с тех пор не было
 	// (atime pts раньше реплики). Реплика queued не в счёт: её Enter раньше записи, набранное между ними не видно.
@@ -70,7 +71,8 @@ type paths struct {
 	scanChildren func(string, int) ([]string, error)
 	claude       string // claude из PATH
 	// prompt — поле ввода по экрану терминала процесса (screen.Reader.Prompt).
-	prompt func(pid int) (screen.Prompt, error)
+	prompt      func(pid int) (screen.Prompt, error)
+	screenLines func(pid int) ([]string, error)
 	// tree — незакоммиченное в git-дереве папки (gitStatus); спрашивается только для решения о сбросе.
 	tree func(dir string) ([]string, error)
 }
@@ -79,15 +81,17 @@ func readProjectsDir(dir string) ([]os.DirEntry, error) { return os.ReadDir(dir)
 
 // pathsFor — пути живой машины: реестр и транскрипты в home, остальное — из раздела [restart].
 func pathsFor(home string, cfg *Config) paths {
+	reader := screen.NewReader()
 	return paths{
-		sessions:   filepath.Join(home, ".claude", "sessions"),
-		projects:   filepath.Join(home, ".claude", "projects"),
-		readDir:    readProjectsDir,
-		hookStates: cfg.HookStates,
-		proc:       "/proc",
-		claude:     cfg.Claude,
-		prompt:     screen.NewReader().Prompt,
-		tree:       gitStatus,
+		sessions:    filepath.Join(home, ".claude", "sessions"),
+		projects:    filepath.Join(home, ".claude", "projects"),
+		readDir:     readProjectsDir,
+		hookStates:  cfg.HookStates,
+		proc:        "/proc",
+		claude:      cfg.Claude,
+		prompt:      reader.Prompt,
+		screenLines: reader.Lines,
+		tree:        gitStatus,
 	}
 }
 
@@ -201,6 +205,11 @@ func state(p paths, cache *scanCache, pid int, now time.Time, f *facts, children
 	}
 	if f.Prompt, err = p.prompt(pid); err != nil {
 		f.PromptErr = err.Error()
+	}
+	if p.screenLines != nil {
+		if lines, screenErr := p.screenLines(pid); screenErr == nil {
+			f.AccountDialog = accountDialogScreen(lines[:0])
+		}
 	}
 	c := f.Transcript.Context
 	f.Suggestion = f.Prompt == screen.Draft && c.Human == "typed" && f.TTYQuiet > now.Sub(c.HumanAt)

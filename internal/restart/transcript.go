@@ -14,12 +14,14 @@ import (
 	"strings"
 	"time"
 
+	commonwaits "github.com/aiseeq/aguard/internal/waits"
 	"github.com/aiseeq/akit/transcript/waits"
 )
 
 // transcriptFacts — незакрытая работа процесса по его транскрипту (~/.claude/projects/<проект>/<сессия>.jsonl),
 // считая только записи с начала жизни процесса: задачи и таймеры прошлых процессов той же беседы уже мертвы.
 type transcriptFacts struct {
+	AccountDialogStalled bool // отказ учётки без последующего ответа модели
 	// Pending — вызовы инструментов без результата: инструмент идёт или ждёт ответа человека.
 	Pending      []string
 	PendingWaits int
@@ -155,7 +157,8 @@ var (
 // markers — строки без них транскрипт-скан не разбирает: в них нет ни вызовов, ни уведомлений, ни таймеров, ни
 // запросов и сжатий.
 var markers = [][]byte{[]byte(`"tool_use"`), []byte(`"tool_result"`), []byte(`task-notification`), []byte(`scheduled_task_fire`),
-	[]byte(`"type":"user"`), []byte(`"usage"`), []byte(`compact_boundary`), []byte(`session_cron_carry`)}
+	[]byte(`"type":"user"`), []byte(`"type":"assistant"`), []byte(`"usage"`), []byte(`compact_boundary`), []byte(`session_cron_carry`),
+	[]byte(`This session belongs to another account`)}
 
 // transcriptScan — состояние разбора одного транскрипта.
 type transcriptScan struct {
@@ -168,33 +171,36 @@ type transcriptScan struct {
 	// expires — срок монитора: после него Claude Code монитор снимает, а уведомление об этом приходит не всегда.
 	expires map[string]time.Time
 
-	crons          map[string]cronJob
-	oldCronDeletes map[string]struct{}
-	fired          map[string]bool
-	wakeup         time.Time
-	userAt         time.Time // последняя реплика или результат инструмента основной ветки: после неё уходит запрос
-	context        contextFacts
-	requests       []RequestMark
+	crons                map[string]cronJob
+	oldCronDeletes       map[string]struct{}
+	fired                map[string]bool
+	wakeup               time.Time
+	userAt               time.Time // последняя реплика или результат инструмента основной ветки: после неё уходит запрос
+	context              contextFacts
+	requests             []RequestMark
+	accountDialogStalled bool
+	accountDialogLine    string
 }
 
 // transcriptScanState is the versioned JSON representation used by the restart scan cache.
 // toolUse.wait не хранится: при загрузке он пересчитывается из input.command текущим waits.CommandHow,
 // поэтому смена akit не делает сохранённый разбор устаревшим (сторож scan_cache_version_test.go).
 type transcriptScanState struct {
-	Since          time.Time                         `json:"since"`
-	Uses           map[string]transcriptToolUseState `json:"uses"`
-	Pending        map[string]string                 `json:"pending"`
-	Tasks          map[string]string                 `json:"tasks"`
-	Agents         map[string]bool                   `json:"agents"`
-	Closed         map[string]bool                   `json:"closed"`
-	Expires        map[string]time.Time              `json:"expires"`
-	Crons          map[string]transcriptCronState    `json:"crons"`
-	OldCronDeletes map[string]struct{}               `json:"old_cron_deletes"`
-	Fired          map[string]bool                   `json:"fired"`
-	Wakeup         time.Time                         `json:"wakeup"`
-	UserAt         time.Time                         `json:"user_at"`
-	Context        contextFacts                      `json:"context"`
-	Requests       []RequestMark                     `json:"requests"`
+	AccountDialogLine string                            `json:"account_dialog_line,omitempty"`
+	Since             time.Time                         `json:"since"`
+	Uses              map[string]transcriptToolUseState `json:"uses"`
+	Pending           map[string]string                 `json:"pending"`
+	Tasks             map[string]string                 `json:"tasks"`
+	Agents            map[string]bool                   `json:"agents"`
+	Closed            map[string]bool                   `json:"closed"`
+	Expires           map[string]time.Time              `json:"expires"`
+	Crons             map[string]transcriptCronState    `json:"crons"`
+	OldCronDeletes    map[string]struct{}               `json:"old_cron_deletes"`
+	Fired             map[string]bool                   `json:"fired"`
+	Wakeup            time.Time                         `json:"wakeup"`
+	UserAt            time.Time                         `json:"user_at"`
+	Context           contextFacts                      `json:"context"`
+	Requests          []RequestMark                     `json:"requests"`
 }
 
 type transcriptToolUseState struct {
@@ -222,7 +228,8 @@ func (s *transcriptScan) state() transcriptScanState {
 	}
 	return transcriptScanState{Since: s.since, Uses: uses, Pending: s.pending, Tasks: s.tasks, Agents: s.agents,
 		Closed: s.closed, Expires: s.expires, Crons: crons, OldCronDeletes: s.oldCronDeletes, Fired: s.fired,
-		Wakeup: s.wakeup, UserAt: s.userAt, Context: s.context, Requests: s.requests}
+		Wakeup: s.wakeup, UserAt: s.userAt, Context: s.context, Requests: s.requests,
+		AccountDialogLine: s.accountDialogLine}
 }
 
 // commandWaits — вызов Bash, который ждёт (sleep, wfor и подобные): такой незакрытый вызов считается в PendingWaits.
@@ -242,7 +249,13 @@ func scanFromState(s transcriptScanState) *transcriptScan {
 	}
 	return &transcriptScan{since: s.Since, uses: uses, pending: s.Pending, tasks: s.Tasks, agents: s.Agents,
 		closed: s.Closed, expires: s.Expires, crons: crons, oldCronDeletes: s.OldCronDeletes, fired: s.Fired,
-		wakeup: s.Wakeup, userAt: s.UserAt, context: s.Context, requests: s.Requests}
+		wakeup: s.Wakeup, userAt: s.UserAt, context: s.Context, requests: s.Requests,
+		accountDialogStalled: accountDialogStalled(s.AccountDialogLine), accountDialogLine: s.AccountDialogLine}
+}
+
+// accountDialogStalled reparses persisted evidence so the cached verdict follows the current shared parser.
+func accountDialogStalled(line string) bool {
+	return commonwaits.AccountDialogError([]byte(line))
 }
 
 // scanTranscript разбирает транскрипт процесса, начавшегося в since; незакрытое на момент now — s.facts(now).
@@ -314,6 +327,7 @@ func (s *transcriptScan) line(line []byte) error {
 		}
 		return nil
 	}
+	s.updateAccountDialog(line, typ, rec)
 	if typ == "system" && rec.str("subtype") == "scheduled_task_fire" {
 		s.fired[rec.str("taskId")] = true
 		return nil
@@ -322,6 +336,19 @@ func (s *transcriptScan) line(line []byte) error {
 		return nil
 	}
 	return s.calls(typ, rec, at)
+}
+
+func (s *transcriptScan) updateAccountDialog(line []byte, typ string, rec object) {
+	if typ != "assistant" {
+		return
+	}
+	if rec.flag("isApiErrorMessage") && accountDialogStalled(string(line)) {
+		s.accountDialogStalled = true
+		s.accountDialogLine = string(line)
+	} else if !rec.flag("isApiErrorMessage") {
+		s.accountDialogStalled = false
+		s.accountDialogLine = ""
+	}
 }
 
 // preSinceCronDelete применяет к снимку carry удаления таймеров, сделанные до since в прежнем процессе.
@@ -632,7 +659,7 @@ func (s *transcriptScan) cronCarry(rec object) error {
 }
 
 func (s *transcriptScan) facts(now time.Time) transcriptFacts {
-	var f transcriptFacts
+	f := transcriptFacts{AccountDialogStalled: s.accountDialogStalled}
 	for id, name := range s.pending {
 		f.Pending = append(f.Pending, name+" "+id)
 		if s.uses[id].wait {

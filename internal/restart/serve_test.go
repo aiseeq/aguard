@@ -177,6 +177,33 @@ func TestAnswerUsesRequest(t *testing.T) {
 	}
 }
 
+func TestAnswerAccountDialogScreenBlocksEveryAction(t *testing.T) {
+	now := time.Now()
+	w := newSessionWorld(t, worldTimes{now: now, turnAgo: 20 * time.Minute, ttyAgo: 30 * time.Minute})
+	w.link(t, 4243)
+	w.p.screenLines = func(int) ([]string, error) {
+		return []string{
+			"This session belongs to another account",
+			"Send a message to choose which account to use.",
+			"Exit Claude Code",
+			"Enter to confirm · Esc to exit",
+		}, nil
+	}
+	cfg, cc := Default(t.TempDir(), t.TempDir()), DefaultCompact()
+	j := NewJudge(t.TempDir())
+	j.paths = &w.p
+	a := j.Answer(&cfg, &cc, Request{V: Version, Pid: 4243}, now)
+	for label, reasons := range map[string][]Reason{
+		"restart": a.Against, "compact": a.CompactAgainst, "reset": a.ResetAgainst,
+	} {
+		if !slices.ContainsFunc(reasons, func(r Reason) bool {
+			return r.Code == "account-dialog" && r.Text == "сессия стоит в окне учётки"
+		}) {
+			t.Errorf("%s: нет довода account-dialog: %+v", label, reasons)
+		}
+	}
+}
+
 // Ответ проходит через JSON целиком: поля вердикта не затеняются полями ответа с тем же именем.
 func TestAnswerJSONRoundTrip(t *testing.T) {
 	in := Answer{V: Version, Verdict: Verdict{Restart: true, ArgsStale: true}, Stale: "файл настроек роли: нет → /x.json"}

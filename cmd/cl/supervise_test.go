@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -370,6 +371,37 @@ func TestNext(t *testing.T) {
 	cfg.Restart.Mode = modeLog
 	if out, _ := l.next(cfg, now, 7, yes, nil, journalKeys{}); out.restart {
 		t.Errorf("log — без перезапуска: %+v", out)
+	}
+}
+
+func TestAccountDialogAnswerWritesNoPTYBytes(t *testing.T) {
+	cfg := defaultConfig(t.TempDir())
+	cfg.Restart.Mode, cfg.Restart.TypeMode = modeAct, modeAct
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := launcher{name: "session-a", console: &console{master: w}}
+	a := restart.Answer{
+		SessionID:      "s1",
+		Verdict:        restart.Verdict{Against: []restart.Reason{{Code: "account-dialog", Text: "сессия стоит в окне учётки"}}},
+		CompactAgainst: []restart.Reason{{Code: "account-dialog", Text: "сессия стоит в окне учётки"}},
+		ResetAgainst:   []restart.Reason{{Code: "account-dialog", Text: "сессия стоит в окне учётки"}},
+	}
+	out, _ := l.next(cfg, time.Now(), 7, a, nil, journalKeys{})
+	if out.typed != "" {
+		l.typeInto(cfg, time.Now(), 7, out)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close()
+	if len(got) != 0 {
+		t.Fatalf("account-dialog answer wrote to pty: %q", got)
 	}
 }
 
