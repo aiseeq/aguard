@@ -482,10 +482,10 @@ func Summarize(cases []Case, since, until time.Time, min time.Duration) Summary 
 		switch {
 		case c.Culprits.SnapshotDeletion():
 			name = "btrfs-cleaner"
-		case c.Culprits.Main != "":
-			name = CgroupName(c.Culprits.Main)
 		case c.Culprits.KernelOver():
 			name = "фон ядра"
+		case c.Culprits.Main != "":
+			name = CgroupName(c.Culprits.Main)
 		}
 		if name != "" {
 			countCase(main, name, c.DurMS)

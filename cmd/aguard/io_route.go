@@ -87,11 +87,14 @@ func (o *ioOwnerFinder) routeAttribution(c *iowatch.Case) (ioroute.Case, error) 
 		rc.Class, rc.Generic = "btrfs-snapshot", true
 		return rc, nil
 	}
+	// Фон ядра больше всего I/O главной: главная не виновник, класс и маршрут — как у фона ядра без главной
+	// (неделя 01–08.12: 70 из 107 случаев с главной, грязных страниц у cgroup — единицы МБ при гигабайтах фона).
+	if cul.KernelOver() {
+		rc.Class, rc.Generic = "kernel", true
+		return rc, nil
+	}
 	if cul == nil || cul.Main == "" {
 		rc.Class, rc.Generic = "unknown", true
-		if cul.KernelOver() {
-			rc.Class = "kernel"
-		}
 		return rc, nil
 	}
 	rc.Victim = c.PagingVictim()

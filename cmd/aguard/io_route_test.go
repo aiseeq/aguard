@@ -17,6 +17,37 @@ import (
 	"github.com/aiseeq/aguard/internal/iowatch"
 )
 
+func TestKernelOverWithMainRoutesKernelWithoutOwnerTicket(t *testing.T) {
+	c := iowatch.Case{DurMS: 3000, Culprits: &iowatch.Culprit{Main: "chrome.service", MainValue: 370 << 20,
+		MainWrite: 195 << 20, MainRead: 175 << 20, KernelWrite: 1096 << 20, DeviceWrite: 1291 << 20}}
+	o := &ioOwnerFinder{units: map[string]string{"chrome.service": "chrome-master"}}
+	rc, err := o.routeCase(&c)
+	if err != nil || rc.Class != "kernel" || rc.Owner != "" || rc.TicketOwner != "" || !rc.Generic {
+		t.Fatalf("route = %+v, err = %v", rc, err)
+	}
+	cfg := iowatch.Default()
+	urgent := rc
+	urgent.DurMS = cfg.Route().UrgentMin.Milliseconds()
+	acts := ioroute.New(cfg.Route()).Route(urgent, func(string) bool { return true })
+	letterToLead := false
+	for _, act := range acts {
+		if act.To == "chrome-master" || act.Owner == "chrome-master" || act.Kind == ioroute.Ticket {
+			t.Fatalf("kernel case went to main owner or ticket: %+v", acts)
+		}
+		letterToLead = letterToLead || act.Kind == ioroute.Letter && act.To == cfg.Route().Lead
+	}
+	if !letterToLead {
+		t.Fatalf("urgent kernel case: no letter to lead: %+v", acts)
+	}
+	control := c
+	control.Culprits = &iowatch.Culprit{Main: "chrome.service", MainValue: 800 << 20,
+		MainWrite: 800 << 20, KernelWrite: 200 << 20, DeviceWrite: 1000 << 20}
+	controlRoute, err := o.routeCase(&control)
+	if err != nil || controlRoute.Class == "kernel" || controlRoute.NoTicket {
+		t.Fatalf("main writer control changed: %+v, err=%v", controlRoute, err)
+	}
+}
+
 // fakeTk — tk: ls отдаёт содержимое ls.json, остальные вызовы — строкой в calls.log (аргументы и stdin).
 func fakeTk(t *testing.T, dir, lsJSON string) (tk, calls string) {
 	t.Helper()

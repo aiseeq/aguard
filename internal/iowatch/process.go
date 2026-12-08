@@ -424,6 +424,11 @@ func (r *processReader) forget(pid int, e *procEntry) {
 		}
 		c.read += e.read
 		c.write += e.write
+		if children := r.exited[pid]; children != nil {
+			c.read += children.read
+			c.write += children.write
+			delete(r.exited, pid)
+		}
 		c.until = r.pass + exitedPasses
 	}
 	e.close()

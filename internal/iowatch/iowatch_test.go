@@ -1858,7 +1858,7 @@ func TestSummarizeCleanerAsMain(t *testing.T) {
 	for _, item := range s.Main {
 		got[item.Name] = item.Cases
 	}
-	if len(got) != 2 || got["btrfs-cleaner"] != 2 || got["sess8"] != 1 || s.Total != 3 {
+	if len(got) != 2 || got["btrfs-cleaner"] != 2 || got["фон ядра"] != 1 || s.Total != 3 {
 		t.Fatalf("главные виновники сводки: %+v", s.Main)
 	}
 }
@@ -1940,6 +1940,42 @@ func TestKernelOverWithoutMainOrForeign(t *testing.T) {
 	c.Main = "/user.slice/agent-old.scope" // старый случай с неизвестной мерой главной сохраняет прежнее поведение
 	if c.KernelOver() {
 		t.Fatalf("старый случай с главной и нулевой MainValue изменил поведение: %+v", c)
+	}
+}
+
+func TestSummarizeKernelOverClassAndMainWriterControl(t *testing.T) {
+	now := time.Date(2026, 12, 3, 22, 3, 58, 0, time.FixedZone("CET", 3600))
+	cases := []Case{
+		{Start: now, DurMS: 3000, Culprits: &Culprit{Main: "/user.slice/app-com.google.Chrome@abcdef.service", MainValue: 370 << 20,
+			MainWrite: 195 << 20, MainRead: 175 << 20, KernelWrite: 1096 << 20, DeviceWrite: 1291 << 20}},
+		{Start: now.Add(time.Minute), DurMS: 3000, Culprits: &Culprit{Main: "/system.slice/app.service", MainValue: 800 << 20,
+			MainWrite: 800 << 20, KernelWrite: 200 << 20, DeviceWrite: 1000 << 20}},
+	}
+	s := Summarize(cases, now, now.Add(time.Hour), 0)
+	got := map[string]int{}
+	for _, row := range s.Main {
+		got[row.Name] = row.Cases
+	}
+	if got["фон ядра"] != 1 || got["com.google.Chrome"] != 0 || got["app.service"] != 1 {
+		t.Fatalf("main classes = %+v", s.Main)
+	}
+}
+
+func TestForgetCarriesGrandchildExitAccountingToGrandparent(t *testing.T) {
+	r := &processReader{pass: 10, exited: map[int]*exitedChildren{}}
+	bash := &procEntry{ppid: 10, read: 10, write: 20}
+	r.forget(30, &procEntry{ppid: 20, read: 30, write: 40}) // внук уже был приписан bash
+	r.forget(20, bash)                                      // bash уходит до применения exited
+	if _, ok := r.exited[20]; ok {
+		t.Fatalf("осиротевший вычет остался: %+v", r.exited)
+	}
+	if got := r.exited[10]; got == nil || got.read != 40 || got.write != 60 {
+		t.Fatalf("вычет у claude = %+v, want read=40 write=60", got)
+	}
+	r.all = []Process{{PID: 10, ReadBytes: 100, WriteBytes: 120}}
+	r.applyExited()
+	if got := r.all[0]; got.ReadBytes != 60 || got.WriteBytes != 60 || !got.Children {
+		t.Fatalf("claude получил повторный I/O внука: %+v", got)
 	}
 }
 

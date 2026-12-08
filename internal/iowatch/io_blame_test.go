@@ -112,7 +112,7 @@ func TestResolveMainFromJournalFixtures(t *testing.T) {
 		rankedCases += item.Cases
 	}
 	if summary.Total != 4 || summary.Waiting != 3 || len(summary.WaitingWho) != 1 || summary.WaitingWho[0].Name != "adream.service" ||
-		len(summary.Main) != 2 || summary.Main[0].Name != "dream-master" || summary.Main[0].Cases != 3 || summary.Main[1].Name != "docker.service" || summary.Main[1].Cases != 1 || rankedCases != summary.Total {
+		len(summary.Main) != 2 || summary.Main[0].Name != "фон ядра" || summary.Main[0].Cases != 3 || summary.Main[1].Name != "docker.service" || summary.Main[1].Cases != 1 || rankedCases != summary.Total {
 		t.Fatalf("атрибуция/ожидание: total=%d main=%+v waiting=%d who=%+v", summary.Total, summary.Main, summary.Waiting, summary.WaitingWho)
 	}
 }
