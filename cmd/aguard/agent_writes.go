@@ -1,7 +1,7 @@
 package main
 
 import (
-	"bytes"
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -20,15 +20,19 @@ import (
 )
 
 type agentWritesState struct {
-	Date          string                 `json:"date"`
-	Seen          []string               `json:"seen"`
-	SeenAgentData []string               `json:"seen_agent_data"`
-	SeedNames     []string               `json:"seed_names,omitempty"`
-	Seeded        bool                   `json:"seeded"`
-	NewVarTmp     []string               `json:"new_var_tmp,omitempty"`
-	NewAgentData  []string               `json:"new_agent_data,omitempty"`
-	LogCursors    []agentWriteLogCursor  `json:"log_cursors,omitempty"`
-	Events        []agentWriteOccurrence `json:"events,omitempty"`
+	Date          string   `json:"date"`
+	Seen          []string `json:"seen"`
+	SeenAgentData []string `json:"seen_agent_data"`
+	// Present — прямые записи корней слежения, о которых известно, что они есть: засев,
+	// дальше — события журнала, урезанные по нынешнему списку корней в конце круга.
+	// По нему переименование поверх живой записи (.claude.json) отличается от создания.
+	Present      []string               `json:"present,omitempty"`
+	Seeded       bool                   `json:"seeded"`
+	SeedTime     time.Time              `json:"seed_time,omitzero"` // засев глушит только события не позже этого времени
+	NewVarTmp    []string               `json:"new_var_tmp,omitempty"`
+	NewAgentData []string               `json:"new_agent_data,omitempty"`
+	LogCursors   []agentWriteLogCursor  `json:"log_cursors,omitempty"`
+	Events       []agentWriteOccurrence `json:"events,omitempty"`
 }
 
 type agentWriteLogCursor struct {
@@ -91,6 +95,14 @@ func agentCreator(o *record.Owner) string {
 		if p.Comm == "codex" || p.Comm == "codex.exe" || p.Comm == "opencode" || p.Comm == "opencode.exe" {
 			return "боец " + p.Comm
 		}
+	}
+	// Всё под agents.slice запущено агентами: сессии — agent-*.scope, бойцы — worker-*,
+	// очередь graft (graft exec --heavy) — agents-graft.slice/graft-heavy-N.scope.
+	if strings.Contains(o.Proc.Cgroup, "/agents.slice/") {
+		if strings.Contains(o.Proc.Cgroup, "/agents-graft.slice/") {
+			return "очередь graft"
+		}
+		return "агент (cgroup " + filepath.Base(o.Proc.Cgroup) + ")"
 	}
 	return ""
 }
@@ -226,7 +238,22 @@ func agentWritesReport(rows []agentWriteRow, date string) []byte {
 	return []byte(b.String())
 }
 
-func readAgentWriteLog(path string, cursor agentWriteLogCursor, exists bool) ([]record.Event, agentWriteLogCursor, int64, error) {
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// readAgentWriteLog читает журнал от курсора построчно: в памяти — одна строка и
+// отобранные keep события. Без курсора при засеве (toEnd) курсор встаёт в конец файла
+// и журнал не читается: прошлое засев всё равно отбрасывает. Обрыв последней строки
+// при засеве даст одну битую строку в следующем круге — она пропускается, как в ParseEvents.
+func readAgentWriteLog(path string, cursor agentWriteLogCursor, exists, toEnd bool, keep func(record.Event) bool) ([]record.Event, agentWriteLogCursor, int64, error) {
 	f, err := os.Open(path)
 	if os.IsNotExist(err) {
 		return nil, agentWriteLogCursor{}, 0, nil
@@ -245,8 +272,11 @@ func readAgentWriteLog(path string, cursor agentWriteLogCursor, exists bool) ([]
 	}
 	id := [2]uint64{uint64(stat.Dev), stat.Ino}
 	offset := int64(0)
-	if exists && cursor.Device == id[0] && cursor.Inode == id[1] && cursor.Offset <= info.Size() {
+	switch {
+	case exists && cursor.Device == id[0] && cursor.Inode == id[1] && cursor.Offset <= info.Size():
 		offset = cursor.Offset
+	case !exists && toEnd:
+		offset = info.Size()
 	}
 	if offset < 0 || offset > info.Size() {
 		offset = 0
@@ -258,24 +288,37 @@ func readAgentWriteLog(path string, cursor agentWriteLogCursor, exists bool) ([]
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return nil, agentWriteLogCursor{}, 0, fmt.Errorf("перейти в журнал %s: %w", path, err)
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, info.Size()-offset))
-	readBytes := int64(len(raw))
+	src := &countingReader{r: io.LimitReader(f, info.Size()-offset)}
+	events, consumed, err := readAgentWriteLines(bufio.NewReaderSize(src, 64<<10), keep)
 	if err != nil {
-		return nil, agentWriteLogCursor{}, readBytes, fmt.Errorf("читать журнал %s: %w", path, err)
+		return nil, agentWriteLogCursor{}, src.n, fmt.Errorf("читать журнал %s: %w", path, err)
 	}
-	complete := bytes.LastIndexByte(raw, '\n') + 1
-	var events []record.Event
-	if complete > 0 {
-		_, err = record.ParseEvents(bytes.NewReader(raw[:complete]), func(e record.Event) { events = append(events, e) })
-		if err != nil {
-			return nil, agentWriteLogCursor{}, readBytes, fmt.Errorf("разобрать журнал %s: %w", path, err)
-		}
-		updated.Offset += int64(complete)
-	}
-	return events, updated, readBytes, nil
+	updated.Offset += consumed
+	return events, updated, src.n, nil
 }
 
-func scanAgentWriteLogs(dirs []string, cursors []agentWriteLogCursor) ([]record.Event, []agentWriteLogCursor, int64, error) {
+// readAgentWriteLines разбирает целые строки; consumed — их длина. Битые строки пропускаются.
+func readAgentWriteLines(br *bufio.Reader, keep func(record.Event) bool) ([]record.Event, int64, error) {
+	var events []record.Event
+	var consumed int64
+	for {
+		line, err := br.ReadBytes('\n')
+		if err == io.EOF {
+			return events, consumed, nil // неполная последняя строка дочитается в следующем круге
+		}
+		if err != nil {
+			return nil, consumed, fmt.Errorf("строка после %d байт: %w", consumed, err)
+		}
+		consumed += int64(len(line))
+		var e record.Event
+		if json.Unmarshal(line, &e) != nil || e.Ev == "" || !keep(e) {
+			continue
+		}
+		events = append(events, e)
+	}
+}
+
+func scanAgentWriteLogs(dirs []string, cursors []agentWriteLogCursor, toEnd bool, keep func(record.Event) bool) ([]record.Event, []agentWriteLogCursor, int64, error) {
 	byID := make(map[[2]uint64]agentWriteLogCursor, len(cursors))
 	for _, cursor := range cursors {
 		byID[[2]uint64{cursor.Device, cursor.Inode}] = cursor
@@ -299,7 +342,7 @@ func scanAgentWriteLogs(dirs []string, cursors []agentWriteLogCursor) ([]record.
 			}
 			id := [2]uint64{uint64(idStat.Dev), idStat.Ino}
 			cursor, exists := byID[id]
-			got, next, n, err := readAgentWriteLog(path, cursor, exists)
+			got, next, n, err := readAgentWriteLog(path, cursor, exists, toEnd, keep)
 			readBytes += n
 			if err != nil {
 				return nil, nil, readBytes, err
@@ -382,23 +425,138 @@ func (a *app) updateAgentWritesSnapshots(st *agentWritesState, traces []disk.Tra
 			}
 		}
 	}
-	if !st.Seeded {
-		var names []string
-		for _, root := range agentWritesRoots(a.home, a.agentWritesTmpRoot()) {
-			entries, err := os.ReadDir(root)
-			if os.IsNotExist(err) {
-				continue
-			}
-			if err != nil {
-				return fmt.Errorf("засев прямых записей %s: %w", root, err)
-			}
-			for _, entry := range entries {
-				names = append(names, filepath.Join(root, entry.Name()))
-			}
-		}
-		st.SeedNames = names
-	}
 	return nil
+}
+
+// listAgentWriteRoots — прямые записи корней, без обхода вглубь.
+func listAgentWriteRoots(roots []string) ([]string, error) {
+	var names []string
+	for _, root := range roots {
+		entries, err := os.ReadDir(root)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("прочитать прямые записи %s: %w", root, err)
+		}
+		for _, entry := range entries {
+			names = append(names, filepath.Join(root, entry.Name()))
+		}
+	}
+	return names, nil
+}
+
+type datedAgentWrite struct {
+	date string
+	agentWriteOccurrence
+}
+
+// agentWritesFromEvents проходит события журнала по порядку, ведёт st.Present и отдаёт
+// новые записи агентов в корнях. Создание (create) — новая запись, если оно позже засева.
+// Переименование (rename) — создание цели, если цели перед ним не было: трекер перед
+// переименованием поверх живой записи пишет её delete с тем же временем.
+func agentWritesFromEvents(events []record.Event, st *agentWritesState, roots []string, home, tmpRoot string, traces []disk.TraceClass) []datedAgentWrite {
+	present := make(map[string]bool, len(st.Present))
+	for _, path := range st.Present {
+		present[path] = true
+	}
+	removedAt := map[string]time.Time{}
+	inRoots := func(path string) bool { return path != "" && slices.Contains(roots, filepath.Dir(path)) }
+	var out []datedAgentWrite
+	for i := range events {
+		event := &events[i]
+		created := false
+		switch event.Ev {
+		case record.EvCreate:
+			created = inRoots(event.Path)
+		case record.EvRename:
+			if inRoots(event.Old) {
+				delete(present, event.Old)
+			}
+			if inRoots(event.Path) {
+				overwrite := present[event.Path]
+				if at, ok := removedAt[event.Path]; ok && at.Equal(event.T) {
+					overwrite = true
+				}
+				created = !overwrite
+			}
+		case record.EvDelete, record.EvGone:
+			if inRoots(event.Path) {
+				delete(present, event.Path)
+				removedAt[event.Path] = event.T
+			}
+			continue
+		default:
+			continue
+		}
+		if !inRoots(event.Path) {
+			continue
+		}
+		present[event.Path] = true
+		if !created || !event.T.After(st.SeedTime) {
+			continue
+		}
+		creator := agentCreator(event.Owner)
+		if creator == "" || excludedAgentWrite(event.Path, home, tmpRoot, traces) {
+			continue
+		}
+		out = append(out, datedAgentWrite{date: event.T.Format("2006-01-02"), agentWriteOccurrence: agentWriteOccurrence{Path: event.Path, Creator: creator}})
+	}
+	// Удалённые в этом круге остаются кандидатами: если строка delete перезаписи дочитана,
+	// а её rename ещё нет, цель на диске есть и сверка в конце круга её сохранит.
+	for path := range removedAt {
+		present[path] = true
+	}
+	st.Present = st.Present[:0]
+	for path := range present {
+		st.Present = append(st.Present, path)
+	}
+	sort.Strings(st.Present)
+	return out
+}
+
+// agentWriteEventFilter оставляет из журнала только события о прямых записях корней.
+func agentWriteEventFilter(roots []string) func(record.Event) bool {
+	return func(e record.Event) bool {
+		switch e.Ev {
+		case record.EvCreate, record.EvDelete, record.EvGone:
+			return slices.Contains(roots, filepath.Dir(e.Path))
+		case record.EvRename:
+			return slices.Contains(roots, filepath.Dir(e.Path)) || slices.Contains(roots, filepath.Dir(e.Old))
+		}
+		return false
+	}
+}
+
+// closeAgentWritesDay дописывает записи последних минут прошлого дня в его сводку до обнуления.
+func (a *app) closeAgentWritesDay(st *agentWritesState, writes []datedAgentWrite, traces []disk.TraceClass) error {
+	for _, w := range writes {
+		if w.date == st.Date {
+			st.Events = append(st.Events, w.agentWriteOccurrence)
+		}
+	}
+	st.Events = compactAgentWriteEvents(st.Events)
+	return a.writeAgentWritesReport(st, traces)
+}
+
+// pruneAgentWritesPresent урезает Present по нынешнему списку корней (пропущенное удаление);
+// новых имён список не добавляет: их приносят события журнала.
+func pruneAgentWritesPresent(st *agentWritesState, roots []string) error {
+	listed, err := listAgentWriteRoots(roots)
+	if err != nil {
+		return err
+	}
+	onDisk := make(map[string]bool, len(listed))
+	for _, path := range listed {
+		onDisk[path] = true
+	}
+	st.Present = slices.DeleteFunc(st.Present, func(path string) bool { return !onDisk[path] })
+	return nil
+}
+
+func (a *app) writeAgentWritesReport(st *agentWritesState, traces []disk.TraceClass) error {
+	rows := agentWriteRows(st.Events, st.NewVarTmp, st.NewAgentData, a.home, a.agentWritesTmpRoot(), traces)
+	return record.WriteFileAtomic(filepath.Join(a.dir("agent-writes"), st.Date+".md"), agentWritesReport(rows, st.Date), agentWritesFileMode)
 }
 
 func (a *app) agentWritesRound(now time.Time, cfg config.AgentWritesConfig, traces []disk.TraceClass) error {
@@ -415,45 +573,57 @@ func (a *app) agentWritesRoundWithOwners(now time.Time, cfg config.AgentWritesCo
 	if err != nil {
 		return 0, err
 	}
+	if err := os.MkdirAll(filepath.Dir(statePath), agentWritesDirMode); err != nil {
+		return 0, fmt.Errorf("создать каталог agent-writes: %w", err)
+	}
+	tmpRoot := a.agentWritesTmpRoot()
+	roots := agentWritesRoots(a.home, tmpRoot)
+	seeding := !st.Seeded
+	if seeding {
+		st.SeedTime = now
+	}
+	if ownerDirs == nil {
+		ownerDirs = []string{record.TrackStateDir(a.home, "track"), record.TrackStateDir(a.home, "track-agent-writes")}
+	}
+	// При засеве курсоры встают в конец журналов: прошлое засеяно, читать его незачем.
+	events, cursors, readBytes, err := scanAgentWriteLogs(ownerDirs, st.LogCursors, seeding, agentWriteEventFilter(roots))
+	if err != nil {
+		return readBytes, err
+	}
+	st.LogCursors = cursors
+	if seeding {
+		names, err := listAgentWriteRoots(roots)
+		if err != nil {
+			return readBytes, fmt.Errorf("засев прямых записей: %w", err)
+		}
+		st.Present = names
+	}
+	writes := agentWritesFromEvents(events, &st, roots, a.home, tmpRoot, traces)
 	date := now.Format("2006-01-02")
 	if st.Date != date {
+		if st.Date != "" && !seeding {
+			if err := a.closeAgentWritesDay(&st, writes, traces); err != nil {
+				return readBytes, err
+			}
+		}
 		st.Date = date
 		st.NewVarTmp = nil
 		st.NewAgentData = nil
 		st.Events = nil
 	}
 	if err := a.updateAgentWritesSnapshots(&st, traces); err != nil {
-		return 0, err
-	}
-	if ownerDirs == nil {
-		ownerDirs = []string{record.TrackStateDir(a.home, "track"), record.TrackStateDir(a.home, "track-agent-writes")}
-	}
-	events, cursors, readBytes, err := scanAgentWriteLogs(ownerDirs, st.LogCursors)
-	if err != nil {
 		return readBytes, err
 	}
-	st.LogCursors = cursors
-	roots := agentWritesRoots(a.home, a.agentWritesTmpRoot())
-	seeded := make(map[string]bool, len(st.SeedNames))
-	for _, path := range st.SeedNames {
-		seeded[path] = true
-	}
-	for i := range events {
-		event := &events[i]
-		if event.Ev != record.EvCreate || event.T.Format("2006-01-02") != date || !slices.Contains(roots, filepath.Dir(event.Path)) {
-			continue
+	for _, w := range writes {
+		if w.date == date {
+			st.Events = append(st.Events, w.agentWriteOccurrence)
 		}
-		creator := agentCreator(event.Owner)
-		if creator == "" || excludedAgentWrite(event.Path, a.home, a.agentWritesTmpRoot(), traces) || seeded[event.Path] {
-			continue
-		}
-		st.Events = append(st.Events, agentWriteOccurrence{Path: event.Path, Creator: creator})
 	}
 	st.Events = compactAgentWriteEvents(st.Events)
-	st.Seeded = true
-	if err := os.MkdirAll(filepath.Dir(statePath), agentWritesDirMode); err != nil {
-		return readBytes, fmt.Errorf("создать каталог agent-writes: %w", err)
+	if err := pruneAgentWritesPresent(&st, roots); err != nil {
+		return readBytes, err
 	}
+	st.Seeded = true
 	stateBytes, err := json.Marshal(st)
 	if err != nil {
 		return readBytes, fmt.Errorf("сериализовать состояние agent-writes: %w", err)
@@ -461,6 +631,5 @@ func (a *app) agentWritesRoundWithOwners(now time.Time, cfg config.AgentWritesCo
 	if err := record.WriteFileAtomic(statePath, stateBytes, agentWritesFileMode); err != nil {
 		return readBytes, err
 	}
-	rows := agentWriteRows(st.Events, st.NewVarTmp, st.NewAgentData, a.home, a.agentWritesTmpRoot(), traces)
-	return readBytes, record.WriteFileAtomic(filepath.Join(a.dir("agent-writes"), date+".md"), agentWritesReport(rows, date), agentWritesFileMode)
+	return readBytes, a.writeAgentWritesReport(&st, traces)
 }

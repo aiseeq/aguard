@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -85,13 +86,15 @@ func TestAgentWriteSummaryFiltersAndSeeds(t *testing.T) {
 	if err := os.WriteFile(newHome, []byte("new"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	after := now.Add(30 * time.Second)
 	events := []record.Event{
-		{T: now, Ev: record.EvCreate, Path: newHome, Owner: session},
-		{T: now, Ev: record.EvCreate, Path: filepath.Join(a.home, "user-file"), Owner: nonAgent},
-		{T: now, Ev: record.EvCreate, Path: filepath.Join(a.home, "agent-data", "ticket", "task"), Owner: session},
-		{T: now, Ev: record.EvCreate, Path: filepath.Join(a.home, "agent-data", "month", "task"), Owner: session},
-		{T: now, Ev: record.EvCreate, Path: filepath.Join(tmpRoot, "claude-tmp", "session", "file"), Owner: session},
-		{T: now, Ev: record.EvCreate, Path: seeded, Owner: session},
+		{T: after, Ev: record.EvCreate, Path: newHome, Owner: session},
+		{T: after, Ev: record.EvCreate, Path: filepath.Join(a.home, "user-file"), Owner: nonAgent},
+		{T: after, Ev: record.EvCreate, Path: filepath.Join(a.home, "agent-data", "ticket", "task"), Owner: session},
+		{T: after, Ev: record.EvCreate, Path: filepath.Join(a.home, "agent-data", "month", "task"), Owner: session},
+		{T: after, Ev: record.EvCreate, Path: filepath.Join(tmpRoot, "claude-tmp", "session", "file"), Owner: session},
+		// событие до засева, дописанное в журнал позже, — засеяно
+		{T: now.Add(-time.Second), Ev: record.EvCreate, Path: seeded, Owner: session},
 	}
 	for _, event := range events {
 		if event.Path != newHome {
@@ -124,8 +127,17 @@ func TestAgentWriteSummaryHonorsDiskTracePaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	runAgentWrites(t, a, ownerDir, now)
-	writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: now, Ev: record.EvCreate, Path: trace, Owner: &record.Owner{Session: &record.Session{Name: "s"}}})
-	runAgentWrites(t, a, ownerDir, now.Add(time.Minute))
+	if err := os.Remove(trace); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(trace, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: now.Add(30 * time.Second), Ev: record.EvCreate, Path: trace, Owner: &record.Owner{Session: &record.Session{Name: "s"}}})
+	traces := []disk.TraceClass{{Dir: trace}}
+	if _, err := a.agentWritesRoundWithOwners(now.Add(time.Minute), config.AgentWritesConfig{Mode: "log"}, traces, []string{ownerDir}); err != nil {
+		t.Fatal(err)
+	}
 	if report := readAgentWriteReport(t, a, now.Format("2006-01-02")); strings.Contains(report, "outside-structure") {
 		t.Fatalf("след disk.traces попал в сводку:\n%s", report)
 	}
@@ -142,8 +154,8 @@ func TestAgentWriteRotationKeepsDailyRowsAndReadsOnlyAppends(t *testing.T) {
 	if err := os.WriteFile(active, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if got := runAgentWrites(t, a, ownerDir, now); got != int64(len("old rotated contents\n")) {
-		t.Fatalf("первый проход прочитал %d байт; ожидалось %d", got, len("old rotated contents\n"))
+	if got := runAgentWrites(t, a, ownerDir, now); got != 0 {
+		t.Fatalf("первый проход (засев) прочитал %d байт; ожидалось 0", got)
 	}
 	file := filepath.Join(a.home, "rotated-event")
 	if err := os.WriteFile(file, []byte("live"), 0600); err != nil {
@@ -168,6 +180,9 @@ func TestAgentWriteRotationKeepsDailyRowsAndReadsOnlyAppends(t *testing.T) {
 	}
 	if got := runAgentWrites(t, a, ownerDir, now.Add(3*time.Minute)); got != 0 {
 		t.Fatalf("повторный круг без добавлений перечитал %d байт", got)
+	}
+	if report := readAgentWriteReport(t, a, now.Format("2006-01-02")); !strings.Contains(report, "rotation-session → rotated-event") {
+		t.Fatalf("круг без новых событий потерял строку дня из состояния:\n%s", report)
 	}
 }
 
@@ -288,5 +303,193 @@ func TestAgentWriteRoundSeedsDirectNameFallbacks(t *testing.T) {
 		if strings.Contains(report, omit) {
 			t.Fatalf("засев или исключение пропущено для %q:\n%s", omit, report)
 		}
+	}
+}
+
+// Находка 1: первый круг (засев) ставит курсоры в конец журнала и не читает его;
+// второй круг читает только дописанное.
+func TestAgentWriteFirstRoundSkipsLargeLogAndReadsOnlyAppends(t *testing.T) {
+	a, ownerDir, _, tmpRoot := makeAgentWriteApp(t)
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	old := record.Event{T: now.Add(-time.Hour), Ev: record.EvCreate, Path: filepath.Join(tmpRoot, "old-entry"),
+		Owner: &record.Owner{Proc: record.Proc{Comm: "bash", Cgroup: "/user.slice/agents.slice/agent-x.scope", State: record.ProcOK}, Session: &record.Session{Name: "old"}}}
+	line, err := json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line = append(line, '\n')
+	f, err := os.Create(filepath.Join(ownerDir, record.OwnersFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := bufio.NewWriterSize(f, 1<<20)
+	var size int64
+	for size < 50<<20 {
+		n, err := w.Write(line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		size += int64(n)
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := runAgentWrites(t, a, ownerDir, now); got != 0 {
+		t.Fatalf("первый круг прочитал %d байт журнала размером %d; ожидалось 0", got, size)
+	}
+	file := filepath.Join(a.home, "after-seed")
+	if err := os.WriteFile(file, []byte("new"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ev := record.Event{T: now.Add(time.Minute), Ev: record.EvCreate, Path: file, Owner: &record.Owner{Session: &record.Session{Name: "fresh"}}}
+	appended, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeAgentWriteEvent(t, ownerDir, record.OwnersFile, ev)
+	if got, want := runAgentWrites(t, a, ownerDir, now.Add(2*time.Minute)), int64(len(appended)+1); got != want {
+		t.Fatalf("второй круг прочитал %d байт; ожидалось только дописанное: %d", got, want)
+	}
+	if report := readAgentWriteReport(t, a, "2026-12-08"); !strings.Contains(report, "сессия Claude fresh → after-seed") {
+		t.Fatalf("дописанное событие не попало в сводку:\n%s", report)
+	}
+}
+
+// Находка 2: переименование внутри корня (mv x.tmp x) — создание цели;
+// перезапись цели, которая была при засеве (.claude.json), — не новая запись.
+func TestAgentWriteRenameInsideRootCountsTarget(t *testing.T) {
+	a, ownerDir, _, tmpRoot := makeAgentWriteApp(t)
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	claudeJSON := filepath.Join(a.home, ".claude.json")
+	if err := os.WriteFile(claudeJSON, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runAgentWrites(t, a, ownerDir, now)
+	session := &record.Owner{Proc: record.Proc{Comm: "mv", State: record.ProcOK}, Session: &record.Session{Name: "dream-master"}}
+	tmpFile := filepath.Join(tmpRoot, "day-commits.3")
+	homeFile := filepath.Join(a.home, "graft-gittest-7.gitconfig")
+	for _, p := range []string{tmpFile, homeFile} {
+		if err := os.WriteFile(p, []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t1 := now.Add(time.Minute)
+	for _, e := range []record.Event{
+		{T: t1, Ev: record.EvCreate, Path: tmpFile + ".tmp", Owner: session},
+		{T: t1, Ev: record.EvRename, Path: tmpFile, Old: tmpFile + ".tmp", Owner: session},
+		{T: t1, Ev: record.EvCreate, Path: homeFile + ".tmp", Owner: session},
+		{T: t1, Ev: record.EvRename, Path: homeFile, Old: homeFile + ".tmp", Owner: session},
+		{T: t1, Ev: record.EvCreate, Path: claudeJSON + ".tmp", Owner: session},
+		// трекер перед переименованием поверх живой записи закрывает её строкой delete с тем же временем
+		{T: t1, Ev: record.EvDelete, Path: claudeJSON},
+		{T: t1, Ev: record.EvRename, Path: claudeJSON, Old: claudeJSON + ".tmp", Owner: session},
+	} {
+		writeAgentWriteEvent(t, ownerDir, record.OwnersFile, e)
+	}
+	runAgentWrites(t, a, ownerDir, now.Add(2*time.Minute))
+	report := readAgentWriteReport(t, a, "2026-12-08")
+	if !strings.Contains(report, "→ сессия Claude dream-master → day-commits.3") || !strings.Contains(report, "→ сессия Claude dream-master → graft-gittest-7.gitconfig") {
+		t.Fatalf("цель переименования внутри корня потеряна:\n%s", report)
+	}
+	if strings.Contains(report, ".claude.json") {
+		t.Fatalf("перезапись записи из засева посчитана новой:\n%s", report)
+	}
+}
+
+// Находка 3: создатель — по cgroup под /agents.slice/.
+func TestAgentCreatorRecognizesAgentsSliceCgroups(t *testing.T) {
+	const base = "/user.slice/user-1000.slice/user@1000.service/"
+	chain := []record.Link{{Pid: 2, Comm: "bash"}, {Pid: 1, Comm: "systemd"}}
+	for _, tc := range []struct{ cgroup, want string }{
+		{base + "agents.slice/agents-graft.slice/graft-heavy-3562796.scope", "очередь graft"},
+		{base + "agents.slice/worker-io-12.scope", "боец worker"},
+		{base + "agents.slice/agent-aguard-master-16160-r1.scope", "агент (cgroup agent-aguard-master-16160-r1.scope)"},
+		{base + "app.slice/app-org.gnome.Terminal.slice/vte-spawn-1.scope", ""},
+	} {
+		o := &record.Owner{Proc: record.Proc{Comm: "go", Cgroup: tc.cgroup, State: record.ProcOK}, Chain: chain}
+		if got := agentCreator(o); got != tc.want {
+			t.Fatalf("agentCreator(%s) = %q; ожидалось %q", tc.cgroup, got, tc.want)
+		}
+	}
+	a, ownerDir, _, _ := makeAgentWriteApp(t)
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	runAgentWrites(t, a, ownerDir, now)
+	file := filepath.Join(a.home, "graft-heavy-output")
+	if err := os.WriteFile(file, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: now.Add(time.Minute), Ev: record.EvCreate, Path: file,
+		Owner: &record.Owner{Proc: record.Proc{Comm: "go", Cgroup: base + "agents.slice/agents-graft.slice/graft-heavy-1.scope", State: record.ProcOK}, Chain: chain}})
+	runAgentWrites(t, a, ownerDir, now.Add(2*time.Minute))
+	if report := readAgentWriteReport(t, a, "2026-12-08"); !strings.Contains(report, "→ очередь graft → graft-heavy-output") {
+		t.Fatalf("запись команды очереди graft не попала в сводку:\n%s", report)
+	}
+}
+
+// Находка 4: засев действует только на события до момента засева.
+func TestAgentWriteSeedNameRecreatedLaterIsReported(t *testing.T) {
+	a, ownerDir, _, _ := makeAgentWriteApp(t)
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.Local)
+	name := filepath.Join(a.home, "reborn")
+	if err := os.WriteFile(name, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runAgentWrites(t, a, ownerDir, now)
+	if err := os.Remove(name); err != nil {
+		t.Fatal(err)
+	}
+	writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: now.Add(time.Hour), Ev: record.EvDelete, Path: name})
+	runAgentWrites(t, a, ownerDir, now.Add(2*time.Hour))
+	week := now.Add(7 * 24 * time.Hour)
+	if err := os.WriteFile(name, []byte("new"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: week, Ev: record.EvCreate, Path: name, Owner: &record.Owner{Session: &record.Session{Name: "later"}}})
+	runAgentWrites(t, a, ownerDir, week.Add(time.Minute))
+	if report := readAgentWriteReport(t, a, week.Format("2006-01-02")); !strings.Contains(report, "сессия Claude later → reborn") {
+		t.Fatalf("имя из засева, созданное агентом заново через неделю, не попало в сводку:\n%s", report)
+	}
+}
+
+// Находка 5: записи последних минут дня дописываются в сводку вчерашнего дня.
+func TestAgentWriteLateEventsGoToPreviousDayReport(t *testing.T) {
+	a, ownerDir, _, _ := makeAgentWriteApp(t)
+	evening := time.Date(2026, 12, 7, 23, 55, 0, 0, time.Local)
+	runAgentWrites(t, a, ownerDir, evening)
+	file := filepath.Join(a.home, "late-evening")
+	if err := os.WriteFile(file, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: time.Date(2026, 12, 7, 23, 59, 0, 0, time.Local), Ev: record.EvCreate, Path: file, Owner: &record.Owner{Session: &record.Session{Name: "night"}}})
+	runAgentWrites(t, a, ownerDir, time.Date(2026, 12, 8, 0, 0, 30, 0, time.Local))
+	if report := readAgentWriteReport(t, a, "2026-12-07"); !strings.Contains(report, "сессия Claude night → late-evening") {
+		t.Fatalf("запись последних минут дня потеряна:\n%s", report)
+	}
+	if report := readAgentWriteReport(t, a, "2026-12-08"); strings.Contains(report, "late-evening") {
+		t.Fatalf("вчерашняя запись попала в сводку нового дня:\n%s", report)
+	}
+}
+
+// Строки перезаписи (delete и rename с тем же временем) могут попасть в разные круги:
+// цель, которая есть на диске, остаётся известной и rename следующего круга — не новая запись.
+func TestAgentWriteOverwriteSplitAcrossRoundsIsNotNew(t *testing.T) {
+	a, ownerDir, _, _ := makeAgentWriteApp(t)
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	claudeJSON := filepath.Join(a.home, ".claude.json")
+	if err := os.WriteFile(claudeJSON, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runAgentWrites(t, a, ownerDir, now)
+	t1 := now.Add(time.Minute)
+	writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: t1, Ev: record.EvDelete, Path: claudeJSON})
+	runAgentWrites(t, a, ownerDir, t1)
+	writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: t1, Ev: record.EvRename, Path: claudeJSON, Old: claudeJSON + ".tmp",
+		Owner: &record.Owner{Session: &record.Session{Name: "split"}}})
+	runAgentWrites(t, a, ownerDir, now.Add(2*time.Minute))
+	if report := readAgentWriteReport(t, a, "2026-12-08"); strings.Contains(report, ".claude.json") {
+		t.Fatalf("перезапись, разорванная между кругами, посчитана новой записью:\n%s", report)
 	}
 }
