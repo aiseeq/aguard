@@ -231,6 +231,11 @@ type Ticket struct {
 	WaitDue   bool    // у «ждёт» есть разбираемый срок (tk ls --json due); без срока overdue всегда false
 }
 
+// WorkerJob — признаки живого задания worker, используемые очередью.
+type WorkerJob struct {
+	Task, Master string
+}
+
 const (
 	ModeLog           = "log"
 	ModeOn            = "on"
@@ -268,6 +273,7 @@ type View struct {
 	Log                  *slog.Logger // пропуски проекта при ошибке источника: сам источник пишет предупреждение
 	AdminNext            func(string, string) (Ticket, bool, error)
 	AdminFor             func(string) string
+	WorkerJobs           func() []WorkerJob
 	Rest                 Rest // дни отдыха папок: из строк идут только CRIT
 
 	restingSessions map[string]bool // сессии этих папок в такой день, считает Step
@@ -1098,7 +1104,7 @@ func (s *State) highNotices(t Ticket, st *ticketState, v View) []Notice {
 		adminSince = st.HighUnblockedAt
 	}
 	adminAge := v.Now.Sub(adminSince)
-	if adminAge >= highWait && !t.Started && !masterNoted(t, v.Now) {
+	if adminAge >= highWait && !t.Started && !masterNoted(t, v.Now) && !liveWorkerHasTicket(t, v) {
 		if !waiting {
 			var reason strings.Builder
 			reason.WriteString("не взят за 4 ч, мастер " + t.Master)
@@ -1109,6 +1115,18 @@ func (s *State) highNotices(t Ticket, st *ticketState, v View) []Notice {
 		}
 	}
 	return out
+}
+
+func liveWorkerHasTicket(t Ticket, v View) bool {
+	if v.WorkerJobs == nil {
+		return false
+	}
+	for _, job := range v.WorkerJobs() {
+		if job.Master == t.Master && (job.Task == t.Slug || job.Task == "rev-"+t.Slug) {
+			return true
+		}
+	}
+	return false
 }
 
 // masterNoted — мастер писал в журнал тикета меньше 4 ч назад. Запись из будущего (сдвиг часов, ручная правка) не

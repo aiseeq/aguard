@@ -48,3 +48,26 @@ func TestLiveUnitsBothSlices(t *testing.T) {
 		t.Error("нет ни одной папки: want error")
 	}
 }
+
+func TestLiveJobsReadsOnlyJobsWithLiveUnits(t *testing.T) {
+	root, jobsDir := t.TempDir(), t.TempDir()
+	units := filepath.Join(root, "agents.slice")
+	if err := os.MkdirAll(filepath.Join(units, "worker-job-live.service"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(jobsDir, "live", "job.json"),
+		`{"id":"live","task":"ticket","master":"m-master","unit":"worker-job-live"}`)
+	write(t, filepath.Join(jobsDir, "dead", "job.json"), `{broken`)
+
+	j := &Jobs{Dir: jobsDir, Units: []string{units}}
+	got, err := j.LiveJobs()
+	if err != nil {
+		t.Fatalf("LiveJobs: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != "live" {
+		t.Fatalf("LiveJobs = %+v, want only live job", got)
+	}
+	if j.JobJSONReads != 1 {
+		t.Fatalf("read %d job.json files, want only the live unit's one", j.JobJSONReads)
+	}
+}

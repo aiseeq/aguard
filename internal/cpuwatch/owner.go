@@ -364,6 +364,37 @@ func (j *Jobs) ByUnit(unit string) (*Job, error) {
 	return nil, nil
 }
 
+// LiveJobs перечисляет задания, у которых сейчас работает unit бойца. job.json читается только
+// для id, полученных из живых worker-job/worker-round unit.
+func (j *Jobs) LiveJobs() ([]*Job, error) {
+	live, err := liveUnits(j.Units)
+	if err != nil {
+		return nil, err
+	}
+	ids := map[string]bool{}
+	for unit := range live {
+		for _, id := range JobIDs(unit + ".service") {
+			ids[id] = true
+		}
+	}
+	var jobs []*Job
+	var errs []error
+	for _, id := range slices.Sorted(maps.Keys(ids)) {
+		if _, cached := j.byID[id]; !cached {
+			j.JobJSONReads++
+		}
+		job, err := j.get(id)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if job != nil && job.Unit != "" && unitLive(live, job.Unit) {
+			jobs = append(jobs, job)
+		}
+	}
+	return jobs, errors.Join(errs...)
+}
+
 // settleUnit — служба worker, что подводит итоги заданий (llmark tool/cmd/worker/settle.go): unit worker-*, но не боец.
 const settleUnit = "worker-settle"
 

@@ -573,6 +573,21 @@ func queueView(ctx context.Context, c *config.Config, alive map[string]session.I
 	var owners map[string]bool
 	var workerErr error
 	var workersRead bool
+	var liveWorkerJobs []queue.WorkerJob
+	var liveWorkerJobsRead bool
+	readLiveWorkerJobs := func() []queue.WorkerJob {
+		if !liveWorkerJobsRead {
+			liveWorkerJobsRead = true
+			jobs, err := a.workerJobs().LiveJobs()
+			if err != nil {
+				a.warn("queue", "живые задания worker", "err", err)
+			}
+			for _, job := range jobs {
+				liveWorkerJobs = append(liveWorkerJobs, queue.WorkerJob{Task: job.Task, Master: job.Master})
+			}
+		}
+		return liveWorkerJobs
+	}
 	wakeFree := func(name string) bool {
 		if !workersRead {
 			owners, workerErr = a.workerOwners(ctx)
@@ -614,10 +629,11 @@ func queueView(ctx context.Context, c *config.Config, alive map[string]session.I
 		Projects: func() []queue.Ticket { return a.queueWakeProjects(c) },
 		Serious:  func(project string) bool { return slices.Contains(live, project) },
 		Alive:    func(name string) bool { _, ok := alive[name]; return ok }, Free: free, WakeFree: wakeFree,
-		Session:   func(name string) string { return alive[name].SessionID },
-		Cwd:       func(name string) string { return alive[name].Cwd },
-		TurnAfter: turnAfter,
-		AdminFor:  func(dir string) string { _, admin := orphans.LongestPrefix(c.Admins, dir); return admin },
+		Session:    func(name string) string { return alive[name].SessionID },
+		Cwd:        func(name string) string { return alive[name].Cwd },
+		TurnAfter:  turnAfter,
+		AdminFor:   func(dir string) string { _, admin := orphans.LongestPrefix(c.Admins, dir); return admin },
+		WorkerJobs: readLiveWorkerJobs,
 		AdminNext: func(name, dir string) (queue.Ticket, bool, error) {
 			return a.nextForAdmin(ctx, cfg.Tk, name, dir, now)
 		},

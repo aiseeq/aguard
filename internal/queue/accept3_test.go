@@ -136,3 +136,34 @@ func TestHighMasterNoteCountsAsTaken(t *testing.T) {
 		t.Fatalf("заметка мастера из будущего глушит тревогу: %+v", ns)
 	}
 }
+
+func TestHighLiveWorkerCountsAsTaken(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		jobs []WorkerJob
+		want bool
+	}{
+		{name: "slug", jobs: []WorkerJob{{Task: "x", Master: "m-master"}}, want: true},
+		{name: "revision slug", jobs: []WorkerJob{{Task: "rev-x", Master: "m-master"}}, want: true},
+		{name: "no live task"},
+		{name: "other master", jobs: []WorkerJob{{Task: "x", Master: "other-master"}}},
+		{name: "other slug", jobs: []WorkerJob{{Task: "other", Master: "m-master"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(ModeOn)
+			s := seeded(w)
+			high := tick("HIGH", "открыт")
+			step(s, []Ticket{high}, w)
+			w.now = w.now.Add(5 * time.Hour)
+			high.MasterNote = w.now.Add(-5 * time.Hour)
+			v := w.view()
+			v.WorkerJobs = func() []WorkerJob { return tc.jobs }
+			notices := s.Step([]Ticket{high}, v)
+			got := has(notices, KindHighAdmin, "git-admin")
+			wantNotice := !tc.want
+			if got != wantNotice {
+				t.Fatalf("high_admin=%v, want %v; notices=%+v", got, wantNotice, notices)
+			}
+		})
+	}
+}
