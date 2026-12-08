@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aiseeq/akit/transcript"
 )
 
 // Одобрение держится на реплике пользователя в одобряемом окне: ссылка tl есть, роль user, время в окне, цитата из неё.
@@ -45,14 +47,20 @@ func TestCheckCodexApproval(t *testing.T) {
 		{"без цитаты", "22.11 14:50, tl ff4b27b6:298", ev, nil, "нет цитаты"},
 		{"короткая цитата", "«да, ок» (tl ff4b27b6:298)", ev, nil, "короче"},
 		{"ответ в окне вопроса", "«сбрось при 100%» (tl ff4b27b6:298)", with(func(e *userEvent) {
-			e.Role, e.Text = "ask", "Да, сбрось при 100% ← Сбросить лимит codex?\nпозже ← Когда?"
+			e.Role, e.Text, e.Answer = "ask", "Сбросить лимит codex?\nКогда?", "Да, сбрось при 100%\nпозже"
 		}), nil, ""},
 		{"цитата из вопроса агента в ask", "«Сбросить лимит codex при 100%» (tl ff4b27b6:298)", with(func(e *userEvent) {
-			e.Role, e.Text = "ask", "Нет ← Сбросить лимит codex при 100%?"
+			e.Role, e.Text, e.Answer = "ask", "Сбросить лимит codex при 100%?", "Нет"
 		}), nil, "нет в реплике"},
 		{"цитата из продолжения вопроса в ask", "«при 100% сразу» (tl ff4b27b6:298)", with(func(e *userEvent) {
-			e.Role, e.Text = "ask", "Нет ← Сбросить лимит codex\nпри 100% сразу?"
+			e.Role, e.Text, e.Answer = "ask", "Сбросить лимит codex\nпри 100% сразу?", "Нет"
 		}), nil, "нет в реплике"},
+		{"опасная цитата из вопроса с разделителем", "«цитата пользователя» (tl ff4b27b6:298)", with(func(e *userEvent) {
+			e.Role, e.Text, e.Answer = "ask", "цитата пользователя ← Вопрос агента", "другой ответ"
+		}), nil, "нет в реплике"},
+		{"цитата из ответа ask при опасном тексте вопроса", "«ответ пользователя с цитатой» (tl ff4b27b6:298)", with(func(e *userEvent) {
+			e.Role, e.Text, e.Answer = "ask", "цитата пользователя ← Вопрос агента", "ответ пользователя с цитатой"
+		}), nil, ""},
 		{"цитата 8 знаков", "«триггерн» (tl ff4b27b6:298)", ev, nil, ""},
 		{"цитата 7 знаков", "«триггер» (tl ff4b27b6:298)", ev, nil, "короче"},
 		{"первая ссылка не находится, вторая — реплика", "«Триггерни сброс личной» (tl 0badbad0:1, tl ff4b27b6:298)", ev, nil, ""},
@@ -155,34 +163,41 @@ func TestCodexApproveRejectsWithoutUserRef(t *testing.T) {
 	}
 }
 
-// Разбор вывода tl: заголовок события, многострочный текст до следующего заголовка, id длиннее печатного.
-func TestParseTLEvent(t *testing.T) {
-	out := "--- 22.11.2026 14:50:04 CET ff4b27b6:298 user\nТриггерни сброс\nвторая строка\n--- 22.11.2026 14:51:00 CET ff4b27b6:299 agent\nответ\n"
-	ev, err := parseTLEvent(out, "ff4b27b6:298")
-	want := time.Date(2026, 11, 22, 14, 50, 4, 0, time.Local)
-	if err != nil || ev.Role != "user" || ev.Text != "Триггерни сброс\nвторая строка" || !ev.At.Equal(want) {
-		t.Fatalf("%+v %v", ev, err)
+// Событие akit по ссылке даёт ask.Answer раздельно от текста вопроса.
+func TestFindUserEventUsesAkitAskAnswer(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	data := `{"type":"assistant","timestamp":"2026-11-22T13:50:04Z","message":{"content":[{"type":"tool_use","id":"ask-1","name":"AskUserQuestion","input":{"questions":[{"question":"цитата пользователя ← Вопрос агента"}]}}]}}` + "\n" +
+		`{"type":"user","timestamp":"2026-11-22T13:50:05Z","toolUseResult":{"answers":{"цитата пользователя ← Вопрос агента":"другой ответ"}},"message":{"content":[{"type":"tool_result","tool_use_id":"ask-1","content":"answered"}]}}` + "\n"
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if ev, err := parseTLEvent(out, "ff4b27b6-1234:299"); err != nil || ev.Role != "agent" || ev.Text != "ответ" {
-		t.Fatalf("длинный id: %+v %v", ev, err)
-	}
-	if ev, err := parseTLEvent(out, "ff4b27b6abcd:298"); err != nil || ev.Role != "user" {
-		t.Fatalf("ссылка длиннее печатного id: %+v %v", ev, err)
-	}
-	if ev, err := parseTLEvent("--- 22.11.2026 14:50:04 CET ff4b27b6-1234-5678:298 user\nx\n", "ff4b27b6:298"); err != nil || ev.Text != "x" {
-		t.Fatalf("печатный id длиннее ссылки: %+v %v", ev, err)
-	}
-	for _, ref := range []string{"ff4b27b6:29", "00000000:298", "ff4b27b6", ":298"} {
-		if _, err := parseTLEvent(out, ref); err == nil {
-			t.Fatalf("%s: найдено чужое событие", ref)
-		}
-	}
-	if _, err := parseTLEvent("--- 99.99.2026 14:50:04 CET ff4b27b6:298 user\nx\n", "ff4b27b6:298"); err == nil {
-		t.Fatal("битое время принято")
+	ev, err := findUserEvent(path+":2", transcript.EventRoots{}, nil, nil)
+	if err != nil || ev.Role != "ask" || ev.Text == "" || ev.Answer != "другой ответ" {
+		t.Fatalf("событие ask: %+v, %v", ev, err)
 	}
 }
 
-// Сбой tl (таймаут, не запустился) — не отказ строке: письма лиду «перепишите строку» нет, следующий проход проверит
+func TestFindUserEventFallsBackToTranscriptRootFiles(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, ".local", "state", "worker", "worker-1", "codex", "sessions", "project", "session", "rollout-e7192203-1111-4111-8111-111111111111.jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	data := `{"type":"user","origin":{"kind":"human"},"timestamp":"2026-11-22T13:50:05Z","message":{"content":"Триггерни сброс личной учётки openai когда она кончится"}}` + "\n"
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	roots := transcript.EventRootsForHome(home)
+	roots.CompactAmbiguous = true
+	roots.DatabaseSemantics = true
+	roots.RequireLiveCandidate = true
+	ev, err := findUserEvent("e7192203:1", roots, [][]transcript.Source{{}}, nil)
+	if err != nil || ev.Role != "user" || ev.Text != "Триггерни сброс личной учётки openai когда она кончится" {
+		t.Fatalf("событие из файлового корня: %+v, %v", ev, err)
+	}
+}
+
+// Сбой поиска (таймаут, база недоступна) — не отказ строке: письма лиду «перепишите строку» нет, следующий проход проверит
 // её заново; отказ по другой ссылке при непроверенной тоже не отказ — непроверенная могла бы строку держать.
 func TestApprovedCodexTLUnavailableNotRejected(t *testing.T) {
 	resetsAt := time.Now().Add(48 * time.Hour).Truncate(time.Second)
@@ -194,7 +209,7 @@ func TestApprovedCodexTLUnavailableNotRejected(t *testing.T) {
 	resolve := func(_ context.Context, ref string) (userEvent, error) {
 		switch {
 		case ref == "0badbad0:1":
-			return userEvent{}, errors.New("tl: exit status 1")
+			return userEvent{}, errors.New("событие не найдено")
 		case down:
 			return userEvent{}, fmt.Errorf("%w: %w", errTLUnavailable, context.DeadlineExceeded)
 		}
@@ -208,44 +223,5 @@ func TestApprovedCodexTLUnavailableNotRejected(t *testing.T) {
 	down = false
 	if src, err := check(context.Background(), path, resetsAt); err != nil || src == "" {
 		t.Fatalf("после сбоя tl строка не взвела: %q %v", src, err)
-	}
-}
-
-// tlUserRef: код выхода tl — ответ о ссылке (отказ), таймаут — сбой tl.
-func TestTLUserRefExitVersusTimeout(t *testing.T) {
-	dir := t.TempDir()
-	tl := filepath.Join(dir, "tl")
-	write := func(body string) {
-		t.Helper()
-		if err := os.WriteFile(tl, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	write("echo 'tl: no event at abcdef12:7 (service record, unparsable line or out of range)' >&1; exit 1")
-	if _, err := tlUserRef(context.Background(), "abcdef12:7"); err == nil || errors.Is(err, errTLUnavailable) {
-		t.Fatalf("код 1: %v, ждали ответ о ссылке", err)
-	}
-	write("echo 'tl: \"s\": no live session with this name and no transcript with this id' >&2; exit 2")
-	if _, err := tlUserRef(context.Background(), "abcdef12:7"); err == nil || errors.Is(err, errTLUnavailable) {
-		t.Fatalf("код 2, нет сессии: %v, ждали ответ о ссылке", err)
-	}
-	write("echo 'tl: transcript: open /fixture/x.jsonl: permission denied' >&2; exit 2")
-	if _, err := tlUserRef(context.Background(), "abcdef12:7"); !errors.Is(err, errTLUnavailable) {
-		t.Fatalf("код 2, ошибка чтения файлового режима: %v, ждали errTLUnavailable", err)
-	}
-	write("printf '%s\\n' 'tl: read mask key: x' 'tl: \"s\": no live session with this name and no transcript with this id' >&2; exit 2")
-	if _, err := tlUserRef(context.Background(), "abcdef12:7"); err == nil || errors.Is(err, errTLUnavailable) {
-		t.Fatalf("код 2, предупреждение перед отсутствующей сессией: %v, ждали ответ об отказе", err)
-	}
-	write("echo 'tl: read /fixture/transcript.jsonl: permission denied' >&2; exit 2")
-	if _, err := tlUserRef(context.Background(), "abcdef12:7"); !errors.Is(err, errTLUnavailable) {
-		t.Fatalf("код 2, ошибка чтения db-режима: %v, ждали errTLUnavailable", err)
-	}
-	write("exec sleep 5")
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	if _, err := tlUserRef(ctx, "abcdef12:7"); !errors.Is(err, errTLUnavailable) {
-		t.Fatalf("таймаут: %v, ждали errTLUnavailable", err)
 	}
 }

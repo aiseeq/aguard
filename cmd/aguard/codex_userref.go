@@ -4,11 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os/exec"
+	"os"
+	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/aiseeq/akit/transcript"
+	"github.com/aiseeq/akit/transcriptdb"
 )
 
 // Одобрение досрочного сброса держится на реплике пользователя: строка файла одобрений несёт ссылку tl на неё
@@ -26,9 +31,10 @@ var codexQuotePattern = regexp.MustCompile(`«([^»]+)»`)
 
 // userEvent — событие транскрипта по ссылке tl.
 type userEvent struct {
-	At   time.Time
-	Role string
-	Text string
+	At     time.Time
+	Role   string
+	Text   string
+	Answer string
 }
 
 // userRefResolver — событие по ссылке tl; подменяется в тестах.
@@ -46,26 +52,15 @@ func codexSourceRefs(source string) []string {
 // codexQuoteMin — короче цитата не привязывает одобрение к реплике: «да» или «ok» есть почти в любом ответе.
 const codexQuoteMin = 8
 
-// userRole — роль слова пользователя в tl: реплика или ответ в окне вопроса.
+// userRole — роль слова пользователя: реплика или ответ в окне вопроса.
 func userRole(role string) bool { return role == "user" || role == "ask" }
 
-// askSep — разделитель ответа и вопроса в тексте события ask у tl: «ответ ← вопрос» по строке на вопрос
-// (akit transcript.askAnswers).
-const askSep = " ← "
-
-// userWords — слова самого пользователя в событии: у ask — только ответы, без вопроса агента; строка без разделителя
-// (продолжение многострочного вопроса или ответа) отбрасывается — цитата из неё не найдётся, отказ закрытый.
+// userWords — слова самого пользователя в событии: у ask это отдельное поле Answer akit.
 func userWords(ev userEvent) string {
 	if ev.Role != "ask" {
 		return ev.Text
 	}
-	var answers []string
-	for line := range strings.SplitSeq(ev.Text, "\n") {
-		if answer, _, ok := strings.Cut(line, askSep); ok {
-			answers = append(answers, answer)
-		}
-	}
-	return strings.Join(answers, "\n")
+	return ev.Answer
 }
 
 // errApprovalRejected — строка одобрения на окно есть, но не держится на реплике пользователя.
@@ -177,75 +172,112 @@ func approvedCodexChecked(ctx context.Context, cache *approvalCache, resolve use
 	return src, nil
 }
 
-// tlRefTimeout — сколько ждать tl по одной ссылке.
+// tlRefTimeout — сколько ждать базу при поиске события по ссылке.
 const tlRefTimeout = time.Minute
 
-// tlHeader — первая строка события tl: `--- 22.11.2026 14:50:04 CET ff4b27b6:298 user`.
-var tlHeader = regexp.MustCompile(`^--- ([0-9]{2}\.[0-9]{2}\.[0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2}) \S+ (\S+) (\S+)$`)
-
-// tlUserRef — событие по ссылке через `tl <ref>`: время, роль и текст.
+// tlUserRef — событие по ссылке через akit, с кандидатами БД и файловым fallback tl.
 func tlUserRef(ctx context.Context, ref string) (userEvent, error) {
 	ctx, cancel := context.WithTimeout(ctx, tlRefTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "tl", ref)
-	cmd.WaitDelay = queueExternalKillWait
-	out, err := cmd.Output()
+	home, err := os.UserHomeDir()
 	if err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) && ctx.Err() == nil && ee.Exited() {
-			stderr := strings.TrimSpace(string(ee.Stderr))
-			// Код 2 и последняя диагностика tl о чтении означают сбой, а не отказ строке.
-			if ee.ExitCode() == 2 && tlReadFailure(stderr) {
-				return userEvent{}, fmt.Errorf("%w: %s", errTLUnavailable, stderr)
-			}
-			// Остальные ответы tl (1 — строки нет, 2 — сессия не найдена) — ответ о ссылке.
-			return userEvent{}, fmt.Errorf("tl: %w: %s", err, stderr)
-		}
-		return userEvent{}, fmt.Errorf("%w: %w", errTLUnavailable, err)
+		return userEvent{}, fmt.Errorf("%w: home: %w", errTLUnavailable, err)
 	}
-	return parseTLEvent(string(out), ref)
-}
-
-// tlReadFailure — ошибка чтения по последней строке stderr от tl: перед ней могут быть предупреждения tl.
-func tlReadFailure(stderr string) bool {
-	last := ""
-	for line := range strings.SplitSeq(stderr, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "tl: ") {
-			last = line
-		}
+	roots := transcript.EventRootsForHome(home)
+	client, err := transcriptdb.NewFromEnv()
+	if err != nil {
+		return findUserEvent(ref, roots, nil, err)
 	}
-	return strings.HasPrefix(last, "tl: transcript: ") || strings.HasPrefix(last, "tl: transcript /") ||
-		strings.HasPrefix(last, "tl: read ")
-}
-
-// sameRef — та же строка той же сессии: tl печатает 8 знаков id, в ссылке их может быть больше.
-func sameRef(printed, ref string) bool {
-	ps, pl, ok1 := strings.Cut(printed, ":")
-	rs, rl, ok2 := strings.Cut(ref, ":")
-	return ok1 && ok2 && pl == rl && ps != "" && rs != "" && (strings.HasPrefix(ps, rs) || strings.HasPrefix(rs, ps))
-}
-
-// parseTLEvent — разбор вывода `tl <ref>`: заголовок события с этой ссылкой и текст до следующего заголовка.
-func parseTLEvent(out, ref string) (userEvent, error) {
-	lines := strings.Split(out, "\n")
-	for i, line := range lines {
-		m := tlHeader.FindStringSubmatch(line)
-		if m == nil || !sameRef(m[2], ref) {
+	files, dbErr := client.Files(ctx, "1", nil)
+	if dbErr != nil {
+		return findUserEvent(ref, roots, nil, dbErr)
+	}
+	current, rotated := make([]transcript.Source, 0, len(files)), make([]transcript.Source, 0)
+	paths := make([]transcript.Source, 0, len(files))
+	for i := range files {
+		f := &files[i]
+		src := transcript.Source{Path: f.Path, ID: f.Session, ParentID: f.Parent}
+		paths = append(paths, src)
+		// tl's database backend excludes Codex ext sessions from ID lookup; path lookup includes them.
+		if f.Kind == transcriptdb.KindCodexExt {
 			continue
 		}
-		at, err := time.ParseInLocation("02.01.2006 15:04:05", m[1], time.Local)
-		if err != nil {
-			return userEvent{}, fmt.Errorf("время события tl %s: %w", ref, err)
+		if _, err := os.Stat(f.Path); errors.Is(err, os.ErrNotExist) {
+			rotated = append(rotated, src)
+		} else {
+			current = append(current, src)
 		}
-		var text []string
-		for _, l := range lines[i+1:] {
-			if strings.HasPrefix(l, "--- ") {
+	}
+	roots.CompactAmbiguous = true
+	roots.DatabaseSemantics = true
+	roots.RequireLiveCandidate = true
+	candidates := [][]transcript.Source{current, rotated}
+	if strings.HasSuffix(ref, ".jsonl") || strings.Contains(ref, "/") {
+		candidates = [][]transcript.Source{paths}
+	}
+	return findUserEvent(ref, roots, candidates, nil)
+}
+
+func findUserEvent(ref string, roots transcript.EventRoots, candidates [][]transcript.Source, backendErr error) (userEvent, error) {
+	find := func(candidates ...[]transcript.Source) (userEvent, error) {
+		_, _, events, err := transcript.FindEvents(ref, roots, candidates...)
+		if err != nil {
+			return userEvent{}, err
+		}
+		if len(events) == 0 {
+			return userEvent{}, fmt.Errorf("ссылка %s: событие не найдено", ref)
+		}
+		ev := events[0]
+		for i := range events {
+			candidate := &events[i]
+			if candidate.Role == transcript.User || candidate.Role == transcript.Ask {
+				ev = *candidate
 				break
 			}
-			text = append(text, l)
 		}
-		return userEvent{At: at, Role: m[3], Text: strings.TrimSpace(strings.Join(text, "\n"))}, nil
+		return userEvent{At: ev.Time, Role: string(ev.Role), Text: ev.Text, Answer: ev.Answer}, nil
 	}
-	return userEvent{}, fmt.Errorf("в выводе tl нет события %s", ref)
+	if candidates != nil {
+		ev, err := find(candidates...)
+		if err == nil {
+			return ev, nil
+		}
+		fileCandidates, fileErr := userRefFileCandidates(roots)
+		if fileErr != nil {
+			return userEvent{}, fmt.Errorf("ссылка %s: %w", ref, fileErr)
+		}
+		fileEvent, fileErr := find(fileCandidates...)
+		if fileErr == nil {
+			return fileEvent, nil
+		}
+		return userEvent{}, fmt.Errorf("ссылка %s: %w", ref, fileErr)
+	}
+	ev, err := find()
+	if err != nil && backendErr != nil {
+		return userEvent{}, fmt.Errorf("%w: %w", errTLUnavailable, fmt.Errorf("database: %w; files: %w", backendErr, err))
+	}
+	return ev, err
+}
+
+// userRefFileCandidates lists the same Claude and worker transcript paths as tl's files backend.
+func userRefFileCandidates(roots transcript.EventRoots) ([][]transcript.Source, error) {
+	patterns := []string{
+		filepath.Join(roots.Claude, "*", "*.jsonl"),
+		filepath.Join(roots.Claude, "*", "*", "subagents", "agent-*.jsonl"),
+		filepath.Join(roots.Worker, "*", "*", "rollout-*.jsonl"),
+	}
+	var paths []string
+	for _, pattern := range patterns {
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			return nil, fmt.Errorf("glob transcript names: %w", err)
+		}
+		paths = append(paths, matches...)
+	}
+	sort.Strings(paths)
+	sources := make([]transcript.Source, 0, len(paths))
+	for _, path := range paths {
+		sources = append(sources, transcript.NewSource(path))
+	}
+	return [][]transcript.Source{sources}, nil
 }
