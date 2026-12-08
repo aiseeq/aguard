@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/queue"
+	"github.com/aiseeq/akit/session"
 )
 
 // Приёмка, пятый заход: находка проверки 1104-1119. Написана мастером.
@@ -199,6 +200,49 @@ func TestQueueWiring(t *testing.T) {
 	}
 	if !journal || !transfer {
 		t.Fatalf("журнал %v, перенос %v: %+v", journal, transfer, ts)
+	}
+}
+
+func TestQueueViewLiveWorkerJobSuppressesHighAdmin(t *testing.T) {
+	b := newQueueBench(t, "[]", "[]")
+	b.a.workerJobsDir, b.a.workerUnitsDir = t.TempDir(), t.TempDir()
+	unit := "worker-round-1208-1821-live-task-1"
+	if err := os.MkdirAll(filepath.Join(b.a.workerUnitsDir, unit+".service"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	jobDir := filepath.Join(b.a.workerJobsDir, "1208-1821-live-task")
+	if err := os.MkdirAll(jobDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	job := `{"id":"1208-1821-live-task","task":"live-task","master":"m-master","unit":"worker-round-1208-1821-live-task"}`
+	if err := os.WriteFile(filepath.Join(jobDir, "job.json"), []byte(job), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Date(2026, 12, 8, 18, 0, 0, 0, time.UTC)
+	alive := map[string]session.Info{"m-master": {}, "git-admin": {}, "lead": {}}
+	v := queueView(t.Context(), b.c, alive, fakeJudge{}, start, b.a, nil, nil)
+	jobs := v.WorkerJobs()
+	if len(jobs) != 1 || jobs[0] != (queue.WorkerJob{Task: "live-task", Master: "m-master"}) {
+		t.Fatalf("queueView.WorkerJobs = %+v, want live task/master", jobs)
+	}
+	ticket := queue.Ticket{Key: "p/high", Project: "p", Slug: "live-task", Prio: "HIGH", Status: "открыт", Master: "m-master", Admin: "git-admin", Created: start.Add(-5 * time.Hour)}
+	state := &queue.State{Seeded: true}
+	state.Step([]queue.Ticket{ticket}, v)
+	v.Now = start.Add(4*time.Hour + time.Minute)
+	if notices := state.Step([]queue.Ticket{ticket}, v); queueHas(notices, queue.KindHighAdmin, "git-admin") {
+		t.Fatalf("HIGH админу отправлен при живой задаче worker: %+v", notices)
+	}
+
+	if err := os.Remove(filepath.Join(b.a.workerUnitsDir, unit+".service")); err != nil {
+		t.Fatal(err)
+	}
+	v = queueView(t.Context(), b.c, alive, fakeJudge{}, start, b.a, nil, nil)
+	state = &queue.State{Seeded: true}
+	state.Step([]queue.Ticket{ticket}, v)
+	v.Now = start.Add(4*time.Hour + time.Minute)
+	if notices := state.Step([]queue.Ticket{ticket}, v); !queueHas(notices, queue.KindHighAdmin, "git-admin") {
+		t.Fatalf("без живого unit письмо HIGH админу отсутствует: %+v", notices)
 	}
 }
 

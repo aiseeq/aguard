@@ -71,3 +71,38 @@ func TestLiveJobsReadsOnlyJobsWithLiveUnits(t *testing.T) {
 		t.Fatalf("read %d job.json files, want only the live unit's one", j.JobJSONReads)
 	}
 }
+
+func TestLiveJobsRejectsJobWithDifferentUnit(t *testing.T) {
+	for _, tc := range []struct {
+		name, liveUnit, recordedUnit string
+	}{
+		{
+			name:         "different round repeat",
+			liveUnit:     "worker-round-1208-1821-task-2",
+			recordedUnit: "worker-round-1208-1821-task-1",
+		},
+		{
+			name:         "legacy worker repeat",
+			liveUnit:     "worker-1208-1821-task-2",
+			recordedUnit: "worker-1208-1821-task-1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, jobsDir := t.TempDir(), t.TempDir()
+			units := filepath.Join(root, "agents.slice")
+			if err := os.MkdirAll(filepath.Join(units, tc.liveUnit+".service"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(jobsDir, "1208-1821-task", "job.json"),
+				`{"id":"1208-1821-task","task":"task","master":"m-master","unit":"`+tc.recordedUnit+`"}`)
+
+			got, err := (&Jobs{Dir: jobsDir, Units: []string{units}}).LiveJobs()
+			if err != nil {
+				t.Fatalf("LiveJobs: %v", err)
+			}
+			if len(got) != 0 {
+				t.Fatalf("LiveJobs = %+v, want no job: recorded unit %q is not live", got, tc.recordedUnit)
+			}
+		})
+	}
+}
