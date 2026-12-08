@@ -2,6 +2,7 @@
 package evictors
 
 import (
+	"bufio"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/jsonstream"
 	"github.com/aiseeq/aguard/internal/policy"
 )
 
@@ -284,16 +286,23 @@ func Save(path string, a *Aggregate) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("папка сводки вытеснений: %w", err)
 	}
-	b, err := json.Marshal(a.Hours)
-	if err != nil {
-		return fmt.Errorf("сериализовать сводку вытеснений: %w", err)
-	}
 	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return fmt.Errorf("временный файл сводки вытеснений: %w", err)
 	}
 	tmp := f.Name()
-	_, werr := f.Write(append(b, '\n'))
+	w := bufio.NewWriterSize(f, 64<<10)
+	sw := jsonstream.New(w)
+	werr := jsonstream.List(sw, a.Hours)
+	if werr == nil {
+		werr = sw.Err()
+	}
+	if werr == nil {
+		_, werr = w.WriteString("\n")
+	}
+	if werr == nil {
+		werr = w.Flush()
+	}
 	if werr == nil {
 		werr = f.Sync()
 	}

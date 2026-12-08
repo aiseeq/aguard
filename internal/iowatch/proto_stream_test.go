@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -31,10 +32,16 @@ func TestAnswerStreamMatchesMarshal(t *testing.T) {
 		{"cases без учёта", Answer{V: ProtoVersion, Cases: many}},
 		{"series", Answer{V: ProtoVersion, Series: rows}},
 		{"profiles", Answer{V: ProtoVersion, Profiles: profiles}},
+		{"series source", Answer{V: ProtoVersion, SeriesSource: []secondRow{{at: at.Unix(), readB: 4}, {at: at.Add(time.Second).Unix(), writeB: 9}}}},
 		{"все списки сразу", Answer{V: ProtoVersion, Error: "e", Now: &Now{At: at}, Series: rows, Profiles: profiles, Cases: many, Coverage: cover}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			want, err := json.Marshal(tc.a)
+			wantAnswer := tc.a
+			if len(tc.a.SeriesSource) != 0 {
+				wantAnswer.Series = tc.a.SeriesSource.FileRows()
+				wantAnswer.SeriesSource = nil
+			}
+			want, err := json.Marshal(wantAnswer)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -49,6 +56,59 @@ func TestAnswerStreamMatchesMarshal(t *testing.T) {
 	}
 }
 
+func BenchmarkAnswerSeriesMaterializedVsStream(b *testing.B) {
+	rows := make(SeriesRows, 93600)
+	for i := range rows {
+		rows[i] = secondRow{at: int64(i + 1), readB: int64(i * 1024), dirtyKiB: int32(i % 100)}
+	}
+	b.Run("materialized", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			a := Answer{V: ProtoVersion, Series: rows.FileRows()}
+			if _, err := json.Marshal(a); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("stream", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if err := (Answer{V: ProtoVersion, SeriesSource: rows}).StreamJSON(io.Discard); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func BenchmarkAnswerProfilesMaterializedVsStream(b *testing.B) {
+	profiles := make([]Profile, 30000)
+	for i := range profiles {
+		profiles[i] = Profile{Name: strings.Repeat("p", 64), Path: "/system.slice/example.service", Kind: "graft:gate", End: time.Unix(int64(i+1), 0)}
+	}
+	since := time.Unix(15000, 0)
+	b.Run("materialized", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			a := Answer{V: ProtoVersion, Profiles: FilterProfiles(profiles, "graft:gate", since)}
+			if _, err := json.Marshal(a); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("stream", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if err := (Answer{V: ProtoVersion, Profiles: FilterProfiles(profiles, "graft:gate", since)}).StreamJSON(io.Discard); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
 // Большой ответ не собирается целиком: самая большая одна запись — меньше десятой части ответа
 // (json.Marshal всего ответа — одна запись размером с ответ). Ряд и сводки — оба большие списки демона.
 func TestAnswerStreamMemory(t *testing.T) {
@@ -57,9 +117,11 @@ func TestAnswerStreamMemory(t *testing.T) {
 		cases[i] = Case{BootID: strings.Repeat("k", 200), Start: time.Unix(int64(i), 0).UTC()}
 	}
 	rows := make([]MachineSecondFileRow, 20000)
+	seriesSource := make(SeriesRows, 20000)
 	for name, a := range map[string]Answer{
-		"cases":  {V: ProtoVersion, Cases: cases, Coverage: &CoverRecord{}},
-		"series": {V: ProtoVersion, Series: rows},
+		"cases":         {V: ProtoVersion, Cases: cases, Coverage: &CoverRecord{}},
+		"series":        {V: ProtoVersion, Series: rows},
+		"series source": {V: ProtoVersion, SeriesSource: seriesSource},
 	} {
 		var w maxWriter
 		if err := a.StreamJSON(&w); err != nil {

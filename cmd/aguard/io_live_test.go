@@ -140,10 +140,15 @@ func TestIOSocketSeriesGraftKnownZeroRoundTrip(t *testing.T) {
 		}
 	}()
 	answer := s.answer([]byte(`{"v":1,"q":"series"}`))
-	data, err := json.Marshal(answer)
-	if err != nil {
+	streamed, ok := answer.(linesock.Streamer)
+	if !ok {
+		t.Fatalf("answer is %T, want streamer", answer)
+	}
+	var streamedJSON bytes.Buffer
+	if err := streamed.StreamJSON(&streamedJSON); err != nil {
 		t.Fatal(err)
 	}
+	data := streamedJSON.Bytes()
 	var decoded iowatch.Answer
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		t.Fatal(err)
@@ -156,7 +161,7 @@ func TestIOSocketSeriesGraftKnownZeroRoundTrip(t *testing.T) {
 		!value.GraftSliceMemKnown || value.GraftSliceMem != 3<<10 {
 		t.Fatalf("decoded socket series zero/unknown/value: %+v, %+v, %+v", zero, unknown, value)
 	}
-	data, err = json.Marshal(decoded)
+	data, err := json.Marshal(decoded)
 	if err != nil {
 		t.Fatal(err)
 	}
