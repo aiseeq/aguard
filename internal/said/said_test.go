@@ -95,6 +95,53 @@ func TestTailAndCollect(t *testing.T) {
 	}
 }
 
+func TestCollectAddsEarlierQuotedQuestionToModelContext(t *testing.T) {
+	c := Default()
+	c.Context = 160
+	st := &State{Last: map[string]string{}}
+	c.Collect(st, []Event{
+		{Kind: evAgent, Name: "x-master", Session: "s1", Text: "Вводный абзац.\n\n❓ Разрешения кабинета: вносим три правки?\nСрок — до приёмки; исключение — только по подтверждению.\n\nДругой абзац."},
+		{Kind: evAgent, Name: "x-master", Session: "s1", Text: "Последнее сообщение агента без вопроса."},
+		{Kind: evUser, Name: "x-master", Session: "s1", Text: "\"❓ Разрешения кабинета: вносим три правки?\" — да"},
+	})
+	if len(st.Pending) != 1 || len(st.Pending[0].QuestionContext) != 1 {
+		t.Fatalf("цитируемый вопрос не добавлен: %+v", st.Pending)
+	}
+	input := Input(&st.Pending[0], "/h", nil)
+	for _, want := range []string{"❓ Разрешения кабинета: вносим три правки?", "Срок — до приёмки", "исключение — только по подтверждению"} {
+		if !strings.Contains(input, want) {
+			t.Errorf("контекст модели без %q: %s", want, input)
+		}
+	}
+}
+
+func TestCollectQuestionStateBoundedAcrossSessionsAndMessages(t *testing.T) {
+	c := Default()
+	c.Context = 32
+	st := &State{Last: map[string]string{}, Questions: map[string][]string{}}
+	for s := range 1000 {
+		c.Collect(st, []Event{{Kind: evAgent, Name: "x-master", Session: fmt.Sprintf("s-%04d", s),
+			Text: fmt.Sprintf("❓ Вопрос %d?\nУсловие для вопроса %d.", s, s)}})
+	}
+	for q := range 1000 {
+		c.Collect(st, []Event{{Kind: evAgent, Name: "x-master", Session: "s-0999",
+			Text: fmt.Sprintf("❓ Повторный вопрос %d?\nУсловие для вопроса %d.", q, q)}})
+	}
+	if len(st.Last) != maxContextSessions || len(st.Questions) != maxContextSessions || len(st.Sessions) != maxContextSessions {
+		t.Fatalf("сессии не ограничены: last=%d questions=%d order=%d", len(st.Last), len(st.Questions), len(st.Sessions))
+	}
+	for session, blocks := range st.Questions {
+		if len(blocks) > maxQuestionBlocks {
+			t.Fatalf("%s: сохранено %d блоков", session, len(blocks))
+		}
+		for _, block := range blocks {
+			if len([]rune(block)) > c.Context {
+				t.Fatalf("%s: блок длиннее Context: %d", session, len([]rune(block)))
+			}
+		}
+	}
+}
+
 func fake(out string, err error) Model {
 	return func(context.Context, string) (oneshot.Result, error) {
 		return oneshot.Result{Text: out, ID: "gpt-6-luna", Usage: price.Usage{Input: 6000, Output: 70}}, err
@@ -222,14 +269,17 @@ func TestCandidatesSameSessionFallbackLeavesRoomForWordMatches(t *testing.T) {
 		Words: "orbit silver amber", Quote: "matching record", Ref: "other:1"})
 
 	candidates := Candidates(entries, "~/work", "orbit silver amber", "current", 8)
-	if len(candidates) != 4 || candidates[0].Ref != "other:1" {
-		t.Fatalf("word-matching record should lead, with at most three session fallbacks: %+v", candidates)
+	if len(candidates) != 4 || candidates[0].Ref != "current:19" {
+		t.Fatalf("session reserve should lead, with at most three fallbacks: %+v", candidates)
 	}
 	wantFallbacks := []string{"current:19", "current:18", "current:17"}
 	for i, ref := range wantFallbacks {
-		if candidates[i+1].Ref != ref {
-			t.Errorf("fallback %d = %q, want latest %q", i, candidates[i+1].Ref, ref)
+		if candidates[i].Ref != ref {
+			t.Errorf("fallback %d = %q, want latest %q", i, candidates[i].Ref, ref)
 		}
+	}
+	if candidates[3].Ref != "other:1" {
+		t.Errorf("word candidate missing after reserve: %+v", candidates)
 	}
 }
 
@@ -292,9 +342,26 @@ func TestCandidatesSameSessionWordMatchDoesNotUseReserve(t *testing.T) {
 	for i := range candidates {
 		refs = append(refs, candidates[i].Ref)
 	}
-	want := []string{"current:4", "other:1", "current:3", "current:2", "current:1"}
+	want := []string{"current:3", "current:2", "current:1", "current:4", "other:1"}
 	if !slices.Equal(refs, want) {
 		t.Errorf("кандидаты %v, нужно %v", refs, want)
+	}
+}
+
+func TestInputListsSameSessionReserveBeforeWordMatches(t *testing.T) {
+	base := time.Now().Add(-time.Hour)
+	entries := []Entry{{Time: base, Session: "current", Scope: "~/work", Words: "unrelated",
+		Quote: "исходная запись", Ref: "current:1"}}
+	for i := range 19 {
+		entries = append(entries, Entry{Time: base.Add(time.Duration(i+1) * time.Minute), Session: fmt.Sprintf("other-%d", i),
+			Scope: "~/work", Words: "orbit silver amber", Quote: "совпавшая запись", Ref: fmt.Sprintf("other:%d", i)})
+	}
+	candidates := Candidates(entries, "~/work", "orbit silver amber", "current", 8)
+	input := Input(&Pending{Event: Event{Text: "orbit silver amber"}}, "/h", candidates)
+	firstPrior := strings.Index(input, "current:1 |")
+	firstWordMatch := strings.Index(input, "other:")
+	if firstPrior < 0 || firstWordMatch < 0 || firstPrior > firstWordMatch {
+		t.Fatalf("резерв сессии не первый в контексте модели: %s", input)
 	}
 }
 

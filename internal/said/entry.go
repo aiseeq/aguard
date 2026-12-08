@@ -184,16 +184,16 @@ func Candidates(entries []Entry, scope, text, session string, limit int) []Entry
 		}
 	}
 	out := make([]Entry, 0, min(limit, len(matched)+len(recent)))
+	for _, i := range recent {
+		out = append(out, entries[i])
+	}
 	for _, s := range matched { // свободные места сессии — следующим по словам
-		if len(out) == limit-len(recent) {
+		if len(out) == limit {
 			break
 		}
 		if !pick[s.i] {
 			out = append(out, entries[s.i])
 		}
-	}
-	for _, i := range recent {
-		out = append(out, entries[i])
 	}
 	return out
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -16,8 +17,10 @@ import (
 
 // Виды событий транскрипта.
 const (
-	evUser  = "user"  // реплика человека
-	evAgent = "agent" // текст ответа агента: «в ответ на» для следующей реплики
+	evUser             = "user"  // реплика человека
+	evAgent            = "agent" // текст ответа агента: «в ответ на» для следующей реплики
+	maxContextSessions = 400
+	maxQuestionBlocks  = 3
 )
 
 // Event — реплика человека или текст агента из транскрипта.
@@ -96,16 +99,19 @@ func NewTail(projects string) *tail.Tail[Event] {
 
 // Pending — реплика, которую модель ещё не разметила.
 type Pending struct {
-	Event    Event  `json:"event"`
-	InReply  string `json:"in_reply,omitempty"`
-	Attempts int    `json:"attempts"`
+	Event           Event    `json:"event"`
+	InReply         string   `json:"in_reply,omitempty"`
+	QuestionContext []string `json:"question_context,omitempty"`
+	Attempts        int      `json:"attempts"`
 }
 
 // State — смещения транскриптов, последний текст агента по сессиям и очередь неразмеченного.
 type State struct {
-	Tail    *tail.State       `json:"tail"`
-	Last    map[string]string `json:"last"` // сессия -> конец последнего текста агента
-	Pending []Pending         `json:"pending,omitempty"`
+	Tail      *tail.State         `json:"tail"`
+	Last      map[string]string   `json:"last"`                // сессия -> конец последнего текста агента
+	Questions map[string][]string `json:"questions,omitempty"` // сессия -> последние абзацы с вопросами ❓
+	Sessions  []string            `json:"sessions,omitempty"`  // порядок касания для общего предела Last и Questions
+	Pending   []Pending           `json:"pending,omitempty"`
 	// Pause — модель не ответила: до этого момента не звать (сбой мощности не лечится частыми повторами).
 	Pause time.Time `json:"pause,omitzero"`
 	// Out — учётки OpenAI, отказавшие по кредитам: до этого момента не звать.
@@ -260,6 +266,22 @@ func LoadState(path string) (*State, error) {
 	if st.Last == nil {
 		st.Last = map[string]string{}
 	}
+	if st.Questions == nil {
+		st.Questions = map[string][]string{}
+	}
+	if len(st.Sessions) == 0 {
+		for session := range st.Last {
+			st.Sessions = append(st.Sessions, session)
+		}
+		sort.Strings(st.Sessions)
+		if len(st.Sessions) > maxContextSessions {
+			for _, session := range st.Sessions[:len(st.Sessions)-maxContextSessions] {
+				delete(st.Last, session)
+				delete(st.Questions, session)
+			}
+			st.Sessions = st.Sessions[len(st.Sessions)-maxContextSessions:]
+		}
+	}
 	return st, nil
 }
 
@@ -277,6 +299,12 @@ func (st *State) Save(path string) error {
 
 // Collect — разобрать события прохода: текст агента запоминается, реплики наблюдаемых сессий — в очередь.
 func (c *Config) Collect(st *State, evs []Event) {
+	if st.Last == nil {
+		st.Last = map[string]string{}
+	}
+	if st.Questions == nil {
+		st.Questions = map[string][]string{}
+	}
 	for i := range evs {
 		ev := evs[i]
 		switch ev.Kind {
@@ -284,12 +312,86 @@ func (c *Config) Collect(st *State, evs []Event) {
 			if !c.Watched(ev.Name) {
 				continue
 			}
-			r := []rune(ev.Text)
-			st.Last[ev.Session] = string(r[max(0, len(r)-c.Context):])
+			st.touchSession(ev.Session)
+			st.Last[ev.Session] = tailContext(ev.Text, c.Context)
+			st.Questions[ev.Session] = append(st.Questions[ev.Session], questionBlocks(ev.Text, c.Context)...)
+			if len(st.Questions[ev.Session]) > maxQuestionBlocks {
+				st.Questions[ev.Session] = st.Questions[ev.Session][len(st.Questions[ev.Session])-maxQuestionBlocks:]
+			}
 		case evUser:
 			if c.Watched(ev.Name) {
-				st.Pending = append(st.Pending, Pending{Event: ev, InReply: st.Last[ev.Session]})
+				st.touchSession(ev.Session)
+				inReply := st.Last[ev.Session]
+				extra := citedQuestionBlocks(ev.Text, inReply, st.Questions[ev.Session])
+				st.Pending = append(st.Pending, Pending{Event: ev, InReply: inReply, QuestionContext: extra})
 			}
 		}
+	}
+}
+
+func citedQuestionBlocks(message, inReply string, questions []string) []string {
+	var extra []string
+	for _, block := range questions {
+		if !containsQuestionLine(inReply, block) && containsQuestionLine(message, block) {
+			extra = append(extra, block)
+		}
+	}
+	return extra
+}
+
+func tailContext(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	return string(r[max(0, len(r)-limit):])
+}
+
+// questionBlocks returns the last bounded question paragraphs, each no longer than Context.
+func questionBlocks(s string, limit int) []string {
+	if limit <= 0 {
+		return nil
+	}
+	lines := strings.Split(s, "\n")
+	var blocks []string
+	for i := 0; i < len(lines); {
+		if !strings.Contains(lines[i], "❓") {
+			i++
+			continue
+		}
+		start, end := i, i+1
+		for end < len(lines) && strings.TrimSpace(lines[end]) != "" {
+			end++
+		}
+		block := strings.TrimSpace(strings.Join(lines[start:end], "\n"))
+		r := []rune(block)
+		block = string(r[:min(len(r), limit)])
+		if block != "" {
+			blocks = append(blocks, block)
+		}
+		i = end + 1
+	}
+	return blocks[max(0, len(blocks)-maxQuestionBlocks):]
+}
+
+func containsQuestionLine(text, block string) bool {
+	line, _, _ := strings.Cut(block, "\n")
+	return strings.Contains(line, "❓") && strings.Contains(text, line)
+}
+
+func (st *State) touchSession(session string) {
+	if session == "" {
+		return
+	}
+	if len(st.Sessions) > 0 && st.Sessions[len(st.Sessions)-1] == session {
+		return
+	}
+	st.Sessions = slices.DeleteFunc(st.Sessions, func(s string) bool { return s == session })
+	st.Sessions = append(st.Sessions, session)
+	for len(st.Sessions) > maxContextSessions {
+		old := st.Sessions[0]
+		st.Sessions = st.Sessions[1:]
+		delete(st.Last, old)
+		delete(st.Questions, old)
 	}
 }

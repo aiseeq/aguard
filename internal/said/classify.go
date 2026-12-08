@@ -106,6 +106,13 @@ func Input(p *Pending, home string, candidates []Entry) string {
 	fmt.Fprintf(&b, "Сессия: %s, папка %s\nВремя: %s\n", p.Event.Name, tilde(projectDir(p.Event.Cwd), home),
 		p.Event.At.Local().Format("02.01 15:04 MST"))
 	fmt.Fprintf(&b, "В ответ на (конец сообщения агента): %s\nРеплика:\n%s\n", strings.TrimSpace(p.InReply+" "), p.Event.Text)
+	if len(p.QuestionContext) > 0 {
+		b.WriteString("Вопрос агента из предыдущего сообщения (дополнительный контекст для ответа):\n")
+		for _, question := range p.QuestionContext {
+			b.WriteString(question)
+			b.WriteByte('\n')
+		}
+	}
 	if len(candidates) == 0 {
 		b.WriteString("Прежние записи: нет\n")
 		return b.String()
