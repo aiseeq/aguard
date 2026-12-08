@@ -56,6 +56,9 @@ func AccountDialogError(b []byte) bool {
 	if !ok || raw["type"] != "assistant" || raw["isApiErrorMessage"] != true {
 		return false
 	}
+	if raw["apiError"] == "stored_login_refused" {
+		return true
+	}
 	return hasAccountDialogText(raw)
 }
 

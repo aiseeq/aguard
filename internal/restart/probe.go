@@ -208,7 +208,7 @@ func state(p paths, cache *scanCache, pid int, now time.Time, f *facts, children
 	}
 	if p.screenLines != nil {
 		if lines, screenErr := p.screenLines(pid); screenErr == nil {
-			f.AccountDialog = accountDialogScreen(lines[:0])
+			f.AccountDialog = accountDialogScreen(lines)
 		}
 	}
 	c := f.Transcript.Context

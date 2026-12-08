@@ -43,6 +43,26 @@ func TestParse(t *testing.T) {
 	}
 }
 
+func TestParseAccountDialogEvidence(t *testing.T) {
+	cases := []struct {
+		name, line string
+		want       bool
+	}{
+		{"stored login refusal", `{"type":"assistant","isApiErrorMessage":true,"apiError":"stored_login_refused"}`, true},
+		{"alternate dialog text", `{"type":"assistant","isApiErrorMessage":true,"message":"This session belongs to another account. Send a message to see your options."}`, true},
+		{"dialog text without api error", `{"type":"assistant","message":"This session belongs to another account. Send a message to see your options."}`, false},
+		{"other api error", `{"type":"assistant","isApiErrorMessage":true,"apiError":"server_error","message":"temporary failure"}`, false},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			ev, ok, _, err := parseAccount([]byte(tt.line))
+			if err != nil || (ok && ev.Kind == KindAccountDialog) != tt.want {
+				t.Fatalf("event=%+v ok=%v err=%v; want account-dialog=%v", ev, ok, err, tt.want)
+			}
+		})
+	}
+}
+
 func write(t *testing.T, path string, lines ...string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

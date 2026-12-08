@@ -268,6 +268,8 @@ func TestLetterRegistryMatchesSendCalls(t *testing.T) {
 					idx = 1
 				case "cpuSend":
 					idx = 3
+				case "accountDialogSendNow":
+					idx = 3
 				}
 				if name == "nightEmail" && len(x.Args) > 3 {
 					if id, ok := x.Args[3].(*ast.Ident); ok && id.Name == "kind" {
@@ -292,14 +294,45 @@ func TestLetterRegistryMatchesSendCalls(t *testing.T) {
 						used[k] = true
 					}
 				case *ast.CallExpr:
-					id, ok := v.Fun.(*ast.Ident)
-					if !ok || !mapFns[id.Name] {
-						t.Errorf("%s: вид вычислен не функцией-отображением", fset.Position(v.Pos()))
+					if selector, ok := v.Fun.(*ast.SelectorExpr); ok && selector.Sel.Name == "Kind" {
+						if len(v.Args) != 1 {
+							t.Errorf("%s: guide.Kind должен принимать один вид", fset.Position(v.Pos()))
+							return true
+						}
+						lit, ok := v.Args[0].(*ast.BasicLit)
+						kind, err := "", error(nil)
+						if ok {
+							kind, err = strconv.Unquote(lit.Value)
+						}
+						if !ok || err != nil || !known[kind] {
+							t.Errorf("%s: неизвестный вид в guide.Kind", fset.Position(v.Pos()))
+						} else {
+							used[kind] = true
+						}
 					} else {
-						calledMaps[id.Name] = true
+						id, ok := v.Fun.(*ast.Ident)
+						if !ok || !mapFns[id.Name] {
+							t.Errorf("%s: вид вычислен не функцией-отображением", fset.Position(v.Pos()))
+						} else {
+							calledMaps[id.Name] = true
+						}
 					}
 				case *ast.Ident:
-					forwarded := v.Name == "kind" && (enclosing == "sendAlive" || enclosing == "sendUrgent" || enclosing == "sendSocket" || enclosing == "deliverSocket" || enclosing == "tmpSend" || enclosing == "nightEmail" || enclosing == "codexSend" || enclosing == "cpuSend" || enclosing == "nightRound" || enclosing == "accountDialogSendNow")
+					forwarded := v.Name == "kind" && (enclosing == "sendAlive" || enclosing == "sendUrgent" || enclosing == "sendSocket" || enclosing == "deliverSocket" || enclosing == "tmpSend" || enclosing == "nightEmail" || enclosing == "codexSend" || enclosing == "cpuSend" || enclosing == "nightRound")
+					if !forwarded && v.Name == "kind" && enclosing == "accountDialogSendNow" && enclosingBody != nil {
+						ast.Inspect(enclosingBody, func(inner ast.Node) bool {
+							call, ok := inner.(*ast.CallExpr)
+							if !ok || len(call.Args) <= 3 {
+								return true
+							}
+							selector, ok := call.Fun.(*ast.SelectorExpr)
+							arg, argOK := call.Args[3].(*ast.Ident)
+							if ok && selector.Sel.Name == "sendAlive" && argOK && arg.Name == v.Name {
+								forwarded = true
+							}
+							return true
+						})
+					}
 					forwarded = forwarded || v.Name == "guideKind" && (enclosing == "diskSend" || enclosing == "diskFreeLetter" || enclosing == "ioSend" || enclosing == "tmpSend" || enclosing == "nightEmail")
 					mappedAt := token.NoPos
 					if enclosingBody != nil {
@@ -415,7 +448,7 @@ func isSendFunction(name string) bool {
 }
 
 func TestGuideHasAllObserverSections(t *testing.T) {
-	want := []string{"bgtask", "remote", "orphans", "night", "disk", "disk, track", "names_table", "io_route", "codex", "tmp", "cpu", "ceiling", "sigguard", "said", "queue", "claude-tmp", "btrfs", "liveness", "forkguard"}
+	want := []string{"bgtask", "remote", "orphans", "night", "disk", "disk, track", "names_table", "io_route", "codex", "tmp", "cpu", "ceiling", "sigguard", "said", "queue", "claude-tmp", "btrfs", "liveness", "forkguard", "account-dialog"}
 	seen := map[string]bool{}
 	for _, x := range Letters() {
 		seen[x.Observer] = true

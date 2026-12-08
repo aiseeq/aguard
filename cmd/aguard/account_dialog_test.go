@@ -79,6 +79,13 @@ func TestAccountDialogMailOncePerEpisode(t *testing.T) {
 	if len(*messages) != 1 {
 		t.Fatalf("первый застой: писем %d, want 1", len(*messages))
 	}
+	appendAccountDialog(t, transcript, accountDialogRecord)
+	if err := a.accountDialogRound("lead@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if len(*messages) != 1 {
+		t.Fatalf("повторная запись окна отправила второе письмо: %v", *messages)
+	}
 	msg := (*messages)[0]
 	for _, part := range []string{"сессия session-a стоит в окне учётки", "начата под a@example.com", "вход сейчас b@example.com", "пункт выбирает пользователь"} {
 		if !strings.Contains(msg, part) {
@@ -97,6 +104,91 @@ func TestAccountDialogMailOncePerEpisode(t *testing.T) {
 	}
 	if len(*messages) != 2 {
 		t.Fatalf("новый застой после ответа: писем %d, want 2", len(*messages))
+	}
+}
+
+func TestAccountDialogRegisteredLetterUsesRealGuideValidation(t *testing.T) {
+	a, _, _ := accountDialogFixture(t)
+	a.accountDialogSend = nil
+	// sendAlive reaches deliverSocket's real guide.Lookup before attempting the local test socket.
+	err := a.sendAlive(map[string]session.Info{"lead@example.com": {SocketPath: filepath.Join(t.TempDir(), "missing.sock")}},
+		"lead@example.com", false, guide.Kind("account-dialog.stalled"), "test")
+	if err == nil || strings.Contains(err.Error(), "неизвестный вид письма") {
+		t.Fatalf("guide не разрешил зарегистрированный вид письма: %v", err)
+	}
+}
+
+func TestAccountDialogPassErrorStillSavesState(t *testing.T) {
+	a, transcript, _ := accountDialogFixture(t)
+	if err := a.accountDialogRound("lead@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	appendAccountDialog(t, transcript, `{"type":"assistant","isApiErrorMessage":true, broken`)
+	var logs bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logs, nil))
+	if err := a.accountDialogRound("lead@example.com"); err != nil {
+		t.Fatalf("ошибка Pass оборвала проход: %v", err)
+	}
+	state, err := loadAccountDialogState(filepath.Join(a.dir("account-dialog"), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := state.Files[filepath.Join("p", "s1.jsonl")]; got == nil || got.Offset == 0 {
+		t.Fatalf("смещение после ошибки Pass не сохранено: %+v", state.Files)
+	}
+	if !strings.Contains(logs.String(), "часть транскриптов не прочиталась") {
+		t.Fatalf("ошибка Pass не записана в журнал: %s", logs.String())
+	}
+}
+
+func TestAccountDialogRemovesEntryWhenTranscriptDisappears(t *testing.T) {
+	a, transcript, _ := accountDialogFixture(t)
+	if err := a.accountDialogRound("lead@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	appendAccountDialog(t, transcript, accountOwnerRecord, accountDialogRecord)
+	if err := a.accountDialogRound("lead@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(transcript); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.accountDialogRound("lead@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	state, err := loadAccountDialogState(filepath.Join(a.dir("account-dialog"), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Entries) != 0 || len(state.Files) != 0 {
+		t.Fatalf("удалённая сессия осталась в состоянии: Entries=%+v Files=%+v", state.Entries, state.Files)
+	}
+}
+
+func TestAccountDialogAPIErrorMarkerAndTextFallback(t *testing.T) {
+	tests := []struct {
+		name, record string
+		wantMail     bool
+	}{
+		{"api marker", `{"type":"assistant","isApiErrorMessage":true,"apiError":"stored_login_refused","error":"invalid_request"}`, true},
+		{"second text", `{"type":"assistant","isApiErrorMessage":true,"error":"invalid_request","message":"This session belongs to another account. Send a message to see your options."}`, true},
+		{"text without api marker", `{"type":"assistant","message":"This session belongs to another account. Send a message to see your options."}`, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a, transcript, messages := accountDialogFixture(t)
+			if err := a.accountDialogRound("lead@example.com"); err != nil {
+				t.Fatal(err)
+			}
+			appendAccountDialog(t, transcript, accountOwnerRecord, tt.record)
+			if err := a.accountDialogRound("lead@example.com"); err != nil {
+				t.Fatal(err)
+			}
+			got := len(*messages) == 1
+			if got != tt.wantMail {
+				t.Fatalf("mail=%v, want %v: %v", got, tt.wantMail, *messages)
+			}
+		})
 	}
 }
 

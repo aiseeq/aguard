@@ -184,8 +184,10 @@ func TestAnswerAccountDialogScreenBlocksEveryAction(t *testing.T) {
 	w.p.screenLines = func(int) ([]string, error) {
 		return []string{
 			"This session belongs to another account",
-			"Send a message to choose which account to use.",
-			"Exit Claude Code",
+			"❯ Exit Claude Code",
+			"  Change login",
+			"  Copy to a@example.com and continue",
+			"  Continue, and don't ask again for b@example.com → a@example.com",
 			"Enter to confirm · Esc to exit",
 		}, nil
 	}
@@ -200,6 +202,41 @@ func TestAnswerAccountDialogScreenBlocksEveryAction(t *testing.T) {
 			return r.Code == "account-dialog" && r.Text == "сессия стоит в окне учётки"
 		}) {
 			t.Errorf("%s: нет довода account-dialog: %+v", label, reasons)
+		}
+	}
+}
+
+func TestAnswerAccountDialogTranscriptAndOrdinaryScreen(t *testing.T) {
+	now := time.Now()
+	transcriptDialog := `{"type":"assistant","timestamp":"` + now.UTC().Format(time.RFC3339Nano) + `","isApiErrorMessage":true,"apiError":"stored_login_refused","error":"invalid_request"}`
+	w := newSessionWorld(t, worldTimes{now: now, turnAgo: 20 * time.Minute, ttyAgo: 30 * time.Minute}, transcriptDialog)
+	w.link(t, 4246)
+	cfg, cc := Default(t.TempDir(), t.TempDir()), DefaultCompact()
+	j := NewJudge(t.TempDir())
+	j.paths = &w.p
+	a := j.Answer(&cfg, &cc, Request{V: Version, Pid: 4246}, now)
+	for label, reasons := range map[string][]Reason{
+		"restart": a.Against, "compact": a.CompactAgainst, "reset": a.ResetAgainst,
+	} {
+		if !slices.ContainsFunc(reasons, func(r Reason) bool { return r.Code == "account-dialog" }) {
+			t.Errorf("%s: транскриптный признак не добавил довод: %+v", label, reasons)
+		}
+	}
+
+	ordinary := newSessionWorld(t, worldTimes{now: now, turnAgo: 20 * time.Minute, ttyAgo: 30 * time.Minute})
+	ordinary.link(t, 4247)
+	ordinary.p.prompt = func(int) (screen.Prompt, error) { return screen.Draft, nil }
+	ordinary.p.screenLines = func(int) ([]string, error) {
+		return []string{"● разбор тикета: окно «This session belongs to another account»", "❯ hello", "Enter to send"}, nil
+	}
+	judge := NewJudge(t.TempDir())
+	judge.paths = &ordinary.p
+	plain := judge.Answer(&cfg, &cc, Request{V: Version, Pid: 4247}, now)
+	for label, reasons := range map[string][]Reason{
+		"restart": plain.Against, "compact": plain.CompactAgainst, "reset": plain.ResetAgainst,
+	} {
+		if slices.ContainsFunc(reasons, func(r Reason) bool { return r.Code == "account-dialog" }) {
+			t.Errorf("%s: обычный экран получил довод account-dialog: %+v", label, reasons)
 		}
 	}
 }

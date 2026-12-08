@@ -137,13 +137,19 @@ func (a *app) accountDialogRound(lead string) error {
 	t := waits.NewAccountTail(projects)
 	st := &waits.State{Started: s.Started, Files: s.Files}
 	events, err := t.Pass(st, accountDialogNow())
-	if err != nil {
-		return err
-	}
 	s.Started, s.Files = st.Started, st.Files
 	for i := range events {
 		if err := applyAccountDialogEvent(s.Entries, projects, &events[i]); err != nil {
-			return err
+			a.log.Warn("aguard account-dialog: событие транскрипта не обработано", "session", events[i].Session, "err", err)
+		}
+	}
+	if err != nil {
+		// Pass returns events from readable files alongside errors for unreadable ones.
+		a.log.Warn("aguard account-dialog: часть транскриптов не прочиталась", "err", err)
+	}
+	for key := range s.Entries {
+		if s.Files[key+".jsonl"] == nil {
+			delete(s.Entries, key)
 		}
 	}
 	if err := s.save(statePath); err != nil {
