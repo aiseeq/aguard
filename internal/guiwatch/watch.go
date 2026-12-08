@@ -2359,7 +2359,7 @@ func (w *Watcher) pruneByMaxBytes() error {
 			return err
 		}
 	}
-	size, files := w.cachedStoredSizes()
+	size, _ := w.cachedStoredSizes()
 	if size <= w.Config.MaxBytes {
 		return nil
 	}
@@ -2367,7 +2367,7 @@ func (w *Watcher) pruneByMaxBytes() error {
 	if err := w.refreshStoredSizes(); err != nil {
 		return err
 	}
-	size, files = w.cachedStoredSizes()
+	size, files := w.cachedStoredSizes()
 	return w.removeOldestUntilWithinLimit(size, files)
 }
 

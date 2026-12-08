@@ -910,7 +910,8 @@ func (p *scanPass) liveSubagentPaths(readDir func(string) ([]fs.DirEntry, error)
 }
 
 func (p *scanPass) revalidateAndAct(item *Candidate, id, project string) (bool, error) {
-	links, transcripts := p.links, p.transcripts
+	transcripts := p.transcripts
+	var links map[string]bool
 	var err error
 	if p.refs != nil {
 		if err := p.refs.Refresh(p.ctx, p.yield); err != nil {

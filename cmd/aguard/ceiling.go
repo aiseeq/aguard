@@ -256,7 +256,7 @@ func (a *app) ceilingSet(name, unit, root, statePath string, st ceiling.State, s
 		return err
 	}
 	previous := st
-	st, err = ceiling.Update(statePath, func(currentState *ceiling.State) error {
+	_, err = ceiling.Update(statePath, func(currentState *ceiling.State) error {
 		currentState.Base, currentState.By, currentState.At = newBase, name, time.Now()
 		return nil
 	})
