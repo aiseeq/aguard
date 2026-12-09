@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -107,8 +108,24 @@ func hasLetterKey(bits string) bool {
 }
 
 func (o *inputObserver) poll(now time.Time, procDevices []byte, scan bool) (bool, error) {
+	return o.pollWith(now, procDevices, scan, unix.Open, unix.IoctlSetPointerInt)
+}
+
+type inputOpenFunc func(string, int, uint32) (int, error)
+type inputClockFunc func(int, uint, int) error
+
+type inputDeviceError struct {
+	path string
+	err  error
+}
+
+func (e inputDeviceError) Error() string { return fmt.Sprintf("%s: %v", e.path, e.err) }
+func (e inputDeviceError) Unwrap() error { return e.err }
+
+func (o *inputObserver) pollWith(now time.Time, procDevices []byte, scan bool, openDevice inputOpenFunc, setClock inputClockFunc) (bool, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	var pollErr error
 	if scan && (o.rescanned.IsZero() || now.Sub(o.rescanned) >= userInputRescan) {
 		want := map[string]bool{}
 		for _, path := range inputEventPaths(procDevices) {
@@ -124,14 +141,17 @@ func (o *inputObserver) poll(now time.Time, procDevices []byte, scan bool) (bool
 			if _, exists := o.devices[path]; exists {
 				continue
 			}
-			fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+			fd, err := openDevice(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 			if err == nil {
 				// evdev defaults to CLOCK_REALTIME; use the observer's monotonic clock.
-				if err := unix.IoctlSetInt(fd, 0x400445a0, unix.CLOCK_MONOTONIC); err != nil {
+				if err := setClock(fd, 0x400445a0, unix.CLOCK_MONOTONIC); err != nil {
+					pollErr = errors.Join(pollErr, inputDeviceError{path: path, err: fmt.Errorf("set EVIOCSCLOCKID(CLOCK_MONOTONIC): %w", err)})
 					_ = unix.Close(fd)
 					continue
 				}
 				o.devices[path] = fd
+			} else {
+				pollErr = errors.Join(pollErr, inputDeviceError{path: path, err: fmt.Errorf("open input device: %w", err)})
 			}
 		}
 		o.rescanned = now
@@ -141,7 +161,6 @@ func (o *inputObserver) poll(now time.Time, procDevices []byte, scan bool) (bool
 		return len(o.devices) > 0, fmt.Errorf("read monotonic clock for input events: %w", err)
 	}
 	monoNS := mono.Nano()
-	var pollErr error
 	for path, fd := range o.devices {
 		last, err := readInputEvents(fd, now, monoNS, o.last)
 		o.last = last
@@ -156,13 +175,31 @@ func (o *inputObserver) poll(now time.Time, procDevices []byte, scan bool) (bool
 	return len(o.devices) > 0, pollErr
 }
 
+func (s *ioService) warnInputPoll(ctx context.Context, now time.Time, err error) {
+	if err == nil {
+		return
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, child := range joined.Unwrap() {
+			s.warnInputPoll(ctx, now, child)
+		}
+		return
+	}
+	var deviceErr inputDeviceError
+	if errors.As(err, &deviceErr) {
+		key := "user-freeze-input-device-" + deviceErr.path
+		s.postUserFreezeWarnEvery(ctx, now, key, "устройство ввода "+deviceErr.path, deviceErr.err)
+		return
+	}
+	s.postUserFreezeWarnEvery(ctx, now, "user-freeze-input-read", "устройства ввода", err)
+}
+
 func readInputEvents(fd int, now time.Time, monoNS int64, last time.Time) (time.Time, error) {
 	var buf [24 * 64]byte
 	for {
 		n, err := unix.Read(fd, buf[:])
 		if n >= 24 { // event codes and values never leave this stack buffer
-			last = latestInputEvent(buf[:n], now, monoNS, last)
-			clear(buf[:n])
+			last = consumeInputEvents(buf[:n], now, monoNS, last)
 		}
 		if err == unix.EINTR {
 			continue
@@ -174,6 +211,12 @@ func readInputEvents(fd int, now time.Time, monoNS int64, last time.Time) (time.
 			return last, fmt.Errorf("read evdev event bytes: %w", err)
 		}
 	}
+}
+
+func consumeInputEvents(buf []byte, now time.Time, monoNS int64, last time.Time) time.Time {
+	last = latestInputEvent(buf, now, monoNS, last)
+	clear(buf)
+	return last
 }
 
 func latestInputEvent(buf []byte, now time.Time, monoNS int64, last time.Time) time.Time {
@@ -334,6 +377,8 @@ func followKwinJournalOnce(ctx context.Context, cursor, cursorPath string, out c
 		warn(fmt.Errorf("open journalctl output: %w", err))
 		return cursor, true, false
 	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		warn(fmt.Errorf("start journalctl: %w", err))
 		return cursor, true, false
@@ -363,13 +408,19 @@ func followKwinJournalOnce(ctx context.Context, cursor, cursorPath string, out c
 	}
 	invalidCursor := false
 	if err := cmd.Wait(); err != nil && ctx.Err() == nil {
-		warn(fmt.Errorf("wait for journalctl: %w", err))
-		invalidCursor = true
+		detail := strings.TrimSpace(stderr.String())
+		warn(fmt.Errorf("wait for journalctl: %w (stderr: %s)", err, detail))
+		invalidCursor = journalctlCursorInvalid(detail)
 	}
 	if err := scan.Err(); err != nil && ctx.Err() == nil {
 		warn(fmt.Errorf("scan journalctl output: %w", err))
 	}
 	return cursor, false, invalidCursor
+}
+
+func journalctlCursorInvalid(stderr string) bool {
+	text := strings.ToLower(stderr)
+	return strings.Contains(text, "cursor") && (strings.Contains(text, "invalid") || strings.Contains(text, "failed to seek") || strings.Contains(text, "not found") || strings.Contains(text, "no such entry"))
 }
 
 func parseKwinJournalLine(raw []byte) (userFreezeJournalLine, bool) {
@@ -563,7 +614,7 @@ func (s *ioService) runUserFreezeObservation(ctx context.Context, cfg iowatch.Co
 		s.postUserFreezeWarnEvery(ctx, time.Now(), "user-freeze-input-list", "список устройств ввода", listErr)
 	}
 	if _, pollErr := inputs.poll(time.Now(), procDevices, true); pollErr != nil {
-		s.postUserFreezeWarnEvery(ctx, time.Now(), "user-freeze-input-read", "устройства ввода", pollErr)
+		s.warnInputPoll(ctx, time.Now(), pollErr)
 	}
 	go followKwinJournal(ctx, filepath.Join(filepath.Dir(s.path), "kwin.cursor"), sources, func(err error) {
 		now := time.Now()
@@ -584,7 +635,7 @@ func (s *ioService) runUserFreezeObservation(ctx context.Context, cfg iowatch.Co
 			s.post(ctx, func() { s.refreshUserFreezeSnapshots(now) })
 			procDevices = s.refreshInputDevices(ctx, now, inputs, procDevices)
 			if _, err := inputs.poll(now, procDevices, true); err != nil {
-				s.postUserFreezeWarnEvery(ctx, now, "user-freeze-input-read", "устройства ввода", err)
+				s.warnInputPoll(ctx, now, err)
 			}
 			paths, lastScan = s.refreshSessionCgroups(ctx, now, paths, lastScan)
 			s.observeSessionPSI(ctx, cfg, now, paths, states, inputs, sources)
@@ -663,6 +714,9 @@ func (s *ioService) observeSessionCgroup(ctx context.Context, cfg iowatch.Config
 	}
 	gap := !st.totals.at.IsZero() && (readAt.Sub(st.totals.at) > 1500*time.Millisecond || ioTotal < st.totals.io || memTotal < st.totals.mem)
 	if gap {
+		// A PSI total only gives an aggregate delta. Across a long sampling gap its
+		// time distribution is unknowable, so attributing any part to the 5 s window
+		// could invent a user freeze; reset the baseline and wait for a full window.
 		st.history, st.fired, st.calibrated = nil, false, false
 	}
 	if !st.totals.at.IsZero() && !gap {
@@ -726,7 +780,6 @@ func (s *ioService) logUserFreezeCalibration(path, resource string, value int64,
 }
 
 func (s *ioService) refreshUserFreezeSnapshots(now time.Time) {
-	changed := false
 	for i := range s.cases {
 		c := &s.cases[i]
 		if c.UserFreeze == nil || c.UserFreeze.SnapshotComplete || !now.After(c.End.Add(20*time.Second)) {
@@ -734,10 +787,6 @@ func (s *ioService) refreshUserFreezeSnapshots(now time.Time) {
 		}
 		c.UserFreeze.Machine = userFreezeMachineRange(s.series, c.Start, c.End)
 		c.UserFreeze.SnapshotComplete = true
-		changed = true
-	}
-	if changed {
-		s.refreshUserFreezeOverlaps()
 	}
 }
 
@@ -804,19 +853,22 @@ func (s *ioService) acceptUserFreezeAt(source iowatch.UserFreezeSource, inputs *
 	s.a.log.Info("aguard io: фриз пользователя", "source", source.Kind, "cgroup", source.Cgroup, "input_unknown", unknown)
 }
 
-func (s *ioService) refreshUserFreezeOverlaps() {
+func (s *ioService) refreshUserFreezeOverlapsNear(machine iowatch.Case) {
+	start, end := machine.Start.Add(-20*time.Second), machine.End.Add(20*time.Second)
 	for i := range s.cases {
 		ufCase := &s.cases[i]
-		if ufCase.UserFreeze == nil {
+		if ufCase.UserFreeze == nil || ufCase.Start.After(end) || ufCase.End.Before(start) {
 			continue
 		}
-		ufCase.UserFreeze.Overlaps = nil
-		for j := range s.cases {
-			other := &s.cases[j]
-			if i == j || other.UserFreeze != nil || other.Start.After(ufCase.End.Add(20*time.Second)) || other.End.Before(ufCase.Start.Add(-20*time.Second)) {
-				continue
+		found := false
+		for _, at := range ufCase.UserFreeze.Overlaps {
+			if at.Equal(machine.Start) {
+				found = true
+				break
 			}
-			ufCase.UserFreeze.Overlaps = append(ufCase.UserFreeze.Overlaps, other.Start)
+		}
+		if !found {
+			ufCase.UserFreeze.Overlaps = append(ufCase.UserFreeze.Overlaps, machine.Start)
 		}
 	}
 }

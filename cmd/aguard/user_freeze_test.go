@@ -86,19 +86,89 @@ H: Handlers=kbd event13
 I: Bus=0019 Vendor=0000 Product=0001 Version=0000
 N: Name="ThinkPad Extra Buttons"
 H: Handlers=kbd event14
-B: KEY=ffffffffffffffff ffffffffffffffff
+B: KEY=400000000010040 40000 18040000 f000000000000000 50010000000000 0 101701b02102c04 280051195000 10e000000000000 0
 
 I: Bus=0003 Vendor=046d Product=4086 Version=0111
 N: Name="Logitech G703 LS"
 H: Handlers=sysrq kbd leds mouse1 event5
 B: KEY=3f00733fff 0 0 483ffff17aff32d bfd4444600000000 ffff0001 130ff38b17d007 ffff7bfad9415fff ffbeffdfffefffff fffffffffffffffe
 B: REL=1943
+
+I: Bus=0018 Vendor=06cb Product=cec6 Version=0100
+N: Name="SYNA801A:00 06CB:CEC6 Mouse"
+H: Handlers=mouse2 event10
+B: KEY=30000 0 0 0 0
+B: REL=3
+
+I: Bus=0003 Vendor=03f0 Product=05b7 Version=0110
+N: Name="HP, Inc HyperX Cloud III Wireless"
+H: Handlers=event6
+B: EV=9
+B: ABS=10000000000
+
+I: Bus=0003 Vendor=03f0 Product=05b7 Version=0110
+N: Name="HP, Inc HyperX Cloud III Wireless Consumer Control"
+H: Handlers=kbd event7
+B: KEY=3800000000 e000000000000 0
+
+I: Bus=0003 Vendor=03f0 Product=05b7 Version=0110
+N: Name="HP, Inc HyperX Cloud III Wireless"
+H: Handlers=kbd leds event8
+B: KEY=1 100000000000000 0 0 0
+B: MSC=10
+B: LED=80
 `)
 	got := inputEventPaths(devices)
-	want := []string{"/dev/input/event11", "/dev/input/event3", "/dev/input/event4", "/dev/input/event5"}
+	want := []string{"/dev/input/event10", "/dev/input/event11", "/dev/input/event3", "/dev/input/event4", "/dev/input/event5"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("inputEventPaths() = %v, want %v", got, want)
 	}
+}
+
+func TestConsumeInputEventsUses24ByteEventAndClearsRawBytes(t *testing.T) {
+	buf := make([]byte, 24)
+	stamp := uint64(42)
+	binary.LittleEndian.PutUint64(buf[0:8], stamp)
+	binary.LittleEndian.PutUint64(buf[8:16], 250_000)
+	for i := 16; i < len(buf); i++ {
+		buf[i] = byte(i + 1)
+	}
+	monoNS := int64(41*time.Second + 250*time.Millisecond)
+	now := time.Unix(10, 0)
+	got := consumeInputEvents(buf, now, monoNS, time.Time{})
+	if want := now.Add(time.Second); !got.Equal(want) {
+		t.Fatalf("event timestamp = %s, want %s", got, want)
+	}
+	if !bytes.Equal(buf, make([]byte, len(buf))) {
+		t.Fatalf("raw input bytes remain after parsing: %x", buf)
+	}
+}
+
+func TestInputObserverPollSetsMonotonicClockOnOpenedDevice(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "input-device")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := "/dev/input/event3"
+	devices := []byte("I: Bus=0011\nN: Name=\"AT Translated Set 2 keyboard\"\nH: Handlers=kbd event3\nB: KEY=402000007 ff803078f800d001 feffffdfffcfffff fffffffffffffffe\n")
+	opened, configured := false, false
+	o := newInputObserver()
+	readable, err := o.pollWith(time.Now(), devices, true,
+		func(gotPath string, flags int, mode uint32) (int, error) {
+			opened = gotPath == path
+			return unix.Open(file.Name(), flags, mode)
+		},
+		func(fd int, request uint, clock int) error {
+			configured = fd >= 0 && request == 0x400445a0 && clock == unix.CLOCK_MONOTONIC
+			return nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !opened || !configured || !readable || len(o.devices) != 1 {
+		t.Fatalf("poll did not open and configure device: opened=%t configured=%t readable=%t devices=%v", opened, configured, readable, o.devices)
+	}
+	o.close()
 }
 
 func TestUserFreezeLeavesDefaultDetailIntervalUntouched(t *testing.T) {
@@ -242,12 +312,44 @@ func TestUserFreezePSIWindowDropsPressureOutsideFiveSeconds(t *testing.T) {
 	}
 }
 
+func TestUserFreezePSIWindowWeightsPartialPointOverlap(t *testing.T) {
+	base := time.Now()
+	history := []psiPoint{{from: base, to: base.Add(2 * time.Second), io: 2_000_000}}
+	_, value, ready, candidate := userFreezePSIWindow(history, base.Add(6*time.Second), 1_500_000)
+	if !ready || candidate || value != 1_000_000 {
+		t.Fatalf("partially overlapping PSI point counted as %d, ready=%t candidate=%t; want 1000000 us", value, ready, candidate)
+	}
+}
+
 func TestUserFreezePSIWindowRequiresFiveSecondsOfObservedHistory(t *testing.T) {
 	now := time.Now()
 	history := []psiPoint{{from: now.Add(-time.Second), to: now, io: 3_000_000}}
 	_, _, ready, candidate := userFreezePSIWindow(history, now, 2_000_000)
 	if ready || candidate {
 		t.Fatalf("one second of pressure was treated as a complete five-second window: ready=%t candidate=%t", ready, candidate)
+	}
+}
+
+func TestUserFreezePSIWindowDoesNotTreatShortHistoryAsReady(t *testing.T) {
+	now := time.Now()
+	history := []psiPoint{{from: now.Add(-4 * time.Second), to: now, io: 3_000_000}}
+	_, value, ready, candidate := userFreezePSIWindow(history, now, 2_000_000)
+	if ready || candidate || value != 0 {
+		t.Fatalf("short PSI history produced a partial-window result: value=%d ready=%t candidate=%t", value, ready, candidate)
+	}
+}
+
+func TestUserFreezeSnapshotWaitsUntilEpisodeEndPlusTwentySeconds(t *testing.T) {
+	base := time.Now().Truncate(time.Second)
+	s := &ioService{series: iowatch.NewSeries(time.Second)}
+	s.cases = []iowatch.Case{{Start: base, End: base.Add(40 * time.Second), UserFreeze: &iowatch.UserFreeze{}}}
+	s.refreshUserFreezeSnapshots(base.Add(25 * time.Second))
+	if s.cases[0].UserFreeze.SnapshotComplete {
+		t.Fatal("snapshot completed before the end of a long episode plus 20 seconds")
+	}
+	s.refreshUserFreezeSnapshots(base.Add(61 * time.Second))
+	if !s.cases[0].UserFreeze.SnapshotComplete {
+		t.Fatal("snapshot did not complete after the end of the episode plus 20 seconds")
 	}
 }
 
@@ -409,6 +511,32 @@ func TestCloneCasesDetachesUserFreezeEvidenceForAsyncReaders(t *testing.T) {
 	}
 }
 
+func TestSaveStopWaitsForPeriodicSaveLock(t *testing.T) {
+	dir := t.TempDir()
+	s := &ioService{
+		path: filepath.Join(dir, "cases.jsonl"), coverPath: filepath.Join(dir, "coverage.json"),
+		profilesPath: filepath.Join(dir, "profiles.jsonl"), seriesPath: filepath.Join(dir, "series.jsonl"),
+		series: iowatch.NewSeries(time.Minute), cover: iowatch.NewCoverer(iowatch.CoverRecord{}, time.Now()),
+	}
+	s.saveMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		s.saveStop(time.Now())
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("stop save bypassed the periodic save lock")
+	case <-time.After(20 * time.Millisecond):
+	}
+	s.saveMu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stop save did not finish after the lock was released")
+	}
+}
+
 func TestUserFreezeInputFreshnessAndUnknownPolicy(t *testing.T) {
 	old := int64(60_001)
 	fresh := int64(60_000)
@@ -513,6 +641,22 @@ func TestKwinCursorReadTrimsPersistedCursor(t *testing.T) {
 	}
 }
 
+func TestJournalctlCursorErrorClassifier(t *testing.T) {
+	for _, stderr := range []string{
+		"Failed to seek to cursor: Invalid argument",
+		"Cannot find cursor: no such entry",
+	} {
+		if !journalctlCursorInvalid(stderr) {
+			t.Errorf("did not classify cursor failure %q", stderr)
+		}
+	}
+	for _, stderr := range []string{"Failed to get journal: Permission denied", "journal file corrupted"} {
+		if journalctlCursorInvalid(stderr) {
+			t.Errorf("classified non-cursor error %q as invalid cursor", stderr)
+		}
+	}
+}
+
 func TestKwinJournalSeedsAtEndAndResumesFromSavedCursor(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "bin")
@@ -593,6 +737,9 @@ func BenchmarkInputObserver(b *testing.B) {
 	if !readable {
 		b.Skip("no readable keyboard or pointer devices")
 	}
+	for path := range o.devices {
+		b.Logf("opened readable evdev device: %s", path)
+	}
 	defer o.close()
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -600,6 +747,25 @@ func BenchmarkInputObserver(b *testing.B) {
 		if _, err := o.poll(time.Now(), nil, false); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func BenchmarkUserFreezeOverlapRefresh14d(b *testing.B) {
+	base := time.Now().Add(-14 * 24 * time.Hour).Truncate(time.Second)
+	s := &ioService{}
+	for i := range 26_082 { // 1,863 closed machine cases/day × 14 days.
+		at := base.Add(time.Duration(i) * (14 * 24 * time.Hour / 26_082))
+		s.cases = append(s.cases, iowatch.Case{Start: at, End: at.Add(time.Second)})
+	}
+	for i := range 28_000 { // 2,000 user freezes/day × 14 days.
+		at := base.Add(time.Duration(i) * (14 * 24 * time.Hour / 28_000))
+		s.cases = append(s.cases, iowatch.Case{Start: at, End: at, UserFreeze: &iowatch.UserFreeze{}})
+	}
+	closed := iowatch.Case{Start: time.Now(), End: time.Now().Add(time.Second)}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		s.refreshUserFreezeOverlapsNear(closed)
 	}
 }
 

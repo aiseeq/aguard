@@ -506,6 +506,8 @@ func (s *ioService) offPass(now time.Time) {
 
 // saveStop — копии сводок, профилей, ряда и учёта покрытия при остановке, в горутине цикла.
 func (s *ioService) saveStop(now time.Time) {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
 	if err := iowatch.SaveCases(s.path, s.kept(now)); err != nil {
 		s.a.warn("io", "сводки случаев при остановке", "err", err)
 	}
@@ -1051,7 +1053,7 @@ func (s *ioService) closed(c iowatch.Case) {
 	}
 	s.cases = append(s.cases, c)
 	if c.UserFreeze == nil {
-		s.refreshUserFreezeOverlaps()
+		s.refreshUserFreezeOverlapsNear(c)
 	}
 	if c.Dur() < s.cfg.CaseMin.D() {
 		return
