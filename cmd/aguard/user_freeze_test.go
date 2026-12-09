@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -169,6 +170,28 @@ func TestInputObserverPollSetsMonotonicClockOnOpenedDevice(t *testing.T) {
 		t.Fatalf("poll did not open and configure device: opened=%t configured=%t readable=%t devices=%v", opened, configured, readable, o.devices)
 	}
 	o.close()
+}
+
+func TestInputObserverPollUsesWorkingClockIoctlOnHostDevices(t *testing.T) {
+	procDevices, err := os.ReadFile("/proc/bus/input/devices")
+	if err != nil {
+		t.Skipf("input device snapshot unavailable: %v", err)
+	}
+	if len(inputEventPaths(procDevices)) == 0 {
+		t.Skip("host has no keyboard or pointer devices")
+	}
+	o := newInputObserver()
+	readable, pollErr := o.poll(time.Now(), procDevices, true)
+	defer o.close()
+	if len(o.devices) > 0 && !readable {
+		t.Fatalf("poll opened devices but reported none readable: %v", pollErr)
+	}
+	if strings.Contains(fmt.Sprint(pollErr), "set EVIOCSCLOCKID(CLOCK_MONOTONIC)") {
+		t.Fatalf("production poll could not set monotonic evdev clock: %v", pollErr)
+	}
+	if !readable {
+		t.Skipf("host input devices are not readable by this test user: %v", pollErr)
+	}
 }
 
 func TestUserFreezeLeavesDefaultDetailIntervalUntouched(t *testing.T) {
@@ -460,6 +483,26 @@ func TestUserFreezeOverlapsRecomputedWhenMachineCaseCloses(t *testing.T) {
 	}
 }
 
+func TestUserFreezeOverlapLinksOnlyMachineCasesAndRefreshesOnEarlierStart(t *testing.T) {
+	base := time.Now().Truncate(time.Second)
+	inputs := newInputObserver()
+	inputs.devices["readable"] = -1
+	inputs.last = base.Add(-5 * time.Second)
+	s := &ioService{cfg: iowatch.Default(), bootID: "boot", series: iowatch.NewSeries(time.Minute), a: &app{log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}}
+	oldMachine := iowatch.Case{Start: base.Add(-30 * time.Second), End: base.Add(-29 * time.Second), DurMS: 100}
+	priorFreeze := iowatch.Case{Start: base.Add(15 * time.Second), End: base.Add(15 * time.Second), UserFreeze: &iowatch.UserFreeze{}}
+	s.cases = []iowatch.Case{oldMachine, priorFreeze}
+	s.acceptUserFreezeAt(iowatch.UserFreezeSource{Kind: "kwin", At: base}, inputs, base)
+	if got := s.cases[2].UserFreeze.Overlaps; len(got) != 0 {
+		t.Fatalf("new user freeze linked another user freeze: %v", got)
+	}
+	s.acceptUserFreezeAt(iowatch.UserFreezeSource{Kind: "kwin", At: base.Add(-10 * time.Second)}, inputs, base)
+	got := s.cases[2].UserFreeze.Overlaps
+	if len(got) != 1 || !got[0].Equal(oldMachine.Start) {
+		t.Fatalf("earlier episode start did not add newly overlapping machine case: %v", got)
+	}
+}
+
 func TestUserFreezeCreationLinksOpenMachineCase(t *testing.T) {
 	base := time.Now().Truncate(time.Second)
 	inputs := newInputObserver()
@@ -541,11 +584,15 @@ func TestUserFreezeInputFreshnessAndUnknownPolicy(t *testing.T) {
 	old := int64(60_001)
 	fresh := int64(60_000)
 	after := int64(-1)
+	tooFarAfter := -userInputFuture.Milliseconds() - 1
 	if userFreezeInputAccept(&old, false) {
 		t.Fatal("accepted input older than 60 seconds")
 	}
 	if !userFreezeInputAccept(&after, false) {
 		t.Fatal("rejected input timestamp after the event")
+	}
+	if userFreezeInputAccept(&tooFarAfter, false) {
+		t.Fatalf("accepted input %d ms after the event, beyond %s allowance", -tooFarAfter, userInputFuture)
 	}
 	if !userFreezeInputAccept(&fresh, false) {
 		t.Fatal("rejected input at 60 seconds")
@@ -654,6 +701,41 @@ func TestJournalctlCursorErrorClassifier(t *testing.T) {
 		if journalctlCursorInvalid(stderr) {
 			t.Errorf("classified non-cursor error %q as invalid cursor", stderr)
 		}
+	}
+}
+
+func TestFollowKwinJournalOnceClassifiesCursorFailure(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nprintf '%s\\n' 'Failed to seek to cursor: Invalid argument' >&2\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(bin, "journalctl"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	warnings := 0
+	cursor, stopped, invalid := followKwinJournalOnce(t.Context(), "bad-cursor", filepath.Join(dir, "cursor"), make(chan iowatch.UserFreezeSource, 1), func(error) { warnings++ })
+	if cursor != "bad-cursor" || stopped || !invalid || warnings != 1 {
+		t.Fatalf("cursor error classification: cursor=%q stopped=%t invalid=%t warnings=%d", cursor, stopped, invalid, warnings)
+	}
+}
+
+func TestInputDeviceWarningUsesPerDeviceThrottleKey(t *testing.T) {
+	ctx := t.Context()
+	extra := make(chan func(), 1)
+	s := &ioService{a: &app{log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}, extra: extra}
+	now := time.Now()
+	s.warnInputPoll(ctx, now, inputDeviceError{path: "/dev/input/event5", err: unix.EACCES})
+	select {
+	case action := <-extra:
+		action()
+	default:
+		t.Fatal("device warning was not posted to the io loop")
+	}
+	if _, ok := s.warnings.at["user-freeze-input-device-/dev/input/event5"]; !ok {
+		t.Fatalf("warning limiter has no per-device key: %v", s.warnings.at)
 	}
 }
 

@@ -215,24 +215,24 @@ func Cover(rec CoverRecord, source string, since, until, keepFrom time.Time) Cov
 	c := Coverage{Source: source, Since: since, Until: until, WindowMS: until.Sub(since).Milliseconds(), Modes: []string{}, Gaps: []Gap{}}
 	cur := since
 	if keepFrom.After(cur) {
-		end := minTime(keepFrom, until)
+		end := MinTime(keepFrom, until)
 		c.gap(cur, end, GapBeforeKeep)
 		cur = end
 	}
 	if rec.Start.IsZero() || rec.Start.After(cur) {
 		end := until
 		if !rec.Start.IsZero() {
-			end = minTime(rec.Start, until)
+			end = MinTime(rec.Start, until)
 		}
 		c.gap(cur, end, GapNoRecord)
-		cur = maxTime(cur, end)
+		cur = MaxTime(cur, end)
 	}
 	if !cur.Before(until) {
 		return c
 	}
 	var measured, off []interval
 	for _, s := range rec.Spans {
-		from, to := maxTime(s.From, cur), minTime(s.To, until)
+		from, to := MaxTime(s.From, cur), MinTime(s.To, until)
 		if !to.After(from) {
 			continue
 		}
@@ -262,9 +262,9 @@ func (c *Coverage) uncovered(from, to time.Time, off []interval) {
 		if !o.to.After(from) || !o.from.Before(to) {
 			continue
 		}
-		start := maxTime(o.from, from)
+		start := MaxTime(o.from, from)
 		c.gap(from, start, GapNotRunning)
-		end := minTime(o.to, to)
+		end := MinTime(o.to, to)
 		c.gap(start, end, GapModeOff)
 		from = end
 	}
@@ -286,7 +286,7 @@ func union(list []interval) []interval {
 	var out []interval
 	for _, iv := range list {
 		if n := len(out); n > 0 && !iv.from.After(out[n-1].to) {
-			out[n-1].to = maxTime(out[n-1].to, iv.to)
+			out[n-1].to = MaxTime(out[n-1].to, iv.to)
 			continue
 		}
 		out = append(out, iv)
@@ -294,14 +294,16 @@ func union(list []interval) []interval {
 	return out
 }
 
-func minTime(a, b time.Time) time.Time {
+// MinTime returns the earlier of a and b.
+func MinTime(a, b time.Time) time.Time {
 	if a.Before(b) {
 		return a
 	}
 	return b
 }
 
-func maxTime(a, b time.Time) time.Time {
+// MaxTime returns the later of a and b.
+func MaxTime(a, b time.Time) time.Time {
 	if a.After(b) {
 		return a
 	}

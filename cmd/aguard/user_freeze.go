@@ -22,9 +22,11 @@ import (
 )
 
 const (
-	userFreezeWindow    = 5 * time.Second
-	userFreezeMerge     = 10 * time.Second
-	userInputFresh      = 60 * time.Second
+	userFreezeWindow = 5 * time.Second
+	userFreezeMerge  = 10 * time.Second
+	userInputFresh   = 60 * time.Second
+	// Journal delivery can trail a hang record briefly; this bound rejects much later input from replayed rows.
+	userInputFuture     = 5 * time.Second
 	userInputRescan     = time.Minute
 	userFreezeDefaultMS = int64(2000)
 )
@@ -506,7 +508,7 @@ func userFreezePSIWindow(history []psiPoint, now time.Time, thresholdUS int64) (
 		if span <= 0 {
 			continue
 		}
-		from, to := maxTime(point.from, cutoff), minTime(point.to, now)
+		from, to := iowatch.MaxTime(point.from, cutoff), iowatch.MinTime(point.to, now)
 		overlap := to.Sub(from)
 		if overlap <= 0 {
 			continue
@@ -519,20 +521,6 @@ func userFreezePSIWindow(history []psiPoint, now time.Time, thresholdUS int64) (
 		resource, fullUS = "memory", memUS
 	}
 	return resource, fullUS, true, fullUS >= thresholdUS
-}
-
-func maxTime(a, b time.Time) time.Time {
-	if a.After(b) {
-		return a
-	}
-	return b
-}
-
-func minTime(a, b time.Time) time.Time {
-	if a.Before(b) {
-		return a
-	}
-	return b
 }
 
 func readFullPSI(path string) (int64, error) {
@@ -577,7 +565,7 @@ func parseUserPressure(b []byte) (int64, int64, error) {
 }
 
 func userFreezeInputAccept(age *int64, unknown bool) bool {
-	return unknown || age != nil && *age <= userInputFresh.Milliseconds()
+	return unknown || age != nil && *age <= userInputFresh.Milliseconds() && *age >= -userInputFuture.Milliseconds()
 }
 
 func allSessionCgroups(root string) ([]string, error) {
@@ -835,6 +823,7 @@ func (s *ioService) acceptUserFreezeAt(source iowatch.UserFreezeSource, inputs *
 		} else if !c.UserFreeze.InputUnknown {
 			c.UserFreeze.InputAgeMS = age
 		}
+		s.refreshUserFreezeOverlapsFor(c)
 		return
 	}
 	uf := &iowatch.UserFreeze{Sources: []iowatch.UserFreezeSource{source}, InputUnknown: unknown}
@@ -843,13 +832,8 @@ func (s *ioService) acceptUserFreezeAt(source iowatch.UserFreezeSource, inputs *
 	}
 	start := source.At
 	uf.Machine = userFreezeMachineWindow(s.series, start)
-	for i := range s.cases {
-		prev := &s.cases[i]
-		if prev.Start.Before(start.Add(20*time.Second)) && prev.End.After(start.Add(-20*time.Second)) {
-			uf.Overlaps = append(uf.Overlaps, prev.Start)
-		}
-	}
 	s.cases = append(s.cases, iowatch.Case{Start: start, End: start, DurMS: 0, UserFreeze: uf, BootID: s.bootID})
+	s.refreshUserFreezeOverlapsFor(&s.cases[len(s.cases)-1])
 	s.a.log.Info("aguard io: фриз пользователя", "source", source.Kind, "cgroup", source.Cgroup, "input_unknown", unknown)
 }
 
@@ -860,15 +844,21 @@ func (s *ioService) refreshUserFreezeOverlapsNear(machine iowatch.Case) {
 		if ufCase.UserFreeze == nil || ufCase.Start.After(end) || ufCase.End.Before(start) {
 			continue
 		}
-		found := false
-		for _, at := range ufCase.UserFreeze.Overlaps {
-			if at.Equal(machine.Start) {
-				found = true
-				break
-			}
+		s.refreshUserFreezeOverlapsFor(ufCase)
+	}
+}
+
+func (s *ioService) refreshUserFreezeOverlapsFor(ufCase *iowatch.Case) {
+	if ufCase.UserFreeze == nil {
+		return
+	}
+	ufCase.UserFreeze.Overlaps = nil
+	start, end := ufCase.Start.Add(-20*time.Second), ufCase.End.Add(20*time.Second)
+	for i := range s.cases {
+		machine := &s.cases[i]
+		if machine.UserFreeze != nil || !machine.Start.Before(end) || !machine.End.After(start) {
+			continue
 		}
-		if !found {
-			ufCase.UserFreeze.Overlaps = append(ufCase.UserFreeze.Overlaps, machine.Start)
-		}
+		ufCase.UserFreeze.Overlaps = append(ufCase.UserFreeze.Overlaps, machine.Start)
 	}
 }
