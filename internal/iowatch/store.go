@@ -278,7 +278,7 @@ func countJSONLines(f *os.File) (int, error) {
 	}
 }
 
-// MergeCases — случаи обоих списков по времени начала, без повторов (одно начало — один случай),
+// MergeCases — случаи обоих списков по времени начала, без повторов одного вида,
 // не старше since.
 func MergeCases(a, b []Case, since time.Time) []Case {
 	out := make([]Case, 0, len(a)+len(b))
@@ -286,7 +286,8 @@ func MergeCases(a, b []Case, since time.Time) []Case {
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Start.Before(out[j].Start) })
 	n := 0
 	for i := range out {
-		if out[i].Start.Before(since) || n > 0 && out[i].Start.Equal(out[n-1].Start) {
+		sameKind := n > 0 && (out[i].UserFreeze == nil) == (out[n-1].UserFreeze == nil)
+		if out[i].Start.Before(since) || n > 0 && out[i].Start.Equal(out[n-1].Start) && sameKind {
 			continue
 		}
 		out[n] = out[i]
@@ -305,6 +306,8 @@ type Summary struct {
 	Since              time.Time           `json:"since"`
 	Until              time.Time           `json:"until"`
 	Total              int                 `json:"total"`
+	UserFreezeTotal    int                 `json:"user_freeze_total"`
+	UserFreezeUnknown  int                 `json:"user_freeze_input_unknown"`
 	DeviceStalls       int                 `json:"device_stalls"`
 	IdleMS             int64               `json:"idle_ms"`
 	Buckets            []Bucket            `json:"buckets"`
@@ -450,6 +453,9 @@ func Summarize(cases []Case, since, until time.Time, min time.Duration) Summary 
 		if !InWindow(c.Start, since, until) {
 			continue
 		}
+		if appendUserFreezeSummary(&s, c) {
+			continue
+		}
 		if s.notFreeze(c, quiet, capped, waiting) {
 			continue
 		}
@@ -515,6 +521,18 @@ func Summarize(cases []Case, since, until time.Time, min time.Duration) Summary 
 	sort.SliceStable(s.Cases, func(i, j int) bool { return s.Cases[i].DurMS > s.Cases[j].DurMS })
 	s.Culprits = acc.result()
 	return s
+}
+
+func appendUserFreezeSummary(s *Summary, c *Case) bool {
+	if c.UserFreeze == nil {
+		return false
+	}
+	s.UserFreezeTotal++
+	if c.UserFreeze.InputUnknown {
+		s.UserFreezeUnknown++
+	}
+	s.Cases = append(s.Cases, *c)
+	return true
 }
 
 // InWindow reports whether an event at at belongs to the half-open report window [since, until).

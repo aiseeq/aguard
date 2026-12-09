@@ -1656,6 +1656,14 @@ func TestCasesSaveLoadMergeAndBrokenFile(t *testing.T) {
 	}
 }
 
+func TestMergeCasesKeepsUserFreezeAlongsideMachineCaseAtSameTime(t *testing.T) {
+	at := time.Date(2026, 12, 9, 1, 0, 0, 0, time.Local)
+	merged := MergeCases([]Case{{Start: at, DurMS: 1000}}, []Case{{Start: at, UserFreeze: &UserFreeze{InputUnknown: true}}}, at.Add(-time.Minute))
+	if len(merged) != 2 || merged[0].UserFreeze != nil || merged[1].UserFreeze == nil {
+		t.Fatalf("same-time machine and user cases collapsed: %+v", merged)
+	}
+}
+
 func TestSummarizeBucketsHoursMainAndCulprits(t *testing.T) {
 	base := time.Date(2026, 10, 29, 3, 10, 0, 0, time.Local)
 	long := func(at time.Time, ms int64, main, proc string) Case {

@@ -635,6 +635,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 			"cmd/aguard/ceiling.go:setCeiling", "cmd/aguard/io.go:ioSignal",
 			"cmd/aguard/night_fallback.go:start", "cmd/aguard/night_fallback.go:status", "cmd/aguard/night_fallback.go:tail", "cmd/aguard/night_fallback.go:clean",
 			"cmd/aguard/io_bench.go:startBenchChild", "cmd/aguard/io_bench.go:Stop",
+			"cmd/aguard/user_freeze.go:seedJournalCursor", "cmd/aguard/user_freeze.go:followKwinJournal", "cmd/aguard/user_freeze.go:followKwinJournalOnce",
 			"cmd/aguard/forkguard.go:resolveForkguardSSHHost", "cmd/aguard/forkguard.go:forkguardAppendPending",
 			"cmd/aguard/forkguard.go:forkguardPCWorkerDescription",
 			"cmd/aguard/journal_lag.go:readJournalLag", "cmd/aguard/journal_lag.go:readJournalLagWithWarning", "cmd/aguard/journal_lag.go:readJournalLagRange", "cmd/aguard/journal_lag.go:journalLagLoop", "cmd/aguard/journal_lag.go:consumeJournalLagChild", "cmd/aguard/journal_lag.go:stopJournalChild", "cmd/aguard/journal_lag.go:stopJournalChildByDefault", "cmd/aguard/journal_lag.go:stopJournalProcess",

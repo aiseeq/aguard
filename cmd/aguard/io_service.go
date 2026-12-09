@@ -9,6 +9,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/activity"
@@ -329,6 +330,8 @@ type ioService struct {
 	ended     []iowatch.Profile // профили кончившихся cgroup в сроке profiles_keep
 	rec       *iowatch.Recorder
 	extra     chan func()
+	saveMu    sync.Mutex
+	saveSeq   atomic.Uint64
 	restart   context.CancelFunc
 	restarted bool
 	gen       int // номер цикла замера: итог фоновой работы прошлого цикла не применяется
@@ -632,7 +635,13 @@ func (s *ioService) keptProfiles(now time.Time) []iowatch.Profile {
 func (s *ioService) save() {
 	now := time.Now()
 	cases, profiles, cover := slices.Clone(s.kept(now)), slices.Clone(s.keptProfiles(now)), s.keptCover(now)
+	seq := s.saveSeq.Add(1)
 	go func() {
+		s.saveMu.Lock()
+		defer s.saveMu.Unlock()
+		if seq != s.saveSeq.Load() {
+			return
+		}
 		s.postWarn(s.ctx, time.Now(), "save", "сводки случаев", iowatch.SaveCases(s.path, cases))
 		s.postWarn(s.ctx, time.Now(), "save-coverage", "учёт покрытия", iowatch.SaveCoverage(s.coverPath, cover))
 		s.postWarn(s.ctx, time.Now(), "save-profiles", "профили cgroup", iowatch.SaveProfiles(s.profilesPath, profiles))
@@ -681,6 +690,7 @@ func (s *ioService) run(cfg iowatch.Config) (err error) {
 	s.resizeSeries(cfg)
 	s.rec.Attach(s.series, s.profiles, s.live)
 	go s.housekeep(ctx, s.gen, cfg.Keep.D())
+	go s.runUserFreezeObservation(ctx, cfg)
 	err = runIOSampling(ctx, cfg, iowatch.SystemRoots(), s, s.extra)
 	if s.restarted {
 		return errIORestart

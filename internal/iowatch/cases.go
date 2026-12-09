@@ -12,36 +12,37 @@ import (
 // Case — сводка случая фриза: подряд шаги с простоем (Stalled), спокойные промежутки до gap случай
 // не делят. Хранится только сводка: машина за случай и виновники; сырые шаги остаются в буфере.
 type Case struct {
-	DeviceStall        bool      `json:"device_stall,omitempty"`          // признак по посекундному ряду устройства
-	DeviceStallAwaitMS int64     `json:"device_stall_await_ms,omitempty"` // пик среднего ожидания записи за секунду случая
-	BootID             string    `json:"boot_id,omitempty"`
-	Start              time.Time `json:"start"`  // начало первого шага с простоем
-	End                time.Time `json:"end"`    // конец последнего шага с простоем
-	DurMS              int64     `json:"dur_ms"` // End − Start, по стене
-	IdleMS             int64     `json:"idle_ms"`
-	PeakMS             int64     `json:"peak_ms"` // наибольший простой шага
-	BtrfsCommitMaxMS   int64     `json:"btrfs_commit_max_ms,omitempty"`
-	VRateMin           *float64  `json:"vrate_min,omitempty"`
-	VRateBeforeCase    *float64  `json:"vrate_before_case,omitempty"`
-	IOFullMS           int64     `json:"io_full_ms,omitempty"`
-	IOSomeMS           int64     `json:"io_some_ms,omitempty"`
-	MemFullMS          int64     `json:"mem_full_ms,omitempty"`
-	MemSomeMS          int64     `json:"mem_some_ms,omitempty"`
-	SwapIn             int64     `json:"swapin,omitempty"` // страниц
-	SwapOut            int64     `json:"swapout,omitempty"`
-	Majflt             int64     `json:"majflt,omitempty"`
-	ReadB              int64     `json:"rd_b,omitempty"`
-	WriteB             int64     `json:"wr_b,omitempty"`
-	BusyMS             int64     `json:"busy_ms,omitempty"`    // занятость устройства (io_ticks)
-	RAwaitMS           int64     `json:"r_await_ms,omitempty"` // среднее ожидание операции чтения
-	WAwaitMS           int64     `json:"w_await_ms,omitempty"`
-	InFlight           int64     `json:"inflight,omitempty"` // наибольшая очередь устройства
-	Flushes            int64     `json:"flushes,omitempty"`
-	FlushMS            int64     `json:"flush_ms,omitempty"`
-	DiscardOps         int64     `json:"discard_ops,omitempty"`
-	DiscardMS          int64     `json:"discard_ms,omitempty"` // сумма задержек discard-запросов, не время занятости устройства
-	Dirty              int64     `json:"dirty,omitempty"`      // наибольшие Dirty и Writeback за окно виновников, байт
-	Writeback          int64     `json:"writeback,omitempty"`
+	UserFreeze         *UserFreeze `json:"user_freeze,omitempty"`
+	DeviceStall        bool        `json:"device_stall,omitempty"`          // признак по посекундному ряду устройства
+	DeviceStallAwaitMS int64       `json:"device_stall_await_ms,omitempty"` // пик среднего ожидания записи за секунду случая
+	BootID             string      `json:"boot_id,omitempty"`
+	Start              time.Time   `json:"start"`  // начало первого шага с простоем
+	End                time.Time   `json:"end"`    // конец последнего шага с простоем
+	DurMS              int64       `json:"dur_ms"` // End − Start, по стене
+	IdleMS             int64       `json:"idle_ms"`
+	PeakMS             int64       `json:"peak_ms"` // наибольший простой шага
+	BtrfsCommitMaxMS   int64       `json:"btrfs_commit_max_ms,omitempty"`
+	VRateMin           *float64    `json:"vrate_min,omitempty"`
+	VRateBeforeCase    *float64    `json:"vrate_before_case,omitempty"`
+	IOFullMS           int64       `json:"io_full_ms,omitempty"`
+	IOSomeMS           int64       `json:"io_some_ms,omitempty"`
+	MemFullMS          int64       `json:"mem_full_ms,omitempty"`
+	MemSomeMS          int64       `json:"mem_some_ms,omitempty"`
+	SwapIn             int64       `json:"swapin,omitempty"` // страниц
+	SwapOut            int64       `json:"swapout,omitempty"`
+	Majflt             int64       `json:"majflt,omitempty"`
+	ReadB              int64       `json:"rd_b,omitempty"`
+	WriteB             int64       `json:"wr_b,omitempty"`
+	BusyMS             int64       `json:"busy_ms,omitempty"`    // занятость устройства (io_ticks)
+	RAwaitMS           int64       `json:"r_await_ms,omitempty"` // среднее ожидание операции чтения
+	WAwaitMS           int64       `json:"w_await_ms,omitempty"`
+	InFlight           int64       `json:"inflight,omitempty"` // наибольшая очередь устройства
+	Flushes            int64       `json:"flushes,omitempty"`
+	FlushMS            int64       `json:"flush_ms,omitempty"`
+	DiscardOps         int64       `json:"discard_ops,omitempty"`
+	DiscardMS          int64       `json:"discard_ms,omitempty"` // сумма задержек discard-запросов, не время занятости устройства
+	Dirty              int64       `json:"dirty,omitempty"`      // наибольшие Dirty и Writeback за окно виновников, байт
+	Writeback          int64       `json:"writeback,omitempty"`
 	// Quiet — обмен с диском за случай меньше quiet_bytes и memory full меньше половины случая: простой без трафика
 	// (одна задача ждёт датчик, как thinkfan) — PSI считает его 100 % full, а машина не стоит. В письма не идёт.
 	// Простой памяти без обмена (reclaim, сжатие) — не тихий: у 219 тихих случаев от 1 с по cases.jsonl на 10.11
@@ -62,6 +63,25 @@ type Case struct {
 	// OwnerOffline — хозяин случая был не в сети, когда маршрут решал (ioroute): засев после перезапуска повторяет
 	// тогдашнее решение, а не по сессиям в сети сейчас.
 	OwnerOffline bool `json:"owner_offline,omitempty"`
+}
+
+// UserFreeze is an observed user-visible freeze. It is deliberately independent of
+// the machine-wide PSI case counters and carries only the evidence needed by reports.
+type UserFreeze struct {
+	Sources          []UserFreezeSource `json:"sources"`
+	InputAgeMS       *int64             `json:"input_age_ms,omitempty"`
+	InputUnknown     bool               `json:"input_unknown,omitempty"`
+	Machine          []MachineSecond    `json:"machine,omitempty"`
+	Overlaps         []time.Time        `json:"overlaps,omitempty"`
+	SnapshotComplete bool               `json:"snapshot_complete,omitempty"`
+}
+
+type UserFreezeSource struct {
+	Kind     string    `json:"kind"` // kwin or psi
+	At       time.Time `json:"at"`
+	Cgroup   string    `json:"cgroup,omitempty"`
+	Resource string    `json:"resource,omitempty"`
+	FullMS   int64     `json:"full_ms,omitempty"`
 }
 
 // graftParentChain returns the live chain captured when a graft scope first appeared in a detail pass.
@@ -1009,5 +1029,8 @@ func (r *Recorder) Dump(dir string, at time.Time) *Snapshot {
 
 // quietCase — простой без обмена с диском и не простой памяти (Case.Quiet).
 func quietCase(c *Case, quietBytes int64) bool {
+	if quietBytes == 0 || c.DurMS <= 0 {
+		return false
+	}
 	return c.ReadB+c.WriteB < quietBytes && 2*c.MemFullMS < c.DurMS
 }

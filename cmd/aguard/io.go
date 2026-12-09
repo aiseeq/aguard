@@ -41,6 +41,7 @@ func (a *app) ioCmd(ctx context.Context, args []string) error {
 		since := fl.String("since", "24h", "с какого времени: 30m, 2h, 3d, ЧЧ:ММ, RFC3339")
 		until := fl.String("until", "", "до какого времени, в тех же формах; пусто — сейчас")
 		who := fl.String("who", "", "только случаи, где подстрока есть в главной cgroup, в имени процесса топов (запись, чтение, своп) или его cmdline")
+		kind := fl.String("kind", "", "вид: user — фриз пользователя; machine — прежние случаи; пусто — оба")
 		minDur := fl.Duration("min", 0, "случаи от такой длительности — списком и в виновниках (0 — case_min из конфига)")
 		asJSON := fl.Bool("json", false, "итог JSON")
 		file := fl.String("file", cases, "файл сводок; не файл службы — читается как есть, без запроса службе")
@@ -49,7 +50,10 @@ func (a *app) ioCmd(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		return a.ioReport(ctx, *file, *file == cases, from, to, *minDur, *who, *asJSON)
+		if *kind != "" && *kind != "user" && *kind != "machine" {
+			return fmt.Errorf("aguard io report: неизвестный вид %q (user, machine)", *kind)
+		}
+		return a.ioReportKind(ctx, *file, *file == cases, from, to, *minDur, *who, *kind, *asJSON)
 	case "journal-lag":
 		return a.ioJournalLag(ctx, rest)
 	case "route":

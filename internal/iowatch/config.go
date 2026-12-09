@@ -56,6 +56,7 @@ type Config struct {
 	EvictorAnonMin      int64           `toml:"evictor_anon_min"` // минимум прироста anon кандидата для зачёта
 	BtrfsSysfsRoot      string          `toml:"-"`
 	BtrfsCommitReportMS int64           `toml:"btrfs_commit_report_ms"`
+	UserFreezeThreshold policy.Duration `toml:"user_freeze_threshold"` // PSI full в одной сессионной cgroup за окно 5 с
 	// Socket — сокет моментального состояния диска (запросы now, series, profiles, cases); смена — с перезапуском
 	// службы. По умолчанию $XDG_RUNTIME_DIR/io-state.sock (DefaultSocket).
 	Socket   string `toml:"socket"`
@@ -99,6 +100,7 @@ func Default() Config {
 		EvictorSwapMin:      1 << 20,
 		EvictorAnonMin:      1 << 20,
 		BtrfsCommitReportMS: 2000,
+		UserFreezeThreshold: policy.Duration(2 * time.Second),
 	}
 }
 

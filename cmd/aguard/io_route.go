@@ -700,7 +700,7 @@ func ioTicketRecipient(c ioroute.Case) string {
 
 // alertable — случай идёт в маршрут: от alert_min, не тихий и не под потолком.
 func alertable(c *iowatch.Case, cfg iowatch.Config) bool {
-	return c.Dur() >= cfg.AlertMin.D() && !c.Quiet && !c.Capped && !c.Waiting
+	return c.UserFreeze == nil && c.Dur() >= cfg.AlertMin.D() && !c.Quiet && !c.Capped && !c.Waiting
 }
 
 // setRoute — пороги маршрута и поиск хозяев по конфигу цикла; состояние маршрута сохраняется.

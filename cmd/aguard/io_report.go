@@ -313,6 +313,10 @@ func (a *app) ioLoadCases(cfg *iowatch.Config, path string, live, withCover bool
 // ioReport — итог случаев [since, until), с who — только случаев, где он виновник (iowatch.FilterCases): live
 // запрашивает сводки из службы, без службы читает файл.
 func (a *app) ioReport(ctx context.Context, path string, live bool, since, until time.Time, minDur time.Duration, who string, asJSON bool) error {
+	return a.ioReportKind(ctx, path, live, since, until, minDur, who, "", asJSON)
+}
+
+func (a *app) ioReportKind(ctx context.Context, path string, live bool, since, until time.Time, minDur time.Duration, who, kind string, asJSON bool) error {
 	started := time.Now()
 	trace := os.Getenv("AGUARD_IO_REPORT_TIMING") != ""
 	defer func() {
@@ -342,7 +346,19 @@ func (a *app) ioReport(ctx context.Context, path string, live bool, since, until
 	sudoStats := a.ioReportSudoStats(ctx, got.cases, since, until)
 	ioReportTiming(trace, "sudo", stage, fmt.Sprintf("loaded-cases=%d root-sessions=%d matched=%d", len(got.cases), sudoStats.sessions, sudoStats.matched))
 	stage = time.Now()
-	sum := iowatch.Summarize(iowatch.FilterCases(got.cases, who), since, until, minDur)
+	baseSummary := iowatch.Summarize(got.cases, since, until, minDur)
+	filtered := make([]iowatch.Case, 0, len(got.cases))
+	for i := range got.cases {
+		c := got.cases[i]
+		if kind == "user" && c.UserFreeze == nil || kind == "machine" && c.UserFreeze != nil {
+			continue
+		}
+		filtered = append(filtered, c)
+	}
+	sum := iowatch.Summarize(iowatch.FilterCases(filtered, who), since, until, minDur)
+	if kind != "machine" {
+		sum.UserFreezeTotal, sum.UserFreezeUnknown = baseSummary.UserFreezeTotal, baseSummary.UserFreezeUnknown
+	}
 	if seriesErr != nil {
 		sum.BtrfsUnavailable = oneLineError(seriesErr)
 		if seriesClipped {
@@ -566,6 +582,18 @@ const ioReportCases = 10
 
 // writeIOReport — итог текстом: корзины длительности, часы, главные виновники, самые длинные случаи.
 func writeIOReport(w io.Writer, s *iowatch.Summary) {
+	if s.UserFreezeTotal > 0 {
+		fmt.Fprintf(w, "фризы пользователя: %d (ввод неизвестен: %d)\n", s.UserFreezeTotal, s.UserFreezeUnknown)
+		for i := range s.Cases {
+			c := &s.Cases[i]
+			if c.UserFreeze != nil {
+				writeUserFreezeCase(w, c)
+			}
+		}
+	}
+	if s.Total == 0 && s.UserFreezeTotal > 0 {
+		return
+	}
 	fmt.Fprintf(w, "Случаи фриза %s — %s: %d, простой всего %s\n", s.Since.Format("02.01 15:04"), s.Until.Format("02.01 15:04"),
 		s.Total, ioSeconds(s.IdleMS))
 	if s.Coverage != nil {
@@ -583,6 +611,40 @@ func writeIOReport(w io.Writer, s *iowatch.Summary) {
 		return
 	}
 	writeIOCaseSummary(w, s)
+}
+
+func writeUserFreezeCase(w io.Writer, c *iowatch.Case) {
+	uf := c.UserFreeze
+	input := "неизвестно"
+	if !uf.InputUnknown && uf.InputAgeMS != nil {
+		input = ioMillisSeconds(*uf.InputAgeMS)
+	}
+	fmt.Fprintf(w, "- %s; возраст ввода %s", c.Start.Format("02.01 15:04:05"), input)
+	for _, src := range uf.Sources {
+		if src.Kind == "kwin" {
+			fmt.Fprintf(w, "; kwin %s", src.At.Format("15:04:05"))
+			continue
+		}
+		fmt.Fprintf(w, "; PSI %s %s %d мс", src.Cgroup, src.Resource, src.FullMS)
+	}
+	if len(uf.Overlaps) > 0 {
+		fmt.Fprintf(w, "; пересекает случаи: %s", strings.Join(timeLabels(uf.Overlaps), ", "))
+	}
+	fmt.Fprintln(w)
+	for i := range uf.Machine {
+		row := &uf.Machine[i]
+		fmt.Fprintf(w, "  %s: диск R/W %.0f/%.0f МБ; своп in %d стр; PSI CPU %d мс; память доступна %.0f МБ, своп занят %.0f МБ; коммит btrfs %d мс\n",
+			row.At.Format("15:04:05"), megabytes(row.ReadB), megabytes(row.WriteB), row.SwapIn, row.CPUSomeMS,
+			megabytes(row.MemAvail), megabytes(row.SwapUsed), max(row.BtrfsCommitCurMS, row.BtrfsCommitLastMS))
+	}
+}
+
+func timeLabels(times []time.Time) []string {
+	labels := make([]string, len(times))
+	for i, at := range times {
+		labels[i] = at.Format("02.01 15:04:05")
+	}
+	return labels
 }
 
 func writeJournalLagReport(w io.Writer, s *iowatch.Summary) {
