@@ -206,14 +206,6 @@ func accountDialogTitle(lines [][]byte) int {
 	return -1
 }
 
-// Ink's pointer-only menu redraw includes the cursor move down and the cursor
-// return to the menu origin. A plain input-field redraw can contain the same
-// down move and a prompt marker, but lacks that menu return sequence.
-func accountCursorOnlyRedraw(raw []byte) bool {
-	return bytes.Contains(raw, []byte("\x1b[1B")) && bytes.Contains(raw, []byte("❯")) &&
-		bytes.Contains(raw, []byte("\x1b[3A"))
-}
-
 func accountMenuTextRedraw(raw []byte) bool {
 	if !bytes.Contains(raw, []byte("\x1b[1B")) {
 		return false
@@ -228,6 +220,10 @@ func accountMenuTextRedraw(raw []byte) bool {
 		}
 	}
 	return false
+}
+
+func accountDialogCanConfirm(lineSelected bool, items []string, selected int) bool {
+	return lineSelected && accountDialogMenuHasContinue(items, selected)
 }
 
 func accountDialogIdentity(lines [][]byte) bool {
@@ -378,34 +374,13 @@ func (c *console) walkAccountDialogChoices(w *trustWatch, items []string, deadli
 			}
 			nextRow := selectedRow + 1
 			lineSelected := accountDialogSelectedLine(trustScreenText(redraw), items[nextRow])
-			compactRedraw := compactText(bytes.ReplaceAll(trustScreenText(redraw), []byte{0}, nil))
-			anyChoiceRedrawn := false
-			for _, item := range items {
-				if bytes.Contains(compactRedraw, compactText([]byte(item))) {
-					anyChoiceRedrawn = true
-					break
-				}
-			}
-			cursorMovedOnly := accountCursorOnlyRedraw(redraw) && !anyChoiceRedrawn
-			if !lineSelected && !cursorMovedOnly {
+			if !lineSelected {
 				c.failAccountDialog(w, trustSelectWait)
 				return false, nil
 			}
-			// Cursor-only redraws are interpreted against the known menu rows from the
-			// captured frame. The marker advances one row only when the PTY reports a
-			// vertical cursor move; step count alone never authorizes Enter.
-			if lineSelected {
-				selectedRow = nextRow // строка выделенного пункта видна прямо в redraw
-			} else if cursorMovedOnly {
-				// В некоторых версиях Ink перерисовывается только указатель. Обновляем
-				// строку указателя в экранной модели исходного кадра, сохраняя меню.
-				selectedRow = nextRow
-			} else {
-				c.failAccountDialog(w, trustSelectWait)
-				return false, nil
-			}
+			selectedRow = nextRow // строка выбранного пункта видна прямо в перерисовке
 			if selectedRow == len(items)-1 {
-				if !accountDialogMenuHasContinue(items, selectedRow) {
+				if !accountDialogCanConfirm(lineSelected, items, selectedRow) {
 					c.failAccountDialog(w, trustSelectWait)
 					return false, nil
 				}

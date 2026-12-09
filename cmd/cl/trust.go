@@ -280,7 +280,7 @@ func (w *trustWatch) classifySelection() trustSelectionEvent {
 		return trustSelectionFocus
 	case readerEcho.Match(w.selectBuf) || (len(w.selectedNeedle) > 0 && bytes.Contains(compact, w.selectedNeedle)) ||
 		!w.accountSelecting && bytes.Contains(w.selectBuf, []byte("\x1b[1B❯")) ||
-		w.accountSelecting && (accountMenuTextRedraw(w.selectBuf) || accountCursorOnlyRedraw(w.selectBuf)):
+		w.accountSelecting && accountMenuTextRedraw(w.selectBuf):
 		return trustSelectionRedrawn
 	case trustRetryPrompt(compact):
 		return trustSelectionPrompt

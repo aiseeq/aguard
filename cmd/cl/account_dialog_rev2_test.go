@@ -139,6 +139,12 @@ func TestAccountDialogIndentedFramesChooseOnlyPersistentContinue(t *testing.T) {
 			for redrawName, redraw := range map[string]func(int, int, []string, string) string{"colored": rv2Colored, "cursor-only": rv2Minimal} {
 				t.Run(style+"/"+itemCount+"/"+redrawName, func(t *testing.T) {
 					got := rv2Run(t, items, style, redraw)
+					if redrawName == "cursor-only" {
+						if !got.detected || got.entered != -1 || got.downs != 1 {
+							t.Fatalf("без видимого текста выбранного пункта Enter запрещён: %+v", got)
+						}
+						return
+					}
 					if !got.detected || got.entered != len(items)-1 || got.downs != len(items)-1 {
 						frameItems, frameOK := parseAccountDialog([]byte(rv2Frame(items, style)))
 						draw := redraw(0, 1, items, style)
@@ -243,16 +249,115 @@ func TestAccountDialogQuotedConversationNeverEntersAndCanRecover(t *testing.T) {
 	}
 }
 
+func TestAccountDialogQuotedFieldRedrawsNeverEnter(t *testing.T) {
+	oldWait, oldSettle, oldEnter := trustSelectWait, trustSettle, trustEnterWait
+	trustSelectWait, trustSettle, trustEnterWait = 350*time.Millisecond, 10*time.Millisecond, 200*time.Millisecond
+	defer func() { trustSelectWait, trustSettle, trustEnterWait = oldWait, oldSettle, oldEnter }()
+	redraws := map[string]string{
+		"no redraw":                  "",
+		"only cursor down":           "\x1b[1B",
+		"draft field":                "\x1b[2K\x1b[1A\x1b[2K\x1b[G❯ user draft\x1b[1B\r",
+		"field 1B pointer and 3A":    " \r\x1b[2C\x1b[1B❯ draft\r\r\n\r\n\r\n\x1b[1C\x1b[3A",
+		"field history Change login": "\x1b[1B\x1b[2G❯ Change login\r\n",
+	}
+	for _, prefix := range []string{"  ", "  ⎿  "} {
+		for name, redraw := range redraws {
+			t.Run(strings.TrimSpace(prefix)+"/"+name, func(t *testing.T) {
+				reader, writer, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				var mu sync.Mutex
+				downs, enters := 0, 0
+				c := &console{master: writer}
+				var w *trustWatch
+				done := make(chan struct{}, 1)
+				w = newTrustWatch("", nil, func(win trustWindow) {
+					c.handleTrustWindow(win, w)
+					done <- struct{}{}
+				})
+				go func() {
+					buf := make([]byte, 16)
+					for {
+						n, err := reader.Read(buf)
+						if err != nil {
+							return
+						}
+						s := string(buf[:n])
+						for len(s) > 0 {
+							switch {
+							case strings.HasPrefix(s, keyDown):
+								s = s[len(keyDown):]
+								mu.Lock()
+								downs++
+								mu.Unlock()
+								if redraw != "" {
+									_, _ = w.Write([]byte(redraw))
+								}
+							case strings.HasPrefix(s, "\r"):
+								s = s[1:]
+								mu.Lock()
+								enters++
+								mu.Unlock()
+							default:
+								s = s[1:]
+							}
+						}
+					}
+				}()
+				var quote strings.Builder
+				for i, row := range []string{"This session belongs to another account", "", "Started as    b@example.com", "Logged in as  a@example.com", "", "❯ Exit Claude Code", "  Change login", "  Copy to a@example.com and continue", "  Continue, and don't ask again for b@example.com → a@example.com", "", "Enter to confirm · Esc to exit"} {
+					rowPrefix := "    "
+					if i == 0 {
+						rowPrefix = prefix
+					}
+					quote.WriteString(rowPrefix + row + "\r\n")
+				}
+				_, _ = w.Write([]byte("Claude Code v2.1.340\r\n❯ \r\n● Quoted dialog:\r\n\r\n" + quote.String()))
+				select {
+				case <-done:
+				case <-time.After(3 * time.Second):
+					t.Fatal("обработчик цитаты не завершился")
+				}
+				w.close()
+				_ = writer.Close()
+				_ = reader.Close()
+				mu.Lock()
+				defer mu.Unlock()
+				if enters != 0 {
+					t.Fatalf("цитата %q вызвала Enter: downs=%d enters=%d", name, downs, enters)
+				}
+				if name == "field history Change login" {
+					if downs > 2 {
+						t.Fatalf("ожидалось максимум две стрелки из-за неразличимого текста Change login: %d", downs)
+					}
+				} else if downs > 1 {
+					t.Fatalf("перерисовка поля вызвала больше одной стрелки: %q, downs=%d", name, downs)
+				}
+			})
+		}
+	}
+}
+
 func TestAccountDialogDoesNotEnterWhenFinalHighlightDisagrees(t *testing.T) {
-	items := rv2ThreeItems
+	items := rv2FourItems
 	got := rv2Run(t, items, "spaces", func(prev, next int, items []string, _ string) string {
 		if next == len(items)-1 {
-			return "\x1b[1B\x1b[38;2;177;185;249m❯ Exit Claude Code\x1b[39m\r\n"
+			return "\x1b[1B\x1b[38;2;177;185;249m❯ Copy to a@example.com and continue\x1b[39m\r\n"
 		}
-		return "\x1b[1B\x1b[38;2;177;185;249m❯ Change login\x1b[39m\r\n"
+		return rv2Colored(prev, next, items, "spaces")
 	})
 	if got.entered != -1 || got.downs != len(items)-1 {
-		t.Fatalf("Enter на последнем шаге при несовпадающем выделении: %+v", got)
+		t.Fatalf("Enter при выделенном Copy to вместо Continue: %+v", got)
+	}
+}
+
+func TestAccountDialogCannotConfirmFromCursorPositionAlone(t *testing.T) {
+	if accountDialogCanConfirm(false, rv2FourItems, len(rv2FourItems)-1) {
+		t.Fatal("a cursor position without a visible selected line must not authorize Enter")
+	}
+	if !accountDialogCanConfirm(true, rv2FourItems, len(rv2FourItems)-1) {
+		t.Fatal("a visibly selected Continue item should authorize Enter")
 	}
 }
 

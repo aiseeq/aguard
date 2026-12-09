@@ -120,8 +120,8 @@ func TestReviewProbeRealFourColored(t *testing.T) {
 }
 func TestReviewProbeRealFourMinimal(t *testing.T) {
 	r := runAccountProbe(t, realItems, minimal)
-	if r.entered != len(realItems)-1 || r.downs != len(realItems)-1 {
-		t.Fatalf("4 пункта, только курсор: %+v", r)
+	if r.entered != -1 || r.downs != 1 {
+		t.Fatalf("4 пункта, только курсор не должен подтверждать без видимого пункта: %+v", r)
 	}
 }
 func TestReviewProbeThreeColored(t *testing.T) {
@@ -132,8 +132,8 @@ func TestReviewProbeThreeColored(t *testing.T) {
 }
 func TestReviewProbeThreeMinimal(t *testing.T) {
 	r := runAccountProbe(t, threeItems, minimal)
-	if r.entered != len(threeItems)-1 || r.downs != len(threeItems)-1 {
-		t.Fatalf("3 пункта, только курсор: %+v", r)
+	if r.entered != -1 || r.downs != 1 {
+		t.Fatalf("3 пункта, только курсор не должен подтверждать без видимого пункта: %+v", r)
 	}
 }
 
