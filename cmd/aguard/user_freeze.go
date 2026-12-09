@@ -60,6 +60,8 @@ const (
 	keyZ = 44
 )
 
+var errPSIFullTotalMissing = errors.New("PSI full total missing")
+
 // inputObserver retains only event timestamps. Raw input_event bytes are discarded after each read.
 type inputObserver struct {
 	mu        sync.Mutex
@@ -505,12 +507,14 @@ func sessionCgroupPath(path string) bool {
 }
 
 type psiPoint struct {
-	from, to time.Time
-	io, mem  int64
+	from, to     time.Time
+	io, mem, cpu int64
+	cpuKind      string
 }
 type psiTotals struct {
-	at      time.Time
-	io, mem int64
+	at           time.Time
+	io, mem, cpu int64
+	cpuKind      string
 }
 type sessionPSIState struct {
 	totals            psiTotals
@@ -531,7 +535,8 @@ func userFreezePSIWindow(history []psiPoint, now time.Time, thresholdUS int64) (
 	if len(history) == 0 || history[0].from.After(cutoff) {
 		return "", 0, false, false
 	}
-	var ioUS, memUS int64
+	var ioUS, memUS, cpuUS int64
+	cpuKind := "cpu-full"
 	for _, point := range history {
 		span := point.to.Sub(point.from)
 		if span <= 0 {
@@ -544,10 +549,17 @@ func userFreezePSIWindow(history []psiPoint, now time.Time, thresholdUS int64) (
 		}
 		ioUS += point.io * int64(overlap) / int64(span)
 		memUS += point.mem * int64(overlap) / int64(span)
+		cpuUS += point.cpu * int64(overlap) / int64(span)
+		if point.cpuKind == "cpu-some" {
+			cpuKind = "cpu-some"
+		}
 	}
 	resource, fullUS = "io", ioUS
 	if memUS > ioUS {
 		resource, fullUS = "memory", memUS
+	}
+	if cpuUS > fullUS {
+		resource, fullUS = cpuKind, cpuUS
 	}
 	return resource, fullUS, true, fullUS >= thresholdUS
 }
@@ -559,6 +571,21 @@ func readFullPSI(path string) (int64, error) {
 	}
 	_, full, err := parseUserPressure(b)
 	return full, err
+}
+
+func readCPUPSI(path string) (int64, string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, "", fmt.Errorf("read PSI file %q: %w", path, err)
+	}
+	some, full, err := parseUserPressure(b)
+	if err == nil {
+		return full, "cpu-full", nil
+	}
+	if !errors.Is(err, errPSIFullTotalMissing) {
+		return 0, "", err
+	}
+	return some, "cpu-some", nil
 }
 
 func parseUserPressure(b []byte) (int64, int64, error) {
@@ -588,7 +615,7 @@ func parseUserPressure(b []byte) (int64, int64, error) {
 		}
 	}
 	if !seen {
-		return 0, 0, errors.New("PSI full total missing")
+		return some, full, errPSIFullTotalMissing
 	}
 	return some, full, nil
 }
@@ -723,13 +750,22 @@ func (s *ioService) observeSessionCgroup(ctx context.Context, cfg iowatch.Config
 		s.postUserFreezeWarnEvery(ctx, now, "user-freeze-psi-memory", "PSI memory cgroup сессии", err)
 		return
 	}
+	cpuTotal, cpuKind, err := readCPUPSI(filepath.Join(path, "cpu.pressure"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			delete(states, path)
+			return
+		}
+		s.postUserFreezeWarnEvery(ctx, now, "user-freeze-psi-cpu", "PSI cpu cgroup сессии", err)
+		return
+	}
 	readAt := time.Now()
 	st := states[path]
 	if st == nil {
 		st = &sessionPSIState{}
 		states[path] = st
 	}
-	gap := !st.totals.at.IsZero() && (readAt.Sub(st.totals.at) > 1500*time.Millisecond || ioTotal < st.totals.io || memTotal < st.totals.mem)
+	gap := !st.totals.at.IsZero() && (readAt.Sub(st.totals.at) > 1500*time.Millisecond || ioTotal < st.totals.io || memTotal < st.totals.mem || cpuTotal < st.totals.cpu)
 	if gap {
 		// A PSI total only gives an aggregate delta. Across a long sampling gap its
 		// time distribution is unknowable, so attributing any part to the 5 s window
@@ -737,9 +773,10 @@ func (s *ioService) observeSessionCgroup(ctx context.Context, cfg iowatch.Config
 		st.history, st.fired, st.calibrated = nil, false, false
 	}
 	if !st.totals.at.IsZero() && !gap {
-		st.history = append(st.history, psiPoint{from: st.totals.at, to: readAt, io: ioTotal - st.totals.io, mem: memTotal - st.totals.mem})
+		st.history = append(st.history, psiPoint{from: st.totals.at, to: readAt, io: ioTotal - st.totals.io, mem: memTotal - st.totals.mem,
+			cpu: cpuTotal - st.totals.cpu, cpuKind: cpuKind})
 	}
-	st.totals = psiTotals{at: readAt, io: ioTotal, mem: memTotal}
+	st.totals = psiTotals{at: readAt, io: ioTotal, mem: memTotal, cpu: cpuTotal, cpuKind: cpuKind}
 	trimPSIHistory(st, readAt)
 	s.considerSessionPSI(ctx, cfg, readAt, path, st, inputs, sources)
 }
@@ -902,7 +939,7 @@ func (s *ioService) routeReadyUserFreezes(now time.Time) {
 			continue
 		}
 		if s.rec != nil {
-			if openStart, ok := s.rec.OpenStart(); ok && !openStart.After(c.End.Add(userFreezeOverlapWindow)) && !openStart.Before(c.Start.Add(-userFreezeOverlapWindow)) {
+			if openStart, ok := s.rec.OpenStart(); ok && !openStart.After(c.End.Add(userFreezeOverlapWindow)) {
 				continue
 			}
 		}

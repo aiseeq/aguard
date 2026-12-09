@@ -320,6 +320,38 @@ func TestUserFreezePSIWindowThresholdIsPerCgroupAndExactlyFiveSeconds(t *testing
 	}
 }
 
+func TestUserFreezeCPUPressureUsesSameThresholdAndWindow(t *testing.T) {
+	base := time.Now()
+	points := func(cpu int64, kind string) []psiPoint {
+		out := make([]psiPoint, 5)
+		for i := range out {
+			from := base.Add(time.Duration(i) * time.Second)
+			out[i] = psiPoint{from: from, to: from.Add(time.Second), cpu: cpu, cpuKind: kind}
+		}
+		return out
+	}
+	threshold := userFreezeThreshold(iowatch.Default())
+	resource, value, ready, candidate := userFreezePSIWindow(points(threshold/5, "cpu-full"), base.Add(5*time.Second), threshold)
+	if !ready || !candidate || resource != "cpu-full" || value != threshold {
+		t.Fatalf("CPU above threshold = %q, %d, ready=%t candidate=%t", resource, value, ready, candidate)
+	}
+	resource, value, ready, candidate = userFreezePSIWindow(points(threshold/10, "cpu-some"), base.Add(5*time.Second), threshold)
+	if !ready || candidate || resource != "cpu-some" || value != threshold/2 {
+		t.Fatalf("CPU below threshold = %q, %d, ready=%t candidate=%t", resource, value, ready, candidate)
+	}
+}
+
+func TestReadCPUPSIUsesSomeWhenFullUnsupported(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cpu.pressure")
+	if err := os.WriteFile(path, []byte("some avg10=0.2 total=1250000\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	value, kind, err := readCPUPSI(path)
+	if err != nil || value != 1250000 || kind != "cpu-some" {
+		t.Fatalf("readCPUPSI = %d, %q, %v", value, kind, err)
+	}
+}
+
 func TestUserFreezePSIWindowDropsPressureOutsideFiveSeconds(t *testing.T) {
 	base := time.Now()
 	history := []psiPoint{
@@ -450,7 +482,7 @@ func TestUserFreezePSIGapDoesNotCreateSingleLargeDelta(t *testing.T) {
 	if err := os.MkdirAll(path, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for _, file := range []string{"io.pressure", "memory.pressure"} {
+	for _, file := range []string{"io.pressure", "memory.pressure", "cpu.pressure"} {
 		if err := os.WriteFile(filepath.Join(path, file), []byte("some avg10=0 total=0\nfull avg10=0 total=3000000\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -465,6 +497,26 @@ func TestUserFreezePSIGapDoesNotCreateSingleLargeDelta(t *testing.T) {
 	s.observeSessionCgroup(context.Background(), iowatch.Default(), time.Now(), path, states, inputs, sources)
 	if len(sources) != 0 || len(states[path].history) != 0 || states[path].fired {
 		t.Fatalf("PSI gap became a candidate: sources=%d state=%+v", len(sources), states[path])
+	}
+}
+
+func TestUserFreezePSIStartupSeedsExistingTotalsWithoutBackdatedFreeze(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "user.slice", "user-1000.slice", "user@1000.service", "session.slice", "plasma.service")
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{"io.pressure", "memory.pressure", "cpu.pressure"} {
+		if err := os.WriteFile(filepath.Join(path, file), []byte("some avg10=90 total=9000000\nfull avg10=90 total=9000000\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	states := map[string]*sessionPSIState{}
+	sources := make(chan iowatch.UserFreezeSource, 1)
+	s := &ioService{a: &app{log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}, cgroupRoot: root}
+	s.observeSessionCgroup(context.Background(), iowatch.Default(), time.Now(), path, states, newInputObserver(), sources)
+	if len(sources) != 0 || len(states[path].history) != 0 {
+		t.Fatalf("startup PSI totals produced a historical freeze: sources=%d state=%+v", len(sources), states[path])
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/activity"
 	"github.com/aiseeq/aguard/internal/cpuwatch"
+	"github.com/aiseeq/aguard/internal/disk"
 	"github.com/aiseeq/aguard/internal/ioroute"
 	"github.com/aiseeq/aguard/internal/iowatch"
 )
@@ -57,6 +58,98 @@ func TestKernelOverWithMainRoutesKernelWithoutOwnerTicket(t *testing.T) {
 	controlRoute, err := o.routeCase(&control)
 	if err != nil || controlRoute.Class == "kernel" || controlRoute.NoTicket {
 		t.Fatalf("main writer control changed: %+v, err=%v", controlRoute, err)
+	}
+}
+
+func TestSystemdRunUnitUsesExistingDiskPathOwner(t *testing.T) {
+	root := "/home/aisee/sc2/demu"
+	o := &ioOwnerFinder{home: "/home/aisee", table: map[string]string{}, pathOwners: &disk.Owners{
+		Lead: "lead", Table: map[string]string{root: "llmark-master"},
+	}}
+	c := iowatch.Case{DurMS: 2600, Culprits: &iowatch.Culprit{Main: "/user.slice/user-1000.slice/user@1000.service/app.slice/llmark-bfs-t.service",
+		MainProc: "bash(10)", ProcessDetails: map[string]iowatch.ProcessDetails{"bash(10)": {Cmdline: "/bin/bash /home/aisee/sc2/demu/bench-data/archive/r5/lane.sh", CWD: root}}}}
+	rc, err := o.routeCase(&c)
+	if err != nil || rc.Owner != "llmark-master" {
+		t.Fatalf("unit route = %+v, %v; want llmark-master", rc, err)
+	}
+}
+
+func TestUserFreezeChoosesLongestOverlapEvenWithoutOwner(t *testing.T) {
+	a, _ := testIOApp(t)
+	var logged bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logged, nil))
+	s := newIOService(context.Background(), a)
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+	s.cfg = cfg
+	s.setRoute(cfg)
+	s.owners = &ioOwnerFinder{units: map[string]string{"known.service": "known-master"}}
+	at := time.Now()
+	unknown := iowatch.Case{Start: at.Add(-2 * time.Second), End: at, DurMS: 2600, Culprits: &iowatch.Culprit{Main: "llmark-bfs-t.service"}}
+	known := iowatch.Case{Start: at.Add(-time.Second), End: at, DurMS: 700, Culprits: &iowatch.Culprit{Main: "/system.slice/known.service"}}
+	user := iowatch.Case{Start: at, End: at, UserFreeze: &iowatch.UserFreeze{InputUnknown: true, Overlaps: []time.Time{unknown.Start, known.Start}}}
+	s.cases = []iowatch.Case{unknown, known, user}
+	s.routeUserFreeze(&s.cases[2])
+	s.letters.Wait()
+	if !strings.Contains(logged.String(), "виновник:") || !strings.Contains(logged.String(), "llmark-bfs-t.service") || !strings.Contains(logged.String(), "to=lead") {
+		t.Fatalf("longest ownerless culprit was lost or misrouted: %s", logged.String())
+	}
+}
+
+func TestUserFreezeTicketKeysCollapseOwnerCommitSuffix(t *testing.T) {
+	a, _ := testIOApp(t)
+	var logged bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logged, nil))
+	s := newIOService(context.Background(), a)
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+	s.cfg = cfg
+	s.setRoute(cfg)
+	at := time.Now()
+	for i, owner := range []string{"chooks-4dba978", "chooks"} {
+		machine := iowatch.Case{Start: at.Add(time.Duration(i) * time.Second), End: at.Add(time.Duration(i) * time.Second), DurMS: 6000,
+			Culprits: &iowatch.Culprit{Main: "/system.slice/job.service"}}
+		user := iowatch.Case{Start: machine.Start, End: machine.End, DurMS: 1000, UserFreeze: &iowatch.UserFreeze{InputUnknown: true, Overlaps: []time.Time{machine.Start}}}
+		s.owners = &ioOwnerFinder{units: map[string]string{"job.service": owner}}
+		s.cases = []iowatch.Case{machine, user}
+		s.routeUserFreeze(&s.cases[1])
+	}
+	if len(s.tickets.queue) != 2 {
+		t.Fatalf("ticket jobs = %d, want one per freeze in log mode", len(s.tickets.queue))
+	}
+	jobs := make([]ioTicketJob, 0, 2)
+	for range 2 {
+		job := <-s.tickets.queue
+		if job.owner != "chooks" || job.class != "user-freeze" {
+			t.Fatalf("ticket key = owner %q class %q; want chooks/user-freeze", job.owner, job.class)
+		}
+		job.log = false
+		job.lead = "lead"
+		jobs = append(jobs, job)
+	}
+	project := filepath.Join(a.home, "git", "chooks")
+	if err := os.MkdirAll(project, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	tk, calls := fakeTk(t, dir, `[]`)
+	jobs[0].tk, jobs[1].tk = tk, tk
+	tkr := &ioTicketer{a: a}
+	if err := tkr.apply(context.Background(), jobs[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ls.json"), []byte(`[{"slug":"io-freeze-user-freeze","status":"в работе"}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := tkr.apply(context.Background(), jobs[1]); err != nil {
+		t.Fatal(err)
+	}
+	callLog, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(callLog); strings.Count(got, "new io-freeze-user-freeze") != 1 || !strings.Contains(got, "note io-freeze-user-freeze") {
+		t.Fatalf("same-owner freezes should create once then note: %s", got)
 	}
 }
 
@@ -277,7 +370,7 @@ func TestUserFreezeRoutedOnlyOnceAcrossSteps(t *testing.T) {
 	}
 }
 
-func TestUserFreezeWaitsForOpenOverlappingMachineCase(t *testing.T) {
+func TestUserFreezeWaitsForOpenMachineCaseStartedThirtySecondsEarlier(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
@@ -289,8 +382,9 @@ func TestUserFreezeWaitsForOpenOverlappingMachineCase(t *testing.T) {
 	base := time.Now().Add(-time.Minute)
 	s.rec = iowatch.NewRecorder(cfg)
 	s.rec.Step(iowatch.Step{At: base, IOFullUS: 80_000})
-	s.cases = []iowatch.Case{{Start: base, End: base, DurMS: 1000, UserFreeze: &iowatch.UserFreeze{InputUnknown: true}}}
-	ready := base.Add(userFreezeOverlapWindow + time.Second)
+	freezeAt := base.Add(30 * time.Second)
+	s.cases = []iowatch.Case{{Start: freezeAt, End: freezeAt, DurMS: 1000, UserFreeze: &iowatch.UserFreeze{InputUnknown: true}}}
+	ready := freezeAt.Add(userFreezeOverlapWindow + time.Second)
 	s.routeReadyUserFreezes(ready)
 	if s.cases[0].UserFreeze.Routed {
 		t.Fatal("user freeze routed while an overlapping machine case was still open")

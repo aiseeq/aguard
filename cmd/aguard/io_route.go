@@ -45,13 +45,20 @@ type ioOwnerFinder struct {
 	toolIndex     map[string][]string             // собранный инструмент → папки проектов (builtTools)
 	toolIndexAt   time.Time
 	toolIndexErr  error
+	pathOwners    *disk.Owners
+	pathOwnersErr error
 }
 
 func (a *app) ioOwners(cfg *iowatch.Config) *ioOwnerFinder {
 	// Холодный старт с битой таблицей — не пустая таблица, а ошибка в случаях с хозяином по папке: случай идёт как без
 	// хозяина (лиду), а не <проект>-master по догадке — мастеру, которого таблица могла переименовать.
 	table, err := a.namesTable("io")
-	return &ioOwnerFinder{units: cfg.Owners, tools: cfg.Tools, home: a.home, table: table, tableErr: err,
+	var pathOwners *disk.Owners
+	full, configErr := a.config()
+	if configErr == nil {
+		pathOwners = &disk.Owners{Table: full.Disk.Owners, Admins: full.Admins, Lead: full.Lead}
+	}
+	return &ioOwnerFinder{units: cfg.Owners, tools: cfg.Tools, home: a.home, table: table, tableErr: err, pathOwners: pathOwners, pathOwnersErr: configErr,
 		jobs:          &cpuwatch.Jobs{Dir: filepath.Join(a.home, ".local", "state", "worker"), Units: a.workerUnitDirs()},
 		sessionExists: func(who string) bool { _, err := a.sessionDir("io", who, cfg.Lead); return err == nil },
 		sessions: func(id string) (string, error) {
@@ -144,7 +151,7 @@ func (o *ioOwnerFinder) routeAttribution(c *iowatch.Case) (ioroute.Case, error) 
 		return rc, err
 	}
 	rc.Class = ioroute.TicketClass(iowatch.CgroupName(cul.Main))
-	owner, err := o.byProcess(cul.ProcessDetails[cul.MainProc])
+	owner, err := o.byCulpritProcess(cul)
 	rc.Owner = owner
 	toolOwner, toolErr := o.toolOwnerOf(cul)
 	if owner != "" || toolOwner != "" {
@@ -163,7 +170,7 @@ func (o *ioOwnerFinder) routeGraftHeavy(c *iowatch.Case) (ioroute.Case, error) {
 		return rc, err
 	}
 	if owner == "" {
-		owner, err = o.byProcess(cul.ProcessDetails[cul.MainProc])
+		owner, err = o.byCulpritProcess(cul)
 	}
 	rc.Owner = owner
 	rc.Class = ioroute.TicketClass(iowatch.CgroupName(cul.Main))
@@ -412,31 +419,108 @@ var sessionTmp = regexp.MustCompile(`/claude-tmp/claude-\d+/(-[^/ ]+)/([0-9a-f]{
 // мастер; cwd в дереве graft ~/.cache/worktrees/<репо>/<ветка> — мастер основного репозитория. Ничего — "".
 func (o *ioOwnerFinder) byProcess(d iowatch.ProcessDetails) (string, error) {
 	for _, s := range []string{d.CWD, d.Cmdline} {
-		m := sessionTmp.FindStringSubmatch(s)
-		if m == nil {
-			continue
+		name, found, err := o.byScratchpad(s)
+		if err != nil {
+			return "", err
 		}
-		if o.sessions != nil {
-			name, err := o.sessions(m[2])
-			if err != nil {
-				return "", fmt.Errorf("сессия %s по scratchpad: %w", m[2], err)
-			}
-			if name != "" {
-				return name, nil
-			}
-		}
-		if name, err := o.byProjectKey(m[1]); name != "" || err != nil {
+		if found {
 			return name, err
 		}
 	}
 	// cwd ровно ~ хозяина не говорит: из него работают Chrome, Telegram и прочие программы рабочего стола, а по таблице
 	// имён ~ — лид (находка проверки alert-async 08.11: Chrome — 178 случаев за неделю ушли бы лиду).
 	if d.CWD != "" && filepath.Clean(d.CWD) != o.home {
-		name, err := o.nameFor(d.CWD)
-		if name != "" || err != nil {
+		if name, found, err := o.cwdOwner(d.CWD); found || err != nil {
 			return name, err
 		}
-		return o.byWorktree(d.CWD)
+	}
+	// A transient unit may run a script outside its WorkingDirectory. Resolve absolute
+	// argv paths with the same disk/path and repository owner maps used for cwd.
+	for arg := range strings.FieldsSeq(d.Cmdline) {
+		if name, found, err := o.commandPathOwner(arg); found || err != nil {
+			return name, err
+		}
+	}
+	return "", nil
+}
+
+func (o *ioOwnerFinder) byScratchpad(value string) (string, bool, error) {
+	m := sessionTmp.FindStringSubmatch(value)
+	if m == nil {
+		return "", false, nil
+	}
+	if o.sessions != nil {
+		name, err := o.sessions(m[2])
+		if err != nil {
+			return "", true, fmt.Errorf("сессия %s по scratchpad: %w", m[2], err)
+		}
+		if name != "" {
+			return name, true, nil
+		}
+	}
+	name, err := o.byProjectKey(m[1])
+	return name, name != "" || err != nil, err
+}
+
+func (o *ioOwnerFinder) cwdOwner(cwd string) (string, bool, error) {
+	name, err := o.nameFor(cwd)
+	if name != "" || err != nil {
+		return name, true, err
+	}
+	name, err = o.byWorktree(cwd)
+	if name != "" || err != nil {
+		return name, true, err
+	}
+	return o.pathOwner(cwd)
+}
+
+func (o *ioOwnerFinder) commandPathOwner(arg string) (string, bool, error) {
+	arg = strings.Trim(arg, "\"'")
+	if !filepath.IsAbs(arg) {
+		return "", false, nil
+	}
+	if name, found, err := o.pathOwner(arg); found || err != nil {
+		return name, found, err
+	}
+	repo, err := worktree.Repo(arg)
+	if err != nil || repo == "" {
+		return "", false, err
+	}
+	name, err := o.nameFor(repo)
+	return name, name != "" || err != nil, err
+}
+
+func (o *ioOwnerFinder) pathOwner(path string) (string, bool, error) {
+	if o.pathOwnersErr != nil {
+		return "", true, fmt.Errorf("загрузить владельцев путей: %w", o.pathOwnersErr)
+	}
+	if o.pathOwners == nil {
+		return "", false, nil
+	}
+	owner, why := o.pathOwners.Of(path)
+	if owner == "" || why == "lead" || strings.HasPrefix(why, "lead:") {
+		return "", false, nil
+	}
+	return owner, true, nil
+}
+
+func (o *ioOwnerFinder) byCulpritProcess(c *iowatch.Culprit) (string, error) {
+	if c == nil {
+		return "", nil
+	}
+	// Desktop app cgroups carry the session's ordinary cwd, which must not turn
+	// Chrome/Telegram into project-owned incidents. Detached app.slice/farm-* and
+	// transient systemd-run units still use their process paths below.
+	if strings.HasPrefix(filepath.Base(filepath.Clean(c.Main)), "app-") {
+		return "", nil
+	}
+	if owner, err := o.byProcess(c.ProcessDetails[c.MainProc]); owner != "" || err != nil {
+		return owner, err
+	}
+	for _, d := range c.ProcessDetails {
+		if owner, err := o.byProcess(d); owner != "" || err != nil {
+			return owner, err
+		}
 	}
 	return "", nil
 }
@@ -868,19 +952,16 @@ func (s *ioService) routeUserFreeze(c *iowatch.Case) {
 		if err != nil {
 			s.a.warn("io", "хозяин машинного случая фриза пользователя", "err", err)
 		}
-		if attributed.Owner == "" && attributed.TicketOwner == "" {
-			continue
-		}
 		if best == nil || machine.DurMS > best.DurMS {
 			best, bestRoute = machine, attributed
 		}
 	}
 	if best != nil {
-		rc.Owner, rc.TicketOwner, rc.Class = bestRoute.Owner, bestRoute.TicketOwner, bestRoute.Class
+		rc.Owner, rc.TicketOwner, rc.Class = freezeTicketOwner(bestRoute.Owner), freezeTicketOwner(bestRoute.TicketOwner), "user-freeze"
 		rc.Victim = bestRoute.Victim
 		rc.Text += "; виновник: " + ioCaseLine(best)
 		// NoTicket transfers this user-freeze alert to the lead below; the forced lead route emits no project ticket.
-		if bestRoute.NoTicket {
+		if bestRoute.NoTicket || rc.Owner == "" && rc.TicketOwner == "" {
 			rc.Owner, rc.TicketOwner, rc.ForceLead = "", "", true
 		}
 	} else {
@@ -891,6 +972,12 @@ func (s *ioService) routeUserFreeze(c *iowatch.Case) {
 		alive = s.aliveFunc()
 	}
 	s.act(s.route.Route(rc, alive))
+}
+
+var freezeOwnerSuffix = regexp.MustCompile(`-[0-9a-f]{7,8}$`)
+
+func freezeTicketOwner(owner string) string {
+	return freezeOwnerSuffix.ReplaceAllString(owner, "")
 }
 
 // aliveFunc — жива ли сессия по реестру сейчас; реестр не читается — в сети (письмо покажет).
