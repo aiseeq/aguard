@@ -180,10 +180,18 @@ func TestAnswerUsesRequest(t *testing.T) {
 	// Рабочая сборка читает поле из строк экрана (screenLines), не через prompt.
 	w.p.prompt = func(int) (screen.Prompt, error) { return screen.Empty, nil }
 	w.p.screenLines = func(int) ([]string, error) {
-		return []string{"● разбор тикета", "", "────", "❯ недописанный вопрос", "────", "  ? for shortcuts"}, nil
+		return []string{"● разбор тикета", "", "────────────────────", "❯ недописанный вопрос", "────────────────────", "  ? for shortcuts"}, nil
 	}
-	if a := answer(Request{}); !held(a.Against, "screen") || a.FieldEmpty {
-		t.Errorf("текст в поле по строкам экрана — держит перезапуск: %+v", a)
+	if a := answer(Request{}); !slices.ContainsFunc(a.Against, func(r Reason) bool {
+		return r.Code == "screen" && r.Text == "в поле ввода набранный текст"
+	}) || a.FieldEmpty {
+		t.Errorf("черновик по строкам экрана — держит перезапуск: %+v", a)
+	}
+	w.p.screenLines = func(int) ([]string, error) {
+		return []string{"● разбор тикета", "", "────────────────────", "❯ ", "────────────────────", "  ? for shortcuts"}, nil
+	}
+	if a := answer(Request{}); held(a.Against, "screen") || !a.FieldEmpty {
+		t.Errorf("пустое поле по строкам экрана — не держит: %+v", a)
 	}
 	w.p.screenLines = func(int) ([]string, error) { return nil, errors.New("tmux недоступен") }
 	if a := answer(Request{}); a.FieldEmpty || !slices.ContainsFunc(a.Against, func(r Reason) bool {
