@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/akit/transcript"
+	"github.com/aiseeq/akit/transcriptdb"
 )
 
 // Одобрение держится на реплике пользователя в одобряемом окне: ссылка tl есть, роль user, время в окне, цитата из неё.
@@ -187,13 +188,147 @@ func TestFindUserEventFallsBackToTranscriptPath(t *testing.T) {
 	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	roots := transcript.EventRootsForHome(home)
-	roots.CompactAmbiguous = true
-	roots.DatabaseSemantics = true
-	roots.RequireLiveCandidate = true
+	roots := codexUserEventRoots(transcript.EventRootsForHome(home))
 	ev, err := findUserEvent(context.Background(), path+":1", roots, nil, nil, errors.New("database unavailable"))
 	if err != nil || ev.Role != "user" || ev.Text != "Триггерни сброс личной учётки openai когда она кончится" {
 		t.Fatalf("событие из файлового корня: %+v, %v", ev, err)
+	}
+}
+
+type failedEventDB struct{ err error }
+
+func (db failedEventDB) EachTSV(_ context.Context, _ transcriptdb.Query, _ func([]string) error) error {
+	return db.err
+}
+
+func TestFindUserEventEventQueryFallsBackToFiles(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(path, []byte(`{"type":"user","origin":{"kind":"human"},"timestamp":"2026-11-22T13:50:04Z","message":{"role":"user","content":"сбрось лимит при 100%"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	roots := transcript.EventRoots{Home: t.TempDir(), DatabaseSemantics: true, RequireLiveCandidate: true, CompactAmbiguous: true}
+	f := transcriptdb.File{ID: 42, Path: path, Lines: 1, EvLines: 1}
+	ev, err := findUserEvent(context.Background(), path+":1", roots, []transcriptdb.File{f}, failedEventDB{errors.New("raw недоступен")}, nil)
+	if err != nil || ev.Role != "user" || ev.Text != "сбрось лимит при 100%" {
+		t.Fatalf("файловый fallback: %+v, %v", ev, err)
+	}
+}
+
+func TestFindUserEventReadFailureAndCanceledContextAreUnavailable(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.jsonl")
+	roots := transcript.EventRoots{Home: t.TempDir(), DatabaseSemantics: true, RequireLiveCandidate: true, CompactAmbiguous: true}
+	f := transcriptdb.File{ID: 42, Path: missing, Lines: 1, EvLines: 1}
+	_, err := findUserEvent(context.Background(), missing+":1", roots, []transcriptdb.File{f}, failedEventDB{errors.New("raw недоступен")}, nil)
+	if !errors.Is(err, errTLUnavailable) || errors.Is(err, errApprovalRejected) {
+		t.Fatalf("сбой чтения должен быть недоступностью: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		ctx  func() (context.Context, context.CancelFunc)
+	}{
+		{"отмена", func() (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			return ctx, cancel
+		}},
+		{"таймаут", func() (context.Context, context.CancelFunc) {
+			return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := tc.ctx()
+			defer cancel()
+			_, err := findUserEvent(ctx, missing+":1", roots, []transcriptdb.File{f}, failedEventDB{errors.New("raw недоступен")}, nil)
+			if !errors.Is(err, errTLUnavailable) || errors.Is(err, errApprovalRejected) {
+				t.Fatalf("ctx должен быть недоступностью: %v", err)
+			}
+		})
+	}
+	available := filepath.Join(t.TempDir(), "available.jsonl")
+	if err := os.WriteFile(available, []byte(`{"type":"user","origin":{"kind":"human"},"timestamp":"2026-11-22T13:50:04Z","message":{"role":"user","content":"сбрось лимит при 100%"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, makeCtx := range []func() (context.Context, context.CancelFunc){
+		func() (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			return ctx, cancel
+		},
+		func() (context.Context, context.CancelFunc) {
+			return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		},
+	} {
+		ctx, cancel := makeCtx()
+		_, err := findUserEvent(ctx, available+":1", roots, []transcriptdb.File{{ID: 51, Path: available, Lines: 1, EvLines: 1}}, failedEventDB{errors.New("raw недоступен")}, nil)
+		cancel()
+		if !errors.Is(err, errTLUnavailable) || errors.Is(err, errApprovalRejected) {
+			t.Fatalf("ctx с доступным файловым fallback должен быть недоступностью: %v", err)
+		}
+		ctx, cancel = makeCtx()
+		_, err = findUserEvent(ctx, available+":1", transcript.EventRoots{}, nil, nil, errors.New("база недоступна"))
+		cancel()
+		if !errors.Is(err, errTLUnavailable) || errors.Is(err, errApprovalRejected) {
+			t.Fatalf("ctx при сбое базы должен быть недоступностью: %v", err)
+		}
+	}
+}
+
+func TestUserEventFromEventsPrefersUserAndRejectsEmpty(t *testing.T) {
+	at := time.Date(2026, 11, 22, 13, 50, 4, 0, time.UTC)
+	ev, err := userEventFromEvents("mix:1", []transcript.Event{
+		{Role: transcript.Think, Time: at, Text: "вопрос агента"},
+		{Role: transcript.User, Time: at, Text: "ответ пользователя"},
+	})
+	if err != nil || ev.Role != string(transcript.User) || ev.Text != "ответ пользователя" {
+		t.Fatalf("среди событий выбрано не пользовательское: %+v, %v", ev, err)
+	}
+	if ev, err := userEventFromEvents("пусто:1", nil); err == nil || ev.Role != "" {
+		t.Fatalf("пустой результат поиска принят: %+v, %v", ev, err)
+	}
+}
+
+func TestFindUserEventRejectsNonUserEventRoles(t *testing.T) {
+	lines := map[string]string{
+		"think": `{"type":"assistant","timestamp":"2026-11-22T13:50:04Z","message":{"id":"m","content":[{"type":"thinking","thinking":"сбрось лимит при 100%"}]}}`,
+		"cmd":   `{"type":"assistant","timestamp":"2026-11-22T13:50:04Z","message":{"id":"m","content":[{"type":"tool_use","id":"c","name":"Bash","input":{"command":"сбрось лимит при 100%"}}]}}`,
+		"out":   `{"type":"user","timestamp":"2026-11-22T13:50:05Z","toolUseResult":{"stdout":"сбрось лимит при 100%"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":"сбрось лимит при 100%"}]}}`,
+	}
+	want := map[string]string{"think": "think", "cmd": "cmd", "out": "out"}
+	for name, line := range lines {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "session.jsonl")
+			if err := os.WriteFile(path, []byte(line+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ev, err := findUserEvent(context.Background(), path+":1", transcript.EventRoots{}, nil, nil, nil)
+			if err != nil || ev.Role != want[name] {
+				t.Fatalf("событие %s: %+v, %v", want[name], ev, err)
+			}
+			when := time.Now().Add(24 * time.Hour)
+			err = checkCodexApproval(context.Background(), func(context.Context, string) (userEvent, error) { return ev, nil }, "«сбрось лимит при 100%» (tl abcdef12:1)", when, time.Now())
+			if err == nil || errors.Is(err, errTLUnavailable) {
+				t.Fatalf("роль %s не привела к отказу: %v", ev.Role, err)
+			}
+		})
+	}
+}
+
+func TestCodexUserEventRootsKeepDatabaseConstraints(t *testing.T) {
+	home := t.TempDir()
+	roots := codexUserEventRoots(transcript.EventRootsForHome(home))
+	if !roots.DatabaseSemantics || !roots.RequireLiveCandidate || !roots.CompactAmbiguous {
+		t.Fatalf("ограничения кандидатов отключены: %+v", roots)
+	}
+	diskRoots := codexFilesystemEventRoots(roots)
+	if diskRoots.DatabaseSemantics || diskRoots.RequireLiveCandidate || diskRoots.CompactAmbiguous {
+		t.Fatalf("ограничения базы остались при файловом поиске: %+v", diskRoots)
+	}
+	path := filepath.Join(home, "session.jsonl")
+	if err := os.WriteFile(path, []byte(`{"type":"user","timestamp":"2026-11-22T13:50:04Z","message":{"role":"user","content":"сбрось лимит при 100%"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := findUserEvent(context.Background(), path+":1", roots, nil, nil, nil); err == nil {
+		t.Fatal("DatabaseSemantics принял файл, которого нет среди кандидатов базы")
 	}
 }
 

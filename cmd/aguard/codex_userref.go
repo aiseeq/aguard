@@ -4,13 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/aiseeq/akit/session"
 	"github.com/aiseeq/akit/transcript"
 	"github.com/aiseeq/akit/transcriptdb"
 )
@@ -65,9 +66,8 @@ func userWords(ev userEvent) string {
 // errApprovalRejected — строка одобрения на окно есть, но не держится на реплике пользователя.
 var errApprovalRejected = errors.New("одобрение не принято")
 
-// errTLUnavailable — tl не ответил или дал сбой чтения транскрипта: строку не проверить на этом проходе, но это не
-// отказ — следующий проход проверит её заново, и лиду переписывать нечего.
-var errTLUnavailable = errors.New("tl не ответил")
+// errTLUnavailable — поиск события по ссылке не ответил: строку не проверить на этом проходе, но это не отказ.
+var errTLUnavailable = errors.New("поиск события по ссылке не ответил")
 
 // checkCodexApproval — текст одобрения держится на реплике пользователя в одобряемом окне: есть цитата «…» не короче
 // codexQuoteMin знаков и ссылка tl на реплику (user или ask), сказанную после начала окна (resetsAt − неделя) и не
@@ -183,35 +183,95 @@ func tlUserRef(ctx context.Context, ref string) (userEvent, error) {
 		return userEvent{}, fmt.Errorf("%w: home: %w", errTLUnavailable, err)
 	}
 	roots := transcript.EventRootsForHome(home)
-	roots.CompactAmbiguous = true
-	roots.DatabaseSemantics = true
-	roots.RequireLiveCandidate = true
+	roots = codexUserEventRoots(roots)
 	client, err := transcriptdb.NewFromEnv()
 	if err != nil {
 		return findUserEvent(ctx, ref, roots, nil, nil, err)
 	}
-	files, dbErr := client.Files(ctx, "1", nil)
+	files, dbErr := filesForUserRef(ctx, ref, home, client)
 	if dbErr != nil {
 		return findUserEvent(ctx, ref, roots, nil, nil, dbErr)
 	}
 	return findUserEvent(ctx, ref, roots, files, client, nil)
 }
 
+// filesForUserRef — метаданные файлов-кандидатов; files FINAL выбирает самую новую запись для каждого пути.
+func filesForUserRef(ctx context.Context, ref, home string, client *transcriptdb.Client) ([]transcriptdb.File, error) {
+	id := ref
+	if parsed, _, ok, err := transcript.ParseEventRef(ref); ok {
+		if err != nil {
+			return nil, fmt.Errorf("разобрать ссылку на событие: %w", err)
+		}
+		id = parsed
+	}
+	id = strings.TrimPrefix(id, "id:")
+	if strings.HasPrefix(id, "~/") {
+		id = filepath.Join(home, id[2:])
+	}
+	if strings.HasSuffix(id, ".jsonl") || strings.ContainsRune(id, filepath.Separator) {
+		if !filepath.IsAbs(id) {
+			abs, err := filepath.Abs(id)
+			if err != nil {
+				return nil, fmt.Errorf("полный путь к транскрипту %q: %w", id, err)
+			}
+			id = abs
+		}
+		return client.Files(ctx, "path = {find_path:String}", map[string]string{"find_path": transcriptdb.String(id)})
+	}
+	if alive, err := session.ForHome(home).Alive(); err != nil && len(alive) == 0 {
+		return nil, fmt.Errorf("прочитать имена живых сессий: %w", err)
+	} else if in, ok := alive[id]; ok {
+		id = in.SessionID
+	}
+	where := "kind != 'codex-ext' AND (startsWith(session, {find_id:String}) OR position(path, {find_id:String}) > 0)"
+	return client.Files(ctx, where, map[string]string{"find_id": transcriptdb.String(id)})
+}
+
+func codexUserEventRoots(roots transcript.EventRoots) transcript.EventRoots {
+	roots.CompactAmbiguous = true
+	roots.DatabaseSemantics = true
+	roots.RequireLiveCandidate = true
+	return roots
+}
+
+// findUserEvent находит событие по ссылке: сначала в кандидатах базы, при ошибке чтения — в файлах, как tl.
 func findUserEvent(ctx context.Context, ref string, roots transcript.EventRoots, files []transcriptdb.File, client transcript.EventDBReader, backendErr error) (userEvent, error) {
+	if ctx.Err() != nil {
+		return userEvent{}, fmt.Errorf("%w: %w", errTLUnavailable, ctx.Err())
+	}
 	if backendErr != nil {
-		slog.New(slog.NewTextHandler(os.Stderr, nil)).Warn("codex userref: transcript database lookup failed; falling back to files", "err", backendErr)
-		// Match tl's filesystem fallback after a database failure; these flags only apply to the DB candidate list.
-		roots.CompactAmbiguous = false
-		roots.DatabaseSemantics = false
-		roots.RequireLiveCandidate = false
+		return findUserEventInFiles(ref, roots, fmt.Errorf("база транскриптов: %w", backendErr))
 	}
 	_, _, events, err := transcript.FindEventsInFiles(ctx, ref, roots, files, client, transcript.EventLookupOptions{})
 	if err != nil {
-		if backendErr != nil {
-			return userEvent{}, fmt.Errorf("%w: database: %v; files: %w", errTLUnavailable, backendErr, err)
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return userEvent{}, fmt.Errorf("%w: ссылка %s: %w", errTLUnavailable, ref, errors.Join(ctx.Err(), err))
+		}
+		if errors.Is(err, transcript.ErrEventQuery) {
+			return findUserEventInFiles(ref, roots, err)
 		}
 		return userEvent{}, fmt.Errorf("искать событие %s в транскриптах: %w", ref, err)
 	}
+	return userEventFromEvents(ref, events)
+}
+
+func findUserEventInFiles(ref string, roots transcript.EventRoots, cause error) (userEvent, error) {
+	roots = codexFilesystemEventRoots(roots)
+	_, _, events, err := transcript.FindEvents(ref, roots)
+	if err != nil {
+		return userEvent{}, fmt.Errorf("%w: ссылка %s: база: %v; файлы: %w", errTLUnavailable, ref, cause, err)
+	}
+	return userEventFromEvents(ref, events)
+}
+
+func codexFilesystemEventRoots(roots transcript.EventRoots) transcript.EventRoots {
+	roots.CompactAmbiguous = false
+	roots.DatabaseSemantics = false
+	roots.RequireLiveCandidate = false
+	return roots
+}
+
+func userEventFromEvents(ref string, events []transcript.Event) (userEvent, error) {
 	if len(events) == 0 {
 		return userEvent{}, fmt.Errorf("ссылка %s: событие не найдено", ref)
 	}

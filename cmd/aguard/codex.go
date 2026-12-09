@@ -361,7 +361,7 @@ func (a *app) codexReadAll(ctx context.Context, cfg *codexwatch.Config) ([]codex
 			what := "файл одобрений не прочитан — взвод не действует"
 			switch {
 			case errors.Is(err, errTLUnavailable):
-				what = "tl не ответил — строка «да» не проверена, взвод на этот проход не действует"
+				what = "поиск события по ссылке не ответил — строка «да» не проверена, взвод на этот проход не действует"
 				r.ArmUnavailable = err.Error()
 			case errors.Is(err, errApprovalRejected):
 				what = "строка «да» на окно не держится на реплике пользователя — взвод не действует"
