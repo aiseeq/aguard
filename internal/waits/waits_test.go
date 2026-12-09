@@ -63,6 +63,17 @@ func TestParseAccountDialogEvidence(t *testing.T) {
 	}
 }
 
+func TestAccountDialogErrorSkipsOrdinaryAssistantBeforeJSONMap(t *testing.T) {
+	line := []byte(`{"type":"assistant","isApiErrorMessage":false,"message":"This session belongs to another account"}`)
+	if got := testing.AllocsPerRun(100, func() {
+		if accountDialogError(line, false) {
+			t.Fatal("обычный ответ не должен считаться отказом API")
+		}
+	}); got != 0 {
+		t.Fatalf("обычная строка assistant выделяет память до проверки isApiErrorMessage: %v allocs/run", got)
+	}
+}
+
 func write(t *testing.T, path string, lines ...string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

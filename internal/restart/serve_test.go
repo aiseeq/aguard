@@ -181,7 +181,14 @@ func TestAnswerAccountDialogScreenBlocksEveryAction(t *testing.T) {
 	now := time.Now()
 	w := newSessionWorld(t, worldTimes{now: now, turnAgo: 20 * time.Minute, ttyAgo: 30 * time.Minute})
 	w.link(t, 4243)
+	reads := 0
+	promptReads := 0
+	w.p.prompt = func(int) (screen.Prompt, error) {
+		promptReads++
+		return screen.Empty, nil
+	}
 	w.p.screenLines = func(int) ([]string, error) {
+		reads++
 		return []string{
 			"This session belongs to another account",
 			"❯ Exit Claude Code",
@@ -203,6 +210,9 @@ func TestAnswerAccountDialogScreenBlocksEveryAction(t *testing.T) {
 		}) {
 			t.Errorf("%s: нет довода account-dialog: %+v", label, reasons)
 		}
+	}
+	if reads != 2 || promptReads != 0 {
+		t.Fatalf("два state прочитали экран screenLines=%d, prompt=%d; want по одному чтению строк", reads, promptReads)
 	}
 }
 

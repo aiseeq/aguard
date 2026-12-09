@@ -20,10 +20,11 @@ import (
 )
 
 type accountDialogEntry struct {
-	AccountUUID string `json:"account_uuid,omitempty"`
-	Name        string `json:"name,omitempty"`
-	Stalled     bool   `json:"stalled,omitempty"`
-	Sent        bool   `json:"sent,omitempty"`
+	AccountUUID   string `json:"account_uuid,omitempty"`
+	Name          string `json:"name,omitempty"`
+	Stalled       bool   `json:"stalled,omitempty"`
+	Sent          bool   `json:"sent,omitempty"`
+	FailureLogged bool   `json:"failure_logged,omitempty"`
 }
 
 type accountDialogState struct {
@@ -186,7 +187,7 @@ func applyAccountDialogEvent(entries map[string]accountDialogEntry, projects str
 			entry.AccountUUID = owner
 		}
 		if !entry.Stalled {
-			entry.Stalled, entry.Sent = true, false
+			entry.Stalled, entry.Sent, entry.FailureLogged = true, false, false
 		}
 		entries[key] = entry
 	case waits.KindAssistantReply:
@@ -226,10 +227,15 @@ func (a *app) sendAccountDialogAlerts(entries map[string]accountDialogEntry, con
 		msg := fmt.Sprintf("сессия %s стоит в окне учётки: начата под %s, вход сейчас %s; пункт выбирает пользователь",
 			name, startedAs, current)
 		if err := a.accountDialogSendNow(alive, lead, false, guide.Kind("account-dialog.stalled"), msg); err != nil {
-			errs = append(errs, fmt.Errorf("сессия %s: %w", key, err))
+			if !entry.FailureLogged {
+				errs = append(errs, fmt.Errorf("сессия %s: %w", key, err))
+				entry.FailureLogged = true
+				entries[key] = entry
+				changed = true
+			}
 			continue
 		}
-		entry.Sent = true
+		entry.Sent, entry.FailureLogged = true, false
 		entries[key] = entry
 		changed = true
 	}

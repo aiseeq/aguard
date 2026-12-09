@@ -107,6 +107,27 @@ func TestAccountDialogMailOncePerEpisode(t *testing.T) {
 	}
 }
 
+func TestAccountDialogLogsSendFailureOncePerEpisode(t *testing.T) {
+	a, transcript, _ := accountDialogFixture(t)
+	if err := a.accountDialogRound("lead@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	appendAccountDialog(t, transcript, accountNameRecord, accountOwnerRecord, accountDialogRecord)
+	var logs bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logs, nil))
+	a.accountDialogSend = func(_ map[string]session.Info, _ string, _ bool, _ guide.Kind, _ string) error {
+		return fmt.Errorf("lead is not alive")
+	}
+	for range 3 {
+		if err := a.accountDialogRound("lead@example.com"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := strings.Count(logs.String(), "lead is not alive"); got != 1 {
+		t.Fatalf("ошибка отправки залогирована %d раз за эпизод, want 1: %s", got, logs.String())
+	}
+}
+
 func TestAccountDialogRegisteredLetterUsesRealGuideValidation(t *testing.T) {
 	a, _, _ := accountDialogFixture(t)
 	a.accountDialogSend = nil

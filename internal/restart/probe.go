@@ -203,12 +203,16 @@ func state(p paths, cache *scanCache, pid int, now time.Time, f *facts, children
 	if f.Children, err = children.get(p.proc, pid, p.scanChildren); err != nil {
 		fail(err)
 	}
-	if f.Prompt, err = p.prompt(pid); err != nil {
-		f.PromptErr = err.Error()
-	}
 	if p.screenLines != nil {
 		if lines, screenErr := p.screenLines(pid); screenErr == nil {
+			f.Prompt = screen.Parse(lines)
 			f.AccountDialog = accountDialogScreen(lines)
+		} else {
+			f.PromptErr = screenErr.Error()
+		}
+	} else if p.prompt != nil {
+		if f.Prompt, err = p.prompt(pid); err != nil {
+			f.PromptErr = err.Error()
 		}
 	}
 	c := f.Transcript.Context

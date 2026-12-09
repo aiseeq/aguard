@@ -48,16 +48,44 @@ var accountMarkers = [][]byte{[]byte(`This session belongs to another account`),
 // AccountDialogError recognizes the account-selection API refusal in a transcript line.
 // It deliberately requires an assistant API error and the dialog's exact identifying phrase.
 func AccountDialogError(b []byte) bool {
+	var header struct {
+		Type       string `json:"type"`
+		IsAPIError bool   `json:"isApiErrorMessage"`
+		APIError   string `json:"apiError"`
+	}
+	if json.Unmarshal(b, &header) != nil || header.Type != "assistant" || !header.IsAPIError {
+		return false
+	}
+	if header.APIError == "stored_login_refused" {
+		return true
+	}
+	return accountDialogErrorText(b)
+}
+
+func accountDialogError(b []byte, isAPIError bool) bool {
+	if !isAPIError {
+		return false
+	}
+	var header struct {
+		APIError string `json:"apiError"`
+	}
+	if json.Unmarshal(b, &header) != nil {
+		return false
+	}
+	if header.APIError == "stored_login_refused" {
+		return true
+	}
+	return accountDialogErrorText(b)
+}
+
+func accountDialogErrorText(b []byte) bool {
 	var v any
 	if json.Unmarshal(b, &v) != nil {
 		return false
 	}
 	raw, ok := v.(map[string]any)
-	if !ok || raw["type"] != "assistant" || raw["isApiErrorMessage"] != true {
+	if !ok {
 		return false
-	}
-	if raw["apiError"] == "stored_login_refused" {
-		return true
 	}
 	return hasAccountDialogText(raw)
 }
@@ -150,7 +178,7 @@ func parseEvent(b []byte, accountEvents bool) (ev Event, ok bool, name string, e
 	}
 	ev = Event{At: r.Timestamp}
 	switch {
-	case AccountDialogError(b):
+	case accountDialogError(b, r.IsAPIError):
 		ev.Kind, ev.Detail = KindAPIError, r.Error
 		return ev, true, "", nil
 	case r.Type == "agent-name":
@@ -176,7 +204,7 @@ func parseAccountEvent(b []byte, r line) (Event, bool) {
 	switch {
 	case r.Type == "session-owner":
 		return Event{At: r.Timestamp, Kind: KindSessionOwner, AccountUUID: r.AccountUUID}, true
-	case AccountDialogError(b):
+	case accountDialogError(b, r.IsAPIError):
 		return Event{At: r.Timestamp, Kind: KindAccountDialog}, true
 	case r.Type == "assistant" && !r.IsAPIError:
 		return Event{At: r.Timestamp, Kind: KindAssistantReply}, true
