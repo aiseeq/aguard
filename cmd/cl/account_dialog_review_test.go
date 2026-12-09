@@ -45,7 +45,7 @@ func runAccountProbe(t *testing.T, items []string, redraw func(prev, next int, i
 		}
 	}
 	screen.WriteString("\r\n  Enter to confirm · Esc to exit\r\n")
-	if _, err := w.Write([]byte(screen.String())); err != nil {
+	if _, err := serialWrite(w, []byte(screen.String())); err != nil {
 		t.Fatal(err)
 	}
 	var win trustWindow
@@ -77,13 +77,13 @@ func runAccountProbe(t *testing.T, items []string, redraw func(prev, next int, i
 					if sel < len(items)-1 {
 						sel++
 					}
-					_, _ = w.Write([]byte(redraw(prev, sel, items)))
+					_, _ = serialWrite(w, []byte(redraw(prev, sel, items)))
 				case strings.HasPrefix(s, "\r"):
 					s = s[1:]
 					mu.Lock()
 					res.entered = sel
 					mu.Unlock()
-					_, _ = w.Write([]byte("\x1b[2J\x1b[HClaude Code v2.1.340\r\n❯ "))
+					_, _ = serialWrite(w, []byte("\x1b[2J\x1b[HClaude Code v2.1.340\r\n❯ "))
 				default:
 					s = s[1:]
 				}
@@ -169,15 +169,15 @@ func TestReviewProbeSecondWindowAfterFailure(t *testing.T) {
 	w := newTrustWatch("", nil, func(win trustWindow) { got <- win })
 	defer w.close()
 	full := "This session belongs to another account\r\nStarted as b@example.com\r\nLogged in as a@example.com\r\n❯ Exit Claude Code\r\n  Change login\r\n  Continue, and don't ask again\r\nEnter to confirm · Esc to exit\r\n"
-	_, _ = w.Write([]byte(full))
+	_, _ = serialWrite(w, []byte(full))
 	<-got
 	w.finishAccountDialog()
 	if w.accountActive {
 		t.Fatal("accountActive остался установлен после неудачной попытки")
 	}
 	// Окно закрыто пользователем; позднее оно возникает снова в той же PTY.
-	_, _ = w.Write([]byte("\x1b[2J\x1b[HClaude Code v2.1.340\r\n❯ " + strings.Repeat("x", 70<<10) + "\r\n"))
-	_, _ = w.Write([]byte(full))
+	_, _ = serialWrite(w, []byte("\x1b[2J\x1b[HClaude Code v2.1.340\r\n❯ "+strings.Repeat("x", 70<<10)+"\r\n"))
+	_, _ = serialWrite(w, []byte(full))
 	select {
 	case win := <-got:
 		if !win.account {
@@ -194,11 +194,11 @@ func BenchmarkReviewWriteSteady(b *testing.B) {
 	defer w.close()
 	chunk := []byte(strings.Repeat("\x1b[38;2;1;2;3mЭто строка вывода REPL с текстом и цветом\x1b[39m\r\n", 40)) // ~2,4 КиБ
 	for range 40 {
-		_, _ = w.Write(chunk)
+		_, _ = serialWrite(w, chunk)
 	}
 	b.SetBytes(int64(len(chunk)))
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _ = w.Write(chunk)
+		_, _ = serialWrite(w, chunk)
 	}
 }

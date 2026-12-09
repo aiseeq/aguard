@@ -85,8 +85,8 @@ func rv2Run(t *testing.T, items []string, style string, redraw func(int, int, []
 	got := make(chan trustWindow, 4)
 	w := newTrustWatch("", nil, func(win trustWindow) { got <- win })
 	defer w.close()
-	_, _ = w.Write([]byte("Claude Code v2.1.340\r\n❯ \r\n"))
-	_, _ = w.Write([]byte(rv2Frame(items, style)))
+	_, _ = serialWrite(w, []byte("Claude Code v2.1.340\r\n❯ \r\n"))
+	_, _ = serialWrite(w, []byte(rv2Frame(items, style)))
 	select {
 	case <-got:
 		result.detected = true
@@ -113,13 +113,13 @@ func rv2Run(t *testing.T, items []string, style string, redraw func(int, int, []
 					if sel < len(items)-1 {
 						sel++
 					}
-					_, _ = w.Write([]byte(redraw(prev, sel, items, style)))
+					_, _ = serialWrite(w, []byte(redraw(prev, sel, items, style)))
 				case strings.HasPrefix(pending, "\r"):
 					pending = pending[1:]
 					mu.Lock()
 					result.entered = sel
 					mu.Unlock()
-					_, _ = w.Write([]byte("\x1b[2J\x1b[HClaude Code v2.1.340\r\n❯ "))
+					_, _ = serialWrite(w, []byte("\x1b[2J\x1b[HClaude Code v2.1.340\r\n❯ "))
 				default:
 					pending = pending[1:]
 				}
@@ -179,7 +179,7 @@ func TestAccountDialogQuotedConversationNeverEntersAndCanRecover(t *testing.T) {
 				c.handleTrustWindow(win, w)
 			})
 			defer w.close()
-			_, _ = w.Write([]byte("Claude Code v2.1.340\r\n❯ \r\n● Окно выглядело так:\r\n\r\n"))
+			_, _ = serialWrite(w, []byte("Claude Code v2.1.340\r\n❯ \r\n● Окно выглядело так:\r\n\r\n"))
 			var quote strings.Builder
 			rows := []string{"This session belongs to another account", "", "Started as    b@example.com", "Logged in as  a@example.com", "", "❯ Exit Claude Code", "  Change login", "  Copy to a@example.com and continue", "  Continue, and don't ask again for b@example.com → a@example.com", "", "Enter to confirm · Esc to exit"}
 			for i, row := range rows {
@@ -189,7 +189,7 @@ func TestAccountDialogQuotedConversationNeverEntersAndCanRecover(t *testing.T) {
 				}
 				quote.WriteString(prefix + row + "\r\n")
 			}
-			if _, err := w.Write([]byte(quote.String())); err != nil {
+			if _, err := serialWrite(w, []byte(quote.String())); err != nil {
 				t.Fatal(err)
 			}
 			select {
@@ -220,15 +220,15 @@ func TestAccountDialogQuotedConversationNeverEntersAndCanRecover(t *testing.T) {
 				t.Fatal("ожидалась одна проверочная стрелка вниз")
 			}
 			// The input-field redraw arrives as two writes. It must not authorize Enter.
-			_, _ = w.Write([]byte("\x1b[1B"))
-			_, _ = w.Write([]byte("❯"))
+			_, _ = serialWrite(w, []byte("\x1b[1B"))
+			_, _ = serialWrite(w, []byte("❯"))
 			select {
 			case got := <-input:
 				t.Fatalf("после цитаты отправлены лишние клавиши: %q", got)
 			case <-time.After(250 * time.Millisecond):
 			}
-			_, _ = w.Write([]byte("\x1b[2JClaude Code v2.1.340\r\n❯ \r\n"))
-			_, _ = w.Write([]byte(rv2Frame(rv2FourItems, "spaces")))
+			_, _ = serialWrite(w, []byte("\x1b[2JClaude Code v2.1.340\r\n❯ \r\n"))
+			_, _ = serialWrite(w, []byte(rv2Frame(rv2FourItems, "spaces")))
 			select {
 			case win := <-detected:
 				if !win.account {
@@ -292,7 +292,7 @@ func TestAccountDialogQuotedFieldRedrawsNeverEnter(t *testing.T) {
 								downs++
 								mu.Unlock()
 								if redraw != "" {
-									_, _ = w.Write([]byte(redraw))
+									_, _ = serialWrite(w, []byte(redraw))
 								}
 							case strings.HasPrefix(s, "\r"):
 								s = s[1:]
@@ -313,7 +313,7 @@ func TestAccountDialogQuotedFieldRedrawsNeverEnter(t *testing.T) {
 					}
 					quote.WriteString(rowPrefix + row + "\r\n")
 				}
-				_, _ = w.Write([]byte("Claude Code v2.1.340\r\n❯ \r\n● Quoted dialog:\r\n\r\n" + quote.String()))
+				_, _ = serialWrite(w, []byte("Claude Code v2.1.340\r\n❯ \r\n● Quoted dialog:\r\n\r\n"+quote.String()))
 				select {
 				case <-done:
 				case <-time.After(3 * time.Second):
@@ -365,15 +365,15 @@ func TestAccountDialogSecondWindowWithoutClear(t *testing.T) {
 	got := make(chan trustWindow, 4)
 	w := newTrustWatch("", nil, func(win trustWindow) { got <- win })
 	defer w.close()
-	_, _ = w.Write([]byte(rv2Frame(rv2FourItems, "spaces")))
+	_, _ = serialWrite(w, []byte(rv2Frame(rv2FourItems, "spaces")))
 	select {
 	case <-got:
 	case <-time.After(time.Second):
 		t.Fatal("первое окно не распознано")
 	}
 	w.finishAccountDialog()
-	_, _ = w.Write([]byte("ответ модели\r\n❯ \r\n"))
-	_, _ = w.Write([]byte(rv2Frame(rv2FourItems, "spaces")))
+	_, _ = serialWrite(w, []byte("ответ модели\r\n❯ \r\n"))
+	_, _ = serialWrite(w, []byte(rv2Frame(rv2FourItems, "spaces")))
 	select {
 	case win := <-got:
 		if !win.account {
@@ -395,7 +395,7 @@ func TestAccountDialogSplitFramesAndAgentFailureSequence(t *testing.T) {
 		w := newTrustWatch("", nil, func(win trustWindow) { got <- win })
 		defer w.close()
 		for _, chunk := range chunks {
-			if _, err := w.Write([]byte(chunk)); err != nil {
+			if _, err := serialWrite(w, []byte(chunk)); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -431,7 +431,7 @@ func TestAccountDialogRequiresExitInitiallySelected(t *testing.T) {
 	got := make(chan trustWindow, 1)
 	w := newTrustWatch("", nil, func(win trustWindow) { got <- win })
 	defer w.close()
-	_, _ = w.Write([]byte(frame))
+	_, _ = serialWrite(w, []byte(frame))
 	select {
 	case win := <-got:
 		t.Fatalf("неверное начальное выделение запустило обработчик: %+v", win)
@@ -444,12 +444,12 @@ func BenchmarkAccountDialogWriteSteady(b *testing.B) {
 	defer w.close()
 	chunk := []byte(strings.Repeat("\x1b[38;2;1;2;3mЭто строка вывода REPL с текстом и цветом\x1b[39m\r\n", 40))
 	for range 40 {
-		_, _ = w.Write(chunk)
+		_, _ = serialWrite(w, chunk)
 	}
 	b.SetBytes(int64(len(chunk)))
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _ = w.Write(chunk)
+		_, _ = serialWrite(w, chunk)
 	}
 }
 
@@ -458,11 +458,21 @@ func BenchmarkAccountDialogWriteThis(b *testing.B) {
 	defer w.close()
 	chunk := []byte(strings.Repeat("\x1b[38;2;1;2;3mThis is a REPL output line with color\x1b[39m\r\n", 40))
 	for range 40 {
-		_, _ = w.Write(chunk)
+		_, _ = serialWrite(w, chunk)
 	}
 	b.SetBytes(int64(len(chunk)))
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _ = w.Write(chunk)
+		_, _ = serialWrite(w, chunk)
 	}
+}
+
+// serialWriteMu упорядочивает записи тестов в trustWatch: в cl вывод PTY пишет одна горутина (io.Copy),
+// а тесты окна учётки пишут перерисовку из горутины-«терминала» параллельно основной.
+var serialWriteMu sync.Mutex
+
+func serialWrite(w *trustWatch, p []byte) (int, error) {
+	serialWriteMu.Lock()
+	defer serialWriteMu.Unlock()
+	return w.Write(p)
 }
