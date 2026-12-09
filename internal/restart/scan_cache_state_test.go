@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -477,52 +476,4 @@ func BenchmarkScanCacheStartup(b *testing.B) {
 			_ = s.scan.facts(time.Now())
 		}
 	})
-}
-
-// Застой в окне учётки переживает сохранение и загрузку разбора (перезапуск демона): флаг восстановлен из записи
-// окна, довод account-dialog стоит без чтения экрана, хотя транскрипт после загрузки не перечитывается.
-func TestScanCacheRestoreKeepsAccountDialogStalled(t *testing.T) {
-	now := time.Now()
-	dialog := `{"type":"assistant","timestamp":"` + now.UTC().Format(time.RFC3339Nano) + `","isApiErrorMessage":true,"apiError":"stored_login_refused","error":"invalid_request"}`
-	w := newSessionWorld(t, worldTimes{now: now, turnAgo: 20 * time.Minute, ttyAgo: 30 * time.Minute}, dialog)
-	w.link(t, 4249)
-	w.p.screenLines = func(int) ([]string, error) { return []string{"❯ ", "Enter to send"}, nil }
-	cfg, cc := Default(t.TempDir(), t.TempDir()), DefaultCompact()
-	hasDialog := func(a Answer) map[string]bool {
-		got := map[string]bool{}
-		for label, reasons := range map[string][]Reason{
-			"restart": a.Against, "compact": a.CompactAgainst, "reset": a.ResetAgainst,
-		} {
-			got[label] = slices.ContainsFunc(reasons, func(r Reason) bool { return r.Code == "account-dialog" })
-		}
-		return got
-	}
-	want := map[string]bool{"restart": true, "compact": true, "reset": true}
-
-	statePath := filepath.Join(t.TempDir(), "restart", "state.json")
-	j := NewJudge(t.TempDir())
-	j.paths = &w.p
-	j.statePath = statePath
-	if got := hasDialog(j.Answer(&cfg, &cc, Request{V: Version, Pid: 4249}, now)); !reflect.DeepEqual(got, want) {
-		t.Fatalf("до сохранения довод account-dialog: %v", got)
-	}
-	if err := j.SaveScanCache(now); err != nil {
-		t.Fatal(err)
-	}
-
-	restarted := NewJudge(t.TempDir())
-	restarted.paths = &w.p
-	if err := restarted.LoadScanCache(statePath, now); err != nil {
-		t.Fatal(err)
-	}
-	c := restarted.caches[4249]
-	if c == nil || c.scan.scan == nil {
-		t.Fatalf("разбор сессии 4249 не восстановлен: %+v", restarted.caches)
-	}
-	if !c.scan.scan.accountDialogStalled || c.scan.scan.accountDialogLine != dialog+"\n" {
-		t.Fatalf("после загрузки застой %v, запись окна %q", c.scan.scan.accountDialogStalled, c.scan.scan.accountDialogLine)
-	}
-	if got := hasDialog(restarted.Answer(&cfg, &cc, Request{V: Version, Pid: 4249}, now)); !reflect.DeepEqual(got, want) {
-		t.Errorf("после загрузки разбора довод account-dialog: %v", got)
-	}
 }

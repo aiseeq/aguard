@@ -23,7 +23,7 @@ var scanStateRoots = []string{"newScan", "scanFromState", "transcriptScan"}
 
 // scanRecomputed — функции, чей результат снимок не хранит: scanFromState зовёт их заново при загрузке,
 // поэтому их внешние зависимости (akit) сторожу не нужны.
-var scanRecomputed = map[string]bool{"commandWaits": true, "accountDialogStalled": true}
+var scanRecomputed = map[string]bool{"commandWaits": true}
 
 // TestScanCacheLogicFingerprint — сторож версии кеша разбора: хеш файлов пакета, от которых зависит состояние
 // transcriptScan, сверяется со scanCacheLogicSHA256. Файлы выводятся из кода: объявления пакета, достижимые

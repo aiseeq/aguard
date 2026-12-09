@@ -137,24 +137,6 @@ func TestDecideAgainst(t *testing.T) {
 	}
 }
 
-func TestAccountDialogScreenRequiresTitleAndExit(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		lines []string
-		want  bool
-	}{
-		{"title and exit", []string{"This session belongs to another account", "Exit Claude Code"}, true},
-		{"title without exit", []string{"This session belongs to another account"}, false},
-		{"exit without title", []string{"Exit Claude Code"}, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := accountDialogScreen(tc.lines); got != tc.want {
-				t.Fatalf("accountDialogScreen(%q) = %v, want %v", tc.lines, got, tc.want)
-			}
-		})
-	}
-}
-
 // Свои таймеры текущей беседы --resume возвращает.
 func TestDecideCrons(t *testing.T) {
 	f := idleFacts()

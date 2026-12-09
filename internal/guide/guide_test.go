@@ -268,8 +268,6 @@ func TestLetterRegistryMatchesSendCalls(t *testing.T) {
 					idx = 1
 				case "cpuSend":
 					idx = 3
-				case "accountDialogSendNow":
-					idx = 3
 				}
 				if name == "nightEmail" && len(x.Args) > 3 {
 					if id, ok := x.Args[3].(*ast.Ident); ok && id.Name == "kind" {
@@ -319,20 +317,6 @@ func TestLetterRegistryMatchesSendCalls(t *testing.T) {
 					}
 				case *ast.Ident:
 					forwarded := v.Name == "kind" && (enclosing == "sendAlive" || enclosing == "sendUrgent" || enclosing == "sendSocket" || enclosing == "deliverSocket" || enclosing == "tmpSend" || enclosing == "nightEmail" || enclosing == "codexSend" || enclosing == "cpuSend" || enclosing == "nightRound")
-					if !forwarded && v.Name == "kind" && enclosing == "accountDialogSendNow" && enclosingBody != nil {
-						ast.Inspect(enclosingBody, func(inner ast.Node) bool {
-							call, ok := inner.(*ast.CallExpr)
-							if !ok || len(call.Args) <= 3 {
-								return true
-							}
-							selector, ok := call.Fun.(*ast.SelectorExpr)
-							arg, argOK := call.Args[3].(*ast.Ident)
-							if ok && selector.Sel.Name == "sendAlive" && argOK && arg.Name == v.Name {
-								forwarded = true
-							}
-							return true
-						})
-					}
 					forwarded = forwarded || v.Name == "guideKind" && (enclosing == "diskSend" || enclosing == "diskFreeLetter" || enclosing == "ioSend" || enclosing == "tmpSend" || enclosing == "nightEmail")
 					mappedAt := token.NoPos
 					if enclosingBody != nil {
@@ -448,7 +432,7 @@ func isSendFunction(name string) bool {
 }
 
 func TestGuideHasAllObserverSections(t *testing.T) {
-	want := []string{"bgtask", "remote", "orphans", "night", "disk", "disk, track", "names_table", "io_route", "codex", "tmp", "cpu", "ceiling", "sigguard", "said", "queue", "claude-tmp", "btrfs", "liveness", "forkguard", "account-dialog"}
+	want := []string{"bgtask", "remote", "orphans", "night", "disk", "disk, track", "names_table", "io_route", "codex", "tmp", "cpu", "ceiling", "sigguard", "said", "queue", "claude-tmp", "btrfs", "liveness", "forkguard"}
 	seen := map[string]bool{}
 	for _, x := range Letters() {
 		seen[x.Observer] = true

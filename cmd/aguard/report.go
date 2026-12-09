@@ -115,7 +115,6 @@ func (a *app) reportSpecs(cfg *config.Config) []activity.Spec {
 		{Name: "memory", Looped: true, Extra: a.memoryLines},
 		{Name: "ceiling", Looped: true},
 		{Name: "waits", Looped: true, Extra: a.waitsLines},
-		{Name: "account-dialog", Looped: true},
 		{Name: "agentwaits", Looped: true},
 		{Name: "restart", Mode: cfg.Restart.Mode},
 		{Name: "compact", Mode: cfg.Compact.Mode, Looped: cfg.Compact.Mode != restart.CompactOff},

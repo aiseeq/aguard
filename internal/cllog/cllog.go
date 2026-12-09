@@ -117,6 +117,16 @@ func TrustConfirmed(dir string) string {
 	return fmt.Sprintf(trustDone+"%s: Claude Code не сохраняет доверие к домашней папке", dir)
 }
 
+// AccountDialogContinued records that cl chose the persistent continue option.
+func AccountDialogContinued() string {
+	return "сам выбрал «Continue, and don't ask again» в окне учётки"
+}
+
+// AccountDialogNotSelected records that cl did not confirm the requested account dialog choice.
+func AccountDialogNotSelected(wait time.Duration) string {
+	return fmt.Sprintf("не подтвердил выбор «Continue, and don't ask again» в окне учётки за %s", wait.Round(time.Second))
+}
+
 // TrustAddedDir — cl подтвердил папку, которую сам передал через --add-dir.
 func TrustAddedDir(dir string) string {
 	return fmt.Sprintf(trustDone+"%s: папка передана cl через --add-dir", dir)

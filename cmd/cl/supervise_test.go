@@ -374,7 +374,7 @@ func TestNext(t *testing.T) {
 	}
 }
 
-func TestAccountDialogAnswerWritesNoPTYBytes(t *testing.T) {
+func TestScreenAnswerWritesNoPTYBytes(t *testing.T) {
 	cfg := defaultConfig(t.TempDir())
 	cfg.Restart.Mode, cfg.Restart.TypeMode = modeAct, modeAct
 	r, w, err := os.Pipe()
@@ -384,9 +384,9 @@ func TestAccountDialogAnswerWritesNoPTYBytes(t *testing.T) {
 	l := launcher{name: "session-a", console: &console{master: w}}
 	a := restart.Answer{
 		SessionID:      "s1",
-		Verdict:        restart.Verdict{Against: []restart.Reason{{Code: "account-dialog", Text: "сессия стоит в окне учётки"}}},
-		CompactAgainst: []restart.Reason{{Code: "account-dialog", Text: "сессия стоит в окне учётки"}},
-		ResetAgainst:   []restart.Reason{{Code: "account-dialog", Text: "сессия стоит в окне учётки"}},
+		Verdict:        restart.Verdict{Against: []restart.Reason{{Code: "screen", Text: "на экране открыто окно выбора Claude Code"}}},
+		CompactAgainst: []restart.Reason{{Code: "screen", Text: "на экране открыто окно выбора Claude Code"}},
+		ResetAgainst:   []restart.Reason{{Code: "screen", Text: "на экране открыто окно выбора Claude Code"}},
 	}
 	out, _ := l.next(cfg, time.Now(), 7, a, nil, journalKeys{})
 	if out.typed != "" {
@@ -401,7 +401,7 @@ func TestAccountDialogAnswerWritesNoPTYBytes(t *testing.T) {
 	}
 	_ = r.Close()
 	if len(got) != 0 {
-		t.Fatalf("account-dialog answer wrote to pty: %q", got)
+		t.Fatalf("screen answer wrote to pty: %q", got)
 	}
 }
 

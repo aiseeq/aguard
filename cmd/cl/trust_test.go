@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,115 @@ import (
 )
 
 const trustDialog = "testdata/trust-dialog.raw"
+
+const accountDialogScreen = "This session belongs to another account\r\n" +
+	"❯ Exit Claude Code\r\n" +
+	"  Change login\r\n" +
+	"  Continue, and don't ask again for b@example.com → a@example.com\r\n" +
+	"Enter to confirm · Esc to exit\r\n"
+
+func TestAccountDialogRecognitionAndSelection(t *testing.T) {
+	if !accountDialogScreenText([]byte(accountDialogScreen)) {
+		t.Fatal("полное окно учётки не распознано")
+	}
+	for _, raw := range []string{
+		"This session belongs to another account, so nothing was sent",
+		"This session belongs to another account\r\nContinue, and don't ask again\r\nEnter to confirm",
+		"❯ Exit Claude Code\r\nContinue, and don't ask again\r\nEnter to confirm",
+	} {
+		if accountDialogScreenText([]byte(raw)) {
+			t.Errorf("неполный/другой экран распознан как окно учётки: %q", raw)
+		}
+	}
+
+	oldWait, oldSettle, oldEnter := trustSelectWait, trustSettle, trustEnterWait
+	trustSelectWait, trustSettle, trustEnterWait = time.Second, 0, time.Second
+	t.Cleanup(func() { trustSelectWait, trustSettle, trustEnterWait = oldWait, oldSettle, oldEnter })
+
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	var notes []string
+	c := &console{master: writer, note: func(s string) { notes = append(notes, s) }}
+	w := newTrustWatch("", nil, func(trustWindow) {})
+	defer w.close()
+	done := make(chan struct{})
+	go func() { c.confirmAccountDialog(w); close(done) }()
+
+	read := func(n int) []byte {
+		t.Helper()
+		type result struct {
+			b   []byte
+			err error
+		}
+		ch := make(chan result, 1)
+		go func() {
+			b := make([]byte, n)
+			_, err := io.ReadFull(reader, b)
+			ch <- result{b: b, err: err}
+		}()
+		select {
+		case r := <-ch:
+			if r.err != nil {
+				t.Fatalf("не прочитаны %d байт команды: %v", n, r.err)
+			}
+			return r.b
+		case <-time.After(time.Second):
+			t.Fatalf("cl не отправил %d байт команды", n)
+			return nil
+		}
+	}
+	readDown := func(redraw string) {
+		t.Helper()
+		got := read(len(keyDown))
+		if string(got) != keyDown {
+			t.Fatalf("получено %q, ожидалось нажатие вниз", got)
+		}
+		if _, err := w.Write([]byte(redraw)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readDown("\x1b[1B❯ Change login")
+	readDown("\x1b[1B❯Continue, and don't ask again for b@example.com → a@example.com")
+	confirmed := read(1)
+	if string(confirmed) != "\r" {
+		t.Fatalf("получено подтверждение %q, ожидался Enter", confirmed)
+	}
+	if _, err := w.Write([]byte("Claude Code v2.1.326\r\n❯ ")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("обработчик не завершился")
+	}
+	if !slices.Contains(notes, cllog.AccountDialogContinued()) {
+		t.Fatalf("действие не записано в журнал: %q", notes)
+	}
+}
+
+func TestAccountDialogDetectedAfterInitialScreen(t *testing.T) {
+	seen := make(chan trustWindow, 1)
+	w := newTrustWatch("", nil, func(win trustWindow) { seen <- win })
+	defer w.close()
+	if _, err := w.Write([]byte("Claude Code v2.1.326\r\n❯ ")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte(accountDialogScreen)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case win := <-seen:
+		if !win.account || win.key != "account-dialog" {
+			t.Fatalf("позднее окно распознано неверно: %+v", win)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("окно после первого экрана не распознано")
+	}
+}
 
 func readTrust(t *testing.T, name string) []byte {
 	t.Helper()

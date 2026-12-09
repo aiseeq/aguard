@@ -144,10 +144,6 @@ type app struct {
 	nightFb                    fallbackState   // запуски запасного Сна; nil — ещё не прочитано из fallback.json
 	units                      unitRunner      // запуск запасного Сна отдельным unit; nil — запасной Сон не запускается (ошибка)
 	projects                   string
-	accountDialogProjects      string // подмена путей наблюдателя в тестах
-	accountDialogConfig        string
-	accountDialogAlive         func() (map[string]session.Info, error)
-	accountDialogSend          func(map[string]session.Info, string, bool, guide.Kind, string) error
 	reg                        session.Registry
 	uid                        int
 	workerJobsDir              string
@@ -612,8 +608,6 @@ func (a *app) watchers(mw *memwatch.Watcher, judge *restart.Judge) []watcher {
 			func(c *config.Config) time.Duration { return c.Memory.Interval.D() }},
 		{"waits", func(_ context.Context, c *config.Config) error { return a.waitsRound(&c.Waits, false) },
 			func(c *config.Config) time.Duration { return c.Waits.Interval.D() }},
-		{"account-dialog", func(_ context.Context, c *config.Config) error { return a.accountDialogRound(c.Lead) },
-			func(*config.Config) time.Duration { return time.Minute }},
 		{"agentwaits", func(_ context.Context, c *config.Config) error { return a.agentwaitsRound(&c.Agentwaits, false) },
 			func(c *config.Config) time.Duration { return c.Agentwaits.Interval.D() }},
 		{"compact", func(_ context.Context, c *config.Config) error { return a.compactRound(judge, c, false) },

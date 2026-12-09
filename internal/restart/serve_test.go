@@ -230,72 +230,13 @@ func TestAnswerAccountDialogScreenBlocksEveryAction(t *testing.T) {
 		"restart": a.Against, "compact": a.CompactAgainst, "reset": a.ResetAgainst,
 	} {
 		if !slices.ContainsFunc(reasons, func(r Reason) bool {
-			return r.Code == "account-dialog" && r.Text == "сессия стоит в окне учётки"
+			return r.Code == "screen" && r.Text == "на экране открыто окно выбора Claude Code"
 		}) {
-			t.Errorf("%s: нет довода account-dialog: %+v", label, reasons)
+			t.Errorf("%s: открытое окно не осталось общим доводом screen: %+v", label, reasons)
 		}
 	}
 	if reads != 2 || promptReads != 0 {
 		t.Fatalf("два state прочитали экран screenLines=%d, prompt=%d; want по одному чтению строк", reads, promptReads)
-	}
-}
-
-func TestAnswerAccountDialogTranscriptAndOrdinaryScreen(t *testing.T) {
-	now := time.Now()
-	transcriptDialog := `{"type":"assistant","timestamp":"` + now.UTC().Format(time.RFC3339Nano) + `","isApiErrorMessage":true,"apiError":"stored_login_refused","error":"invalid_request"}`
-	w := newSessionWorld(t, worldTimes{now: now, turnAgo: 20 * time.Minute, ttyAgo: 30 * time.Minute}, transcriptDialog)
-	w.link(t, 4246)
-	cfg, cc := Default(t.TempDir(), t.TempDir()), DefaultCompact()
-	j := NewJudge(t.TempDir())
-	j.paths = &w.p
-	a := j.Answer(&cfg, &cc, Request{V: Version, Pid: 4246}, now)
-	for label, reasons := range map[string][]Reason{
-		"restart": a.Against, "compact": a.CompactAgainst, "reset": a.ResetAgainst,
-	} {
-		if !slices.ContainsFunc(reasons, func(r Reason) bool { return r.Code == "account-dialog" }) {
-			t.Errorf("%s: транскриптный признак не добавил довод: %+v", label, reasons)
-		}
-	}
-
-	ordinary := newSessionWorld(t, worldTimes{now: now, turnAgo: 20 * time.Minute, ttyAgo: 30 * time.Minute})
-	ordinary.link(t, 4247)
-	ordinary.p.prompt = func(int) (screen.Prompt, error) { return screen.Draft, nil }
-	ordinary.p.screenLines = func(int) ([]string, error) {
-		return []string{"● разбор тикета: окно «This session belongs to another account»", "❯ hello", "Enter to send"}, nil
-	}
-	judge := NewJudge(t.TempDir())
-	judge.paths = &ordinary.p
-	plain := judge.Answer(&cfg, &cc, Request{V: Version, Pid: 4247}, now)
-	for label, reasons := range map[string][]Reason{
-		"restart": plain.Against, "compact": plain.CompactAgainst, "reset": plain.ResetAgainst,
-	} {
-		if slices.ContainsFunc(reasons, func(r Reason) bool { return r.Code == "account-dialog" }) {
-			t.Errorf("%s: обычный экран получил довод account-dialog: %+v", label, reasons)
-		}
-	}
-}
-
-// Ответ модели после записи окна учётки снимает застой: окно закрыто, довода account-dialog больше нет.
-func TestAnswerAccountDialogClearedByModelReply(t *testing.T) {
-	now := time.Now()
-	ts := now.UTC().Format(time.RFC3339Nano)
-	dialog := `{"type":"assistant","timestamp":"` + ts + `","isApiErrorMessage":true,"apiError":"stored_login_refused","error":"invalid_request"}`
-	reply := `{"type":"assistant","timestamp":"` + ts + `","message":{"content":[{"type":"text","text":"ответ"}]}}`
-	w := newSessionWorld(t, worldTimes{now: now, turnAgo: 20 * time.Minute, ttyAgo: 30 * time.Minute}, dialog, reply)
-	w.link(t, 4248)
-	cfg, cc := Default(t.TempDir(), t.TempDir()), DefaultCompact()
-	j := NewJudge(t.TempDir())
-	j.paths = &w.p
-	a := j.Answer(&cfg, &cc, Request{V: Version, Pid: 4248}, now)
-	if a.Error != "" {
-		t.Fatalf("ошибка ответа: %s", a.Error)
-	}
-	for label, reasons := range map[string][]Reason{
-		"restart": a.Against, "compact": a.CompactAgainst, "reset": a.ResetAgainst,
-	} {
-		if slices.ContainsFunc(reasons, func(r Reason) bool { return r.Code == "account-dialog" }) {
-			t.Errorf("%s: ответ модели после окна учётки не снял довод account-dialog: %+v", label, reasons)
-		}
 	}
 }
 

@@ -1,7 +1,7 @@
 package main
 
 // Claude Code не сохраняет доверие к домашней папке («for security home-directory trust is never saved»), поэтому
-// cl распознаёт её окно вместе с окнами своих --add-dir. Окна наблюдаются только до первого баннера REPL.
+// cl распознаёт её окно вместе с окнами своих --add-dir. Окно смены учётки наблюдается на всём протяжении сессии.
 
 import (
 	"bytes"
@@ -47,6 +47,7 @@ type trustWindow struct {
 	wrapped   bool
 	addDir    bool
 	blocked   bool
+	account   bool
 }
 
 type trustPathError func(string, error)
@@ -69,6 +70,8 @@ type trustWatch struct {
 	selectionEvent chan trustSelectionEvent // отдельное ожидание для каждого нажатия
 	selectedNeedle []byte
 	buf            []byte
+	accountBuf     []byte
+	accountActive  bool
 	scanDone       bool
 	homeDir        string
 	addDirs        map[string]bool
@@ -183,7 +186,7 @@ func firstTrustPathError(report []trustPathError) trustPathError {
 	return report[0]
 }
 
-// Write наблюдает только за начальным экраном; вывод Claude Code напрямую проходит в терминал cl.
+// Write наблюдает начальные окна доверия и окно учётки в любой момент сессии; вывод проходит в терминал cl.
 func (w *trustWatch) Write(p []byte) (int, error) {
 	w.selectMu.Lock()
 	w.recentBuf = append(w.recentBuf, p...)
@@ -198,6 +201,16 @@ func (w *trustWatch) Write(p []byte) (int, error) {
 			w.selectionEvent <- event
 		} else if len(w.selectBuf) > trustScanMax {
 			w.selectBuf = append(w.selectBuf[:0], w.selectBuf[len(w.selectBuf)-trustScanMax:]...)
+		}
+	}
+	if !w.accountActive {
+		w.accountBuf = append(w.accountBuf, p...)
+		if len(w.accountBuf) > trustScanMax {
+			w.accountBuf = append(w.accountBuf[:0], w.accountBuf[len(w.accountBuf)-trustScanMax:]...)
+		}
+		if accountDialogScreenText(w.accountBuf) {
+			w.accountActive = true
+			w.windows <- trustWindow{key: "account-dialog", account: true}
 		}
 	}
 	w.selectMu.Unlock()

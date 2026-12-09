@@ -224,9 +224,6 @@ func sessionChecks(f facts, a action, against againstFunc) {
 
 // inputChecks — в поле ввода нет набранного текста: то, что aguard или cl пошлют в сессию, его затёрло бы.
 func inputChecks(f facts, against againstFunc) {
-	if f.AccountDialog || f.Transcript.AccountDialogStalled {
-		against("account-dialog", "сессия стоит в окне учётки")
-	}
 	// Ввод после последней записи хода — в поле может лежать набранный, но не отправленный текст: перезапуск его
 	// потеряет, и порог простоя тут ни при чём. Ядро обновляет atime pts раз в 8 с, поэтому ввод в пределах 8 с до
 	// конца хода тоже считается: лишний раз не перезапустить дешевле, чем потерять черновик. Экран прочитан и поле
@@ -237,6 +234,8 @@ func inputChecks(f facts, against againstFunc) {
 	}
 	// Текст, набранный во время хода, старше конца хода, и проверка выше его не видит: поле ввода — по экрану.
 	switch {
+	case f.AccountDialog:
+		against("screen", "на экране открыто окно выбора Claude Code")
 	case f.PromptErr != "":
 		against("screen", "экран терминала: %s", f.PromptErr)
 	case f.Prompt == screen.Draft && f.Suggestion:

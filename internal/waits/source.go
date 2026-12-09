@@ -22,11 +22,3 @@ func NewTail(projects string, backfill time.Duration, backfillBytes int64) *Tail
 			ev.Session, ev.Agent, ev.Project, ev.Name = src.Session, src.Agent, src.Project, src.Name
 		}}
 }
-
-// NewAccountTail follows primary session transcripts for account-dialog episodes.
-func NewAccountTail(projects string) *Tail {
-	return &Tail{Projects: projects, Parse: parseAccount,
-		Stamp: func(ev *Event, src tail.Source) {
-			ev.Session, ev.Agent, ev.Project, ev.Name = src.Session, src.Agent, src.Project, src.Name
-		}}
-}

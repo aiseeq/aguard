@@ -6,6 +6,7 @@ package main
 // (фоновые задачи Claude Code при этом сохраняются — пользователь проверил с chooks).
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -158,6 +159,10 @@ func (c *console) noteUserAddDir(block bool) {
 }
 
 func (c *console) handleTrustWindow(win trustWindow, w *trustWatch) {
+	if win.account {
+		c.confirmAccountDialog(w)
+		return
+	}
 	if win.blocked {
 		return
 	}
@@ -174,6 +179,95 @@ func (c *console) handleTrustWindow(win trustWindow, w *trustWatch) {
 		return
 	}
 	c.confirmTrust(win, w)
+}
+
+// accountDialogScreenText requires the title, both choices, and confirmation prompt, so a quoted error alone cannot
+// trigger input. The exit choice is also checked before moving the selection.
+func accountDialogScreenText(raw []byte) bool {
+	text := compactText(escSeq.ReplaceAll(raw, nil))
+	return bytes.Contains(text, compactText([]byte("This session belongs to another account"))) &&
+		bytes.Contains(text, compactText([]byte("❯Exit Claude Code"))) &&
+		bytes.Contains(text, compactText([]byte("Continue, and don't ask again"))) &&
+		bytes.Contains(text, compactText([]byte("Enter to confirm")))
+}
+
+// confirmAccountDialog starts from the checked Exit selection, steps down twice, and sends Enter only after the
+// redraw explicitly places the cursor on Continue, and don't ask again.
+func (c *console) confirmAccountDialog(w *trustWatch) {
+	dir := "account dialog"
+	deadline := time.NewTimer(trustSelectWait)
+	defer deadline.Stop()
+	selectedContinue := false
+	for step := range 2 {
+		if step > 0 {
+			time.Sleep(trustSettle)
+		}
+		var needle []byte
+		if step == 1 {
+			needle = compactText([]byte("❯Continue, and don't ask again"))
+		}
+		event := c.armTrustSelection(w, needle, false, false, nil)
+		if err := c.write(keyDown); err != nil {
+			w.stopSelecting(event)
+			c.say(cllog.TrustWriteFailed(dir, err))
+			return
+		}
+		select {
+		case result := <-event:
+			if step == 1 {
+				w.selectMu.Lock()
+				selectedContinue = bytes.Contains(compactText(escSeq.ReplaceAll(w.selectBuf, nil)), compactText([]byte("❯Continue, and don't ask again")))
+				w.selectMu.Unlock()
+			}
+			w.stopSelecting(event)
+			if result != trustSelectionRedrawn {
+				c.say(cllog.AccountDialogNotSelected(trustSelectWait))
+				return
+			}
+			if step == 1 && !selectedContinue {
+				c.say(cllog.AccountDialogNotSelected(trustSelectWait))
+				return
+			}
+		case <-deadline.C:
+			w.stopSelecting(event)
+			c.say(cllog.AccountDialogNotSelected(trustSelectWait))
+			return
+		case <-w.stop:
+			w.stopSelecting(event)
+			return
+		}
+	}
+	if !selectedContinue {
+		c.say(cllog.AccountDialogNotSelected(trustSelectWait))
+		return
+	}
+	entered := c.armTrustSelection(w, nil, false, true, nil)
+	if err := c.write("\r"); err != nil {
+		w.stopSelecting(entered)
+		c.say(cllog.TrustWriteFailed(dir, err))
+		return
+	}
+	timer := time.NewTimer(trustEnterWait)
+	defer timer.Stop()
+	select {
+	case result := <-entered:
+		w.stopSelecting(entered)
+		if result != trustSelectionGone {
+			c.say(cllog.AccountDialogNotSelected(trustEnterWait))
+			return
+		}
+	case <-timer.C:
+		w.stopSelecting(entered)
+		c.say(cllog.AccountDialogNotSelected(trustEnterWait))
+		return
+	case <-w.stop:
+		w.stopSelecting(entered)
+		return
+	}
+	w.selectMu.Lock()
+	w.accountActive, w.accountBuf = false, nil
+	w.selectMu.Unlock()
+	c.say(cllog.AccountDialogContinued())
 }
 
 // attach — терминал cl в сыром режиме, ввод человека — в master, вывод claude из него — в терминал cl: для только что
