@@ -171,6 +171,9 @@ func (r *processReader) addPids(pids []int, s *Step, fail func(error)) {
 }
 
 func (r *processReader) addPid(pid int, s *Step, fail func(error)) {
+	if r.procs[pid] != nil { // pid уже заведён в этом проходе: не открывать файлы второй раз
+		return
+	}
 	p, err := r.add(pid)
 	if err != nil {
 		fail(err)
