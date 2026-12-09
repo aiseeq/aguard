@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -201,6 +202,12 @@ func (db failedEventDB) EachTSV(_ context.Context, _ transcriptdb.Query, _ func(
 	return db.err
 }
 
+type eventDBFunc func(context.Context, transcriptdb.Query, func([]string) error) error
+
+func (f eventDBFunc) EachTSV(ctx context.Context, q transcriptdb.Query, row func([]string) error) error {
+	return f(ctx, q, row)
+}
+
 func TestFindUserEventEventQueryFallsBackToFiles(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session.jsonl")
 	if err := os.WriteFile(path, []byte(`{"type":"user","origin":{"kind":"human"},"timestamp":"2026-11-22T13:50:04Z","message":{"role":"user","content":"сбрось лимит при 100%"}}`+"\n"), 0o600); err != nil {
@@ -211,6 +218,74 @@ func TestFindUserEventEventQueryFallsBackToFiles(t *testing.T) {
 	ev, err := findUserEvent(context.Background(), path+":1", roots, []transcriptdb.File{f}, failedEventDB{errors.New("raw недоступен")}, nil)
 	if err != nil || ev.Role != "user" || ev.Text != "сбрось лимит при 100%" {
 		t.Fatalf("файловый fallback: %+v, %v", ev, err)
+	}
+}
+
+func TestFindUserEventFallbackWarningIsOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(path, []byte(`{"type":"user","origin":{"kind":"human"},"timestamp":"2026-11-22T13:50:04Z","message":{"role":"user","content":"сбрось лимит при 100%"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root := transcript.EventRoots{Home: t.TempDir()}
+	warnings := 0
+	ctx := codexUserRefFallbackWarningContext(context.Background(), func(ref string, cause error) {
+		warnings++
+		if ref != path+":1" || cause == nil {
+			t.Errorf("параметры предупреждения ref=%q cause=%v", ref, cause)
+		}
+	})
+	for range 2 {
+		ev, err := findUserEvent(ctx, path+":1", root, nil, nil, errors.New("database unavailable"))
+		if err != nil || ev.Role != "user" {
+			t.Fatalf("fallback: %+v, %v", ev, err)
+		}
+	}
+	if warnings != 1 {
+		t.Fatalf("предупреждений=%d, нужно одно за проход", warnings)
+	}
+}
+
+func TestFindUserEventCanceledDuringSearchIsUnavailable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type result struct {
+		ev  userEvent
+		err error
+	}
+	resultCh := make(chan result, 1)
+	go func() {
+		ev, err := findUserEvent(ctx, path+":1", transcript.EventRoots{Home: t.TempDir()}, []transcriptdb.File{{Path: path}}, nil, nil)
+		resultCh <- result{ev: ev, err: err}
+	}()
+	writeNow := make(chan struct{})
+	writerReady := make(chan error, 1)
+	writerDone := make(chan error, 1)
+	go func() {
+		f, err := os.OpenFile(path, os.O_WRONLY, 0)
+		if err != nil {
+			writerReady <- err
+			return
+		}
+		writerReady <- nil
+		<-writeNow
+		_, writeErr := f.Write([]byte(`{"type":"user","origin":{"kind":"human"},"timestamp":"2026-11-22T13:50:04Z","message":{"role":"user","content":"сбрось лимит при 100%"}}` + "\n"))
+		writerDone <- errors.Join(writeErr, f.Close())
+	}()
+	if err := <-writerReady; err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	close(writeNow)
+	if err := <-writerDone; err != nil {
+		t.Fatal(err)
+	}
+	got := <-resultCh
+	if !errors.Is(got.err, errTLUnavailable) || errors.Is(got.err, errApprovalRejected) {
+		t.Fatalf("отмена внутри успешного поиска должна быть недоступностью: %+v, %v", got.ev, got.err)
 	}
 }
 
@@ -270,6 +345,32 @@ func TestFindUserEventReadFailureAndCanceledContextAreUnavailable(t *testing.T) 
 		if !errors.Is(err, errTLUnavailable) || errors.Is(err, errApprovalRejected) {
 			t.Fatalf("ctx при сбое базы должен быть недоступностью: %v", err)
 		}
+	}
+}
+
+func TestFindUserEventCanceledContextSkipsDatabase(t *testing.T) {
+	calls := 0
+	client := eventDBFunc(func(context.Context, transcriptdb.Query, func([]string) error) error {
+		calls++
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := findUserEvent(ctx, "missing-session:1", transcript.EventRoots{}, []transcriptdb.File{{Path: "/missing/session.jsonl"}}, client, nil)
+	if !errors.Is(err, errTLUnavailable) || calls != 0 {
+		t.Fatalf("запросы базы при отменённом ctx=%d, err=%v", calls, err)
+	}
+}
+
+func TestFindUserEventContextErrorWithoutCanceledContextIsUnavailable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(path, []byte(`{"type":"user","origin":{"kind":"human"},"timestamp":"2026-11-22T13:50:04Z","message":{"role":"user","content":"сбрось лимит при 100%"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client := failedEventDB{context.DeadlineExceeded}
+	_, err := findUserEvent(context.Background(), path+":1", transcript.EventRoots{}, []transcriptdb.File{{ID: 51, Path: path, Lines: 1, EvLines: 1}}, client, nil)
+	if !errors.Is(err, errTLUnavailable) || errors.Is(err, errApprovalRejected) {
+		t.Fatalf("ошибка ctx без отменённого вызывающего ctx стала отказом: %v", err)
 	}
 }
 

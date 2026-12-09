@@ -5,13 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/aiseeq/akit/session"
 	"github.com/aiseeq/akit/transcript"
 	"github.com/aiseeq/akit/transcriptdb"
 )
@@ -28,6 +26,15 @@ var codexRefPattern = regexp.MustCompile(`(?:^|\btl )([0-9a-f]{8}[0-9a-f-]{0,28}
 
 // codexQuotePattern — цитата «…» в тексте одобрения.
 var codexQuotePattern = regexp.MustCompile(`«([^»]+)»`)
+
+type codexUserRefFallbackWarningKey struct{}
+
+func codexUserRefFallbackWarningContext(ctx context.Context, warn func(string, error)) context.Context {
+	var once sync.Once
+	return context.WithValue(ctx, codexUserRefFallbackWarningKey{}, func(ref string, cause error) {
+		once.Do(func() { warn(ref, cause) })
+	})
+}
 
 // userEvent — событие транскрипта по ссылке tl.
 type userEvent struct {
@@ -188,45 +195,16 @@ func tlUserRef(ctx context.Context, ref string) (userEvent, error) {
 	if err != nil {
 		return findUserEvent(ctx, ref, roots, nil, nil, err)
 	}
-	files, dbErr := filesForUserRef(ctx, ref, home, client)
+	// Временно до функции akit (тикет akit ref-candidate-files-lib): загружаем все files. Записи по пути сейчас не
+	// сводятся, но в базе 42415 строк на 42415 путей. Общий разбор ссылок должен оставаться в akit.
+	files, dbErr := client.Files(ctx, "1", nil)
 	if dbErr != nil {
 		return findUserEvent(ctx, ref, roots, nil, nil, dbErr)
 	}
 	return findUserEvent(ctx, ref, roots, files, client, nil)
 }
 
-// filesForUserRef — метаданные файлов-кандидатов; files FINAL выбирает самую новую запись для каждого пути.
-func filesForUserRef(ctx context.Context, ref, home string, client *transcriptdb.Client) ([]transcriptdb.File, error) {
-	id := ref
-	if parsed, _, ok, err := transcript.ParseEventRef(ref); ok {
-		if err != nil {
-			return nil, fmt.Errorf("разобрать ссылку на событие: %w", err)
-		}
-		id = parsed
-	}
-	id = strings.TrimPrefix(id, "id:")
-	if strings.HasPrefix(id, "~/") {
-		id = filepath.Join(home, id[2:])
-	}
-	if strings.HasSuffix(id, ".jsonl") || strings.ContainsRune(id, filepath.Separator) {
-		if !filepath.IsAbs(id) {
-			abs, err := filepath.Abs(id)
-			if err != nil {
-				return nil, fmt.Errorf("полный путь к транскрипту %q: %w", id, err)
-			}
-			id = abs
-		}
-		return client.Files(ctx, "path = {find_path:String}", map[string]string{"find_path": transcriptdb.String(id)})
-	}
-	if alive, err := session.ForHome(home).Alive(); err != nil && len(alive) == 0 {
-		return nil, fmt.Errorf("прочитать имена живых сессий: %w", err)
-	} else if in, ok := alive[id]; ok {
-		id = in.SessionID
-	}
-	where := "kind != 'codex-ext' AND (startsWith(session, {find_id:String}) OR position(path, {find_id:String}) > 0)"
-	return client.Files(ctx, where, map[string]string{"find_id": transcriptdb.String(id)})
-}
-
+// codexUserEventRoots включает правила кандидатов, соответствующие поиску ссылок tl через базу.
 func codexUserEventRoots(roots transcript.EventRoots) transcript.EventRoots {
 	roots.CompactAmbiguous = true
 	roots.DatabaseSemantics = true
@@ -240,30 +218,45 @@ func findUserEvent(ctx context.Context, ref string, roots transcript.EventRoots,
 		return userEvent{}, fmt.Errorf("%w: %w", errTLUnavailable, ctx.Err())
 	}
 	if backendErr != nil {
-		return findUserEventInFiles(ref, roots, fmt.Errorf("база транскриптов: %w", backendErr))
+		return findUserEventInFiles(ctx, ref, roots, fmt.Errorf("база транскриптов: %w", backendErr))
 	}
 	_, _, events, err := transcript.FindEventsInFiles(ctx, ref, roots, files, client, transcript.EventLookupOptions{})
+	if ctx.Err() != nil {
+		return userEvent{}, fmt.Errorf("%w: ссылка %s: %w", errTLUnavailable, ref, errors.Join(ctx.Err(), err))
+	}
 	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return userEvent{}, fmt.Errorf("%w: ссылка %s: %w", errTLUnavailable, ref, errors.Join(ctx.Err(), err))
 		}
 		if errors.Is(err, transcript.ErrEventQuery) {
-			return findUserEventInFiles(ref, roots, err)
+			return findUserEventInFiles(ctx, ref, roots, err)
 		}
 		return userEvent{}, fmt.Errorf("искать событие %s в транскриптах: %w", ref, err)
 	}
 	return userEventFromEvents(ref, events)
 }
 
-func findUserEventInFiles(ref string, roots transcript.EventRoots, cause error) (userEvent, error) {
+// findUserEventInFiles ищет ссылку в транскриптах на диске после ошибки базы.
+func findUserEventInFiles(ctx context.Context, ref string, roots transcript.EventRoots, cause error) (userEvent, error) {
 	roots = codexFilesystemEventRoots(roots)
 	_, _, events, err := transcript.FindEvents(ref, roots)
+	if ctx.Err() != nil {
+		return userEvent{}, fmt.Errorf("%w: ссылка %s: %w", errTLUnavailable, ref, errors.Join(ctx.Err(), err))
+	}
 	if err != nil {
 		return userEvent{}, fmt.Errorf("%w: ссылка %s: база: %v; файлы: %w", errTLUnavailable, ref, cause, err)
 	}
-	return userEventFromEvents(ref, events)
+	ev, err := userEventFromEvents(ref, events)
+	if err != nil {
+		return userEvent{}, err
+	}
+	if warn, ok := ctx.Value(codexUserRefFallbackWarningKey{}).(func(string, error)); ok {
+		warn(ref, cause)
+	}
+	return ev, nil
 }
 
+// codexFilesystemEventRoots снимает ограничения базы перед поиском по файлам.
 func codexFilesystemEventRoots(roots transcript.EventRoots) transcript.EventRoots {
 	roots.CompactAmbiguous = false
 	roots.DatabaseSemantics = false
@@ -271,6 +264,7 @@ func codexFilesystemEventRoots(roots transcript.EventRoots) transcript.EventRoot
 	return roots
 }
 
+// userEventFromEvents предпочитает реплику пользователя среди событий строки; пустой список означает отказ поиска.
 func userEventFromEvents(ref string, events []transcript.Event) (userEvent, error) {
 	if len(events) == 0 {
 		return userEvent{}, fmt.Errorf("ссылка %s: событие не найдено", ref)

@@ -348,6 +348,11 @@ func (a *app) codexReadAll(ctx context.Context, cfg *codexwatch.Config) ([]codex
 	var readings []codexwatch.Reading
 	var failed []string
 	var errs []error
+	if a.log != nil {
+		ctx = codexUserRefFallbackWarningContext(ctx, func(ref string, cause error) {
+			a.warn("codex", "событие найдено по файлам после ошибки базы транскриптов", "ref", ref, "err", cause)
+		})
+	}
 	for _, acc := range cfg.Accounts {
 		r, err := a.codexRead(ctx, cfg.Codex, acc.Home, time.Now())
 		if err != nil {
