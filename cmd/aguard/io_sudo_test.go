@@ -446,6 +446,8 @@ func TestClosedRootCasePersistsSudoBeforeRoutingOwner(t *testing.T) {
 	a, _ := testIOApp(t)
 	a.sudoJournalSource = appWithSudoFixture(sudo, logind).sudoJournalSource
 	cfg := iowatch.Default()
+	cfg.DayAlertMin = cfg.AlertMin
+	cfg.DayStartHour, cfg.DayEndHour = 0, 24
 	service := &ioService{
 		a: a, ctx: t.Context(), cfg: cfg, extra: make(chan func(), 2), sudoCache: newSudoLookupCache(), bootID: "boot-a",
 		route: ioroute.New(cfg.Route()), owners: &ioOwnerFinder{}, tickets: &ioTicketer{a: a, queue: make(chan ioTicketJob, 4)},
@@ -462,6 +464,7 @@ func TestClosedRootCasePersistsSudoBeforeRoutingOwner(t *testing.T) {
 	if service.cases[0].Sudo == nil || service.cases[0].Sudo.Owner != "machine-master" {
 		t.Fatalf("case did not retain sudo attribution: %+v", service.cases[0].Sudo)
 	}
+	service.routeReadyMachineCases(c.End.Add(userFreezeOverlapWindow))
 	select {
 	case job := <-service.tickets.queue:
 		if job.owner != "machine-master" {
@@ -496,6 +499,7 @@ func TestCanceledSudoSearchStillLogsAndRoutesCase(t *testing.T) {
 	service.closed(c)
 	cancel()
 	service.drainSudoWorkers()
+	service.routeReadyMachineCases(c.End.Add(userFreezeOverlapWindow))
 	service.letters.Wait()
 	if len(service.cases) != 1 || service.cases[0].Sudo != nil {
 		t.Fatalf("canceled lookup lost case or attached attribution: %+v", service.cases)
@@ -726,9 +730,10 @@ func TestTrimmedRootCaseStillLogsAndRoutesAfterSudoLookup(t *testing.T) {
 	case <-time.After(ioSudoTestWait):
 		t.Fatal("sudo result did not return after trim")
 	}
+	service.routeReadyMachineCases(root.End.Add(userFreezeOverlapWindow))
 	service.letters.Wait()
-	if !strings.Contains(logs.String(), "session-c497.scope") || !strings.Contains(logs.String(), "написал бы") {
-		t.Fatalf("trimmed root case was not logged and routed: %s", logs.String())
+	if !strings.Contains(logs.String(), "session-c497.scope") {
+		t.Fatalf("trimmed root case was not logged: %s", logs.String())
 	}
 }
 

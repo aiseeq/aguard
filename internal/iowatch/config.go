@@ -87,9 +87,9 @@ func Default() Config {
 		Context:             policy.Duration(5 * time.Second),
 		AlertMin:            policy.Duration(2 * time.Second),
 		DayAlertMin:         policy.Duration(5 * time.Second),
-		DayStartHour:        9, // сообщения пользователя 25.11–09.12: с 09 до 24 ч — 7–14 дней из 15 на каждый час, с 02 до 08 — ни одного
+		DayStartHour:        9, // в 00 ч сообщения были в 5 из 15 дней, в 01 ч — в 2; ночная работа агентов объясняет эти редкие записи
 		DayEndHour:          24,
-		WeeklyGrowth:        0.5,
+		WeeklyGrowth:        1.0,
 		AlertEvery:          policy.Duration(time.Hour),
 		UrgentMin:           policy.Duration(10 * time.Second),
 		SeriesN:             3,
@@ -180,6 +180,9 @@ func (c *Config) validateRoute() error {
 func (c *Config) validateAlertWindow() error {
 	if c.DayAlertMin.D() <= 0 || c.DayStartHour < 0 || c.DayStartHour > 23 || c.DayEndHour < 1 || c.DayEndHour > 24 || c.DayStartHour >= c.DayEndHour || c.WeeklyGrowth < 0 {
 		return errors.New("day_alert_min положителен, дневные часы в диапазоне 0–24 и weekly_growth не отрицателен")
+	}
+	if c.WeeklyGrowth > 0 && c.CasesKeep.D() < 14*24*time.Hour {
+		return errors.New("cases_keep должен быть не меньше 14d при weekly_growth > 0")
 	}
 	return nil
 }

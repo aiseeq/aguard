@@ -69,6 +69,19 @@ func TestConfigDetailIdleMustBeMultipleOfDetail(t *testing.T) {
 	}
 }
 
+func TestConfigWeeklyGrowthRequiresFourteenDays(t *testing.T) {
+	cfg := Default()
+	cfg.Socket = DefaultSocket("/tmp")
+	cfg.CasesKeep = policy.Duration(13 * 24 * time.Hour)
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("weekly growth with less than 14 days of cases must be rejected")
+	}
+	cfg.WeeklyGrowth = 0
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("disabled weekly growth should permit shorter retention: %v", err)
+	}
+}
+
 func TestRecorderPressureTracksOpenCase(t *testing.T) {
 	r := NewRecorder(Default())
 	base := time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)

@@ -63,6 +63,7 @@ type Case struct {
 	// OwnerOffline — хозяин случая был не в сети, когда маршрут решал (ioroute): засев после перезапуска повторяет
 	// тогдашнее решение, а не по сессиям в сети сейчас.
 	OwnerOffline bool `json:"owner_offline,omitempty"`
+	AlertRouted  bool `json:"alert_routed,omitempty"`
 }
 
 // UserFreeze is an observed user-visible freeze. It is deliberately independent of
@@ -399,6 +400,14 @@ func (r *Recorder) Attach(series *Series, profiles *Profiles, live *Live) {
 
 // Pressure reports whether a fast step currently belongs to an open case.
 func (r *Recorder) Pressure() bool { return r.open != nil }
+
+// OpenStart reports the start of the current machine freeze, if one is open.
+func (r *Recorder) OpenStart() (time.Time, bool) {
+	if r.open == nil {
+		return time.Time{}, false
+	}
+	return r.open.start, true
+}
 
 // Step кладёт быстрый шаг; готовые случаи (с виновниками) возвращаются.
 func (r *Recorder) Step(s Step) []Case {

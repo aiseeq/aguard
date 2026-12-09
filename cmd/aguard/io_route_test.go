@@ -105,13 +105,16 @@ func TestUserFreezeOverlapRoutesToMachineOwner(t *testing.T) {
 	s.cases = []iowatch.Case{machine, user}
 	s.routeReadyUserFreezes(at.Add(userFreezeOverlapWindow))
 	s.letters.Wait()
-	if !strings.Contains(logged.String(), "to=lead") {
-		t.Fatalf("offline overlapping machine owner did not escalate to lead: %s", logged.String())
+	if strings.Contains(logged.String(), "to=lead") || strings.Contains(logged.String(), "to=clickhouse-master") {
+		t.Fatalf("non-urgent user freeze should create a project ticket without a letter: %s", logged.String())
 	}
 	select {
 	case job := <-s.tickets.queue:
 		if job.owner != "clickhouse-master" {
 			t.Fatalf("overlapping machine culprit ticket routed to %q", job.owner)
+		}
+		if len(job.cases) != 1 || job.cases[0].DurMS != user.DurMS || !strings.Contains(job.cases[0].Text, "виновник:") {
+			t.Fatalf("ticket lost user-freeze duration or machine culprit: %+v", job.cases)
 		}
 	default:
 		t.Fatalf("offline overlapping machine owner did not get project ticket: %s", logged.String())
@@ -145,6 +148,271 @@ func TestUserFreezeNonUrgentOverlapCreatesProjectTicket(t *testing.T) {
 	s.letters.Wait()
 	if strings.Contains(logged.String(), "to=clickhouse-master") {
 		t.Fatalf("non-urgent user freeze emailed owner instead of creating a ticket: %s", logged.String())
+	}
+}
+
+func TestUserFreezeTinyUnownedOverlapStillReachesLead(t *testing.T) {
+	a, _ := testIOApp(t)
+	var logged bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logged, nil))
+	s := newIOService(context.Background(), a)
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+	s.cfg = cfg
+	s.setRoute(cfg)
+	s.owners = &ioOwnerFinder{}
+	at := time.Now().Add(-time.Minute)
+	machine := iowatch.Case{Start: at, End: at.Add(300 * time.Millisecond), DurMS: 300,
+		Culprits: &iowatch.Culprit{Main: "", MainWrite: 1}}
+	user := iowatch.Case{Start: at, End: at.Add(2 * time.Second), DurMS: 2000,
+		UserFreeze: &iowatch.UserFreeze{Overlaps: []time.Time{machine.Start}}}
+	s.cases = []iowatch.Case{machine, user}
+	s.routeReadyUserFreezes(user.End.Add(userFreezeOverlapWindow))
+	s.letters.Wait()
+	if !strings.Contains(logged.String(), "to=lead") || !strings.Contains(logged.String(), "фриз пользователя") {
+		t.Fatalf("tiny overlap left user freeze in summary: %s", logged.String())
+	}
+}
+
+func TestUserFreezeSelectsBestAttributableOverlap(t *testing.T) {
+	a, _ := testIOApp(t)
+	s := newIOService(context.Background(), a)
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+	s.cfg = cfg
+	s.setRoute(cfg)
+	s.owners = &ioOwnerFinder{units: map[string]string{"short.service": "short-master", "long.service": "long-master"}}
+	at := time.Now().Add(-time.Minute)
+	short := iowatch.Case{Start: at, End: at.Add(time.Second), DurMS: 1000,
+		Culprits: &iowatch.Culprit{Main: "/system.slice/short.service", MainWrite: 1 << 20}}
+	long := iowatch.Case{Start: at.Add(time.Second), End: at.Add(13 * time.Second), DurMS: 12_000,
+		Culprits: &iowatch.Culprit{Main: "/system.slice/long.service", MainWrite: 12 << 20}}
+	user := iowatch.Case{Start: at.Add(2 * time.Second), End: at.Add(3 * time.Second), DurMS: 1000,
+		UserFreeze: &iowatch.UserFreeze{Overlaps: []time.Time{short.Start, long.Start}}}
+	s.cases = []iowatch.Case{short, long, user}
+	s.routeReadyUserFreezes(user.End.Add(userFreezeOverlapWindow))
+	select {
+	case job := <-s.tickets.queue:
+		if job.owner != "long-master" || len(job.cases) != 1 || job.cases[0].DurMS != user.DurMS || !strings.Contains(job.cases[0].Text, "long.service") {
+			t.Fatalf("user freeze attribution = %+v, want longest overlapping culprit and freeze duration", job)
+		}
+	default:
+		t.Fatal("user freeze with attributable overlap did not reach culprit project")
+	}
+}
+
+func TestUserFreezeNoTicketAttributionGoesToLead(t *testing.T) {
+	a, _ := testIOApp(t)
+	var logged bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logged, nil))
+	s := newIOService(context.Background(), a)
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+	s.cfg = cfg
+	s.setRoute(cfg)
+	s.owners = &ioOwnerFinder{units: map[string]string{"scratch.service": "scratch-master"}}
+	at := time.Now().Add(-time.Minute)
+	machine := iowatch.Case{Start: at, End: at.Add(8 * time.Second), DurMS: 8000, DeviceStall: true,
+		Culprits: &iowatch.Culprit{Main: "/system.slice/scratch.service", MainWrite: 1, DeviceWrite: 100}}
+	user := iowatch.Case{Start: at, End: at.Add(time.Second), DurMS: 1000,
+		UserFreeze: &iowatch.UserFreeze{Overlaps: []time.Time{machine.Start}}}
+	s.cases = []iowatch.Case{machine, user}
+	s.routeReadyUserFreezes(user.End.Add(userFreezeOverlapWindow))
+	s.letters.Wait()
+	if len(s.tickets.queue) != 0 || !strings.Contains(logged.String(), "to=lead") {
+		t.Fatalf("no-ticket attribution must go to lead without ticket: tickets=%d log=%s", len(s.tickets.queue), logged.String())
+	}
+}
+
+func TestDayCaseAndUserFreezeRouteOnce(t *testing.T) {
+	a, _ := testIOApp(t)
+	var logged bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logged, nil))
+	s := newIOService(context.Background(), a)
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+	s.cfg = cfg
+	s.setRoute(cfg)
+	s.owners = &ioOwnerFinder{units: map[string]string{"clickhouse.service": "clickhouse-master"}}
+	at := time.Date(2026, 12, 9, 12, 0, 0, 0, time.Local).Add(-time.Minute)
+	machine := iowatch.Case{Start: at, End: at.Add(6 * time.Second), DurMS: 6000,
+		Culprits: &iowatch.Culprit{Main: "/system.slice/clickhouse.service", MainWrite: 10 << 20}}
+	user := iowatch.Case{Start: at.Add(time.Second), End: at.Add(3 * time.Second), DurMS: 2000,
+		UserFreeze: &iowatch.UserFreeze{Overlaps: []time.Time{machine.Start}}}
+	s.cases = []iowatch.Case{user}
+	s.closed(machine)
+	now := machine.End.Add(userFreezeOverlapWindow)
+	s.routeReadyUserFreezes(now)
+	s.routeReadyMachineCases(now)
+	if got := len(s.tickets.queue); got != 1 {
+		t.Fatalf("overlapping machine/user episode made %d ticket jobs, want 1; log=%s", got, logged.String())
+	}
+	s.letters.Wait()
+	if strings.Count(logged.String(), "написал бы") > 1 {
+		t.Fatalf("overlapping episode produced multiple notices: %s", logged.String())
+	}
+}
+
+func TestUserFreezeRoutedOnlyOnceAcrossSteps(t *testing.T) {
+	a, _ := testIOApp(t)
+	var logged bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logged, nil))
+	s := newIOService(context.Background(), a)
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+	s.cfg = cfg
+	s.setRoute(cfg)
+	at := time.Now().Add(-time.Minute)
+	s.cases = []iowatch.Case{{Start: at, End: at.Add(time.Second), DurMS: 1000,
+		UserFreeze: &iowatch.UserFreeze{InputUnknown: true}}}
+	ready := at.Add(time.Second + userFreezeOverlapWindow)
+	s.routeReadyUserFreezes(ready)
+	s.routeReadyUserFreezes(ready.Add(time.Second))
+	s.letters.Wait()
+	if got := strings.Count(logged.String(), "написал бы"); got != 1 {
+		t.Fatalf("routed episode %d times, want once: %s", got, logged.String())
+	}
+	if !s.cases[0].UserFreeze.Routed {
+		t.Fatal("user freeze was not marked routed after dispatch")
+	}
+}
+
+func TestUserFreezeWaitsForOpenOverlappingMachineCase(t *testing.T) {
+	a, _ := testIOApp(t)
+	var logged bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logged, nil))
+	s := newIOService(context.Background(), a)
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+	s.cfg = cfg
+	s.setRoute(cfg)
+	base := time.Now().Add(-time.Minute)
+	s.rec = iowatch.NewRecorder(cfg)
+	s.rec.Step(iowatch.Step{At: base, IOFullUS: 80_000})
+	s.cases = []iowatch.Case{{Start: base, End: base, DurMS: 1000, UserFreeze: &iowatch.UserFreeze{InputUnknown: true}}}
+	ready := base.Add(userFreezeOverlapWindow + time.Second)
+	s.routeReadyUserFreezes(ready)
+	if s.cases[0].UserFreeze.Routed {
+		t.Fatal("user freeze routed while an overlapping machine case was still open")
+	}
+	for i := 1; i <= 5; i++ {
+		s.rec.Step(iowatch.Step{At: base.Add(time.Duration(i) * time.Second)})
+	}
+	s.routeReadyUserFreezes(ready.Add(time.Second))
+	if !s.cases[0].UserFreeze.Routed {
+		t.Fatal("user freeze stayed pending after the machine case closed")
+	}
+	s.letters.Wait()
+}
+
+func TestOverlappedMachineCaseDoesNotSeedSeriesOrWeeklyCount(t *testing.T) {
+	a, _ := testIOApp(t)
+	s := newIOService(context.Background(), a)
+	cfg := iowatch.Default()
+	now := time.Now()
+	machine := iowatch.Case{Start: now.Add(-time.Hour), End: now.Add(-time.Hour), DurMS: 6000}
+	user := iowatch.Case{Start: machine.Start, End: machine.End, UserFreeze: &iowatch.UserFreeze{}}
+	s.cases = []iowatch.Case{machine, user}
+	if !s.machineCaseHasUserFreeze(&s.cases[0]) {
+		t.Fatal("machine case overlap not detected")
+	}
+	if current, previous := s.weeklyCounts(cfg, now); current != 0 || previous != 0 {
+		t.Fatalf("shared event counted as machine growth: current=%d previous=%d", current, previous)
+	}
+}
+
+func TestLoadedFreezeRouteFlagsPreserveRecentPending(t *testing.T) {
+	now := time.Now()
+	cases := []iowatch.Case{
+		{Start: now.Add(-time.Minute), End: now.Add(-time.Minute), UserFreeze: &iowatch.UserFreeze{}},
+		{Start: now.Add(-time.Minute), End: now.Add(-time.Minute), UserFreeze: &iowatch.UserFreeze{Routed: true}},
+		{Start: now.Add(-time.Second), End: now.Add(-time.Second), UserFreeze: &iowatch.UserFreeze{}},
+		{Start: now.Add(-time.Second), End: now.Add(-time.Second)},
+	}
+	markLoadedIORoutes(cases, now)
+	if !cases[0].UserFreeze.Routed || !cases[1].UserFreeze.Routed || cases[2].UserFreeze.Routed || cases[3].AlertRouted {
+		t.Fatalf("loaded route flags = %+v", cases)
+	}
+}
+
+func TestLoadSeedsExistingWeeklyGrowthEpisode(t *testing.T) {
+	a, _ := testIOApp(t)
+	s := newIOService(context.Background(), a)
+	now := time.Now()
+	var cases []iowatch.Case
+	for i := range 2 {
+		at := now.Add(-8*24*time.Hour + time.Duration(i)*time.Hour)
+		cases = append(cases, iowatch.Case{Start: at, End: at, DurMS: 3000})
+	}
+	for i := range 4 {
+		at := now.Add(-time.Duration(i+1) * time.Hour)
+		cases = append(cases, iowatch.Case{Start: at, End: at, DurMS: 3000})
+	}
+	if err := iowatch.SaveCases(s.path, cases); err != nil {
+		t.Fatal(err)
+	}
+	s.load()
+	if !s.growthAlertActive {
+		t.Fatal("startup failed to seed an existing weekly growth episode")
+	}
+}
+
+func TestWeeklyCountsIgnoreCasesOlderThanRetentionWindow(t *testing.T) {
+	cfg := iowatch.Default()
+	now := time.Now()
+	s := &ioService{cases: []iowatch.Case{{Start: now.Add(-15 * 24 * time.Hour), End: now.Add(-15 * 24 * time.Hour), DurMS: 3000}}}
+	if current, previous := s.weeklyCounts(cfg, now); current != 0 || previous != 0 {
+		t.Fatalf("out-of-retention cases counted in weekly growth: current=%d previous=%d", current, previous)
+	}
+}
+
+func TestWeeklyGrowthIgnoresIneligibleCase(t *testing.T) {
+	a, _ := testIOApp(t)
+	cfg := iowatch.Default()
+	now := time.Now()
+	s := &ioService{a: a, cfg: cfg, growthAlertActive: true, growthPath: filepath.Join(t.TempDir(), "growth")}
+	ineligible := iowatch.Case{Start: now, End: now, DurMS: 3000, Quiet: true}
+	s.checkWeeklyGrowth(&ineligible, cfg, now)
+	if !s.growthAlertActive {
+		t.Fatal("an ineligible case changed the active growth episode")
+	}
+}
+
+func TestUserFreezeOverlapListExcludesOtherUserFreezes(t *testing.T) {
+	at := time.Now()
+	machine := iowatch.Case{Start: at.Add(time.Second), End: at.Add(2 * time.Second)}
+	first := iowatch.Case{Start: at, End: at.Add(3 * time.Second), UserFreeze: &iowatch.UserFreeze{}}
+	otherUser := iowatch.Case{Start: at.Add(time.Second / 2), End: at.Add(time.Second), UserFreeze: &iowatch.UserFreeze{}}
+	s := &ioService{cases: []iowatch.Case{first, otherUser, machine}}
+	s.refreshUserFreezeOverlapsFor(&s.cases[0])
+	if len(s.cases[0].UserFreeze.Overlaps) != 1 || !s.cases[0].UserFreeze.Overlaps[0].Equal(machine.Start) {
+		t.Fatalf("overlaps include non-machine episode: %v", s.cases[0].UserFreeze.Overlaps)
+	}
+}
+
+func TestSeedRouteDoesNotQueueNightCasesForLaterTick(t *testing.T) {
+	a, _ := testIOApp(t)
+	var logged bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logged, nil))
+	s := newIOService(context.Background(), a)
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+	s.cfg = cfg
+	seedAt := time.Date(2026, 12, 9, 3, 1, 0, 0, time.Local)
+	for i := range 6 {
+		start := seedAt.Add(-5*time.Minute + time.Duration(i)*30*time.Second)
+		s.cases = append(s.cases, iowatch.Case{Start: start, End: start.Add(3 * time.Second), DurMS: 3000,
+			Culprits: &iowatch.Culprit{Main: "/system.slice/clickhouse.service", MainWrite: 10 << 20}})
+	}
+	s.owners = &ioOwnerFinder{units: map[string]string{"clickhouse.service": "clickhouse-master"}}
+	s.seedRoute(cfg, seedAt)
+	if pending := s.route.Pending(); pending != 0 {
+		t.Fatalf("night cases entered a notification series during startup seed: pending=%d", pending)
+	}
+	s.act(s.route.Tick(seedAt.Add(10 * time.Minute)))
+	s.letters.Wait()
+	if len(s.tickets.queue) != 0 || strings.Contains(logged.String(), "to=") {
+		t.Fatalf("night cases generated a startup notification: queue=%d log=%s", len(s.tickets.queue), logged.String())
 	}
 }
 
@@ -185,13 +453,14 @@ func TestMachineRouteDayThresholdAndNightSuppression(t *testing.T) {
 	routed.cfg = cfg
 	routed.setRoute(cfg)
 	routed.owners = &ioOwnerFinder{units: map[string]string{"clickhouse.service": "clickhouse-master"}}
-	routed.finishClosedCase(iowatch.Case{Start: night, End: night.Add(3 * time.Second), DurMS: 3000,
+	routed.closed(iowatch.Case{Start: night, End: night.Add(3 * time.Second), DurMS: 3000,
 		Culprits: &iowatch.Culprit{Main: "/system.slice/clickhouse.service", MainWrite: 10 << 20}})
 	if len(routed.tickets.queue) != 0 || strings.Contains(logged.String(), "to=clickhouse-master") {
 		t.Fatalf("night machine case was routed: queue=%d log=%s", len(routed.tickets.queue), logged.String())
 	}
-	routed.finishClosedCase(iowatch.Case{Start: day, End: day.Add(5 * time.Second), DurMS: 5000,
+	routed.closed(iowatch.Case{Start: day, End: day.Add(5 * time.Second), DurMS: 5000,
 		Culprits: &iowatch.Culprit{Main: "/system.slice/clickhouse.service", MainWrite: 10 << 20}})
+	routed.routeReadyMachineCases(day.Add(5*time.Second + userFreezeOverlapWindow))
 	if len(routed.tickets.queue) != 1 {
 		t.Fatalf("daytime threshold case did not create one ticket job: queue=%d log=%s", len(routed.tickets.queue), logged.String())
 	}
@@ -223,6 +492,10 @@ func TestWeeklyGrowthSendsOneLeadLetterAndSeedsExistingGrowth(t *testing.T) {
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	cfg.WeeklyGrowth = .5
 	s.cfg = cfg
+	s.growthPath = filepath.Join(t.TempDir(), "state", "io", "weekly-growth-alert")
+	if err := os.MkdirAll(filepath.Dir(s.growthPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.Local)
 	// Existing counts are balanced; the new alert_min case crosses the configured growth threshold.
 	s.cases = []iowatch.Case{
@@ -231,7 +504,7 @@ func TestWeeklyGrowthSendsOneLeadLetterAndSeedsExistingGrowth(t *testing.T) {
 		{Start: now.Add(-30 * time.Minute), End: now.Add(-30 * time.Minute), DurMS: 3000},
 	}
 	s.checkWeeklyGrowth(&s.cases[1], cfg, now)
-	if s.growthAlertWeek != s.growthWeek(now) {
+	if !s.growthAlertActive {
 		t.Fatal("threshold crossing did not mark weekly notification")
 	}
 	s.letters.Wait()
@@ -242,7 +515,21 @@ func TestWeeklyGrowthSendsOneLeadLetterAndSeedsExistingGrowth(t *testing.T) {
 	s.checkWeeklyGrowth(&s.cases[1], cfg, now)
 	s.letters.Wait()
 	if logged.Len() != before {
-		t.Fatalf("more than one growth letter in ISO week: %s", logged.String())
+		t.Fatalf("more than one growth letter in the same episode: %s", logged.String())
+	}
+	// Falling below the threshold rearms a later distinct growth episode.
+	s.cases = s.cases[:1]
+	s.checkWeeklyGrowth(nil, cfg, now)
+	if s.growthAlertActive {
+		t.Fatal("growth episode stayed active after the rolling window fell below threshold")
+	}
+	s.cases = append(s.cases,
+		iowatch.Case{Start: now.Add(-time.Minute), End: now.Add(-time.Minute), DurMS: 3000},
+		iowatch.Case{Start: now.Add(-30 * time.Second), End: now.Add(-30 * time.Second), DurMS: 3000})
+	s.checkWeeklyGrowth(&s.cases[len(s.cases)-1], cfg, now)
+	s.letters.Wait()
+	if got := strings.Count(logged.String(), "to=lead"); got != 2 {
+		t.Fatalf("distinct growth episode sent %d lead letters, want 2: %s", got, logged.String())
 	}
 
 	seeded := &ioService{a: a, growthPath: filepath.Join(t.TempDir(), "growth"), cases: []iowatch.Case{
@@ -251,7 +538,7 @@ func TestWeeklyGrowthSendsOneLeadLetterAndSeedsExistingGrowth(t *testing.T) {
 		{Start: now.Add(-30 * time.Minute), End: now.Add(-30 * time.Minute), DurMS: 3000},
 	}}
 	seeded.seedWeeklyGrowth(cfg, now)
-	if seeded.growthAlertWeek != seeded.growthWeek(now) {
+	if !seeded.growthAlertActive {
 		t.Fatal("existing weekly rise was not seeded at startup")
 	}
 	beforeSeeded := logged.Len()
@@ -268,6 +555,9 @@ func TestWeeklyGrowthThresholdBoundary(t *testing.T) {
 	}
 	if weeklyGrowth(2, 2, 0.5) || weeklyGrowth(2, 2, 0) {
 		t.Fatal("a flat count must not count as growth")
+	}
+	if !weeklyGrowth(4, 2, 1) || weeklyGrowth(3, 2, 1) {
+		t.Fatal("default threshold is 100% growth")
 	}
 }
 

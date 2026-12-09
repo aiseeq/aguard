@@ -685,6 +685,9 @@ func ioRouteLetter(act ioroute.Action, full []iowatch.Case, alertMin time.Durati
 	if act.Why == ioroute.WhyMachine || act.Why == ioroute.WhyAfter {
 		writeRouteCases(&b, act.Cases)
 	}
+	if len(act.Cases) > 0 && act.Cases[0].UserFreeze {
+		writeRouteCases(&b, act.Cases)
+	}
 	if len(full) > 0 {
 		text, _ := ioAlertText(full, alertMin)
 		b.WriteString(text)
@@ -723,7 +726,10 @@ func (s *ioService) seedRoute(cfg iowatch.Config, now time.Time) {
 	var seed []ioroute.Case
 	for i := range s.cases {
 		c := &s.cases[i]
-		if c.End.Before(from) || !alertable(c, cfg) {
+		if c.End.Before(from) || !s.dayAlertable(c, cfg) {
+			continue
+		}
+		if s.machineCaseHasUserFreeze(c) {
 			continue
 		}
 		rc, err := s.owners.routeCase(c)
@@ -741,6 +747,10 @@ func (s *ioService) seedRoute(cfg iowatch.Config, now time.Time) {
 }
 
 func (s *ioService) dayAlertable(c *iowatch.Case, cfg iowatch.Config) bool {
+	return dayAlertable(c, cfg)
+}
+
+func dayAlertable(c *iowatch.Case, cfg iowatch.Config) bool {
 	if c == nil || c.UserFreeze != nil || c.Quiet || c.Capped || c.Waiting || c.Dur() < cfg.DayAlertMin.D() {
 		return false
 	}
@@ -748,16 +758,11 @@ func (s *ioService) dayAlertable(c *iowatch.Case, cfg iowatch.Config) bool {
 	return hour >= cfg.DayStartHour && hour < cfg.DayEndHour
 }
 
-func (s *ioService) growthWeek(now time.Time) string {
-	year, week := now.In(time.Local).ISOWeek()
-	return strconv.Itoa(year) + "-W" + strconv.Itoa(week)
-}
-
 func (s *ioService) weeklyCounts(cfg iowatch.Config, now time.Time) (current, previous int) {
 	currentFrom, previousFrom := now.Add(-7*24*time.Hour), now.Add(-14*24*time.Hour)
 	for i := range s.cases {
 		c := &s.cases[i]
-		if !alertable(c, cfg) || c.End.After(now) || c.End.Before(previousFrom) {
+		if !alertable(c, cfg) || s.machineCaseHasUserFreeze(c) || c.End.After(now) || c.End.Before(previousFrom) {
 			continue
 		}
 		if !c.End.Before(currentFrom) {
@@ -769,45 +774,67 @@ func (s *ioService) weeklyCounts(cfg iowatch.Config, now time.Time) (current, pr
 	return current, previous
 }
 
+func (s *ioService) machineCaseHasUserFreeze(machine *iowatch.Case) bool {
+	if machine == nil || machine.UserFreeze != nil {
+		return false
+	}
+	for i := range s.cases {
+		uf := &s.cases[i]
+		if uf.UserFreeze != nil && !uf.Start.After(machine.End.Add(userFreezeOverlapWindow)) && !uf.End.Before(machine.Start.Add(-userFreezeOverlapWindow)) {
+			return true
+		}
+	}
+	return false
+}
+
 func weeklyGrowth(current, previous int, threshold float64) bool {
 	return current > previous && float64(current) >= float64(previous)*(1+threshold)
 }
 
-// seedWeeklyGrowth records a rise already present at startup so old cases cannot trigger a new letter.
+// seedWeeklyGrowth records the current level at startup so old cases cannot trigger a new letter.
 func (s *ioService) seedWeeklyGrowth(cfg iowatch.Config, now time.Time) {
-	if b, err := os.ReadFile(s.growthPath); err == nil {
-		s.growthAlertWeek = strings.TrimSpace(string(b))
-	}
 	if current, previous := s.weeklyCounts(cfg, now); weeklyGrowth(current, previous, cfg.WeeklyGrowth) {
-		week := s.growthWeek(now)
-		if s.growthAlertWeek != week {
-			s.growthAlertWeek = week
-			if err := os.WriteFile(s.growthPath, []byte(week+"\n"), 0o600); err != nil {
-				s.a.warn("io", "сохранить засев недельного роста", "err", err)
-			}
-		}
+		s.growthAlertActive = true
+	} else {
+		s.growthAlertActive = false
 	}
+	s.persistGrowthEpisode()
 }
 
 func (s *ioService) checkWeeklyGrowth(c *iowatch.Case, cfg iowatch.Config, now time.Time) {
-	if !alertable(c, cfg) {
+	if c != nil && !alertable(c, cfg) {
 		return
 	}
 	current, previous := s.weeklyCounts(cfg, now)
-	week := s.growthWeek(now)
-	if s.growthAlertWeek == week || !weeklyGrowth(current, previous, cfg.WeeklyGrowth) {
+	growing := weeklyGrowth(current, previous, cfg.WeeklyGrowth)
+	if !growing {
+		if s.growthAlertActive {
+			s.growthAlertActive = false
+			s.persistGrowthEpisode()
+		}
 		return
 	}
-	s.growthAlertWeek = week
-	if err := os.WriteFile(s.growthPath, []byte(week+"\n"), 0o600); err != nil {
-		s.a.warn("io", "сохранить отметку письма недельного роста", "err", err)
+	if s.growthAlertActive {
+		return
 	}
+	s.growthAlertActive = true
+	s.persistGrowthEpisode()
 	msg := fmt.Sprintf("aguard io: резкий рост машинных фризов от %s: %d случаев за 7 дней против %d за предыдущие 7 дней (порог роста %.0f%%).", ioSeconds(cfg.AlertMin.D().Milliseconds()), current, previous, cfg.WeeklyGrowth*100)
 	s.letters.Go(func() {
-		if !s.a.ioSend(cfg, cfg.Lead, ioGuideKind(ioroute.WhyMachine), string(ioroute.WhyMachine), msg, c.DurMS) {
+		if !s.a.ioSend(cfg, cfg.Lead, ioGuideKind(ioroute.WhyMachine), string(ioroute.WhyMachine), msg, 0) {
 			return
 		}
 	})
+}
+
+func (s *ioService) persistGrowthEpisode() {
+	state := "inactive\n"
+	if s.growthAlertActive {
+		state = "active\n"
+	}
+	if err := os.WriteFile(s.growthPath, []byte(state), 0o600); err != nil {
+		s.a.warn("io", "сохранить состояние недельного роста", "err", err)
+	}
 }
 
 // routeOne — закрытый случай в маршрут; c — запись в кеше службы: хозяин не в сети сохраняется с ней для засева.
@@ -826,22 +853,38 @@ func (s *ioService) routeUserFreeze(c *iowatch.Case) {
 	if c == nil || c.UserFreeze == nil || s.route == nil {
 		return
 	}
-	rc := ioroute.Case{Start: c.Start, End: c.End, DurMS: s.cfg.UrgentMin.D().Milliseconds(), Class: "user-freeze", Text: "фриз пользователя " + c.Start.Format(time.RFC3339), Generic: true}
+	rc := ioroute.Case{Start: c.Start, End: c.End, DurMS: c.DurMS, Class: "user-freeze", Text: "фриз пользователя " + c.Start.Format(time.RFC3339), Generic: true, UserFreeze: true}
+	var best *iowatch.Case
+	var bestRoute ioroute.Case
 	for i := range s.cases {
 		machine := &s.cases[i]
 		if machine.UserFreeze != nil || !slices.Contains(c.UserFreeze.Overlaps, machine.Start) {
 			continue
 		}
 		if s.owners == nil {
-			break
+			continue
 		}
 		attributed, err := s.owners.routeCase(machine)
 		if err != nil {
 			s.a.warn("io", "хозяин машинного случая фриза пользователя", "err", err)
 		}
-		rc.Owner, rc.TicketOwner, rc.Class, rc.NoTicket = attributed.Owner, attributed.TicketOwner, attributed.Class, attributed.NoTicket
-		rc.DurMS = machine.DurMS // reuse the existing urgent threshold: shorter cases make a project ticket.
-		break
+		if attributed.Owner == "" && attributed.TicketOwner == "" {
+			continue
+		}
+		if best == nil || machine.DurMS > best.DurMS {
+			best, bestRoute = machine, attributed
+		}
+	}
+	if best != nil {
+		rc.Owner, rc.TicketOwner, rc.Class = bestRoute.Owner, bestRoute.TicketOwner, bestRoute.Class
+		rc.Victim = bestRoute.Victim
+		rc.Text += "; виновник: " + ioCaseLine(best)
+		// NoTicket transfers this user-freeze alert to the lead below; the forced lead route emits no project ticket.
+		if bestRoute.NoTicket {
+			rc.Owner, rc.TicketOwner, rc.ForceLead = "", "", true
+		}
+	} else {
+		rc.ForceLead = true
 	}
 	alive := func(string) bool { return true }
 	if s.a != nil {
@@ -910,7 +953,7 @@ func (s *ioService) fullCases(cases []ioroute.Case) []iowatch.Case {
 	out := make([]iowatch.Case, 0, len(cases))
 	for _, rc := range cases {
 		for i := len(s.cases) - 1; i >= 0; i-- {
-			if s.cases[i].Start.Equal(rc.Start) {
+			if s.cases[i].Start.Equal(rc.Start) && (s.cases[i].UserFreeze != nil) == rc.UserFreeze {
 				out = append(out, s.cases[i])
 				break
 			}
@@ -961,7 +1004,7 @@ func (a *app) ioRouteReplay(path string, live bool, since time.Time, verbose boo
 	var ownerErr error
 	for i := range all {
 		c := &all[i]
-		if c.End.Before(since) || !alertable(c, cfg) {
+		if c.End.Before(since) || !dayAlertable(c, cfg) {
 			continue
 		}
 		rc, err := owners.routeCase(c)
@@ -1008,7 +1051,7 @@ func (a *app) ioRouteReplay(path string, live bool, since time.Time, verbose boo
 	for _, n := range letters {
 		total += n
 	}
-	fmt.Fprintf(a.out, "aguard io route: случаев от %s с %s — %d\n", ioSeconds(cfg.AlertMin.D().Milliseconds()), since.Format("02.01 15:04"), len(cases))
+	fmt.Fprintf(a.out, "aguard io route: дневных машинных случаев от %s с %s — %d\n", ioSeconds(cfg.DayAlertMin.D().Milliseconds()), since.Format("02.01 15:04"), len(cases))
 	fmt.Fprintf(a.out, "было (лиду и копия виновнику, пачкой не чаще 15 мин): писем лиду %d\n", oldLead)
 	fmt.Fprintf(a.out, "стало: писем %d, из них лиду %d; тикетов %d, заметок в них %d; без хозяина только в сводку — случаев %d\n",
 		total, letters[cfg.Lead], len(tickets), notes, summary)

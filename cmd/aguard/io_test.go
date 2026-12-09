@@ -258,25 +258,36 @@ func TestIOServiceRoutes(t *testing.T) {
 		s.letters.Wait() // письма — своими горутинами
 		return strings.Count(logged.String(), "написал бы")
 	}
-	s.closed(alertCase(base, 1900))
+	ready := func(c iowatch.Case) { s.routeReadyMachineCases(c.End.Add(userFreezeOverlapWindow)) }
+	c := alertCase(base, 1900)
+	s.closed(c)
+	ready(c)
 	quiet := alertCase(base, 5000)
 	quiet.Quiet = true
 	s.closed(quiet)
+	ready(quiet)
 	capped := alertCase(base, 12600)
 	capped.Capped = true
 	s.closed(capped)
+	ready(capped)
 	if n, j := letters(), jobs(); n != 0 || len(j) != 0 || len(s.cases) != 3 {
 		t.Fatalf("не в маршрут: писем %d, тикетов %d, случаев %d", n, len(j), len(s.cases))
 	}
-	s.closed(alertCase(base, 3000))
+	c = alertCase(base, 3000)
+	s.closed(c)
+	ready(c)
 	if n, j := letters(), jobs(); n != 0 || len(j) != 1 || j[0].owner != "sess7" || j[0].class != "dd" || j[0].tk == "" {
 		t.Fatalf("короткий: писем %d, тикеты %+v", n, j)
 	}
-	s.closed(alertCase(base.Add(time.Minute), 12000))
+	c = alertCase(base.Add(time.Minute), 12000)
+	s.closed(c)
+	ready(c)
 	if n, j := letters(), jobs(); n != 1 || !strings.Contains(logged.String(), "to=lead") || len(j) != 1 || j[0].why != ioroute.WhyOffline {
 		t.Fatalf("длинный, хозяин не в сети: писем %d, тикеты %+v, журнал:\n%s", n, j, logged.String())
 	}
-	s.closed(alertCase(base.Add(2*time.Minute), 12000))
+	c = alertCase(base.Add(2*time.Minute), 12000)
+	s.closed(c)
+	ready(c)
 	if n, j := letters(), jobs(); n != 1 || s.route.Pending() != 1 || len(j) != 1 || len(j[0].cases) != 1 {
 		t.Fatalf("в паузе: писем %d, ждёт %d, тикеты %+v", n, s.route.Pending(), j)
 	}
@@ -1118,6 +1129,7 @@ func TestIOOwnerOfflineSavedForSeed(t *testing.T) {
 	s.cfg = cfg
 	s.setRoute(cfg)
 	s.closed(alertCase(time.Now().Add(-time.Minute), 12000)) // хозяин sess7 не в реестре
+	s.routeReadyMachineCases(time.Now())
 	if len(s.cases) != 1 || !s.cases[0].OwnerOffline {
 		t.Fatalf("owner_offline не записан: %+v", s.cases)
 	}

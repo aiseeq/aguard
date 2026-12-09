@@ -361,7 +361,7 @@ type ioService struct {
 	dailyWriter         func(string, iowatch.DailyMemory) error
 	sudoCache           *sudoLookupCache
 	bootID              string
-	growthAlertWeek     string
+	growthAlertActive   bool
 }
 
 func newIOService(ctx context.Context, a *app) *ioService {
@@ -538,11 +538,7 @@ func (s *ioService) load() {
 	}
 	now := time.Now()
 	s.cases = loadIOFile(s, s.path, "сводки случаев", iowatch.LoadCases)
-	for i := range s.cases {
-		if s.cases[i].UserFreeze != nil {
-			s.cases[i].UserFreeze.Routed = true // saved episodes predate this process; startup never replays their notifications
-		}
-	}
+	markLoadedIORoutes(s.cases, now)
 	seconds := loadIOFile(s, s.seriesPath, "ряд машины", func(path string) ([]iowatch.MachineSecond, error) {
 		return iowatch.LoadSeries(path, now.Add(-max(cfg.SeriesKeep.D(), ioSeriesMinKeep)))
 	})
@@ -559,6 +555,22 @@ func (s *ioService) load() {
 	s.loadEvictors(now)
 	s.seedRoute(cfg, now)
 	s.seedWeeklyGrowth(cfg, now)
+}
+
+func markLoadedIORoutes(cases []iowatch.Case, now time.Time) {
+	for i := range cases {
+		c := &cases[i]
+		if now.Before(c.End.Add(userFreezeOverlapWindow)) {
+			continue
+		}
+		if c.UserFreeze != nil {
+			if !c.UserFreeze.Routed {
+				c.UserFreeze.Routed = true
+			}
+		} else if !c.AlertRouted {
+			c.AlertRouted = true
+		}
+	}
 }
 
 func (s *ioService) loadEvictors(now time.Time) {
@@ -719,6 +731,7 @@ func (s *ioService) step(st iowatch.Step) {
 		s.closed(closed[i])
 	}
 	s.routeReadyUserFreezes(st.At)
+	s.routeReadyMachineCases(st.At)
 	s.collectDailySave(st.At)
 	s.collectDailyRows()
 	day := st.At.In(time.Local).Format("2006-01-02")
@@ -1110,13 +1123,23 @@ func (s *ioService) finishClosedCase(value iowatch.Case) {
 		kind = "под потолком"
 	}
 	s.a.note("io", kind, c.Start.Format(time.RFC3339), "", c.DurMS, "ms")
-	if s.dayAlertable(c, s.cfg) {
-		s.routeOne(c)
-		if index := s.findCase(*c); index >= 0 {
-			s.cases[index].OwnerOffline = c.OwnerOffline
-		}
-	}
 	s.checkWeeklyGrowth(c, s.cfg, time.Now())
+}
+
+// routeReadyMachineCases waits for the same overlap window as user freezes, then assigns a shared event once.
+func (s *ioService) routeReadyMachineCases(now time.Time) {
+	for i := range s.cases {
+		c := &s.cases[i]
+		if c.UserFreeze != nil || c.AlertRouted || !s.dayAlertable(c, s.cfg) || now.Before(c.End.Add(userFreezeOverlapWindow)) {
+			continue
+		}
+		userOverlap := s.machineCaseHasUserFreeze(c)
+		c.AlertRouted = true
+		if userOverlap {
+			continue
+		}
+		s.routeOne(c)
+	}
 }
 
 // dump — ручной снимок буфера по SIGUSR2; файл пишет своя горутина.

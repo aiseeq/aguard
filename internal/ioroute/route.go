@@ -77,7 +77,9 @@ type Case struct {
 	NoTicket    bool // хозяин и класс сохранены для сверки, но случай не добавляется в тикет
 	// Victim — главная cgroup в основном читала при подкачке машины не меньше половины чтения: может быть жертвой
 	// вытеснения (правило 03.11 io-culprit-victim, сужено 08.11) — хозяину только тикет, срочное — лиду.
-	Victim bool
+	Victim     bool
+	ForceLead  bool // пользовательский фриз без атрибутируемого хозяина всё равно адресуется лиду
+	UserFreeze bool // пользовательский фриз не участвует в серии машинных случаев
 	// Offline — хозяин был не в сети, когда маршрут решал (сохранено со случаем): только для Seed.
 	Offline bool
 	// ticketed — тикет хозяину уже заведён при маршруте (жертва, хозяин не в сети): по концу паузы письма — не в тикет.
@@ -141,9 +143,14 @@ func (r *Router) SetConfig(cfg Config) { r.cfg = cfg }
 func (r *Router) Route(c Case, alive func(string) bool) []Action {
 	now := c.End
 	var out []Action
-	recent := r.addSeries(c)
+	recent := 0
+	if !c.UserFreeze {
+		recent = r.addSeries(c)
+	}
 	urgent := c.DurMS >= r.cfg.UrgentMin.Milliseconds() || recent >= r.cfg.SeriesN
 	switch {
+	case c.ForceLead:
+		out = append(out, r.letter(r.cfg.Lead, WhyNoOwner, c, now)...)
 	case urgent && c.Owner == "":
 		if c.TicketOwner != "" {
 			out = append(out, ticketAction(c, WhyNoOwner))
@@ -165,10 +172,12 @@ func (r *Router) Route(c Case, alive func(string) bool) []Action {
 	default:
 		out = append(out, ticketAction(c, ""))
 	}
-	if !urgent {
+	if !urgent && !c.UserFreeze {
 		out = append(out, r.machineCheck(now)...)
 	}
-	out = append(out, r.crossCheck(c, now)...)
+	if !c.UserFreeze {
+		out = append(out, r.crossCheck(c, now)...)
+	}
 	if c.NoTicket {
 		out = slices.DeleteFunc(out, func(a Action) bool { return a.Kind == Ticket })
 	}

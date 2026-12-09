@@ -901,6 +901,11 @@ func (s *ioService) routeReadyUserFreezes(now time.Time) {
 		if c.UserFreeze == nil || c.UserFreeze.Routed || now.Before(c.End.Add(userFreezeOverlapWindow)) {
 			continue
 		}
+		if s.rec != nil {
+			if openStart, ok := s.rec.OpenStart(); ok && !openStart.After(c.End.Add(userFreezeOverlapWindow)) && !openStart.Before(c.Start.Add(-userFreezeOverlapWindow)) {
+				continue
+			}
+		}
 		s.routeUserFreeze(c)
 		c.UserFreeze.Routed = true
 	}

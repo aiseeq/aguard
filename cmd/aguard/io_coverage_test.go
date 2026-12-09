@@ -247,7 +247,7 @@ func TestJournalLagCasesKeepReachesReader(t *testing.T) {
 	}
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
 	socket := filepath.Join(t.TempDir(), "io.sock")
-	if err := os.WriteFile(a.cfgPath, fmt.Appendf(nil, "[io]\nmode = \"log\"\ncases_keep = \"1h\"\ndevice = \"no-such-device\"\nsocket = %q\n", socket), 0o600); err != nil {
+	if err := os.WriteFile(a.cfgPath, fmt.Appendf(nil, "[io]\nmode = \"log\"\ncases_keep = \"1h\"\nweekly_growth = 0\ndevice = \"no-such-device\"\nsocket = %q\n", socket), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
