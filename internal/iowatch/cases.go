@@ -84,6 +84,26 @@ type UserFreezeSource struct {
 	FullMS   int64     `json:"full_ms,omitempty"`
 }
 
+// CloneCases detaches mutable user-freeze evidence from cases shared with background writers or socket clients.
+func CloneCases(cases []Case) []Case {
+	out := slices.Clone(cases)
+	for i := range out {
+		if cases[i].UserFreeze == nil {
+			continue
+		}
+		uf := *cases[i].UserFreeze
+		uf.Sources = slices.Clone(uf.Sources)
+		uf.Machine = slices.Clone(uf.Machine)
+		uf.Overlaps = slices.Clone(uf.Overlaps)
+		if uf.InputAgeMS != nil {
+			age := *uf.InputAgeMS
+			uf.InputAgeMS = &age
+		}
+		out[i].UserFreeze = &uf
+	}
+	return out
+}
+
 // graftParentChain returns the live chain captured when a graft scope first appeared in a detail pass.
 func graftParentChain(main string, details []Step) []Process {
 	for i := len(details) - 1; i >= 0; i-- {

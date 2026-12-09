@@ -634,7 +634,7 @@ func (s *ioService) keptProfiles(now time.Time) []iowatch.Profile {
 // save — часовая копия сводок, профилей и учёта покрытия в файлы своей горутиной.
 func (s *ioService) save() {
 	now := time.Now()
-	cases, profiles, cover := slices.Clone(s.kept(now)), slices.Clone(s.keptProfiles(now)), s.keptCover(now)
+	cases, profiles, cover := iowatch.CloneCases(s.kept(now)), slices.Clone(s.keptProfiles(now)), s.keptCover(now)
 	seq := s.saveSeq.Add(1)
 	go func() {
 		s.saveMu.Lock()
@@ -1050,6 +1050,9 @@ func (s *ioService) closed(c iowatch.Case) {
 		c.BootID = s.bootID
 	}
 	s.cases = append(s.cases, c)
+	if c.UserFreeze == nil {
+		s.refreshUserFreezeOverlaps()
+	}
 	if c.Dur() < s.cfg.CaseMin.D() {
 		return
 	}

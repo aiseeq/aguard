@@ -74,7 +74,7 @@ func (s *ioService) answer(line []byte) any {
 					filtered = append(filtered, kept[i])
 				}
 			}
-			return casesCover{filtered, s.keptCover(now)} // учёт — на тот же момент, что сводки
+			return casesCover{iowatch.CloneCases(filtered), s.keptCover(now)} // ответ отделён от изменяемого состояния цикла
 		})
 		if err != nil {
 			return fail(err)

@@ -343,10 +343,6 @@ func (a *app) ioReportKind(ctx context.Context, path string, live bool, since, u
 	series, seriesErr := a.ioReportSeries(&cfg, path, live, seriesSince)
 	ioReportTiming(trace, "series", stage, fmt.Sprintf("count=%d", len(series)))
 	stage = time.Now()
-	sudoStats := a.ioReportSudoStats(ctx, got.cases, since, until)
-	ioReportTiming(trace, "sudo", stage, fmt.Sprintf("loaded-cases=%d root-sessions=%d matched=%d", len(got.cases), sudoStats.sessions, sudoStats.matched))
-	stage = time.Now()
-	baseSummary := iowatch.Summarize(got.cases, since, until, minDur)
 	filtered := make([]iowatch.Case, 0, len(got.cases))
 	for i := range got.cases {
 		c := got.cases[i]
@@ -355,17 +351,17 @@ func (a *app) ioReportKind(ctx context.Context, path string, live bool, since, u
 		}
 		filtered = append(filtered, c)
 	}
+	sudoStats := a.ioReportSudoStats(ctx, filtered, since, until)
+	ioReportTiming(trace, "sudo", stage, fmt.Sprintf("loaded-cases=%d root-sessions=%d matched=%d", len(filtered), sudoStats.sessions, sudoStats.matched))
+	stage = time.Now()
 	sum := iowatch.Summarize(iowatch.FilterCases(filtered, who), since, until, minDur)
-	if kind != "machine" {
-		sum.UserFreezeTotal, sum.UserFreezeUnknown = baseSummary.UserFreezeTotal, baseSummary.UserFreezeUnknown
-	}
 	if seriesErr != nil {
 		sum.BtrfsUnavailable = oneLineError(seriesErr)
 		if seriesClipped {
 			sum.BtrfsUnavailable += "; за последние " + ioSpan(seriesKeep.Milliseconds())
 		}
 	} else {
-		sumBtrfsCommits(&sum, series, got.cases, seriesSince, until, cfg.BtrfsCommitReportMS)
+		sumBtrfsCommits(&sum, series, filtered, seriesSince, until, cfg.BtrfsCommitReportMS)
 		if sum.BtrfsHasData {
 			sum.BtrfsCommitReportMS = cfg.BtrfsCommitReportMS
 			if seriesClipped {
@@ -584,11 +580,8 @@ const ioReportCases = 10
 func writeIOReport(w io.Writer, s *iowatch.Summary) {
 	if s.UserFreezeTotal > 0 {
 		fmt.Fprintf(w, "фризы пользователя: %d (ввод неизвестен: %d)\n", s.UserFreezeTotal, s.UserFreezeUnknown)
-		for i := range s.Cases {
-			c := &s.Cases[i]
-			if c.UserFreeze != nil {
-				writeUserFreezeCase(w, c)
-			}
+		for i := range s.UserFreezeCases {
+			writeUserFreezeCase(w, &s.UserFreezeCases[i])
 		}
 	}
 	if s.Total == 0 && s.UserFreezeTotal > 0 {

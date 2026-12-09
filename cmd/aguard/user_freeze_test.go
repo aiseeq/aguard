@@ -3,15 +3,18 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/iowatch"
+	"golang.org/x/sys/unix"
 )
 
 func TestInputObserverStoresOnlyEventTimes(t *testing.T) {
@@ -36,12 +39,63 @@ func TestInputObserverStoresOnlyEventTimes(t *testing.T) {
 	}
 }
 
-func TestInputEventPathsSelectOnlyKeyboardAndPointerHandlers(t *testing.T) {
-	devices := []byte("I: Bus=0011\nH: Handlers=sysrq kbd event3\n\n" +
-		"I: Bus=0011\nH: Handlers=event4 mouse0\n\n" +
-		"I: Bus=0003\nH: Handlers=event8 js0\n")
+func TestInputEventPathsSelectCapabilitiesFromMachineProcSnapshot(t *testing.T) {
+	// Captured from /proc/bus/input/devices on this host. The pseudo-kbd
+	// devices expose only sleep/power/media keys and must not count as activity.
+	devices := []byte(`I: Bus=0019 Vendor=0000 Product=0003 Version=0000
+N: Name="Sleep Button"
+H: Handlers=kbd event0
+B: KEY=4000 0 0
+
+I: Bus=0011 Vendor=0001 Product=0001 Version=ab83
+N: Name="AT Translated Set 2 keyboard"
+H: Handlers=sysrq kbd event3
+B: KEY=402000007 ff803078f800d001 feffffdfffcfffff fffffffffffffffe
+
+I: Bus=0011 Vendor=0002 Product=000a Version=0063
+N: Name="TPPS/2 Elan TrackPoint"
+H: Handlers=mouse0 event4
+B: KEY=70000 0 0 0 0
+B: REL=3
+
+I: Bus=0018 Vendor=06cb Product=cec6 Version=0100
+N: Name="SYNA801A:00 06CB:CEC6 Touchpad"
+H: Handlers=mouse3 event11
+B: KEY=e520 10000 0 0 0 0
+B: ABS=2e0800000000003
+
+I: Bus=0019 Vendor=0000 Product=0005 Version=0000
+N: Name="Power Button"
+H: Handlers=kbd event2
+B: KEY=8000 10000000000000 0
+
+I: Bus=0019 Vendor=0000 Product=0006 Version=0000
+N: Name="Video Bus"
+H: Handlers=kbd event9
+B: KEY=3e000b00000000 0 0 0
+
+I: Bus=0019 Vendor=0000 Product=0001 Version=0000
+N: Name="Intel HID events"
+H: Handlers=kbd event12
+B: KEY=81000300000000 5000004000 1e294000000020 0
+
+I: Bus=0019 Vendor=0000 Product=0001 Version=0000
+N: Name="PC Speaker"
+H: Handlers=kbd event13
+
+I: Bus=0019 Vendor=0000 Product=0001 Version=0000
+N: Name="ThinkPad Extra Buttons"
+H: Handlers=kbd event14
+B: KEY=ffffffffffffffff ffffffffffffffff
+
+I: Bus=0003 Vendor=046d Product=4086 Version=0111
+N: Name="Logitech G703 LS"
+H: Handlers=sysrq kbd leds mouse1 event5
+B: KEY=3f00733fff 0 0 483ffff17aff32d bfd4444600000000 ffff0001 130ff38b17d007 ffff7bfad9415fff ffbeffdfffefffff fffffffffffffffe
+B: REL=1943
+`)
 	got := inputEventPaths(devices)
-	want := []string{"/dev/input/event3", "/dev/input/event4"}
+	want := []string{"/dev/input/event11", "/dev/input/event3", "/dev/input/event4", "/dev/input/event5"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("inputEventPaths() = %v, want %v", got, want)
 	}
@@ -97,6 +151,13 @@ func TestKwinMachineJournalRecordUsesUserUnitAndIdentifier(t *testing.T) {
 	if _, hang, err := kwinHangTime(line); err != nil || hang {
 		t.Fatalf("system-unit-only record accepted: hang=%t err=%v", hang, err)
 	}
+	line, ok = parseKwinJournalLine([]byte(strings.Replace(captured, "The main thread was hanging temporarily!", "normal repaint", 1)))
+	if !ok {
+		t.Fatal("rejected valid non-hang journal record")
+	}
+	if _, hang, err := kwinHangTime(line); err != nil || hang {
+		t.Fatalf("non-hang message treated as a freeze: hang=%t err=%v", hang, err)
+	}
 }
 
 func TestSessionCgroupDiscoveryIncludesMachineSessionLeaves(t *testing.T) {
@@ -137,31 +198,214 @@ func TestUserFreezePSIRequiresFullTotal(t *testing.T) {
 	}
 }
 
-func TestUserFreezePSIWindowThresholdIsPerCgroup(t *testing.T) {
+func TestUserFreezePSIWindowThresholdIsPerCgroupAndExactlyFiveSeconds(t *testing.T) {
 	base := time.Now()
 	points := func(ioUS, memUS int64) []psiPoint {
 		out := make([]psiPoint, 5)
 		for i := range out {
-			out[i] = psiPoint{at: base.Add(time.Duration(i) * time.Second), io: ioUS, mem: memUS}
+			from := base.Add(time.Duration(i) * time.Second)
+			out[i] = psiPoint{from: from, to: from.Add(time.Second), io: ioUS, mem: memUS}
 		}
 		return out
 	}
 	threshold := userFreezeThreshold(iowatch.Default())
-	resource, fullUS, ready, candidate := userFreezePSIWindow(points(10_000, 5_000), base.Add(4*time.Second), threshold)
+	resource, fullUS, ready, candidate := userFreezePSIWindow(points(10_000, 5_000), base.Add(5*time.Second), threshold)
 	if !ready || candidate || resource != "io" || fullUS >= threshold {
 		t.Fatalf("quiet cgroup window = %q, %d, ready=%t candidate=%t", resource, fullUS, ready, candidate)
 	}
-	resource, fullUS, ready, candidate = userFreezePSIWindow(points(500_000, 100_000), base.Add(4*time.Second), threshold)
+	resource, fullUS, ready, candidate = userFreezePSIWindow(points(500_000, 100_000), base.Add(5*time.Second), threshold)
 	if !ready || !candidate || resource != "io" || fullUS < threshold {
 		t.Fatalf("session cgroup window = %q, %d, ready=%t candidate=%t", resource, fullUS, ready, candidate)
 	}
-	_, fullUS, ready, candidate = userFreezePSIWindow(points(400_000, 0), base.Add(4*time.Second), threshold)
+	_, fullUS, ready, candidate = userFreezePSIWindow(points(400_000, 0), base.Add(5*time.Second), threshold)
 	if !ready || !candidate || fullUS != threshold {
 		t.Fatalf("threshold boundary = %d, ready=%t candidate=%t", fullUS, ready, candidate)
 	}
-	resource, fullUS, ready, candidate = userFreezePSIWindow(points(100_000, 600_000), base.Add(4*time.Second), threshold)
+	resource, fullUS, ready, candidate = userFreezePSIWindow(points(100_000, 600_000), base.Add(5*time.Second), threshold)
 	if !ready || !candidate || resource != "memory" || fullUS < threshold {
 		t.Fatalf("memory session window = %q, %d, ready=%t candidate=%t", resource, fullUS, ready, candidate)
+	}
+}
+
+func TestUserFreezePSIWindowDropsPressureOutsideFiveSeconds(t *testing.T) {
+	base := time.Now()
+	history := []psiPoint{
+		{from: base, to: base.Add(time.Second), io: 2_000_000},
+		{from: base.Add(time.Second), to: base.Add(2 * time.Second)},
+		{from: base.Add(2 * time.Second), to: base.Add(3 * time.Second)},
+		{from: base.Add(3 * time.Second), to: base.Add(4 * time.Second)},
+		{from: base.Add(4 * time.Second), to: base.Add(5 * time.Second)},
+	}
+	_, value, ready, candidate := userFreezePSIWindow(history, base.Add(6*time.Second), 2_000_000)
+	if !ready || candidate || value != 0 {
+		t.Fatalf("pressure outside sliding five-second window counted: %d, ready=%t candidate=%t", value, ready, candidate)
+	}
+}
+
+func TestUserFreezePSIWindowRequiresFiveSecondsOfObservedHistory(t *testing.T) {
+	now := time.Now()
+	history := []psiPoint{{from: now.Add(-time.Second), to: now, io: 3_000_000}}
+	_, _, ready, candidate := userFreezePSIWindow(history, now, 2_000_000)
+	if ready || candidate {
+		t.Fatalf("one second of pressure was treated as a complete five-second window: ready=%t candidate=%t", ready, candidate)
+	}
+}
+
+func TestLatestInputEventParsesReal24ByteInputEvent(t *testing.T) {
+	var ev [24]byte // struct input_event on this 64-bit Linux host
+	var clock unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &clock); err != nil {
+		t.Fatal(err)
+	}
+	stamp := clock.Nano() - int64(250*time.Millisecond)
+	binary.LittleEndian.PutUint64(ev[0:8], uint64(stamp/int64(time.Second)))
+	binary.LittleEndian.PutUint64(ev[8:16], uint64(stamp%int64(time.Second)/int64(time.Microsecond)))
+	binary.LittleEndian.PutUint16(ev[16:18], 1)  // EV_KEY; payload must not be retained
+	binary.LittleEndian.PutUint16(ev[18:20], 30) // KEY_A
+	binary.LittleEndian.PutUint32(ev[20:24], 1)
+	var monoNow unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &monoNow); err != nil {
+		t.Fatal(err)
+	}
+	got := latestInputEvent(ev[:], time.Now(), monoNow.Nano(), time.Time{})
+	if got.IsZero() || time.Since(got) < 200*time.Millisecond || time.Since(got) > time.Second {
+		t.Fatalf("parsed monotonic timestamp is not fresh: %s (age %s)", got, time.Since(got))
+	}
+}
+
+func TestUserFreezePSIRejectsStaleInputAndAcceptsFreshInput(t *testing.T) {
+	now := time.Now()
+	st := &sessionPSIState{}
+	for i := range 5 {
+		from := now.Add(-5*time.Second + time.Duration(i)*time.Second)
+		st.history = append(st.history, psiPoint{from: from, to: from.Add(time.Second), io: 500_000})
+	}
+	inputs := newInputObserver()
+	inputs.devices["test"] = -1
+	inputs.last = now.Add(-61 * time.Second)
+	sources := make(chan iowatch.UserFreezeSource, 1)
+	s := &ioService{a: &app{log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}}
+	s.considerSessionPSI(context.Background(), iowatch.Default(), now, "/session.slice/plasma.service", st, inputs, sources)
+	if len(sources) != 0 || st.fired {
+		t.Fatalf("stale input created PSI episode: sources=%d fired=%t", len(sources), st.fired)
+	}
+	inputs.last = now.Add(-time.Second)
+	s.considerSessionPSI(context.Background(), iowatch.Default(), now, "/session.slice/plasma.service", st, inputs, sources)
+	if len(sources) != 1 || !st.fired {
+		t.Fatalf("fresh input did not create one PSI episode: sources=%d fired=%t", len(sources), st.fired)
+	}
+	s.considerSessionPSI(context.Background(), iowatch.Default(), now.Add(time.Second), "/session.slice/plasma.service", st, inputs, sources)
+	if len(sources) != 1 || !st.fired {
+		t.Fatalf("continuous PSI episode was emitted more than once: sources=%d fired=%t", len(sources), st.fired)
+	}
+}
+
+func TestUserFreezeBackgroundCgroupsDoNotProduceCase(t *testing.T) {
+	root := t.TempDir()
+	for _, rel := range []string{"agents.slice/agent.service", "clickhouse.slice/server.service"} {
+		if err := os.MkdirAll(filepath.Join(root, rel), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	paths, err := sessionCgroups(root)
+	if err != nil || len(paths) != 0 {
+		t.Fatalf("background-only cgroup tree selected %v, err=%v", paths, err)
+	}
+	sources := make(chan iowatch.UserFreezeSource, 1)
+	s := &ioService{cgroupRoot: root}
+	s.observeSessionPSI(context.Background(), iowatch.Default(), time.Now(), paths, map[string]*sessionPSIState{}, newInputObserver(), sources)
+	if len(sources) != 0 {
+		t.Fatalf("background cgroup caused %d user-freeze source(s)", len(sources))
+	}
+}
+
+func TestUserFreezePSIGapDoesNotCreateSingleLargeDelta(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "user.slice", "user-1000.slice", "user@1000.service", "session.slice", "plasma.service")
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{"io.pressure", "memory.pressure"} {
+		if err := os.WriteFile(filepath.Join(path, file), []byte("some avg10=0 total=0\nfull avg10=0 total=3000000\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-3 * time.Second)
+	states := map[string]*sessionPSIState{path: {totals: psiTotals{at: old, io: 0, mem: 0}, history: []psiPoint{{from: old.Add(-time.Second), to: old, io: 0, mem: 0}}}}
+	sources := make(chan iowatch.UserFreezeSource, 1)
+	s := &ioService{a: &app{log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}, cgroupRoot: root}
+	inputs := newInputObserver()
+	inputs.devices["test"] = -1
+	inputs.last = time.Now()
+	s.observeSessionCgroup(context.Background(), iowatch.Default(), time.Now(), path, states, inputs, sources)
+	if len(sources) != 0 || len(states[path].history) != 0 || states[path].fired {
+		t.Fatalf("PSI gap became a candidate: sources=%d state=%+v", len(sources), states[path])
+	}
+}
+
+func TestUserFreezeOverlapsRecomputedWhenMachineCaseCloses(t *testing.T) {
+	base := time.Now().Truncate(time.Second)
+	s := &ioService{cfg: iowatch.Default(), bootID: "boot", series: iowatch.NewSeries(time.Minute), a: &app{log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}}
+	s.cases = []iowatch.Case{{Start: base, End: base.Add(time.Second), UserFreeze: &iowatch.UserFreeze{Sources: []iowatch.UserFreezeSource{{Kind: "kwin", At: base}}}}}
+	machine := iowatch.Case{Start: base.Add(5 * time.Second), End: base.Add(7 * time.Second), DurMS: 100}
+	s.closed(machine)
+	if got := s.cases[0].UserFreeze.Overlaps; len(got) != 1 || !got[0].Equal(machine.Start) {
+		t.Fatalf("closed machine case not linked to prior user freeze: %v", got)
+	}
+	s.closed(iowatch.Case{Start: base.Add(22 * time.Second), End: base.Add(23 * time.Second), DurMS: 100})
+	if got := s.cases[0].UserFreeze.Overlaps; len(got) != 1 {
+		t.Fatalf("non-overlapping machine case linked to user freeze: %v", got)
+	}
+}
+
+func TestUserFreezeCreationLinksOpenMachineCase(t *testing.T) {
+	base := time.Now().Truncate(time.Second)
+	inputs := newInputObserver()
+	inputs.devices["test"] = -1
+	inputs.last = base.Add(time.Second)
+	s := &ioService{cfg: iowatch.Default(), bootID: "boot", series: iowatch.NewSeries(time.Minute), a: &app{log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}}
+	s.cases = []iowatch.Case{{Start: base, End: base.Add(5 * time.Second), DurMS: 5000, BootID: "boot"}}
+	s.acceptUserFreezeAt(iowatch.UserFreezeSource{Kind: "kwin", At: base.Add(time.Second)}, inputs, base.Add(time.Second))
+	if len(s.cases) != 2 {
+		t.Fatalf("expected machine and user-freeze cases, got %d", len(s.cases))
+	}
+	got := s.cases[1].UserFreeze.Overlaps
+	if len(got) != 1 || !got[0].Equal(base) {
+		t.Fatalf("open machine case not linked to new user freeze: %v", got)
+	}
+}
+
+func TestCloneCasesDetachesUserFreezeEvidenceForAsyncReaders(t *testing.T) {
+	const initialAge = int64(1200)
+	age := initialAge
+	original := []iowatch.Case{{UserFreeze: &iowatch.UserFreeze{
+		Sources: []iowatch.UserFreezeSource{{Kind: "kwin"}}, Machine: []iowatch.MachineSecond{{ReadB: 1}},
+		Overlaps: []time.Time{time.Now()}, InputAgeMS: &age,
+	}}}
+	copy := iowatch.CloneCases(original)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := range 1000 {
+			original[0].UserFreeze.Sources[0].Kind = "psi"
+			original[0].UserFreeze.Machine[0].ReadB = int64(i)
+			original[0].UserFreeze.Overlaps[0] = time.Unix(int64(i), 0)
+			*original[0].UserFreeze.InputAgeMS = int64(i)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 1000 {
+			_ = copy[0].UserFreeze.Sources[0].Kind
+			_ = copy[0].UserFreeze.Machine[0].ReadB
+			_ = copy[0].UserFreeze.Overlaps[0]
+			_ = *copy[0].UserFreeze.InputAgeMS
+		}
+	}()
+	wg.Wait()
+	if copy[0].UserFreeze.Sources[0].Kind != "kwin" || copy[0].UserFreeze.Machine[0].ReadB != 1 || *copy[0].UserFreeze.InputAgeMS != initialAge {
+		t.Fatalf("cloned user-freeze evidence changed with source: %+v", copy[0].UserFreeze)
 	}
 }
 
@@ -225,8 +469,10 @@ func TestUserFreezeEventsCreateAndMergeCasesByInputConfidence(t *testing.T) {
 	s.acceptUserFreeze(iowatch.UserFreezeSource{Kind: "kwin", At: base.Add(100 * time.Second)}, inputs)
 	inputs.devices = map[string]int{}
 	s.acceptUserFreeze(iowatch.UserFreezeSource{Kind: "kwin", At: base.Add(110 * time.Second)}, inputs)
-	if len(s.cases) != 2 {
-		t.Fatalf("got %d cases, want merged fresh case and unknown-input case", len(s.cases))
+	s.acceptUserFreeze(iowatch.UserFreezeSource{Kind: "kwin", At: base.Add(200 * time.Second)}, inputs)
+	s.acceptUserFreeze(iowatch.UserFreezeSource{Kind: "kwin", At: base.Add(189 * time.Second)}, inputs)
+	if len(s.cases) != 4 {
+		t.Fatalf("got %d cases, want merged case and three distinct unknown-input cases", len(s.cases))
 	}
 	merged := s.cases[0]
 	if merged.UserFreeze == nil || len(merged.UserFreeze.Sources) != 2 || !merged.Start.Equal(base) || !merged.End.Equal(base.Add(8*time.Second)) {
@@ -239,23 +485,16 @@ func TestUserFreezeEventsCreateAndMergeCasesByInputConfidence(t *testing.T) {
 	if unknown.UserFreeze == nil || !unknown.UserFreeze.InputUnknown || unknown.UserFreeze.InputAgeMS != nil {
 		t.Fatalf("unknown input confidence not retained: %+v", unknown.UserFreeze)
 	}
-	s.refreshUserFreezeSnapshots(base.Add(21 * time.Second))
+	s.refreshUserFreezeSnapshots(base.Add(29 * time.Second))
 	merged = s.cases[0]
-	if !merged.UserFreeze.SnapshotComplete || len(merged.UserFreeze.Machine) != 3 ||
+	if !merged.UserFreeze.SnapshotComplete || len(merged.UserFreeze.Machine) != 4 ||
 		!merged.UserFreeze.Machine[0].At.Equal(base.Add(-20*time.Second)) ||
-		!merged.UserFreeze.Machine[2].At.Equal(base.Add(20*time.Second)) {
+		!merged.UserFreeze.Machine[2].At.Equal(base.Add(20*time.Second)) ||
+		!merged.UserFreeze.Machine[3].At.Equal(base.Add(21*time.Second)) {
 		t.Fatalf("machine snapshot escaped ±20 seconds: %+v", merged.UserFreeze)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		stored, err := iowatch.LoadCases(s.path)
-		if err == nil && len(stored) == 2 && stored[0].UserFreeze != nil && stored[0].UserFreeze.SnapshotComplete {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("saved user-freeze episode missing: cases=%+v err=%v", stored, err)
-		}
-		time.Sleep(10 * time.Millisecond)
+	if _, err := os.Stat(s.path); !os.IsNotExist(err) {
+		t.Fatalf("user-freeze event triggered an immediate full-file save: stat err=%v", err)
 	}
 }
 

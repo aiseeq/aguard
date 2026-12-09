@@ -308,6 +308,7 @@ type Summary struct {
 	Total              int                 `json:"total"`
 	UserFreezeTotal    int                 `json:"user_freeze_total"`
 	UserFreezeUnknown  int                 `json:"user_freeze_input_unknown"`
+	UserFreezeCases    []Case              `json:"user_freeze_cases"`
 	DeviceStalls       int                 `json:"device_stalls"`
 	IdleMS             int64               `json:"idle_ms"`
 	Buckets            []Bucket            `json:"buckets"`
@@ -438,7 +439,7 @@ func (c *Culprit) mentions(who string) bool {
 // Summarize — итог случаев, начавшихся в [since, until); у случаев от min — виновники.
 func Summarize(cases []Case, since, until time.Time, min time.Duration) Summary {
 	s := Summary{Since: since, Until: until, Min: min.Milliseconds(), Buckets: make([]Bucket, len(bucketEdges)),
-		Hours: []Hour{}, Main: []RankedCases{}, Cases: []Case{}, QuietWho: []RankedCases{}, CappedWho: []RankedCases{}, WaitingWho: []RankedCases{}}
+		Hours: []Hour{}, Main: []RankedCases{}, Cases: []Case{}, UserFreezeCases: []Case{}, QuietWho: []RankedCases{}, CappedWho: []RankedCases{}, WaitingWho: []RankedCases{}}
 	for i, from := range bucketEdges {
 		s.Buckets[i].FromMS, s.Buckets[i].Label = from, bucketLabels[i]
 		if i+1 < len(bucketEdges) {
@@ -531,7 +532,7 @@ func appendUserFreezeSummary(s *Summary, c *Case) bool {
 	if c.UserFreeze.InputUnknown {
 		s.UserFreezeUnknown++
 	}
-	s.Cases = append(s.Cases, *c)
+	s.UserFreezeCases = append(s.UserFreezeCases, *c)
 	return true
 }
 

@@ -488,6 +488,51 @@ func TestReportUntilWhoAndReadersOfLongest(t *testing.T) {
 	}
 }
 
+func TestReportSeparatesUserFreezeFromMachineSummaryAndKindFilter(t *testing.T) {
+	a, out := testIOApp(t)
+	path := filepath.Join(t.TempDir(), "cases.jsonl")
+	base := time.Now().Add(-time.Hour).Truncate(time.Minute)
+	machine := alertCase(base, 3000)
+	age := int64(400)
+	user := iowatch.Case{Start: base.Add(time.Minute), End: base.Add(time.Minute), DurMS: 9000,
+		UserFreeze: &iowatch.UserFreeze{Sources: []iowatch.UserFreezeSource{{Kind: "kwin", At: base.Add(time.Minute)}}, InputAgeMS: &age}}
+	if err := iowatch.SaveCases(path, []iowatch.Case{machine, user}); err != nil {
+		t.Fatal(err)
+	}
+	report := func(args ...string) (iowatch.Summary, string) {
+		t.Helper()
+		out.Reset()
+		if err := a.ioCmd(context.Background(), append([]string{"report", "-file", path, "-json"}, args...)); err != nil {
+			t.Fatal(err)
+		}
+		var sum iowatch.Summary
+		if err := json.Unmarshal(out.Bytes(), &sum); err != nil {
+			t.Fatal(err)
+		}
+		return sum, out.String()
+	}
+	all, _ := report()
+	if all.Total != 1 || len(all.Cases) != 1 || all.Cases[0].UserFreeze != nil || all.UserFreezeTotal != 1 || len(all.UserFreezeCases) != 1 {
+		t.Fatalf("mixed report contaminated machine summary: total=%d cases=%+v user=%d/%d", all.Total, all.Cases, all.UserFreezeTotal, len(all.UserFreezeCases))
+	}
+	users, _ := report("-kind", "user")
+	if users.Total != 0 || len(users.Cases) != 0 || users.UserFreezeTotal != 1 || len(users.UserFreezeCases) != 1 {
+		t.Fatalf("user kind report = total %d cases %d user %d/%d", users.Total, len(users.Cases), users.UserFreezeTotal, len(users.UserFreezeCases))
+	}
+	machines, _ := report("-kind", "machine")
+	if machines.Total != 1 || len(machines.Cases) != 1 || machines.UserFreezeTotal != 0 || len(machines.UserFreezeCases) != 0 {
+		t.Fatalf("machine kind report = total %d cases %d user %d/%d", machines.Total, len(machines.Cases), machines.UserFreezeTotal, len(machines.UserFreezeCases))
+	}
+	out.Reset()
+	if err := a.ioCmd(context.Background(), []string{"report", "-file", path}); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	if !strings.Contains(text, "фризы пользователя: 1") || !strings.Contains(text, "Случаи фриза") || strings.Contains(text, "самые длинные:\n- "+user.Start.Format("02.01 15:04:05")) {
+		t.Fatalf("text report did not keep user freeze outside machine cases:\n%s", text)
+	}
+}
+
 // Старые снимки событий — через тот же Recorder в сводки; в файл службы — только при остановленной
 // службе (в тесте её нет), с -remove снимки удаляются, ручные остаются. Не файл службы — службу не спрашивают:
 // systemctl в PATH подменён и оставляет метку.
