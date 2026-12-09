@@ -541,6 +541,31 @@ func readPass(t *testing.T, r *processReader, at time.Time) map[int]Process {
 	return out
 }
 
+// bash ушёл, и его pid занят новым процессом в том же проходе, а внук bash ушёл ещё до списка pid: вычет внука
+// доходит до деда, а не к новому процессу на pid bash.
+func TestReusedParentPIDCarriesGrandchildExitToGrandparent(t *testing.T) {
+	fp := fakeProc{t, t.TempDir()}
+	fp.set(10, 1, 100, "make", 0, 0, 0)
+	fp.set(20, 10, 200, "bash", 0, 0, 0)
+	fp.set(30, 20, 300, "cc", 0, 0, 0)
+	r := newProcessReader(fp.root)
+	defer r.close()
+	now := time.Now()
+	readPass(t, r, now)
+	fp.set(30, 20, 300, "cc", 0, 4096, 0)
+	readPass(t, r, now.Add(time.Second))
+	fp.remove(30)
+	fp.set(20, 1, 250, "sleep", 0, 100, 0) // pid bash занят новым процессом
+	fp.set(10, 1, 100, "make", 0, 4096, 0) // wait() отдал деду итог bash вместе с внуком
+	got := readPass(t, r, now.Add(2*time.Second))
+	if p := got[10]; p.WriteBytes != 0 {
+		t.Fatalf("дед получил запись внука повторно: %+v", p)
+	}
+	if p := got[20]; p.WriteBytes != 100 || p.Children {
+		t.Fatalf("новый процесс на pid bash получил чужой вычет: %+v", p)
+	}
+}
+
 func TestDeltaProcessNewReusedAndGone(t *testing.T) {
 	fp := fakeProc{t, t.TempDir()}
 	fp.set(10, 1, 100, "bash", 0, 1000, 0)

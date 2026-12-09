@@ -124,8 +124,9 @@ func (r *processReader) read(s *Step) (skipped, err error) {
 		}
 		failed++
 	}
-	r.readPids(pids, s, fail)
+	readd := r.readPids(pids, s, fail)
 	r.forgetUnseen()
+	r.addPids(readd, s, fail)
 	r.readCleaner(pids, s, fail)
 	r.applyExited()
 	r.updatePresence(s)
@@ -136,7 +137,10 @@ func (r *processReader) read(s *Step) (skipped, err error) {
 	return nil, nil
 }
 
-func (r *processReader) readPids(pids []int, s *Step, fail func(error)) {
+// readPids читает известные процессы и заводит новые. Ушедший между списком pid и чтением (или чей pid уже занят)
+// остаётся с прежним pass: его забудет forgetUnseen вместе с прочими ушедшими, снизу вверх, а новый процесс на этом
+// pid заведёт addPids после переноса — иначе вычет внука, ушедшего раньше, остался бы у забытого родителя.
+func (r *processReader) readPids(pids []int, s *Step, fail func(error)) (readd []int) {
 	for _, pid := range pids {
 		if at, ok := r.denied[pid]; ok && r.pass-at < deniedRetry {
 			continue
@@ -152,15 +156,27 @@ func (r *processReader) readPids(pids []int, s *Step, fail func(error)) {
 				r.keepProcess(pid, p, e, s)
 				continue
 			}
-			r.forget(pid, e) // pid переиспользован или процесс ушёл: читаем заново ниже
-		}
-		p, err := r.add(pid)
-		if err != nil {
-			fail(err)
+			readd = append(readd, pid) // pid переиспользован или процесс ушёл: забудет forgetUnseen, заново — addPids
 			continue
 		}
-		r.keepProcess(pid, p, r.procs[pid], s)
+		r.addPid(pid, s, fail)
 	}
+	return readd
+}
+
+func (r *processReader) addPids(pids []int, s *Step, fail func(error)) {
+	for _, pid := range pids {
+		r.addPid(pid, s, fail)
+	}
+}
+
+func (r *processReader) addPid(pid int, s *Step, fail func(error)) {
+	p, err := r.add(pid)
+	if err != nil {
+		fail(err)
+		return
+	}
+	r.keepProcess(pid, p, r.procs[pid], s)
 }
 
 func (r *processReader) keepProcess(pid int, p Process, entry *procEntry, s *Step) {
