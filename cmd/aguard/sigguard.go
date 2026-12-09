@@ -253,6 +253,10 @@ func (a *app) sigguardDrainUntilDone(cfg *sigguard.Config, b *sigguard.Batcher, 
 		case line := <-lines:
 			a.sigguardProcessLine(cfg, b, path, cursor, line, onRead)
 		case <-done:
+			// Строка и конец чтения бывают готовы разом, а select выбирает случайно: дочитать оставшееся.
+			for _, line := range drainSigguardLines(lines) {
+				a.sigguardProcessLine(cfg, b, path, cursor, line, onRead)
+			}
 			return
 		}
 	}
