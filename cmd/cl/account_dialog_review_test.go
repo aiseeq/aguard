@@ -176,7 +176,7 @@ func TestReviewProbeSecondWindowAfterFailure(t *testing.T) {
 		t.Fatal("accountActive остался установлен после неудачной попытки")
 	}
 	// Окно закрыто пользователем; позднее оно возникает снова в той же PTY.
-	_, _ = w.Write([]byte("\x1b[2J\x1b[HClaude Code v2.1.340\r\n❯ " + strings.Repeat("x", 70<<10)))
+	_, _ = w.Write([]byte("\x1b[2J\x1b[HClaude Code v2.1.340\r\n❯ " + strings.Repeat("x", 70<<10) + "\r\n"))
 	_, _ = w.Write([]byte(full))
 	select {
 	case win := <-got:

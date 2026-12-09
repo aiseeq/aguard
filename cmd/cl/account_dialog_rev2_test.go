@@ -167,6 +167,78 @@ func TestAccountDialogRejectsQuotedScreen(t *testing.T) {
 	}
 }
 
+func TestAccountDialogRejectsIndentedConversationQuotes(t *testing.T) {
+	for name, titlePrefix := range map[string]string{"assistant": "  ", "tool": "  ⎿  "} {
+		t.Run(name, func(t *testing.T) {
+			reader, writer, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			defer writer.Close()
+			c := &console{master: writer}
+			var w *trustWatch
+			w = newTrustWatch("", nil, func(win trustWindow) { c.handleTrustWindow(win, w) })
+			defer w.close()
+			_, _ = w.Write([]byte("Claude Code v2.1.340\r\n❯ \r\n● Окно выглядело так:\r\n\r\n"))
+			var quote strings.Builder
+			rows := []string{"This session belongs to another account", "", "Started as    b@example.com", "Logged in as  a@example.com", "", "❯ Exit Claude Code", "  Change login", "  Copy to a@example.com and continue", "  Continue, and don't ask again for b@example.com → a@example.com", "", "Enter to confirm · Esc to exit"}
+			for i, row := range rows {
+				prefix := "    "
+				if i == 0 {
+					prefix = titlePrefix
+				}
+				quote.WriteString(prefix + row + "\r\n")
+			}
+			if _, err := w.Write([]byte(quote.String())); err != nil {
+				t.Fatal(err)
+			}
+			input := make(chan []byte, 1)
+			go func() {
+				b := make([]byte, 8)
+				n, _ := reader.Read(b)
+				input <- b[:n]
+			}()
+			select {
+			case got := <-input:
+				if len(got) > 0 {
+					t.Fatalf("цитата вызвала ввод в REPL: %q", got)
+				}
+			case <-time.After(200 * time.Millisecond):
+			}
+		})
+	}
+}
+
+func TestAccountDialogTitleMustBeWholeLine(t *testing.T) {
+	frame := rv2Frame(rv2FourItems, "spaces")
+	frame = strings.Replace(frame, "  This session belongs to another account", "note: This session belongs to another account", 1)
+	got := make(chan trustWindow, 1)
+	w := newTrustWatch("", nil, func(win trustWindow) { got <- win })
+	defer w.close()
+	if _, err := w.Write([]byte(frame)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case win := <-got:
+		t.Fatalf("строка с префиксом распознана заголовком окна: %+v", win)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+func TestAccountDialogDoesNotEnterWhenFinalHighlightDisagrees(t *testing.T) {
+	items := rv2ThreeItems
+	got := rv2Run(t, items, "spaces", func(prev, next int, items []string, _ string) string {
+		if next == len(items)-1 {
+			return "\x1b[1B\x1b[38;2;177;185;249m❯ Exit Claude Code\x1b[39m\r\n"
+		}
+		return "\x1b[1B\x1b[38;2;177;185;249m❯ Change login\x1b[39m\r\n"
+	})
+	if got.entered != -1 || got.downs != len(items)-1 {
+		t.Fatalf("Enter на последнем шаге при несовпадающем выделении: %+v", got)
+	}
+}
+
 func TestAccountDialogSecondWindowWithoutClear(t *testing.T) {
 	got := make(chan trustWindow, 4)
 	w := newTrustWatch("", nil, func(win trustWindow) { got <- win })
@@ -212,6 +284,20 @@ func BenchmarkAccountDialogWriteSteady(b *testing.B) {
 	w := newTrustWatch("", nil, func(trustWindow) {})
 	defer w.close()
 	chunk := []byte(strings.Repeat("\x1b[38;2;1;2;3mЭто строка вывода REPL с текстом и цветом\x1b[39m\r\n", 40))
+	for range 40 {
+		_, _ = w.Write(chunk)
+	}
+	b.SetBytes(int64(len(chunk)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = w.Write(chunk)
+	}
+}
+
+func BenchmarkAccountDialogWriteThis(b *testing.B) {
+	w := newTrustWatch("", nil, func(trustWindow) {})
+	defer w.close()
+	chunk := []byte(strings.Repeat("\x1b[38;2;1;2;3mThis is a REPL output line with color\x1b[39m\r\n", 40))
 	for range 40 {
 		_, _ = w.Write(chunk)
 	}

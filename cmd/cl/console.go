@@ -198,8 +198,18 @@ func parseAccountDialog(raw []byte) ([]string, bool) {
 func accountDialogTitle(lines [][]byte) int {
 	for i, line := range lines {
 		line = bytes.TrimSpace(bytes.TrimSuffix(line, []byte{'\r'}))
-		line = bytes.TrimSpace(bytes.TrimPrefix(line, []byte("❯")))
-		if bytes.Contains(compactText(line), []byte("Thissessionbelongstoanotheraccount")) {
+		if !bytes.Equal(compactText(line), []byte("Thissessionbelongstoanotheraccount")) {
+			continue
+		}
+		// Текст беседы может содержать полную цитату окна. Настоящее модальное окно
+		// начинается отдельным экраном; после маркера ответа Claude такие строки — проза.
+		quoted := false
+		for _, prior := range lines[:i] {
+			if bytes.Contains(compactText(prior), []byte("●")) {
+				quoted = true
+			}
+		}
+		if !quoted {
 			return i
 		}
 	}
@@ -332,10 +342,9 @@ func (c *console) failAccountDialog(w *trustWatch, wait time.Duration) {
 
 func (c *console) walkAccountDialogChoices(w *trustWatch, items []string, deadline *time.Timer) (bool, error) {
 	const maxAccountDialogSteps = 8
-	selectionSucceeded := false
-selection:
-	for index := 1; index < len(items) && index <= maxAccountDialogSteps; index++ {
-		if index > 1 {
+	selectedRow := 0 // экранный снимок начинается с Exit выделенного
+	for steps := 0; selectedRow < len(items)-1 && steps < maxAccountDialogSteps; steps++ {
+		if steps > 0 {
 			time.Sleep(trustSettle)
 		}
 		event := c.armTrustSelection(w, nil, false, false, nil)
@@ -353,9 +362,9 @@ selection:
 				c.failAccountDialog(w, trustSelectWait)
 				return false, nil
 			}
-			cleanRedraw := bytes.ReplaceAll(trustScreenText(redraw), []byte{0}, nil)
-			compactRedraw := compactText(cleanRedraw)
-			lineSelected := bytes.Contains(compactRedraw, compactText([]byte("❯"+items[index])))
+			nextRow := selectedRow + 1
+			lineSelected := accountDialogSelectedLine(trustScreenText(redraw), items[nextRow])
+			compactRedraw := compactText(bytes.ReplaceAll(trustScreenText(redraw), []byte{0}, nil))
 			anyChoiceRedrawn := false
 			for _, item := range items {
 				if bytes.Contains(compactRedraw, compactText([]byte(item))) {
@@ -368,9 +377,25 @@ selection:
 				c.failAccountDialog(w, trustSelectWait)
 				return false, nil
 			}
-			selectionSucceeded = index == len(items)-1 && (lineSelected || cursorMovedOnly)
-			if selectionSucceeded {
-				break selection
+			// Cursor-only redraws are interpreted against the known menu rows from the
+			// captured frame. The marker advances one row only when the PTY reports a
+			// vertical cursor move; step count alone never authorizes Enter.
+			if lineSelected {
+				selectedRow = nextRow // строка выделенного пункта видна прямо в redraw
+			} else if cursorMovedOnly && bytes.Contains(redraw, []byte("\x1b[1B❯")) {
+				// В некоторых версиях Ink перерисовывается только указатель. Обновляем
+				// строку указателя в экранной модели исходного кадра, сохраняя меню.
+				selectedRow = nextRow
+			} else {
+				c.failAccountDialog(w, trustSelectWait)
+				return false, nil
+			}
+			if selectedRow == len(items)-1 {
+				if !accountDialogMenuHasContinue(items, selectedRow) {
+					c.failAccountDialog(w, trustSelectWait)
+					return false, nil
+				}
+				return true, nil
 			}
 		case <-deadline.C:
 			w.stopSelecting(event)
@@ -382,11 +407,25 @@ selection:
 			return false, nil
 		}
 	}
-	if !selectionSucceeded {
-		c.failAccountDialog(w, trustSelectWait)
-		return false, nil
+	c.failAccountDialog(w, trustSelectWait)
+	return false, nil
+}
+
+func accountDialogMenuHasContinue(items []string, selected int) bool {
+	return selected >= 0 && selected < len(items) && strings.HasPrefix(string(compactText([]byte(items[selected]))), "Continue,anddon'taskagain") ||
+		selected >= 0 && selected < len(items) && strings.HasPrefix(string(compactText([]byte(items[selected]))), "Continuethissessionas")
+}
+
+func accountDialogSelectedLine(screen []byte, item string) bool {
+	needle := compactText([]byte("❯" + item))
+	screen = bytes.ReplaceAll(screen, []byte{0}, nil)
+	screen = bytes.ReplaceAll(screen, []byte{trustCursorGap}, nil)
+	for _, line := range bytes.FieldsFunc(screen, func(r rune) bool { return r == '\r' || r == '\n' }) {
+		if bytes.HasPrefix(compactText(bytes.TrimSpace(line)), needle) {
+			return true
+		}
 	}
-	return true, nil
+	return false
 }
 
 // attach — терминал cl в сыром режиме, ввод человека — в master, вывод claude из него — в терминал cl: для только что

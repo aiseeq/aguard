@@ -71,6 +71,7 @@ type trustWatch struct {
 	selectedNeedle   []byte
 	buf              []byte
 	accountBuf       []byte
+	accountCandidate bool
 	accountActive    bool
 	accountBlocked   bool
 	accountSelecting bool
@@ -238,34 +239,53 @@ func (w *trustWatch) observeAccountDialogLocked(p []byte) {
 		if w.accountBlocked {
 			w.accountBlocked, w.accountActive = false, false
 			w.accountBuf = nil
+			w.accountCandidate = false
 			delete(w.seen, "account-dialog\x00")
 		}
 	}
 	if !w.accountActive && !w.accountBlocked {
-		const accountTail = 4096
+		w.observeAccountCandidateLocked(p)
+	}
+}
+
+func (w *trustWatch) observeAccountCandidateLocked(p []byte) {
+	const accountTail = 4096
+	if len(w.accountBuf) > accountTail {
+		w.accountBuf = append(w.accountBuf[:0], w.accountBuf[len(w.accountBuf)-accountTail:]...)
+	}
+	// CSI G can split the title into words. Keep the short tail after seeing
+	// "This", but parse only when the incoming chunk also reaches "account";
+	// ordinary REPL chunks containing only "This" stay on the cheap path.
+	if bytes.Contains(p, []byte("This")) {
+		w.accountCandidate = true
+	}
+	if w.accountCandidate {
+		combined := append(append([]byte(nil), w.accountBuf...), p...)
+		w.accountBuf = combined
 		if len(w.accountBuf) > accountTail {
 			w.accountBuf = append(w.accountBuf[:0], w.accountBuf[len(w.accountBuf)-accountTail:]...)
 		}
-		// CSI G can split the title into words; "This" is a cheap candidate trigger,
-		// while the normalized parser validates the complete frame.
-		if bytes.Contains(p, []byte("This")) || bytes.Contains(w.accountBuf, []byte("This")) {
-			combined := append(append([]byte(nil), w.accountBuf...), p...)
-			w.accountBuf = combined
-			if len(w.accountBuf) > accountTail {
-				w.accountBuf = append(w.accountBuf[:0], w.accountBuf[len(w.accountBuf)-accountTail:]...)
-			}
+		if bytes.Contains(p, []byte("account")) {
 			if _, ok := parseAccountDialog(w.accountBuf); ok {
 				w.accountActive = true
 				w.queueWindows([]trustWindow{{key: "account-dialog", account: true}})
+				w.accountCandidate = false
+			} else if len(w.accountBuf) > 512 {
+				w.accountCandidate = false
+				w.accountBuf = nil
 			}
-		} else {
-			// Keep a bounded overlap for titles split by CSI G and across writes.
-			keep := 256
-			if len(w.accountBuf) > keep {
-				w.accountBuf = append(w.accountBuf[:0], w.accountBuf[len(w.accountBuf)-keep:]...)
-			}
-			w.accountBuf = append(w.accountBuf, p...)
 		}
+	}
+	// Keep a bounded overlap for a title split across writes; ordinary chunks
+	// do not trigger repeated parsing of the full 4 KiB tail.
+	if !w.accountActive && !w.accountCandidate {
+		w.accountBuf = append(w.accountBuf[:0], p...)
+		if len(w.accountBuf) > 256 {
+			w.accountBuf = append(w.accountBuf[:0], w.accountBuf[len(w.accountBuf)-256:]...)
+		}
+	} else if len(w.accountBuf) > 512 && !bytes.Contains(p, []byte("account")) {
+		w.accountCandidate = false
+		w.accountBuf = nil
 	}
 }
 
@@ -364,6 +384,7 @@ func (w *trustWatch) finishAccountDialog() {
 	w.accountBlocked = true
 	w.accountSelecting = false
 	w.accountBuf = nil
+	w.accountCandidate = false
 	w.selectMu.Unlock()
 }
 

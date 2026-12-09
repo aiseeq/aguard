@@ -151,6 +151,31 @@ func TestTrustEventsAccountDialogRecoveryIsSessionScoped(t *testing.T) {
 	}
 }
 
+func TestTrustStateAppendAccountDialogRecoveryIsSessionScoped(t *testing.T) {
+	at := time.Date(2026, 12, 9, 17, 0, 0, 0, time.FixedZone("CET", 3600))
+	log := Line(at, "alpha pid=7: "+AccountDialogNotSelected(10*time.Second)) +
+		Line(at.Add(time.Minute), "beta pid=8: "+AccountDialogNotSelected(10*time.Second)) +
+		Line(at.Add(2*time.Minute), "beta pid=8: "+AccountDialogContinued())
+	var state TrustState
+	for offset := 0; offset < len(log); {
+		end := min(offset+11, len(log))
+		if err := state.Append([]byte(log[offset:end])); err != nil {
+			t.Fatal(err)
+		}
+		offset = end
+	}
+	events, bad, err := state.Snapshot()
+	if err != nil || bad != 0 || len(events) != 2 {
+		t.Fatalf("Snapshot = %+v, bad=%d err=%v", events, bad, err)
+	}
+	if events[0].Name != "alpha" || events[0].PID != 7 || !events[0].AccountDialog || !events[0].Recovered.IsZero() {
+		t.Errorf("застой alpha ошибочно восстановлен строкой beta: %+v", events[0])
+	}
+	if events[1].Name != "beta" || events[1].PID != 8 || !events[1].AccountDialog || events[1].Recovered.IsZero() {
+		t.Errorf("застой beta не восстановлен своей строкой: %+v", events[1])
+	}
+}
+
 func TestTrustEventsTwoWindowsFromRestartLog(t *testing.T) {
 	log, err := os.ReadFile("testdata/machine-master-2026-11-17.log")
 	if err != nil {

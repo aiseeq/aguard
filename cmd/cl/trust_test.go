@@ -117,7 +117,7 @@ func TestAccountDialogDetectedAfterInitialScreen(t *testing.T) {
 	if _, err := w.Write([]byte("Claude Code v2.1.326\r\n❯ ")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.Write([]byte(accountDialogScreen)); err != nil {
+	if _, err := w.Write([]byte("\r\n" + accountDialogScreen)); err != nil {
 		t.Fatal(err)
 	}
 	select {
