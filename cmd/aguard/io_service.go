@@ -319,6 +319,7 @@ type ioService struct {
 	coverPath    string // учёт покрытия замера
 	seriesPath   string
 	profilesPath string
+	growthPath   string
 	cgroupRoot   string              // /sys/fs/cgroup: конец cgroup профиля
 	kindSources  iowatch.KindSources // класс бойца из job.json, вид задачи graft по scope
 	cfg          iowatch.Config
@@ -360,6 +361,7 @@ type ioService struct {
 	dailyWriter         func(string, iowatch.DailyMemory) error
 	sudoCache           *sudoLookupCache
 	bootID              string
+	growthAlertWeek     string
 }
 
 func newIOService(ctx context.Context, a *app) *ioService {
@@ -371,7 +373,7 @@ func newIOService(ctx context.Context, a *app) *ioService {
 	}
 	return &ioService{route: ioroute.New(def.Route()), owners: a.ioOwners(&def), a: a, ctx: ctx, dir: filepath.Join(state, "events"), path: filepath.Join(state, ioCasesFile),
 		coverPath: filepath.Join(state, ioCoverageFile), cover: iowatch.NewCoverer(iowatch.CoverRecord{}, time.Now()),
-		seriesPath: filepath.Join(state, ioSeriesFile), profilesPath: filepath.Join(state, ioProfilesFile),
+		seriesPath: filepath.Join(state, ioSeriesFile), profilesPath: filepath.Join(state, ioProfilesFile), growthPath: filepath.Join(state, "weekly-growth-alert"),
 		dailyPath:   filepath.Join(state, ioDailyFile),
 		evictorPath: evictorStorePath(a), evictors: evictors.NewAggregate(),
 		cgroupRoot: iowatch.SystemRoots().Cgroup, kindSources: iowatch.KindSources{WorkerState: filepath.Join(a.home, ".local", "state", "worker"), GraftHeavy: iowatch.GraftHeavyDir(record.RuntimeDir())},
@@ -536,6 +538,11 @@ func (s *ioService) load() {
 	}
 	now := time.Now()
 	s.cases = loadIOFile(s, s.path, "сводки случаев", iowatch.LoadCases)
+	for i := range s.cases {
+		if s.cases[i].UserFreeze != nil {
+			s.cases[i].UserFreeze.Routed = true // saved episodes predate this process; startup never replays their notifications
+		}
+	}
 	seconds := loadIOFile(s, s.seriesPath, "ряд машины", func(path string) ([]iowatch.MachineSecond, error) {
 		return iowatch.LoadSeries(path, now.Add(-max(cfg.SeriesKeep.D(), ioSeriesMinKeep)))
 	})
@@ -551,6 +558,7 @@ func (s *ioService) load() {
 	})
 	s.loadEvictors(now)
 	s.seedRoute(cfg, now)
+	s.seedWeeklyGrowth(cfg, now)
 }
 
 func (s *ioService) loadEvictors(now time.Time) {
@@ -710,6 +718,7 @@ func (s *ioService) step(st iowatch.Step) {
 	for i := range closed {
 		s.closed(closed[i])
 	}
+	s.routeReadyUserFreezes(st.At)
 	s.collectDailySave(st.At)
 	s.collectDailyRows()
 	day := st.At.In(time.Local).Format("2006-01-02")
@@ -1101,12 +1110,13 @@ func (s *ioService) finishClosedCase(value iowatch.Case) {
 		kind = "под потолком"
 	}
 	s.a.note("io", kind, c.Start.Format(time.RFC3339), "", c.DurMS, "ms")
-	if alertable(c, s.cfg) {
+	if s.dayAlertable(c, s.cfg) {
 		s.routeOne(c)
 		if index := s.findCase(*c); index >= 0 {
 			s.cases[index].OwnerOffline = c.OwnerOffline
 		}
 	}
+	s.checkWeeklyGrowth(c, s.cfg, time.Now())
 }
 
 // dump — ручной снимок буфера по SIGUSR2; файл пишет своя горутина.

@@ -22,13 +22,42 @@ import (
 )
 
 const (
-	userFreezeWindow = 5 * time.Second
-	userFreezeMerge  = 10 * time.Second
-	userInputFresh   = 60 * time.Second
-	// Journal delivery can trail a hang record briefly; this bound rejects much later input from replayed rows.
-	userInputFuture     = 5 * time.Second
-	userInputRescan     = time.Minute
-	userFreezeDefaultMS = int64(2000)
+	userFreezeWindow        = 5 * time.Second
+	userFreezeMerge         = 10 * time.Second
+	userFreezeOverlapWindow = 20 * time.Second
+	userInputFresh          = 60 * time.Second
+	userInputFuture         = 5 * time.Second // ввод после времени зависания допускается только с этим небольшим опережением
+	userJournalStale        = 5 * time.Second // более старые строки журнала сохраняются с неизвестной достоверностью ввода
+	userInputRescan         = time.Minute
+	userFreezeDefaultMS     = int64(2000)
+	minLetterKeyCodes       = 4 // pseudo buttons may expose a few letters, but not a usable keyboard.
+	// Linux input-event KEY_A through KEY_Z codes, used to reject power/media buttons.
+	keyA = 30
+	keyB = 48
+	keyC = 46
+	keyD = 32
+	keyE = 18
+	keyF = 33
+	keyG = 34
+	keyH = 35
+	keyI = 23
+	keyJ = 36
+	keyK = 37
+	keyL = 38
+	keyM = 50
+	keyN = 49
+	keyO = 24
+	keyP = 25
+	keyQ = 16
+	keyR = 19
+	keyS = 31
+	keyT = 20
+	keyU = 22
+	keyV = 47
+	keyW = 17
+	keyX = 45
+	keyY = 21
+	keyZ = 44
 )
 
 // inputObserver retains only event timestamps. Raw input_event bytes are discarded after each read.
@@ -96,7 +125,7 @@ func hasCapability(bits string) bool {
 func hasLetterKey(bits string) bool {
 	words := strings.Fields(bits)
 	count := 0
-	for _, key := range []uint{30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44} { // KEY_A through KEY_Z
+	for _, key := range [...]uint{keyA, keyB, keyC, keyD, keyE, keyF, keyG, keyH, keyI, keyJ, keyK, keyL, keyM, keyN, keyO, keyP, keyQ, keyR, keyS, keyT, keyU, keyV, keyW, keyX, keyY, keyZ} {
 		word, bit := key/64, key%64
 		word = uint(len(words)-1) - word // /proc prints bitmap words most-significant first
 		if len(words) > 0 && int(word) < len(words) {
@@ -106,7 +135,7 @@ func hasLetterKey(bits string) bool {
 			}
 		}
 	}
-	return count >= 4 // pseudo buttons can alias a few KEY_* codes, but not a usable keyboard.
+	return count >= minLetterKeyCodes
 }
 
 func (o *inputObserver) poll(now time.Time, procDevices []byte, scan bool) (bool, error) {
@@ -801,7 +830,9 @@ func (s *ioService) acceptUserFreeze(source iowatch.UserFreezeSource, inputs *in
 
 func (s *ioService) acceptUserFreezeAt(source iowatch.UserFreezeSource, inputs *inputObserver, observedAt time.Time) {
 	age, unknown := inputs.age(source.At, observedAt)
-	if !userFreezeInputAccept(age, unknown) {
+	if observedAt.Sub(source.At) > userJournalStale {
+		unknown, age = true, nil // delayed journal delivery is retained, with input confidence marked unknown
+	} else if !userFreezeInputAccept(age, unknown) {
 		return
 	}
 	for i := range s.cases {
@@ -838,7 +869,7 @@ func (s *ioService) acceptUserFreezeAt(source iowatch.UserFreezeSource, inputs *
 }
 
 func (s *ioService) refreshUserFreezeOverlapsNear(machine iowatch.Case) {
-	start, end := machine.Start.Add(-20*time.Second), machine.End.Add(20*time.Second)
+	start, end := machine.Start.Add(-userFreezeOverlapWindow), machine.End.Add(userFreezeOverlapWindow)
 	for i := range s.cases {
 		ufCase := &s.cases[i]
 		if ufCase.UserFreeze == nil || ufCase.Start.After(end) || ufCase.End.Before(start) {
@@ -853,12 +884,24 @@ func (s *ioService) refreshUserFreezeOverlapsFor(ufCase *iowatch.Case) {
 		return
 	}
 	ufCase.UserFreeze.Overlaps = nil
-	start, end := ufCase.Start.Add(-20*time.Second), ufCase.End.Add(20*time.Second)
+	start, end := ufCase.Start.Add(-userFreezeOverlapWindow), ufCase.End.Add(userFreezeOverlapWindow)
 	for i := range s.cases {
 		machine := &s.cases[i]
 		if machine.UserFreeze != nil || !machine.Start.Before(end) || !machine.End.After(start) {
 			continue
 		}
 		ufCase.UserFreeze.Overlaps = append(ufCase.UserFreeze.Overlaps, machine.Start)
+	}
+}
+
+// routeReadyUserFreezes waits for the complete +/-20s machine window before choosing an owner.
+func (s *ioService) routeReadyUserFreezes(now time.Time) {
+	for i := range s.cases {
+		c := &s.cases[i]
+		if c.UserFreeze == nil || c.UserFreeze.Routed || now.Before(c.End.Add(userFreezeOverlapWindow)) {
+			continue
+		}
+		s.routeUserFreeze(c)
+		c.UserFreeze.Routed = true
 	}
 }

@@ -22,18 +22,22 @@ const (
 
 // Config — параметры наблюдателя [io].
 type Config struct {
-	Mode       string          `toml:"mode"`        // off | log (случаи копятся, письма — в журнал) | alert
-	Step       policy.Duration `toml:"step"`        // быстрый шаг: PSI, vmstat, diskstats
-	Detail     policy.Duration `toml:"detail"`      // детальная запись: cgroup и процессы
-	DetailIdle policy.Duration `toml:"detail_idle"` // детальная запись в покое
-	Ring       policy.Duration `toml:"ring"`        // сколько сырых записей держать в памяти
-	Trigger    float64         `toml:"trigger"`     // доля шага простоя PSI full: шаг с простоем
-	Gap        policy.Duration `toml:"gap"`         // спокойный промежуток до стольких не делит случай
-	CaseMin    policy.Duration `toml:"case_min"`    // случай от такой длительности — с виновниками
-	Context    policy.Duration `toml:"context"`     // виновники ищутся и за столько до начала случая
-	AlertMin   policy.Duration `toml:"alert_min"`   // случай от такой длительности — в маршрут (ioroute): письмо или тикет
-	AlertEvery policy.Duration `toml:"alert_every"` // письмо одному адресату не чаще; срочное в паузе — по её концу
-	// Маршрут случая от alert_min (тикет alert-async): вред сейчас — письмо хозяину виновника, иначе тикет в его проект.
+	Mode         string          `toml:"mode"`           // off | log (случаи копятся, письма — в журнал) | alert
+	Step         policy.Duration `toml:"step"`           // быстрый шаг: PSI, vmstat, diskstats
+	Detail       policy.Duration `toml:"detail"`         // детальная запись: cgroup и процессы
+	DetailIdle   policy.Duration `toml:"detail_idle"`    // детальная запись в покое
+	Ring         policy.Duration `toml:"ring"`           // сколько сырых записей держать в памяти
+	Trigger      float64         `toml:"trigger"`        // доля шага простоя PSI full: шаг с простоем
+	Gap          policy.Duration `toml:"gap"`            // спокойный промежуток до стольких не делит случай
+	CaseMin      policy.Duration `toml:"case_min"`       // случай от такой длительности — с виновниками
+	Context      policy.Duration `toml:"context"`        // виновники ищутся и за столько до начала случая
+	AlertMin     policy.Duration `toml:"alert_min"`      // случай от такой длительности — в маршрут (ioroute): письмо или тикет
+	DayAlertMin  policy.Duration `toml:"day_alert_min"`  // машинный случай этой длительности днём — в маршрут
+	DayStartHour int             `toml:"day_start_hour"` // начало дневного окна по местному времени, включительно
+	DayEndHour   int             `toml:"day_end_hour"`   // конец дневного окна по местному времени, не включительно
+	WeeklyGrowth float64         `toml:"weekly_growth"`  // доля роста случаев alert_min за 7 дней к предыдущим 7 для письма лиду
+	AlertEvery   policy.Duration `toml:"alert_every"`    // письмо одному адресату не чаще; срочное в паузе — по её концу
+	// Настройки ioroute для фризов пользователя и дневных машинных случаев.
 	UrgentMin     policy.Duration   `toml:"urgent_min"`     // случай от такой длительности — вред сейчас
 	SeriesN       int               `toml:"series_n"`       // столько случаев одного хозяина за series_window — вред сейчас
 	SeriesWindow  policy.Duration   `toml:"series_window"`  // окно серии и общего вреда машины
@@ -82,6 +86,10 @@ func Default() Config {
 		CaseMin:             policy.Duration(500 * time.Millisecond),
 		Context:             policy.Duration(5 * time.Second),
 		AlertMin:            policy.Duration(2 * time.Second),
+		DayAlertMin:         policy.Duration(5 * time.Second),
+		DayStartHour:        9, // сообщения пользователя 25.11–09.12: с 09 до 24 ч — 7–14 дней из 15 на каждый час, с 02 до 08 — ни одного
+		DayEndHour:          24,
+		WeeklyGrowth:        0.5,
 		AlertEvery:          policy.Duration(time.Hour),
 		UrgentMin:           policy.Duration(10 * time.Second),
 		SeriesN:             3,
@@ -149,6 +157,9 @@ func (c *Config) validateRoute() error {
 	if c.AlertMin.D() <= 0 || c.AlertEvery.D() < 0 {
 		return errors.New("alert_every не отрицателен, alert_min положителен")
 	}
+	if err := c.validateAlertWindow(); err != nil {
+		return err
+	}
 	if c.UrgentMin.D() < c.AlertMin.D() || c.SeriesN < 2 || c.SeriesWindow.D() <= 0 || c.MachineN < 0 ||
 		c.MachineN > 0 && c.MachineOwners < 2 || c.CrossWindow.D() < 0 || c.Tk == "" {
 		return errors.New("urgent_min >= alert_min, series_n >= 2, series_window > 0, machine_n >= 0 (machine_owners >= 2 при machine_n > 0), cross_window >= 0, tk не пуст")
@@ -162,6 +173,13 @@ func (c *Config) validateRoute() error {
 		if tool == "" || owner == "" {
 			return fmt.Errorf("tools: пустой процесс или хозяин (%q = %q)", tool, owner)
 		}
+	}
+	return nil
+}
+
+func (c *Config) validateAlertWindow() error {
+	if c.DayAlertMin.D() <= 0 || c.DayStartHour < 0 || c.DayStartHour > 23 || c.DayEndHour < 1 || c.DayEndHour > 24 || c.DayStartHour >= c.DayEndHour || c.WeeklyGrowth < 0 {
+		return errors.New("day_alert_min положителен, дневные часы в диапазоне 0–24 и weekly_growth не отрицателен")
 	}
 	return nil
 }

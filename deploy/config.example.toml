@@ -313,6 +313,12 @@ gap = "300ms"        # спокойный промежуток до gap случ
 case_min = "500ms"   # от этой длительности — виновники и строка журнала
 context = "5s"       # виновники — и за столько до начала случая
 alert_min = "2s"     # от этой длительности — в маршрут: письмо или тикет хозяину виновника (тикет alert-async)
+day_alert_min = "5s" # машинный случай от этой длительности в дневное окно — в маршрут
+day_start_hour = 9   # начало дневного окна, местное время включительно (часы, когда пользователь за машиной)
+day_end_hour = 24    # конец дневного окна, местное время не включительно
+weekly_growth = 0.5  # письмо лиду, если случаев alert_min за последние 7 дней больше предыдущих на эту долю
+# User freezes route by intersecting machine cases: live harm goes to the owner by email, otherwise their project ticket;
+# unknown culprit or owner goes to lead. Machine PSI below day_alert_min/day window is report-only, except weekly growth.
 alert_every = "1h"   # письмо одному адресату не чаще; срочное в паузе — по её концу (вред идёт — письмом, иначе заметкой)
 urgent_min = "10s"   # случай от этой длительности — вред сейчас, письмо хозяину
 series_n = 3         # столько случаев одного хозяина (без хозяина — одного класса) за series_window — тоже вред сейчас

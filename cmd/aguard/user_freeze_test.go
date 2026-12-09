@@ -520,6 +520,19 @@ func TestUserFreezeCreationLinksOpenMachineCase(t *testing.T) {
 	}
 }
 
+func TestDelayedJournalRowKeepsFreezeWithUnknownInput(t *testing.T) {
+	base := time.Now().Truncate(time.Second)
+	inputs := newInputObserver()
+	inputs.devices["readable"] = -1
+	inputs.last = base.Add(4 * time.Second)
+	s := &ioService{cfg: iowatch.Default(), bootID: "boot", series: iowatch.NewSeries(time.Minute),
+		a: &app{log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}}
+	s.acceptUserFreezeAt(iowatch.UserFreezeSource{Kind: "kwin", At: base}, inputs, base.Add(6*time.Second))
+	if len(s.cases) != 1 || s.cases[0].UserFreeze == nil || !s.cases[0].UserFreeze.InputUnknown || s.cases[0].UserFreeze.InputAgeMS != nil {
+		t.Fatalf("delayed journal row was dropped or treated as fresh input: %+v", s.cases)
+	}
+}
+
 func TestCloneCasesDetachesUserFreezeEvidenceForAsyncReaders(t *testing.T) {
 	const initialAge = int64(1200)
 	age := initialAge

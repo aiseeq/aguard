@@ -485,6 +485,8 @@ func TestCanceledSudoSearchStillLogsAndRoutesCase(t *testing.T) {
 	cfg.Mode = iowatch.ModeLog
 	cfg.Lead = "lead"
 	cfg.UrgentMin = cfg.AlertMin
+	cfg.DayAlertMin = cfg.AlertMin
+	cfg.DayStartHour, cfg.DayEndHour = 0, 24
 	service := &ioService{a: a, ctx: ctx, cfg: cfg, extra: make(chan func(), 2), sudoCache: newSudoLookupCache(),
 		route: ioroute.New(cfg.Route()), owners: &ioOwnerFinder{}, tickets: &ioTicketer{a: a, queue: make(chan ioTicketJob, 4)}}
 	c := iowatch.Case{Start: time.Now(), DurMS: 4000, Culprits: &iowatch.Culprit{Main: "/user.slice/user-0.slice/session-c497.scope"}}

@@ -2,11 +2,11 @@ module github.com/aiseeq/aguard
 
 go 1.26.0
 
-require golang.org/x/sys v0.50.0
+require golang.org/x/sys v0.51.0
 
 require github.com/BurntSushi/toml v1.6.0
 
-require github.com/aiseeq/akit v1.103.0
+require github.com/aiseeq/akit v1.103.1
 
 require (
 	github.com/creack/pty v1.1.24

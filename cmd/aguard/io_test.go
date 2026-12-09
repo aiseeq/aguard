@@ -237,6 +237,8 @@ func TestIOServiceRoutes(t *testing.T) {
 	s := newIOService(context.Background(), a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+	cfg.DayAlertMin = cfg.AlertMin
+	cfg.DayStartHour, cfg.DayEndHour = 0, 24
 	s.cfg = cfg
 	s.setRoute(cfg)
 	base := time.Now().Truncate(time.Second)

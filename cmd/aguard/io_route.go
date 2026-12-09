@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"os"
 	"path/filepath"
 	"regexp"
 	"runtime/debug"
@@ -739,6 +740,76 @@ func (s *ioService) seedRoute(cfg iowatch.Config, now time.Time) {
 	}
 }
 
+func (s *ioService) dayAlertable(c *iowatch.Case, cfg iowatch.Config) bool {
+	if c == nil || c.UserFreeze != nil || c.Quiet || c.Capped || c.Waiting || c.Dur() < cfg.DayAlertMin.D() {
+		return false
+	}
+	hour := c.Start.In(time.Local).Hour()
+	return hour >= cfg.DayStartHour && hour < cfg.DayEndHour
+}
+
+func (s *ioService) growthWeek(now time.Time) string {
+	year, week := now.In(time.Local).ISOWeek()
+	return strconv.Itoa(year) + "-W" + strconv.Itoa(week)
+}
+
+func (s *ioService) weeklyCounts(cfg iowatch.Config, now time.Time) (current, previous int) {
+	currentFrom, previousFrom := now.Add(-7*24*time.Hour), now.Add(-14*24*time.Hour)
+	for i := range s.cases {
+		c := &s.cases[i]
+		if !alertable(c, cfg) || c.End.After(now) || c.End.Before(previousFrom) {
+			continue
+		}
+		if !c.End.Before(currentFrom) {
+			current++
+		} else {
+			previous++
+		}
+	}
+	return current, previous
+}
+
+func weeklyGrowth(current, previous int, threshold float64) bool {
+	return current > previous && float64(current) >= float64(previous)*(1+threshold)
+}
+
+// seedWeeklyGrowth records a rise already present at startup so old cases cannot trigger a new letter.
+func (s *ioService) seedWeeklyGrowth(cfg iowatch.Config, now time.Time) {
+	if b, err := os.ReadFile(s.growthPath); err == nil {
+		s.growthAlertWeek = strings.TrimSpace(string(b))
+	}
+	if current, previous := s.weeklyCounts(cfg, now); weeklyGrowth(current, previous, cfg.WeeklyGrowth) {
+		week := s.growthWeek(now)
+		if s.growthAlertWeek != week {
+			s.growthAlertWeek = week
+			if err := os.WriteFile(s.growthPath, []byte(week+"\n"), 0o600); err != nil {
+				s.a.warn("io", "сохранить засев недельного роста", "err", err)
+			}
+		}
+	}
+}
+
+func (s *ioService) checkWeeklyGrowth(c *iowatch.Case, cfg iowatch.Config, now time.Time) {
+	if !alertable(c, cfg) {
+		return
+	}
+	current, previous := s.weeklyCounts(cfg, now)
+	week := s.growthWeek(now)
+	if s.growthAlertWeek == week || !weeklyGrowth(current, previous, cfg.WeeklyGrowth) {
+		return
+	}
+	s.growthAlertWeek = week
+	if err := os.WriteFile(s.growthPath, []byte(week+"\n"), 0o600); err != nil {
+		s.a.warn("io", "сохранить отметку письма недельного роста", "err", err)
+	}
+	msg := fmt.Sprintf("aguard io: резкий рост машинных фризов от %s: %d случаев за 7 дней против %d за предыдущие 7 дней (порог роста %.0f%%).", ioSeconds(cfg.AlertMin.D().Milliseconds()), current, previous, cfg.WeeklyGrowth*100)
+	s.letters.Go(func() {
+		if !s.a.ioSend(cfg, cfg.Lead, ioGuideKind(ioroute.WhyMachine), string(ioroute.WhyMachine), msg, c.DurMS) {
+			return
+		}
+	})
+}
+
 // routeOne — закрытый случай в маршрут; c — запись в кеше службы: хозяин не в сети сохраняется с ней для засева.
 func (s *ioService) routeOne(c *iowatch.Case) {
 	rc, err := s.owners.routeCase(c)
@@ -747,6 +818,35 @@ func (s *ioService) routeOne(c *iowatch.Case) {
 	}
 	alive := s.aliveFunc()
 	c.OwnerOffline = rc.Owner != "" && !alive(rc.Owner)
+	s.act(s.route.Route(rc, alive))
+}
+
+// routeUserFreeze uses the existing urgent route and credits only a closed machine case in Overlaps.
+func (s *ioService) routeUserFreeze(c *iowatch.Case) {
+	if c == nil || c.UserFreeze == nil || s.route == nil {
+		return
+	}
+	rc := ioroute.Case{Start: c.Start, End: c.End, DurMS: s.cfg.UrgentMin.D().Milliseconds(), Class: "user-freeze", Text: "фриз пользователя " + c.Start.Format(time.RFC3339), Generic: true}
+	for i := range s.cases {
+		machine := &s.cases[i]
+		if machine.UserFreeze != nil || !slices.Contains(c.UserFreeze.Overlaps, machine.Start) {
+			continue
+		}
+		if s.owners == nil {
+			break
+		}
+		attributed, err := s.owners.routeCase(machine)
+		if err != nil {
+			s.a.warn("io", "хозяин машинного случая фриза пользователя", "err", err)
+		}
+		rc.Owner, rc.TicketOwner, rc.Class, rc.NoTicket = attributed.Owner, attributed.TicketOwner, attributed.Class, attributed.NoTicket
+		rc.DurMS = machine.DurMS // reuse the existing urgent threshold: shorter cases make a project ticket.
+		break
+	}
+	alive := func(string) bool { return true }
+	if s.a != nil {
+		alive = s.aliveFunc()
+	}
 	s.act(s.route.Route(rc, alive))
 }
 
