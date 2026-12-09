@@ -149,9 +149,9 @@ func TestCheckTrustMessageDependsOnConfirmation(t *testing.T) {
 }
 
 func TestCheckAccountDialogStallUsesNightTrustRoute(t *testing.T) {
-	e := cllog.TrustEvent{At: local(0, 38), Name: "cl", Dir: "account dialog", AccountDialog: true}
+	e := cllog.TrustEvent{At: local(0, 38), Name: "cl-test-session", Dir: "account dialog", AccountDialog: true}
 	signals := Check(local(0, 44), testConfig(), Facts{DreamMarker: true, DigestText: "2026-10-28", TrustEvents: []cllog.TrustEvent{e}})
-	if len(signals) != 1 || !strings.Contains(signals[0].Text, "окно смены учётки") || !strings.Contains(signals[0].Text, "консоль cl") {
+	if len(signals) != 1 || !strings.Contains(signals[0].Text, "окно смены учётки") || !strings.Contains(signals[0].Text, "консоль cl") || !strings.Contains(signals[0].Text, e.Name) {
 		t.Fatalf("застой учётки не прошёл обычный ночной путь письма: %+v", signals)
 	}
 }

@@ -168,7 +168,7 @@ func TestReviewProbeSecondWindowAfterFailure(t *testing.T) {
 	got := make(chan trustWindow, 4)
 	w := newTrustWatch("", nil, func(win trustWindow) { got <- win })
 	defer w.close()
-	full := "This session belongs to another account\r\n❯ Exit Claude Code\r\n  Change login\r\n  Continue, and don't ask again\r\nEnter to confirm · Esc to exit\r\n"
+	full := "This session belongs to another account\r\nStarted as b@example.com\r\nLogged in as a@example.com\r\n❯ Exit Claude Code\r\n  Change login\r\n  Continue, and don't ask again\r\nEnter to confirm · Esc to exit\r\n"
 	_, _ = w.Write([]byte(full))
 	<-got
 	w.finishAccountDialog()

@@ -123,8 +123,31 @@ func TestTrustEventsAccountDialogStallAndRecovery(t *testing.T) {
 	log := "2026-12-09T17:00:00+01:00 lead pid=7: " + AccountDialogNotSelected(10*time.Second) + "\n" +
 		"2026-12-09T17:06:00+01:00 lead pid=7: " + AccountDialogContinued() + "\n"
 	events, bad, err := TrustEvents(strings.NewReader(log))
-	if err != nil || bad != 0 || len(events) != 1 || !events[0].AccountDialog || events[0].Name != "lead pid=7" || events[0].Dir != "account dialog" || events[0].Recovered.Format("15:04") != "17:06" {
+	if err != nil || bad != 0 || len(events) != 1 || !events[0].AccountDialog || events[0].Name != "lead" || events[0].PID != 7 || events[0].Dir != "account dialog" || events[0].Recovered.Format("15:04") != "17:06" {
 		t.Fatalf("событие застоя учётки/восстановление: %+v bad=%d err=%v", events, bad, err)
+	}
+}
+
+func TestTrustEventsAccountDialogRecoveryIsSessionScoped(t *testing.T) {
+	log := "2026-12-09T17:00:00+01:00 alpha pid=7: " + AccountDialogNotSelected(10*time.Second) + "\n" +
+		"2026-12-09T17:01:00+01:00 beta pid=8: " + AccountDialogNotSelected(10*time.Second) + "\n" +
+		"2026-12-09T17:06:00+01:00 beta pid=8: " + AccountDialogContinued() + "\n"
+	events, bad, err := TrustEvents(strings.NewReader(log))
+	if err != nil || bad != 0 || len(events) != 2 {
+		t.Fatalf("события=%+v bad=%d err=%v", events, bad, err)
+	}
+	if events[0].Name != "alpha" || events[0].PID != 7 || !events[0].Recovered.IsZero() {
+		t.Errorf("успех beta закрыл застой alpha: %+v", events[0])
+	}
+	if events[1].Name != "beta" || events[1].PID != 8 || events[1].Recovered.Format("15:04") != "17:06" {
+		t.Errorf("сессия beta не восстановлена своей строкой успеха: %+v", events[1])
+	}
+	log = "2026-12-09T17:00:00+01:00 same pid=7: " + AccountDialogNotSelected(10*time.Second) + "\n" +
+		"2026-12-09T17:01:00+01:00 same pid=8: " + AccountDialogNotSelected(10*time.Second) + "\n" +
+		"2026-12-09T17:06:00+01:00 same pid=8: " + AccountDialogContinued() + "\n"
+	events, bad, err = TrustEvents(strings.NewReader(log))
+	if err != nil || bad != 0 || len(events) != 2 || !events[0].Recovered.IsZero() || events[1].Recovered.IsZero() {
+		t.Fatalf("сессии с одним именем перепутаны: %+v bad=%d err=%v", events, bad, err)
 	}
 }
 

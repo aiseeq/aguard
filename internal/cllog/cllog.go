@@ -202,6 +202,7 @@ type trustLine struct {
 	text     string
 	trust    string
 	trustDir string
+	trustPID int
 }
 
 // TrustState разбирает дописываемый restart.log. Незаконченная строка остаётся в tail;
@@ -254,28 +255,17 @@ func (s *TrustState) addLine(text string) {
 	// Имена из строки считаются один раз, а не на каждое ждущее окно, и только когда окна ждут.
 	var up, restart string
 	accountRecovered := strings.Contains(body, "сам выбрал «Continue, and don't ask again» в окне учётки")
+	accountName, accountPID, identityErr := parseLogIdentity(body)
+	accountIdentity := identityErr == nil && accountName != ""
 	if len(s.pending) > 0 {
 		up = submatchName(reUp, body)
 		restart = submatchName(reRestart, body)
 	}
 	remaining := s.pending[:0]
 	for _, index := range s.pending {
-		ev := s.events[index]
-		if ev.AccountDialog && accountRecovered {
-			s.events[index].Recovered = when
-			continue
+		if s.keepPending(index, when, accountRecovered, accountName, accountPID, accountIdentity, up, restart, lineEvent, isWindow) {
+			remaining = append(remaining, index)
 		}
-		if up != "" && up == ev.Name {
-			s.events[index].Recovered = when
-			continue
-		}
-		if restart != "" && restart == ev.Name {
-			continue
-		}
-		if isWindow && lineEvent.Name == ev.Name && lineEvent.Dir == ev.Dir {
-			continue
-		}
-		remaining = append(remaining, index)
 	}
 	s.pending = remaining
 	if parseErr == nil && isWindow {
@@ -285,12 +275,55 @@ func (s *TrustState) addLine(text string) {
 	}
 }
 
+func (s *TrustState) keepPending(index int, when time.Time, accountRecovered bool, accountName string, accountPID int, accountIdentity bool, up, restart string, lineEvent TrustEvent, isWindow bool) bool {
+	ev := s.events[index]
+	if accountDialogRecoveryMatches(ev, accountRecovered, accountName, accountPID, accountIdentity) ||
+		accountRecoveryMatches(ev, up == ev.Name, accountName, accountPID, accountIdentity) {
+		s.events[index].Recovered = when
+		return false
+	}
+	if restart == ev.Name || trustWindowRestartsEvent(isWindow, lineEvent, ev) {
+		return false
+	}
+	return true
+}
+
+func accountDialogRecoveryMatches(ev TrustEvent, signal bool, name string, pid int, validIdentity bool) bool {
+	return ev.AccountDialog && signal && validIdentity && ev.Name == name && ev.PID == pid
+}
+
+func accountRecoveryMatches(ev TrustEvent, signal bool, name string, pid int, validIdentity bool) bool {
+	if !signal || ev.AccountDialog && (!validIdentity || ev.Name != name || ev.PID != pid) {
+		return false
+	}
+	return true
+}
+
+func trustWindowRestartsEvent(isWindow bool, lineEvent, ev TrustEvent) bool {
+	return isWindow && lineEvent.Name == ev.Name && lineEvent.Dir == ev.Dir && (!ev.AccountDialog || lineEvent.PID == ev.PID)
+}
+
 // submatchName — первая группа совпадения re или "", если строка не подошла (группа у reUp и reRestart непустая).
 func submatchName(re *regexp.Regexp, text string) string {
 	if m := re.FindStringSubmatch(text); m != nil {
 		return m[1]
 	}
 	return ""
+}
+
+func parseLogIdentity(text string) (string, int, error) {
+	name, _, ok := strings.Cut(text, ": ")
+	if !ok || name == "" {
+		return "", 0, nil
+	}
+	if n, rawPID, found := strings.Cut(name, " pid="); found {
+		pid, err := strconv.Atoi(rawPID)
+		if err != nil {
+			return "", 0, fmt.Errorf("cl log identity pid %q: %w", rawPID, err)
+		}
+		return n, pid, nil
+	}
+	return name, 0, nil
 }
 
 // Snapshot возвращает результат, эквивалентный TrustEvents для прочитанных байтов,
@@ -312,6 +345,14 @@ func parseTrustWindow(text string) (TrustEvent, bool, error) {
 	var ev TrustEvent
 	name, body, found := strings.Cut(text, ": ")
 	if found && strings.HasPrefix(body, "застой в окне учётки:") {
+		if n, rawPID, cut := strings.Cut(name, " pid="); cut {
+			pid, err := strconv.Atoi(rawPID)
+			if err != nil {
+				return ev, false, fmt.Errorf("застой окна учётки %q: pid: %w", text, err)
+			}
+			name = n
+			return TrustEvent{Name: name, PID: pid, Dir: "account dialog", AccountDialog: true}, true, nil
+		}
 		return TrustEvent{Name: name, Dir: "account dialog", AccountDialog: true}, true, nil
 	}
 	rest, left := strings.CutPrefix(body, trustLeft)
@@ -343,20 +384,58 @@ func parseTrustWindow(text string) (TrustEvent, bool, error) {
 // окно неподнятым.
 func trustRecovered(after []trustLine, ev TrustEvent) time.Time {
 	for _, line := range after {
-		if ev.AccountDialog && strings.Contains(line.text, "сам выбрал «Continue, and don't ask again» в окне учётки") {
-			return line.at
-		}
-		if line.trust == ev.Name && line.trustDir == ev.Dir {
-			break
-		}
-		if m := reRestart.FindStringSubmatch(line.text); m != nil && m[1] == ev.Name {
-			break
-		}
-		if m := reUp.FindStringSubmatch(line.text); m != nil && m[1] == ev.Name {
-			return line.at
+		if recovered, terminal := trustRecoveryLine(line, ev); terminal {
+			return recovered
 		}
 	}
 	return time.Time{}
+}
+
+func trustRecoveryLine(line trustLine, ev TrustEvent) (time.Time, bool) {
+	if accountDialogContinued(line, ev) {
+		return line.at, true
+	}
+	if trustWindowMatches(line, ev) || trustRestartMatches(line, ev) {
+		return time.Time{}, true
+	}
+	if trustUpMatches(line, ev) {
+		return line.at, true
+	}
+	return time.Time{}, false
+}
+
+func accountDialogContinued(line trustLine, ev TrustEvent) bool {
+	if !ev.AccountDialog || !strings.Contains(line.text, "сам выбрал «Continue, and don't ask again» в окне учётки") {
+		return false
+	}
+	name, pid, err := parseLogIdentity(line.text)
+	return err == nil && name == ev.Name && pid == ev.PID
+}
+
+func trustWindowMatches(line trustLine, ev TrustEvent) bool {
+	return line.trust == ev.Name && line.trustDir == ev.Dir && (!ev.AccountDialog || line.trustPID == ev.PID)
+}
+
+func trustRestartMatches(line trustLine, ev TrustEvent) bool {
+	if submatchName(reRestart, line.text) != ev.Name {
+		return false
+	}
+	return trustLogIdentityMatches(line.text, ev)
+}
+
+func trustUpMatches(line trustLine, ev TrustEvent) bool {
+	if submatchName(reUp, line.text) != ev.Name {
+		return false
+	}
+	return trustLogIdentityMatches(line.text, ev)
+}
+
+func trustLogIdentityMatches(text string, ev TrustEvent) bool {
+	if !ev.AccountDialog {
+		return true
+	}
+	name, pid, err := parseLogIdentity(text)
+	return err == nil && name == ev.Name && pid == ev.PID
 }
 
 // TrustEvents находит окна доверия; более поздняя строка решения о той же сессии (reUp) — она поднялась.
@@ -386,6 +465,7 @@ func TrustEvents(r io.Reader) ([]TrustEvent, int, error) {
 		ev.At = when
 		lines[len(lines)-1].trust = ev.Name
 		lines[len(lines)-1].trustDir = ev.Dir
+		lines[len(lines)-1].trustPID = ev.PID
 		at = append(at, len(lines)-1)
 		events = append(events, ev)
 	}

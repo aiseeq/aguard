@@ -232,7 +232,9 @@ func (w *trustWatch) Write(p []byte) (int, error) {
 // observeAccountDialogLocked scans only the incoming chunk and the small title overlap, or one candidate frame.
 // Caller holds selectMu.
 func (w *trustWatch) observeAccountDialogLocked(p []byte) {
-	if bytes.Contains(p, []byte("\x1b[2J")) || bytes.Contains(p, []byte("Claude Code v")) {
+	leftDialog := bytes.Contains(p, []byte("\x1b[2J")) || bytes.Contains(p, []byte("\x1b[0J")) ||
+		bytes.Contains(p, []byte("Claude Code v")) || bytes.Contains(p, []byte("\r\n❯ ")) || bytes.Contains(p, []byte("\n❯ "))
+	if leftDialog {
 		if w.accountBlocked {
 			w.accountBlocked, w.accountActive = false, false
 			w.accountBuf = nil
@@ -244,16 +246,10 @@ func (w *trustWatch) observeAccountDialogLocked(p []byte) {
 		if len(w.accountBuf) > accountTail {
 			w.accountBuf = append(w.accountBuf[:0], w.accountBuf[len(w.accountBuf)-accountTail:]...)
 		}
-		if bytes.Contains(p, []byte("This session belongs to another account")) || bytes.Contains(w.accountBuf, []byte("This session belongs to another account")) {
+		// CSI G can split the title into words; "This" is a cheap candidate trigger,
+		// while the normalized parser validates the complete frame.
+		if bytes.Contains(p, []byte("This")) || bytes.Contains(w.accountBuf, []byte("This")) {
 			combined := append(append([]byte(nil), w.accountBuf...), p...)
-			if bytes.Contains(p, []byte("This session belongs to another account")) {
-				combined = append([]byte(nil), p...)
-			}
-			if title := bytes.Index(combined, []byte("This session belongs to another account")); title >= 0 {
-				if line := bytes.LastIndexByte(combined[:title], '\n'); line >= 0 {
-					combined = combined[line+1:]
-				}
-			}
 			w.accountBuf = combined
 			if len(w.accountBuf) > accountTail {
 				w.accountBuf = append(w.accountBuf[:0], w.accountBuf[len(w.accountBuf)-accountTail:]...)
@@ -263,8 +259,8 @@ func (w *trustWatch) observeAccountDialogLocked(p []byte) {
 				w.queueWindows([]trustWindow{{key: "account-dialog", account: true}})
 			}
 		} else {
-			// Keep only enough overlap to recognize a title split across writes.
-			keep := len("This session belongs to another account")
+			// Keep a bounded overlap for titles split by CSI G and across writes.
+			keep := 256
 			if len(w.accountBuf) > keep {
 				w.accountBuf = append(w.accountBuf[:0], w.accountBuf[len(w.accountBuf)-keep:]...)
 			}

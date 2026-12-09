@@ -18,6 +18,7 @@ import (
 const trustDialog = "testdata/trust-dialog.raw"
 
 const accountDialogScreen = "This session belongs to another account\r\n" +
+	"Started as b@example.com\r\nLogged in as a@example.com\r\n" +
 	"❯ Exit Claude Code\r\n" +
 	"  Change login\r\n" +
 	"  Continue, and don't ask again for b@example.com → a@example.com\r\n" +

@@ -182,41 +182,74 @@ func (c *console) handleTrustWindow(win trustWindow, w *trustWatch) {
 	c.confirmTrust(win, w)
 }
 
-// parseAccountDialog extracts the ordered choices from one fresh screen frame. The title must start its own line;
-// prose quoting the dialog inside a REPL turn is not a screen frame.
+// parseAccountDialog extracts ordered choices from one fresh screen frame. Claude moves words
+// with CSI G, so parse the positioned screen text rather than the raw escape stream.
 func parseAccountDialog(raw []byte) ([]string, bool) {
-	text := escSeq.ReplaceAll(raw, nil)
+	text := bytes.ReplaceAll(trustScreenText(raw), []byte{0}, nil)
 	lines := bytes.Split(text, []byte{'\n'})
-	title := -1
+	title := accountDialogTitle(lines)
+	if title < 0 || !accountDialogIdentity(lines[title+1:]) {
+		return nil, false
+	}
+	items, selected, continueIndex := accountDialogChoices(lines[title+1:])
+	return items, selected == 0 && continueIndex == len(items)-1 && continueIndex > 0
+}
+
+func accountDialogTitle(lines [][]byte) int {
 	for i, line := range lines {
-		line = bytes.TrimSuffix(line, []byte{'\r'})
-		if bytes.Equal(line, []byte("This session belongs to another account")) {
-			title = i
+		line = bytes.TrimSpace(bytes.TrimSuffix(line, []byte{'\r'}))
+		line = bytes.TrimSpace(bytes.TrimPrefix(line, []byte("❯")))
+		if bytes.Contains(compactText(line), []byte("Thissessionbelongstoanotheraccount")) {
+			return i
+		}
+	}
+	return -1
+}
+
+func accountDialogIdentity(lines [][]byte) bool {
+	started, loggedIn := false, false
+	for _, rawLine := range lines {
+		compact := compactText(bytes.TrimSpace(rawLine))
+		if bytes.HasPrefix(compact, []byte("Startedas")) {
+			started = true
+		} else if bytes.HasPrefix(compact, []byte("Loggedinas")) && started {
+			loggedIn = true
+		}
+		if accountDialogMenuPrefix(compact) {
 			break
 		}
 	}
-	if title < 0 {
-		return nil, false
-	}
+	// The ordered metadata pair rejects prose quoting only the dialog.
+	return started && loggedIn
+}
+
+func accountDialogMenuPrefix(compact []byte) bool {
+	return bytes.HasPrefix(compact, []byte("ExitClaudeCode")) || bytes.HasPrefix(compact, []byte("Changelogin")) ||
+		bytes.HasPrefix(compact, []byte("❯ExitClaudeCode"))
+}
+
+func accountDialogChoices(lines [][]byte) ([]string, int, int) {
 	var items []string
 	selected := -1
 	continueIndex := -1
-	for _, rawLine := range lines[title+1:] {
+	for _, rawLine := range lines {
 		line := strings.TrimSpace(string(rawLine))
+		compact := string(compactText([]byte(line)))
 		if strings.HasPrefix(line, "❯") {
 			selected = len(items)
 			line = strings.TrimSpace(strings.TrimPrefix(line, "❯"))
+			compact = string(compactText([]byte(line)))
 		}
-		if line == "Enter to confirm · Esc to exit" || strings.HasPrefix(line, "Enter to confirm") {
+		if strings.HasPrefix(compact, "Entertoconfirm") {
 			break
 		}
 		if line == "" {
 			continue
 		}
-		if line == "Exit Claude Code" || line == "Change login" || strings.HasPrefix(line, "Copy to ") && strings.Contains(line, " and continue") ||
-			strings.HasPrefix(line, "Continue, and don't ask again") || strings.HasPrefix(line, "Continue this session as ") {
+		isContinue := strings.HasPrefix(compact, "Continue,anddon'taskagain") || strings.HasPrefix(compact, "Continuethissessionas")
+		if accountDialogChoice(compact) {
 			items = append(items, line)
-			if strings.HasPrefix(line, "Continue, and don't ask again") || strings.HasPrefix(line, "Continue this session as ") {
+			if isContinue {
 				continueIndex = len(items) - 1
 			}
 			continue
@@ -226,7 +259,13 @@ func parseAccountDialog(raw []byte) ([]string, bool) {
 			break
 		}
 	}
-	return items, selected == 0 && continueIndex == len(items)-1 && continueIndex > 0
+	return items, selected, continueIndex
+}
+
+func accountDialogChoice(compact string) bool {
+	return compact == "ExitClaudeCode" || compact == "Changelogin" ||
+		strings.HasPrefix(compact, "Copyto") && strings.Contains(compact, "andcontinue") ||
+		strings.HasPrefix(compact, "Continue,anddon'taskagain") || strings.HasPrefix(compact, "Continuethissessionas")
 }
 
 func accountDialogScreenText(raw []byte) bool {
@@ -314,8 +353,9 @@ selection:
 				c.failAccountDialog(w, trustSelectWait)
 				return false, nil
 			}
-			lineSelected := bytes.Contains(compactText(escSeq.ReplaceAll(redraw, nil)), compactText([]byte("❯"+items[index])))
-			compactRedraw := compactText(escSeq.ReplaceAll(redraw, nil))
+			cleanRedraw := bytes.ReplaceAll(trustScreenText(redraw), []byte{0}, nil)
+			compactRedraw := compactText(cleanRedraw)
+			lineSelected := bytes.Contains(compactRedraw, compactText([]byte("❯"+items[index])))
 			anyChoiceRedrawn := false
 			for _, item := range items {
 				if bytes.Contains(compactRedraw, compactText([]byte(item))) {

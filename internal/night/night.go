@@ -187,7 +187,7 @@ func Check(now time.Time, cfg Config, facts Facts) []Signal {
 		key := "trust:" + e.Name + ":" + e.At.Format(time.RFC3339)
 		text := fmt.Sprintf("%s стоит на окне доверия к %s с %s — подтвердить в его консоли: стрелка вниз, Enter", e.Name, e.Dir, e.At.Format("15:04"))
 		if e.AccountDialog {
-			text = fmt.Sprintf("cl не прошёл окно смены учётки с %s; сессия может ждать ввода в окне Claude Code — проверьте консоль cl", e.At.Format("15:04"))
+			text = fmt.Sprintf("%s не прошёл окно смены учётки с %s; сессия может ждать ввода в окне Claude Code — проверьте консоль cl", e.Name, e.At.Format("15:04"))
 		} else if e.Confirmed {
 			text = fmt.Sprintf("%s не поднялась за %s после окна доверия к %s: cl подтвердил его в %s — посмотреть её консоль", e.Name, cfg.TrustWait.D(), e.Dir, e.At.Format("15:04"))
 		}
