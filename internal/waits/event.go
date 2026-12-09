@@ -178,7 +178,7 @@ func parseEvent(b []byte, accountEvents bool) (ev Event, ok bool, name string, e
 	}
 	ev = Event{At: r.Timestamp}
 	switch {
-	case accountDialogError(b, r.IsAPIError):
+	case accountDialogError(b, r.Type == "assistant" && r.IsAPIError):
 		ev.Kind, ev.Detail = KindAPIError, r.Error
 		return ev, true, "", nil
 	case r.Type == "agent-name":
@@ -204,7 +204,7 @@ func parseAccountEvent(b []byte, r line) (Event, bool) {
 	switch {
 	case r.Type == "session-owner":
 		return Event{At: r.Timestamp, Kind: KindSessionOwner, AccountUUID: r.AccountUUID}, true
-	case accountDialogError(b, r.IsAPIError):
+	case accountDialogError(b, r.Type == "assistant" && r.IsAPIError):
 		return Event{At: r.Timestamp, Kind: KindAccountDialog}, true
 	case r.Type == "assistant" && !r.IsAPIError:
 		return Event{At: r.Timestamp, Kind: KindAssistantReply}, true

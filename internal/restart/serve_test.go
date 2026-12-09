@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -174,6 +175,21 @@ func TestAnswerUsesRequest(t *testing.T) {
 	if a := answer(Request{Clean: true}); held(a.Against, "screen") || held(a.CompactAgainst, "screen") {
 		t.Errorf("cl: человек не набирал — текст в поле подсказка, не держит ни перезапуск, ни сжатие: against %+v, compact %+v",
 			a.Against, a.CompactAgainst)
+	}
+
+	// Рабочая сборка читает поле из строк экрана (screenLines), не через prompt.
+	w.p.prompt = func(int) (screen.Prompt, error) { return screen.Empty, nil }
+	w.p.screenLines = func(int) ([]string, error) {
+		return []string{"● разбор тикета", "", "────", "❯ недописанный вопрос", "────", "  ? for shortcuts"}, nil
+	}
+	if a := answer(Request{}); !held(a.Against, "screen") || a.FieldEmpty {
+		t.Errorf("текст в поле по строкам экрана — держит перезапуск: %+v", a)
+	}
+	w.p.screenLines = func(int) ([]string, error) { return nil, errors.New("tmux недоступен") }
+	if a := answer(Request{}); a.FieldEmpty || !slices.ContainsFunc(a.Against, func(r Reason) bool {
+		return r.Code == "screen" && strings.Contains(r.Text, "tmux недоступен")
+	}) {
+		t.Errorf("экран не прочитан — довод с причиной, поле не считается пустым: %+v", a)
 	}
 }
 
