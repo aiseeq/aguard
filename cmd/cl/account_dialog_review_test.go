@@ -188,33 +188,6 @@ func TestReviewProbeSecondWindowAfterFailure(t *testing.T) {
 	}
 }
 
-// Ложное срабатывание: текст окна в выводе беседы (ассистент цитирует окно) — сколько нажатий уйдёт в REPL.
-func TestReviewProbeQuotedInConversation(t *testing.T) {
-	oldWait := trustSelectWait
-	trustSelectWait = 300 * time.Millisecond
-	defer func() { trustSelectWait = oldWait }()
-	reader, writer, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reader.Close()
-	var notes []string
-	c := &console{master: writer, note: func(s string) { notes = append(notes, s) }}
-	var w *trustWatch
-	w = newTrustWatch("", nil, func(win trustWindow) { c.handleTrustWindow(win, w) })
-	_, _ = w.Write([]byte("Claude Code v2.1.340\r\n❯ "))
-	quote := "● В тикете окно выглядит так:\r\n  This session belongs to another account\r\n  ❯ Exit Claude Code\r\n    Change login\r\n    Continue, and don't ask again for x → y\r\n  Enter to confirm · Esc to exit\r\n"
-	_, _ = w.Write([]byte(quote))
-	time.Sleep(600 * time.Millisecond)
-	w.close()
-	writer.Close()
-	b := make([]byte, 64)
-	n, _ := reader.Read(b)
-	if n != 0 {
-		t.Fatalf("цитата окна отправила клавиши в REPL: %q; журнал %q", b[:n], notes)
-	}
-}
-
 // Цена наблюдения окна учётки на всём сроке PTY: Write куска вывода после заполнения 64 КиБ.
 func BenchmarkReviewWriteSteady(b *testing.B) {
 	w := newTrustWatch("", nil, func(trustWindow) {})

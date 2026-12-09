@@ -153,21 +153,10 @@ func TestAccountDialogIndentedFramesChooseOnlyPersistentContinue(t *testing.T) {
 	}
 }
 
-func TestAccountDialogRejectsQuotedScreen(t *testing.T) {
-	got := make(chan trustWindow, 2)
-	w := newTrustWatch("", nil, func(win trustWindow) { got <- win })
-	defer w.close()
-	_, _ = w.Write([]byte("Claude Code v2.1.340\r\n❯ \r\n"))
-	quote := "● В тикете окно выглядит так:\r\n\r\nThis session belongs to another account\r\n❯ Exit Claude Code\r\n  Change login\r\n  Continue, and don't ask again for x → y\r\nEnter to confirm · Esc to exit\r\n"
-	_, _ = w.Write([]byte(quote))
-	select {
-	case win := <-got:
-		t.Fatalf("цитата в беседе распознана окном: %+v", win)
-	case <-time.After(150 * time.Millisecond):
-	}
-}
-
-func TestAccountDialogRejectsIndentedConversationQuotes(t *testing.T) {
+func TestAccountDialogQuotedConversationNeverEntersAndCanRecover(t *testing.T) {
+	oldWait, oldSettle := trustSelectWait, trustSettle
+	trustSelectWait, trustSettle = 120*time.Millisecond, 10*time.Millisecond
+	defer func() { trustSelectWait, trustSettle = oldWait, oldSettle }()
 	for name, titlePrefix := range map[string]string{"assistant": "  ", "tool": "  ⎿  "} {
 		t.Run(name, func(t *testing.T) {
 			reader, writer, err := os.Pipe()
@@ -177,8 +166,12 @@ func TestAccountDialogRejectsIndentedConversationQuotes(t *testing.T) {
 			defer reader.Close()
 			defer writer.Close()
 			c := &console{master: writer}
+			detected := make(chan trustWindow, 4)
 			var w *trustWatch
-			w = newTrustWatch("", nil, func(win trustWindow) { c.handleTrustWindow(win, w) })
+			w = newTrustWatch("", nil, func(win trustWindow) {
+				detected <- win
+				c.handleTrustWindow(win, w)
+			})
 			defer w.close()
 			_, _ = w.Write([]byte("Claude Code v2.1.340\r\n❯ \r\n● Окно выглядело так:\r\n\r\n"))
 			var quote strings.Builder
@@ -193,36 +186,60 @@ func TestAccountDialogRejectsIndentedConversationQuotes(t *testing.T) {
 			if _, err := w.Write([]byte(quote.String())); err != nil {
 				t.Fatal(err)
 			}
-			input := make(chan []byte, 1)
+			select {
+			case win := <-detected:
+				if !win.account {
+					t.Fatalf("не account window: %+v", win)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("цитата не прошла через распознавание")
+			}
+			input := make(chan []byte, 4)
 			go func() {
-				b := make([]byte, 8)
-				n, _ := reader.Read(b)
-				input <- b[:n]
+				for {
+					b := make([]byte, 8)
+					n, err := reader.Read(b)
+					if err != nil {
+						return
+					}
+					input <- append([]byte(nil), b[:n]...)
+				}
 			}()
 			select {
 			case got := <-input:
-				if len(got) > 0 {
-					t.Fatalf("цитата вызвала ввод в REPL: %q", got)
+				if !bytes.Equal(got, []byte(keyDown)) {
+					t.Fatalf("ожидалась не более одной стрелки вниз, получено %q", got)
 				}
-			case <-time.After(200 * time.Millisecond):
+			case <-time.After(time.Second):
+				t.Fatal("ожидалась одна проверочная стрелка вниз")
+			}
+			// The input-field redraw arrives as two writes. It must not authorize Enter.
+			_, _ = w.Write([]byte("\x1b[1B"))
+			_, _ = w.Write([]byte("❯"))
+			select {
+			case got := <-input:
+				t.Fatalf("после цитаты отправлены лишние клавиши: %q", got)
+			case <-time.After(250 * time.Millisecond):
+			}
+			_, _ = w.Write([]byte("\x1b[2JClaude Code v2.1.340\r\n❯ \r\n"))
+			_, _ = w.Write([]byte(rv2Frame(rv2FourItems, "spaces")))
+			select {
+			case win := <-detected:
+				if !win.account {
+					t.Fatalf("после неудачи неверное событие: %+v", win)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("после неудачи следующее окно не распознано")
+			}
+			select {
+			case got := <-input:
+				if !bytes.Equal(got, []byte(keyDown)) {
+					t.Fatalf("ожидалась одна стрелка для второго окна, получено %q", got)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("второй обработчик не запустился")
 			}
 		})
-	}
-}
-
-func TestAccountDialogTitleMustBeWholeLine(t *testing.T) {
-	frame := rv2Frame(rv2FourItems, "spaces")
-	frame = strings.Replace(frame, "  This session belongs to another account", "note: This session belongs to another account", 1)
-	got := make(chan trustWindow, 1)
-	w := newTrustWatch("", nil, func(win trustWindow) { got <- win })
-	defer w.close()
-	if _, err := w.Write([]byte(frame)); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case win := <-got:
-		t.Fatalf("строка с префиксом распознана заголовком окна: %+v", win)
-	case <-time.After(150 * time.Millisecond):
 	}
 }
 
@@ -259,6 +276,43 @@ func TestAccountDialogSecondWindowWithoutClear(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("второе окно без очистки экрана не распознано")
+	}
+}
+
+func TestAccountDialogSplitFramesAndAgentFailureSequence(t *testing.T) {
+	before := "\x1b[2G●\x1b[4GAgent \"Review\" failed: Agent terminated early due to an API error: This session belongs to another account, so nothing was sent. Send a message to choose which account to use. (error type invalid_request)\r\n\r\n" +
+		"\x1b[2G::\x1b[4GThis session belongs to another account, so nothing was sent. Send a message to choose which account to use.\r\n\r\n" +
+		"\x1b[2G›\x1b[4GMessage from @worker: worker 1 (luna): limit (ctrl+o to expand)\r\n\x1b[2G›\x1b[4GMessage from @worker: worker 2 (terra): limit (ctrl+o to expand)\r\n\r\n"
+	frame := rv2Frame(rv2FourItems, "gsep")
+	detect := func(chunks ...string) bool {
+		t.Helper()
+		got := make(chan trustWindow, 2)
+		w := newTrustWatch("", nil, func(win trustWindow) { got <- win })
+		defer w.close()
+		for _, chunk := range chunks {
+			if _, err := w.Write([]byte(chunk)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		select {
+		case win := <-got:
+			return win.account
+		case <-time.After(time.Second):
+			return false
+		}
+	}
+	tests := map[string][]string{
+		"agent failure shares frame chunk": {"Claude Code v2.1.340\r\n", before + frame},
+		"agent failure preceding frame":    {"Claude Code v2.1.340\r\n", before, frame},
+		"split before Change login":        {"Claude Code v2.1.340\r\n", frame[:strings.Index(frame, "\x1b[5GChange")], frame[strings.Index(frame, "\x1b[5GChange"):]},
+		"split at midpoint":                {"Claude Code v2.1.340\r\n", frame[:len(frame)/2], frame[len(frame)/2:]},
+	}
+	for name, chunks := range tests {
+		t.Run(name, func(t *testing.T) {
+			if !detect(chunks...) {
+				t.Fatal("account window was not detected")
+			}
+		})
 	}
 }
 

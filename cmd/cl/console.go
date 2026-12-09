@@ -198,22 +198,36 @@ func parseAccountDialog(raw []byte) ([]string, bool) {
 func accountDialogTitle(lines [][]byte) int {
 	for i, line := range lines {
 		line = bytes.TrimSpace(bytes.TrimSuffix(line, []byte{'\r'}))
-		if !bytes.Equal(compactText(line), []byte("Thissessionbelongstoanotheraccount")) {
-			continue
-		}
-		// Текст беседы может содержать полную цитату окна. Настоящее модальное окно
-		// начинается отдельным экраном; после маркера ответа Claude такие строки — проза.
-		quoted := false
-		for _, prior := range lines[:i] {
-			if bytes.Contains(compactText(prior), []byte("●")) {
-				quoted = true
-			}
-		}
-		if !quoted {
+		line = bytes.TrimSpace(bytes.TrimPrefix(line, []byte("❯")))
+		if bytes.Contains(compactText(line), []byte("Thissessionbelongstoanotheraccount")) {
 			return i
 		}
 	}
 	return -1
+}
+
+// Ink's pointer-only menu redraw includes the cursor move down and the cursor
+// return to the menu origin. A plain input-field redraw can contain the same
+// down move and a prompt marker, but lacks that menu return sequence.
+func accountCursorOnlyRedraw(raw []byte) bool {
+	return bytes.Contains(raw, []byte("\x1b[1B")) && bytes.Contains(raw, []byte("❯")) &&
+		bytes.Contains(raw, []byte("\x1b[3A"))
+}
+
+func accountMenuTextRedraw(raw []byte) bool {
+	if !bytes.Contains(raw, []byte("\x1b[1B")) {
+		return false
+	}
+	compact := compactText(escSeq.ReplaceAll(raw, nil))
+	for _, choice := range [][]byte{
+		[]byte("ExitClaudeCode"), []byte("Changelogin"), []byte("Copyto"),
+		[]byte("Continue,anddon'taskagain"), []byte("Continuethissessionas"),
+	} {
+		if bytes.Contains(compact, choice) {
+			return true
+		}
+	}
+	return false
 }
 
 func accountDialogIdentity(lines [][]byte) bool {
@@ -372,7 +386,7 @@ func (c *console) walkAccountDialogChoices(w *trustWatch, items []string, deadli
 					break
 				}
 			}
-			cursorMovedOnly := bytes.Contains(redraw, []byte("\x1b[1B")) && !anyChoiceRedrawn
+			cursorMovedOnly := accountCursorOnlyRedraw(redraw) && !anyChoiceRedrawn
 			if !lineSelected && !cursorMovedOnly {
 				c.failAccountDialog(w, trustSelectWait)
 				return false, nil
@@ -382,7 +396,7 @@ func (c *console) walkAccountDialogChoices(w *trustWatch, items []string, deadli
 			// vertical cursor move; step count alone never authorizes Enter.
 			if lineSelected {
 				selectedRow = nextRow // строка выделенного пункта видна прямо в redraw
-			} else if cursorMovedOnly && bytes.Contains(redraw, []byte("\x1b[1B❯")) {
+			} else if cursorMovedOnly {
 				// В некоторых версиях Ink перерисовывается только указатель. Обновляем
 				// строку указателя в экранной модели исходного кадра, сохраняя меню.
 				selectedRow = nextRow
