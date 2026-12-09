@@ -124,7 +124,12 @@ func AccountDialogContinued() string {
 
 // AccountDialogNotSelected records that cl did not confirm the requested account dialog choice.
 func AccountDialogNotSelected(wait time.Duration) string {
-	return fmt.Sprintf("не подтвердил выбор «Continue, and don't ask again» в окне учётки за %s", wait.Round(time.Second))
+	return fmt.Sprintf("застой в окне учётки: не подтвердил выбор «Continue, and don't ask again» за %s", wait.Round(time.Second))
+}
+
+// AccountDialogWriteFailed records an input failure in the account dialog without classifying it as a trust window.
+func AccountDialogWriteFailed(err error) string {
+	return fmt.Sprintf("застой в окне учётки: ввод в pty: %v", err)
 }
 
 // TrustAddedDir — cl подтвердил папку, которую сам передал через --add-dir.
@@ -175,12 +180,13 @@ func TrustSelectionRetry(dir string, attempt int) string {
 // TrustEvent — окно доверия при подъёме сессии (подтверждённое cl или оставшееся) и более поздний подъём той же
 // сессии: подтверждение тоже может не дойти, проверяется итог.
 type TrustEvent struct {
-	At        time.Time
-	Name      string
-	Dir       string
-	Confirmed bool
-	Recovered time.Time
-	PID       int // pid cl; 0 — строка без него (до 28.10 11:30 CET)
+	At            time.Time
+	Name          string
+	Dir           string
+	Confirmed     bool
+	Recovered     time.Time
+	PID           int // pid cl; 0 — строка без него (до 28.10 11:30 CET)
+	AccountDialog bool
 }
 
 // reUp — строка решения cl о живой сессии с прочитанными версиями («lead pid=2077626 2.1.312→2.1.312 act: …»): cl
@@ -247,6 +253,7 @@ func (s *TrustState) addLine(text string) {
 	}
 	// Имена из строки считаются один раз, а не на каждое ждущее окно, и только когда окна ждут.
 	var up, restart string
+	accountRecovered := strings.Contains(body, "сам выбрал «Continue, and don't ask again» в окне учётки")
 	if len(s.pending) > 0 {
 		up = submatchName(reUp, body)
 		restart = submatchName(reRestart, body)
@@ -254,6 +261,10 @@ func (s *TrustState) addLine(text string) {
 	remaining := s.pending[:0]
 	for _, index := range s.pending {
 		ev := s.events[index]
+		if ev.AccountDialog && accountRecovered {
+			s.events[index].Recovered = when
+			continue
+		}
 		if up != "" && up == ev.Name {
 			s.events[index].Recovered = when
 			continue
@@ -300,6 +311,9 @@ func (s *TrustState) Reset() { *s = TrustState{} }
 func parseTrustWindow(text string) (TrustEvent, bool, error) {
 	var ev TrustEvent
 	name, body, found := strings.Cut(text, ": ")
+	if found && strings.HasPrefix(body, "застой в окне учётки:") {
+		return TrustEvent{Name: name, Dir: "account dialog", AccountDialog: true}, true, nil
+	}
 	rest, left := strings.CutPrefix(body, trustLeft)
 	done, confirmed := strings.CutPrefix(body, trustDone)
 	if !found || !left && !confirmed {
@@ -329,6 +343,9 @@ func parseTrustWindow(text string) (TrustEvent, bool, error) {
 // окно неподнятым.
 func trustRecovered(after []trustLine, ev TrustEvent) time.Time {
 	for _, line := range after {
+		if ev.AccountDialog && strings.Contains(line.text, "сам выбрал «Continue, and don't ask again» в окне учётки") {
+			return line.at
+		}
 		if line.trust == ev.Name && line.trustDir == ev.Dir {
 			break
 		}

@@ -51,6 +51,9 @@ func TestAccountDialogRecognitionAndSelection(t *testing.T) {
 	c := &console{master: writer, note: func(s string) { notes = append(notes, s) }}
 	w := newTrustWatch("", nil, func(trustWindow) {})
 	defer w.close()
+	if _, err := w.Write([]byte(accountDialogScreen)); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan struct{})
 	go func() { c.confirmAccountDialog(w); close(done) }()
 

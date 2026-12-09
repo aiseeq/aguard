@@ -61,30 +61,32 @@ type trustWatchCallbacks struct {
 
 // trustWatch распознаёт диалоги в начальном выводе и подтверждает их через последовательную очередь.
 type trustWatch struct {
-	selectMu       sync.Mutex
-	selectBuf      []byte
-	recentBuf      []byte
-	selecting      bool
-	checkingEnter  bool
-	selectedDir    []byte
-	selectionEvent chan trustSelectionEvent // отдельное ожидание для каждого нажатия
-	selectedNeedle []byte
-	buf            []byte
-	accountBuf     []byte
-	accountActive  bool
-	scanDone       bool
-	homeDir        string
-	addDirs        map[string]bool
-	seen           map[string]bool
-	windows        chan trustWindow
-	stop           chan struct{}
-	workerDone     chan struct{}
-	stopOnce       sync.Once
-	onWindow       func(trustWindow)
-	pathError      trustPathError
-	scanLimit      func(int)
-	processed      func()
-	blockAddDir    bool
+	selectMu         sync.Mutex
+	selectBuf        []byte
+	recentBuf        []byte
+	selecting        bool
+	checkingEnter    bool
+	selectedDir      []byte
+	selectionEvent   chan trustSelectionEvent // отдельное ожидание для каждого нажатия
+	selectedNeedle   []byte
+	buf              []byte
+	accountBuf       []byte
+	accountActive    bool
+	accountBlocked   bool
+	accountSelecting bool
+	scanDone         bool
+	homeDir          string
+	addDirs          map[string]bool
+	seen             map[string]bool
+	windows          chan trustWindow
+	stop             chan struct{}
+	workerDone       chan struct{}
+	stopOnce         sync.Once
+	onWindow         func(trustWindow)
+	pathError        trustPathError
+	scanLimit        func(int)
+	processed        func()
+	blockAddDir      bool
 }
 
 type trustSelectionEvent uint8
@@ -203,16 +205,7 @@ func (w *trustWatch) Write(p []byte) (int, error) {
 			w.selectBuf = append(w.selectBuf[:0], w.selectBuf[len(w.selectBuf)-trustScanMax:]...)
 		}
 	}
-	if !w.accountActive {
-		w.accountBuf = append(w.accountBuf, p...)
-		if len(w.accountBuf) > trustScanMax {
-			w.accountBuf = append(w.accountBuf[:0], w.accountBuf[len(w.accountBuf)-trustScanMax:]...)
-		}
-		if accountDialogScreenText(w.accountBuf) {
-			w.accountActive = true
-			w.windows <- trustWindow{key: "account-dialog", account: true}
-		}
-	}
+	w.observeAccountDialogLocked(p)
 	w.selectMu.Unlock()
 
 	if w.scanDone {
@@ -236,6 +229,50 @@ func (w *trustWatch) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// observeAccountDialogLocked scans only the incoming chunk and the small title overlap, or one candidate frame.
+// Caller holds selectMu.
+func (w *trustWatch) observeAccountDialogLocked(p []byte) {
+	if bytes.Contains(p, []byte("\x1b[2J")) || bytes.Contains(p, []byte("Claude Code v")) {
+		if w.accountBlocked {
+			w.accountBlocked, w.accountActive = false, false
+			w.accountBuf = nil
+			delete(w.seen, "account-dialog\x00")
+		}
+	}
+	if !w.accountActive && !w.accountBlocked {
+		const accountTail = 4096
+		if len(w.accountBuf) > accountTail {
+			w.accountBuf = append(w.accountBuf[:0], w.accountBuf[len(w.accountBuf)-accountTail:]...)
+		}
+		if bytes.Contains(p, []byte("This session belongs to another account")) || bytes.Contains(w.accountBuf, []byte("This session belongs to another account")) {
+			combined := append(append([]byte(nil), w.accountBuf...), p...)
+			if bytes.Contains(p, []byte("This session belongs to another account")) {
+				combined = append([]byte(nil), p...)
+			}
+			if title := bytes.Index(combined, []byte("This session belongs to another account")); title >= 0 {
+				if line := bytes.LastIndexByte(combined[:title], '\n'); line >= 0 {
+					combined = combined[line+1:]
+				}
+			}
+			w.accountBuf = combined
+			if len(w.accountBuf) > accountTail {
+				w.accountBuf = append(w.accountBuf[:0], w.accountBuf[len(w.accountBuf)-accountTail:]...)
+			}
+			if _, ok := parseAccountDialog(w.accountBuf); ok {
+				w.accountActive = true
+				w.queueWindows([]trustWindow{{key: "account-dialog", account: true}})
+			}
+		} else {
+			// Keep only enough overlap to recognize a title split across writes.
+			keep := len("This session belongs to another account")
+			if len(w.accountBuf) > keep {
+				w.accountBuf = append(w.accountBuf[:0], w.accountBuf[len(w.accountBuf)-keep:]...)
+			}
+			w.accountBuf = append(w.accountBuf, p...)
+		}
+	}
+}
+
 // classifySelection — что значит вывод, накопленный с последнего нажатия: проверка Enter (окно ушло, снова «❯ No»,
 // подсказка), ожидание фокуса или выбор «Yes» после Down. 0 — ещё ничего. Звать под selectMu.
 func (w *trustWatch) classifySelection() trustSelectionEvent {
@@ -246,7 +283,8 @@ func (w *trustWatch) classifySelection() trustSelectionEvent {
 	case w.selectedNeedle == nil && trustNoFocusForDir(compact, w.selectedDir):
 		return trustSelectionFocus
 	case readerEcho.Match(w.selectBuf) || (len(w.selectedNeedle) > 0 && bytes.Contains(compact, w.selectedNeedle)) ||
-		bytes.Contains(w.selectBuf, []byte("\x1b[1B❯")):
+		bytes.Contains(w.selectBuf, []byte("\x1b[1B❯")) ||
+		w.accountSelecting && bytes.Contains(w.selectBuf, []byte("\x1b[1B")) && bytes.Contains(compact, []byte("❯")):
 		return trustSelectionRedrawn
 	case trustRetryPrompt(compact):
 		return trustSelectionPrompt
@@ -322,6 +360,15 @@ func (w *trustWatch) queueWindows(windows []trustWindow) {
 		case <-w.stop:
 		}
 	}
+}
+
+func (w *trustWatch) finishAccountDialog() {
+	w.selectMu.Lock()
+	w.accountActive = false
+	w.accountBlocked = true
+	w.accountSelecting = false
+	w.accountBuf = nil
+	w.selectMu.Unlock()
 }
 
 // trustRetryPrompt matches the distinctive retry instruction. Claude may redraw it

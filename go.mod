@@ -12,7 +12,7 @@ require (
 	github.com/creack/pty v1.1.24
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/rickar/cal/v2 v2.1.36
-	golang.org/x/term v0.48.0
+	golang.org/x/term v0.49.0
 )
 
 require mvdan.cc/sh/v3 v3.15.0 // indirect

@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -181,70 +182,86 @@ func (c *console) handleTrustWindow(win trustWindow, w *trustWatch) {
 	c.confirmTrust(win, w)
 }
 
-// accountDialogScreenText requires the title, both choices, and confirmation prompt, so a quoted error alone cannot
-// trigger input. The exit choice is also checked before moving the selection.
-func accountDialogScreenText(raw []byte) bool {
-	text := compactText(escSeq.ReplaceAll(raw, nil))
-	return bytes.Contains(text, compactText([]byte("This session belongs to another account"))) &&
-		bytes.Contains(text, compactText([]byte("❯Exit Claude Code"))) &&
-		bytes.Contains(text, compactText([]byte("Continue, and don't ask again"))) &&
-		bytes.Contains(text, compactText([]byte("Enter to confirm")))
-}
-
-// confirmAccountDialog starts from the checked Exit selection, steps down twice, and sends Enter only after the
-// redraw explicitly places the cursor on Continue, and don't ask again.
-func (c *console) confirmAccountDialog(w *trustWatch) {
-	dir := "account dialog"
-	deadline := time.NewTimer(trustSelectWait)
-	defer deadline.Stop()
-	selectedContinue := false
-	for step := range 2 {
-		if step > 0 {
-			time.Sleep(trustSettle)
-		}
-		var needle []byte
-		if step == 1 {
-			needle = compactText([]byte("❯Continue, and don't ask again"))
-		}
-		event := c.armTrustSelection(w, needle, false, false, nil)
-		if err := c.write(keyDown); err != nil {
-			w.stopSelecting(event)
-			c.say(cllog.TrustWriteFailed(dir, err))
-			return
-		}
-		select {
-		case result := <-event:
-			if step == 1 {
-				w.selectMu.Lock()
-				selectedContinue = bytes.Contains(compactText(escSeq.ReplaceAll(w.selectBuf, nil)), compactText([]byte("❯Continue, and don't ask again")))
-				w.selectMu.Unlock()
-			}
-			w.stopSelecting(event)
-			if result != trustSelectionRedrawn {
-				c.say(cllog.AccountDialogNotSelected(trustSelectWait))
-				return
-			}
-			if step == 1 && !selectedContinue {
-				c.say(cllog.AccountDialogNotSelected(trustSelectWait))
-				return
-			}
-		case <-deadline.C:
-			w.stopSelecting(event)
-			c.say(cllog.AccountDialogNotSelected(trustSelectWait))
-			return
-		case <-w.stop:
-			w.stopSelecting(event)
-			return
+// parseAccountDialog extracts the ordered choices from one fresh screen frame. The title must start its own line;
+// prose quoting the dialog inside a REPL turn is not a screen frame.
+func parseAccountDialog(raw []byte) ([]string, bool) {
+	text := escSeq.ReplaceAll(raw, nil)
+	lines := bytes.Split(text, []byte{'\n'})
+	title := -1
+	for i, line := range lines {
+		line = bytes.TrimSuffix(line, []byte{'\r'})
+		if bytes.Equal(line, []byte("This session belongs to another account")) {
+			title = i
+			break
 		}
 	}
-	if !selectedContinue {
-		c.say(cllog.AccountDialogNotSelected(trustSelectWait))
+	if title < 0 {
+		return nil, false
+	}
+	var items []string
+	selected := -1
+	continueIndex := -1
+	for _, rawLine := range lines[title+1:] {
+		line := strings.TrimSpace(string(rawLine))
+		if strings.HasPrefix(line, "❯") {
+			selected = len(items)
+			line = strings.TrimSpace(strings.TrimPrefix(line, "❯"))
+		}
+		if line == "Enter to confirm · Esc to exit" || strings.HasPrefix(line, "Enter to confirm") {
+			break
+		}
+		if line == "" {
+			continue
+		}
+		if line == "Exit Claude Code" || line == "Change login" || strings.HasPrefix(line, "Copy to ") && strings.Contains(line, " and continue") ||
+			strings.HasPrefix(line, "Continue, and don't ask again") || strings.HasPrefix(line, "Continue this session as ") {
+			items = append(items, line)
+			if strings.HasPrefix(line, "Continue, and don't ask again") || strings.HasPrefix(line, "Continue this session as ") {
+				continueIndex = len(items) - 1
+			}
+			continue
+		}
+		// Dialog metadata (Started as / Logged in as) is allowed before the options; unrelated lines after them end the frame.
+		if len(items) > 0 {
+			break
+		}
+	}
+	return items, selected == 0 && continueIndex == len(items)-1 && continueIndex > 0
+}
+
+func accountDialogScreenText(raw []byte) bool {
+	_, ok := parseAccountDialog(raw)
+	return ok
+}
+
+// confirmAccountDialog walks the visible options and confirms only the persistent Continue choice.
+func (c *console) confirmAccountDialog(w *trustWatch) {
+	deadline := time.NewTimer(trustSelectWait)
+	defer deadline.Stop()
+	w.selectMu.Lock()
+	items, frameOK := parseAccountDialog(w.accountBuf)
+	w.selectMu.Unlock()
+	if !frameOK {
+		c.failAccountDialog(w, trustSelectWait)
+		return
+	}
+	w.selectMu.Lock()
+	w.accountSelecting = true
+	w.selectMu.Unlock()
+	selected, err := c.walkAccountDialogChoices(w, items, deadline)
+	if err != nil {
+		c.say(cllog.AccountDialogWriteFailed(err))
+		w.finishAccountDialog()
+		return
+	}
+	if !selected {
 		return
 	}
 	entered := c.armTrustSelection(w, nil, false, true, nil)
 	if err := c.write("\r"); err != nil {
 		w.stopSelecting(entered)
-		c.say(cllog.TrustWriteFailed(dir, err))
+		c.say(cllog.AccountDialogWriteFailed(err))
+		w.finishAccountDialog()
 		return
 	}
 	timer := time.NewTimer(trustEnterWait)
@@ -253,21 +270,83 @@ func (c *console) confirmAccountDialog(w *trustWatch) {
 	case result := <-entered:
 		w.stopSelecting(entered)
 		if result != trustSelectionGone {
-			c.say(cllog.AccountDialogNotSelected(trustEnterWait))
+			c.failAccountDialog(w, trustEnterWait)
 			return
 		}
 	case <-timer.C:
 		w.stopSelecting(entered)
-		c.say(cllog.AccountDialogNotSelected(trustEnterWait))
+		c.failAccountDialog(w, trustEnterWait)
 		return
 	case <-w.stop:
 		w.stopSelecting(entered)
+		w.finishAccountDialog()
 		return
 	}
-	w.selectMu.Lock()
-	w.accountActive, w.accountBuf = false, nil
-	w.selectMu.Unlock()
+	w.finishAccountDialog()
 	c.say(cllog.AccountDialogContinued())
+}
+
+func (c *console) failAccountDialog(w *trustWatch, wait time.Duration) {
+	c.say(cllog.AccountDialogNotSelected(wait))
+	w.finishAccountDialog()
+}
+
+func (c *console) walkAccountDialogChoices(w *trustWatch, items []string, deadline *time.Timer) (bool, error) {
+	const maxAccountDialogSteps = 8
+	selectionSucceeded := false
+selection:
+	for index := 1; index < len(items) && index <= maxAccountDialogSteps; index++ {
+		if index > 1 {
+			time.Sleep(trustSettle)
+		}
+		event := c.armTrustSelection(w, nil, false, false, nil)
+		if err := c.write(keyDown); err != nil {
+			w.stopSelecting(event)
+			return false, err
+		}
+		select {
+		case result := <-event:
+			w.selectMu.Lock()
+			redraw := append([]byte(nil), w.selectBuf...)
+			w.selectMu.Unlock()
+			w.stopSelecting(event)
+			if result != trustSelectionRedrawn {
+				c.failAccountDialog(w, trustSelectWait)
+				return false, nil
+			}
+			lineSelected := bytes.Contains(compactText(escSeq.ReplaceAll(redraw, nil)), compactText([]byte("❯"+items[index])))
+			compactRedraw := compactText(escSeq.ReplaceAll(redraw, nil))
+			anyChoiceRedrawn := false
+			for _, item := range items {
+				if bytes.Contains(compactRedraw, compactText([]byte(item))) {
+					anyChoiceRedrawn = true
+					break
+				}
+			}
+			cursorMovedOnly := bytes.Contains(redraw, []byte("\x1b[1B")) && !anyChoiceRedrawn
+			if !lineSelected && !cursorMovedOnly {
+				c.failAccountDialog(w, trustSelectWait)
+				return false, nil
+			}
+			selectionSucceeded = index == len(items)-1 && (lineSelected || cursorMovedOnly)
+			if selectionSucceeded {
+				break selection
+			}
+		case <-deadline.C:
+			w.stopSelecting(event)
+			c.failAccountDialog(w, trustSelectWait)
+			return false, nil
+		case <-w.stop:
+			w.stopSelecting(event)
+			w.finishAccountDialog()
+			return false, nil
+		}
+	}
+	if !selectionSucceeded {
+		c.failAccountDialog(w, trustSelectWait)
+		return false, nil
+	}
+	return true, nil
 }
 
 // attach — терминал cl в сыром режиме, ввод человека — в master, вывод claude из него — в терминал cl: для только что
