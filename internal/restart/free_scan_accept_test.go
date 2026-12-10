@@ -50,7 +50,7 @@ func TestPendingWaitsFromTranscript(t *testing.T) {
 	if err := h.Close(); err != nil {
 		t.Fatal(err)
 	}
-	f, err := cache.read(file, stat(), since, since)
+	f, err := cache.readMode(file, stat(), since, since, true)
 	if err != nil {
 		t.Fatal(err)
 	}

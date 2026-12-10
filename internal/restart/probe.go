@@ -42,6 +42,7 @@ type facts struct {
 	TTYQuiet time.Duration
 	// TurnQuiet — сколько времени не менялся транскрипт: последняя запись хода.
 	TurnQuiet time.Duration
+	TurnAt    time.Time
 	// Children — потомки процесса claude: фоновые команды Bash и их дети, хуки, MCP-серверы.
 	Children   []string
 	Transcript transcriptFacts
@@ -142,6 +143,10 @@ func probe(p paths, cache *scanCache, pid int, now time.Time, stale bool) facts 
 }
 
 func probeWithChildren(p paths, cache *scanCache, pid int, now time.Time, stale bool, children *descendantsCache) facts {
+	return probeWithChildrenMode(p, cache, pid, now, stale, children, false)
+}
+
+func probeWithChildrenMode(p paths, cache *scanCache, pid int, now time.Time, stale bool, children *descendantsCache, workerWaitFree bool) facts {
 	var f facts
 	fail := func(err error) {
 		f.Errors = append(f.Errors, err.Error())
@@ -169,12 +174,12 @@ func probeWithChildren(p paths, cache *scanCache, pid int, now time.Time, stale 
 	if !old && !stale {
 		return f
 	}
-	state(p, cache, pid, now, &f, children)
+	state(p, cache, pid, now, &f, children, workerWaitFree)
 	return f
 }
 
 // state — всё о сессии, кроме версий: ход, ввод, дети, транскрипт, экран. f.Info уже прочитан.
-func state(p paths, cache *scanCache, pid int, now time.Time, f *facts, children *descendantsCache) {
+func state(p paths, cache *scanCache, pid int, now time.Time, f *facts, children *descendantsCache, workerWaitFree bool) {
 	fail := func(err error) {
 		f.Errors = append(f.Errors, err.Error())
 	}
@@ -193,7 +198,8 @@ func state(p paths, cache *scanCache, pid int, now time.Time, f *facts, children
 	}
 	latest = later(latest, info.ModTime())
 	f.TurnQuiet = now.Sub(info.ModTime())
-	if f.Transcript, err = cache.read(transcript, info, time.UnixMilli(s.StartedAt), now); err != nil {
+	f.TurnAt = info.ModTime()
+	if f.Transcript, err = cache.readMode(transcript, info, time.UnixMilli(s.StartedAt), now, workerWaitFree); err != nil {
 		fail(err)
 	}
 	f.Quiet = now.Sub(latest)
@@ -202,6 +208,9 @@ func state(p paths, cache *scanCache, pid int, now time.Time, f *facts, children
 	}
 	if f.Children, err = children.get(p.proc, pid, p.scanChildren); err != nil {
 		fail(err)
+	}
+	if workerWaitFree {
+		f.Children = withoutWorkerWait(p.proc, f.Children)
 	}
 	if p.screenLines != nil {
 		if lines, screenErr := p.screenLines(pid); screenErr == nil {
@@ -348,6 +357,10 @@ func descendants(proc string, pid int) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return items, nil
+}
+
+func withoutWorkerWait(proc string, items []string) []string {
 	out := items[:0]
 	for _, item := range items {
 		pidText, _, _ := strings.Cut(item, " ")
@@ -357,7 +370,7 @@ func descendants(proc string, pid int) ([]string, error) {
 		}
 		out = append(out, item)
 	}
-	return out, nil
+	return out
 }
 
 // workerWaitProcess accepts only a process whose executable/sole shell command is exactly `worker wait <id>`.
@@ -367,9 +380,13 @@ func workerWaitProcess(proc string, pid int) bool {
 		return false
 	}
 	argv := strings.Split(strings.TrimRight(string(b), "\x00"), "\x00")
-	for i := 0; i+1 < len(argv); i++ {
-		if argv[i] == "-c" && workerWaitCommand(argv[i+1]) {
-			return true
+	// bash executes the first script following -c; later -c arguments are positional parameters.
+	for i := 1; i+1 < len(argv); i++ {
+		if argv[i] == "-c" {
+			return workerWaitCommand(argv[i+1])
+		}
+		if argv[i] == "--" {
+			break
 		}
 	}
 	return len(argv) == 3 && filepath.Base(argv[0]) == "worker" && argv[1] == "wait" && argv[2] != ""

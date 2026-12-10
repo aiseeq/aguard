@@ -71,12 +71,14 @@ func (v Verdict) Key() string {
 
 // ttyGranularity — шаг, с которым ядро обновляет atime и mtime терминала (tty_update_time).
 const ttyGranularity = 8 * time.Second
+const drainInputQuiet = 2 * time.Minute
 
 // allowance — что сессии позволено и что cl сказал о ней, кроме общих правил: порог простоя, аргументы запуска.
 type allowance struct {
 	idle time.Duration
 	// drain — письмо уже просило закончить текущий ход; снимает только ожидание простоя.
-	drain bool
+	drain      bool
+	drainAfter time.Time
 	// argsProblem — почему перезапуск потерял бы аргументы запуска; пусто — аргументы восстановимы.
 	argsProblem string
 	// typed — cl может набирать команды в живой сессии под pty.
@@ -129,8 +131,11 @@ func decide(f facts, p allowance) Verdict {
 	if !p.drain && f.Quiet < p.idle {
 		against("quiet", "тихо %s из %s", minutes(f.Quiet), minutes(p.idle))
 	}
-	if !p.drain && f.TTYQuiet < p.idle {
+	if (!p.drain && f.TTYQuiet < p.idle) || (p.drain && f.TTYQuiet < drainInputQuiet) {
 		against("tty", "ввод в терминал %s назад", minutes(f.TTYQuiet))
+	}
+	if p.drain && !p.drainAfter.IsZero() && !f.TurnAt.After(p.drainAfter) {
+		against("drain_turn", "после письма ещё не закончился ход")
 	}
 	inputChecks(f, against)
 	workChecks(f, restart, against)

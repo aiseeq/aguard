@@ -70,7 +70,9 @@ func (a *app) restartServe(ctx context.Context, j *restart.Judge) {
 		if req.PauseNotice && ans.Error == "" && !ans.Fresh {
 			if alive, err := a.reg.Alive(); err != nil {
 				ans.Error = "реестр для письма-паузы: " + err.Error()
-			} else if err := a.sendAlive(alive, req.Name, false, guide.Kind("queue.wake"), "Поставь работу на паузу: доведи начатое, новых фоновых задач, кроме `worker wait`, не запускай, закончи ход — будет перезапуск."); err != nil {
+			} else if cfg, err := a.config(); err != nil {
+				ans.Error = "конфиг для письма-паузы: " + err.Error()
+			} else if err := a.sendAlive(alive, req.Name, cfg.SendAuth, guide.Kind("queue.wake"), "Поставь работу на паузу: доведи начатое, новых фоновых задач, кроме `worker wait`, не запускай, закончи ход — будет перезапуск."); err != nil {
 				ans.Error = "письмо-пауза: " + err.Error()
 			} else {
 				ans.PauseDelivered = true

@@ -88,12 +88,18 @@ func TestScanTranscriptTasks(t *testing.T) {
 func TestWorkerWaitIsExactAndDoesNotHoldPending(t *testing.T) {
 	since := mustTime(t, tsNew)
 	for _, tc := range []struct {
-		cmd  string
-		want int
+		cmd       string
+		pauseWant int
 	}{{"worker wait abc123", 0}, {"worker wait abc123 && sleep 1", 1}, {"echo worker wait abc123", 1}, {"sleep 10", 1}} {
-		f := scanLines(t, since, since.Add(time.Minute), use(tsNew, "w", "Bash", `{"command":`+strconv.Quote(tc.cmd)+`}`))
-		if len(f.Pending) != tc.want {
-			t.Errorf("command %q: Pending %v, want count %d", tc.cmd, f.Pending, tc.want)
+		s, err := scanTranscript(strings.NewReader(use(tsNew, "w", "Bash", `{"command":`+strconv.Quote(tc.cmd)+`}`)+"\n"), since)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := len(s.facts(since.Add(time.Minute)).Pending); got != 1 {
+			t.Errorf("pause_mode=off command %q pending=%d, want 1", tc.cmd, got)
+		}
+		if got := len(s.factsMode(since.Add(time.Minute), true).Pending); got != tc.pauseWant {
+			t.Errorf("pause mode command %q pending=%d, want %d", tc.cmd, got, tc.pauseWant)
 		}
 	}
 }
@@ -101,14 +107,51 @@ func TestWorkerWaitIsExactAndDoesNotHoldPending(t *testing.T) {
 func TestWorkerWaitBackgroundTaskDoesNotHoldButSleepDoes(t *testing.T) {
 	since := mustTime(t, tsNew)
 	for _, tc := range []struct {
-		cmd  string
-		want int
+		cmd       string
+		pauseWant int
 	}{{"worker wait abc123", 0}, {"sleep 10", 1}} {
-		f := scanLines(t, since, since.Add(time.Minute),
+		s, err := scanTranscript(strings.NewReader(strings.Join([]string{
 			use(tsNew, "bg", "Bash", `{"command":`+strconv.Quote(tc.cmd)+`,"run_in_background":true}`),
-			result(tsNew, "bg", "Command running in background with ID: job", `{"backgroundTaskId":"job"}`))
-		if len(f.Tasks) != tc.want {
-			t.Errorf("background %q: Tasks %v, want count %d", tc.cmd, f.Tasks, tc.want)
+			result(tsNew, "bg", "Command running in background with ID: job", `{"backgroundTaskId":"job"}`),
+		}, "\n")+"\n"), since)
+		if err != nil {
+			t.Fatal(err)
+		}
+		baseline := s.facts(since.Add(time.Minute))
+		if len(baseline.Tasks) != 1 {
+			t.Errorf("pause_mode=off background %q: Tasks %v, want blocker", tc.cmd, baseline.Tasks)
+		}
+		f := s.factsMode(since.Add(time.Minute), true)
+		if len(f.Tasks) != tc.pauseWant {
+			t.Errorf("pause mode background %q: Tasks %v, want count %d", tc.cmd, f.Tasks, tc.pauseWant)
+		}
+	}
+}
+
+func TestWorkerWaitShellForms(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		want    bool
+	}{
+		{"worker wait ID", true},
+		{"worker wait ID --verbose", true},
+		{"worker wait --timeout 9m", false},
+		{"worker wait ID > /tmp/wait.log", true},
+		{"worker wait ID >> /dev/null", true},
+		{"worker wait ID 2>&1", true},
+		{"worker wait ID; date", true},
+		{"worker wait ID && echo done", true},
+		{"worker wait ID && date; echo done", true},
+		{"sleep 1; worker wait ID", false},
+		{"worker wait ID && sleep 1", false},
+		{"timeout 20 worker wait ID", false},
+		{"worker wait ID | cat", false},
+		{"worker wait $(echo ID)", false},
+		{"worker wait `echo ID`", false},
+		{"worker wait ID 2> /tmp/err", false},
+	} {
+		if got := workerWaitCommand(tc.command); got != tc.want {
+			t.Errorf("workerWaitCommand(%q)=%v want %v", tc.command, got, tc.want)
 		}
 	}
 }

@@ -24,6 +24,7 @@ var scanStateRoots = []string{"newScan", "scanFromState", "transcriptScan"}
 // scanRecomputed — функции, чей результат снимок не хранит: scanFromState зовёт их заново при загрузке,
 // поэтому их внешние зависимости (akit) сторожу не нужны.
 var scanRecomputed = map[string]bool{"commandWaits": true}
+var scanDerived = map[string]bool{"workerWaitCommand": true}
 
 // TestScanCacheLogicFingerprint — сторож версии кеша разбора: хеш файлов пакета, от которых зависит состояние
 // transcriptScan, сверяется со scanCacheLogicSHA256. Файлы выводятся из кода: объявления пакета, достижимые
@@ -87,7 +88,7 @@ func scanCacheLogicFiles(t *testing.T) []string {
 	for len(queue) > 0 {
 		d := queue[0]
 		queue = queue[1:]
-		if scanRecomputed[d.name] {
+		if scanRecomputed[d.name] || scanDerived[d.name] {
 			continue
 		}
 		ast.Inspect(d.node, func(n ast.Node) bool {

@@ -27,6 +27,16 @@ const (
 	modeOff = "off"
 )
 
+var restartModes = []string{modeOff, modeLog, modeAct}
+
+func validRestartMode(mode string, allowOff bool) bool {
+	allowed := restartModes[1:]
+	if allowOff {
+		allowed = restartModes
+	}
+	return slices.Contains(allowed, mode)
+}
+
 // Когда роль говорит строку при обычном старте (при перезапуске cl она говорит всегда).
 const (
 	startAlways = "always"      // всегда
@@ -139,17 +149,15 @@ func loadConfig(file, home string) (config, error) {
 	} else if !enabled {
 		cfg.Memory = ceiling.ClMemory{}
 	}
-	if cfg.Restart.Mode != modeLog && cfg.Restart.Mode != modeAct {
-		return defaultConfig(home), fmt.Errorf("конфиг cl %s: restart.mode %q, нужно %q или %q", file, cfg.Restart.Mode, modeLog, modeAct)
+	if !validRestartMode(cfg.Restart.Mode, false) {
+		allowed := fmt.Sprintf("%q или %q", restartModes[1], restartModes[2])
+		return defaultConfig(home), fmt.Errorf("конфиг cl %s: restart.mode %q, нужно %s", file, cfg.Restart.Mode, allowed)
 	}
 	for key, m := range map[string]string{"compact_mode": cfg.Restart.CompactMode, "reset_mode": cfg.Restart.ResetMode,
-		"type_mode": cfg.Restart.TypeMode} {
-		if m != modeOff && m != modeLog && m != modeAct {
+		"type_mode": cfg.Restart.TypeMode, "pause_mode": cfg.Restart.PauseMode} {
+		if !validRestartMode(m, true) {
 			return defaultConfig(home), fmt.Errorf("конфиг cl %s: restart.%s %q, нужно %q, %q или %q", file, key, m, modeOff, modeLog, modeAct)
 		}
-	}
-	if cfg.Restart.PauseMode != modeOff && cfg.Restart.PauseMode != modeLog && cfg.Restart.PauseMode != modeAct {
-		return defaultConfig(home), fmt.Errorf("конфиг cl %s: restart.pause_mode %q, нужно %q, %q или %q", file, cfg.Restart.PauseMode, modeOff, modeLog, modeAct)
 	}
 	cfg.Restart.Journal = names.Expand(cfg.Restart.Journal, home)
 	cfg.Restart.ResumeDir = names.Expand(cfg.Restart.ResumeDir, home)

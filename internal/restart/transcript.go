@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/akit/transcript/waits"
+	"mvdan.cc/sh/v3/syntax"
 )
 
 // transcriptFacts — незакрытая работа процесса по его транскрипту (~/.claude/projects/<проект>/<сессия>.jsonl),
@@ -641,10 +642,14 @@ func (s *transcriptScan) cronCarry(rec object) error {
 }
 
 func (s *transcriptScan) facts(now time.Time) transcriptFacts {
+	return s.factsMode(now, false)
+}
+
+func (s *transcriptScan) factsMode(now time.Time, workerWaitFree bool) transcriptFacts {
 	var f transcriptFacts
 	for id, name := range s.pending {
 		// worker wait — только ожидание результата юнита бойца; его работа переживает рестарт Claude.
-		if s.uses[id].name == "Bash" && workerWaitCommand(s.uses[id].input.str("command")) {
+		if workerWaitFree && s.uses[id].name == "Bash" && workerWaitCommand(s.uses[id].input.str("command")) {
 			continue
 		}
 		f.Pending = append(f.Pending, name+" "+id)
@@ -659,7 +664,7 @@ func (s *transcriptScan) facts(now time.Time) transcriptFacts {
 		if s.ended(id, now) {
 			continue
 		}
-		if workerWaitCommand(s.taskCommands[id]) {
+		if workerWaitFree && workerWaitCommand(s.taskCommands[id]) {
 			continue
 		}
 		f.Tasks = append(f.Tasks, label+" "+id)
@@ -689,8 +694,84 @@ func (s *transcriptScan) facts(now time.Time) transcriptFacts {
 // workerWaitCommand допускает только одиночную команду worker wait <id>; пайпы, цепочки и упоминания в тексте
 // не считаются ожиданием бойца.
 func workerWaitCommand(command string) bool {
-	fields := strings.Fields(command)
-	return len(fields) == 3 && fields[0] == "worker" && fields[1] == "wait" && fields[2] != ""
+	file, err := syntax.NewParser().Parse(strings.NewReader(command), "worker-command")
+	if err != nil || file == nil || len(file.Stmts) == 0 {
+		return false
+	}
+	var calls []*syntax.CallExpr
+	for _, s := range file.Stmts {
+		if !appendWorkerWaitChain(s, &calls) {
+			return false
+		}
+	}
+	if len(calls) == 0 {
+		return false
+	}
+	for i, call := range calls {
+		args, ok := literalWorkerWaitArgs(call)
+		if !ok {
+			return false
+		}
+		if i == 0 {
+			if !isWorkerWaitArgs(args) {
+				return false
+			}
+			continue
+		}
+		if !isWorkerWaitTail(args) {
+			return false
+		}
+	}
+	return true
+}
+
+func appendWorkerWaitChain(s *syntax.Stmt, calls *[]*syntax.CallExpr) bool {
+	if s == nil || s.Background || s.Negated || !workerWaitRedirects(s.Redirs) {
+		return false
+	}
+	if binary, ok := s.Cmd.(*syntax.BinaryCmd); ok {
+		return binary.Op == syntax.AndStmt && appendWorkerWaitChain(binary.X, calls) && appendWorkerWaitChain(binary.Y, calls)
+	}
+	call, ok := s.Cmd.(*syntax.CallExpr)
+	if !ok {
+		return false
+	}
+	*calls = append(*calls, call)
+	return true
+}
+
+func workerWaitRedirects(redirs []*syntax.Redirect) bool {
+	for _, redir := range redirs {
+		fd := "1"
+		if redir.N != nil {
+			fd = redir.N.Value
+		}
+		stdoutFile := (redir.Op == syntax.RdrOut || redir.Op == syntax.AppOut) && fd == "1"
+		stderrToStdout := redir.Op == syntax.DplOut && fd == "2" && redir.Word != nil && redir.Word.Lit() == "1"
+		if (!stdoutFile && !stderrToStdout) || redir.Word == nil || redir.Word.Lit() == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func literalWorkerWaitArgs(call *syntax.CallExpr) ([]string, bool) {
+	args := make([]string, len(call.Args))
+	for i, arg := range call.Args {
+		args[i] = arg.Lit()
+		if args[i] == "" {
+			return nil, false
+		}
+	}
+	return args, true
+}
+
+func isWorkerWaitArgs(args []string) bool {
+	return len(args) >= 3 && args[0] == "worker" && args[1] == "wait" && args[2] != "" && !strings.HasPrefix(args[2], "-")
+}
+
+func isWorkerWaitTail(args []string) bool {
+	return len(args) > 0 && (args[0] == "date" || args[0] == "echo")
 }
 
 // ended — задача без уведомления о конце, но кончилась: монитор после своего срока.
@@ -770,9 +851,13 @@ func (c *scanCache) transcriptFile(p paths, sessionID string) (string, os.FileIn
 // read — незакрытая работа по файлу транскрипта. Транскрипт только дописывается; файл стал короче разобранного
 // или другой — разбор заново.
 func (c *scanCache) read(file string, info os.FileInfo, since, now time.Time) (transcriptFacts, error) {
+	return c.readMode(file, info, since, now, false)
+}
+
+func (c *scanCache) readMode(file string, info os.FileInfo, since, now time.Time, workerWaitFree bool) (transcriptFacts, error) {
 	same := c.scan != nil && c.file == file && c.since.Equal(since)
 	if same && c.size == info.Size() && c.mtime.Equal(info.ModTime()) {
-		return c.scan.facts(now), nil
+		return c.scan.factsMode(now, workerWaitFree), nil
 	}
 	f, err := os.Open(file)
 	if err != nil {
@@ -809,5 +894,5 @@ func (c *scanCache) read(file string, info os.FileInfo, since, now time.Time) (t
 		c.scan = nil
 		return transcriptFacts{}, fmt.Errorf("транскрипт: отпечаток: %w", err)
 	}
-	return c.scan.facts(now), nil
+	return c.scan.factsMode(now, workerWaitFree), nil
 }

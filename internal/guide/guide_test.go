@@ -606,7 +606,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		"io.bench.scope": {"cmd/aguard/io_bench.go:Stop", "cmd/aguard/io_bench.go:Signal", "cmd/aguard/io_bench.go:benchHold", "cmd/aguard/io_bench.go:runBenchHold", "cmd/aguard/io.go:ioCmd"},
 		"night.fallback": {"cmd/aguard/night_fallback.go:clean"}, "io.service": {"cmd/aguard/io_report.go:ioImport"},
 		"io.dump_signal": {"cmd/aguard/io.go:ioSignal", "cmd/aguard/io.go:ioDump"}, "cl.supervise": {"cmd/cl/supervise.go:watch", "cmd/cl/supervise.go:compactSession", "cmd/cl/supervise.go:start"},
-		"cl.signal":  {"cmd/cl/supervise.go:watch", "cmd/cl/supervise.go:signalChild"},
+		"cl.signal":  {"cmd/cl/supervise.go:watch", "cmd/cl/supervise.go:watchTick", "cmd/cl/supervise.go:signalChild"},
 		"cl.console": {"cmd/cl/console.go:start", "cmd/cl/console.go:stopChild"}, "track.check.cleanup": {"internal/track/check.go:stopChild", "internal/track/check.go:Check"},
 		"child.timeout": {
 			"internal/guiwatch/watch.go:journalWindow", "internal/guiwatch/watch.go:kernelJournalWindow", "cmd/aguard/disk.go:diskFacts",
@@ -680,7 +680,8 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		"cmd/aguard/journal_lag.go:readJournalLagWithWarning":     {"cmd/aguard/journal_lag.go:readJournalLagRange"},
 		"cmd/aguard/journal_lag.go:readJournalLag":                {"cmd/aguard/journal_lag.go:readJournalLagWithWarning"},
 		"cmd/aguard/journal_lag.go:ioJournalLag":                  {"cmd/aguard/journal_lag.go:readJournalLagWithWarning"},
-		"cmd/cl/supervise.go:watch":                               {"cmd/cl/supervise.go:signalChild"},
+		"cmd/cl/supervise.go:watch":                               {"cmd/cl/supervise.go:watchTick", "cmd/cl/supervise.go:signalChild"},
+		"cmd/cl/supervise.go:watchTick":                           {"cmd/cl/supervise.go:signalChild"},
 		"cmd/aguard/io_bench.go:runBenchHold":                     {"cmd/aguard/io_bench.go:Signal"},
 		"cmd/aguard/io_bench.go:runBenchTrial":                    {"cmd/aguard/io_bench.go:Stop"},
 		"cmd/aguard/io_bench.go:runIOBench":                       {"cmd/aguard/io_bench.go:runBenchTrial"},
@@ -707,7 +708,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		"cmd/aguard/io_bench.go:Stop":                  "CommandContext",
 		"cmd/aguard/forkguard.go:forkguardExecCommand": "CommandContext",
 
-		"cmd/cl/supervise.go:signalChild": "SignalChild", "cmd/cl/supervise.go:watch": "signalChild",
+		"cmd/cl/supervise.go:signalChild": "SignalChild", "cmd/cl/supervise.go:watch": "signalChild", "cmd/cl/supervise.go:watchTick": "signalChild",
 		"cmd/cl/supervise.go:compactSession": "signalChild", "cmd/cl/console.go:start": "stopChild",
 		"cmd/cl/console.go:stopChild": "StopChild", "internal/track/check.go:Check": "stopChild",
 		"internal/track/check.go:stopChild":                   "StopChild",

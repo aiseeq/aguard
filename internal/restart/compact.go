@@ -206,7 +206,7 @@ func (j *Judge) compactWithChildren(cfg *Config, c *CompactConfig, req Request, 
 		f.Errors = append(f.Errors, err.Error())
 	} else {
 		f.Info = s
-		state(p, &ch.scan, pid, now, &f, children)
+		state(p, &ch.scan, pid, now, &f, children, false)
 	}
 	ch.mu.Unlock()
 	f.cleanField(req.Clean)

@@ -54,6 +54,7 @@ type outcome struct {
 	// restart — сессия вышла по сигналу перезапуска от cl; sessionID, name, version — что поднять снова; at — когда cl
 	// решил (в {why} строки роли после сброса).
 	restart   bool
+	drain     bool
 	sessionID string
 	name      string
 	version   string
@@ -541,62 +542,118 @@ func (l launcher) watch(proc *os.Process, sigs <-chan os.Signal, argsProblem str
 			if out.restart || stopping {
 				continue
 			}
-			var err error
-			if cfg, err = l.readConfig(); err != nil {
-				last.verdict = journalOnce(cfg, last.verdict, "config", fmt.Sprintf("%s pid=%d: %v — не перезапускаю", l.name, pid, err))
-				continue
-			}
-			now := time.Now()
-			upgradeTried = upgradeTried || l.liveUpgrade(cfg, now, pid, n, args)
-			var stale string
-			stale, last.stale = l.staleAsk(cfg, pid, args, prevStale, last.stale)
-			a, askErr := l.ask(pid, argsProblem, stale, l.console != nil && cfg.Restart.TypeMode == modeAct)
-			var pauseDueNow, drain bool
-			var pauseErr error
-			if cfg.Restart.PauseMode != modeOff {
-				pauseDueNow, drain, pauseErr = pauseDue(l.home, l.name, a.Running, a.Installed, now)
-			}
-			if pauseErr != nil {
-				journalOnce(cfg, last.verdict, "pause-state", fmt.Sprintf("%s pid=%d: состояние письма-паузы: %v — не перезапускаю", l.name, pid, pauseErr))
-				continue
-			}
-			plan := planPauseRequest(cfg.Restart.PauseMode, pauseDueNow, drain)
-			if plan.notify || plan.dryLog || plan.drain {
-				a, askErr = l.askPause(pid, argsProblem, stale, l.console != nil && cfg.Restart.TypeMode == modeAct, plan.notify, plan.drain, plan.dryLog)
-			}
-			if cfg.Restart.PauseMode == modeAct && plan.notify {
-				if askErr == nil && pauseDueNow && a.PauseDelivered {
-					if err := markPauseSent(l.home, l.name, a.Installed, now); err != nil {
-						askErr = fmt.Errorf("отметка письма-паузы: %w", err)
-					}
-				}
-			} else if plan.suppressRestart {
-				wouldRestart := askErr == nil && a.Restart
-				detail := "жду условий и конца хода"
-				if wouldRestart {
-					detail = "перезапустил бы после конца хода и безопасных проверок"
-				}
-				line := fmt.Sprintf("%s pid=%d: письмо-паузу отправил бы=%t; %s", l.name, pid, plan.dryLog, detail)
-				journalOnce(cfg, last.verdict, "pause-log", line)
-			}
-			out, last = l.next(cfg, now, pid, a, askErr, last)
-			if plan.suppressRestart {
-				out.restart = false
-			}
-			out.stale = stale // нужен только перезапуску: без него supervise выходит
-			if out.typed != "" {
-				l.typeInto(cfg, now, pid, out)
-				out = outcome{}
-			}
-			if !out.restart {
-				continue
-			}
-			if err := signalChild(proc, syscall.SIGTERM); err != nil {
-				out.restart = false
-				journal(cfg.Restart.Journal, now, fmt.Sprintf("%s pid=%d: %s", out.name, pid, cllog.Cancelled(err)))
-			}
+			state := l.watchTick(cfg, pid, argsProblem, n, args, prevStale, last, upgradeTried, proc)
+			cfg, out, last, upgradeTried = state.cfg, state.out, state.last, state.upgradeTried
 		}
 	}
+}
+
+type watchTickState struct {
+	cfg          config
+	out          outcome
+	last         journalKeys
+	upgradeTried bool
+}
+
+func (l launcher) watchTick(cfg config, pid int, argsProblem string, n int, args []string, prevStale string,
+	last journalKeys, upgradeTried bool, proc *os.Process) watchTickState {
+	state := watchTickState{cfg: cfg, last: last, upgradeTried: upgradeTried}
+	var err error
+	if state.cfg, err = l.readConfig(); err != nil {
+		state.last.verdict = journalOnce(state.cfg, state.last.verdict, "config", fmt.Sprintf("%s pid=%d: %v — не перезапускаю", l.name, pid, err))
+		return state
+	}
+	now := time.Now()
+	state.upgradeTried = state.upgradeTried || l.liveUpgrade(state.cfg, now, pid, n, args)
+	stale, staleKey := l.staleAsk(state.cfg, pid, args, prevStale, state.last.stale)
+	state.last.stale = staleKey
+	a, askErr := l.ask(pid, argsProblem, stale, l.console != nil && state.cfg.Restart.TypeMode == modeAct)
+	var plan pauseRequestPlan
+	var pauseAfter time.Time
+	var due, drain bool
+	if state.cfg.Restart.PauseMode != modeOff {
+		due, drain, pauseAfter, err = pauseDue(l.home, l.name, a.SessionID, a.Running, a.Installed, now)
+	}
+	if err != nil {
+		state.last.pause = journalOnce(state.cfg, state.last.pause, "pause-state: "+err.Error(), fmt.Sprintf("%s pid=%d: состояние письма-паузы: %v — не перезапускаю", l.name, pid, err))
+		return state
+	}
+	plan = planPauseRequest(state.cfg.Restart.PauseMode, state.cfg.Restart.Mode, due, drain)
+	newNotice := false
+	if plan.notify || plan.dryLog || plan.drain {
+		a, askErr, plan, newNotice = l.askWithPause(state.cfg, pid, argsProblem, stale, a, askErr, plan, due, pauseAfter, now)
+	}
+	state.last.pause = l.logPausePlan(state, pid, plan, a, askErr)
+	if newNotice && askErr == nil {
+		a.Restart = false
+		a.Against = append(a.Against, restart.Reason{Code: "pause_sent", Text: "письмо отправлено в этом такте; жду следующего конца хода"})
+	}
+	state.out, state.last = l.next(state.cfg, now, pid, a, askErr, state.last)
+	state.out.drain = state.cfg.Restart.PauseMode == modeAct && plan.drain && a.Restart
+	state.out.stale = stale
+	if state.out.typed != "" {
+		l.typeInto(state.cfg, now, pid, state.out)
+		state.out = outcome{}
+		return state
+	}
+	if !state.out.restart {
+		return state
+	}
+	if state.out.drain && l.console != nil && !pauseInputSafe(l.console.idle(time.Now())) {
+		journal(state.cfg.Restart.Journal, time.Now(), fmt.Sprintf("%s pid=%d: ввод в терминал после письма-паузы — не перезапускаю", l.name, pid))
+		state.out.restart = false
+		return state
+	}
+	if err := signalChild(proc, syscall.SIGTERM); err != nil {
+		state.out.restart = false
+		journal(state.cfg.Restart.Journal, now, fmt.Sprintf("%s pid=%d: %s", state.out.name, pid, cllog.Cancelled(err)))
+	}
+	return state
+}
+
+func (l launcher) logPausePlan(state watchTickState, pid int, plan pauseRequestPlan, answer restart.Answer, askErr error) string {
+	if !plan.dryLog {
+		return ""
+	}
+	detail := "жду условий и конца хода"
+	if askErr == nil && answer.PauseDelivered {
+		detail = "перезапустил бы после конца хода и безопасных проверок"
+	}
+	line := fmt.Sprintf("%s pid=%d: письмо-паузу отправил бы=true; %s", l.name, pid, detail)
+	return journalOnce(state.cfg, state.last.pause, line, line)
+}
+
+func (l launcher) askWithPause(cfg config, pid int, argsProblem, stale string, answer restart.Answer, askErr error,
+	plan pauseRequestPlan, due bool, pauseAfter, now time.Time) (restart.Answer, error, pauseRequestPlan, bool) {
+	newNotice := false
+	if plan.notify && due {
+		claimed, err := claimPauseSent(l.home, answer.SessionID, answer.Installed, now)
+		if err != nil {
+			return answer, fmt.Errorf("отметка письма-паузы: %w", err), plan, false
+		}
+		if !claimed {
+			plan.notify = false
+			_, plan.drain, pauseAfter, err = pauseDue(l.home, l.name, answer.SessionID, answer.Running, answer.Installed, now)
+			if err != nil {
+				return answer, err, plan, false
+			}
+		} else {
+			newNotice = true
+		}
+	}
+	if askErr != nil {
+		return answer, askErr, plan, newNotice
+	}
+	if plan.dryLog {
+		hypothetical, err := l.askPause(pid, argsProblem, stale, l.console != nil && cfg.Restart.TypeMode == modeAct, false, true, true, now)
+		if err != nil {
+			return answer, err, plan, newNotice
+		}
+		answer.PauseDelivered = hypothetical.Restart
+		return answer, nil, plan, newNotice
+	}
+	answer, askErr = l.askPause(pid, argsProblem, stale, l.console != nil && cfg.Restart.TypeMode == modeAct, plan.notify, plan.drain, false, pauseAfter)
+	return answer, askErr, plan, newNotice
 }
 
 // openPty — консоль под pty cl, если имени сессии она положена (restart.pty_names) и ещё не открыта. Перед каждым
@@ -619,16 +676,18 @@ func (l *launcher) openPty() {
 // ask — ответ aguard о сессии pid; typed — сжатие и сброс cl наберёт в живой сессии. Сокета нет в настройках —
 // ответа нет.
 func (l launcher) ask(pid int, argsProblem, stale string, typed bool) (restart.Answer, error) {
-	return l.askPause(pid, argsProblem, stale, typed, false, false, false)
+	return l.askPause(pid, argsProblem, stale, typed, false, false, false, time.Time{})
 }
 
-func (l launcher) askPause(pid int, argsProblem, stale string, typed, notify, drain, dryLog bool) (restart.Answer, error) {
+func (l launcher) askPause(pid int, argsProblem, stale string, typed, notify, drain, dryLog bool, pauseAfter time.Time) (restart.Answer, error) {
 	if l.aguard == "" {
 		return restart.Answer{}, errors.New("aguard не задан")
 	}
 	req := restart.NewRequest(pid, l.name, argsProblem)
 	req.Typed, req.Stale = typed, stale
 	req.PauseNotice, req.PauseLog, req.Drain = notify, dryLog, drain
+	req.PauseAfter = pauseAfter
+	req.WorkerWaitFree = drain
 	req.Clean = l.console != nil && l.console.clean()
 	asked := time.Now()
 	a, err := askAguard(l.aguard, req)
@@ -640,7 +699,7 @@ func (l launcher) askPause(pid int, argsProblem, stale string, typed, notify, dr
 
 // journalKeys — ключи последних строк журнала: решения о перезапуске, сжатии и сбросе пишутся один раз на решение.
 type journalKeys struct {
-	verdict, compact, reset, stale string
+	verdict, compact, reset, stale, pause string
 }
 
 // next — что делать с сессией по ответу aguard: перезапуск (act) важнее сжатия, сжатие — сброса. aguard не ответил —

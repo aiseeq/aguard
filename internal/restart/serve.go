@@ -43,9 +43,12 @@ type Request struct {
 	Stale string `json:"stale,omitempty"`
 	// Drain — мастер получил письмо-паузу; можно пропустить только общий порог простоя.
 	Drain bool `json:"drain,omitempty"`
+	// WorkerWaitFree — только в режиме письма ожидание worker wait само по себе не держит перезапуск.
+	WorkerWaitFree bool `json:"worker_wait_free,omitempty"`
 	// PauseNotice / PauseLog — cl просит aguard отправить письмо по существующему маршруту либо записать dry-run.
-	PauseNotice bool `json:"pause_notice,omitempty"`
-	PauseLog    bool `json:"pause_log,omitempty"`
+	PauseNotice bool      `json:"pause_notice,omitempty"`
+	PauseLog    bool      `json:"pause_log,omitempty"`
+	PauseAfter  time.Time `json:"pause_after"`
 }
 
 // NewRequest — вопрос текущей версии протокола о процессе pid.
@@ -101,8 +104,8 @@ type Judge struct {
 // scanCacheVersion — версия сохранённого разбора транскриптов: другая версия в файле — разбор с нуля.
 // scanCacheLogicSHA256 — хеш файлов, от которых зависит состояние разбора (сейчас transcript.go): сторож
 // TestScanCacheLogicFingerprint краснеет при их правке, чтобы версию подняли вместе с логикой разбора.
-const scanCacheVersion = 7
-const scanCacheLogicSHA256 = "bea4aec28d0e89d4ec499ed16c2a26db8adec24ac037abec435d854a69560196"
+const scanCacheVersion = 8
+const scanCacheLogicSHA256 = "e5b74991946b70e27bb2dbd37b0d3f8b809f263068b3f7224c57355306172772"
 
 type savedScanCache struct {
 	Version int                 `json:"version"`
@@ -350,11 +353,13 @@ func (j *Judge) Answer(cfg *Config, cc *CompactConfig, req Request, now time.Tim
 	c := j.cache(req.Pid, now)
 	children := &descendantsCache{}
 	c.mu.Lock()
-	f := probeWithChildren(j.pathsOf(cfg), &c.scan, req.Pid, now, req.Stale != "", children)
+	f := probeWithChildrenMode(j.pathsOf(cfg), &c.scan, req.Pid, now, req.Stale != "", children, req.WorkerWaitFree)
 	c.mu.Unlock()
 	f.cleanField(req.Clean)
 	name := firstNonEmpty(f.Name, req.Name)
-	v := decide(f, allowance{idle: cfg.Idle.D(), argsProblem: req.ArgsProblem, typed: req.Typed, stale: req.Stale, drain: req.Drain})
+	// A drain verdict is only valid after the named conversation's turn ended after the cl-owned notice mark.
+	drain := req.Drain && !req.PauseAfter.IsZero() && f.TurnAt.After(req.PauseAfter)
+	v := decide(f, allowance{idle: cfg.Idle.D(), argsProblem: req.ArgsProblem, typed: req.Typed, stale: req.Stale, drain: drain, drainAfter: req.PauseAfter})
 	cv := j.compactWithChildren(cfg, cc, Request{Pid: req.Pid, Name: name, ArgsProblem: req.ArgsProblem, Typed: req.Typed, Clean: req.Clean, Full: req.Full}, now, children)
 	if cv.Compact {
 		v.Lost = cv.Lost

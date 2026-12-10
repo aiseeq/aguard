@@ -80,6 +80,38 @@ func TestDecideRestartsIdleSession(t *testing.T) {
 	}
 }
 
+func TestDrainKeepsTwoMinuteInputGuardAndWaitsForPostNoticeTurn(t *testing.T) {
+	noticeAt := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		tty  time.Duration
+		turn time.Time
+		want bool
+	}{
+		{"recent-input", time.Minute + 59*time.Second, noticeAt.Add(time.Minute), false},
+		{"turn-ended-before-notice", 3 * time.Minute, noticeAt, false},
+		{"turn-ended-after-notice", 3 * time.Minute, noticeAt.Add(time.Second), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := idleFacts()
+			f.TTYQuiet = tc.tty
+			f.TurnAt = tc.turn
+			v := decide(f, allowance{idle: 10 * time.Minute, drain: true, drainAfter: noticeAt})
+			if v.Restart != tc.want {
+				t.Fatalf("restart=%v want %v, verdict=%+v", v.Restart, tc.want, v)
+			}
+		})
+	}
+}
+
+func TestDrainKeepsInputChecks(t *testing.T) {
+	f := idleFacts()
+	f.Transcript.Pending = []string{"Bash tool-1"}
+	if v := decide(f, allowance{idle: 10 * time.Minute, drain: true, drainAfter: time.Now().Add(-time.Minute)}); v.Restart || !slices.Contains(codes(v), "pending") {
+		t.Fatalf("письмо не отключает проверку незаконченного ввода: %+v", v)
+	}
+}
+
 // После /clear без хода Stop не было, и записи chooks нет (мастер рабочего проекта 30.10 16:28–31.10 11:07, 2.1.314→2.1.316).
 func TestDecideClearedWithoutTurn(t *testing.T) {
 	f := idleFacts()
@@ -295,7 +327,7 @@ func TestDecideStale(t *testing.T) {
 
 func TestDrainSkipsOnlyQuietAndStillWaitsForTurnAndSafety(t *testing.T) {
 	f := idleFacts()
-	f.Quiet, f.TTYQuiet = time.Second, time.Second
+	f.Quiet, f.TTYQuiet = time.Second, 3*time.Minute
 	if v := decide(f, allowance{idle: 10 * time.Minute, drain: true}); !v.Restart {
 		t.Fatalf("письмо-пауза заменяет общий простой после безопасных проверок: %+v", v)
 	}

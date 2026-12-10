@@ -78,8 +78,23 @@ func TestDescendantsWorkerWaitOnly(t *testing.T) {
 	write(t, filepath.Join(proc, "63", "task", "63", "children"), "")
 	write(t, filepath.Join(proc, "63", "cmdline"), "/bin/bash\x00-c\x00echo worker wait job-1\x00")
 	got, err := descendants(proc, 60)
-	if err != nil || !slices.Equal(got, []string{"62 bash", "63 bash"}) {
-		t.Fatalf("worker wait filtering = %q %v", got, err)
+	if err != nil || !slices.Equal(got, []string{"61 bash", "62 bash", "63 bash"}) {
+		t.Fatalf("baseline descendants = %q %v", got, err)
+	}
+	if got = withoutWorkerWait(proc, got); !slices.Equal(got, []string{"62 bash", "63 bash"}) {
+		t.Fatalf("pause-mode worker wait filtering = %q", got)
+	}
+}
+
+func TestWorkerWaitProcessUsesFirstBashScript(t *testing.T) {
+	proc := t.TempDir()
+	write(t, filepath.Join(proc, "71", "cmdline"), "/bin/bash\x00-c\x00sleep 600\x00-c\x00worker wait X\x00")
+	if workerWaitProcess(proc, 71) {
+		t.Fatal("bash second -c is a positional argument, not the executed script")
+	}
+	write(t, filepath.Join(proc, "72", "cmdline"), "/bin/bash\x00-c\x00worker wait X\x00-c\x00sleep 600\x00")
+	if !workerWaitProcess(proc, 72) {
+		t.Fatal("first bash -c script should be recognized")
 	}
 }
 
