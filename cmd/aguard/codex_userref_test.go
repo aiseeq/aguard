@@ -479,6 +479,8 @@ func TestFindUserEventRejectsProgramSessions(t *testing.T) {
 		{name: "codex в терминале", data: codex("codex-tui"), ref: ":2"},
 		{name: "боец codex", data: codex("codex_exec"), ref: ":2", why: "codex_exec"},
 		{name: "claude -p", data: claude("sdk-cli", ""), ref: ":1", why: "запущена программой"},
+		{name: "сжатие cl в беседе пользователя", data: claude("cli", `"uuid":"u1",`) + claude("sdk-cli", `"uuid":"u2",`), ref: ":1"},
+		{name: "claude -p в беседе пользователя", data: claude("cli", `"uuid":"u1",`) + claude("sdk-cli", `"uuid":"u2",`), ref: ":2", why: "запущена программой"},
 		{name: "боковая ветка", data: claude("cli", `"isSidechain":true,`), ref: ":1", why: "суб-агент"},
 		{name: "файл суб-агента", dir: "e7192203-1111-4111-8111-111111111111/subagents", data: claude("cli", ""), ref: ":1", why: "суб-агент"},
 		{name: "цитата метки в реплике", data: claude("cli", `"note":"\"entrypoint\":\"sdk-cli\"",`), ref: ":1"},

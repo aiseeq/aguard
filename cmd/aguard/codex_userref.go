@@ -284,8 +284,14 @@ func userEventFromSource(ref string, source transcript.Source, events []transcri
 	if source.ParentID != "" || slices.ContainsFunc(events, func(e transcript.Event) bool { return e.Sidechain }) {
 		why = "суб-агент"
 	}
+	// Метка — у самой записи: cl сжимает беседу пользователя через claude -p --resume, и чужие записи sdk в ней бывают.
+	own := func(raw []byte) bool {
+		return slices.ContainsFunc(events, func(e transcript.Event) bool {
+			return e.UUID == "" || bytes.Contains(raw, []byte(`"uuid":"`+e.UUID+`"`))
+		})
+	}
 	meta, err := transcript.Read(source.Path, func(raw []byte) bool {
-		if bytes.Contains(raw, sdkEntrypoint) {
+		if bytes.Contains(raw, sdkEntrypoint) && own(raw) {
 			why = "запущена программой"
 		}
 		return bytes.Contains(raw, []byte(`"session_meta"`))
