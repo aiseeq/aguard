@@ -1,0 +1,157 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/aiseeq/aguard/internal/restart"
+)
+
+// Письмо-пауза (restart.pause_mode, pause_names): мастера работают круглосуточно и не молчат 10 минут, поэтому
+// перезапуск на новую версию Claude Code их не застаёт. cl через aguard просит сессию поставить работу на паузу, после
+// конца хода ждёт минуту вместо десяти, перезапускает и велит продолжать (пользователь 08.12, tl d60373f4:3986,4112).
+
+const (
+	// pauseWait — сколько новая версия стоит до письма: обычный перезапуск в простое успевает сам; и срок до повтора
+	// недоставленного письма.
+	pauseWait = time.Hour
+	// pauseGiveUp — сессия кончила ход и столько стоит, а перезапуск всё не разрешён: ей «продолжай».
+	pauseGiveUp = 15 * time.Minute
+	// pauseInput — ввод в терминал не старше этого перезапуск после письма держит: aguard ответил до него.
+	pauseInput = 2 * time.Minute
+
+	pauseLetter = "Поставь работу на паузу ради перезапуска на новую версию Claude Code: доведи начатое, новых фоновых " +
+		"задач не запускай, идущие ожидания (worker wait, wfor) останови через TaskStop — бойцы работают дальше, их итог " +
+		"придёт письмом. Следующий шаг запиши в тикет и закончи ход. После перезапуска получишь «продолжай»."
+	pauseResume = "Перезапуск на новую версию Claude Code сделан, продолжай работу с места паузы."
+	pauseFailed = "Перезапуск пока не вышел (%s) — продолжай работу, паузу больше не держи."
+)
+
+// pauseNote — письмо-пауза беседе Session ради версии Version; нулевое — письма не было.
+type pauseNote struct {
+	Session string    `json:"session,omitempty"`
+	Version string    `json:"version,omitempty"`
+	Mode    string    `json:"mode,omitempty"` // log — «отправил бы»
+	At      time.Time `json:"at,omitzero"`
+	// Waiting — письмо доставлено, сессия на паузе ждёт перезапуска; Over — не дождалась, больше о версии не писать.
+	Waiting bool `json:"waiting,omitempty"`
+	Over    bool `json:"over,omitempty"`
+	// idleAt — с какой проверки сессия стоит; failed — о сбое письма «продолжай» уже записано.
+	idleAt time.Time
+	failed bool
+}
+
+// waits — беседа session на паузе по письму.
+func (p *pauseNote) waits(session string) bool {
+	return p != nil && p.Waiting && session != "" && p.Session == session
+}
+
+// due — пора писать: сессия не на установленной версии, та стоит (с released) дольше pauseWait, этой беседе о ней не
+// писали или письмо не дошло.
+func (p *pauseNote) due(mode string, a restart.Answer, released, now time.Time) bool {
+	if a.SessionID == "" || a.Running == "" || a.Installed == "" || a.Running == a.Installed || now.Sub(released) < pauseWait {
+		return false
+	}
+	if p.Session != a.SessionID || p.Version != a.Installed || p.Mode != mode {
+		return true
+	}
+	return mode == modeAct && !p.Waiting && !p.Over && now.Sub(p.At) >= pauseWait
+}
+
+// pauseMode — режим письма для сессии name: вне pause_names — off; без перезапусков (restart.mode=log) писать незачем.
+func (c config) pauseMode(name string) string {
+	switch {
+	case !matchAny(c.Restart.PauseNames, name):
+		return modeOff
+	case c.Restart.PauseMode == modeAct && c.Restart.Mode != modeAct:
+		return modeLog
+	}
+	return c.Restart.PauseMode
+}
+
+// pauseTick — письмо-пауза на проверке: забыть чужое, написать «пауза» или «продолжай» и снять перезапуск, если человек
+// печатал, пока aguard отвечал. Сбой письма решения aguard не меняет.
+func (l launcher) pauseTick(cfg config, now time.Time, pid int, a restart.Answer) restart.Answer {
+	name := firstNonEmpty(a.Name, l.name)
+	mode := cfg.pauseMode(name)
+	if mode == modeOff || a.Fresh || a.SessionID != "" && l.pause.Session != "" && l.pause.Session != a.SessionID {
+		*l.pause = pauseNote{}
+	}
+	say := func(line string) { journal(cfg.Restart.Journal, now, fmt.Sprintf("%s pid=%d: %s", name, pid, line)) }
+	if l.pause.waits(a.SessionID) {
+		switch {
+		case a.Restart && l.console != nil && l.console.idle(time.Now()) < pauseInput:
+			a.Restart = false
+			a.Against = append(a.Against, restart.Reason{Code: "tty", Text: "ввод в терминал после письма-паузы"})
+		case a.Restart:
+		case working(a.Against):
+			l.pause.idleAt = time.Time{}
+		case l.pause.idleAt.IsZero():
+			l.pause.idleAt = now
+		case now.Sub(l.pause.idleAt) >= pauseGiveUp:
+			if err := l.letter(pid, name, fmt.Sprintf(pauseFailed, reasons(a.Against))); err != nil {
+				if !l.pause.failed {
+					say(fmt.Sprintf("письмо «продолжай» не ушло, повторяю на каждой проверке: %v", err))
+				}
+				l.pause.failed = true
+				break
+			}
+			l.pause.Waiting, l.pause.Over = false, true
+			say("после письма-паузы перезапуск не вышел: " + reasons(a.Against) + "; написал «продолжай»")
+		}
+		return a
+	}
+	if mode == modeOff || a.Restart {
+		return a
+	}
+	info, err := os.Lstat(l.claude) // ссылка на бинарник версии меняется при установке новой
+	if err != nil {
+		say(fmt.Sprintf("письмо-пауза: %v", err))
+		return a
+	}
+	if !l.pause.due(mode, a, info.ModTime(), now) {
+		return a
+	}
+	*l.pause = pauseNote{Session: a.SessionID, Version: a.Installed, Mode: mode, At: now}
+	if mode == modeLog {
+		say("log: отправил бы письмо-паузу: " + a.Running + " → " + a.Installed)
+		return a
+	}
+	if err := l.letter(pid, name, pauseLetter); err != nil {
+		say(fmt.Sprintf("письмо-пауза не ушло: %v", err))
+		return a
+	}
+	l.pause.Waiting = true
+	say("письмо-пауза отправлено: " + a.Running + " → " + a.Installed)
+	return a
+}
+
+// working — сессия ещё работает: статус, состояние chooks, инструмент без результата, свежая запись в транскрипте.
+func working(against []restart.Reason) bool {
+	return slices.ContainsFunc(against, func(r restart.Reason) bool {
+		return slices.Contains([]string{"status", "hook", "pending", "quiet", "error"}, r.Code)
+	})
+}
+
+func reasons(against []restart.Reason) string {
+	var texts []string
+	for _, r := range against {
+		texts = append(texts, r.Text)
+	}
+	return strings.Join(texts, "; ")
+}
+
+// letter — письмо сессии через aguard; nil — aguard подтвердил доставку.
+func (l launcher) letter(pid int, name, text string) error {
+	req := restart.NewRequest(pid, name, "")
+	req.Letter = text
+	a, err := askAguard(l.aguard, req)
+	if err == nil && !a.LetterSent {
+		err = errors.New("aguard доставку не подтвердил")
+	}
+	return err
+}

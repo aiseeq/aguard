@@ -292,3 +292,33 @@ func TestDecideStale(t *testing.T) {
 		t.Errorf("версия и так старая — перезапуск ради версии: %+v", v)
 	}
 }
+
+// После паузы по письму cl — минута тишины и две без ввода вместо порога; прочие проверки те же.
+func TestDecidePaused(t *testing.T) {
+	for name, tc := range map[string]struct {
+		quiet, tty time.Duration
+		spoil      func(*facts)
+		want       []string
+	}{
+		"тихо":            {quiet: time.Minute, tty: 2 * time.Minute},
+		"ход только что":  {quiet: 59 * time.Second, tty: 2 * time.Minute, want: []string{"quiet"}},
+		"ввод недавно":    {quiet: time.Minute, tty: 119 * time.Second, want: []string{"tty"}},
+		"фоновая задача":  {quiet: time.Minute, tty: 2 * time.Minute, spoil: func(f *facts) { f.Transcript.Tasks = []string{"Bash"} }, want: []string{"tasks"}},
+		"сессия работает": {quiet: time.Minute, tty: 2 * time.Minute, spoil: func(f *facts) { f.Status = "busy" }, want: []string{"status"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := idleFacts()
+			f.Quiet, f.TTYQuiet = tc.quiet, tc.tty
+			f.Clean = true
+			if tc.spoil != nil {
+				tc.spoil(&f)
+			}
+			if v := decide(f, allowance{idle: 10 * time.Minute, paused: true}); !slices.Equal(codes(v), tc.want) || v.Restart != (tc.want == nil) {
+				t.Errorf("%+v, want против %v", v, tc.want)
+			}
+			if decide(f, allowance{idle: 10 * time.Minute}).Restart {
+				t.Error("без паузы — обычный порог")
+			}
+		})
+	}
+}

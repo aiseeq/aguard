@@ -46,6 +46,26 @@ func (a *app) restartAnswer(j *restart.Judge, req restart.Request, claude string
 	return j.Answer(&cfg.Restart, &cfg.Compact, req, time.Now())
 }
 
+// restartLetter — письмо cl своей сессии (письмо-пауза): обычной доставкой, с учётом тишины.
+func (a *app) restartLetter(req restart.Request) restart.Answer {
+	ans := restart.Answer{V: restart.Version}
+	cfg, err := a.config()
+	if err != nil {
+		ans.Error = "конфиг aguard: " + err.Error()
+		return ans
+	}
+	alive, err := a.reg.Alive()
+	if err == nil {
+		err = a.sendAlive(alive, req.Name, cfg.SendAuth, "cl.pause", req.Letter)
+	}
+	if err != nil {
+		ans.Error = "письмо: " + err.Error()
+		return ans
+	}
+	ans.LetterSent = true
+	return ans
+}
+
 // restartServe — сокет для cl до отмены ctx. Сокет берётся из конфига на старте демона: смена пути — после
 // перезапуска aguard. Сокет не открылся — остальные наблюдатели работают, cl не получит ответа и не перезапустит.
 func (a *app) restartServe(ctx context.Context, j *restart.Judge) {
@@ -62,6 +82,9 @@ func (a *app) restartServe(ctx context.Context, j *restart.Judge) {
 		return
 	}
 	answer := func(req restart.Request) restart.Answer {
+		if req.Letter != "" {
+			return a.restartLetter(req)
+		}
 		ans := a.restartAnswer(j, req, "")
 		a.note("restart", activity.KindPass, "", "", 0, "")
 		switch {

@@ -1,0 +1,224 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aiseeq/aguard/internal/restart"
+)
+
+// pauseWorld — cl сессии x-master на 2.1.309; 2.1.310 стоит released назад; letters — письма, что дошли бы.
+type pauseWorld struct {
+	l       launcher
+	cfg     config
+	letters []string
+	refuse  bool
+}
+
+func newPauseWorld(t *testing.T, mode string, released time.Duration) *pauseWorld {
+	t.Helper()
+	w := &pauseWorld{}
+	claude := filepath.Join(t.TempDir(), "claude")
+	write(t, claude, "")
+	at := time.Now().Add(-released)
+	if err := os.Chtimes(claude, at, at); err != nil {
+		t.Fatal(err)
+	}
+	w.cfg = defaultConfig(t.TempDir())
+	w.cfg.Restart.Mode, w.cfg.Restart.PauseMode, w.cfg.Restart.PauseNames = modeAct, mode, []string{"x-*"}
+	socket := fakeAguardFunc(t, func(req restart.Request) string {
+		if req.Letter == "" || w.refuse {
+			return `{"v":1,"error":"тихо"}`
+		}
+		w.letters = append(w.letters, req.Letter)
+		return `{"v":1,"letter_sent":true}`
+	})
+	w.l = launcher{claude: claude, aguard: socket, name: "x-master", pause: &pauseNote{}}
+	return w
+}
+
+func busyAnswer(codes ...string) restart.Answer {
+	a := restart.Answer{SessionID: "s1", Running: "2.1.309", Installed: "2.1.310"}
+	for _, c := range codes {
+		a.Against = append(a.Against, restart.Reason{Code: c, Text: "причина " + c})
+	}
+	return a
+}
+
+func (w *pauseWorld) journal(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile(w.cfg.Restart.Journal)
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+// Одно письмо на беседу и версию; новая версия или беседа — новое.
+func TestPauseLetterOnce(t *testing.T) {
+	w := newPauseWorld(t, modeAct, 2*time.Hour)
+	now := time.Now()
+	tick := func(a restart.Answer, after time.Duration) { w.l.pauseTick(w.cfg, now.Add(after), 7, a) }
+	for i := range 3 {
+		tick(busyAnswer("status"), time.Duration(i)*time.Hour)
+	}
+	if len(w.letters) != 1 || w.letters[0] != pauseLetter || !w.l.pause.waits("s1") {
+		t.Fatalf("письма %q, %+v", w.letters, w.l.pause)
+	}
+	a := busyAnswer("status")
+	a.SessionID = ""
+	tick(a, 3*time.Hour) // сбой пробы беседы не забывает письмо
+	a.SessionID = "s2"
+	tick(a, 3*time.Hour)
+	if len(w.letters) != 2 {
+		t.Errorf("новой беседе письмо: %q", w.letters)
+	}
+}
+
+func TestPauseLetterNotDue(t *testing.T) {
+	fresh, ready := busyAnswer(), busyAnswer()
+	fresh.Running, fresh.Fresh = fresh.Installed, true
+	ready.Restart = true
+	for name, tc := range map[string]struct {
+		mode     string
+		released time.Duration
+		names    []string
+		answer   restart.Answer
+	}{
+		"off": {modeOff, 2 * time.Hour, []string{"x-*"}, busyAnswer()},
+		"версия стоит меньше часа":   {modeAct, 50 * time.Minute, []string{"x-*"}, busyAnswer()},
+		"не в pause_names":           {modeAct, 2 * time.Hour, nil, busyAnswer()},
+		"свежая версия":              {modeAct, 2 * time.Hour, []string{"x-*"}, fresh},
+		"перезапуск и так разрешён":  {modeAct, 2 * time.Hour, []string{"x-*"}, ready},
+		"log: письма нет, есть след": {modeLog, 2 * time.Hour, []string{"x-*"}, busyAnswer()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newPauseWorld(t, tc.mode, tc.released)
+			w.cfg.Restart.PauseNames = tc.names
+			for i := range 3 {
+				got := w.l.pauseTick(w.cfg, time.Now().Add(time.Duration(i)*time.Minute), 7, tc.answer)
+				if got.Restart != tc.answer.Restart || len(got.Against) != len(tc.answer.Against) {
+					t.Errorf("ответ aguard изменён: %+v", got)
+				}
+			}
+			want := 0
+			if tc.mode == modeLog {
+				want = 1
+			}
+			if n := strings.Count(w.journal(t), "отправил бы"); len(w.letters) != 0 || n != want || w.l.pause.Waiting {
+				t.Errorf("писем %d, строк «отправил бы» %d (want %d), %+v", len(w.letters), n, want, w.l.pause)
+			}
+		})
+	}
+}
+
+// Письмо не дошло — паузы нет, повтор через час.
+func TestPauseLetterRefused(t *testing.T) {
+	w := newPauseWorld(t, modeAct, 2*time.Hour)
+	w.refuse = true
+	now := time.Now()
+	w.l.pauseTick(w.cfg, now, 7, busyAnswer("status"))
+	if w.l.pause.Waiting || !strings.Contains(w.journal(t), "письмо-пауза не ушло") {
+		t.Fatalf("%+v, журнал %q", w.l.pause, w.journal(t))
+	}
+	w.refuse = false
+	w.l.pauseTick(w.cfg, now.Add(59*time.Minute), 7, busyAnswer("status"))
+	if len(w.letters) != 0 {
+		t.Error("повтор раньше часа")
+	}
+	w.l.pauseTick(w.cfg, now.Add(61*time.Minute), 7, busyAnswer("status"))
+	if len(w.letters) != 1 || !w.l.pause.Waiting {
+		t.Errorf("через час письмо повторить: %q", w.letters)
+	}
+}
+
+// Сессия встала, а перезапуск не разрешён — «продолжай» один раз; пока она работает, срок не идёт.
+func TestPauseGiveUp(t *testing.T) {
+	w := newPauseWorld(t, modeAct, 2*time.Hour)
+	now := time.Now()
+	w.l.pauseTick(w.cfg, now, 7, busyAnswer("status"))
+	w.l.pauseTick(w.cfg, now.Add(2*time.Hour), 7, busyAnswer("status", "tasks"))
+	w.l.pauseTick(w.cfg, now.Add(2*time.Hour+time.Minute), 7, busyAnswer("tasks"))
+	w.l.pauseTick(w.cfg, now.Add(2*time.Hour+15*time.Minute), 7, busyAnswer("tasks"))
+	if len(w.letters) != 1 {
+		t.Fatalf("«продолжай» раньше срока: %q", w.letters)
+	}
+	for i := range 3 {
+		w.l.pauseTick(w.cfg, now.Add(2*time.Hour+17*time.Minute+time.Duration(i)*time.Hour), 7, busyAnswer("tasks"))
+	}
+	if len(w.letters) != 2 || !strings.Contains(w.letters[1], "причина tasks") || !strings.Contains(w.letters[1], "продолжай работу") {
+		t.Fatalf("письма %q", w.letters)
+	}
+	if w.l.pause.waits("s1") {
+		t.Error("пауза кончилась")
+	}
+}
+
+// Вопрос о перезапуске после письма несёт беседу и время письма; ввод за время ответа перезапуск снимает.
+func TestPauseAskAndInput(t *testing.T) {
+	var got restart.Request
+	l := launcher{name: "x-master", aguard: fakeAguardFunc(t, func(req restart.Request) string {
+		got = req
+		return `{"v":1}`
+	}), pause: &pauseNote{Session: "s1", At: time.Now().Add(-time.Minute).UTC(), Waiting: true}}
+	if _, err := l.ask(7, "", "", false); err != nil || got.PauseSession != "s1" || !got.PausedAt.Equal(l.pause.At) {
+		t.Fatalf("вопрос %+v, %v", got, err)
+	}
+	cfg := defaultConfig(t.TempDir())
+	cfg.Restart.Mode, cfg.Restart.PauseMode, cfg.Restart.PauseNames = modeAct, modeAct, []string{"x-*"}
+	ready := busyAnswer()
+	ready.Restart = true
+	l.console = &console{}
+	for ago, want := range map[time.Duration]bool{time.Second: false, 3 * time.Minute: true} {
+		l.console.typed.Store(time.Now().Add(-ago).UnixNano())
+		if a := l.pauseTick(cfg, time.Now(), 7, ready); a.Restart != want {
+			t.Errorf("ввод %s назад: перезапуск %v", ago, a.Restart)
+		}
+	}
+}
+
+// Перезапуск после письма поднимает беседу с репликой «продолжай», обычный — без неё.
+func TestPauseResumeReply(t *testing.T) {
+	for name, waiting := range map[string]bool{"после письма": true, "обычный": false} {
+		t.Run(name, func(t *testing.T) {
+			w := newWorld(t)
+			d := w.dir
+			cfg := `{"restart":{"mode":"act","check_seconds":10,"journal":"` + filepath.Join(d, "restart.log") + `","pause_mode":"act","pause_names":["x-*"]}}`
+			write(t, filepath.Join(d, "config.json"), cfg)
+			run := fakeTool(t, filepath.Join(d, "bin"), "systemd-run", "D='"+d+"'\n"+
+				`if [ -e "$D/run1" ]; then printf '%s\n' "$@" > "$D/run2"; exit 4; fi
+printf '%s\n' "$@" > "$D/run1"
+exec sleep 25`)
+			socket := fakeAguardFunc(t, func(req restart.Request) string {
+				if _, err := os.Stat(filepath.Join(d, "run1")); err != nil {
+					return `{"v":1,"error":"рано"}`
+				}
+				if req.Letter != "" {
+					return `{"v":1,"letter_sent":true}`
+				}
+				ready := `"restart":false`
+				if !waiting || req.PauseSession == "s1" {
+					ready = `"restart":true`
+				}
+				return `{"v":1,` + ready + `,"key":"k` + ready[10:] + `","session_id":"s1","name":"x-master","running":"2.1.309","installed":"2.1.310"}`
+			})
+			l := launcher{systemdRun: run, claude: w.claude, home: d, configFile: filepath.Join(d, "config.json"),
+				aguard: socket, name: "x-master", check: testCheck}
+			if waiting { // письмо отправил прежний cl
+				l.upgraded = &upgrade{V: upgradeV, Name: "x-master", Args: []string{"-n", "x-master"},
+					Pause: pauseNote{Session: "s1", Version: "2.1.310", Mode: modeAct, At: time.Now(), Waiting: true}}
+			}
+			if code := l.supervise(sessionFlags(d), nil); code != 4 {
+				t.Fatalf("код %d", code)
+			}
+			got := readLines(t, filepath.Join(d, "run2"))
+			if i := slices.Index(got, "--resume"); i < 0 || got[i+1] != "s1" || (got[len(got)-1] == pauseResume) != waiting {
+				t.Errorf("подъём %q", got)
+			}
+		})
+	}
+}

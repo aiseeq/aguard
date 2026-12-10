@@ -40,10 +40,12 @@ type launcher struct {
 	// console — claude под pty cl (restart.pty_names); nil — claude получает терминал cl напрямую.
 	console *console
 	// selfExe — ссылка на свой бинарник (/proc/self/exe), exec — syscall.Exec: подхват нового cl (upgrade.go);
-	// пусто — не подхватывать. upgraded — состояние от прежнего cl: продолжить с его аргументами.
+	// пусто — не подхватывать. upgraded — состояние от прежнего cl: продолжить с его аргументами. pause — письмо-пауза
+	// нынешней беседе.
 	selfExe  string
 	exec     func(path string, argv, env []string) error
 	upgraded *upgrade
+	pause    *pauseNote
 	// check — срок между проверками; 0 — restart.check_seconds из конфига (не меньше 10 с).
 	check time.Duration
 }
@@ -108,6 +110,10 @@ func (l launcher) supervise(pre, userArgs []string) int {
 	case bare(userArgs):
 		args = l.withRoleLine(args, l.name, eventStart, outcome{})
 	}
+	l.pause = &pauseNote{}
+	if l.upgraded != nil {
+		l.pause = &l.upgraded.Pause
+	}
 	for n := first; ; n++ {
 		if n > first {
 			l.upgrade(n, args)
@@ -133,6 +139,8 @@ func (l launcher) supervise(pre, userArgs []string) int {
 			return exitCode(out.err)
 		}
 		l.name = out.name
+		paused := l.pause.waits(out.sessionID)
+		*l.pause = pauseNote{}
 		if out.reset {
 			args = l.withRoleLine(append(append(sessionFlags(l.home), "-n", out.name), keep...), out.name, eventReset, out)
 			continue
@@ -158,7 +166,11 @@ func (l launcher) supervise(pre, userArgs []string) int {
 		if len(out.lost) > 0 {
 			with := l.withRoleLine(args, out.name, eventStart, out)
 			l.journalLost(out, len(with) > len(args))
+			paused = paused && len(with) == len(args) // строка роли и есть «продолжай», второй реплики claude не берёт
 			args = with
+		}
+		if paused { // сессия остановила работу по просьбе cl: без реплики стояла бы
+			args = append(args, pauseResume)
 		}
 	}
 }
@@ -554,6 +566,9 @@ func (l launcher) watch(proc *os.Process, sigs <-chan os.Signal, argsProblem str
 			var stale string
 			stale, last.stale = l.staleAsk(cfg, pid, args, prevStale, last.stale)
 			a, askErr := l.ask(pid, argsProblem, stale, l.console != nil && cfg.Restart.TypeMode == modeAct)
+			if askErr == nil {
+				a = l.pauseTick(cfg, now, pid, a)
+			}
 			out, last = l.next(cfg, now, pid, a, askErr, last)
 			out.stale = stale // нужен только перезапуску: без него supervise выходит
 			if out.typed != "" {
@@ -596,6 +611,9 @@ func (l launcher) ask(pid int, argsProblem, stale string, typed bool) (restart.A
 	}
 	req := restart.NewRequest(pid, l.name, argsProblem)
 	req.Typed, req.Stale = typed, stale
+	if l.pause != nil && l.pause.Waiting {
+		req.PauseSession, req.PausedAt = l.pause.Session, l.pause.At
+	}
 	req.Clean = l.console != nil && l.console.clean()
 	asked := time.Now()
 	a, err := askAguard(l.aguard, req)

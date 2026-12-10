@@ -91,6 +91,34 @@ func TestAnswerDescendantsScannedOnce(t *testing.T) {
 	}
 }
 
+// Короткая тишина — только беседе, которой cl писал, и только после хода по письму.
+func TestAnswerPaused(t *testing.T) {
+	now := time.Now()
+	at := now.Add(-100 * time.Second).UTC()
+	w := newSessionWorld(t, worldTimes{now: now, turnAgo: 90 * time.Second, ttyAgo: 3 * time.Minute},
+		`{"type":"user","timestamp":"`+at.Format(time.RFC3339Nano)+`","message":{"role":"user","content":"пауза"}}`,
+		`{"type":"assistant","timestamp":"`+at.Add(5*time.Second).Format(time.RFC3339Nano)+`","message":{"role":"assistant","usage":{"input_tokens":1},"content":[{"type":"text","text":"ок"}]}}`)
+	w.link(t, 4246)
+	cfg, cc := Default(t.TempDir(), t.TempDir()), DefaultCompact()
+	j := NewJudge(t.TempDir())
+	j.paths = &w.p
+	for name, tc := range map[string]struct {
+		session string
+		at      time.Time
+		want    bool
+	}{
+		"письма не было":   {},
+		"ход по письму":    {"s1", at.Add(-time.Second), true},
+		"хода ещё не было": {"s1", at.Add(time.Second), false},
+		"другая беседа":    {"s2", at.Add(-time.Second), false},
+	} {
+		a := j.Answer(&cfg, &cc, Request{V: Version, Pid: 4246, PauseSession: tc.session, PausedAt: tc.at}, now)
+		if a.Error != "" || a.Restart != tc.want {
+			t.Errorf("%s: %+v", name, a)
+		}
+	}
+}
+
 func TestAnswerCompactOff(t *testing.T) {
 	cfg, cc := Default(t.TempDir(), t.TempDir()), DefaultCompact()
 	cc.Mode = CompactOff

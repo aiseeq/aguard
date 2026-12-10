@@ -72,11 +72,19 @@ func (v Verdict) Key() string {
 // ttyGranularity — шаг, с которым ядро обновляет atime и mtime терминала (tty_update_time).
 const ttyGranularity = 8 * time.Second
 
+// pausedQuiet, pausedInput — тишина сессии и ввода человека, которых ждёт перезапуск после паузы по письму cl.
+const (
+	pausedQuiet = time.Minute
+	pausedInput = 2 * time.Minute
+)
+
 // allowance — что сессии позволено и что cl сказал о ней, кроме общих правил: порог простоя, аргументы запуска.
 type allowance struct {
 	idle time.Duration
 	// argsProblem — почему перезапуск потерял бы аргументы запуска; пусто — аргументы восстановимы.
 	argsProblem string
+	// paused — сессия сама встала на паузу по письму cl: вместо порога простоя — pausedQuiet и pausedInput.
+	paused bool
 	// typed — cl может набирать команды в живой сессии под pty.
 	typed bool
 	// stale — чем процесс устарел, кроме версии (Request.Stale); не пусто — перезапуск и при свежей версии.
@@ -124,10 +132,14 @@ func decide(f facts, p allowance) Verdict {
 	}
 	v.ArgsStale = !old
 	sessionChecks(f, restart, against)
-	if f.Quiet < p.idle {
-		against("quiet", "тихо %s из %s", minutes(f.Quiet), minutes(p.idle))
+	quiet, input := p.idle, p.idle
+	if p.paused {
+		quiet, input = min(quiet, pausedQuiet), min(input, pausedInput)
 	}
-	if f.TTYQuiet < p.idle {
+	if f.Quiet < quiet {
+		against("quiet", "тихо %s из %s", minutes(f.Quiet), minutes(quiet))
+	}
+	if f.TTYQuiet < input {
 		against("tty", "ввод в терминал %s назад", minutes(f.TTYQuiet))
 	}
 	inputChecks(f, against)

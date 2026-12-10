@@ -41,6 +41,12 @@ type Request struct {
 	// Stale — чем живой процесс устарел, кроме версии: аргументы запуска расходятся с положенными по роли («файл
 	// настроек роли: нет → /x.json»; знает только cl). Не пусто — перезапуск в простое и при свежей версии.
 	Stale string `json:"stale,omitempty"`
+	// PauseSession, PausedAt — беседа, которую cl письмом попросил о паузе, и когда: после её хода по письму ждать
+	// полного простоя незачем.
+	PauseSession string    `json:"pause_session,omitempty"`
+	PausedAt     time.Time `json:"paused_at,omitzero"`
+	// Letter — текст письма сессии Name (письмо-пауза cl).
+	Letter string `json:"letter,omitempty"`
 }
 
 // NewRequest — вопрос текущей версии протокола о процессе pid.
@@ -77,6 +83,8 @@ type Answer struct {
 	// Stale — Request.Stale, по которому решалось: для журнала cl.
 	Stale string `json:"stale,omitempty"`
 	Error string `json:"error,omitempty"`
+	// LetterSent — Request.Letter доставлено.
+	LetterSent bool `json:"letter_sent,omitempty"`
 }
 
 // cacheTTL — сколько держать разбор транскрипта сессии, о которой не спрашивают: cl спрашивает раз в минуту.
@@ -348,7 +356,9 @@ func (j *Judge) Answer(cfg *Config, cc *CompactConfig, req Request, now time.Tim
 	c.mu.Unlock()
 	f.cleanField(req.Clean)
 	name := firstNonEmpty(f.Name, req.Name)
-	v := decide(f, allowance{idle: cfg.Idle.D(), argsProblem: req.ArgsProblem, typed: req.Typed, stale: req.Stale})
+	// Письмо в очереди дописывает транскрипт, но запроса ещё нет: пауза — только после хода, начатого позже письма.
+	paused := req.PauseSession != "" && req.PauseSession == f.SessionID && f.Transcript.Context.Request.After(req.PausedAt)
+	v := decide(f, allowance{idle: cfg.Idle.D(), argsProblem: req.ArgsProblem, typed: req.Typed, stale: req.Stale, paused: paused})
 	cv := j.compactWithChildren(cfg, cc, Request{Pid: req.Pid, Name: name, ArgsProblem: req.ArgsProblem, Typed: req.Typed, Clean: req.Clean, Full: req.Full}, now, children)
 	if cv.Compact {
 		v.Lost = cv.Lost

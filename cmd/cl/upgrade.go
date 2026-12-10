@@ -38,6 +38,8 @@ type upgrade struct {
 	Typed  int64 `json:"typed,omitempty"`
 	// Clean — поле ввода чисто (console.clean); от прежнего cl без поля — может быть текст.
 	Clean bool `json:"clean,omitempty"`
+	// Pause — письмо-пауза: новый cl ждёт его перезапуска, а не пишет второе.
+	Pause pauseNote `json:"pause,omitzero"`
 }
 
 // takeUpgrade — состояние от прежнего cl из окружения; переменную убирает, чтобы её не унаследовал claude. ok —
@@ -133,6 +135,9 @@ func (l launcher) liveUpgrade(cfg config, now time.Time, pid, n int, args []stri
 	back := func() {}
 	if err == nil {
 		u := upgrade{V: upgradeV, Name: l.name, N: n, Args: args, Pid: pid}
+		if l.pause != nil {
+			u.Pause = *l.pause
+		}
 		if l.console != nil {
 			u.Clean = l.console.clean()
 			u.Master, u.Typed, back, err = l.console.handOver()

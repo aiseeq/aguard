@@ -53,9 +53,12 @@ type config struct {
 type restartConfig struct {
 	Mode         string `json:"mode"`
 	CheckSeconds int    `json:"check_seconds"`
-	Journal      string `json:"journal"`
-	ResumeDir    string `json:"resume_dir"`
-	ResumeHours  int    `json:"resume_max_age_hours"`
+	// PauseMode — письмо-пауза сессиям PauseNames, не успевшим перезапуститься на новую версию в простое (pause.go).
+	PauseMode   string   `json:"pause_mode"`
+	PauseNames  []string `json:"pause_names"`
+	Journal     string   `json:"journal"`
+	ResumeDir   string   `json:"resume_dir"`
+	ResumeHours int      `json:"resume_max_age_hours"`
 	// CompactMode — сжатие беседы по вердикту aguard: log — «сжал бы» в журнал, act — сжать, off — молчать.
 	CompactMode string `json:"compact_mode"`
 	// CompactNames — в act сжимать только сессии с подходящим именем (path.Match), для пилота; пусто — все.
@@ -106,6 +109,7 @@ func defaultConfig(home string) config {
 	return config{Restart: restartConfig{
 		Mode:         modeLog,
 		CheckSeconds: 60,
+		PauseMode:    modeOff,
 		Journal:      cllog.Path(home),
 		ResumeDir:    filepath.Join(home, ".claude", "restart"),
 		ResumeHours:  24,
@@ -140,7 +144,7 @@ func loadConfig(file, home string) (config, error) {
 		return defaultConfig(home), fmt.Errorf("конфиг cl %s: restart.mode %q, нужно %q или %q", file, cfg.Restart.Mode, modeLog, modeAct)
 	}
 	for key, m := range map[string]string{"compact_mode": cfg.Restart.CompactMode, "reset_mode": cfg.Restart.ResetMode,
-		"type_mode": cfg.Restart.TypeMode} {
+		"type_mode": cfg.Restart.TypeMode, "pause_mode": cfg.Restart.PauseMode} {
 		if m != modeOff && m != modeLog && m != modeAct {
 			return defaultConfig(home), fmt.Errorf("конфиг cl %s: restart.%s %q, нужно %q, %q или %q", file, key, m, modeOff, modeLog, modeAct)
 		}
