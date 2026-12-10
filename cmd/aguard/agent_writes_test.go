@@ -844,3 +844,23 @@ func TestAgentWriteKeptReportSurvivesMidnight(t *testing.T) {
 		t.Fatalf("сводка дня сбоя: %s", got)
 	}
 }
+
+// Удаление и чужое пересоздание за один круг снимают запись, перезапись переименованием поверх живой — нет.
+func TestAgentWritesPendingDeleteAndOverwrite(t *testing.T) {
+	root := t.TempDir()
+	at := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	agent := &record.Owner{Session: &record.Session{Name: "s"}}
+	foreign, rewritten := filepath.Join(root, "foreign"), filepath.Join(root, "rewritten")
+	st := agentWritesState{Pending: []agentWritePending{{agentWriteOccurrence: agentWriteOccurrence{Path: rewritten, Creator: "s"}, T: at}}, Present: []string{rewritten}}
+	out := agentWritesFromEvents([]record.Event{
+		{T: at.Add(time.Minute), Ev: record.EvCreate, Path: foreign, Owner: agent},
+		{T: at.Add(2 * time.Minute), Ev: record.EvDelete, Path: foreign},
+		{T: at.Add(3 * time.Minute), Ev: record.EvCreate, Path: foreign},
+		{T: at.Add(4 * time.Minute), Ev: record.EvDelete, Path: rewritten},
+		{T: at.Add(4 * time.Minute), Ev: record.EvRename, Path: rewritten, Old: rewritten + ".tmp"},
+	}, &st, []string{root}, t.TempDir(), t.TempDir(), nil)
+	got := addAgentWritePending(st.Pending, out)
+	if len(got) != 1 || got[0].Path != rewritten || !got[0].T.Equal(at) {
+		t.Fatalf("ждут %+v, нужна только перезаписанная с прежним временем", got)
+	}
+}

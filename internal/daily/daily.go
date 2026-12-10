@@ -115,7 +115,7 @@ func Prune(dir, ext string, now time.Time, keep time.Duration) error {
 	var errs []error
 	for _, e := range ents {
 		day, ok := strings.CutSuffix(e.Name(), ext)
-		if !ok {
+		if !ok || !e.Type().IsRegular() {
 			continue
 		}
 		t, err := time.ParseInLocation(dayForm, day, now.Location())

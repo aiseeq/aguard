@@ -128,7 +128,7 @@ func isUnder(path, root string) bool {
 
 func excludedAgentWrite(path, home, tmpRoot string, traces []disk.TraceClass) bool {
 	base := filepath.Base(path)
-	if filepath.Dir(path) == home && strings.HasPrefix(base, ".claude.json") { // Claude Code заменяет файл через rename
+	if filepath.Dir(path) == home && (base == ".claude.json" || strings.HasPrefix(base, ".claude.json.")) { // Claude Code заменяет файл через rename
 		return true
 	}
 	data := filepath.Join(home, "agent-data")
@@ -459,6 +459,29 @@ type datedAgentWrite struct {
 	agentWriteOccurrence
 }
 
+// droppedAgentWrites — удалённые записи, ждавшие порога: удаление могло быть началом перезаписи.
+type droppedAgentWrites map[string]agentWritePending
+
+// drop убирает запись path из list.
+func (d droppedAgentWrites) drop(list []agentWritePending, path string) []agentWritePending {
+	return slices.DeleteFunc(list, func(p agentWritePending) bool {
+		if p.Path == path {
+			d[path] = p
+		}
+		return p.Path == path
+	})
+}
+
+// back возвращает запись path в list, если она перезаписана, а не создана заново.
+func (d droppedAgentWrites) back(list []agentWritePending, path string, created bool) []agentWritePending {
+	p, ok := d[path]
+	delete(d, path)
+	if ok && !created {
+		list = append(list, p)
+	}
+	return list
+}
+
 // agentWritesFromEvents проходит события журнала по порядку, ведёт st.Present и отдаёт
 // новые записи агентов в корнях со временем создания. Создание (create) и переименование
 // (rename) — новая запись, если оно позже засева и цели перед ним не было: трекер перед
@@ -479,6 +502,7 @@ func agentWritesFromEvents(events []record.Event, st *agentWritesState, roots []
 		return ok && at.Equal(event.T)
 	}
 	var out []agentWritePending
+	dropped := droppedAgentWrites{}
 	for i := range events {
 		event := &events[i]
 		created := false
@@ -497,7 +521,7 @@ func agentWritesFromEvents(events []record.Event, st *agentWritesState, roots []
 			if inRoots(event.Path) {
 				delete(present, event.Path)
 				removedAt[event.Path] = event.T
-				st.Pending = slices.DeleteFunc(st.Pending, func(p agentWritePending) bool { return p.Path == event.Path })
+				st.Pending, out = dropped.drop(st.Pending, event.Path), dropped.drop(out, event.Path)
 			}
 			continue
 		default:
@@ -507,6 +531,7 @@ func agentWritesFromEvents(events []record.Event, st *agentWritesState, roots []
 			continue
 		}
 		present[event.Path] = true
+		out = dropped.back(out, event.Path, created)
 		if !created || !event.T.After(st.SeedTime) {
 			continue
 		}
