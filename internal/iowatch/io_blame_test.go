@@ -307,6 +307,19 @@ func TestWaiterWithSameNameAsWriter(t *testing.T) {
 	check("загрузка")
 }
 
+// Сводка прежней версии: лист остался от прежней главной, своего процесса у нынешней нет.
+func TestReattributeDropsOrphanLeaf(t *testing.T) {
+	cases := []Case{{DurMS: 3000, BusyMS: 3000, Culprits: &Culprit{Main: "/system.slice/postgresql.service", MainLeafProc: "rsync(1)"}},
+		{DurMS: 3000, BusyMS: 3000, Culprits: &Culprit{Main: "/user.slice/a.scope", MainProc: "sh(1)", MainLeafProc: "rsync(2)"}}}
+	ReattributeCases(cases)
+	if got := cases[0].Culprits.MainLeafProc; got != "" {
+		t.Errorf("лист без процесса: %q", got)
+	}
+	if got := cases[1].Culprits.MainLeafProc; got != "rsync(2)" {
+		t.Errorf("лист своего процесса: %q", got)
+	}
+}
+
 // При загрузке главная сменилась — процесс новой по имени cgroup или первому писателю не угадывать.
 func TestReattributeGuessesNoProcess(t *testing.T) {
 	cases := []Case{{DurMS: 3000, Culprits: &Culprit{Main: "/user.slice/graft-heavy-1.scope", MainProc: "go(1)", MainLeafProc: "compile(2)",

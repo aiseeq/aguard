@@ -1022,6 +1022,9 @@ func ReattributeCases(cases []Case) {
 			sum.cgroupPaths[CgroupName(c.Culprits.Main)] = c.Culprits.Main
 		}
 		resolveCaseMain(c, &sum, nil)
+		if c.Culprits.MainProc == "" {
+			c.Culprits.MainLeafProc = "" // лист без корня остался от прежней главной
+		}
 	}
 }
 
