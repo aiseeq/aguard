@@ -403,7 +403,10 @@ func (l launcher) roleLine(name, event string, out outcome) (string, error) {
 	}
 	used, err := takeResume(resume)
 	if err != nil {
-		return line, err // не убрался — отдаётся по прежнему пути: строка роли важнее разовости файла
+		// не убрался — не отдаётся: иначе следующий подъём получил бы тот же старый файл
+		err = fmt.Errorf("%w — сессия без файла возобновления %s", err, resume)
+		journal(cfg.Restart.Journal, time.Now(), fmt.Sprintf("%s: %v", name, err))
+		return cfg.roleLine(name, why, "", event), err
 	}
 	return strings.ReplaceAll(line, resume, used), nil
 }

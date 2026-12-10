@@ -342,3 +342,41 @@ func TestRoleSettings(t *testing.T) {
 		t.Errorf("вариант без file — ошибка конфига: %v", err)
 	}
 }
+
+// Файл возобновления разовый: отдаётся не больше одного раза, а не убрался — не отдаётся, причина в журнале.
+func TestRoleLineHandsResumeOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		spoil func(t *testing.T, day string)
+		want  []string
+	}{
+		{"перенос удался", func(*testing.T, string) {}, []string{"Роль. Файл: used/x-master.md.", "Роль."}},
+		{"used/ не создать", func(t *testing.T, day string) { write(t, filepath.Join(day, usedDir), "не папка") }, []string{"Роль.", "Роль."}},
+		{"не переименовать", func(t *testing.T, day string) {
+			write(t, filepath.Join(day, usedDir, "x-master.md", "занято"), "имя занято непустой папкой")
+		}, []string{"Роль.", "Роль."}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(t)
+			day := filepath.Join(w.dir, "restart", time.Now().Format(time.DateOnly))
+			write(t, filepath.Join(day, "x-master.md"), "сводка")
+			tc.spoil(t, day)
+			log := filepath.Join(w.dir, "restart.log")
+			write(t, filepath.Join(w.dir, "config.json"), `{"restart":{"journal":"`+log+`","resume_dir":"`+filepath.Dir(day)+`"},`+
+				`"roles":[{"names":["x-*"],"text":"Роль.","on_start":"always"}],"resume_text":"Файл: {path}."}`)
+			l := launcher{claude: w.claude, home: w.dir, configFile: filepath.Join(w.dir, "config.json"), name: "x-master"}
+			for i, want := range tc.want {
+				line, err := l.roleLine("x-master", eventStart, outcome{})
+				if got := strings.ReplaceAll(line, day+"/", ""); got != want {
+					t.Errorf("запуск %d: %q, want %q", i+1, got, want)
+				}
+				if failed := tc.want[0] == "Роль."; failed != (err != nil) {
+					t.Errorf("запуск %d: ошибка %v", i+1, err)
+				}
+			}
+			if tc.want[0] == "Роль." && !strings.Contains(strings.Join(readLines(t, log), "\n"), "сессия без файла возобновления") {
+				t.Error("причина не в журнале")
+			}
+		})
+	}
+}
