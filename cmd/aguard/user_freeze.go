@@ -25,6 +25,7 @@ const (
 	userFreezeWindow        = 5 * time.Second
 	userFreezeMerge         = 10 * time.Second
 	userFreezeOverlapWindow = 20 * time.Second
+	userFreezeCaseWaitLimit = 2 * time.Minute
 	userInputFresh          = 60 * time.Second
 	userInputFuture         = 5 * time.Second // ввод после времени зависания допускается только с этим небольшим опережением
 	userJournalStale        = 5 * time.Second // более старые строки журнала сохраняются с неизвестной достоверностью ввода
@@ -515,6 +516,9 @@ type psiTotals struct {
 	at           time.Time
 	io, mem, cpu int64
 	cpuKind      string
+	ioValid      bool
+	memValid     bool
+	cpuValid     bool
 }
 type sessionPSIState struct {
 	totals            psiTotals
@@ -732,53 +736,74 @@ func (s *ioService) observeSessionPSI(ctx context.Context, cfg iowatch.Config, n
 }
 
 func (s *ioService) observeSessionCgroup(ctx context.Context, cfg iowatch.Config, now time.Time, path string, states map[string]*sessionPSIState, inputs *inputObserver, sources chan<- iowatch.UserFreezeSource) {
-	ioTotal, err := readFullPSI(filepath.Join(path, "io.pressure"))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			delete(states, path)
-			return
-		}
-		s.postUserFreezeWarnEvery(ctx, now, "user-freeze-psi-io", "PSI io cgroup сессии", err)
-		return
-	}
-	memTotal, err := readFullPSI(filepath.Join(path, "memory.pressure"))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			delete(states, path)
-			return
-		}
-		s.postUserFreezeWarnEvery(ctx, now, "user-freeze-psi-memory", "PSI memory cgroup сессии", err)
-		return
-	}
-	cpuTotal, cpuKind, err := readCPUPSI(filepath.Join(path, "cpu.pressure"))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			delete(states, path)
-			return
-		}
-		s.postUserFreezeWarnEvery(ctx, now, "user-freeze-psi-cpu", "PSI cpu cgroup сессии", err)
-		return
-	}
-	readAt := time.Now()
 	st := states[path]
 	if st == nil {
 		st = &sessionPSIState{}
 		states[path] = st
 	}
-	gap := !st.totals.at.IsZero() && (readAt.Sub(st.totals.at) > 1500*time.Millisecond || ioTotal < st.totals.io || memTotal < st.totals.mem || cpuTotal < st.totals.cpu)
+	ioTotal, ioErr := readFullPSI(filepath.Join(path, "io.pressure"))
+	memTotal, memErr := readFullPSI(filepath.Join(path, "memory.pressure"))
+	cpuTotal, cpuKind, cpuErr := readCPUPSI(filepath.Join(path, "cpu.pressure"))
+	for _, failure := range []struct {
+		resource string
+		err      error
+	}{{"io", ioErr}, {"memory", memErr}, {"cpu", cpuErr}} {
+		if failure.err != nil {
+			s.postUserFreezeWarnEvery(ctx, now, "user-freeze-psi-"+failure.resource+":"+path,
+				"PSI "+failure.resource+" cgroup "+path, failure.err)
+		}
+	}
+	ioOK, memOK, cpuOK := ioErr == nil, memErr == nil, cpuErr == nil
+	readAt := time.Now()
+	advanceSessionPSI(st, readAt, ioTotal, ioOK, memTotal, memOK, cpuTotal, cpuKind, cpuOK)
+	trimPSIHistory(st, readAt)
+	s.considerSessionPSI(ctx, cfg, readAt, path, st, inputs, sources)
+}
+
+func advanceSessionPSI(st *sessionPSIState, readAt time.Time, ioTotal int64, ioOK bool, memTotal int64, memOK bool, cpuTotal int64, cpuKind string, cpuOK bool) {
+	gap := !st.totals.at.IsZero() && readAt.Sub(st.totals.at) > 1500*time.Millisecond
 	if gap {
 		// A PSI total only gives an aggregate delta. Across a long sampling gap its
 		// time distribution is unknowable, so attributing any part to the 5 s window
 		// could invent a user freeze; reset the baseline and wait for a full window.
 		st.history, st.fired, st.calibrated = nil, false, false
 	}
-	if !st.totals.at.IsZero() && !gap {
-		st.history = append(st.history, psiPoint{from: st.totals.at, to: readAt, io: ioTotal - st.totals.io, mem: memTotal - st.totals.mem,
-			cpu: cpuTotal - st.totals.cpu, cpuKind: cpuKind})
+	ioDelta, _ := psiCounterDelta(ioTotal, st.totals.io, ioOK, st.totals.ioValid)
+	memDelta, _ := psiCounterDelta(memTotal, st.totals.mem, memOK, st.totals.memValid)
+	cpuDelta, cpuComparable := psiCounterDelta(cpuTotal, st.totals.cpu, cpuOK, st.totals.cpuValid)
+	if cpuOK && !cpuComparable {
+		// A newly available or reset counter only establishes a baseline.
+		cpuKind = ""
 	}
-	st.totals = psiTotals{at: readAt, io: ioTotal, mem: memTotal, cpu: cpuTotal, cpuKind: cpuKind}
-	trimPSIHistory(st, readAt)
-	s.considerSessionPSI(ctx, cfg, readAt, path, st, inputs, sources)
+	if gap {
+		ioDelta, memDelta, cpuDelta = 0, 0, 0
+	}
+	if !st.totals.at.IsZero() && !gap {
+		st.history = append(st.history, psiPoint{from: st.totals.at, to: readAt, io: ioDelta, mem: memDelta, cpu: cpuDelta, cpuKind: cpuKind})
+	}
+	st.totals.at = readAt
+	if ioOK {
+		st.totals.io, st.totals.ioValid = ioTotal, true
+	} else {
+		st.totals.ioValid = false
+	}
+	if memOK {
+		st.totals.mem, st.totals.memValid = memTotal, true
+	} else {
+		st.totals.memValid = false
+	}
+	if cpuOK {
+		st.totals.cpu, st.totals.cpuKind, st.totals.cpuValid = cpuTotal, cpuKind, true
+	} else {
+		st.totals.cpuValid = false
+	}
+}
+
+func psiCounterDelta(current, previous int64, currentOK, previousOK bool) (int64, bool) {
+	if !currentOK || !previousOK || current < previous {
+		return 0, false
+	}
+	return current - previous, true
 }
 
 func (s *ioService) postUserFreezeWarnEvery(ctx context.Context, now time.Time, key, what string, err error) {
@@ -938,12 +963,19 @@ func (s *ioService) routeReadyUserFreezes(now time.Time) {
 		if c.UserFreeze == nil || c.UserFreeze.Routed || now.Before(c.End.Add(userFreezeOverlapWindow)) {
 			continue
 		}
+		pendingText := ""
 		if s.rec != nil {
-			if openStart, ok := s.rec.OpenStart(); ok && !openStart.After(c.End.Add(userFreezeOverlapWindow)) {
+			open, queued := s.rec.PendingCaseOverlap(c.Start.Add(-userFreezeOverlapWindow), c.End.Add(userFreezeOverlapWindow))
+			if (open || queued) && now.Before(c.End.Add(userFreezeOverlapWindow+userFreezeCaseWaitLimit)) {
 				continue
 			}
+			if open {
+				pendingText = "; машинный случай ещё идёт"
+			} else if queued {
+				pendingText = "; машинный случай ещё ждёт деталей"
+			}
 		}
-		s.routeUserFreeze(c)
+		s.routeUserFreezePending(c, pendingText)
 		c.UserFreeze.Routed = true
 	}
 }

@@ -514,12 +514,19 @@ func (o *ioOwnerFinder) byCulpritProcess(c *iowatch.Culprit) (string, error) {
 	if strings.HasPrefix(filepath.Base(filepath.Clean(c.Main)), "app-") {
 		return "", nil
 	}
-	if owner, err := o.byProcess(c.ProcessDetails[c.MainProc]); owner != "" || err != nil {
-		return owner, err
-	}
-	for _, d := range c.ProcessDetails {
-		if owner, err := o.byProcess(d); owner != "" || err != nil {
-			return owner, err
+	// ProcessDetails contains top processes across the whole machine window. Only
+	// names tied to the selected cgroup may supply its owner.
+	mainName := c.CgroupMainProc[iowatch.CgroupName(c.Main)]
+	seen := map[string]bool{}
+	for _, procName := range []string{c.MainProc, c.MainLeafProc, mainName} {
+		if procName == "" || seen[procName] {
+			continue
+		}
+		seen[procName] = true
+		if d, ok := c.ProcessDetails[procName]; ok {
+			if owner, err := o.byProcess(d); owner != "" || err != nil {
+				return owner, err
+			}
 		}
 	}
 	return "", nil
@@ -816,7 +823,7 @@ func (s *ioService) seedRoute(cfg iowatch.Config, now time.Time) {
 		if s.machineCaseHasUserFreeze(c) {
 			continue
 		}
-		rc, err := s.owners.routeCase(c)
+		rc, err := s.ownerFinder().routeCase(c)
 		if err != nil {
 			s.a.warn("io", "хозяин случая при засеве маршрута", "err", err)
 		}
@@ -923,7 +930,7 @@ func (s *ioService) persistGrowthEpisode() {
 
 // routeOne — закрытый случай в маршрут; c — запись в кеше службы: хозяин не в сети сохраняется с ней для засева.
 func (s *ioService) routeOne(c *iowatch.Case) {
-	rc, err := s.owners.routeCase(c)
+	rc, err := s.ownerFinder().routeCase(c)
 	if err != nil {
 		s.a.warn("io", "сбой поиска хозяина случая, маршрут — по найденному", "owner", rc.Owner, "ticket_owner", rc.TicketOwner, "err", err)
 	}
@@ -932,12 +939,24 @@ func (s *ioService) routeOne(c *iowatch.Case) {
 	s.act(s.route.Route(rc, alive))
 }
 
+func (s *ioService) ownerFinder() *ioOwnerFinder {
+	if s.owners != nil {
+		return s.owners
+	}
+	return &ioOwnerFinder{}
+}
+
 // routeUserFreeze uses the existing urgent route and credits only a closed machine case in Overlaps.
 func (s *ioService) routeUserFreeze(c *iowatch.Case) {
+	s.routeUserFreezePending(c, "")
+}
+
+func (s *ioService) routeUserFreezePending(c *iowatch.Case, pendingText string) {
 	if c == nil || c.UserFreeze == nil || s.route == nil {
 		return
 	}
 	rc := ioroute.Case{Start: c.Start, End: c.End, DurMS: c.DurMS, Class: "user-freeze", Text: "фриз пользователя " + c.Start.Format(time.RFC3339), Generic: true, UserFreeze: true}
+	rc.Text += pendingText
 	var best *iowatch.Case
 	var bestRoute ioroute.Case
 	for i := range s.cases {
@@ -945,19 +964,19 @@ func (s *ioService) routeUserFreeze(c *iowatch.Case) {
 		if machine.UserFreeze != nil || !slices.Contains(c.UserFreeze.Overlaps, machine.Start) {
 			continue
 		}
-		if s.owners == nil {
-			continue
-		}
-		attributed, err := s.owners.routeCase(machine)
-		if err != nil {
-			s.a.warn("io", "хозяин машинного случая фриза пользователя", "err", err)
-		}
 		if best == nil || machine.DurMS > best.DurMS {
-			best, bestRoute = machine, attributed
+			best = machine
 		}
 	}
 	if best != nil {
-		rc.Owner, rc.TicketOwner, rc.Class = freezeTicketOwner(bestRoute.Owner), freezeTicketOwner(bestRoute.TicketOwner), "user-freeze"
+		if s.owners != nil {
+			attributed, err := s.owners.routeCase(best)
+			if err != nil && s.a != nil {
+				s.a.warn("io", "хозяин машинного случая фриза пользователя", "err", err)
+			}
+			bestRoute = attributed
+		}
+		rc.Owner, rc.TicketOwner, rc.Class = bestRoute.Owner, bestRoute.TicketOwner, "user-freeze"
 		rc.Victim = bestRoute.Victim
 		rc.Text += "; виновник: " + ioCaseLine(best)
 		// NoTicket transfers this user-freeze alert to the lead below; the forced lead route emits no project ticket.
@@ -972,12 +991,6 @@ func (s *ioService) routeUserFreeze(c *iowatch.Case) {
 		alive = s.aliveFunc()
 	}
 	s.act(s.route.Route(rc, alive))
-}
-
-var freezeOwnerSuffix = regexp.MustCompile(`-[0-9a-f]{7,8}$`)
-
-func freezeTicketOwner(owner string) string {
-	return freezeOwnerSuffix.ReplaceAllString(owner, "")
 }
 
 // aliveFunc — жива ли сессия по реестру сейчас; реестр не читается — в сети (письмо покажет).

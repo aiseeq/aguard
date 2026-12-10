@@ -520,6 +520,36 @@ func TestUserFreezePSIStartupSeedsExistingTotalsWithoutBackdatedFreeze(t *testin
 	}
 }
 
+func TestUserFreezeIOPressureSurvivesMissingCPUPressure(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "user.slice", "user-1000.slice", "user@1000.service", "session.slice", "plasma.service")
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{"io.pressure", "memory.pressure"} {
+		if err := os.WriteFile(filepath.Join(path, file), []byte("some avg10=0 total=0\nfull avg10=0 total=3000000\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	at := time.Now()
+	old := at.Add(-time.Second)
+	states := map[string]*sessionPSIState{path: {totals: psiTotals{at: old, ioValid: true, memValid: true}, history: []psiPoint{{
+		from: at.Add(-5 * time.Second), to: old, io: 0, mem: 0,
+	}}}}
+	sources := make(chan iowatch.UserFreezeSource, 1)
+	s := &ioService{a: &app{log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}, cgroupRoot: root, extra: make(chan func(), 3)}
+	inputs := newInputObserver()
+	inputs.devices["test"] = -1
+	inputs.last = at
+	s.observeSessionCgroup(context.Background(), iowatch.Default(), at, path, states, inputs, sources)
+	if len(sources) != 1 {
+		t.Fatalf("IO pressure was discarded without cpu.pressure: sources=%d state=%+v", len(sources), states[path])
+	}
+	if source := <-sources; source.Resource != "io" {
+		t.Fatalf("resource = %q, want io", source.Resource)
+	}
+}
+
 func TestUserFreezeOverlapsRecomputedWhenMachineCaseCloses(t *testing.T) {
 	base := time.Now().Truncate(time.Second)
 	s := &ioService{cfg: iowatch.Default(), bootID: "boot", series: iowatch.NewSeries(time.Minute), a: &app{log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}}

@@ -401,12 +401,20 @@ func (r *Recorder) Attach(series *Series, profiles *Profiles, live *Live) {
 // Pressure reports whether a fast step currently belongs to an open case.
 func (r *Recorder) Pressure() bool { return r.open != nil }
 
-// OpenStart reports the start of the current machine freeze, if one is open.
-func (r *Recorder) OpenStart() (time.Time, bool) {
-	if r.open == nil {
-		return time.Time{}, false
+// PendingCaseOverlap reports whether an open or detail-queued machine case may
+// overlap the supplied interval. Such cases have not yet been returned by Step.
+func (r *Recorder) PendingCaseOverlap(from, to time.Time) (open, queued bool) {
+	if r.open != nil && r.open.start.Before(to) && r.open.last.After(from) {
+		open = true
 	}
-	return r.open.start, true
+	for i := range r.waiting {
+		c := &r.waiting[i]
+		if c.Start.Before(to) && c.End.After(from) {
+			queued = true
+			break
+		}
+	}
+	return open, queued
 }
 
 // Step кладёт быстрый шаг; готовые случаи (с виновниками) возвращаются.

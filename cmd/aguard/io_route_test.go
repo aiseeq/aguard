@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/activity"
+	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/disk"
 	"github.com/aiseeq/aguard/internal/ioroute"
@@ -67,10 +68,44 @@ func TestSystemdRunUnitUsesExistingDiskPathOwner(t *testing.T) {
 		Lead: "lead", Table: map[string]string{root: "llmark-master"},
 	}}
 	c := iowatch.Case{DurMS: 2600, Culprits: &iowatch.Culprit{Main: "/user.slice/user-1000.slice/user@1000.service/app.slice/llmark-bfs-t.service",
-		MainProc: "bash(10)", ProcessDetails: map[string]iowatch.ProcessDetails{"bash(10)": {Cmdline: "/bin/bash /home/aisee/sc2/demu/bench-data/archive/r5/lane.sh", CWD: root}}}}
+		MainProc: "bash(10)", ProcessDetails: map[string]iowatch.ProcessDetails{"bash(10)": {Cmdline: "/bin/bash /home/aisee/sc2/demu/bench-data/archive/r5/lane.sh", CWD: "/"}}}}
 	rc, err := o.routeCase(&c)
 	if err != nil || rc.Owner != "llmark-master" {
 		t.Fatalf("unit route = %+v, %v; want llmark-master", rc, err)
+	}
+}
+
+func TestLiveLlmarkUnitOwnerFromCurrentConfig(t *testing.T) {
+	if os.Getenv("AGUARD_LIVE_OWNER_CHECK") != "1" {
+		t.Skip("set AGUARD_LIVE_OWNER_CHECK=1 for the laptop's current config")
+	}
+	home := "/home/aisee"
+	a := &app{home: home, cfgPath: config.Path(home), uid: os.Getuid(), log: slog.New(slog.NewTextHandler(os.Stderr, nil))}
+	cfg := iowatch.Default()
+	o := a.ioOwners(&cfg)
+	c := &iowatch.Culprit{Main: "/user.slice/user-1000.slice/user@1000.service/app.slice/llmark-bfs-t.service",
+		MainProc: "bash(10)", ProcessDetails: map[string]iowatch.ProcessDetails{"bash(10)": {
+			Cmdline: "/bin/bash /home/aisee/sc2/demu/bench-data/archive/r5/lane.sh", CWD: home,
+		}}}
+	owner, err := o.byCulpritProcess(c)
+	if err != nil {
+		t.Fatalf("live owner lookup: %v", err)
+	}
+	t.Logf("current config maps /home/aisee/sc2/demu/bench-data/archive/r5/lane.sh (cwd %s) to %q", home, owner)
+}
+
+func TestCulpritOwnerIgnoresOtherCgroupProcesses(t *testing.T) {
+	root := "/home/aisee/sc2/demu"
+	o := &ioOwnerFinder{home: "/home/aisee", table: map[string]string{}, pathOwners: &disk.Owners{
+		Lead: "lead", Table: map[string]string{root: "llmark-master"},
+	}}
+	c := &iowatch.Culprit{Main: "/user.slice/user-1000.slice/user@1000.service/app.slice/llmark-bfs-t.service",
+		MainProc: "lane(10)", ProcessDetails: map[string]iowatch.ProcessDetails{
+			"lane(10)":   {Cmdline: "glint check .", CWD: "/unknown"},
+			"chooks(20)": {Cmdline: "/home/aisee/git/chooks/bin/chooks", CWD: "/home/aisee/git/chooks"},
+		}}
+	if owner, err := o.byCulpritProcess(c); err != nil || owner != "" {
+		t.Fatalf("foreign process assigned owner %q, err=%v", owner, err)
 	}
 }
 
@@ -96,7 +131,7 @@ func TestUserFreezeChoosesLongestOverlapEvenWithoutOwner(t *testing.T) {
 	}
 }
 
-func TestUserFreezeTicketKeysCollapseOwnerCommitSuffix(t *testing.T) {
+func TestUserFreezeTicketKeyUsesGenericClassAcrossProcessNames(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
@@ -106,11 +141,11 @@ func TestUserFreezeTicketKeysCollapseOwnerCommitSuffix(t *testing.T) {
 	s.cfg = cfg
 	s.setRoute(cfg)
 	at := time.Now()
-	for i, owner := range []string{"chooks-4dba978", "chooks"} {
+	for i, process := range []string{"worker-a(10)", "worker-b(20)"} {
 		machine := iowatch.Case{Start: at.Add(time.Duration(i) * time.Second), End: at.Add(time.Duration(i) * time.Second), DurMS: 6000,
-			Culprits: &iowatch.Culprit{Main: "/system.slice/job.service"}}
+			Culprits: &iowatch.Culprit{Main: "/system.slice/job.service", MainProc: process}}
 		user := iowatch.Case{Start: machine.Start, End: machine.End, DurMS: 1000, UserFreeze: &iowatch.UserFreeze{InputUnknown: true, Overlaps: []time.Time{machine.Start}}}
-		s.owners = &ioOwnerFinder{units: map[string]string{"job.service": owner}}
+		s.owners = &ioOwnerFinder{units: map[string]string{"job.service": "chooks"}}
 		s.cases = []iowatch.Case{machine, user}
 		s.routeUserFreeze(&s.cases[1])
 	}
@@ -153,6 +188,37 @@ func TestUserFreezeTicketKeysCollapseOwnerCommitSuffix(t *testing.T) {
 	}
 }
 
+func TestUserFreezeSimilarOwnersKeepDistinctTicketKeys(t *testing.T) {
+	a, _ := testIOApp(t)
+	s := newIOService(context.Background(), a)
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+	s.cfg = cfg
+	s.setRoute(cfg)
+	at := time.Now()
+	for i, owner := range []string{"example", "example-deadbee"} {
+		machine := iowatch.Case{Start: at.Add(time.Duration(i) * time.Second), End: at.Add(time.Duration(i) * time.Second), DurMS: 3000,
+			Culprits: &iowatch.Culprit{Main: "/system.slice/job.service"}}
+		user := iowatch.Case{Start: machine.Start, End: machine.End, UserFreeze: &iowatch.UserFreeze{Overlaps: []time.Time{machine.Start}}}
+		s.owners = &ioOwnerFinder{units: map[string]string{"job.service": owner}}
+		s.cases = []iowatch.Case{machine, user}
+		s.routeUserFreeze(&s.cases[1])
+	}
+	got := map[string]bool{}
+	for range 2 {
+		var job ioTicketJob
+		select {
+		case job = <-s.tickets.queue:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for owner ticket")
+		}
+		got[job.owner+"/"+job.class] = true
+	}
+	if !got["example/user-freeze"] || !got["example-deadbee/user-freeze"] || len(got) != 2 {
+		t.Fatalf("similar project names collapsed ticket owners: %v", got)
+	}
+}
+
 func TestUserFreezeRoutesToLeadWithoutMachineOverlap(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
@@ -177,6 +243,60 @@ func TestUserFreezeRoutesToLeadWithoutMachineOverlap(t *testing.T) {
 	s.letters.Wait()
 	if !strings.Contains(logged.String(), "to=lead") || strings.Contains(logged.String(), "to=clickhouse-master") || len(s.tickets.queue) != 0 {
 		t.Fatalf("user freeze without overlap must reach lead: %s", logged.String())
+	}
+}
+
+func TestUserFreezeWaitsForOpenMachineCaseThenCapsAtTwoMinutes(t *testing.T) {
+	a, _ := testIOApp(t)
+	var logged bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logged, nil))
+	s := newIOService(context.Background(), a)
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+	s.cfg = cfg
+	s.setRoute(cfg)
+	start := time.Now().Truncate(time.Second)
+	s.rec = iowatch.NewRecorder(cfg)
+	s.rec.Step(iowatch.Step{At: start, IOFullUS: 600_000})
+	freezeAt := start.Add(time.Second)
+	s.cases = []iowatch.Case{{Start: freezeAt, End: freezeAt, UserFreeze: &iowatch.UserFreeze{InputUnknown: true}}}
+	s.routeReadyUserFreezes(freezeAt.Add(userFreezeOverlapWindow))
+	if s.cases[0].UserFreeze.Routed {
+		t.Fatal("freeze routed while overlapping machine case was open")
+	}
+	s.routeReadyUserFreezes(freezeAt.Add(userFreezeOverlapWindow + userFreezeCaseWaitLimit))
+	s.letters.Wait()
+	if !s.cases[0].UserFreeze.Routed || !strings.Contains(logged.String(), "машинный случай ещё идёт") || !strings.Contains(logged.String(), "to=lead") {
+		t.Fatalf("open case did not time out to lead with status: %s", logged.String())
+	}
+}
+
+func TestUserFreezeWaitsForClosedMachineCaseQueuedForDetails(t *testing.T) {
+	a, _ := testIOApp(t)
+	var logged bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logged, nil))
+	s := newIOService(context.Background(), a)
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+	s.cfg = cfg
+	s.setRoute(cfg)
+	start := time.Now().Truncate(time.Second)
+	s.rec = iowatch.NewRecorder(cfg)
+	s.rec.Step(iowatch.Step{At: start, IOFullUS: 600_000})
+	s.rec.Step(iowatch.Step{At: start.Add(4 * time.Second)}) // closes it, but detail coverage keeps it queued
+	freezeAt := start.Add(5 * time.Second)
+	if open, queued := s.rec.PendingCaseOverlap(freezeAt.Add(-userFreezeOverlapWindow), freezeAt.Add(userFreezeOverlapWindow)); open || !queued {
+		t.Fatalf("machine case state before freeze = open:%t queued:%t, want queued", open, queued)
+	}
+	s.cases = []iowatch.Case{{Start: freezeAt, End: freezeAt, UserFreeze: &iowatch.UserFreeze{InputUnknown: true}}}
+	s.routeReadyUserFreezes(freezeAt.Add(userFreezeOverlapWindow))
+	if s.cases[0].UserFreeze.Routed {
+		t.Fatal("freeze routed before the closed machine case's details were ready")
+	}
+	s.routeReadyUserFreezes(freezeAt.Add(userFreezeOverlapWindow + userFreezeCaseWaitLimit))
+	s.letters.Wait()
+	if !s.cases[0].UserFreeze.Routed || !strings.Contains(logged.String(), "машинный случай ещё ждёт деталей") {
+		t.Fatalf("queued case did not time out with details status: %s", logged.String())
 	}
 }
 
@@ -381,18 +501,29 @@ func TestUserFreezeWaitsForOpenMachineCaseStartedThirtySecondsEarlier(t *testing
 	s.setRoute(cfg)
 	base := time.Now().Add(-time.Minute)
 	s.rec = iowatch.NewRecorder(cfg)
-	s.rec.Step(iowatch.Step{At: base, IOFullUS: 80_000})
+	s.rec.Step(iowatch.Step{At: base, IOFullUS: 600_000})
 	freezeAt := base.Add(30 * time.Second)
+	for at := base.Add(time.Second); !at.After(freezeAt); at = at.Add(time.Second) {
+		s.rec.Step(iowatch.Step{At: at, IOFullUS: 600_000})
+	}
+	if open, queued := s.rec.PendingCaseOverlap(freezeAt.Add(-userFreezeOverlapWindow), freezeAt.Add(userFreezeOverlapWindow)); !open || queued {
+		t.Fatalf("machine case state before freeze = open:%t queued:%t, want open", open, queued)
+	}
 	s.cases = []iowatch.Case{{Start: freezeAt, End: freezeAt, DurMS: 1000, UserFreeze: &iowatch.UserFreeze{InputUnknown: true}}}
 	ready := freezeAt.Add(userFreezeOverlapWindow + time.Second)
 	s.routeReadyUserFreezes(ready)
 	if s.cases[0].UserFreeze.Routed {
 		t.Fatal("user freeze routed while an overlapping machine case was still open")
 	}
-	for i := 1; i <= 5; i++ {
-		s.rec.Step(iowatch.Step{At: base.Add(time.Duration(i) * time.Second)})
+	stepsToCoverDetails := int((s.cfg.DetailIdle.D() + s.cfg.Detail.D() + s.cfg.Gap.D() + 4*s.cfg.Step.D()) / s.cfg.Step.D())
+	for i := 1; i <= stepsToCoverDetails; i++ {
+		s.rec.Step(iowatch.Step{At: freezeAt.Add(time.Duration(i) * time.Second)})
 	}
-	s.routeReadyUserFreezes(ready.Add(time.Second))
+	finishedAt := freezeAt.Add(time.Duration(stepsToCoverDetails) * time.Second)
+	if open, queued := s.rec.PendingCaseOverlap(freezeAt.Add(-userFreezeOverlapWindow), freezeAt.Add(userFreezeOverlapWindow)); open || queued {
+		t.Fatalf("machine case remained pending after closure/detail coverage: open:%t queued:%t", open, queued)
+	}
+	s.routeReadyUserFreezes(finishedAt)
 	if !s.cases[0].UserFreeze.Routed {
 		t.Fatal("user freeze stayed pending after the machine case closed")
 	}
