@@ -359,11 +359,18 @@ func saveUserFreezeCursor(path, cursor string) error {
 	return nil
 }
 
-func followKwinJournal(ctx context.Context, cursorPath string, out chan<- iowatch.UserFreezeSource, warn func(error)) {
-	cursor, err := readUserFreezeCursor(cursorPath)
-	if err != nil {
-		warn(err)
-		return
+// kwinLineFunc принимает прочитанную строку журнала kwin: hang — фриз или nil. save — курсор можно писать в файл сейчас;
+// нет — в нём фриз, чей случай ещё не на диске: курсор запишет save случаев.
+type kwinLineFunc func(cursor string, hang *iowatch.UserFreezeSource) (save bool)
+
+// followKwinJournal читает журнал kwin с cursor; пустой — с сохранённого в cursorPath.
+func followKwinJournal(ctx context.Context, cursorPath, cursor string, line kwinLineFunc, warn func(error)) {
+	if cursor == "" {
+		var err error
+		if cursor, err = readUserFreezeCursor(cursorPath); err != nil {
+			warn(err)
+			return
+		}
 	}
 	if cursor == "" {
 		seedCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -381,7 +388,7 @@ func followKwinJournal(ctx context.Context, cursorPath string, out chan<- iowatc
 	}
 	for ctx.Err() == nil {
 		var stop, invalidCursor bool
-		cursor, stop, invalidCursor = followKwinJournalOnce(ctx, cursor, cursorPath, out, warn)
+		cursor, stop, invalidCursor = followKwinJournalOnce(ctx, cursor, cursorPath, line, warn)
 		if stop {
 			return
 		}
@@ -407,7 +414,7 @@ func followKwinJournal(ctx context.Context, cursorPath string, out chan<- iowatc
 	}
 }
 
-func followKwinJournalOnce(ctx context.Context, cursor, cursorPath string, out chan<- iowatch.UserFreezeSource, warn func(error)) (string, bool, bool) {
+func followKwinJournalOnce(ctx context.Context, cursor, cursorPath string, accept kwinLineFunc, warn func(error)) (string, bool, bool) {
 	args := []string{"--follow", "--no-pager", "--output=json", "--after-cursor=" + cursor, "_SYSTEMD_USER_UNIT=plasma-kwin_wayland.service", "SYSLOG_IDENTIFIER=kwin_wayland"}
 	cmd := exec.CommandContext(ctx, "journalctl", args...)
 	stdout, err := cmd.StdoutPipe()
@@ -428,20 +435,24 @@ func followKwinJournalOnce(ctx context.Context, cursor, cursorPath string, out c
 		if !ok {
 			continue
 		}
-		cursor = line.Cursor
-		if err := saveUserFreezeCursor(cursorPath, cursor); err != nil {
-			warn(fmt.Errorf("save kwin journal cursor: %w", err))
-		}
 		at, isHang, parseErr := kwinHangTime(line)
 		if parseErr != nil {
 			warn(fmt.Errorf("parse kwin journal timestamp %q: %w", line.Realtime, parseErr))
 		}
+		var hang *iowatch.UserFreezeSource
 		if isHang {
-			select {
-			case out <- iowatch.UserFreezeSource{Kind: "kwin", At: at}:
-			case <-ctx.Done():
-				return cursor, true, false
-			}
+			hang = &iowatch.UserFreezeSource{Kind: "kwin", At: at}
+		}
+		save := accept(line.Cursor, hang)
+		if ctx.Err() != nil {
+			return cursor, true, false
+		}
+		cursor = line.Cursor
+		if !save {
+			continue
+		}
+		if err := saveUserFreezeCursor(cursorPath, cursor); err != nil {
+			warn(fmt.Errorf("save kwin journal cursor: %w", err))
 		}
 	}
 	invalidCursor := false
@@ -656,7 +667,26 @@ func sessionCgroups(root string) ([]string, error) {
 	return allSessionCgroups(root)
 }
 
-func (s *ioService) runUserFreezeObservation(ctx context.Context, cfg iowatch.Config) {
+// kwinLine — строка журнала kwin в цикле io: фриз становится случаем, и курсор с этого места держится в kwinCursor,
+// пока случаи не на диске: после аварии журнал перечитывается с курсора в файле, фриз не теряется.
+func (s *ioService) kwinLine(cursor string, hang *iowatch.UserFreezeSource, inputs *inputObserver) (save bool) {
+	if (hang == nil || !s.acceptUserFreeze(*hang, inputs)) && s.kwinCursor == "" {
+		return true
+	}
+	s.kwinCursor = cursor
+	return false
+}
+
+// saveKwinCursor пишет курсор журнала kwin, прочитанный к записанной копии случаев.
+func (s *ioService) saveKwinCursor(cursor string) error {
+	return saveUserFreezeCursor(filepath.Join(filepath.Dir(s.path), kwinCursorFile), cursor)
+}
+
+// kwinCursorFile — курсор журнала kwin рядом со случаями.
+const kwinCursorFile = "kwin.cursor"
+
+// runUserFreezeObservation ведёт фризы пользователя; cursor — место в журнале kwin, ещё не записанное на диск.
+func (s *ioService) runUserFreezeObservation(ctx context.Context, cfg iowatch.Config, cursor string) {
 	inputs := newInputObserver()
 	defer inputs.close()
 	sources := make(chan iowatch.UserFreezeSource, 128)
@@ -668,7 +698,17 @@ func (s *ioService) runUserFreezeObservation(ctx context.Context, cfg iowatch.Co
 	if _, pollErr := inputs.poll(time.Now(), procDevices, true); pollErr != nil {
 		s.warnInputPoll(ctx, time.Now(), pollErr)
 	}
-	go followKwinJournal(ctx, filepath.Join(filepath.Dir(s.path), "kwin.cursor"), sources, func(err error) {
+	line := func(cursor string, hang *iowatch.UserFreezeSource) bool {
+		save := make(chan bool, 1)
+		s.post(ctx, func() { save <- s.kwinLine(cursor, hang, inputs) })
+		select {
+		case ok := <-save:
+			return ok
+		case <-ctx.Done():
+			return false
+		}
+	}
+	go followKwinJournal(ctx, filepath.Join(filepath.Dir(s.path), kwinCursorFile), cursor, line, func(err error) {
 		now := time.Now()
 		s.post(ctx, func() { s.warn(now, "user-freeze-kwin", "журнал kwin", err) })
 	})
@@ -893,16 +933,20 @@ func userFreezeMachineRange(series *iowatch.Series, start, end time.Time) []iowa
 	return append([]iowatch.MachineSecond(nil), rows[first:last]...)
 }
 
-func (s *ioService) acceptUserFreeze(source iowatch.UserFreezeSource, inputs *inputObserver) {
-	s.acceptUserFreezeAt(source, inputs, time.Now())
+func (s *ioService) acceptUserFreeze(source iowatch.UserFreezeSource, inputs *inputObserver) bool {
+	return s.acceptUserFreezeAt(source, inputs, time.Now())
 }
 
-func (s *ioService) acceptUserFreezeAt(source iowatch.UserFreezeSource, inputs *inputObserver, observedAt time.Time) {
+// acceptUserFreezeAt добавляет признак фриза в случай; нет — признак отброшен или уже принят (журнал перечитан).
+func (s *ioService) acceptUserFreezeAt(source iowatch.UserFreezeSource, inputs *inputObserver, observedAt time.Time) bool {
+	if s.knownKwinHang(source) {
+		return false
+	}
 	age, unknown := inputs.age(source.At, observedAt)
 	if observedAt.Sub(source.At) > userJournalStale {
 		unknown, age = true, nil // delayed journal delivery is retained, with input confidence marked unknown
 	} else if !userFreezeInputAccept(age, unknown) {
-		return
+		return false
 	}
 	for i := range s.cases {
 		c := &s.cases[i]
@@ -924,7 +968,7 @@ func (s *ioService) acceptUserFreezeAt(source iowatch.UserFreezeSource, inputs *
 			c.UserFreeze.InputAgeMS = age
 		}
 		s.refreshUserFreezeOverlapsFor(c)
-		return
+		return true
 	}
 	uf := &iowatch.UserFreeze{Sources: []iowatch.UserFreezeSource{source}, InputUnknown: unknown}
 	if !unknown {
@@ -935,6 +979,25 @@ func (s *ioService) acceptUserFreezeAt(source iowatch.UserFreezeSource, inputs *
 	s.cases = append(s.cases, iowatch.Case{Start: start, End: start, DurMS: 0, UserFreeze: uf, BootID: s.bootID})
 	s.refreshUserFreezeOverlapsFor(&s.cases[len(s.cases)-1])
 	s.a.log.Info("aguard io: фриз пользователя", "source", source.Kind, "cgroup", source.Cgroup, "input_unknown", unknown)
+	return true
+}
+
+// knownKwinHang — фриз журнала kwin с этим моментом уже есть в случаях.
+func (s *ioService) knownKwinHang(source iowatch.UserFreezeSource) bool {
+	if source.Kind != "kwin" {
+		return false
+	}
+	for i := range s.cases {
+		if s.cases[i].UserFreeze == nil {
+			continue
+		}
+		for _, known := range s.cases[i].UserFreeze.Sources {
+			if known.Kind == source.Kind && known.At.Equal(source.At) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *ioService) refreshUserFreezeOverlapsNear(machine iowatch.Case) {

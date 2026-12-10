@@ -858,7 +858,7 @@ func TestFollowKwinJournalOnceClassifiesCursorFailure(t *testing.T) {
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	warnings := 0
-	cursor, stopped, invalid := followKwinJournalOnce(t.Context(), "bad-cursor", filepath.Join(dir, "cursor"), make(chan iowatch.UserFreezeSource, 1), func(error) { warnings++ })
+	cursor, stopped, invalid := followKwinJournalOnce(t.Context(), "bad-cursor", filepath.Join(dir, "cursor"), func(string, *iowatch.UserFreezeSource) bool { return true }, func(error) { warnings++ })
 	if cursor != "bad-cursor" || stopped || !invalid || warnings != 1 {
 		t.Fatalf("cursor error classification: cursor=%q stopped=%t invalid=%t warnings=%d", cursor, stopped, invalid, warnings)
 	}
@@ -900,10 +900,16 @@ func TestKwinJournalSeedsAtEndAndResumesFromSavedCursor(t *testing.T) {
 		t.Helper()
 		ctx, cancel := context.WithCancel(context.Background())
 		sources := make(chan iowatch.UserFreezeSource, 4)
+		line := func(_ string, hang *iowatch.UserFreezeSource) bool {
+			if hang != nil {
+				sources <- *hang
+			}
+			return true
+		}
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			followKwinJournal(ctx, cursorPath, sources, func(err error) { t.Errorf("followKwinJournal: %v", err) })
+			followKwinJournal(ctx, cursorPath, "", line, func(err error) { t.Errorf("followKwinJournal: %v", err) })
 		}()
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
@@ -945,6 +951,78 @@ func TestKwinJournalSeedsAtEndAndResumesFromSavedCursor(t *testing.T) {
 	second := run()
 	if len(second) == 0 || strings.Contains(strings.Join(second, "\n"), "--show-cursor") || !strings.Contains(second[0], "--after-cursor=end-1") {
 		t.Fatalf("resumed journal commands = %q", second)
+	}
+}
+
+// Авария между приёмом фриза и записью случаев: курсор в файле стоит до фриза, после загрузки фриз читается снова и
+// принимается ровно один раз — и когда случай уже на диске, а курсор ещё нет.
+func TestKwinCursorWaitsForCases(t *testing.T) {
+	base := time.Now().Truncate(time.Second)
+	newService := func(dir string, cases []iowatch.Case) (*ioService, *inputObserver) {
+		inputs := newInputObserver()
+		inputs.devices["test"], inputs.last = -1, base
+		return &ioService{
+			ctx: t.Context(), extra: make(chan func(), 4), cases: cases, cfg: iowatch.Default(), bootID: "boot",
+			path: filepath.Join(dir, "cases.jsonl"), coverPath: filepath.Join(dir, "coverage.json"),
+			profilesPath: filepath.Join(dir, "profiles.jsonl"), seriesPath: filepath.Join(dir, "series.jsonl"),
+			series: iowatch.NewSeries(time.Minute), cover: iowatch.NewCoverer(iowatch.CoverRecord{}, time.Now()),
+			a: &app{log: slog.New(slog.DiscardHandler)},
+		}, inputs
+	}
+	hang := iowatch.UserFreezeSource{Kind: "kwin", At: base}
+	s, inputs := newService(t.TempDir(), nil)
+	if !s.kwinLine("c1", nil, inputs) {
+		t.Fatal("строка без фриза держит курсор")
+	}
+	if s.kwinLine("c2", &hang, inputs) || s.kwinLine("c3", nil, inputs) {
+		t.Fatal("курсор ушёл за фриз, чей случай не на диске")
+	}
+	s.save()
+	select {
+	case done := <-s.extra: // курсор записан к случаям
+		done()
+	case <-time.After(10 * time.Second):
+		t.Fatal("копия случаев не записала курсор")
+	}
+	got, err := readUserFreezeCursor(filepath.Join(filepath.Dir(s.path), kwinCursorFile))
+	if err != nil || got != "c3" || s.kwinCursor != "" || !s.kwinLine("c4", nil, inputs) {
+		t.Fatalf("после записи случаев: курсор %q (%v), держится %q", got, err, s.kwinCursor)
+	}
+	saved, err := iowatch.LoadCases(s.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, inputs := newService(t.TempDir(), saved)
+	if !again.kwinLine("c2", &hang, inputs) || len(again.cases) != 1 || len(again.cases[0].UserFreeze.Sources) != 1 {
+		t.Fatalf("перечитанный фриз принят второй раз: %+v", again.cases)
+	}
+}
+
+// Читатель журнала пишет курсор в файл, только когда строку разрешено считать сохранённой.
+func TestFollowKwinJournalSavesAcceptedCursorOnly(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	row := `{"__CURSOR":"%s","_SYSTEMD_USER_UNIT":"plasma-kwin_wayland.service","SYSLOG_IDENTIFIER":"kwin_wayland","MESSAGE":"%s","__REALTIME_TIMESTAMP":"1796000000000000"}`
+	script := "#!/bin/sh\necho '" + fmt.Sprintf(row, "c1", "обычная") + "'\necho '" + fmt.Sprintf(row, "c2", "The main thread was hanging temporarily!") + "'\n"
+	if err := os.WriteFile(filepath.Join(bin, "journalctl"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	path := filepath.Join(dir, "cursor")
+	hangs := 0
+	line := func(_ string, hang *iowatch.UserFreezeSource) bool {
+		if hang != nil {
+			hangs++
+		}
+		return hang == nil
+	}
+	cursor, _, _ := followKwinJournalOnce(t.Context(), "c0", path, line, func(err error) { t.Error(err) })
+	saved, err := readUserFreezeCursor(path)
+	if err != nil || hangs != 1 || cursor != "c2" || saved != "c1" {
+		t.Fatalf("фризов %d, курсор %q, в файле %q (%v)", hangs, cursor, saved, err)
 	}
 }
 

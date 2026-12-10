@@ -325,22 +325,24 @@ type ioService struct {
 	cfg          iowatch.Config
 	// Ряд, накопление профилей и живое состояние — дольше цикла замера: каждый Recorder получает их
 	// через Attach. live читают и соединения сокета (под своим мьютексом).
-	series    *iowatch.Series
-	profiles  *iowatch.Profiles
-	live      *iowatch.Live
-	ended     []iowatch.Profile // профили кончившихся cgroup в сроке profiles_keep
-	rec       *iowatch.Recorder
-	extra     chan func()
-	saveMu    sync.Mutex
-	saveSeq   atomic.Uint64
-	restart   context.CancelFunc
-	restarted bool
-	gen       int // номер цикла замера: итог фоновой работы прошлого цикла не применяется
-	warnings  ioWarningLimiter
-	passAt    time.Time // следующая отметка прохода в учёте срабатываний
-	cases     []iowatch.Case
-	cover     *iowatch.Coverer // учёт покрытия замера: шаги продлевают интервал, перезапуск цикла — новый
-	offSaveAt time.Time        // mode=off: следующая копия учёта (housekeep не идёт)
+	series   *iowatch.Series
+	profiles *iowatch.Profiles
+	live     *iowatch.Live
+	ended    []iowatch.Profile // профили кончившихся cgroup в сроке profiles_keep
+	rec      *iowatch.Recorder
+	extra    chan func()
+	saveMu   sync.Mutex
+	saveSeq  atomic.Uint64
+	// kwinCursor — место в журнале kwin, дочитанное после фриза, чей случай ещё не на диске; пусто — в файле последнее.
+	kwinCursor string
+	restart    context.CancelFunc
+	restarted  bool
+	gen        int // номер цикла замера: итог фоновой работы прошлого цикла не применяется
+	warnings   ioWarningLimiter
+	passAt     time.Time // следующая отметка прохода в учёте срабатываний
+	cases      []iowatch.Case
+	cover      *iowatch.Coverer // учёт покрытия замера: шаги продлевают интервал, перезапуск цикла — новый
+	offSaveAt  time.Time        // mode=off: следующая копия учёта (housekeep не идёт)
 	// Маршрут случаев от alert_min (тикет alert-async): письма хозяину или лиду, тикеты — горутиной tickets.
 	route               *ioroute.Router
 	owners              *ioOwnerFinder
@@ -534,6 +536,8 @@ func (s *ioService) saveStop(now time.Time) {
 	defer s.saveMu.Unlock()
 	if err := iowatch.SaveCases(s.path, s.kept(now)); err != nil {
 		s.a.warn("io", "сводки случаев при остановке", "err", err)
+	} else if err := s.saveKwinCursor(s.kwinCursor); err != nil {
+		s.a.warn("io", "курсор журнала kwin при остановке", "err", err)
 	}
 	if err := iowatch.SaveCoverage(s.coverPath, s.keptCover(now)); err != nil {
 		s.a.warn("io", "учёт покрытия при остановке", "err", err)
@@ -679,17 +683,34 @@ func (s *ioService) keptProfiles(now time.Time) []iowatch.Profile {
 func (s *ioService) save() {
 	now := time.Now()
 	cases, profiles, cover := iowatch.CloneCases(s.kept(now)), slices.Clone(s.keptProfiles(now)), s.keptCover(now)
-	seq := s.saveSeq.Add(1)
+	seq, cursor := s.saveSeq.Add(1), s.kwinCursor
 	go func() {
 		s.saveMu.Lock()
 		defer s.saveMu.Unlock()
 		if seq != s.saveSeq.Load() {
 			return
 		}
-		s.postWarn(s.ctx, time.Now(), "save", "сводки случаев", iowatch.SaveCases(s.path, cases))
+		if err := iowatch.SaveCases(s.path, cases); err != nil {
+			s.postWarn(s.ctx, time.Now(), "save", "сводки случаев", err)
+		} else if cursor != "" {
+			s.saveKwinCursorAfterCases(cursor)
+		}
 		s.postWarn(s.ctx, time.Now(), "save-coverage", "учёт покрытия", iowatch.SaveCoverage(s.coverPath, cover))
 		s.postWarn(s.ctx, time.Now(), "save-profiles", "профили cgroup", iowatch.SaveProfiles(s.profilesPath, profiles))
 	}()
+}
+
+// saveKwinCursorAfterCases пишет курсор журнала kwin к записанным случаям; дочитанный дальше ждёт следующей копии.
+func (s *ioService) saveKwinCursorAfterCases(cursor string) {
+	if err := s.saveKwinCursor(cursor); err != nil {
+		s.postWarn(s.ctx, time.Now(), "save-kwin-cursor", "курсор журнала kwin", err)
+		return
+	}
+	s.post(s.ctx, func() {
+		if s.kwinCursor == cursor {
+			s.kwinCursor = ""
+		}
+	})
 }
 
 // wait — пауза, в которой исполняются действия extra (запросы сигналов, итог письма).
@@ -734,7 +755,7 @@ func (s *ioService) run(cfg iowatch.Config) (err error) {
 	s.resizeSeries(cfg)
 	s.rec.Attach(s.series, s.profiles, s.live)
 	go s.housekeep(ctx, s.gen, cfg.Keep.D())
-	go s.runUserFreezeObservation(ctx, cfg)
+	go s.runUserFreezeObservation(ctx, cfg, s.kwinCursor)
 	err = runIOSampling(ctx, cfg, iowatch.SystemRoots(), s, s.extra)
 	if s.restarted {
 		return errIORestart
