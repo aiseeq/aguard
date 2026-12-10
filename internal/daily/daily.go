@@ -103,6 +103,30 @@ func (s Store[T]) Rotate(now time.Time, keep time.Duration) error {
 	return errors.Join(errs...)
 }
 
+// Prune удаляет из dir файлы <день><ext> старше keep; прочие имена не трогает. Для дневных файлов не JSONL (сводки).
+func Prune(dir, ext string, now time.Time, keep time.Duration) error {
+	ents, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("старые сводки %s: %w", dir, err)
+	}
+	var errs []error
+	for _, e := range ents {
+		day, ok := strings.CutSuffix(e.Name(), ext)
+		if !ok {
+			continue
+		}
+		t, err := time.ParseInLocation(dayForm, day, now.Location())
+		if err != nil || now.Sub(t) <= keep { // имя не день — не сводка
+			continue
+		}
+		errs = append(errs, os.Remove(filepath.Join(dir, e.Name())))
+	}
+	return errors.Join(errs...)
+}
+
 // dayOf — день из имени файла записей и сжат ли он. Имя проверяется по форме
 // dayForm (цифры и дефисы на своих местах); сам день разбирает вызывающий.
 func dayOf(name string) (day string, gz, ok bool) {

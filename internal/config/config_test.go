@@ -95,6 +95,15 @@ func TestClaudeTmpAgeMinimumIs24Hours(t *testing.T) {
 	}
 }
 
+func TestAgentWritesMinAgeMaximumIs12Hours(t *testing.T) {
+	if _, err := Load(write(t, "[agent_writes]\nmin_age = \"12h\"\n"), home, 1000); err != nil {
+		t.Fatalf("agent_writes.min_age at 12h rejected: %v", err)
+	}
+	if _, err := Load(write(t, "[agent_writes]\nmin_age = \"12h1m\"\n"), home, 1000); err == nil {
+		t.Fatal("agent_writes.min_age above 12h accepted")
+	}
+}
+
 func write(t *testing.T, body string) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "config.toml")

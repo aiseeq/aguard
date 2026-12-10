@@ -63,6 +63,20 @@ func TestTrackOnceSharedReleasesOnRestart(t *testing.T) {
 	}
 }
 
+func TestTrackInstancesDisablesAgentWritesWhenOff(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(configPath, []byte("[agent_writes]\nmode = \"off\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := &app{home: dir, stateDir: filepath.Join(dir, "state"), cfgPath: configPath, log: slog.New(slog.DiscardHandler)}
+	for _, instance := range a.trackInstances() {
+		if instance.Name == "track-agent-writes" {
+			t.Fatal("track-agent-writes is enabled while agent_writes.mode=off")
+		}
+	}
+}
+
 func TestTrackOnceOldHelperFallbackAndUpgrade(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "fds.sock")
 	legacy, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})

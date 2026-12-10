@@ -92,8 +92,8 @@ func (c AgentWritesConfig) Validate() error {
 	if c.Interval.D() <= 0 {
 		return errors.New("agent_writes.interval должен быть > 0")
 	}
-	if c.MinAge.D() < 0 {
-		return errors.New("agent_writes.min_age должен быть >= 0")
+	if c.MinAge.D() < 0 || c.MinAge.D() > 12*time.Hour {
+		return errors.New("agent_writes.min_age должен быть от 0 до 12h")
 	}
 	return nil
 }

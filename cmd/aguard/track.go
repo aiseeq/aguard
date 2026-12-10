@@ -84,6 +84,15 @@ func (a *app) trackInstances() []track.Config {
 	if cfgErr != nil {
 		a.warn("track", "конфиг для письма о pressure", "err", cfgErr)
 	}
+	if cfgErr == nil && cfg.AgentWrites.Mode == "off" {
+		kept := insts[:0]
+		for i := range insts {
+			if insts[i].Name != "track-agent-writes" {
+				kept = append(kept, insts[i])
+			}
+		}
+		insts = kept
+	}
 	for i := range insts {
 		if cfgErr == nil && insts[i].Name == "track" {
 			insts[i].Roots = slices.DeleteFunc(slices.Clone(cfg.Tmp.Roots), func(root string) bool { return root == "/var/tmp" })

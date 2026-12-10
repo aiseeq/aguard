@@ -615,6 +615,10 @@ func TestAgentWriteLateRecordMaturesIntoPreviousDay(t *testing.T) {
 	if report := readAgentWriteReport(t, a, "2026-12-08"); strings.Contains(report, "late-") {
 		t.Fatalf("вчерашняя запись попала в сводку нового дня:\n%s", report)
 	}
+	st, err := readAgentWritesState(filepath.Join(a.stateDir, "agent-writes", "state.json"))
+	if err != nil || st.PrevDate != "" {
+		t.Fatalf("сводка прошлого дня остаётся открытой после созревания: date=%q err=%v", st.PrevDate, err)
+	}
 }
 
 // Возврат 4, п. 2: трекер не знал исходного файла переименования (переполнение очереди,
@@ -672,5 +676,171 @@ func TestAgentWriteBrokenStateIsSetAsideAndReseeded(t *testing.T) {
 	runAgentWrites(t, a, ownerDir, now.Add(2*time.Minute))
 	if report := readAgentWriteReport(t, a, "2026-12-08"); !strings.Contains(report, "сессия Claude reseed → after-reseed") {
 		t.Fatalf("после засева заново сводка не пишется:\n%s", report)
+	}
+}
+
+func TestAgentWriteBrokenStateKeepsExistingDailyReport(t *testing.T) {
+	a, ownerDir, _, _ := makeAgentWriteApp(t)
+	a.log = slog.New(slog.DiscardHandler)
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	runAgentWrites(t, a, ownerDir, now)
+	old := filepath.Join(a.home, "already-reported")
+	if err := os.WriteFile(old, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: now.Add(time.Minute), Ev: record.EvCreate, Path: old, Owner: &record.Owner{Session: &record.Session{Name: "before-corruption"}}})
+	runAgentWrites(t, a, ownerDir, now.Add(2*time.Minute))
+	statePath := filepath.Join(a.stateDir, "agent-writes", "state.json")
+	if err := os.WriteFile(statePath, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runAgentWrites(t, a, ownerDir, now.Add(3*time.Minute))
+	if report := readAgentWriteReport(t, a, "2026-12-08"); !strings.Contains(report, "before-corruption → already-reported") {
+		t.Fatalf("повторный засев затёр готовую сводку:\n%s", report)
+	}
+}
+
+func TestAgentWritePendingDeleteCannotBeClaimedByRecreatedName(t *testing.T) {
+	a, ownerDir, _, _ := makeAgentWriteApp(t)
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	path := filepath.Join(a.home, "deleted-then-foreign")
+	run := func(at time.Time) {
+		t.Helper()
+		if _, err := a.agentWritesRoundWithOwners(at, config.AgentWritesConfig{Mode: "log", MinAge: policy.Duration(time.Hour)}, nil, []string{ownerDir}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(now)
+	if err := os.WriteFile(path, []byte("agent"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: now.Add(time.Minute), Ev: record.EvCreate, Path: path, Owner: &record.Owner{Session: &record.Session{Name: "creator"}}})
+	run(now.Add(2 * time.Minute))
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: now.Add(3 * time.Minute), Ev: record.EvDelete, Path: path})
+	if err := os.WriteFile(path, []byte("foreign"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run(now.Add(4 * time.Minute))
+	run(now.Add(2 * time.Hour))
+	if report := readAgentWriteReport(t, a, "2026-12-08"); strings.Contains(report, "deleted-then-foreign") {
+		t.Fatalf("удалённое ожидание приписало агенту чужое пересоздание:\n%s", report)
+	}
+}
+
+func TestAgentWriteOlderOpenDaySurvivesAnotherDateChange(t *testing.T) {
+	a, ownerDir, _, _ := makeAgentWriteApp(t)
+	cfg := config.AgentWritesConfig{Mode: "log", MinAge: policy.Duration(12 * time.Hour)}
+	run := func(at time.Time) {
+		t.Helper()
+		if _, err := a.agentWritesRoundWithOwners(at, cfg, nil, []string{ownerDir}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	day1 := time.Date(2026, 12, 7, 23, 50, 0, 0, time.Local)
+	run(day1)
+	path := filepath.Join(a.home, "old-day-pending")
+	if err := os.WriteFile(path, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: day1.Add(time.Minute), Ev: record.EvCreate, Path: path, Owner: &record.Owner{Session: &record.Session{Name: "old-day"}}})
+	run(day1.Add(2 * time.Minute))
+	run(time.Date(2026, 12, 8, 0, 5, 0, 0, time.Local))
+	run(time.Date(2026, 12, 9, 0, 5, 0, 0, time.Local))
+	if report := readAgentWriteReport(t, a, "2026-12-07"); !strings.Contains(report, "old-day-pending") {
+		t.Fatalf("смена даты затёрла ещё открытую сводку прошлого дня:\n%s", report)
+	}
+}
+
+func TestMatureAgentWritesUsesLstatForDanglingSymlink(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dangling")
+	if err := os.Symlink(filepath.Join(filepath.Dir(path), "missing-target"), path); err != nil {
+		t.Fatal(err)
+	}
+	st := agentWritesState{Pending: []agentWritePending{{agentWriteOccurrence: agentWriteOccurrence{Path: path, Creator: "test"}, T: time.Unix(1, 0)}}}
+	got := matureAgentWrites(&st, time.Unix(2, 0), 0)
+	if len(got) != 1 || got[0].Path != path {
+		t.Fatalf("dangling symlink was not treated as present: writes=%+v pending=%+v", got, st.Pending)
+	}
+}
+
+func TestAgentWriteExcludesClaudeCodeConfigSwapFiles(t *testing.T) {
+	a, ownerDir, _, _ := makeAgentWriteApp(t)
+	now := time.Date(2026, 12, 8, 10, 0, 0, 0, time.Local)
+	runAgentWrites(t, a, ownerDir, now)
+	owner := &record.Owner{Session: &record.Session{Name: "shop-master"}}
+	for _, name := range []string{".claude.json", ".claude.json.backup", ".claude.json.tmp"} {
+		path := filepath.Join(a.home, name)
+		if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: now.Add(time.Minute), Ev: record.EvCreate, Path: path, Owner: owner})
+	}
+	runAgentWrites(t, a, ownerDir, now.Add(2*time.Minute))
+	if report := readAgentWriteReport(t, a, "2026-12-08"); strings.Contains(report, ".claude.json") {
+		t.Fatalf("Claude Code settings swap noise was reported:\n%s", report)
+	}
+}
+
+// Записи вчерашнего и позапрошлого дня, дозревшие за простой демона, попадают каждая в свою сводку.
+func TestAgentWriteTwoDaysRipenedWhileStopped(t *testing.T) {
+	a, ownerDir, _, _ := makeAgentWriteApp(t)
+	cfg := config.AgentWritesConfig{Mode: "log", MinAge: policy.Duration(12 * time.Hour)}
+	run := func(at time.Time) {
+		t.Helper()
+		if _, err := a.agentWritesRoundWithOwners(at, cfg, nil, []string{ownerDir}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(name string, at time.Time) {
+		t.Helper()
+		path := filepath.Join(a.home, name)
+		if err := os.WriteFile(path, []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: at, Ev: record.EvCreate, Path: path, Owner: &record.Owner{Session: &record.Session{Name: "s"}}})
+		run(at.Add(time.Minute))
+	}
+	day := time.Date(2026, 12, 7, 23, 50, 0, 0, time.Local)
+	run(day)
+	write("first-day", day.Add(time.Minute))
+	write("second-day", day.Add(15*time.Minute)) // 08.12 00:05, первый день ещё открыт
+	run(day.AddDate(0, 0, 2))                    // 09.12 23:50 после простоя
+	for date, name := range map[string]string{"2026-12-07": "first-day", "2026-12-08": "second-day"} {
+		if report := readAgentWriteReport(t, a, date); !strings.Contains(report, name) {
+			t.Errorf("сводка %s без %s:\n%s", date, name, report)
+		}
+	}
+}
+
+// Сводка дня, в который состояние потеряно, остаётся целой и после полуночи, пока открыта как прошлая.
+func TestAgentWriteKeptReportSurvivesMidnight(t *testing.T) {
+	a, ownerDir, _, _ := makeAgentWriteApp(t)
+	report := filepath.Join(a.stateDir, "agent-writes", "2026-12-08.md")
+	if err := os.MkdirAll(filepath.Dir(report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(report, []byte("# Записи\nдо сбоя → запись\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.AgentWritesConfig{Mode: "log", MinAge: policy.Duration(time.Hour)}
+	late := time.Date(2026, 12, 8, 23, 50, 0, 0, time.Local)
+	path := filepath.Join(a.home, "late")
+	for i, at := range []time.Time{late, late.Add(5 * time.Minute), late.Add(15 * time.Minute), late.Add(20 * time.Minute), late.Add(2 * time.Hour)} {
+		if i == 1 {
+			if err := os.WriteFile(path, []byte("x"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			writeAgentWriteEvent(t, ownerDir, record.OwnersFile, record.Event{T: at.Add(-time.Minute), Ev: record.EvCreate, Path: path, Owner: &record.Owner{Session: &record.Session{Name: "s"}}})
+		}
+		if _, err := a.agentWritesRoundWithOwners(at, cfg, nil, []string{ownerDir}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := readAgentWriteReport(t, a, "2026-12-08")
+	if !strings.Contains(got, "до сбоя → запись") || !strings.Contains(got, "late") {
+		t.Fatalf("сводка дня сбоя: %s", got)
 	}
 }

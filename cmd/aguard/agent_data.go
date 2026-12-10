@@ -10,6 +10,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/agentdata"
 	"github.com/aiseeq/aguard/internal/config"
+	"github.com/aiseeq/aguard/internal/daily"
 	"github.com/aiseeq/aguard/internal/prune"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/yield"
@@ -119,6 +120,9 @@ func (a *app) writeAgentDataSummary(day, mode string, r agentdata.Report) error 
 	path := filepath.Join(a.dir("agent-data"), day+".txt")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("create agent-data summary directory: %w", err)
+	}
+	if err := daily.Prune(filepath.Dir(path), ".txt", time.Now(), activityKeep); err != nil {
+		return err
 	}
 	old, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {

@@ -65,3 +65,25 @@ func TestAppendToCompressedDay(t *testing.T) {
 		t.Errorf("после двух сжатий: %v, %v", got, err)
 	}
 }
+
+func TestPruneKeepsRecentAndForeign(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"2026-10-10.md", "2026-10-12.md", "2026-10-10.txt", "notes.md"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Prune(dir, ".md", time.Date(2026, 12, 10, 12, 0, 0, 0, time.Local), 60*24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	left, err := filepath.Glob(filepath.Join(dir, "*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range left {
+		left[i] = filepath.Base(left[i])
+	}
+	if want := []string{"2026-10-10.txt", "2026-10-12.md", "notes.md"}; !slices.Equal(left, want) {
+		t.Fatalf("осталось %v, нужно %v", left, want)
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/config"
+	"github.com/aiseeq/aguard/internal/daily"
 	"github.com/aiseeq/aguard/internal/disk"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/track"
@@ -40,6 +41,8 @@ type agentWritesState struct {
 	// её последних минут ждут порога.
 	PrevDate   string                 `json:"prev_date,omitempty"`
 	PrevEvents []agentWriteOccurrence `json:"prev_events,omitempty"`
+	// KeepDate — день засева, к которому сводка уже была (состояние потеряно или битое): она дополняется, не перезаписывается.
+	KeepDate string `json:"keep_date,omitempty"`
 }
 
 type agentWritePending struct {
@@ -124,6 +127,10 @@ func isUnder(path, root string) bool {
 }
 
 func excludedAgentWrite(path, home, tmpRoot string, traces []disk.TraceClass) bool {
+	base := filepath.Base(path)
+	if filepath.Dir(path) == home && strings.HasPrefix(base, ".claude.json") { // Claude Code заменяет файл через rename
+		return true
+	}
 	data := filepath.Join(home, "agent-data")
 	if isUnder(path, filepath.Join(data, ".trash")) || isUnder(path, filepath.Join(data, "ticket")) || isUnder(path, filepath.Join(data, "month")) {
 		return true
@@ -262,7 +269,7 @@ func (c *countingReader) Read(p []byte) (int, error) {
 // отобранные keep события. Без курсора при засеве (toEnd) курсор встаёт в конец файла
 // и журнал не читается: прошлое засев всё равно отбрасывает. Обрыв последней строки
 // при засеве даст одну битую строку в следующем круге — она пропускается, как в ParseEvents.
-func readAgentWriteLog(path string, cursor agentWriteLogCursor, exists, toEnd bool, keep func(record.Event) bool) ([]record.Event, agentWriteLogCursor, int64, error) {
+func readAgentWriteLog(path string, cursors map[[2]uint64]agentWriteLogCursor, toEnd bool, keep func(record.Event) bool) ([]record.Event, agentWriteLogCursor, int64, error) {
 	f, err := os.Open(path)
 	if os.IsNotExist(err) {
 		return nil, agentWriteLogCursor{}, 0, nil
@@ -280,6 +287,7 @@ func readAgentWriteLog(path string, cursor agentWriteLogCursor, exists, toEnd bo
 		return nil, agentWriteLogCursor{}, 0, fmt.Errorf("нет inode для журнала %s", path)
 	}
 	id := [2]uint64{uint64(stat.Dev), stat.Ino}
+	cursor, exists := cursors[id]
 	offset := int64(0)
 	switch {
 	case exists && cursor.Device == id[0] && cursor.Inode == id[1] && cursor.Offset <= info.Size():
@@ -338,27 +346,16 @@ func scanAgentWriteLogs(dirs []string, cursors []agentWriteLogCursor, toEnd bool
 	for _, dir := range dirs {
 		for _, name := range []string{record.RotatedOwner, record.OwnersFile} {
 			path := filepath.Join(dir, name)
-			info, err := os.Stat(path)
-			if os.IsNotExist(err) {
-				continue
-			}
-			if err != nil {
-				return nil, nil, readBytes, fmt.Errorf("stat журнала %s: %w", path, err)
-			}
-			idStat, ok := info.Sys().(*syscall.Stat_t)
-			if !ok {
-				return nil, nil, readBytes, fmt.Errorf("нет inode для журнала %s", path)
-			}
-			id := [2]uint64{uint64(idStat.Dev), idStat.Ino}
-			cursor, exists := byID[id]
-			got, next, n, err := readAgentWriteLog(path, cursor, exists, toEnd, keep)
+			got, next, n, err := readAgentWriteLog(path, byID, toEnd, keep)
 			readBytes += n
 			if err != nil {
 				return nil, nil, readBytes, err
 			}
 			events = append(events, got...)
-			byID[[2]uint64{next.Device, next.Inode}] = next
-			updated = append(updated, next)
+			if next.Inode != 0 {
+				byID[[2]uint64{next.Device, next.Inode}] = next
+				updated = append(updated, next)
+			}
 		}
 	}
 	return events, updated, readBytes, nil
@@ -500,6 +497,7 @@ func agentWritesFromEvents(events []record.Event, st *agentWritesState, roots []
 			if inRoots(event.Path) {
 				delete(present, event.Path)
 				removedAt[event.Path] = event.T
+				st.Pending = slices.DeleteFunc(st.Pending, func(p agentWritePending) bool { return p.Path == event.Path })
 			}
 			continue
 		default:
@@ -593,7 +591,7 @@ func (a *app) updatePrevAgentWritesDay(st *agentWritesState, writes []datedAgent
 		}
 	}
 	st.PrevEvents = compactAgentWriteEvents(st.PrevEvents)
-	if err := a.writeAgentWritesReport(st.PrevDate, st.PrevEvents, traces); err != nil {
+	if err := a.writeAgentWritesReport(st.PrevDate, st.PrevEvents, traces, st.PrevDate == st.KeepDate); err != nil {
 		return err
 	}
 	waiting := slices.ContainsFunc(st.Pending, func(p agentWritePending) bool { return p.T.Format("2006-01-02") <= st.PrevDate })
@@ -618,9 +616,44 @@ func pruneAgentWritesPresent(st *agentWritesState, roots []string) error {
 	return nil
 }
 
-func (a *app) writeAgentWritesReport(date string, events []agentWriteOccurrence, traces []disk.TraceClass) error {
+func (a *app) writeAgentWritesReport(date string, events []agentWriteOccurrence, traces []disk.TraceClass, preserve bool) error {
 	rows := agentWriteRows(events, a.home, a.agentWritesTmpRoot(), traces)
-	return record.WriteFileAtomic(filepath.Join(a.dir("agent-writes"), date+".md"), agentWritesReport(rows, date), agentWritesFileMode)
+	path := filepath.Join(a.dir("agent-writes"), date+".md")
+	current, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	updated := agentWritesReport(rows, date)
+	if preserve && len(current) > 0 {
+		lines := map[string]bool{}
+		for line := range strings.SplitSeq(string(current), "\n") {
+			lines[line] = true
+		}
+		var b strings.Builder
+		b.Write(current)
+		for _, line := range strings.Split(strings.TrimSuffix(string(updated), "\n"), "\n")[1:] {
+			if line != "" && !lines[line] {
+				b.WriteString(line)
+				b.WriteByte('\n')
+			}
+		}
+		updated = []byte(b.String())
+	}
+	return record.WriteFileAtomic(path, updated, agentWritesFileMode)
+}
+
+// updateAgentWritesDays дописывает открытую сводку прошлого дня, а при смене даты открывает сводку вчерашнего. Позапрошлый
+// день закрывается до смены: его записи при min_age не больше 12 часов к этому времени дозрели.
+func (a *app) updateAgentWritesDays(st *agentWritesState, date string, writes []datedAgentWrite, traces []disk.TraceClass) error {
+	if err := a.updatePrevAgentWritesDay(st, writes, traces); err != nil {
+		return err
+	}
+	if st.Date == date {
+		return nil
+	}
+	st.PrevDate, st.PrevEvents = st.Date, st.Events
+	st.Date, st.Events = date, nil
+	return a.updatePrevAgentWritesDay(st, writes, traces)
 }
 
 // loadAgentWritesState читает состояние; битый файл откладывает в .bad (строка в журнал) и
@@ -655,11 +688,20 @@ func (a *app) agentWritesRoundWithOwners(now time.Time, cfg config.AgentWritesCo
 	if err := os.MkdirAll(filepath.Dir(statePath), agentWritesDirMode); err != nil {
 		return 0, fmt.Errorf("создать каталог agent-writes: %w", err)
 	}
+	if err := daily.Prune(filepath.Dir(statePath), ".md", now, activityKeep); err != nil {
+		return 0, fmt.Errorf("очистить старые сводки agent-writes: %w", err)
+	}
 	tmpRoot := a.agentWritesTmpRoot()
 	roots := agentWritesRoots(a.home, tmpRoot)
 	seeding := !st.Seeded
 	if seeding {
 		st.SeedTime = now
+		report := filepath.Join(filepath.Dir(statePath), now.Format(time.DateOnly)+".md")
+		if _, err := os.Stat(report); err == nil { // сводка дня уже есть: состояние потеряно или битое
+			st.KeepDate = now.Format(time.DateOnly)
+		} else if !os.IsNotExist(err) {
+			return 0, fmt.Errorf("сводка agent-writes: %w", err)
+		}
 	}
 	if ownerDirs == nil {
 		ownerDirs = []string{record.TrackStateDir(a.home, "track"), record.TrackStateDir(a.home, "track-agent-writes")}
@@ -685,15 +727,7 @@ func (a *app) agentWritesRoundWithOwners(now time.Time, cfg config.AgentWritesCo
 	st.Pending = addAgentWritePending(st.Pending, append(created, listed...))
 	writes := matureAgentWrites(&st, now, cfg.MinAge.D())
 	date := now.Format("2006-01-02")
-	if st.Date != date {
-		if st.Date != "" && !seeding {
-			// сводка прошлого дня остаётся открытой, пока записи её последних минут ждут порога
-			st.PrevDate, st.PrevEvents = st.Date, st.Events
-		}
-		st.Date = date
-		st.Events = nil
-	}
-	if err := a.updatePrevAgentWritesDay(&st, writes, traces); err != nil {
+	if err := a.updateAgentWritesDays(&st, date, writes, traces); err != nil {
 		return readBytes, err
 	}
 	for _, w := range writes {
@@ -713,5 +747,5 @@ func (a *app) agentWritesRoundWithOwners(now time.Time, cfg config.AgentWritesCo
 	if err := record.WriteFileAtomic(statePath, stateBytes, agentWritesFileMode); err != nil {
 		return readBytes, err
 	}
-	return readBytes, a.writeAgentWritesReport(st.Date, st.Events, traces)
+	return readBytes, a.writeAgentWritesReport(st.Date, st.Events, traces, st.Date == st.KeepDate)
 }
