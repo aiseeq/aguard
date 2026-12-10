@@ -635,6 +635,31 @@ func TestLiveWorkerJobTmpRouting(t *testing.T) {
 	}
 }
 
+func TestFinishedWorkerJobTmpSummaryBelongsToMaster(t *testing.T) {
+	c := cfg()
+	c.Policy.BudgetGBM = 1
+	c.Policy.MinOwner = Size(1)
+	master := Target{Name: "alpha-master", Pid: 14, Socket: "/s/14.sock"}
+	live := newLive(tLead, master)
+	unit := "worker-job-2026-1207-owner.service"
+	live.worker[unit] = WorkerJob{ID: "2026-1207-owner", Master: master.Name}
+	owner := plainOwner("worker", me)
+	owner.Proc.Cgroup = "/user.slice/agents.slice/" + unit
+	items := c.Items([]record.Entry{entry("/tmp/worker-owned", gib, time.Hour, owner)}, me)
+	if err := ResolveWorkerJobs(items, live); err != nil {
+		t.Fatal(err)
+	}
+	groups := c.Over(t0, items, 1)
+	sums, _ := c.Plan(t0, groups, live, &UserState{}, 1)
+	if got := targets(sums); len(got) != 1 || got[0] != master.Name {
+		t.Fatalf("завершённое задание адресовано %v", got)
+	}
+	msg := c.Message(&sums[0], t0, false)
+	if strings.Contains(msg, "Записи не агентов") || sums[0].Lines[0].Rel != RelFighter {
+		t.Fatalf("строка worker не отнесена к мастеру: rel=%v message=%s", sums[0].Lines[0].Rel, msg)
+	}
+}
+
 func TestVarTmpWorkerLiveCreatorDoesNotSuppressUnheldEntry(t *testing.T) {
 	c := cfg()
 	master := Target{Name: "alpha-master", Pid: 14, Socket: "/s/14.sock"}

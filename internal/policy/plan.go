@@ -471,10 +471,11 @@ func Count(sums []Summary) int {
 }
 
 func relation(it *Item, s step, creatorAlive bool) Relation {
-	switch it.Class {
-	case ClassSession, ClassFighter:
+	worker := it.Class == ClassNonAgent && it.WorkerMaster != "" // боец worker: процесс вне сессий Claude, хозяин — мастер
+	switch {
+	case it.Class == ClassSession, it.Class == ClassFighter, worker:
 		switch {
-		case s.creator && it.Class == ClassFighter:
+		case s.creator && it.Class != ClassSession:
 			return RelFighter
 		case s.creator:
 			return RelOwn
@@ -482,9 +483,9 @@ func relation(it *Item, s step, creatorAlive bool) Relation {
 			return RelDeadOwner
 		}
 		return RelIgnored
-	case ClassNonAgent:
+	case it.Class == ClassNonAgent:
 		return RelNonAgent
-	case ClassOtherUID:
+	case it.Class == ClassOtherUID:
 		return RelOtherUID
 	}
 	return RelNoCreator
