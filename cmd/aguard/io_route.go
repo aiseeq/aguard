@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -646,6 +647,10 @@ func (t *ioTicketer) run(ctx context.Context) {
 	for _, job := range t.saved() {
 		retries = append(retries, ioTicketRetry{job: job})
 	}
+	ready := make(chan ioTicketJob, cap(t.queue))
+	var intake sync.WaitGroup
+	intake.Go(func() { t.intake(ctx, ready) })
+	defer intake.Wait()
 	var timer *time.Timer
 	var timerC <-chan time.Time
 	defer func() {
@@ -711,8 +716,7 @@ func (t *ioTicketer) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-timerC:
-		case job := <-t.queue:
-			t.save(&job)
+		case job := <-ready:
 			if err := t.apply(ctx, job); err != nil {
 				t.failed(job, err)
 				retries = append(retries, ioTicketRetry{job: job, at: time.Now().Add(delay)})
@@ -789,6 +793,23 @@ func (t *ioTicketer) saved() []ioTicketJob {
 		out = append(out, ioTicketJob{owner: f.Owner, class: f.Class, why: f.Why, cases: f.Cases, tk: f.Tk, lead: f.Lead, sendAuth: f.SendAuth, file: path})
 	}
 	return out
+}
+
+// intake — приём из очереди: тикет в файле раньше, чем run освободится от tk предыдущего, — авария его не теряет.
+func (t *ioTicketer) intake(ctx context.Context, ready chan<- ioTicketJob) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case job := <-t.queue:
+			t.save(&job)
+			select {
+			case ready <- job:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
 }
 
 func (t *ioTicketer) failed(job ioTicketJob, err error) {
@@ -947,7 +968,7 @@ func (s *ioService) seedRoute(cfg iowatch.Config, now time.Time) {
 		if c.End.Before(from) {
 			continue
 		}
-		if c.UserFreeze != nil && c.UserFreeze.Routed {
+		if c.UserFreeze != nil && c.UserFreeze.Routed && !c.UserFreeze.Unsent {
 			// письмо о фризе могло ждать конца паузы адресата
 			overlaps, best := s.freezeOverlaps(c)
 			rc := userFreezeCase(c, "", overlaps, best)
@@ -968,10 +989,19 @@ func (s *ioService) seedRoute(cfg iowatch.Config, now time.Time) {
 		seed = append(seed, rc)
 	}
 	slices.SortFunc(seed, func(x, y ioroute.Case) int { return x.End.Compare(y.End) })
-	s.route.Seed(seed, now)
+	s.route.Seed(seed, s.stoppedAt(now))
 	if len(seed) > 0 {
 		s.a.log.Info("aguard io: маршрут засеян", "cases", len(seed), "pending", s.route.Pending())
 	}
+}
+
+// stoppedAt — последний замер прежнего демона по учёту покрытия; учёта нет — now.
+func (s *ioService) stoppedAt(now time.Time) time.Time {
+	spans := s.cover.Record(now).Spans
+	if len(spans) == 0 {
+		return now
+	}
+	return spans[len(spans)-1].To
 }
 
 func (s *ioService) dayAlertable(c *iowatch.Case, cfg iowatch.Config) bool {

@@ -944,6 +944,37 @@ func TestSeedRouteKeepsPendingUserFreeze(t *testing.T) {
 	}
 }
 
+// Пауза лида кончилась, пока демон стоял: письмо уходит при запуске; кончилась до остановки — уже отправлено.
+func TestSeedRouteSendsLetterDueWhileStopped(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name    string
+		stopped time.Time
+		pending int
+	}{
+		{"в простой", now.Add(-5 * time.Minute), 1},
+		{"до остановки", now.Add(-30 * time.Second), 0},
+	} {
+		a, _ := testIOApp(t)
+		s := newIOService(context.Background(), a)
+		cfg := iowatch.Default()
+		cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+		s.cfg = cfg
+		s.cover = iowatch.NewCoverer(iowatch.CoverRecord{Start: now.Add(-time.Hour), Spans: []iowatch.Span{{From: now.Add(-time.Hour), To: tc.stopped, Mode: iowatch.ModeLog}}}, now)
+		for _, ago := range []time.Duration{61 * time.Minute, 6 * time.Minute} {
+			at := now.Add(-ago)
+			s.cases = append(s.cases, iowatch.Case{Start: at, End: at, DurMS: 3000, UserFreeze: &iowatch.UserFreeze{Routed: true}})
+		}
+		s.seedRoute(cfg, now)
+		if got := s.route.Pending(); got != tc.pending {
+			t.Errorf("%s: ждут письма %d, want %d", tc.name, got, tc.pending)
+		}
+		if got := len(s.route.Tick(now)); got != tc.pending {
+			t.Errorf("%s: действий при запуске %d, want %d", tc.name, got, tc.pending)
+		}
+	}
+}
+
 // Демон остановили до срока маршрута случая: новый запуск маршрутит его один раз, отправленный прежде — не трогает.
 func TestLoadRoutesCaseClosedBeforeStop(t *testing.T) {
 	a, _ := testIOApp(t)
@@ -1286,7 +1317,7 @@ func TestIOTicketerUnknownOwnerToLead(t *testing.T) {
 	}
 }
 
-// Демон остановили на незаведённом тикете (tk new упал, второй ещё в очереди): новый запуск заводит оба, третий — ничего.
+// Демон остановили на незаведённых тикетах (tk new упал, завис, ещё в очереди): новый запуск заводит все, следующий — ничего.
 func TestIOTicketerKeepsTicketsOverRestart(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged ticketTestLogBuffer
@@ -1324,10 +1355,18 @@ func TestIOTicketerKeepsTicketsOverRestart(t *testing.T) {
 	tkr.add(job("first"))
 	until("отказ tk", func() bool { return strings.Contains(logged.String(), "тикет о фризе") })
 	stop()
+	// tk висит на первом — второй уже в файле: снятие демона (SIGKILL) его не теряет
+	if err := os.WriteFile(tk, []byte("#!/bin/sh\nexec sleep 60\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tkr, stop = start()
 	tkr.add(job("second"))
+	until("оба тикета в файлах", func() bool { return files() == 2 })
+	stop()
+	tkr.add(job("third"))
 	tkr.drain()
-	if got := files(); got != 2 {
-		t.Fatalf("файлов незаведённых тикетов %d, want 2", got)
+	if got := files(); got != 3 {
+		t.Fatalf("файлов незаведённых тикетов %d, want 3", got)
 	}
 	fakeTk(t, bin, "[]")
 	_, stop = start()
@@ -1337,16 +1376,16 @@ func TestIOTicketerKeepsTicketsOverRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"|new io-freeze-first ", "случай first", "хозяин не был в сети", "|new io-freeze-second ", "случай second"} {
+	for _, want := range []string{"|new io-freeze-first ", "случай first", "хозяин не был в сети", "|new io-freeze-second ", "случай second", "случай third"} {
 		if strings.Count(string(b), want) == 0 {
 			t.Errorf("нет %q: %s", want, b)
 		}
 	}
-	if got := strings.Count(string(b), "|new "); got != 2 {
-		t.Errorf("тикетов %d, want 2", got)
+	if got := strings.Count(string(b), "|new "); got != 3 {
+		t.Errorf("тикетов %d, want 3", got)
 	}
 	if got := tkr.saved(); len(got) != 0 {
-		t.Errorf("третий запуск завёл бы %d", len(got))
+		t.Errorf("следующий запуск завёл бы %d", len(got))
 	}
 }
 

@@ -77,6 +77,7 @@ type UserFreeze struct {
 	RoutedWith       []time.Time        `json:"routed_with,omitempty"` // начала машинных случаев, ушедших в письме о фризе
 	SnapshotComplete bool               `json:"snapshot_complete,omitempty"`
 	Routed           bool               `json:"routed,omitempty"`
+	Unsent           bool               `json:"unsent,omitempty"` // Routed без письма: давний
 }
 
 type UserFreezeSource struct {

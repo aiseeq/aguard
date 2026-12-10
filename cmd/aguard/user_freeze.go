@@ -971,7 +971,7 @@ func (s *ioService) routeReadyUserFreezes(now time.Time) {
 			continue
 		}
 		if !now.Before(c.End.Add(userFreezeRouteWait + userFreezeStale)) {
-			c.UserFreeze.Routed = true
+			c.UserFreeze.Routed, c.UserFreeze.Unsent = true, true
 			if s.a != nil {
 				s.a.note("io", "фриз пользователя давний, без письма", c.Start.Format(time.RFC3339), "", int64(now.Sub(c.End)/time.Second), "s")
 			}

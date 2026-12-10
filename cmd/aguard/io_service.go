@@ -466,7 +466,7 @@ func (a *app) ioLoop(ctx context.Context, usr2 <-chan os.Signal) {
 }
 
 // ioStopWait — столько остановка ждёт начатые письма и тикет.
-const ioStopWait = 5 * time.Second
+const ioStopWait = 10 * time.Second
 
 // stopRoute — письмам в пути дать уйти, незаведённые тикеты — в файлы до следующего запуска.
 func (s *ioService) stopRoute(ticketsDone <-chan struct{}) {
