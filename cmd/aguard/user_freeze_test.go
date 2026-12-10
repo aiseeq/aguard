@@ -20,7 +20,7 @@ import (
 
 func TestInputObserverStoresOnlyEventTimes(t *testing.T) {
 	typ := reflect.TypeFor[inputObserver]()
-	allowed := map[string]bool{"mu": true, "devices": true, "last": true, "rescanned": true}
+	allowed := map[string]bool{"mu": true, "devices": true, "last": true, "rescanned": true, "since": true} // since — начало наблюдения, не событие ввода
 	for field := range typ.Fields() {
 		if !allowed[field.Name] {
 			t.Fatalf("input observer retains event state in %s (%v)", field.Name, field.Type)
@@ -33,6 +33,9 @@ func TestInputObserverStoresOnlyEventTimes(t *testing.T) {
 		}
 		if field.Name == "rescanned" && field.Type != reflect.TypeFor[time.Time]() {
 			t.Fatalf("rescan timestamp has type %v", field.Type)
+		}
+		if field.Name == "since" && field.Type != reflect.TypeFor[time.Time]() {
+			t.Fatalf("observation start has type %v", field.Type)
 		}
 		if field.Type == reflect.TypeFor[[]byte]() || field.Type == reflect.TypeFor[[]uint64]() {
 			t.Fatalf("raw event data retained in %s", field.Name)
