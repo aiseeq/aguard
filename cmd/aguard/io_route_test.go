@@ -101,14 +101,6 @@ func TestProjectAppScopeKeepsCwdOwner(t *testing.T) {
 	if owner, err := o.byCulpritProcess(c); err != nil || owner != "writer-master" {
 		t.Fatalf("project scope owner = %q, err=%v", owner, err)
 	}
-	for _, name := range []string{"app-com.google.Chrome-89377.scope", "app-flatpak-org.telegram.desktop-1139533363.scope", "app-org.kde.konsole-12058.scope"} {
-		if !desktopAppScope(name) {
-			t.Errorf("desktop scope %q was not recognized", name)
-		}
-	}
-	if desktopAppScope("app-project-cmd-123.scope") {
-		t.Fatal("project scope classified as desktop app")
-	}
 }
 
 func TestExecStartScriptOwnerFindsLinkedWorktreeRoot(t *testing.T) {
@@ -134,12 +126,17 @@ func TestExecStartScriptOwnerFindsLinkedWorktreeRoot(t *testing.T) {
 
 func TestCommandOwnerPaths(t *testing.T) {
 	for cmd, want := range map[string]string{
-		"bash -eu /p/job.sh arg":      "/p/job.sh",
-		"/usr/bin/python3 -u /p/a.py": "/p/a.py",
-		"bash -c /p/job.sh":           "",
-		"python3 -m pkg /p/data":      "",
-		"/bin/cat /p/data":            "/bin/cat",
-		"":                            "",
+		"bash /p/job.sh /p/data":    "/p/job.sh",
+		"/usr/bin/python3 /p/a.py":  "/p/a.py",
+		"go run /p/main.go":         "/p/main.go",
+		"bash -s /p/data":           "",
+		"bash -lc /p/command":       "",
+		"python3 -W ignore /p/a.py": "",
+		"bash job.sh":               "",
+		"bash":                      "",
+		"/bin/cat /p/data":          "/bin/cat",
+		"cat /p/data":               "",
+		"":                          "",
 	} {
 		if got := strings.Join(commandOwnerPaths(cmd), " "); got != want {
 			t.Errorf("%q = %q, want %q", cmd, got, want)
@@ -205,6 +202,29 @@ func TestStaleUserFreezeLeavesMachineCase(t *testing.T) {
 	s.letters.Wait()
 	if !s.cases[1].UserFreeze.Routed || !s.cases[0].OwnerOffline {
 		t.Fatalf("stale freeze swallowed the machine case: %+v", s.cases)
+	}
+}
+
+// Письмо о фризе забирает виновника без хозяина, но не случай с хозяином: тот о нём из письма лиду не узнает.
+func TestUserFreezeLeavesCaseOfAnotherOwner(t *testing.T) {
+	a, _ := testIOApp(t)
+	s := newIOService(context.Background(), a)
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+	s.cfg = cfg
+	s.setRoute(cfg)
+	s.owners = a.ioOwners(&cfg)
+	at := time.Date(2026, 12, 9, 12, 0, 0, 0, time.Local)
+	owned, ownerless := alertCase(at, 6000), alertCase(at.Add(time.Second), 9000)
+	ownerless.Culprits = nil
+	if rc, err := s.owners.routeCase(&owned); err != nil || caseOwner(rc) == "" {
+		t.Fatalf("test case has no owner: %+v err=%v", rc, err)
+	}
+	s.cases = []iowatch.Case{owned, ownerless, {Start: at, End: at, UserFreeze: &iowatch.UserFreeze{Overlaps: []time.Time{owned.Start, ownerless.Start}}}}
+	s.routeReadyUserFreezes(at.Add(userFreezeRouteWait))
+	s.letters.Wait()
+	if got := s.cases[2].UserFreeze.RoutedWith; len(got) != 1 || !got[0].Equal(ownerless.Start) {
+		t.Fatalf("routed_with = %v, want only the ownerless culprit", got)
 	}
 }
 
@@ -1079,28 +1099,6 @@ func TestIOTicketerNewNoteAndNext(t *testing.T) {
 		if strings.Contains(tc.want, "|new ") && (!strings.Contains(string(b), "тикет закрывается сразу") || strings.Contains(string(b), "неделю после правки")) {
 			t.Fatalf("%s: приёмка с окном наблюдения:\n%s", tc.name, b)
 		}
-	}
-}
-
-func TestUserFreezeNotesOpenLegacyCauseTicket(t *testing.T) {
-	a, _ := testIOApp(t)
-	project := filepath.Join(a.home, "git", "writer")
-	if err := os.MkdirAll(project, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	dir := t.TempDir()
-	tk, calls := fakeTk(t, dir, `[{"slug":"io-freeze-cause","status":"в работе"}]`)
-	job := ioTicketJob{owner: "writer-master", class: "user-freeze", lead: "lead", tk: tk,
-		cases: []ioroute.Case{{Start: time.Now(), Text: "фриз"}}}
-	if err := (&ioTicketer{a: a}).apply(context.Background(), job); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(calls)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(data), "note io-freeze-cause") || strings.Contains(string(data), "new io-freeze-user-freeze") {
-		t.Fatalf("legacy open ticket was not noted: %s", data)
 	}
 }
 

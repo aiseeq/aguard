@@ -499,32 +499,25 @@ func (o *ioOwnerFinder) commandPathOwner(arg string) (string, bool, error) {
 	return "", false, nil
 }
 
-// commandOwnerPaths — путь, по которому судят о хозяине команды: исполняемый файл, а у интерпретатора — скрипт.
-// Код в аргументе (-c, -m, -e) и относительный путь скрипта хозяина не дают.
+// commandOwnerPaths — путь, по которому судят о хозяине команды: исполняемый файл, а у интерпретатора — скрипт сразу
+// за ним. Опции интерпретаторов не разбираем: с ними (bash -c, python3 -W ignore) хозяина нет, случай — лиду.
 func commandOwnerPaths(cmdline string) []string {
 	argv := strings.Fields(cmdline)
 	if len(argv) == 0 {
 		return nil
 	}
-	args := argv[1:]
 	base := strings.ToLower(filepath.Base(argv[0]))
 	switch {
-	case base == "sh" || base == "bash" || base == "dash" || base == "zsh" || base == "ksh":
-	case strings.HasPrefix(base, "python") || base == "node" || base == "ruby" || base == "perl":
-	case base == "go" && len(args) > 0 && args[0] == "run":
-		args = args[1:]
-	default:
-		return argv[:1]
+	case base == "sh" || base == "bash" || base == "dash" || base == "zsh" || base == "ksh",
+		strings.HasPrefix(base, "python") || base == "node" || base == "ruby" || base == "perl":
+		argv = argv[1:]
+	case base == "go" && len(argv) > 1 && argv[1] == "run":
+		argv = argv[2:]
 	}
-	for _, arg := range args {
-		if !strings.HasPrefix(arg, "-") {
-			return []string{arg}
-		}
-		if slices.Contains([]string{"-c", "-m", "-e"}, arg) {
-			return nil
-		}
+	if len(argv) == 0 || !filepath.IsAbs(argv[0]) {
+		return nil
 	}
-	return nil
+	return argv[:1]
 }
 
 func (o *ioOwnerFinder) pathOwner(path string) (string, bool, error) {
@@ -545,12 +538,6 @@ func (o *ioOwnerFinder) byCulpritProcess(c *iowatch.Culprit) (string, error) {
 	if c == nil {
 		return "", nil
 	}
-	// Desktop app cgroups carry the session's ordinary cwd, which must not turn
-	// Chrome/Telegram into project-owned incidents. Detached app.slice/farm-* and
-	// transient systemd-run units still use their process paths below.
-	if desktopAppScope(filepath.Base(filepath.Clean(c.Main))) {
-		return "", nil
-	}
 	// ProcessDetails contains top processes across the whole machine window. Only
 	// names tied to the selected cgroup may supply its owner.
 	mainPathProc := c.CgroupMainProcPath[c.Main]
@@ -567,17 +554,6 @@ func (o *ioOwnerFinder) byCulpritProcess(c *iowatch.Culprit) (string, error) {
 		}
 	}
 	return "", nil
-}
-
-// Desktop app.slice scopes on this host use reverse-DNS desktop IDs (including
-// Flatpak's flatpak-org.* IDs). Project transient scopes such as app-project-cmd-123.scope
-// have no dotted application ID and must retain cwd/ExecStart attribution.
-func desktopAppScope(base string) bool {
-	if !strings.HasPrefix(base, "app-") || !strings.HasSuffix(base, ".scope") {
-		return false
-	}
-	name := strings.TrimSuffix(strings.TrimPrefix(base, "app-"), ".scope")
-	return strings.Contains(name, ".")
 }
 
 // byWorktree — сессия основного репозитория для cwd в дереве graft ~/.cache/worktrees/<репо>/<ветка>[/…]:
@@ -728,13 +704,8 @@ func (t *ioTicketer) add(job ioTicketJob) {
 }
 
 func (t *ioTicketer) apply(ctx context.Context, job ioTicketJob) error {
-	var aliases []string
-	if job.class == "user-freeze" {
-		aliases = []string{"io-freeze-cause"}
-	}
 	return t.a.classTicket(ctx, classTicket{watcher: "io", owner: job.owner, lead: job.lead, tk: job.tk, sendAuth: job.sendAuth, log: job.log,
-		aliases: aliases,
-		base:    "io-freeze-" + job.class, title: ioTicketTitle(job), what: job.class, count: int64(len(job.cases)), unit: "cases",
+		base: "io-freeze-" + job.class, title: ioTicketTitle(job), what: job.class, count: int64(len(job.cases)), unit: "cases",
 		text: func(prev, redirect string) string { return ioTicketText(job, prev, redirect) }, note: ioTicketNote(job),
 		fresh: func(closed time.Time, _ string) (int64, func(prev, redirect string) string, string) {
 			after := job
@@ -1033,29 +1004,43 @@ func (s *ioService) routeUserFreezePending(c *iowatch.Case, pendingText string) 
 	}
 	rc := ioroute.Case{Start: c.Start, End: c.End, DurMS: c.DurMS, Class: "user-freeze", Text: "фриз пользователя " + c.Start.Format(time.RFC3339), Generic: true, UserFreeze: true}
 	rc.Text += pendingText
-	c.UserFreeze.RoutedWith = slices.Clone(c.UserFreeze.Overlaps)
-	var best *iowatch.Case
-	var bestRoute ioroute.Case
+	type overlap struct {
+		machine *iowatch.Case
+		route   ioroute.Case
+	}
+	var overlaps []overlap
+	best := -1
 	for i := range s.cases {
 		machine := &s.cases[i]
 		if machine.UserFreeze != nil || !slices.Contains(c.UserFreeze.Overlaps, machine.Start) {
 			continue
 		}
-		if best == nil || machine.DurMS > best.DurMS {
-			best = machine
-		}
-	}
-	if best != nil {
+		o := overlap{machine: machine}
 		if s.owners != nil {
-			attributed, err := s.owners.routeCase(best)
+			attributed, err := s.owners.routeCase(machine)
 			if err != nil && s.a != nil {
 				s.a.warn("io", "хозяин машинного случая фриза пользователя", "err", err)
 			}
-			bestRoute = attributed
+			o.route = attributed
 		}
+		overlaps = append(overlaps, o)
+		if best < 0 || machine.DurMS > overlaps[best].machine.DurMS {
+			best = len(overlaps) - 1
+		}
+	}
+	// Письмо о фризе забирает виновника, случаи его хозяина и случаи без хозяина; случай другого хозяина идёт своим
+	// маршрутом: иначе тот о нём не узнает.
+	c.UserFreeze.RoutedWith = nil
+	for i, o := range overlaps {
+		if who := caseOwner(o.route); i == best || who == "" || who == caseOwner(overlaps[best].route) {
+			c.UserFreeze.RoutedWith = append(c.UserFreeze.RoutedWith, o.machine.Start)
+		}
+	}
+	if best >= 0 {
+		bestRoute := overlaps[best].route
 		rc.Owner, rc.TicketOwner, rc.Class = bestRoute.Owner, bestRoute.TicketOwner, "user-freeze"
 		rc.Victim = bestRoute.Victim
-		rc.Text += "; виновник: " + ioCaseLine(best)
+		rc.Text += "; виновник: " + ioCaseLine(overlaps[best].machine)
 		// NoTicket transfers this user-freeze alert to the lead below; the forced lead route emits no project ticket.
 		if bestRoute.NoTicket || rc.Owner == "" && rc.TicketOwner == "" {
 			rc.Owner, rc.TicketOwner, rc.ForceLead = "", "", true
@@ -1068,6 +1053,13 @@ func (s *ioService) routeUserFreezePending(c *iowatch.Case, pendingText string) 
 		alive = s.aliveFunc()
 	}
 	s.act(s.route.Route(rc, alive))
+}
+
+func caseOwner(rc ioroute.Case) string {
+	if rc.Owner != "" {
+		return rc.Owner
+	}
+	return rc.TicketOwner
 }
 
 // aliveFunc — жива ли сессия по реестру сейчас; реестр не читается — в сети (письмо покажет).

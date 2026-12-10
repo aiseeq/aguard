@@ -765,17 +765,17 @@ func (s *ioService) observeSessionCgroup(ctx context.Context, cfg iowatch.Config
 }
 
 func advanceSessionPSI(st *sessionPSIState, readAt time.Time, ioTotal int64, ioOK bool, memTotal int64, memOK bool, cpuTotal int64, cpuKind string, cpuOK bool) {
-	gap := !st.totals.at.IsZero() && readAt.Sub(st.totals.at) > 1500*time.Millisecond
-	ioReset := !ioOK || st.totals.ioValid && ioTotal < st.totals.io
-	if ioReset {
-		// A missing/recreated cgroup pressure file invalidates the entire cgroup
-		// history; old PSI must not combine with a new counter baseline.
-		st.history, st.fired, st.calibrated = nil, false, false
-	}
-	if gap {
+	lost := func(valid, ok bool, total, previous int64) bool { return valid && (!ok || total < previous) }
+	reset := !st.totals.at.IsZero() && readAt.Sub(st.totals.at) > 1500*time.Millisecond ||
+		lost(st.totals.ioValid, ioOK, ioTotal, st.totals.io) ||
+		lost(st.totals.memValid, memOK, memTotal, st.totals.mem) ||
+		lost(st.totals.cpuValid, cpuOK, cpuTotal, st.totals.cpu) ||
+		st.totals.cpuValid && cpuOK && cpuKind != st.totals.cpuKind
+	if reset {
 		// A PSI total only gives an aggregate delta. Across a long sampling gap its
 		// time distribution is unknowable, so attributing any part to the 5 s window
-		// could invent a user freeze; reset the baseline and wait for a full window.
+		// could invent a user freeze. A counter that vanished, went back or changed
+		// its kind means another cgroup instance. Start over and wait for a full window.
 		st.history, st.fired, st.calibrated = nil, false, false
 	}
 	ioDelta, _ := psiCounterDelta(ioTotal, st.totals.io, ioOK, st.totals.ioValid)
@@ -785,10 +785,7 @@ func advanceSessionPSI(st *sessionPSIState, readAt time.Time, ioTotal int64, ioO
 		// A newly available or reset counter only establishes a baseline.
 		cpuKind = ""
 	}
-	if gap || ioReset {
-		ioDelta, memDelta, cpuDelta = 0, 0, 0
-	}
-	if !st.totals.at.IsZero() && !gap && !ioReset {
+	if !st.totals.at.IsZero() && !reset {
 		st.history = append(st.history, psiPoint{from: st.totals.at, to: readAt, io: ioDelta, mem: memDelta, cpu: cpuDelta, cpuKind: cpuKind})
 	}
 	st.totals.at = readAt

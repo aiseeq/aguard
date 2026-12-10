@@ -500,22 +500,37 @@ func TestUserFreezePSIGapDoesNotCreateSingleLargeDelta(t *testing.T) {
 	}
 }
 
-func TestUserFreezePSIHistoryResetsWhenIOPressureDisappearsOrCounterResets(t *testing.T) {
+// Счётчик пропал, уменьшился или сменил вид — другая cgroup: прежнее давление с новым не складывается. Ресурс, которого
+// нет с начала, остальным не мешает.
+func TestUserFreezePSIHistoryReset(t *testing.T) {
+	const io, mem, cpu = 2_000_000, 3_000_000, 4_000_000
 	for _, tc := range []struct {
-		name    string
-		ioTotal int64
-		ioOK    bool
+		name                string
+		ioTotal, memTotal   int64
+		ioOK, memOK         bool
+		cpuTotal            int64
+		cpuKind             string
+		cpuOK, ioNeverThere bool
+		reset               bool
 	}{
-		{name: "pressure file missing", ioTotal: 2_000_000, ioOK: false},
-		{name: "cgroup counter reset", ioTotal: 1, ioOK: true},
+		{"steady", io, mem, true, true, cpu, "cpu-full", true, false, false},
+		{"io missing", 0, mem, false, true, cpu, "cpu-full", true, false, true},
+		{"io went back", 1, mem, true, true, cpu, "cpu-full", true, false, true},
+		{"memory missing", io, 0, true, false, cpu, "cpu-full", true, false, true},
+		{"memory went back", io, 1, true, true, cpu, "cpu-full", true, false, true},
+		{"cpu missing", io, mem, true, true, 0, "", false, false, true},
+		{"cpu went back", io, mem, true, true, 1, "cpu-full", true, false, true},
+		{"cpu kind changed", io, mem, true, true, cpu + 1, "cpu-some", true, false, true},
+		{"io never there", 0, mem, false, true, cpu + 1, "cpu-full", true, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			at := time.Now()
-			st := &sessionPSIState{totals: psiTotals{at: at.Add(-time.Second), io: 2_000_000, ioValid: true, mem: 3_000_000, memValid: true},
-				history: []psiPoint{{from: at.Add(-5 * time.Second), to: at.Add(-time.Second), io: 2_400_000, mem: 0}}, fired: true, calibrated: true}
-			advanceSessionPSI(st, at, tc.ioTotal, tc.ioOK, 3_000_000, true, 0, "", false)
-			if len(st.history) != 0 || st.fired || st.calibrated {
-				t.Fatalf("stale history survived IO PSI reset: %+v", st)
+			st := &sessionPSIState{totals: psiTotals{at: at.Add(-time.Second), io: io, ioValid: !tc.ioNeverThere, mem: mem, memValid: true,
+				cpu: cpu, cpuKind: "cpu-full", cpuValid: true},
+				history: []psiPoint{{from: at.Add(-5 * time.Second), to: at.Add(-time.Second), io: 2_400_000}}, fired: true, calibrated: true}
+			advanceSessionPSI(st, at, tc.ioTotal, tc.ioOK, tc.memTotal, tc.memOK, tc.cpuTotal, tc.cpuKind, tc.cpuOK)
+			if got := len(st.history) == 0 && !st.fired && !st.calibrated; got != tc.reset {
+				t.Fatalf("reset=%t want %t: %+v", got, tc.reset, st)
 			}
 		})
 	}
