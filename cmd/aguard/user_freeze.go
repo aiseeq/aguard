@@ -27,9 +27,9 @@ const (
 	userFreezeOverlapWindow = 20 * time.Second
 	userFreezeCaseWaitLimit = 2 * time.Minute
 	userFreezeRouteWait     = userFreezeOverlapWindow + userFreezeCaseWaitLimit
-	// userFreezeLoadStale — после срока маршрута и этого запаса неотправленный фриз при загрузке не шлётся:
-	// демон долго стоял, письмо задним числом не нужно. Перезапуск (секунды) фриз не теряет.
-	userFreezeLoadStale = 10 * time.Minute
+	// userFreezeStale — после срока маршрута и этого запаса неотправленный фриз не шлётся: демон стоял
+	// или читает старый журнал, письмо задним числом не нужно. Перезапуск (секунды) фриз не теряет.
+	userFreezeStale     = 10 * time.Minute
 	userInputFresh      = 60 * time.Second
 	userInputFuture     = 5 * time.Second // ввод после времени зависания допускается только с этим небольшим опережением
 	userJournalStale    = 5 * time.Second // более старые строки журнала сохраняются с неизвестной достоверностью ввода
@@ -965,6 +965,13 @@ func (s *ioService) routeReadyUserFreezes(now time.Time) {
 	for i := range s.cases {
 		c := &s.cases[i]
 		if c.UserFreeze == nil || c.UserFreeze.Routed || now.Before(c.End.Add(userFreezeOverlapWindow)) {
+			continue
+		}
+		if !now.Before(c.End.Add(userFreezeRouteWait + userFreezeStale)) {
+			c.UserFreeze.Routed = true
+			if s.a != nil {
+				s.a.note("io", "фриз пользователя давний, без письма", c.Start.Format(time.RFC3339), "", int64(now.Sub(c.End)/time.Second), "s")
+			}
 			continue
 		}
 		pendingText := ""

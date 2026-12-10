@@ -560,13 +560,13 @@ func (s *ioService) load() {
 func markLoadedIORoutes(cases []iowatch.Case, now time.Time) {
 	for i := range cases {
 		c := &cases[i]
+		// Фриз пользователя загрузка не трогает: неотправленный уйдёт первым проходом маршрута, давний
+		// маршрут отметит без письма (userFreezeStale). Routed пишется сохранением после действия:
+		// при аварии до него фриз уйдёт ещё раз (тикет хозяина — заметкой).
 		if c.UserFreeze != nil {
-			// Отметка Routed пишется часовым сохранением после действия: при аварии до него фриз
-			// уйдёт ещё раз (тикет хозяина — заметкой). Неотправленный и уже давний — не слать.
-			if !c.UserFreeze.Routed && !now.Before(c.End.Add(userFreezeRouteWait+userFreezeLoadStale)) {
-				c.UserFreeze.Routed = true
-			}
-		} else if !c.AlertRouted && !now.Before(c.End.Add(userFreezeOverlapWindow)) {
+			continue
+		}
+		if !c.AlertRouted && !now.Before(c.End.Add(userFreezeOverlapWindow)) {
 			c.AlertRouted = true
 		}
 	}

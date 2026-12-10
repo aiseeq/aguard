@@ -565,17 +565,53 @@ func TestOverlappedMachineCaseDoesNotSeedSeriesOrWeeklyCount(t *testing.T) {
 	}
 }
 
-func TestLoadedFreezeRouteFlagsPreserveRecentPending(t *testing.T) {
+func TestLoadedFreezeRouteFlagsLeaveUserFreezes(t *testing.T) {
 	now := time.Now()
 	cases := []iowatch.Case{
 		{Start: now.Add(-20 * time.Minute), End: now.Add(-20 * time.Minute), UserFreeze: &iowatch.UserFreeze{}},
 		{Start: now.Add(-3 * time.Minute), End: now.Add(-3 * time.Minute), UserFreeze: &iowatch.UserFreeze{Routed: true}},
 		{Start: now.Add(-time.Second), End: now.Add(-time.Second), UserFreeze: &iowatch.UserFreeze{}},
 		{Start: now.Add(-time.Second), End: now.Add(-time.Second)},
+		{Start: now.Add(-time.Minute), End: now.Add(-time.Minute)},
 	}
 	markLoadedIORoutes(cases, now)
-	if !cases[0].UserFreeze.Routed || !cases[1].UserFreeze.Routed || cases[2].UserFreeze.Routed || cases[3].AlertRouted {
+	if cases[0].UserFreeze.Routed || !cases[1].UserFreeze.Routed || cases[2].UserFreeze.Routed || cases[3].AlertRouted || !cases[4].AlertRouted {
 		t.Fatalf("loaded route flags = %+v", cases)
+	}
+}
+
+// Давний неотправленный фриз (стоявший демон, старая строка журнала) маршрут отмечает без письма;
+// за 1 нс до отсечки — шлёт.
+func TestUserFreezeStaleCutoffBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		age  time.Duration
+		sent bool
+	}{
+		{"restart minutes after deadline", userFreezeRouteWait + 9*time.Minute, true},
+		{"before cutoff", userFreezeRouteWait + userFreezeStale - time.Nanosecond, true},
+		{"at cutoff", userFreezeRouteWait + userFreezeStale, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _ := testIOApp(t)
+			var logged bytes.Buffer
+			a.log = slog.New(slog.NewTextHandler(&logged, nil))
+			s := newIOService(context.Background(), a)
+			cfg := iowatch.Default()
+			cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+			s.cfg = cfg
+			s.setRoute(cfg)
+			at := time.Now().Add(-time.Hour).Truncate(time.Second)
+			s.cases = []iowatch.Case{{Start: at, End: at, UserFreeze: &iowatch.UserFreeze{}}}
+			s.routeReadyUserFreezes(at.Add(tc.age))
+			s.letters.Wait()
+			if !s.cases[0].UserFreeze.Routed {
+				t.Fatal("freeze not marked routed")
+			}
+			if sent := strings.Contains(logged.String(), "написал бы"); sent != tc.sent {
+				t.Fatalf("sent=%t want %t: %s", sent, tc.sent, logged.String())
+			}
+		})
 	}
 }
 
