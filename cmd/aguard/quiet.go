@@ -22,7 +22,7 @@ const quietHelp = `aguard quiet — тишина писем сторожа се�
 В тишине:
   идут сквозь неё (аварии): sigguard — отказ сигнала и неразобранные строки; ceiling — снятие процессов потолком памяти
   ждут её конца и уходят обычным повтором: queue, night, cpu, tmp, codex, disk, said
-  ждут её конца и повторяются: orphans.busy
+  ждут её конца и повторяются: forkguard, orphans.busy
   пропадают: io, bgtask, remote, orphans.summary
 
 После загрузки действует автоматическое окно [quiet] after_boot (по умолчанию 45m). quiet off снимает его до следующей загрузки.

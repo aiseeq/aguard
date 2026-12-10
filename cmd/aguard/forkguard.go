@@ -43,6 +43,7 @@ type forkguardLetterQueue struct {
 	dropped     int
 	done        chan struct{}
 	stopTimeout time.Duration
+	held        forkguardHeldLetters
 }
 
 const (
@@ -111,6 +112,8 @@ func (a *app) forkguardRun(ctx context.Context, c *config.ForkguardConfig) error
 		a.forkguardLetters = &forkguardLetterQueue{}
 	}
 	defer a.forkguardWaitLetters()
+	a.forkguardLoadHeld()
+	go a.forkguardHeldLoop(ctx)
 	engine := forkguard.New(c.EngineConfig())
 	attempts := map[string]int{}
 	active := map[string]bool{}
@@ -742,11 +745,22 @@ func (a *app) forkguardWorkerRecipient(d forkguard.Decision) (map[string]session
 	return alive, job.Master, true
 }
 
+// forkguardSendLetter — письмо сессии to; в тишину оно отложено до её конца — для вызывающего это успех: ни остановка
+// задачи, ни курсор журнала PC письма не ждут.
 func (a *app) forkguardSendLetter(alive map[string]session.Info, to, msg string) error {
+	err := a.forkguardDeliver(alive, to, msg)
+	if errors.Is(err, errQuiet) {
+		a.forkguardHold(to, msg)
+		return nil
+	}
+	return err
+}
+
+func (a *app) forkguardDeliver(alive map[string]session.Info, to, msg string) error {
 	if a.forkguardSend != nil {
 		return a.forkguardSend(alive, to, false, guide.Kind("forkguard.stopped"), msg)
 	}
-	return a.sendUrgent(alive, to, false, "forkguard.stopped", msg)
+	return a.sendAlive(alive, to, false, "forkguard.stopped", msg)
 }
 
 func (a *app) forkguardSessions() (map[string]session.Info, error) {

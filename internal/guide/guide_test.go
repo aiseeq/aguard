@@ -466,7 +466,7 @@ func TestLettersUseOnlyThreeQuietOutcomes(t *testing.T) {
 			t.Errorf("%s: неизвестное значение тишины %q", letter.Kind, letter.Quiet)
 		}
 	}
-	for _, kind := range []Kind{"ceiling.oom", "sigguard.denied", "sigguard.unparsed", "forkguard.stopped"} {
+	for _, kind := range []Kind{"ceiling.oom", "sigguard.denied", "sigguard.unparsed"} {
 		letter, ok := Lookup(kind)
 		if !ok || letter.Quiet != QuietPass {
 			t.Errorf("%s: аварийное письмо должно проходить сквозь тишину", kind)
