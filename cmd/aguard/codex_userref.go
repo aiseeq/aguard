@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"os"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -281,14 +280,22 @@ func userEventFromSource(ref string, source transcript.Source, events []transcri
 		return ev, err
 	}
 	why := ""
-	if source.ParentID != "" || slices.ContainsFunc(events, func(e transcript.Event) bool { return e.Sidechain }) {
+	if source.ParentID != "" {
 		why = "суб-агент"
+	}
+	for i := range events {
+		if events[i].Sidechain {
+			why = "суб-агент"
+		}
 	}
 	// Метка — у самой записи: cl сжимает беседу пользователя через claude -p --resume, и чужие записи sdk в ней бывают.
 	own := func(raw []byte) bool {
-		return slices.ContainsFunc(events, func(e transcript.Event) bool {
-			return e.UUID == "" || bytes.Contains(raw, []byte(`"uuid":"`+e.UUID+`"`))
-		})
+		for i := range events {
+			if id := events[i].UUID; id == "" || bytes.Contains(raw, []byte(`"uuid":"`+id+`"`)) {
+				return true
+			}
+		}
+		return false
 	}
 	meta, err := transcript.Read(source.Path, func(raw []byte) bool {
 		if bytes.Contains(raw, sdkEntrypoint) && own(raw) {
@@ -297,10 +304,11 @@ func userEventFromSource(ref string, source transcript.Source, events []transcri
 		return bytes.Contains(raw, []byte(`"session_meta"`))
 	}, func(transcript.Event) {})
 	// Старый файл Claude Code с диска убран, строка осталась в базе: вид сессии — по базе.
-	gone := errors.Is(err, fs.ErrNotExist) && slices.ContainsFunc(files, func(f transcriptdb.File) bool {
-		return f.Path == source.Path && f.Kind == "claude"
-	})
-	if err != nil && !gone {
+	gone := false
+	for i := range files {
+		gone = gone || files[i].Path == source.Path && files[i].Kind == "claude"
+	}
+	if err != nil && !(gone && errors.Is(err, fs.ErrNotExist)) {
 		return userEvent{}, fmt.Errorf("%w: ссылка %s: чья сессия: %w", errTLUnavailable, ref, err)
 	}
 	if meta.Originator != "" && meta.Originator != codexTUI {

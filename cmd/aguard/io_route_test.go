@@ -217,7 +217,7 @@ func TestUserFreezeLeavesCaseOfAnotherOwner(t *testing.T) {
 	at := time.Date(2026, 12, 9, 12, 0, 0, 0, time.Local)
 	owned, ownerless := alertCase(at, 6000), alertCase(at.Add(time.Second), 9000)
 	ownerless.Culprits = nil
-	if rc, err := s.owners.routeCase(&owned); err != nil || caseOwner(rc) == "" {
+	if rc, err := s.owners.routeCase(&owned); err != nil || rc.TicketTo() == "" {
 		t.Fatalf("test case has no owner: %+v err=%v", rc, err)
 	}
 	s.cases = []iowatch.Case{owned, ownerless, {Start: at, End: at, UserFreeze: &iowatch.UserFreeze{Overlaps: []time.Time{owned.Start, ownerless.Start}}}}

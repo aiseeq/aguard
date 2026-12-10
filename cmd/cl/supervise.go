@@ -155,24 +155,30 @@ func (l launcher) supervise(pre, userArgs []string) int {
 				return 128 + int(sig)
 			}
 		}
-		args = append(append(sessionFlags(l.home), "-n", out.name), keep...)
-		// Без реплики: беседа поднята целиком, а --resume возвращает таймеры своей беседы. Реплика — лишний ход на всём
-		// контексте и непонятная строка в консоли (пользователь 27.10 09:50 CET: «если консоль работает, не надо её
-		// рестартить. А если не работает, то не о чем напоминать»). Таймеры, унаследованные через /clear, --resume не
-		// вернёт (проба 30.10 на 2.1.314) — тогда строка роли, как у старта cl руками: роль ставит свои таймеры сама
-		// (пользователь 08.11 у лида: «Перезапуск cl сам бы выдал роль»; `claude --resume <id> "<строка>"` берёт строку
-		// первой репликой — проба 08.11 21:19 на 2.1.319).
-		args = append(args, "--resume", out.sessionID)
-		if len(out.lost) > 0 {
-			with := l.withRoleLine(args, out.name, eventStart, out)
-			l.journalLost(out, len(with) > len(args))
-			paused = paused && len(with) == len(args) // строка роли и есть «продолжай», второй реплики claude не берёт
-			args = with
-		}
-		if paused { // сессия остановила работу по просьбе cl: без реплики стояла бы
-			args = append(args, pauseResume)
-		}
+		args = l.resumeArgs(keep, out, paused)
 	}
+}
+
+// resumeArgs — аргументы подъёма той же беседы; paused — она стоит на паузе по письму cl.
+func (l *launcher) resumeArgs(keep []string, out outcome, paused bool) []string {
+	args := append(append(sessionFlags(l.home), "-n", out.name), keep...)
+	// Без реплики: беседа поднята целиком, а --resume возвращает таймеры своей беседы. Реплика — лишний ход на всём
+	// контексте и непонятная строка в консоли (пользователь 27.10 09:50 CET: «если консоль работает, не надо её
+	// рестартить. А если не работает, то не о чем напоминать»). Таймеры, унаследованные через /clear, --resume не
+	// вернёт (проба 30.10 на 2.1.314) — тогда строка роли, как у старта cl руками: роль ставит свои таймеры сама
+	// (пользователь 08.11 у лида: «Перезапуск cl сам бы выдал роль»; `claude --resume <id> "<строка>"` берёт строку
+	// первой репликой — проба 08.11 21:19 на 2.1.319).
+	args = append(args, "--resume", out.sessionID)
+	if len(out.lost) > 0 {
+		with := l.withRoleLine(args, out.name, eventStart, out)
+		l.journalLost(out, len(with) > len(args))
+		paused = paused && len(with) == len(args) // строка роли и есть «продолжай», второй реплики claude не берёт
+		args = with
+	}
+	if paused { // сессия остановила работу по просьбе cl: без реплики стояла бы
+		args = append(args, pauseResume)
+	}
+	return args
 }
 
 // journalLost пишет строку на каждый таймер out.lost: перезапуск их не вернёт; withRole — подъём получил строку роли.
@@ -565,10 +571,7 @@ func (l launcher) watch(proc *os.Process, sigs <-chan os.Signal, argsProblem str
 			upgradeTried = upgradeTried || l.liveUpgrade(cfg, now, pid, n, args)
 			var stale string
 			stale, last.stale = l.staleAsk(cfg, pid, args, prevStale, last.stale)
-			a, askErr := l.ask(pid, argsProblem, stale, l.console != nil && cfg.Restart.TypeMode == modeAct)
-			if askErr == nil {
-				a = l.pauseTick(cfg, now, pid, a)
-			}
+			a, askErr := l.verdict(cfg, now, pid, argsProblem, stale)
 			out, last = l.next(cfg, now, pid, a, askErr, last)
 			out.stale = stale // нужен только перезапуску: без него supervise выходит
 			if out.typed != "" {
@@ -584,6 +587,15 @@ func (l launcher) watch(proc *os.Process, sigs <-chan os.Signal, argsProblem str
 			}
 		}
 	}
+}
+
+// verdict — ответ aguard с поправкой на письмо-паузу.
+func (l launcher) verdict(cfg config, now time.Time, pid int, argsProblem, stale string) (restart.Answer, error) {
+	a, err := l.ask(pid, argsProblem, stale, l.console != nil && cfg.Restart.TypeMode == modeAct)
+	if err != nil {
+		return a, err
+	}
+	return l.pauseTick(cfg, now, pid, a), nil
 }
 
 // openPty — консоль под pty cl, если имени сессии она положена (restart.pty_names) и ещё не открыта. Перед каждым

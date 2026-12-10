@@ -167,7 +167,7 @@ func (r *Router) Route(c Case, alive func(string) bool) []Action {
 		out = append(out, ticketAction(c, WhyOffline))
 		c.ticketed = true
 		out = append(out, r.letter(r.cfg.Lead, WhyOffline, c, now)...)
-	case c.Owner == "" && c.ticketOwner() == "":
+	case c.Owner == "" && c.TicketTo() == "":
 		out = append(out, Action{Kind: Summary, Class: c.Class, Cases: []Case{c}})
 	default:
 		out = append(out, ticketAction(c, ""))
@@ -185,10 +185,11 @@ func (r *Router) Route(c Case, alive func(string) bool) []Action {
 }
 
 func ticketAction(c Case, why Why) Action {
-	return Action{Kind: Ticket, Owner: c.ticketOwner(), Class: c.Class, Why: why, Cases: []Case{c}}
+	return Action{Kind: Ticket, Owner: c.TicketTo(), Class: c.Class, Why: why, Cases: []Case{c}}
 }
 
-func (c Case) ticketOwner() string {
+// TicketTo — кому уйдёт тикет о случае.
+func (c Case) TicketTo() string {
 	if c.TicketOwner != "" {
 		return c.TicketOwner
 	}
@@ -275,7 +276,7 @@ func (r *Router) machineCheck(now time.Time) []Action {
 
 // crossCheck — один класс у разных хозяев за CrossWindow: общая причина, лиду раз за окно на класс.
 func (r *Router) crossCheck(c Case, now time.Time) []Action {
-	owner := c.ticketOwner()
+	owner := c.TicketTo()
 	if owner == "" || c.Generic || c.Class == "" || IsWrapperClass(c.Class, r.cfg.Wrappers) || r.cfg.CrossWindow <= 0 {
 		return nil
 	}
@@ -313,7 +314,7 @@ func Tickets(cases []Case) []Action {
 		if c.ticketed || c.NoTicket {
 			continue
 		}
-		owner := c.ticketOwner()
+		owner := c.TicketTo()
 		k := [2]string{owner, c.Class}
 		i, ok := idx[k]
 		if !ok {

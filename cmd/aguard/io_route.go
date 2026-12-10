@@ -998,24 +998,21 @@ func (s *ioService) routeUserFreeze(c *iowatch.Case) {
 	s.routeUserFreezePending(c, "")
 }
 
-func (s *ioService) routeUserFreezePending(c *iowatch.Case, pendingText string) {
-	if c == nil || c.UserFreeze == nil || s.route == nil {
-		return
-	}
-	rc := ioroute.Case{Start: c.Start, End: c.End, DurMS: c.DurMS, Class: "user-freeze", Text: "фриз пользователя " + c.Start.Format(time.RFC3339), Generic: true, UserFreeze: true}
-	rc.Text += pendingText
-	type overlap struct {
-		machine *iowatch.Case
-		route   ioroute.Case
-	}
-	var overlaps []overlap
-	best := -1
+// freezeOverlap — машинный случай рядом с фризом пользователя и его маршрут.
+type freezeOverlap struct {
+	machine *iowatch.Case
+	route   ioroute.Case
+}
+
+// freezeOverlaps — машинные случаи фриза c; best — самый долгий, виновник (-1 — случаев нет).
+func (s *ioService) freezeOverlaps(c *iowatch.Case) (overlaps []freezeOverlap, best int) {
+	best = -1
 	for i := range s.cases {
 		machine := &s.cases[i]
 		if machine.UserFreeze != nil || !slices.Contains(c.UserFreeze.Overlaps, machine.Start) {
 			continue
 		}
-		o := overlap{machine: machine}
+		o := freezeOverlap{machine: machine}
 		if s.owners != nil {
 			attributed, err := s.owners.routeCase(machine)
 			if err != nil && s.a != nil {
@@ -1028,12 +1025,22 @@ func (s *ioService) routeUserFreezePending(c *iowatch.Case, pendingText string) 
 			best = len(overlaps) - 1
 		}
 	}
+	return overlaps, best
+}
+
+func (s *ioService) routeUserFreezePending(c *iowatch.Case, pendingText string) {
+	if c == nil || c.UserFreeze == nil || s.route == nil {
+		return
+	}
+	rc := ioroute.Case{Start: c.Start, End: c.End, DurMS: c.DurMS, Class: "user-freeze", Text: "фриз пользователя " + c.Start.Format(time.RFC3339), Generic: true, UserFreeze: true}
+	rc.Text += pendingText
+	overlaps, best := s.freezeOverlaps(c)
 	// Письмо о фризе забирает виновника, случаи его хозяина и случаи без хозяина; случай другого хозяина идёт своим
 	// маршрутом: иначе тот о нём не узнает.
 	c.UserFreeze.RoutedWith = nil
-	for i, o := range overlaps {
-		if who := caseOwner(o.route); i == best || who == "" || who == caseOwner(overlaps[best].route) {
-			c.UserFreeze.RoutedWith = append(c.UserFreeze.RoutedWith, o.machine.Start)
+	for i := range overlaps {
+		if who := overlaps[i].route.TicketTo(); i == best || who == "" || who == overlaps[best].route.TicketTo() {
+			c.UserFreeze.RoutedWith = append(c.UserFreeze.RoutedWith, overlaps[i].machine.Start)
 		}
 	}
 	if best >= 0 {
@@ -1053,14 +1060,6 @@ func (s *ioService) routeUserFreezePending(c *iowatch.Case, pendingText string) 
 		alive = s.aliveFunc()
 	}
 	s.act(s.route.Route(rc, alive))
-}
-
-// caseOwner — кому уйдёт тикет о случае.
-func caseOwner(rc ioroute.Case) string {
-	if rc.TicketOwner != "" {
-		return rc.TicketOwner
-	}
-	return rc.Owner
 }
 
 // aliveFunc — жива ли сессия по реестру сейчас; реестр не читается — в сети (письмо покажет).
