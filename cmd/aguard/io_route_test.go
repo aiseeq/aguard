@@ -744,7 +744,7 @@ func TestLoadedFreezeRouteFlagsLeaveUserFreezes(t *testing.T) {
 		{Start: now.Add(-3 * time.Minute), End: now.Add(-3 * time.Minute), UserFreeze: &iowatch.UserFreeze{Routed: true}},
 		{Start: now.Add(-time.Second), End: now.Add(-time.Second), UserFreeze: &iowatch.UserFreeze{}},
 		{Start: now.Add(-time.Second), End: now.Add(-time.Second)},
-		{Start: now.Add(-time.Minute), End: now.Add(-time.Minute)},
+		{Start: now.Add(-time.Hour), End: now.Add(-time.Hour)},
 	}
 	markLoadedIORoutes(cases, now)
 	if cases[0].UserFreeze.Routed || !cases[1].UserFreeze.Routed || cases[2].UserFreeze.Routed || cases[3].AlertRouted || !cases[4].AlertRouted {
@@ -899,6 +899,80 @@ func TestSeedRouteDoesNotQueueNightCasesForLaterTick(t *testing.T) {
 	s.letters.Wait()
 	if len(s.tickets.queue) != 0 || strings.Contains(logged.String(), "to=") {
 		t.Fatalf("night cases generated a startup notification: queue=%d log=%s", len(s.tickets.queue), logged.String())
+	}
+}
+
+// Письмо о фризе ждало конца паузы лида, демон перезапустили: после паузы оно уходит один раз.
+func TestSeedRouteKeepsPendingUserFreeze(t *testing.T) {
+	a, _ := testIOApp(t)
+	lead := liveNamed(t, a, "lead")["lead"]
+	now := time.Now()
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead, cfg.SendAuth = iowatch.ModeAlert, "lead", false
+	freeze := func(ago time.Duration) iowatch.Case {
+		at := now.Add(-ago)
+		return iowatch.Case{Start: at, End: at, DurMS: 3000, UserFreeze: &iowatch.UserFreeze{Routed: true}}
+	}
+	s := newIOService(context.Background(), a)
+	s.cfg = cfg
+	s.cases = []iowatch.Case{freeze(50 * time.Minute), freeze(time.Minute)} // о первом лиду писали, второй — в паузе
+	s.seedRoute(cfg, now)
+	if got := s.route.Pending(); got != 1 {
+		t.Fatalf("ждут конца паузы: %d, want 1", got)
+	}
+	s.act(s.route.Tick(now.Add(5 * time.Minute)))
+	s.letters.Wait()
+	if len(lead) != 0 {
+		t.Fatal("письмо до конца паузы")
+	}
+	for range 2 {
+		s.act(s.route.Tick(now.Add(11 * time.Minute)))
+		s.letters.Wait()
+	}
+	select {
+	case msg := <-lead:
+		if !strings.Contains(msg, "фриз") {
+			t.Errorf("письмо %q", msg)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("письмо потеряно")
+	}
+	select {
+	case msg := <-lead:
+		t.Errorf("второе письмо: %q", msg)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// Демон остановили до срока маршрута случая: новый запуск маршрутит его один раз, отправленный прежде — не трогает.
+func TestLoadRoutesCaseClosedBeforeStop(t *testing.T) {
+	a, _ := testIOApp(t)
+	lead := liveNamed(t, a, "lead")["lead"]
+	day := time.Date(2026, 12, 9, 12, 0, 0, 0, time.Local)
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead, cfg.SendAuth = iowatch.ModeAlert, "lead", false
+	s := newIOService(context.Background(), a)
+	s.cfg = cfg
+	unsent, sent := alertCase(day, 12000), alertCase(day.Add(-3*time.Hour), 12000)
+	sent.AlertRouted = true
+	s.cases = []iowatch.Case{sent, unsent}
+	now := unsent.End.Add(3 * time.Minute)
+	markLoadedIORoutes(s.cases, now)
+	s.seedRoute(cfg, now)
+	s.owners = &ioOwnerFinder{}
+	for range 2 {
+		s.routeReadyMachineCases(now)
+		s.letters.Wait()
+	}
+	select {
+	case <-lead:
+	case <-time.After(5 * time.Second):
+		t.Fatal("письмо потеряно")
+	}
+	select {
+	case msg := <-lead:
+		t.Errorf("второе письмо: %q", msg)
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 
@@ -1209,6 +1283,70 @@ func TestIOTicketerUnknownOwnerToLead(t *testing.T) {
 	b, _ := os.ReadFile(calls)
 	if !strings.Contains(string(b), a.home+"|new io-freeze-go") || !strings.Contains(string(b), "Папка хозяина не найдена — тикет лиду: lead (за nobody-master)") {
 		t.Fatalf("лиду: %s", b)
+	}
+}
+
+// Демон остановили на незаведённом тикете (tk new упал, второй ещё в очереди): новый запуск заводит оба, третий — ничего.
+func TestIOTicketerKeepsTicketsOverRestart(t *testing.T) {
+	a, _ := testIOApp(t)
+	var logged ticketTestLogBuffer
+	a.log = slog.New(slog.NewTextHandler(&logged, nil))
+	bin, dir := t.TempDir(), filepath.Join(t.TempDir(), "tickets")
+	tk, calls := fakeTk(t, bin, "сломан")
+	start := func() (tkr *ioTicketer, stop func()) {
+		ctx, cancel := context.WithCancel(context.Background())
+		tkr = &ioTicketer{a: a, dir: dir, queue: make(chan ioTicketJob, 4)}
+		done := make(chan struct{})
+		go func() { defer close(done); tkr.run(ctx) }()
+		return tkr, func() { cancel(); <-done }
+	}
+	until := func(what string, ok func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); !ok(); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("не дождался: %s; журнал: %s", what, logged.String())
+			}
+		}
+	}
+	files := func() int {
+		names, err := filepath.Glob(filepath.Join(dir, "*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(names)
+	}
+	job := func(class string) ioTicketJob {
+		now := time.Now()
+		return ioTicketJob{class: class, why: ioroute.WhyOffline, tk: tk, lead: "lead",
+			cases: []ioroute.Case{{Start: now, End: now, DurMS: 3000, Class: class, Text: "случай " + class}}}
+	}
+	tkr, stop := start()
+	tkr.add(job("first"))
+	until("отказ tk", func() bool { return strings.Contains(logged.String(), "тикет о фризе") })
+	stop()
+	tkr.add(job("second"))
+	tkr.drain()
+	if got := files(); got != 2 {
+		t.Fatalf("файлов незаведённых тикетов %d, want 2", got)
+	}
+	fakeTk(t, bin, "[]")
+	_, stop = start()
+	until("тикеты после перезапуска", func() bool { return files() == 0 })
+	stop()
+	b, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"|new io-freeze-first ", "случай first", "хозяин не был в сети", "|new io-freeze-second ", "случай second"} {
+		if strings.Count(string(b), want) == 0 {
+			t.Errorf("нет %q: %s", want, b)
+		}
+	}
+	if got := strings.Count(string(b), "|new "); got != 2 {
+		t.Errorf("тикетов %d, want 2", got)
+	}
+	if got := tkr.saved(); len(got) != 0 {
+		t.Errorf("третий запуск завёл бы %d", len(got))
 	}
 }
 

@@ -379,7 +379,7 @@ func newIOService(ctx context.Context, a *app) *ioService {
 		cgroupRoot: iowatch.SystemRoots().Cgroup, kindSources: iowatch.KindSources{WorkerState: filepath.Join(a.home, ".local", "state", "worker"), GraftHeavy: iowatch.GraftHeavyDir(record.RuntimeDir())},
 		series: iowatch.NewSeries(max(iowatch.Default().SeriesKeep.D(), ioSeriesMinKeep)), profiles: iowatch.NewProfiles(), live: iowatch.NewLive(),
 		extra: make(chan func(), 16), sudoCache: newSudoLookupCache(), bootID: bootID,
-		tickets: &ioTicketer{a: a, queue: make(chan ioTicketJob, 64)}}
+		tickets: &ioTicketer{a: a, dir: filepath.Join(state, "tickets"), queue: make(chan ioTicketJob, 64)}}
 }
 
 // Копии в папке состояния io: сводки случаев, посекундный ряд машины, профили cgroup.
@@ -410,7 +410,8 @@ func (a *app) ioLoop(ctx context.Context, usr2 <-chan os.Signal) {
 	s := newIOService(ctx, a)
 	s.load()
 	go s.serve()
-	go s.tickets.run(ctx)
+	ticketsDone := make(chan struct{})
+	go func() { defer close(ticketsDone); s.tickets.run(ctx) }()
 	go func() {
 		for {
 			var f func()
@@ -460,7 +461,28 @@ func (a *app) ioLoop(ctx context.Context, usr2 <-chan os.Signal) {
 	}
 	stopJournal()
 	s.drainSudoWorkers()
+	s.stopRoute(ticketsDone)
 	s.saveStop(time.Now())
+}
+
+// ioStopWait — столько остановка ждёт начатые письма и тикет.
+const ioStopWait = 5 * time.Second
+
+// stopRoute — письмам в пути дать уйти, незаведённые тикеты — в файлы до следующего запуска.
+func (s *ioService) stopRoute(ticketsDone <-chan struct{}) {
+	letters := make(chan struct{})
+	go func() { defer close(letters); s.letters.Wait() }()
+	stop := time.After(ioStopWait)
+	for _, done := range []<-chan struct{}{letters, ticketsDone} {
+		select {
+		case <-done:
+		case <-stop:
+			s.a.warn("io", "остановка не дождалась писем или тикета о фризе", "wait", ioStopWait)
+			s.tickets.drain()
+			return
+		}
+	}
+	s.tickets.drain()
 }
 
 func (s *ioService) drainSudoWorkers() {
@@ -566,7 +588,8 @@ func markLoadedIORoutes(cases []iowatch.Case, now time.Time) {
 		if c.UserFreeze != nil {
 			continue
 		}
-		if !c.AlertRouted && !now.Before(c.End.Add(userFreezeOverlapWindow)) {
+		// Свежий неотправленный случай уйдёт первым проходом маршрута: демон остановили до срока его маршрута.
+		if !now.Before(c.End.Add(userFreezeRouteWait + userFreezeStale)) {
 			c.AlertRouted = true
 		}
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -24,6 +25,7 @@ import (
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/noatime"
+	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/worktree"
 	"github.com/aiseeq/akit/proc"
 )
@@ -609,11 +611,27 @@ type ioTicketJob struct {
 	tk, lead     string
 	sendAuth     bool
 	log          bool // mode = log: только журнал «завёл бы»
+	file         string
 }
+
+// ioTicketFile — тикет в файле, пока не заведён: перезапуск демона его не теряет.
+type ioTicketFile struct {
+	Owner    string         `json:"owner,omitempty"`
+	Class    string         `json:"class"`
+	Why      ioroute.Why    `json:"why,omitempty"`
+	Cases    []ioroute.Case `json:"cases"`
+	Tk       string         `json:"tk"`
+	Lead     string         `json:"lead"`
+	SendAuth bool           `json:"send_auth,omitempty"`
+}
+
+// ioTicketRetryMax — столько незаведённых тикетов ждут повтора; сверх — самый старый теряется явно, в журнал.
+const ioTicketRetryMax = 64
 
 // ioTicketer — исполнитель тикетов: одна горутина, очередь с запасом.
 type ioTicketer struct {
 	a          *app
+	dir        string // незаведённые тикеты, по файлу на тикет; пусто — только в памяти
 	queue      chan ioTicketJob
 	retryAfter time.Duration // тесты могут ускорить ожидание; по умолчанию — disk.TicketRetry
 }
@@ -625,6 +643,9 @@ type ioTicketRetry struct {
 
 func (t *ioTicketer) run(ctx context.Context) {
 	var retries []ioTicketRetry
+	for _, job := range t.saved() {
+		retries = append(retries, ioTicketRetry{job: job})
+	}
 	var timer *time.Timer
 	var timerC <-chan time.Time
 	defer func() {
@@ -648,7 +669,18 @@ func (t *ioTicketer) run(ctx context.Context) {
 			if err := t.apply(ctx, job); err != nil {
 				t.failed(job, err)
 				retries = append(retries, ioTicketRetry{job: job, at: time.Now().Add(delay)})
+			} else {
+				t.forget(job)
 			}
+			if ctx.Err() != nil {
+				return
+			}
+		}
+		for len(retries) > ioTicketRetryMax {
+			old := &retries[0].job
+			t.a.warn("io", "тикетов в ожидании больше предела, самый старый брошен", "owner", old.owner, "class", old.class, "cases", len(old.cases))
+			t.forget(*old)
+			retries = retries[1:]
 		}
 		if len(retries) == 0 {
 			timerC = nil
@@ -680,12 +712,83 @@ func (t *ioTicketer) run(ctx context.Context) {
 			return
 		case <-timerC:
 		case job := <-t.queue:
+			t.save(&job)
 			if err := t.apply(ctx, job); err != nil {
 				t.failed(job, err)
 				retries = append(retries, ioTicketRetry{job: job, at: time.Now().Add(delay)})
+			} else {
+				t.forget(job)
 			}
 		}
 	}
+}
+
+// drain — очередь в файлы: остановка демона, run уже вышел или выходит.
+func (t *ioTicketer) drain() {
+	for {
+		select {
+		case job := <-t.queue:
+			t.save(&job)
+		default:
+			return
+		}
+	}
+}
+
+func (t *ioTicketer) save(job *ioTicketJob) {
+	if t.dir == "" || job.log {
+		return
+	}
+	b, err := json.Marshal(ioTicketFile{Owner: job.owner, Class: job.class, Why: job.why, Cases: job.cases, Tk: job.tk, Lead: job.lead, SendAuth: job.sendAuth})
+	path := filepath.Join(t.dir, fmt.Sprintf("%020d.json", time.Now().UnixNano()))
+	if err == nil {
+		err = os.MkdirAll(t.dir, 0o700)
+	}
+	if err == nil {
+		err = record.WriteFileAtomic(path, b, 0o600)
+	}
+	if err != nil {
+		t.a.warn("io", "тикет о фризе не сохранён, перезапуск его потеряет", "owner", job.owner, "class", job.class, "err", err)
+		return
+	}
+	job.file = path
+}
+
+func (t *ioTicketer) forget(job ioTicketJob) {
+	if job.file == "" {
+		return
+	}
+	if err := os.Remove(job.file); err != nil {
+		t.a.warn("io", "файл заведённого тикета не убран, после перезапуска уйдёт ещё раз", "path", job.file, "err", err)
+	}
+}
+
+// saved — тикеты прошлых запусков, старые первыми; неразобранный файл отложен.
+func (t *ioTicketer) saved() []ioTicketJob {
+	if t.dir == "" {
+		return nil
+	}
+	paths, err := filepath.Glob(filepath.Join(t.dir, "*.json"))
+	if err != nil {
+		t.a.warn("io", "незаведённые тикеты", "err", err)
+	}
+	var out []ioTicketJob
+	for _, path := range paths {
+		var f ioTicketFile
+		b, err := os.ReadFile(path)
+		if err == nil {
+			err = json.Unmarshal(b, &f)
+		}
+		if err == nil && len(f.Cases) == 0 {
+			err = errors.New("нет случаев")
+		}
+		if err != nil {
+			t.a.warn("io", "незаведённый тикет не прочитан, файл отложен", "err", errors.Join(err, os.Rename(path, path+".bad")))
+			continue
+		}
+		out = append(out, ioTicketJob{owner: f.Owner, class: f.Class, why: f.Why, cases: f.Cases, tk: f.Tk, lead: f.Lead, sendAuth: f.SendAuth, file: path})
+	}
+	return out
 }
 
 func (t *ioTicketer) failed(job ioTicketJob, err error) {
@@ -841,7 +944,17 @@ func (s *ioService) seedRoute(cfg iowatch.Config, now time.Time) {
 	var seed []ioroute.Case
 	for i := range s.cases {
 		c := &s.cases[i]
-		if c.End.Before(from) || !s.dayAlertable(c, cfg) {
+		if c.End.Before(from) {
+			continue
+		}
+		if c.UserFreeze != nil && c.UserFreeze.Routed {
+			// письмо о фризе могло ждать конца паузы адресата
+			overlaps, best := s.freezeOverlaps(c)
+			rc := userFreezeCase(c, "", overlaps, best)
+			rc.Offline = c.OwnerOffline
+			seed = append(seed, rc)
+		}
+		if !c.AlertRouted || !s.dayAlertable(c, cfg) { // неотправленный уйдёт первым проходом маршрута
 			continue
 		}
 		if s.machineCaseHasUserFreeze(c) {
@@ -1032,8 +1145,6 @@ func (s *ioService) routeUserFreezePending(c *iowatch.Case, pendingText string) 
 	if c == nil || c.UserFreeze == nil || s.route == nil {
 		return
 	}
-	rc := ioroute.Case{Start: c.Start, End: c.End, DurMS: c.DurMS, Class: "user-freeze", Text: "фриз пользователя " + c.Start.Format(time.RFC3339), Generic: true, UserFreeze: true}
-	rc.Text += pendingText
 	overlaps, best := s.freezeOverlaps(c)
 	// Письмо о фризе забирает виновника, случаи его хозяина и случаи без хозяина; случай другого хозяина идёт своим
 	// маршрутом: иначе тот о нём не узнает.
@@ -1043,6 +1154,18 @@ func (s *ioService) routeUserFreezePending(c *iowatch.Case, pendingText string) 
 			c.UserFreeze.RoutedWith = append(c.UserFreeze.RoutedWith, overlaps[i].machine.Start)
 		}
 	}
+	rc := userFreezeCase(c, pendingText, overlaps, best)
+	alive := func(string) bool { return true }
+	if s.a != nil {
+		alive = s.aliveFunc()
+	}
+	c.OwnerOffline = rc.Owner != "" && !alive(rc.Owner)
+	s.act(s.route.Route(rc, alive))
+}
+
+// userFreezeCase — фриз пользователя для маршрута: хозяин — у виновника, без него — лид.
+func userFreezeCase(c *iowatch.Case, pendingText string, overlaps []freezeOverlap, best int) ioroute.Case {
+	rc := ioroute.Case{Start: c.Start, End: c.End, DurMS: c.DurMS, Class: "user-freeze", Text: "фриз пользователя " + c.Start.Format(time.RFC3339) + pendingText, Generic: true, UserFreeze: true}
 	if best >= 0 {
 		bestRoute := overlaps[best].route
 		rc.Owner, rc.TicketOwner, rc.Class = bestRoute.Owner, bestRoute.TicketOwner, "user-freeze"
@@ -1055,11 +1178,7 @@ func (s *ioService) routeUserFreezePending(c *iowatch.Case, pendingText string) 
 	} else {
 		rc.ForceLead = true
 	}
-	alive := func(string) bool { return true }
-	if s.a != nil {
-		alive = s.aliveFunc()
-	}
-	s.act(s.route.Route(rc, alive))
+	return rc
 }
 
 // aliveFunc — жива ли сессия по реестру сейчас; реестр не читается — в сети (письмо покажет).
