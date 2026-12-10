@@ -580,6 +580,9 @@ const ioReportCases = 10
 func writeIOReport(w io.Writer, s *iowatch.Summary) {
 	if s.UserFreezeTotal > 0 {
 		fmt.Fprintf(w, "фризы пользователя: %d (ввод неизвестен: %d)\n", s.UserFreezeTotal, s.UserFreezeUnknown)
+		if s.Coverage != nil { // в пробелах замера фриз пользователя не пойман
+			writeIOCoverage(w, s.Coverage)
+		}
 		for i := range s.UserFreezeCases {
 			writeUserFreezeCase(w, &s.UserFreezeCases[i])
 		}
@@ -589,7 +592,7 @@ func writeIOReport(w io.Writer, s *iowatch.Summary) {
 	}
 	fmt.Fprintf(w, "Случаи фриза %s — %s: %d, простой всего %s\n", s.Since.Format("02.01 15:04"), s.Until.Format("02.01 15:04"),
 		s.Total, ioSeconds(s.IdleMS))
-	if s.Coverage != nil {
+	if s.Coverage != nil && s.UserFreezeTotal == 0 {
 		writeIOCoverage(w, s.Coverage)
 	}
 	var stallPercent float64

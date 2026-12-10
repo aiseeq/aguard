@@ -552,6 +552,12 @@ func TestSeedAfterPauseNoRepeat(t *testing.T) {
 	if acts := r.Tick(t0.Add(66 * time.Minute)); len(acts) != 0 {
 		t.Fatalf("Б: повтор письма %+v", acts)
 	}
+	// В: письма ушли в 13:00 и 14:00 (концы пауз), случаи между ними; перезапуск в 14:01 — не повторяется.
+	r = New(testConfig())
+	r.Seed([]Case{at(0, 12, "x", "c"), at(55, 12, "x", "c"), at(65, 12, "x", "c"), at(117, 12, "x", "c")}, t0.Add(121*time.Minute))
+	if acts := r.Tick(t0.Add(126 * time.Minute)); len(acts) != 0 || r.Pending() != 0 {
+		t.Fatalf("В: повтор письма %+v, ждёт %d", acts, r.Pending())
+	}
 	// Перезапуск внутри паузы: ждавшее уходит по её концу.
 	r = New(testConfig())
 	r.Seed(long, t0.Add(30*time.Minute))

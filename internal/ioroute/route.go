@@ -221,10 +221,27 @@ func (r *Router) Tick(now time.Time) []Action {
 // Хозяин в сети — по Offline случая, как решал прежний демон.
 func (r *Router) Seed(cases []Case, stopped time.Time) {
 	for _, c := range cases {
-		r.Tick(c.End)
+		r.advance(c.End)
 		r.Route(c, func(string) bool { return !c.Offline })
 	}
-	r.Tick(stopped)
+	r.advance(stopped)
+}
+
+// advance — концы пауз до until в свой момент, как их отметил бы идущий демон: от него считается следующая пауза.
+func (r *Router) advance(until time.Time) {
+	for len(r.pending) > 0 {
+		due := until
+		for to := range r.pending {
+			if at := r.told[to].Add(r.cfg.Repeat); at.Before(due) {
+				due = at
+			}
+		}
+		if !due.Before(until) {
+			break
+		}
+		r.Tick(due)
+	}
+	r.Tick(until)
 }
 
 // Pending — сколько срочных случаев ждёт конца паузы.
