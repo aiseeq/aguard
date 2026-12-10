@@ -395,10 +395,11 @@ func TestInputMarksSameSessionCandidate(t *testing.T) {
 	p := &Pending{Event: Event{Session: "current", Text: "Только саге и до 7 утра завтра", At: at}}
 	input := Input(p, "/h", []Entry{
 		{Session: "current", Time: at.Add(-35 * time.Second), Kind: KindDecision, Scope: "~/work", Ref: "current:332#2", Quote: "своя"},
+		{Session: "current", Time: at.Add(time.Minute), Kind: KindRule, Scope: "~/work", Ref: "current:461", Quote: "поздняя"},
 		{Session: "other", Time: at.AddDate(0, 0, -6), Kind: KindDecision, Scope: "~/work", Ref: "other:940", Quote: "чужая"},
 	})
 	for _, want := range []string{"current:332#2 | decision | ~/work | эта же сессия, 35s назад | своя\n",
-		"other:940 | decision | ~/work | 01.12 | чужая\n"} {
+		"current:461 | rule | ~/work | 07.12 | поздняя\n", "other:940 | decision | ~/work | 01.12 | чужая\n"} {
 		if !strings.Contains(input, want) {
 			t.Errorf("нет строки %q в:\n%s", want, input)
 		}
