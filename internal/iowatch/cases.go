@@ -583,8 +583,6 @@ func (r *Recorder) finish(c *Case) {
 		CgroupWrite:    Rank(sum.CgroupWrite, caseTop), CgroupRead: Rank(sum.CgroupRead, caseTop),
 		CgroupSwapIn: Rank(sum.CgroupSwapIn, caseTop), CgroupIdle: Rank(sum.CgroupIdle, caseTop),
 		CgroupDirty: Rank(sum.CgroupDirty, caseTop), CgroupOwn: map[string]int64{}}
-	c.Culprits.ParentChain = graftParentChain(main, details)
-	c.Culprits.GraftKind = graftKindForCase(main, details)
 	c.Culprits.Foreign, _ = sum.ForeignOver(c.Culprits.Main)
 	firstInterval := r.cfg.Detail.D()
 	if len(details) > 0 {
@@ -616,6 +614,8 @@ func (r *Recorder) finish(c *Case) {
 		c.Culprits.KernelWrite = max(0, c.Culprits.DeviceWrite-cgroups)
 	}
 	resolveCaseMain(c, &sum, r.cfg.Wrappers)
+	c.Culprits.ParentChain = graftParentChain(c.Culprits.Main, details)
+	c.Culprits.GraftKind = graftKindForCase(c.Culprits.Main, details)
 	cloneDetails := details
 	if initial, ok := r.ring.DetailAtOrBefore(c.Start); ok {
 		// Counter deltas begin at the last observed baseline at or before the case, even with context=0.
@@ -844,8 +844,8 @@ func resolveCaseMain(c *Case, sum *Culprits, wrappers []string) {
 	}
 	if !c.Quiet && !c.Capped && !c.NeighborHarm && c.DurMS > 0 && c.BusyMS*100 < c.DurMS*waitDiskBusyPercent &&
 		c.MemFullMS*100 < c.DurMS*waitMemoryFullPercent {
-		if waiting := Rank(sum.CgroupIdle, 1); len(waiting) > 0 && waiting[0].Value*100 >= windowMS*waitIdleWindowPercent {
-			main = sum.cgroupPath(waiting[0].Name)
+		if waiting := Rank(sum.cgroupIdle, 1); len(waiting) > 0 && waiting[0].Value*100 >= windowMS*waitIdleWindowPercent {
+			main = waiting[0].Name
 			c.Waiting = main != ""
 		}
 	}
@@ -855,13 +855,14 @@ func resolveCaseMain(c *Case, sum *Culprits, wrappers []string) {
 	}
 	if main == c.Culprits.Main {
 		if writeFromIOStat {
-			c.Culprits.MainValue, _, c.Culprits.MainRead = cgroupMetricsByName(sum, main)
+			c.Culprits.MainValue, _, c.Culprits.MainRead = cgroupMetrics(sum, main)
 			c.Culprits.MainWrite = cgroupIOStatWrite(c.Culprits.CgroupWrite, main)
 		}
 		return
 	}
 	c.Culprits.Main = main
-	c.Culprits.MainValue, c.Culprits.MainWrite, c.Culprits.MainRead = cgroupMetricsByName(sum, main)
+	c.Culprits.GraftKind, c.Culprits.ParentChain = "", nil
+	c.Culprits.MainValue, c.Culprits.MainWrite, c.Culprits.MainRead = cgroupMetrics(sum, main)
 	if writeFromIOStat {
 		c.Culprits.MainWrite = cgroupIOStatWrite(c.Culprits.CgroupWrite, main)
 	}
@@ -907,27 +908,8 @@ func cgroupIOStatWrite(items []Ranked, main string) int64 {
 	return 0
 }
 
-func cgroupMetricsByName(sum *Culprits, path string) (total, write, read int64) {
-	if path == "" {
-		return 0, 0, 0
-	}
-	name := CgroupName(path)
-	for candidate, value := range sum.cgroupTotal {
-		if CgroupName(candidate) == name {
-			total += value
-		}
-	}
-	for candidate, value := range sum.cgroupWrite {
-		if CgroupName(candidate) == name {
-			write += value
-		}
-	}
-	for candidate, value := range sum.cgroupRead {
-		if CgroupName(candidate) == name {
-			read += value
-		}
-	}
-	return total, write, read
+func cgroupMetrics(sum *Culprits, path string) (total, write, read int64) {
+	return sum.cgroupTotal[path], sum.cgroupWrite[path], sum.cgroupRead[path]
 }
 
 func dirtyValue(items []Ranked, i int) int64 {
@@ -998,15 +980,15 @@ func ReattributeCases(cases []Case) {
 		if c.Culprits == nil {
 			continue
 		}
-		sum := Culprits{CgroupDirty: map[string]int64{}, CgroupRead: map[string]int64{}, CgroupIdle: map[string]int64{}, cgroupPaths: map[string]string{},
+		sum := Culprits{CgroupDirty: map[string]int64{}, CgroupRead: map[string]int64{}, cgroupIdle: map[string]int64{}, cgroupPaths: map[string]string{},
 			cgroupTotal: map[string]int64{}, cgroupWrite: map[string]int64{}, cgroupRead: map[string]int64{},
 			procCgroup: map[string]string{}, procIO: map[string]int64{}, ProcessDetails: c.Culprits.ProcessDetails}
 		pathFor := func(name string) string {
+			if previous := c.Culprits.Main; previous != "" && CgroupName(previous) == name {
+				return previous // одно имя у двух cgroup: главная выбрана по полному пути, остаётся она
+			}
 			if path := c.Culprits.CgroupPaths[name]; path != "" {
 				return path
-			}
-			if previous := c.Culprits.Main; previous != "" && CgroupName(previous) == name {
-				return previous
 			}
 			// Имя cgroup не является путём; не выдумываем user-uid, slice или pid.
 			return name
@@ -1018,26 +1000,9 @@ func ReattributeCases(cases []Case) {
 			sum.cgroupTotal[path] = item.Value
 			sum.cgroupPaths[item.Name] = path
 		}
-		for name, procName := range c.Culprits.CgroupMainProc {
-			path := sum.cgroupPaths[name]
-			if path == "" {
-				path = pathFor(name)
-				sum.cgroupPaths[name] = path
-			}
-			sum.procCgroup[procName] = path
-			sum.procIO[procName] = 1
-		}
 		for path, procName := range c.Culprits.CgroupMainProcPath {
 			sum.procCgroup[procName] = path
 			sum.procIO[procName] = 1
-		}
-		if len(c.Culprits.CgroupMainProc) == 0 && len(c.Culprits.ProcWrite) > 0 {
-			if dirty := Rank(sum.CgroupDirty, 1); len(dirty) > 0 {
-				path := sum.cgroupPaths[dirty[0].Name]
-				procName := c.Culprits.ProcWrite[0].Name
-				sum.procCgroup[procName] = path
-				sum.procIO[procName] = c.Culprits.ProcWrite[0].Value
-			}
 		}
 		for _, item := range c.Culprits.CgroupRead {
 			sum.CgroupRead[item.Name] = item.Value
@@ -1050,12 +1015,12 @@ func ReattributeCases(cases []Case) {
 			sum.cgroupTotal[path] += item.Value
 		}
 		for _, item := range c.Culprits.CgroupIdle {
-			sum.CgroupIdle[item.Name] = item.Value
-			if sum.cgroupPaths[item.Name] == "" {
-				sum.cgroupPaths[item.Name] = pathFor(item.Name)
-			}
+			sum.cgroupIdle[pathFor(item.Name)] = item.Value
 		}
 		maps.Copy(sum.cgroupPaths, c.Culprits.CgroupPaths)
+		if c.Culprits.Main != "" {
+			sum.cgroupPaths[CgroupName(c.Culprits.Main)] = c.Culprits.Main
+		}
 		resolveCaseMain(c, &sum, nil)
 	}
 }

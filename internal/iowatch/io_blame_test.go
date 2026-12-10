@@ -54,7 +54,7 @@ func TestResolveMainFromJournalFixtures(t *testing.T) {
 		c.Culprits = &Culprit{Main: in.Main, MainValue: in.MainValue, MainRead: in.MainRead,
 			DeviceWrite: in.DeviceWrite, KernelWrite: in.KernelWrite, IdleWindowMS: in.IdleWindowMS, ProcessDetails: map[string]ProcessDetails{},
 			CgroupPaths: map[string]string{}}
-		sum := Culprits{CgroupDirty: map[string]int64{}, CgroupIdle: map[string]int64{}, cgroupPaths: map[string]string{},
+		sum := Culprits{CgroupDirty: map[string]int64{}, cgroupIdle: map[string]int64{}, cgroupPaths: map[string]string{},
 			cgroupTotal: map[string]int64{}, cgroupWrite: map[string]int64{}, cgroupRead: map[string]int64{},
 			procCgroup: map[string]string{}, procIO: map[string]int64{}, ProcessDetails: map[string]ProcessDetails{}}
 		if in.Class == "writeback" || in.Class == "weak-writeback" {
@@ -73,8 +73,7 @@ func TestResolveMainFromJournalFixtures(t *testing.T) {
 			c.Culprits.CgroupWrite = []Ranked{{Name: in.IOStatName, Value: in.OtherWrite}}
 			sum.cgroupPaths[in.IOStatName] = in.IOStatPath
 		} else {
-			sum.CgroupIdle[in.WaitingName] = in.WaitingIdleMS
-			sum.cgroupPaths[in.WaitingName] = in.WaitingPath
+			sum.cgroupIdle[in.WaitingPath] = in.WaitingIdleMS
 		}
 		resolveCaseMain(&c, &sum, nil)
 		switch in.Class {
@@ -124,7 +123,6 @@ func TestReattributeStoredCasesFromJournalFixtures(t *testing.T) {
 	}
 	defer f.Close()
 	var cases []Case
-	wantMainProc := map[int64]string{}
 	s := bufio.NewScanner(f)
 	for s.Scan() {
 		var in ioBlameFixture
@@ -143,7 +141,6 @@ func TestReattributeStoredCasesFromJournalFixtures(t *testing.T) {
 			cul.CgroupPaths[in.IOStatName] = in.IOStatPath
 		}
 		if in.ProcName != "" {
-			wantMainProc[in.DurMS] = in.ProcName
 			cul.ProcWrite = []Ranked{{Name: in.ProcName, Value: in.DirtyValue}}
 			cul.ProcessDetails = map[string]ProcessDetails{in.ProcName: {Cmdline: "cp --reflink=always", CWD: "/home/aisee/worktrees/dream/project"}}
 		}
@@ -176,8 +173,8 @@ func TestReattributeStoredCasesFromJournalFixtures(t *testing.T) {
 			if CgroupName(c.Culprits.Main) != "dream-master" || c.Culprits.Main != map[int64]string{2799: "/user.slice/user-1000.slice/user@1000.service/agents.slice/agent-dream-master-683403-r1.scope", 3199: "/user.slice/user-1000.slice/user@1000.service/agents.slice/agent-dream-master-683403-r1.scope", 3499: "/user.slice/user-1000.slice/user@1000.service/agents.slice/agent-dream-master-683403-r1.scope"}[c.DurMS] {
 				t.Errorf("исторический writeback %d: main=%q", i, c.Culprits.Main)
 			}
-			if c.Culprits.MainProc != wantMainProc[c.DurMS] {
-				t.Errorf("исторический MainProc=%q, want %q", c.Culprits.MainProc, wantMainProc[c.DurMS])
+			if c.Culprits.MainProc != "" {
+				t.Errorf("процесс главной угадан по первому писателю: %q", c.Culprits.MainProc)
 			}
 		case c.DurMS == 3999 || c.DurMS == 6800 || c.DurMS == 20500:
 			if !c.Waiting || CgroupName(c.Culprits.Main) != "adream.service" {
@@ -214,13 +211,14 @@ func TestResolveCaseMainUpdatesAllMainProcessesWithCgroup(t *testing.T) {
 	const oldMain = "/user.slice/old.scope"
 	const newMain = "/user.slice/new.scope"
 	c := Case{DurMS: 3000, BusyMS: 0, Culprits: &Culprit{Main: oldMain, MainProc: "codex(1)", MainLeafProc: "glint(2)",
-		IdleWindowMS: 10_000, ProcessDetails: map[string]ProcessDetails{}}}
-	sum := Culprits{CgroupIdle: map[string]int64{"new.scope": 10_000}, cgroupPaths: map[string]string{"new.scope": newMain},
+		GraftKind: "dream:exec:old", ParentChain: []Process{{PID: 1, Comm: "old"}}, IdleWindowMS: 10_000, ProcessDetails: map[string]ProcessDetails{}}}
+	sum := Culprits{cgroupIdle: map[string]int64{newMain: 10_000},
 		procCgroup:     map[string]string{"codex(1)": oldMain, "glint(2)": oldMain, "codex(3)": newMain, "glint(4)": newMain},
 		procIO:         map[string]int64{"codex(1)": 10, "glint(2)": 10, "codex(3)": 20, "glint(4)": 18},
 		ProcessDetails: map[string]ProcessDetails{"codex(3)": {Cmdline: "codex"}, "glint(4)": {Cmdline: "glint"}}}
 	resolveCaseMain(&c, &sum, []string{"codex"})
-	if c.Culprits.Main != newMain || c.Culprits.MainProc != "codex(3)" || c.Culprits.MainLeafProc != "glint(4)" {
+	if c.Culprits.Main != newMain || c.Culprits.MainProc != "codex(3)" || c.Culprits.MainLeafProc != "glint(4)" ||
+		c.Culprits.GraftKind != "" || c.Culprits.ParentChain != nil {
 		t.Fatalf("main and process fields not updated together: main=%q proc=%q leaf=%q", c.Culprits.Main, c.Culprits.MainProc, c.Culprits.MainLeafProc)
 	}
 }
@@ -285,9 +283,47 @@ func TestWritebackDirtyThresholdsAreIndependent(t *testing.T) {
 	}
 }
 
+// Одно имя у пользовательской и системной служб: ждёт одна, пишет другая — всё о ждущей, в том числе при загрузке.
+func TestWaiterWithSameNameAsWriter(t *testing.T) {
+	const mb = int64(1 << 20)
+	const waiter, writer = "/user.slice/user-1000.slice/user@1000.service/app.slice/same.service", "/system.slice/same.service"
+	start := time.Unix(1_800_000_000, 0)
+	sum := SumCulprits([]Step{{At: start, Processes: []Process{
+		{PID: 1, Start: 1, Comm: "waiter", WriteBytes: mb, Cgroup: waiter}, {PID: 2, Start: 1, Comm: "writer", WriteBytes: 200 * mb, Cgroup: writer}},
+		Cgroups: []Cgroup{{Path: waiter, IOFullUS: 9_000_000}, {Path: writer}}}})
+	c := Case{DurMS: 3000, Culprits: &Culprit{Main: writer, IdleWindowMS: 10_000, CgroupPaths: map[string]string{"same.service": writer},
+		CgroupIdle: []Ranked{{Name: "same.service", Value: 9_000}}, ProcessDetails: map[string]ProcessDetails{}}}
+	resolveCaseMain(&c, &sum, nil)
+	check := func(when string) {
+		t.Helper()
+		if c.Culprits.Main != waiter || c.Culprits.MainProc != "waiter(1)" || c.Culprits.MainValue != mb || !c.Waiting {
+			t.Errorf("%s: main=%q proc=%q value=%d waiting=%v", when, c.Culprits.Main, c.Culprits.MainProc, c.Culprits.MainValue, c.Waiting)
+		}
+	}
+	check("запись")
+	cases := []Case{c}
+	ReattributeCases(cases)
+	c = cases[0]
+	check("загрузка")
+}
+
+// При загрузке главная сменилась — процесс новой по имени cgroup или первому писателю не угадывать.
+func TestReattributeGuessesNoProcess(t *testing.T) {
+	cases := []Case{{DurMS: 3000, Culprits: &Culprit{Main: "/user.slice/graft-heavy-1.scope", MainProc: "go(1)", MainLeafProc: "compile(2)",
+		GraftKind: "dream:exec:old", ParentChain: []Process{{PID: 1, Comm: "graft"}}, IdleWindowMS: 10_000,
+		CgroupIdle: []Ranked{{Name: "same.service", Value: 9_000}}, CgroupPaths: map[string]string{"same.service": "/system.slice/same.service"},
+		CgroupDirty:    []Ranked{{Name: "same.service", Value: 1}},
+		CgroupMainProc: map[string]string{"same.service": "foreign(3)"}, ProcWrite: []Ranked{{Name: "foreign(3)", Value: 100}}}}}
+	ReattributeCases(cases)
+	cul := cases[0].Culprits
+	if cul.Main != "/system.slice/same.service" || cul.MainProc != "" || cul.MainLeafProc != "" || cul.GraftKind != "" || cul.ParentChain != nil {
+		t.Errorf("%+v", cul)
+	}
+}
+
 func TestResolveMainClearsStaleWaiting(t *testing.T) {
 	c := Case{DurMS: 3000, BusyMS: 2500, Waiting: true, Culprits: &Culprit{Main: "worker.service"}}
-	sum := Culprits{CgroupDirty: map[string]int64{}, CgroupIdle: map[string]int64{}, cgroupPaths: map[string]string{},
+	sum := Culprits{CgroupDirty: map[string]int64{}, cgroupIdle: map[string]int64{}, cgroupPaths: map[string]string{},
 		cgroupTotal: map[string]int64{}, cgroupWrite: map[string]int64{}, cgroupRead: map[string]int64{}, procCgroup: map[string]string{}, procIO: map[string]int64{}}
 	resolveCaseMain(&c, &sum, nil)
 	if c.Waiting {
@@ -366,8 +402,7 @@ func TestWaitingRequiresSameWindowLowMemoryAndUncappedCase(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := Case{DurMS: 2200, BusyMS: 100, MemFullMS: tc.memFull, Capped: tc.capped}
 			c.Culprits = &Culprit{Main: "/user.slice/agent-lead.scope", MainValue: 1 << 20, IdleWindowMS: 10_000}
-			sum := Culprits{CgroupIdle: map[string]int64{"adream.service": tc.idle},
-				cgroupPaths: map[string]string{"adream.service": "/system.slice/adream.service"}, cgroupTotal: map[string]int64{},
+			sum := Culprits{cgroupIdle: map[string]int64{"/system.slice/adream.service": tc.idle}, cgroupTotal: map[string]int64{},
 				cgroupWrite: map[string]int64{}, cgroupRead: map[string]int64{}, procCgroup: map[string]string{}, procIO: map[string]int64{},
 				ProcessDetails: map[string]ProcessDetails{}}
 			resolveCaseMain(&c, &sum, nil)
