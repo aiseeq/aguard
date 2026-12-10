@@ -75,7 +75,6 @@ type UserFreeze struct {
 	Machine          []MachineSecond    `json:"machine,omitempty"`
 	Overlaps         []time.Time        `json:"overlaps,omitempty"`
 	SnapshotComplete bool               `json:"snapshot_complete,omitempty"`
-	RouteStarted     bool               `json:"route_started,omitempty"`
 	Routed           bool               `json:"routed,omitempty"`
 }
 

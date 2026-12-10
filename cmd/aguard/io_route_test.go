@@ -568,7 +568,7 @@ func TestOverlappedMachineCaseDoesNotSeedSeriesOrWeeklyCount(t *testing.T) {
 func TestLoadedFreezeRouteFlagsPreserveRecentPending(t *testing.T) {
 	now := time.Now()
 	cases := []iowatch.Case{
-		{Start: now.Add(-3 * time.Minute), End: now.Add(-3 * time.Minute), UserFreeze: &iowatch.UserFreeze{RouteStarted: true}},
+		{Start: now.Add(-20 * time.Minute), End: now.Add(-20 * time.Minute), UserFreeze: &iowatch.UserFreeze{}},
 		{Start: now.Add(-3 * time.Minute), End: now.Add(-3 * time.Minute), UserFreeze: &iowatch.UserFreeze{Routed: true}},
 		{Start: now.Add(-time.Second), End: now.Add(-time.Second), UserFreeze: &iowatch.UserFreeze{}},
 		{Start: now.Add(-time.Second), End: now.Add(-time.Second)},
@@ -611,56 +611,6 @@ func TestLoadedFreezeAtDeadlineRoutesOnFirstPass(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestUserFreezeRouteMarkerSurvivesCrashBeforePeriodicSave(t *testing.T) {
-	a, _ := testIOApp(t)
-	var firstLog bytes.Buffer
-	a.log = slog.New(slog.NewTextHandler(&firstLog, nil))
-	cfg := iowatch.Default()
-	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
-	at := time.Now().Add(-5 * time.Minute).Truncate(time.Second)
-	path := filepath.Join(t.TempDir(), "cases.jsonl")
-	pending := []iowatch.Case{{Start: at, End: at, UserFreeze: &iowatch.UserFreeze{}}}
-	if err := iowatch.SaveCases(path, pending); err != nil {
-		t.Fatal(err)
-	}
-	first := newIOService(context.Background(), a)
-	first.cfg, first.path, first.cases = cfg, path, pending
-	first.setRoute(cfg)
-	first.routeReadyUserFreezes(at.Add(userFreezeRouteWait))
-	first.letters.Wait()
-	if !strings.Contains(firstLog.String(), "написал бы") {
-		t.Fatalf("first route did not dispatch: %s", firstLog.String())
-	}
-	saved, err := iowatch.LoadCases(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(mustReadFile(t, path)), `"route_started":true`) {
-		t.Fatal("route intent was not durable before the action")
-	}
-
-	var secondLog bytes.Buffer
-	a.log = slog.New(slog.NewTextHandler(&secondLog, nil))
-	markLoadedIORoutes(saved, at.Add(userFreezeRouteWait+time.Second))
-	second := newIOService(context.Background(), a)
-	second.cfg, second.path, second.cases = cfg, path, saved
-	second.setRoute(cfg)
-	second.routeReadyUserFreezes(at.Add(userFreezeRouteWait + time.Second))
-	second.letters.Wait()
-	if strings.Contains(secondLog.String(), "написал бы") {
-		t.Fatalf("crash recovery dispatched the same freeze again: %s", secondLog.String())
-	}
-}
-
-func mustReadFile(t *testing.T, path string) []byte {
-	t.Helper()
-	b, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return b
 }
 
 func TestLoadSeedsExistingWeeklyGrowthEpisode(t *testing.T) {

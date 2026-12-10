@@ -27,12 +27,15 @@ const (
 	userFreezeOverlapWindow = 20 * time.Second
 	userFreezeCaseWaitLimit = 2 * time.Minute
 	userFreezeRouteWait     = userFreezeOverlapWindow + userFreezeCaseWaitLimit
-	userInputFresh          = 60 * time.Second
-	userInputFuture         = 5 * time.Second // ввод после времени зависания допускается только с этим небольшим опережением
-	userJournalStale        = 5 * time.Second // более старые строки журнала сохраняются с неизвестной достоверностью ввода
-	userInputRescan         = time.Minute
-	userFreezeDefaultMS     = int64(2000)
-	minLetterKeyCodes       = 4 // pseudo buttons may expose a few letters, but not a usable keyboard.
+	// userFreezeLoadStale — после срока маршрута и этого запаса неотправленный фриз при загрузке не шлётся:
+	// демон долго стоял, письмо задним числом не нужно. Перезапуск (секунды) фриз не теряет.
+	userFreezeLoadStale = 10 * time.Minute
+	userInputFresh      = 60 * time.Second
+	userInputFuture     = 5 * time.Second // ввод после времени зависания допускается только с этим небольшим опережением
+	userJournalStale    = 5 * time.Second // более старые строки журнала сохраняются с неизвестной достоверностью ввода
+	userInputRescan     = time.Minute
+	userFreezeDefaultMS = int64(2000)
+	minLetterKeyCodes   = 4 // pseudo buttons may expose a few letters, but not a usable keyboard.
 	// Linux input-event KEY_A through KEY_Z codes, used to reject power/media buttons.
 	keyA = 30
 	keyB = 48
@@ -974,16 +977,6 @@ func (s *ioService) routeReadyUserFreezes(now time.Time) {
 				pendingText = "; машинный случай ещё идёт"
 			} else if queued {
 				pendingText = "; машинный случай ещё ждёт деталей"
-			}
-		}
-		c.UserFreeze.RouteStarted = true
-		if s.path != "" {
-			if err := iowatch.SaveCases(s.path, iowatch.CloneCases(s.cases)); err != nil {
-				c.UserFreeze.RouteStarted = false
-				if s.a != nil {
-					s.a.warn("io", "сохранить начало маршрута фриза", "err", err)
-				}
-				continue
 			}
 		}
 		s.routeUserFreezePending(c, pendingText)

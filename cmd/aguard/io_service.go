@@ -561,7 +561,9 @@ func markLoadedIORoutes(cases []iowatch.Case, now time.Time) {
 	for i := range cases {
 		c := &cases[i]
 		if c.UserFreeze != nil {
-			if c.UserFreeze.RouteStarted {
+			// Отметка Routed пишется часовым сохранением после действия: при аварии до него фриз
+			// уйдёт ещё раз (тикет хозяина — заметкой). Неотправленный и уже давний — не слать.
+			if !c.UserFreeze.Routed && !now.Before(c.End.Add(userFreezeRouteWait+userFreezeLoadStale)) {
 				c.UserFreeze.Routed = true
 			}
 		} else if !c.AlertRouted && !now.Before(c.End.Add(userFreezeOverlapWindow)) {
