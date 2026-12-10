@@ -51,7 +51,9 @@ type config struct {
 // restartConfig — как cl перезапускает сессию на новую версию Claude Code; когда можно — решает aguard (его
 // [restart]: порог простоя и прочие условия безопасного перезапуска).
 type restartConfig struct {
-	Mode         string `json:"mode"`
+	Mode string `json:"mode"`
+	// PauseMode — письмо-пауза при долгом отставании Claude: off, log (проверка без действий), act.
+	PauseMode    string `json:"pause_mode"`
 	CheckSeconds int    `json:"check_seconds"`
 	Journal      string `json:"journal"`
 	ResumeDir    string `json:"resume_dir"`
@@ -105,6 +107,7 @@ var errMemoryConfig = errors.New("cl memory configuration")
 func defaultConfig(home string) config {
 	return config{Restart: restartConfig{
 		Mode:         modeLog,
+		PauseMode:    modeOff,
 		CheckSeconds: 60,
 		Journal:      cllog.Path(home),
 		ResumeDir:    filepath.Join(home, ".claude", "restart"),
@@ -144,6 +147,9 @@ func loadConfig(file, home string) (config, error) {
 		if m != modeOff && m != modeLog && m != modeAct {
 			return defaultConfig(home), fmt.Errorf("конфиг cl %s: restart.%s %q, нужно %q, %q или %q", file, key, m, modeOff, modeLog, modeAct)
 		}
+	}
+	if cfg.Restart.PauseMode != modeOff && cfg.Restart.PauseMode != modeLog && cfg.Restart.PauseMode != modeAct {
+		return defaultConfig(home), fmt.Errorf("конфиг cl %s: restart.pause_mode %q, нужно %q, %q или %q", file, cfg.Restart.PauseMode, modeOff, modeLog, modeAct)
 	}
 	cfg.Restart.Journal = names.Expand(cfg.Restart.Journal, home)
 	cfg.Restart.ResumeDir = names.Expand(cfg.Restart.ResumeDir, home)

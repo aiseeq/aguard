@@ -75,6 +75,8 @@ const ttyGranularity = 8 * time.Second
 // allowance — что сессии позволено и что cl сказал о ней, кроме общих правил: порог простоя, аргументы запуска.
 type allowance struct {
 	idle time.Duration
+	// drain — письмо уже просило закончить текущий ход; снимает только ожидание простоя.
+	drain bool
 	// argsProblem — почему перезапуск потерял бы аргументы запуска; пусто — аргументы восстановимы.
 	argsProblem string
 	// typed — cl может набирать команды в живой сессии под pty.
@@ -124,10 +126,10 @@ func decide(f facts, p allowance) Verdict {
 	}
 	v.ArgsStale = !old
 	sessionChecks(f, restart, against)
-	if f.Quiet < p.idle {
+	if !p.drain && f.Quiet < p.idle {
 		against("quiet", "тихо %s из %s", minutes(f.Quiet), minutes(p.idle))
 	}
-	if f.TTYQuiet < p.idle {
+	if !p.drain && f.TTYQuiet < p.idle {
 		against("tty", "ввод в терминал %s назад", minutes(f.TTYQuiet))
 	}
 	inputChecks(f, against)

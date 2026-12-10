@@ -159,12 +159,13 @@ var markers = [][]byte{[]byte(`"tool_use"`), []byte(`"tool_result"`), []byte(`ta
 
 // transcriptScan — состояние разбора одного транскрипта.
 type transcriptScan struct {
-	since   time.Time
-	uses    map[string]toolUse
-	pending map[string]string
-	tasks   map[string]string
-	agents  map[string]bool // суб-агенты и workflow среди tasks
-	closed  map[string]bool
+	since        time.Time
+	uses         map[string]toolUse
+	pending      map[string]string
+	tasks        map[string]string
+	taskCommands map[string]string
+	agents       map[string]bool // суб-агенты и workflow среди tasks
+	closed       map[string]bool
 	// expires — срок монитора: после него Claude Code монитор снимает, а уведомление об этом приходит не всегда.
 	expires map[string]time.Time
 
@@ -185,6 +186,7 @@ type transcriptScanState struct {
 	Uses           map[string]transcriptToolUseState `json:"uses"`
 	Pending        map[string]string                 `json:"pending"`
 	Tasks          map[string]string                 `json:"tasks"`
+	TaskCommands   map[string]string                 `json:"task_commands,omitempty"`
 	Agents         map[string]bool                   `json:"agents"`
 	Closed         map[string]bool                   `json:"closed"`
 	Expires        map[string]time.Time              `json:"expires"`
@@ -220,7 +222,7 @@ func (s *transcriptScan) state() transcriptScanState {
 	for id, cron := range s.crons {
 		crons[id] = transcriptCronState{ID: cron.ID, Cron: cron.Cron, Prompt: cron.Prompt, Recurring: cron.Recurring, Own: cron.Own}
 	}
-	return transcriptScanState{Since: s.since, Uses: uses, Pending: s.pending, Tasks: s.tasks, Agents: s.agents,
+	return transcriptScanState{Since: s.since, Uses: uses, Pending: s.pending, Tasks: s.tasks, TaskCommands: s.taskCommands, Agents: s.agents,
 		Closed: s.closed, Expires: s.expires, Crons: crons, OldCronDeletes: s.oldCronDeletes, Fired: s.fired,
 		Wakeup: s.wakeup, UserAt: s.userAt, Context: s.context, Requests: s.requests}
 }
@@ -232,6 +234,9 @@ func commandWaits(name string, input object) bool {
 }
 
 func scanFromState(s transcriptScanState) *transcriptScan {
+	if s.TaskCommands == nil {
+		s.TaskCommands = map[string]string{}
+	}
 	uses := make(map[string]toolUse, len(s.Uses))
 	for id, use := range s.Uses {
 		uses[id] = toolUse{name: use.Name, input: use.Input, at: use.At, wait: commandWaits(use.Name, use.Input)}
@@ -240,7 +245,7 @@ func scanFromState(s transcriptScanState) *transcriptScan {
 	for id, cron := range s.Crons {
 		crons[id] = cronJob{ID: cron.ID, Cron: cron.Cron, Prompt: cron.Prompt, Recurring: cron.Recurring, Own: cron.Own}
 	}
-	return &transcriptScan{since: s.Since, uses: uses, pending: s.Pending, tasks: s.Tasks, agents: s.Agents,
+	return &transcriptScan{since: s.Since, uses: uses, pending: s.Pending, tasks: s.Tasks, taskCommands: s.TaskCommands, agents: s.Agents,
 		closed: s.Closed, expires: s.Expires, crons: crons, oldCronDeletes: s.OldCronDeletes, fired: s.Fired,
 		wakeup: s.Wakeup, userAt: s.UserAt, context: s.Context, requests: s.Requests}
 }
@@ -256,7 +261,7 @@ func scanTranscript(r io.Reader, since time.Time) (*transcriptScan, error) {
 }
 
 func newScan(since time.Time) *transcriptScan {
-	return &transcriptScan{since: since, uses: map[string]toolUse{}, pending: map[string]string{}, tasks: map[string]string{},
+	return &transcriptScan{since: since, uses: map[string]toolUse{}, pending: map[string]string{}, tasks: map[string]string{}, taskCommands: map[string]string{},
 		agents: map[string]bool{}, closed: map[string]bool{}, expires: map[string]time.Time{},
 		crons: map[string]cronJob{}, oldCronDeletes: map[string]struct{}{}, fired: map[string]bool{}}
 }
@@ -541,7 +546,11 @@ func (s *transcriptScan) result(b block, raw json.RawMessage) error {
 	}
 	label := use.name + " «" + short(firstNonEmpty(use.input.str("description"), use.input.str("prompt"), use.input.str("command"))) + "»"
 	if id := res.str("backgroundTaskId"); id != "" {
+		if s.taskCommands == nil {
+			s.taskCommands = map[string]string{}
+		}
 		s.tasks[id] = label
+		s.taskCommands[id] = use.input.str("command")
 		s.agents[id] = use.name == "Workflow"
 	}
 	if id := res.str("agentId"); id != "" && res.flag("isAsync") {
@@ -634,6 +643,10 @@ func (s *transcriptScan) cronCarry(rec object) error {
 func (s *transcriptScan) facts(now time.Time) transcriptFacts {
 	var f transcriptFacts
 	for id, name := range s.pending {
+		// worker wait — только ожидание результата юнита бойца; его работа переживает рестарт Claude.
+		if s.uses[id].name == "Bash" && workerWaitCommand(s.uses[id].input.str("command")) {
+			continue
+		}
 		f.Pending = append(f.Pending, name+" "+id)
 		if s.uses[id].wait {
 			f.PendingWaits++
@@ -644,6 +657,9 @@ func (s *transcriptScan) facts(now time.Time) transcriptFacts {
 			continue
 		}
 		if s.ended(id, now) {
+			continue
+		}
+		if workerWaitCommand(s.taskCommands[id]) {
 			continue
 		}
 		f.Tasks = append(f.Tasks, label+" "+id)
@@ -668,6 +684,13 @@ func (s *transcriptScan) facts(now time.Time) transcriptFacts {
 	slices.Sort(f.Agents)
 	slices.SortFunc(f.Crons, func(a, b cronJob) int { return strings.Compare(a.ID, b.ID) })
 	return f
+}
+
+// workerWaitCommand допускает только одиночную команду worker wait <id>; пайпы, цепочки и упоминания в тексте
+// не считаются ожиданием бойца.
+func workerWaitCommand(command string) bool {
+	fields := strings.Fields(command)
+	return len(fields) == 3 && fields[0] == "worker" && fields[1] == "wait" && fields[2] != ""
 }
 
 // ended — задача без уведомления о конце, но кончилась: монитор после своего срока.

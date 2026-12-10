@@ -85,6 +85,34 @@ func TestScanTranscriptTasks(t *testing.T) {
 	}
 }
 
+func TestWorkerWaitIsExactAndDoesNotHoldPending(t *testing.T) {
+	since := mustTime(t, tsNew)
+	for _, tc := range []struct {
+		cmd  string
+		want int
+	}{{"worker wait abc123", 0}, {"worker wait abc123 && sleep 1", 1}, {"echo worker wait abc123", 1}, {"sleep 10", 1}} {
+		f := scanLines(t, since, since.Add(time.Minute), use(tsNew, "w", "Bash", `{"command":`+strconv.Quote(tc.cmd)+`}`))
+		if len(f.Pending) != tc.want {
+			t.Errorf("command %q: Pending %v, want count %d", tc.cmd, f.Pending, tc.want)
+		}
+	}
+}
+
+func TestWorkerWaitBackgroundTaskDoesNotHoldButSleepDoes(t *testing.T) {
+	since := mustTime(t, tsNew)
+	for _, tc := range []struct {
+		cmd  string
+		want int
+	}{{"worker wait abc123", 0}, {"sleep 10", 1}} {
+		f := scanLines(t, since, since.Add(time.Minute),
+			use(tsNew, "bg", "Bash", `{"command":`+strconv.Quote(tc.cmd)+`,"run_in_background":true}`),
+			result(tsNew, "bg", "Command running in background with ID: job", `{"backgroundTaskId":"job"}`))
+		if len(f.Tasks) != tc.want {
+			t.Errorf("background %q: Tasks %v, want count %d", tc.cmd, f.Tasks, tc.want)
+		}
+	}
+}
+
 // Суб-агент кончил ход, пока его фоновая работа жила, — «is waiting on its own background work»: задача открыта, пока
 // не придёт «finished» (Claude Code 2.1.329 шлёт его родителю, пробы Сна 20.11 cc-subagent-monitor-silent). Транскрипт
 // суб-агента не читается: его может и не быть.

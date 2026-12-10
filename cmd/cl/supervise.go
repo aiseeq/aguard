@@ -551,7 +551,38 @@ func (l launcher) watch(proc *os.Process, sigs <-chan os.Signal, argsProblem str
 			var stale string
 			stale, last.stale = l.staleAsk(cfg, pid, args, prevStale, last.stale)
 			a, askErr := l.ask(pid, argsProblem, stale, l.console != nil && cfg.Restart.TypeMode == modeAct)
+			var pauseDueNow, drain bool
+			var pauseErr error
+			if cfg.Restart.PauseMode != modeOff {
+				pauseDueNow, drain, pauseErr = pauseDue(l.home, l.name, a.Running, a.Installed, now)
+			}
+			if pauseErr != nil {
+				journalOnce(cfg, last.verdict, "pause-state", fmt.Sprintf("%s pid=%d: состояние письма-паузы: %v — не перезапускаю", l.name, pid, pauseErr))
+				continue
+			}
+			plan := planPauseRequest(cfg.Restart.PauseMode, pauseDueNow, drain)
+			if plan.notify || plan.dryLog || plan.drain {
+				a, askErr = l.askPause(pid, argsProblem, stale, l.console != nil && cfg.Restart.TypeMode == modeAct, plan.notify, plan.drain, plan.dryLog)
+			}
+			if cfg.Restart.PauseMode == modeAct && plan.notify {
+				if askErr == nil && pauseDueNow && a.PauseDelivered {
+					if err := markPauseSent(l.home, l.name, a.Installed, now); err != nil {
+						askErr = fmt.Errorf("отметка письма-паузы: %w", err)
+					}
+				}
+			} else if plan.suppressRestart {
+				wouldRestart := askErr == nil && a.Restart
+				detail := "жду условий и конца хода"
+				if wouldRestart {
+					detail = "перезапустил бы после конца хода и безопасных проверок"
+				}
+				line := fmt.Sprintf("%s pid=%d: письмо-паузу отправил бы=%t; %s", l.name, pid, plan.dryLog, detail)
+				journalOnce(cfg, last.verdict, "pause-log", line)
+			}
 			out, last = l.next(cfg, now, pid, a, askErr, last)
+			if plan.suppressRestart {
+				out.restart = false
+			}
 			out.stale = stale // нужен только перезапуску: без него supervise выходит
 			if out.typed != "" {
 				l.typeInto(cfg, now, pid, out)
@@ -588,11 +619,16 @@ func (l *launcher) openPty() {
 // ask — ответ aguard о сессии pid; typed — сжатие и сброс cl наберёт в живой сессии. Сокета нет в настройках —
 // ответа нет.
 func (l launcher) ask(pid int, argsProblem, stale string, typed bool) (restart.Answer, error) {
+	return l.askPause(pid, argsProblem, stale, typed, false, false, false)
+}
+
+func (l launcher) askPause(pid int, argsProblem, stale string, typed, notify, drain, dryLog bool) (restart.Answer, error) {
 	if l.aguard == "" {
 		return restart.Answer{}, errors.New("aguard не задан")
 	}
 	req := restart.NewRequest(pid, l.name, argsProblem)
 	req.Typed, req.Stale = typed, stale
+	req.PauseNotice, req.PauseLog, req.Drain = notify, dryLog, drain
 	req.Clean = l.console != nil && l.console.clean()
 	asked := time.Now()
 	a, err := askAguard(l.aguard, req)

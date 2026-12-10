@@ -54,7 +54,7 @@ func TestPendingWaitsFromTranscript(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.PendingWaits != 1 || len(f.Pending) != 1 {
+	if f.PendingWaits != 0 || len(f.Pending) != 0 {
 		t.Fatalf("после дочитывания: %+v, ожиданий %d", f.Pending, f.PendingWaits)
 	}
 }

@@ -292,3 +292,21 @@ func TestDecideStale(t *testing.T) {
 		t.Errorf("версия и так старая — перезапуск ради версии: %+v", v)
 	}
 }
+
+func TestDrainSkipsOnlyQuietAndStillWaitsForTurnAndSafety(t *testing.T) {
+	f := idleFacts()
+	f.Quiet, f.TTYQuiet = time.Second, time.Second
+	if v := decide(f, allowance{idle: 10 * time.Minute, drain: true}); !v.Restart {
+		t.Fatalf("письмо-пауза заменяет общий простой после безопасных проверок: %+v", v)
+	}
+	f.Status = "busy"
+	if v := decide(f, allowance{idle: 10 * time.Minute, drain: true}); v.Restart || !slices.Contains(codes(v), "status") {
+		t.Fatalf("ход должен закончиться: %+v", v)
+	}
+	f = idleFacts()
+	f.Quiet, f.TTYQuiet = time.Second, time.Second
+	f.Transcript.Tasks = []string{"Bash sleep"}
+	if v := decide(f, allowance{idle: 10 * time.Minute, drain: true}); v.Restart || !slices.Contains(codes(v), "tasks") {
+		t.Fatalf("прочая фоновая задача держит: %+v", v)
+	}
+}

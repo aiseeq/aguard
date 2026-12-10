@@ -41,6 +41,11 @@ type Request struct {
 	// Stale — чем живой процесс устарел, кроме версии: аргументы запуска расходятся с положенными по роли («файл
 	// настроек роли: нет → /x.json»; знает только cl). Не пусто — перезапуск в простое и при свежей версии.
 	Stale string `json:"stale,omitempty"`
+	// Drain — мастер получил письмо-паузу; можно пропустить только общий порог простоя.
+	Drain bool `json:"drain,omitempty"`
+	// PauseNotice / PauseLog — cl просит aguard отправить письмо по существующему маршруту либо записать dry-run.
+	PauseNotice bool `json:"pause_notice,omitempty"`
+	PauseLog    bool `json:"pause_log,omitempty"`
 }
 
 // NewRequest — вопрос текущей версии протокола о процессе pid.
@@ -75,8 +80,9 @@ type Answer struct {
 	// чистеет и поле, о котором прежний cl при подхвате на ходу не знал).
 	FieldEmpty bool `json:"field_empty,omitempty"`
 	// Stale — Request.Stale, по которому решалось: для журнала cl.
-	Stale string `json:"stale,omitempty"`
-	Error string `json:"error,omitempty"`
+	Stale          string `json:"stale,omitempty"`
+	Error          string `json:"error,omitempty"`
+	PauseDelivered bool   `json:"pause_delivered,omitempty"`
 }
 
 // cacheTTL — сколько держать разбор транскрипта сессии, о которой не спрашивают: cl спрашивает раз в минуту.
@@ -95,8 +101,8 @@ type Judge struct {
 // scanCacheVersion — версия сохранённого разбора транскриптов: другая версия в файле — разбор с нуля.
 // scanCacheLogicSHA256 — хеш файлов, от которых зависит состояние разбора (сейчас transcript.go): сторож
 // TestScanCacheLogicFingerprint краснеет при их правке, чтобы версию подняли вместе с логикой разбора.
-const scanCacheVersion = 6
-const scanCacheLogicSHA256 = "cfdc3e5e0c2ee25b091bce6c57e32238d104b12d35807ba53d65de14d0d78775"
+const scanCacheVersion = 7
+const scanCacheLogicSHA256 = "bea4aec28d0e89d4ec499ed16c2a26db8adec24ac037abec435d854a69560196"
 
 type savedScanCache struct {
 	Version int                 `json:"version"`
@@ -348,7 +354,7 @@ func (j *Judge) Answer(cfg *Config, cc *CompactConfig, req Request, now time.Tim
 	c.mu.Unlock()
 	f.cleanField(req.Clean)
 	name := firstNonEmpty(f.Name, req.Name)
-	v := decide(f, allowance{idle: cfg.Idle.D(), argsProblem: req.ArgsProblem, typed: req.Typed, stale: req.Stale})
+	v := decide(f, allowance{idle: cfg.Idle.D(), argsProblem: req.ArgsProblem, typed: req.Typed, stale: req.Stale, drain: req.Drain})
 	cv := j.compactWithChildren(cfg, cc, Request{Pid: req.Pid, Name: name, ArgsProblem: req.ArgsProblem, Typed: req.Typed, Clean: req.Clean, Full: req.Full}, now, children)
 	if cv.Compact {
 		v.Lost = cv.Lost

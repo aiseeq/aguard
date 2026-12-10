@@ -1,0 +1,6 @@
+{
+  "restart": {
+    "mode": "log",
+    "pause_mode": "log"
+  }
+}

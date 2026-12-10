@@ -343,9 +343,36 @@ func (c *descendantsCache) get(proc string, pid int, scan func(string, int) ([]s
 func descendants(proc string, pid int) ([]string, error) {
 	items, err := descendantsSubtree(proc, pid)
 	if errors.Is(err, errNoProcChildren) {
-		return descendantsFull(proc, pid)
+		items, err = descendantsFull(proc, pid)
 	}
-	return items, err
+	if err != nil {
+		return nil, err
+	}
+	out := items[:0]
+	for _, item := range items {
+		pidText, _, _ := strings.Cut(item, " ")
+		child, parseErr := strconv.Atoi(pidText)
+		if parseErr == nil && workerWaitProcess(proc, child) {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+// workerWaitProcess accepts only a process whose executable/sole shell command is exactly `worker wait <id>`.
+func workerWaitProcess(proc string, pid int) bool {
+	b, err := os.ReadFile(filepath.Join(proc, strconv.Itoa(pid), "cmdline"))
+	if err != nil || len(b) == 0 {
+		return false
+	}
+	argv := strings.Split(strings.TrimRight(string(b), "\x00"), "\x00")
+	for i := 0; i+1 < len(argv); i++ {
+		if argv[i] == "-c" && workerWaitCommand(argv[i+1]) {
+			return true
+		}
+	}
+	return len(argv) == 3 && filepath.Base(argv[0]) == "worker" && argv[1] == "wait" && argv[2] != ""
 }
 
 var errNoProcChildren = errors.New("нет /proc task children")

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/activity"
+	"github.com/aiseeq/aguard/internal/guide"
 	"github.com/aiseeq/aguard/internal/linesock"
 	"github.com/aiseeq/aguard/internal/restart"
 )
@@ -63,6 +64,18 @@ func (a *app) restartServe(ctx context.Context, j *restart.Judge) {
 	}
 	answer := func(req restart.Request) restart.Answer {
 		ans := a.restartAnswer(j, req, "")
+		if req.PauseLog && ans.Error == "" && !ans.Fresh {
+			a.log.Info("cl restart pause: отправил бы письмо", "to", req.Name, "running", ans.Running, "installed", ans.Installed)
+		}
+		if req.PauseNotice && ans.Error == "" && !ans.Fresh {
+			if alive, err := a.reg.Alive(); err != nil {
+				ans.Error = "реестр для письма-паузы: " + err.Error()
+			} else if err := a.sendAlive(alive, req.Name, false, guide.Kind("queue.wake"), "Поставь работу на паузу: доведи начатое, новых фоновых задач, кроме `worker wait`, не запускай, закончи ход — будет перезапуск."); err != nil {
+				ans.Error = "письмо-пауза: " + err.Error()
+			} else {
+				ans.PauseDelivered = true
+			}
+		}
 		a.note("restart", activity.KindPass, "", "", 0, "")
 		switch {
 		case ans.Error != "":

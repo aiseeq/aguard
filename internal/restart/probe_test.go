@@ -64,6 +64,25 @@ func TestDescendantsAndVersion(t *testing.T) {
 	}
 }
 
+func TestDescendantsWorkerWaitOnly(t *testing.T) {
+	proc := t.TempDir()
+	write(t, filepath.Join(proc, "60", "stat"), "60 (claude) S 1 60 60 0")
+	write(t, filepath.Join(proc, "60", "task", "60", "children"), "61 62 63")
+	write(t, filepath.Join(proc, "61", "stat"), "61 (bash) S 60 61 61 0")
+	write(t, filepath.Join(proc, "61", "task", "61", "children"), "")
+	write(t, filepath.Join(proc, "61", "cmdline"), "/bin/bash\x00-c\x00worker wait job-1\x00")
+	write(t, filepath.Join(proc, "62", "stat"), "62 (bash) S 60 62 62 0")
+	write(t, filepath.Join(proc, "62", "task", "62", "children"), "")
+	write(t, filepath.Join(proc, "62", "cmdline"), "/bin/bash\x00-c\x00sleep 30\x00")
+	write(t, filepath.Join(proc, "63", "stat"), "63 (bash) S 60 63 63 0")
+	write(t, filepath.Join(proc, "63", "task", "63", "children"), "")
+	write(t, filepath.Join(proc, "63", "cmdline"), "/bin/bash\x00-c\x00echo worker wait job-1\x00")
+	got, err := descendants(proc, 60)
+	if err != nil || !slices.Equal(got, []string{"62 bash", "63 bash"}) {
+		t.Fatalf("worker wait filtering = %q %v", got, err)
+	}
+}
+
 func TestDescendantsFallsBackWithoutChildrenFiles(t *testing.T) {
 	proc := t.TempDir()
 	write(t, filepath.Join(proc, "20", "stat"), "20 (claude) S 1 20 20 0")

@@ -1,6 +1,7 @@
 {
   "restart": {
     "mode": "log",
+    "pause_mode": "off",
     "check_seconds": 60,
     "journal": "~/.local/state/cl/restart.log",
     "resume_dir": "~/.claude/restart",
