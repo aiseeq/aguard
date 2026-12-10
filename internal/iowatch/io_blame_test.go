@@ -76,7 +76,7 @@ func TestResolveMainFromJournalFixtures(t *testing.T) {
 			sum.CgroupIdle[in.WaitingName] = in.WaitingIdleMS
 			sum.cgroupPaths[in.WaitingName] = in.WaitingPath
 		}
-		resolveCaseMain(&c, &sum)
+		resolveCaseMain(&c, &sum, nil)
 		switch in.Class {
 		case "writeback":
 			if !c.Culprits.KernelOver() || CgroupName(c.Culprits.Main) != in.DirtyName || !strings.Contains(c.Culprits.Main, "/") {
@@ -204,9 +204,24 @@ func TestStrongIOStatWriterWinsOverWeakDirtyOwner(t *testing.T) {
 		cgroupTotal: map[string]int64{}, cgroupWrite: map[string]int64{}, cgroupRead: map[string]int64{},
 		procCgroup: map[string]string{}, procIO: map[string]int64{}, ProcessDetails: map[string]ProcessDetails{}}
 	c.Culprits.CgroupWrite = []Ranked{{Name: "docker.service", Value: 120 * mb}}
-	resolveCaseMain(&c, &sum)
+	resolveCaseMain(&c, &sum, nil)
 	if c.Culprits.Main != "docker.service" {
 		t.Fatalf("слабые 3,5 МБ Chrome не должны скрыть писателя io.stat, main=%q", c.Culprits.Main)
+	}
+}
+
+func TestResolveCaseMainUpdatesAllMainProcessesWithCgroup(t *testing.T) {
+	const oldMain = "/user.slice/old.scope"
+	const newMain = "/user.slice/new.scope"
+	c := Case{DurMS: 3000, BusyMS: 0, Culprits: &Culprit{Main: oldMain, MainProc: "codex(1)", MainLeafProc: "glint(2)",
+		IdleWindowMS: 10_000, ProcessDetails: map[string]ProcessDetails{}}}
+	sum := Culprits{CgroupIdle: map[string]int64{"new.scope": 10_000}, cgroupPaths: map[string]string{"new.scope": newMain},
+		procCgroup:     map[string]string{"codex(1)": oldMain, "glint(2)": oldMain, "codex(3)": newMain, "glint(4)": newMain},
+		procIO:         map[string]int64{"codex(1)": 10, "glint(2)": 10, "codex(3)": 20, "glint(4)": 18},
+		ProcessDetails: map[string]ProcessDetails{"codex(3)": {Cmdline: "codex"}, "glint(4)": {Cmdline: "glint"}}}
+	resolveCaseMain(&c, &sum, []string{"codex"})
+	if c.Culprits.Main != newMain || c.Culprits.MainProc != "codex(3)" || c.Culprits.MainLeafProc != "glint(4)" {
+		t.Fatalf("main and process fields not updated together: main=%q proc=%q leaf=%q", c.Culprits.Main, c.Culprits.MainProc, c.Culprits.MainLeafProc)
 	}
 }
 
@@ -222,7 +237,7 @@ func TestStrongIOStatWriterReplacesWeakDirtyOwner(t *testing.T) {
 	sum := Culprits{CgroupDirty: map[string]int64{"com.google.Chrome": 3_500_000}, cgroupPaths: map[string]string{"docker.service": "/system.slice/docker.service"},
 		cgroupTotal: map[string]int64{"/system.slice/docker.service": 50 * mb}, cgroupWrite: map[string]int64{},
 		cgroupRead: map[string]int64{"/system.slice/docker.service": 50 * mb}, procCgroup: map[string]string{}, procIO: map[string]int64{}}
-	resolveCaseMain(&c, &sum)
+	resolveCaseMain(&c, &sum, nil)
 	if c.Culprits.Main != "/system.slice/docker.service" || c.Culprits.MainWrite != 120*mb || c.Culprits.MainRead != 50*mb {
 		t.Fatalf("писатель по io.stat не выбран с его read/write: main=%q write=%d read=%d", c.Culprits.Main, c.Culprits.MainWrite, c.Culprits.MainRead)
 	}
@@ -237,7 +252,7 @@ func TestIOStatWriterMustReachDirtyTop(t *testing.T) {
 		CgroupWrite: []Ranked{{Name: "io-owner", Value: 40 * mb}, {Name: "other", Value: 15 * mb}}}}
 	sum := Culprits{CgroupDirty: map[string]int64{"dirty-owner": 50 * mb, "second": 30 * mb}, cgroupPaths: map[string]string{},
 		cgroupTotal: map[string]int64{}, cgroupWrite: map[string]int64{}, cgroupRead: map[string]int64{}, procCgroup: map[string]string{}, procIO: map[string]int64{}}
-	resolveCaseMain(&c, &sum)
+	resolveCaseMain(&c, &sum, nil)
 	if c.Culprits.Main != "" {
 		t.Fatalf("io.stat writer 40 MiB при dirty top 50 MiB принят: main=%q", c.Culprits.Main)
 	}
@@ -262,7 +277,7 @@ func TestWritebackDirtyThresholdsAreIndependent(t *testing.T) {
 				CgroupWrite: []Ranked{{Name: "owner", Value: tc.ownWrite}, {Name: "other", Value: tc.otherWrite}}}
 			sum := Culprits{CgroupDirty: map[string]int64{"owner": tc.dirty, "second": tc.second}, cgroupPaths: map[string]string{},
 				cgroupTotal: map[string]int64{}, cgroupWrite: map[string]int64{}, cgroupRead: map[string]int64{}, procCgroup: map[string]string{}, procIO: map[string]int64{}}
-			resolveCaseMain(&c, &sum)
+			resolveCaseMain(&c, &sum, nil)
 			if c.Culprits.Main != "" {
 				t.Fatalf("тест должен отсечь только порог %q; main=%q", tc.name, c.Culprits.Main)
 			}
@@ -274,7 +289,7 @@ func TestResolveMainClearsStaleWaiting(t *testing.T) {
 	c := Case{DurMS: 3000, BusyMS: 2500, Waiting: true, Culprits: &Culprit{Main: "worker.service"}}
 	sum := Culprits{CgroupDirty: map[string]int64{}, CgroupIdle: map[string]int64{}, cgroupPaths: map[string]string{},
 		cgroupTotal: map[string]int64{}, cgroupWrite: map[string]int64{}, cgroupRead: map[string]int64{}, procCgroup: map[string]string{}, procIO: map[string]int64{}}
-	resolveCaseMain(&c, &sum)
+	resolveCaseMain(&c, &sum, nil)
 	if c.Waiting {
 		t.Fatal("старый Waiting сохранился после пересчёта случая без признаков ожидания")
 	}
@@ -307,7 +322,7 @@ func TestSnapshotDeletionStaysDistinctFromIOStatOwner(t *testing.T) {
 		CgroupDirty: []Ranked{{Name: "weak", Value: 2 * mb}}, CgroupWrite: []Ranked{{Name: "docker.service", Value: 120 * mb}}}
 	sum := Culprits{CgroupDirty: map[string]int64{"weak": 2 * mb}, cgroupPaths: map[string]string{},
 		cgroupTotal: map[string]int64{}, cgroupWrite: map[string]int64{}, cgroupRead: map[string]int64{}, procCgroup: map[string]string{}, procIO: map[string]int64{}}
-	resolveCaseMain(&c, &sum)
+	resolveCaseMain(&c, &sum, nil)
 	if c.Culprits.Main != "" || !c.Culprits.SnapshotDeletion() {
 		t.Fatalf("снапшотное удаление переназначено писателю: main=%q snapshot=%v", c.Culprits.Main, c.Culprits.SnapshotDeletion())
 	}
@@ -355,7 +370,7 @@ func TestWaitingRequiresSameWindowLowMemoryAndUncappedCase(t *testing.T) {
 				cgroupPaths: map[string]string{"adream.service": "/system.slice/adream.service"}, cgroupTotal: map[string]int64{},
 				cgroupWrite: map[string]int64{}, cgroupRead: map[string]int64{}, procCgroup: map[string]string{}, procIO: map[string]int64{},
 				ProcessDetails: map[string]ProcessDetails{}}
-			resolveCaseMain(&c, &sum)
+			resolveCaseMain(&c, &sum, nil)
 			if c.Waiting != tc.waiting {
 				t.Fatalf("waiting=%v, want %v (main %q)", c.Waiting, tc.waiting, c.Culprits.Main)
 			}

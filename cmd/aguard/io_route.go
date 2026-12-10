@@ -516,9 +516,9 @@ func (o *ioOwnerFinder) byCulpritProcess(c *iowatch.Culprit) (string, error) {
 	}
 	// ProcessDetails contains top processes across the whole machine window. Only
 	// names tied to the selected cgroup may supply its owner.
-	mainName := c.CgroupMainProc[iowatch.CgroupName(c.Main)]
+	mainPathProc := c.CgroupMainProcPath[c.Main]
 	seen := map[string]bool{}
-	for _, procName := range []string{c.MainProc, c.MainLeafProc, mainName} {
+	for _, procName := range []string{c.MainProc, c.MainLeafProc, mainPathProc} {
 		if procName == "" || seen[procName] {
 			continue
 		}

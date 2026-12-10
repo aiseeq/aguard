@@ -26,6 +26,7 @@ const (
 	userFreezeMerge         = 10 * time.Second
 	userFreezeOverlapWindow = 20 * time.Second
 	userFreezeCaseWaitLimit = 2 * time.Minute
+	userFreezeRouteWait     = userFreezeOverlapWindow + userFreezeCaseWaitLimit
 	userInputFresh          = 60 * time.Second
 	userInputFuture         = 5 * time.Second // ввод после времени зависания допускается только с этим небольшим опережением
 	userJournalStale        = 5 * time.Second // более старые строки журнала сохраняются с неизвестной достоверностью ввода
@@ -966,7 +967,7 @@ func (s *ioService) routeReadyUserFreezes(now time.Time) {
 		pendingText := ""
 		if s.rec != nil {
 			open, queued := s.rec.PendingCaseOverlap(c.Start.Add(-userFreezeOverlapWindow), c.End.Add(userFreezeOverlapWindow))
-			if (open || queued) && now.Before(c.End.Add(userFreezeOverlapWindow+userFreezeCaseWaitLimit)) {
+			if (open || queued) && now.Before(c.End.Add(userFreezeRouteWait)) {
 				continue
 			}
 			if open {

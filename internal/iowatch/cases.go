@@ -147,32 +147,33 @@ type SudoInfo struct {
 
 // Culprit — виновники случая за окно From..End: до caseTop имён на меру.
 type Culprit struct {
-	From              time.Time                 `json:"from"`
-	Main              string                    `json:"main,omitempty"`             // путь cgroup, если известен, иначе сохранённое имя
-	MainValue         int64                     `json:"main_value,omitempty"`       // мера, по которой главная cgroup выбрана главной
-	MainWrite         int64                     `json:"main_write,omitempty"`       // запись процессов; у выбранного io.stat писателя — запись cgroup
-	MainRead          int64                     `json:"main_read,omitempty"`        // чтение главной cgroup
-	MainProc          string                    `json:"main_proc,omitempty"`        // процесс главной cgroup с наибольшим I/O, comm(pid): класс тикета, хозяин временного scope
-	MainLeafProc      string                    `json:"main_leaf_proc,omitempty"`   // лист главной cgroup, когда MainProc — обёртка
-	IdleWindowMS      int64                     `json:"idle_window_ms,omitempty"`   // интервал деталей, из которого сложен CgroupIdle
-	CgroupMainProc    map[string]string         `json:"cgroup_main_proc,omitempty"` // процесс с наибольшим I/O по имени cgroup
-	CgroupPaths       map[string]string         `json:"cgroup_paths,omitempty"`     // реальные пути cgroup, наблюдавшиеся в деталях
-	ProcWrite         []Ranked                  `json:"proc_write,omitempty"`
-	ProcRead          []Ranked                  `json:"proc_read,omitempty"`
-	ProcMajflt        []Ranked                  `json:"proc_majflt,omitempty"`
-	ProcessDetails    map[string]ProcessDetails `json:"process_details,omitempty"`
-	CloneWriters      []CloneWriter             `json:"clone_writers,omitempty"`
-	CloneWriterOthers int                       `json:"clone_writer_others,omitempty"`
-	ParentChain       []Process                 `json:"parent_chain,omitempty"` // родители процесса graft-heavy на момент записи
-	GraftKind         string                    `json:"graft_kind,omitempty"`   // вид задачи graft при первом наблюдении scope
-	CgroupWrite       []Ranked                  `json:"cgroup_write,omitempty"`
-	CgroupRead        []Ranked                  `json:"cgroup_read,omitempty"`
-	CgroupSwapIn      []Ranked                  `json:"cgroup_swapin,omitempty"`
-	CgroupIdle        []Ranked                  `json:"cgroup_idle,omitempty"`    // мс PSI full io
-	CappedIdle        []Ranked                  `json:"capped_idle,omitempty"`    // мс PSI full io под потолками, в которые упирались
-	OutsideIdle       []Ranked                  `json:"outside_idle,omitempty"`   // целые пересекающие случай записи, мс
-	OutsideMajflt     []Ranked                  `json:"outside_majflt,omitempty"` // majflt cgroup вне упора, те же записи
-	OutsideSwapIn     []Ranked                  `json:"outside_swapin,omitempty"` // страницы, те же записи
+	From               time.Time                 `json:"from"`
+	Main               string                    `json:"main,omitempty"`                  // путь cgroup, если известен, иначе сохранённое имя
+	MainValue          int64                     `json:"main_value,omitempty"`            // мера, по которой главная cgroup выбрана главной
+	MainWrite          int64                     `json:"main_write,omitempty"`            // запись процессов; у выбранного io.stat писателя — запись cgroup
+	MainRead           int64                     `json:"main_read,omitempty"`             // чтение главной cgroup
+	MainProc           string                    `json:"main_proc,omitempty"`             // процесс главной cgroup с наибольшим I/O, comm(pid): класс тикета, хозяин временного scope
+	MainLeafProc       string                    `json:"main_leaf_proc,omitempty"`        // лист главной cgroup, когда MainProc — обёртка
+	IdleWindowMS       int64                     `json:"idle_window_ms,omitempty"`        // интервал деталей, из которого сложен CgroupIdle
+	CgroupMainProc     map[string]string         `json:"cgroup_main_proc,omitempty"`      // процесс с наибольшим I/O по имени cgroup (старые сводки)
+	CgroupMainProcPath map[string]string         `json:"cgroup_main_proc_path,omitempty"` // процесс с наибольшим I/O по полному пути cgroup
+	CgroupPaths        map[string]string         `json:"cgroup_paths,omitempty"`          // реальные пути cgroup, наблюдавшиеся в деталях
+	ProcWrite          []Ranked                  `json:"proc_write,omitempty"`
+	ProcRead           []Ranked                  `json:"proc_read,omitempty"`
+	ProcMajflt         []Ranked                  `json:"proc_majflt,omitempty"`
+	ProcessDetails     map[string]ProcessDetails `json:"process_details,omitempty"`
+	CloneWriters       []CloneWriter             `json:"clone_writers,omitempty"`
+	CloneWriterOthers  int                       `json:"clone_writer_others,omitempty"`
+	ParentChain        []Process                 `json:"parent_chain,omitempty"` // родители процесса graft-heavy на момент записи
+	GraftKind          string                    `json:"graft_kind,omitempty"`   // вид задачи graft при первом наблюдении scope
+	CgroupWrite        []Ranked                  `json:"cgroup_write,omitempty"`
+	CgroupRead         []Ranked                  `json:"cgroup_read,omitempty"`
+	CgroupSwapIn       []Ranked                  `json:"cgroup_swapin,omitempty"`
+	CgroupIdle         []Ranked                  `json:"cgroup_idle,omitempty"`    // мс PSI full io
+	CappedIdle         []Ranked                  `json:"capped_idle,omitempty"`    // мс PSI full io под потолками, в которые упирались
+	OutsideIdle        []Ranked                  `json:"outside_idle,omitempty"`   // целые пересекающие случай записи, мс
+	OutsideMajflt      []Ranked                  `json:"outside_majflt,omitempty"` // majflt cgroup вне упора, те же записи
+	OutsideSwapIn      []Ranked                  `json:"outside_swapin,omitempty"` // страницы, те же записи
 	// CgroupDirty — запись процессов cgroup (write_bytes, данные и метаданные): кто порождает запись.
 	CgroupDirty           []Ranked `json:"cgroup_dirty,omitempty"`
 	CgroupWriteback       []Ranked `json:"cgroup_writeback,omitempty"`        // пик уровня file_writeback по имени за окно
@@ -562,7 +563,7 @@ func (r *Recorder) finish(c *Case) {
 			}
 		}
 	}
-	cgroupMainProc := caseCgroupMainProcs(&sum, processDetails)
+	cgroupMainProc, cgroupMainProcPath := caseCgroupMainProcs(&sum, processDetails)
 	cgroupPaths := make(map[string]string)
 	for _, top := range [][]Ranked{Rank(sum.CgroupWrite, caseTop), Rank(sum.CgroupRead, caseTop), Rank(sum.CgroupDirty, caseTop), Rank(sum.CgroupIdle, caseTop)} {
 		for _, item := range top {
@@ -573,9 +574,9 @@ func (r *Recorder) finish(c *Case) {
 	}
 	c.Culprits = &Culprit{From: from, Main: main, MainValue: sum.cgroupTotal[main], MainWrite: sum.cgroupWrite[main], MainRead: sum.cgroupRead[main], MainProc: mainProc,
 		MainLeafProc:   sum.LeafProc(main, r.cfg.Wrappers),
-		CgroupMainProc: cgroupMainProc,
-		CgroupPaths:    cgroupPaths,
-		ProcWrite:      procWrite, ProcRead: procRead, ProcMajflt: Rank(sum.ProcMajflt, caseTop),
+		CgroupMainProc: cgroupMainProc, CgroupMainProcPath: cgroupMainProcPath,
+		CgroupPaths: cgroupPaths,
+		ProcWrite:   procWrite, ProcRead: procRead, ProcMajflt: Rank(sum.ProcMajflt, caseTop),
 		ProcessDetails: processDetails,
 		CgroupWrite:    Rank(sum.CgroupWrite, caseTop), CgroupRead: Rank(sum.CgroupRead, caseTop),
 		CgroupSwapIn: Rank(sum.CgroupSwapIn, caseTop), CgroupIdle: Rank(sum.CgroupIdle, caseTop),
@@ -612,7 +613,7 @@ func (r *Recorder) finish(c *Case) {
 		}
 		c.Culprits.KernelWrite = max(0, c.Culprits.DeviceWrite-cgroups)
 	}
-	resolveCaseMain(c, &sum)
+	resolveCaseMain(c, &sum, r.cfg.Wrappers)
 	cloneDetails := details
 	if initial, ok := r.ring.DetailAtOrBefore(c.Start); ok {
 		// Counter deltas begin at the last observed baseline at or before the case, even with context=0.
@@ -749,8 +750,9 @@ func hasProcID(ids []procID, want procID) bool {
 }
 
 // caseCgroupMainProcs собирает процессы cgroup и их подробности для рейтингов случая.
-func caseCgroupMainProcs(sum *Culprits, processDetails map[string]ProcessDetails) map[string]string {
+func caseCgroupMainProcs(sum *Culprits, processDetails map[string]ProcessDetails) (map[string]string, map[string]string) {
 	result := make(map[string]string)
+	byPath := make(map[string]string)
 	for _, tops := range [][]Ranked{Rank(sum.CgroupDirty, caseTop), Rank(sum.CgroupRead, caseTop), Rank(sum.CgroupIdle, caseTop)} {
 		for _, item := range tops {
 			path := sum.cgroupPath(item.Name)
@@ -759,12 +761,13 @@ func caseCgroupMainProcs(sum *Culprits, processDetails map[string]ProcessDetails
 				continue
 			}
 			result[item.Name] = procName
+			byPath[path] = procName
 			if info, ok := sum.ProcessDetails[procName]; ok {
 				processDetails[procName] = info
 			}
 		}
 	}
-	return result
+	return result, byPath
 }
 
 // fillCasePageGauges берёт начало из первого снимка и пик по суммам листьев одного имени за каждый момент.
@@ -826,7 +829,7 @@ func BtrfsCommitOverlaps(at time.Time, durationMS int64, start, end time.Time) b
 
 // resolveCaseMain assigns one cause to the case: kernel writeback, a cgroup waiting while the disk is mostly idle,
 // or the cgroup with the most process writes plus reads. Reports and routing consume this same Main.
-func resolveCaseMain(c *Case, sum *Culprits) {
+func resolveCaseMain(c *Case, sum *Culprits, wrappers []string) {
 	if c.Culprits == nil || sum == nil {
 		return
 	}
@@ -860,7 +863,11 @@ func resolveCaseMain(c *Case, sum *Culprits) {
 	if writeFromIOStat {
 		c.Culprits.MainWrite = cgroupIOStatWrite(c.Culprits.CgroupWrite, main)
 	}
-	c.Culprits.MainProc = sum.MainProc(main)
+	if main == "" {
+		c.Culprits.MainProc, c.Culprits.MainLeafProc = "", ""
+	} else {
+		c.Culprits.MainProc, c.Culprits.MainLeafProc = sum.MainProc(main), sum.LeafProc(main, wrappers)
+	}
 	if info, ok := sum.ProcessDetails[c.Culprits.MainProc]; ok {
 		c.Culprits.ProcessDetails[c.Culprits.MainProc] = info
 	}
@@ -1018,6 +1025,10 @@ func ReattributeCases(cases []Case) {
 			sum.procCgroup[procName] = path
 			sum.procIO[procName] = 1
 		}
+		for path, procName := range c.Culprits.CgroupMainProcPath {
+			sum.procCgroup[procName] = path
+			sum.procIO[procName] = 1
+		}
 		if len(c.Culprits.CgroupMainProc) == 0 && len(c.Culprits.ProcWrite) > 0 {
 			if dirty := Rank(sum.CgroupDirty, 1); len(dirty) > 0 {
 				path := sum.cgroupPaths[dirty[0].Name]
@@ -1043,7 +1054,7 @@ func ReattributeCases(cases []Case) {
 			}
 		}
 		maps.Copy(sum.cgroupPaths, c.Culprits.CgroupPaths)
-		resolveCaseMain(c, &sum)
+		resolveCaseMain(c, &sum, nil)
 	}
 }
 

@@ -109,6 +109,25 @@ func TestCulpritOwnerIgnoresOtherCgroupProcesses(t *testing.T) {
 	}
 }
 
+func TestCulpritOwnerUsesFullCgroupPathWhenShortNamesCollide(t *testing.T) {
+	root := "/home/aisee/git/chooks"
+	o := &ioOwnerFinder{home: "/home/aisee", table: map[string]string{}, pathOwners: &disk.Owners{
+		Lead: "lead", Table: map[string]string{root: "chooks-master", "/home/aisee/sc2/demu": "llmark-master"},
+	}}
+	selected := "/user.slice/user-1000.slice/user@1000.service/app.slice/llmark-bfs-t.service"
+	other := "/user.slice/user-1000.slice/user@1000.service/app.slice/other/llmark-bfs-t.service"
+	c := &iowatch.Culprit{Main: selected,
+		CgroupMainProc:     map[string]string{"llmark-bfs-t.service": "chooks(20)"},
+		CgroupMainProcPath: map[string]string{selected: "lane(10)", other: "chooks(20)"},
+		ProcessDetails: map[string]iowatch.ProcessDetails{
+			"lane(10)":   {Cmdline: "/bin/bash /home/aisee/sc2/demu/bench-data/archive/r5/lane.sh", CWD: "/unknown"},
+			"chooks(20)": {Cmdline: "/home/aisee/git/chooks/bin/chooks", CWD: "/home/aisee/git/chooks"},
+		}}
+	if owner, err := o.byCulpritProcess(c); err != nil || owner != "llmark-master" {
+		t.Fatalf("full-path cgroup owner = %q, err=%v; want llmark-master", owner, err)
+	}
+}
+
 func TestUserFreezeChoosesLongestOverlapEvenWithoutOwner(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
@@ -549,14 +568,31 @@ func TestOverlappedMachineCaseDoesNotSeedSeriesOrWeeklyCount(t *testing.T) {
 func TestLoadedFreezeRouteFlagsPreserveRecentPending(t *testing.T) {
 	now := time.Now()
 	cases := []iowatch.Case{
-		{Start: now.Add(-time.Minute), End: now.Add(-time.Minute), UserFreeze: &iowatch.UserFreeze{}},
-		{Start: now.Add(-time.Minute), End: now.Add(-time.Minute), UserFreeze: &iowatch.UserFreeze{Routed: true}},
+		{Start: now.Add(-3 * time.Minute), End: now.Add(-3 * time.Minute), UserFreeze: &iowatch.UserFreeze{}},
+		{Start: now.Add(-3 * time.Minute), End: now.Add(-3 * time.Minute), UserFreeze: &iowatch.UserFreeze{Routed: true}},
 		{Start: now.Add(-time.Second), End: now.Add(-time.Second), UserFreeze: &iowatch.UserFreeze{}},
 		{Start: now.Add(-time.Second), End: now.Add(-time.Second)},
 	}
 	markLoadedIORoutes(cases, now)
 	if !cases[0].UserFreeze.Routed || !cases[1].UserFreeze.Routed || cases[2].UserFreeze.Routed || cases[3].AlertRouted {
 		t.Fatalf("loaded route flags = %+v", cases)
+	}
+}
+
+func TestLoadedFreezeDuringRouteWaitRemainsPending(t *testing.T) {
+	at := time.Now().Truncate(time.Second)
+	cases := []iowatch.Case{{Start: at, End: at, UserFreeze: &iowatch.UserFreeze{}}}
+	markLoadedIORoutes(cases, at.Add(60*time.Second))
+	if cases[0].UserFreeze.Routed {
+		t.Fatal("freeze loaded during owner wait was marked routed and would be lost")
+	}
+	markLoadedIORoutes(cases, at.Add(userFreezeRouteWait-time.Nanosecond))
+	if cases[0].UserFreeze.Routed {
+		t.Fatal("freeze was marked routed before the route deadline")
+	}
+	markLoadedIORoutes(cases, at.Add(userFreezeRouteWait))
+	if !cases[0].UserFreeze.Routed {
+		t.Fatal("freeze was not marked routed at the route deadline")
 	}
 }
 

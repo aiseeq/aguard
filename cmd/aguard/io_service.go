@@ -560,14 +560,11 @@ func (s *ioService) load() {
 func markLoadedIORoutes(cases []iowatch.Case, now time.Time) {
 	for i := range cases {
 		c := &cases[i]
-		if now.Before(c.End.Add(userFreezeOverlapWindow)) {
-			continue
-		}
 		if c.UserFreeze != nil {
-			if !c.UserFreeze.Routed {
+			if !c.UserFreeze.Routed && !now.Before(c.End.Add(userFreezeRouteWait)) {
 				c.UserFreeze.Routed = true
 			}
-		} else if !c.AlertRouted {
+		} else if !c.AlertRouted && !now.Before(c.End.Add(userFreezeOverlapWindow)) {
 			c.AlertRouted = true
 		}
 	}
