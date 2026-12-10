@@ -500,6 +500,27 @@ func TestUserFreezePSIGapDoesNotCreateSingleLargeDelta(t *testing.T) {
 	}
 }
 
+func TestUserFreezePSIHistoryResetsWhenIOPressureDisappearsOrCounterResets(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ioTotal int64
+		ioOK    bool
+	}{
+		{name: "pressure file missing", ioTotal: 2_000_000, ioOK: false},
+		{name: "cgroup counter reset", ioTotal: 1, ioOK: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			at := time.Now()
+			st := &sessionPSIState{totals: psiTotals{at: at.Add(-time.Second), io: 2_000_000, ioValid: true, mem: 3_000_000, memValid: true},
+				history: []psiPoint{{from: at.Add(-5 * time.Second), to: at.Add(-time.Second), io: 2_400_000, mem: 0}}, fired: true, calibrated: true}
+			advanceSessionPSI(st, at, tc.ioTotal, tc.ioOK, 3_000_000, true, 0, "", false)
+			if len(st.history) != 0 || st.fired || st.calibrated {
+				t.Fatalf("stale history survived IO PSI reset: %+v", st)
+			}
+		})
+	}
+}
+
 func TestUserFreezePSIStartupSeedsExistingTotalsWithoutBackdatedFreeze(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "user.slice", "user-1000.slice", "user@1000.service", "session.slice", "plasma.service")

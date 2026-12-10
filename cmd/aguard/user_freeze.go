@@ -766,6 +766,12 @@ func (s *ioService) observeSessionCgroup(ctx context.Context, cfg iowatch.Config
 
 func advanceSessionPSI(st *sessionPSIState, readAt time.Time, ioTotal int64, ioOK bool, memTotal int64, memOK bool, cpuTotal int64, cpuKind string, cpuOK bool) {
 	gap := !st.totals.at.IsZero() && readAt.Sub(st.totals.at) > 1500*time.Millisecond
+	ioReset := !ioOK || st.totals.ioValid && ioTotal < st.totals.io
+	if ioReset {
+		// A missing/recreated cgroup pressure file invalidates the entire cgroup
+		// history; old PSI must not combine with a new counter baseline.
+		st.history, st.fired, st.calibrated = nil, false, false
+	}
 	if gap {
 		// A PSI total only gives an aggregate delta. Across a long sampling gap its
 		// time distribution is unknowable, so attributing any part to the 5 s window
@@ -779,10 +785,10 @@ func advanceSessionPSI(st *sessionPSIState, readAt time.Time, ioTotal int64, ioO
 		// A newly available or reset counter only establishes a baseline.
 		cpuKind = ""
 	}
-	if gap {
+	if gap || ioReset {
 		ioDelta, memDelta, cpuDelta = 0, 0, 0
 	}
-	if !st.totals.at.IsZero() && !gap {
+	if !st.totals.at.IsZero() && !gap && !ioReset {
 		st.history = append(st.history, psiPoint{from: st.totals.at, to: readAt, io: ioDelta, mem: memDelta, cpu: cpuDelta, cpuKind: cpuKind})
 	}
 	st.totals.at = readAt

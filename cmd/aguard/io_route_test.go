@@ -75,6 +75,158 @@ func TestSystemdRunUnitUsesExistingDiskPathOwner(t *testing.T) {
 	}
 }
 
+func TestCommandOwnerUsesExecutableOrInterpreterScriptOnly(t *testing.T) {
+	root := "/home/aisee/git/writer"
+	o := &ioOwnerFinder{home: "/home/aisee", table: map[string]string{}, pathOwners: &disk.Owners{
+		Lead: "lead", Table: map[string]string{root: "writer-master"},
+	}}
+	owner, err := o.byProcess(iowatch.ProcessDetails{Cmdline: "/usr/bin/cat /home/aisee/git/writer/large-file", CWD: "/tmp"})
+	if err != nil || owner != "" {
+		t.Fatalf("data argument assigned owner %q, err=%v", owner, err)
+	}
+	for _, cmd := range []string{"/bin/bash /home/aisee/git/writer/bin/job.sh", "/usr/bin/python3 /home/aisee/git/writer/bin/job.py", "/usr/bin/node /home/aisee/git/writer/bin/job.js", "/usr/local/go/bin/go run /home/aisee/git/writer/cmd/job.go"} {
+		owner, err = o.byProcess(iowatch.ProcessDetails{Cmdline: cmd, CWD: "/tmp"})
+		if err != nil || owner != "writer-master" {
+			t.Errorf("%q owner = %q, err=%v", cmd, owner, err)
+		}
+	}
+}
+
+func TestProjectAppScopeKeepsCwdOwner(t *testing.T) {
+	o := &ioOwnerFinder{home: "/home/aisee", table: map[string]string{}, pathOwners: &disk.Owners{
+		Lead: "lead", Table: map[string]string{"/home/aisee/git/writer": "writer-master"},
+	}}
+	c := &iowatch.Culprit{Main: "/user.slice/user-1000.slice/user@1000.service/app.slice/app-project-cmd-123.scope",
+		MainProc: "cmd(10)", ProcessDetails: map[string]iowatch.ProcessDetails{"cmd(10)": {Cmdline: "/tmp/cmd", CWD: "/home/aisee/git/writer"}}}
+	if owner, err := o.byCulpritProcess(c); err != nil || owner != "writer-master" {
+		t.Fatalf("project scope owner = %q, err=%v", owner, err)
+	}
+	for _, name := range []string{"app-com.google.Chrome-89377.scope", "app-flatpak-org.telegram.desktop-1139533363.scope", "app-org.kde.konsole-12058.scope"} {
+		if !desktopAppScope(name) {
+			t.Errorf("desktop scope %q was not recognized", name)
+		}
+	}
+	if desktopAppScope("app-project-cmd-123.scope") {
+		t.Fatal("project scope classified as desktop app")
+	}
+}
+
+func TestExecStartScriptOwnerFindsLinkedWorktreeRoot(t *testing.T) {
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "git", "writer")
+	work := filepath.Join(tmp, "worktrees", "writer-task")
+	gitDir := filepath.Join(repo, ".git")
+	if err := os.MkdirAll(filepath.Join(gitDir, "worktrees", "writer-task"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(work, "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, ".git"), []byte("gitdir: "+filepath.Join(gitDir, "worktrees", "writer-task")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	o := &ioOwnerFinder{home: tmp, table: map[string]string{repo: "writer-master"}}
+	owner, found, err := o.commandPathOwner(filepath.Join(work, "bin", "job.sh"))
+	if err != nil || !found || owner != "writer-master" {
+		t.Fatalf("worktree script owner = %q found=%t err=%v", owner, found, err)
+	}
+}
+
+func TestCommandOwnerPaths(t *testing.T) {
+	for cmd, want := range map[string]string{
+		"bash -eu /p/job.sh arg":      "/p/job.sh",
+		"/usr/bin/python3 -u /p/a.py": "/p/a.py",
+		"bash -c /p/job.sh":           "",
+		"python3 -m pkg /p/data":      "",
+		"/bin/cat /p/data":            "/bin/cat",
+		"":                            "",
+	} {
+		if got := strings.Join(commandOwnerPaths(cmd), " "); got != want {
+			t.Errorf("%q = %q, want %q", cmd, got, want)
+		}
+	}
+}
+
+// По таблице имён ~ — лид: программа из ~/bin или ~/.local/bin ему не принадлежит.
+func TestCommandPathOwnerStopsAtHome(t *testing.T) {
+	home := t.TempDir()
+	o := &ioOwnerFinder{home: home, table: map[string]string{home: "lead"}}
+	for _, path := range []string{filepath.Join(home, "bin", "worker"), filepath.Join(home, ".local", "bin", "claude"), "/usr/bin/cat"} {
+		if owner, found, err := o.commandPathOwner(path); owner != "" || found || err != nil {
+			t.Errorf("%s: owner=%q found=%t err=%v", path, owner, found, err)
+		}
+	}
+}
+
+func TestMachineCaseRouteWithOverlappingUserFreeze(t *testing.T) {
+	at := time.Date(2026, 12, 9, 12, 0, 0, 0, time.Local)
+	for _, tc := range []struct {
+		name       string
+		freeze     iowatch.UserFreeze
+		wantRouted bool
+		wantLetter bool
+	}{
+		{"freeze waits", iowatch.UserFreeze{}, false, false},
+		{"freeze sent with case", iowatch.UserFreeze{Routed: true, RoutedWith: []time.Time{at.UTC()}}, true, false},
+		{"freeze sent before case closed", iowatch.UserFreeze{Routed: true}, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _ := testIOApp(t)
+			s := newIOService(context.Background(), a)
+			cfg := iowatch.Default()
+			cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+			s.cfg = cfg
+			s.setRoute(cfg)
+			machine := alertCase(at, 12000)
+			s.cases = []iowatch.Case{machine, {Start: machine.Start, End: machine.End, UserFreeze: &tc.freeze}}
+			s.routeReadyMachineCases(machine.End.Add(userFreezeOverlapWindow))
+			s.letters.Wait()
+			// OwnerOffline ставит только routeOne: случай пошёл своим маршрутом.
+			if s.cases[0].AlertRouted != tc.wantRouted || s.cases[0].OwnerOffline != tc.wantLetter {
+				t.Fatalf("routed=%t own route=%t, want %t %t", s.cases[0].AlertRouted, s.cases[0].OwnerOffline, tc.wantRouted, tc.wantLetter)
+			}
+		})
+	}
+}
+
+// Давний фриз письма не даёт, и пересекающийся машинный случай идёт своим маршрутом в том же проходе.
+func TestStaleUserFreezeLeavesMachineCase(t *testing.T) {
+	a, _ := testIOApp(t)
+	s := newIOService(context.Background(), a)
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+	s.cfg = cfg
+	s.setRoute(cfg)
+	machine := alertCase(time.Date(2026, 12, 9, 12, 0, 0, 0, time.Local), 14*60*1000)
+	s.cases = []iowatch.Case{machine, {Start: machine.Start, End: machine.Start, UserFreeze: &iowatch.UserFreeze{Overlaps: []time.Time{machine.Start}}}}
+	now := machine.End.Add(userFreezeOverlapWindow)
+	s.routeReadyUserFreezes(now)
+	s.routeReadyMachineCases(now)
+	s.letters.Wait()
+	if !s.cases[1].UserFreeze.Routed || !s.cases[0].OwnerOffline {
+		t.Fatalf("stale freeze swallowed the machine case: %+v", s.cases)
+	}
+}
+
+// Письмо о фризе запоминает случаи, с которыми ушло: позже закрывшийся случай в Overlaps его не получает.
+func TestUserFreezeRouteRecordsMachineCases(t *testing.T) {
+	a, _ := testIOApp(t)
+	s := newIOService(context.Background(), a)
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+	s.cfg = cfg
+	s.setRoute(cfg)
+	at := time.Date(2026, 12, 9, 12, 0, 0, 0, time.Local)
+	s.cases = []iowatch.Case{alertCase(at, 12000), {Start: at, End: at, UserFreeze: &iowatch.UserFreeze{Overlaps: []time.Time{at}}}}
+	s.routeReadyUserFreezes(at.Add(userFreezeRouteWait))
+	s.letters.Wait()
+	uf := s.cases[1].UserFreeze
+	uf.Overlaps = append(uf.Overlaps, at.Add(time.Second))
+	if len(uf.RoutedWith) != 1 || !uf.RoutedWith[0].Equal(at) {
+		t.Fatalf("routed_with = %v", uf.RoutedWith)
+	}
+}
+
 func TestLiveLlmarkUnitOwnerFromCurrentConfig(t *testing.T) {
 	if os.Getenv("AGUARD_LIVE_OWNER_CHECK") != "1" {
 		t.Skip("set AGUARD_LIVE_OWNER_CHECK=1 for the laptop's current config")
@@ -927,6 +1079,28 @@ func TestIOTicketerNewNoteAndNext(t *testing.T) {
 		if strings.Contains(tc.want, "|new ") && (!strings.Contains(string(b), "тикет закрывается сразу") || strings.Contains(string(b), "неделю после правки")) {
 			t.Fatalf("%s: приёмка с окном наблюдения:\n%s", tc.name, b)
 		}
+	}
+}
+
+func TestUserFreezeNotesOpenLegacyCauseTicket(t *testing.T) {
+	a, _ := testIOApp(t)
+	project := filepath.Join(a.home, "git", "writer")
+	if err := os.MkdirAll(project, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	tk, calls := fakeTk(t, dir, `[{"slug":"io-freeze-cause","status":"в работе"}]`)
+	job := ioTicketJob{owner: "writer-master", class: "user-freeze", lead: "lead", tk: tk,
+		cases: []ioroute.Case{{Start: time.Now(), Text: "фриз"}}}
+	if err := (&ioTicketer{a: a}).apply(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "note io-freeze-cause") || strings.Contains(string(data), "new io-freeze-user-freeze") {
+		t.Fatalf("legacy open ticket was not noted: %s", data)
 	}
 }
 

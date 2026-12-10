@@ -26,8 +26,9 @@ type classTicket struct {
 	owner    string // "" — тикет лиду
 	lead     string
 	tk       string
-	log      bool   // mode = log: только журнал «завёл бы»
-	base     string // slug класса: io-freeze-go, disk-stale
+	log      bool     // mode = log: только журнал «завёл бы»
+	base     string   // slug класса: io-freeze-go, disk-stale
+	aliases  []string // прежние slug классов, открытые тикеты которых принимают заметки
 	title    string
 	what     string // класс для учёта «завёл бы»
 	count    int64  // находок или случаев в тикете
@@ -64,6 +65,18 @@ func (a *app) classTicket(ctx context.Context, t classTicket) error {
 	open, openPath, next, prev, prevPath, err := findClassTicket(ctx, t.tk, dir, t.base)
 	if err != nil {
 		return err
+	}
+	if open == "" {
+		for _, alias := range t.aliases {
+			oldOpen, oldPath, _, _, _, aliasErr := findClassTicket(ctx, t.tk, dir, alias)
+			if aliasErr != nil {
+				return aliasErr
+			}
+			if oldOpen != "" {
+				open, openPath = oldOpen, oldPath
+				break
+			}
+		}
 	}
 	if open == "" && prev != "" && t.fresh != nil {
 		closed, body, ok, err := ticketClosedAt(filepath.Join(dir, prevPath))

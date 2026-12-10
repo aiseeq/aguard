@@ -74,6 +74,7 @@ type UserFreeze struct {
 	InputUnknown     bool               `json:"input_unknown,omitempty"`
 	Machine          []MachineSecond    `json:"machine,omitempty"`
 	Overlaps         []time.Time        `json:"overlaps,omitempty"`
+	RoutedWith       []time.Time        `json:"routed_with,omitempty"` // начала машинных случаев, ушедших в письме о фризе
 	SnapshotComplete bool               `json:"snapshot_complete,omitempty"`
 	Routed           bool               `json:"routed,omitempty"`
 }
@@ -97,6 +98,7 @@ func CloneCases(cases []Case) []Case {
 		uf.Sources = slices.Clone(uf.Sources)
 		uf.Machine = slices.Clone(uf.Machine)
 		uf.Overlaps = slices.Clone(uf.Overlaps)
+		uf.RoutedWith = slices.Clone(uf.RoutedWith)
 		if uf.InputAgeMS != nil {
 			age := *uf.InputAgeMS
 			uf.InputAgeMS = &age

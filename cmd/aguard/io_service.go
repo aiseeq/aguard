@@ -1132,9 +1132,12 @@ func (s *ioService) routeReadyMachineCases(now time.Time) {
 		if c.UserFreeze != nil || c.AlertRouted || !s.dayAlertable(c, s.cfg) || now.Before(c.End.Add(userFreezeOverlapWindow)) {
 			continue
 		}
-		userOverlap := s.machineCaseHasUserFreeze(c)
+		wait, covered := s.machineCaseFreezeRoute(c)
+		if wait && !covered {
+			continue // фриз пользователя уходит не позже userFreezeRouteWait
+		}
 		c.AlertRouted = true
-		if userOverlap {
+		if covered {
 			continue
 		}
 		s.routeOne(c)
