@@ -2,6 +2,7 @@ package policy
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -657,6 +658,29 @@ func TestFinishedWorkerJobTmpSummaryBelongsToMaster(t *testing.T) {
 	msg := c.Message(&sums[0], t0, false)
 	if strings.Contains(msg, "Записи не агентов") || sums[0].Lines[0].Rel != RelFighter {
 		t.Fatalf("строка worker не отнесена к мастеру: rel=%v message=%s", sums[0].Lines[0].Rel, msg)
+	}
+}
+
+// Подпись записи бойца по ступеням: мастер в сети — его бойцы, дальше по лестнице — «не убрал»; мастера нет — «завершилась».
+func TestFinishedWorkerJobRelationByMaster(t *testing.T) {
+	c := cfg()
+	it := Item{Class: ClassNonAgent, WorkerMaster: "alpha-master"}
+	master := Target{Name: "alpha-master", Pid: 14, Socket: "/s/14.sock"}
+	for name, tc := range map[string]struct {
+		live *fakeLive
+		want []Relation
+	}{
+		"в сети": {newLive(tLead, master), []Relation{RelFighter, RelIgnored}},
+		"вышел":  {newLive(tLead), []Relation{RelDeadOwner}},
+	} {
+		steps, _, alive := c.ladder(&it, tc.live)
+		var got []Relation
+		for _, s := range steps {
+			got = append(got, relation(&it, s, alive))
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s: %v, нужно %v", name, got, tc.want)
+		}
 	}
 }
 

@@ -140,6 +140,7 @@ func (c *Config) ladder(it *Item, live Live) (steps []step, creatorName string, 
 	if it.WorkerMaster != "" {
 		creatorName = it.WorkerMaster
 		if t, ok := live.ByName(it.WorkerMaster); ok {
+			creatorAlive = true
 			add(t, true)
 		}
 		if admin := c.adminFor(it.WorkerCwd); admin != "" {
@@ -150,7 +151,7 @@ func (c *Config) ladder(it *Item, live Live) (steps []step, creatorName string, 
 		if t, ok := live.ByName(c.Lead); ok {
 			add(t, false)
 		}
-		return steps, creatorName, false
+		return steps, creatorName, creatorAlive
 	}
 	if it.Class == ClassSession || it.Class == ClassFighter {
 		s := it.Entry.Owner.Session
