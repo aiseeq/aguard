@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -84,7 +85,7 @@ func (a *app) forkguardLoadHeld() {
 	held.letters = saved
 }
 
-func (a *app) forkguardHeldLoop(ctx context.Context) {
+func (a *app) forkguardHeldLoop(ctx context.Context, lead string) {
 	ticker := time.NewTicker(forkguardHeldEvery)
 	defer ticker.Stop()
 	for {
@@ -92,14 +93,14 @@ func (a *app) forkguardHeldLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			a.forkguardFlushHeld()
+			a.forkguardFlushHeld(lead)
 		}
 	}
 }
 
-// forkguardFlushHeld — отложенные письма, если тишина кончилась. Не дошедшее и после неё не повторяется, как и
-// обычное письмо forkguard.
-func (a *app) forkguardFlushHeld() {
+// forkguardFlushHeld — отложенные письма, если тишина кончилась. Не дошедшее до хозяина идёт лиду; не дошедшее и ему
+// не повторяется, как и обычное письмо forkguard.
+func (a *app) forkguardFlushHeld(lead string) {
 	held := a.forkguardHeldQueue()
 	for {
 		held.mu.Lock()
@@ -113,8 +114,14 @@ func (a *app) forkguardFlushHeld() {
 			return
 		}
 		alive, err := a.forkguardSessions()
-		if err == nil {
-			err = a.forkguardDeliver(alive, letter.To, letter.Message)
+		if err != nil {
+			a.log.Warn("forkguard session registry", "err", err)
+			return
+		}
+		err = a.forkguardDeliver(alive, letter.To, letter.Message)
+		if err != nil && !errors.Is(err, errQuiet) && lead != "" && letter.To != lead {
+			a.log.Warn("forkguard letter failed", "to", letter.To, "err", err)
+			err = a.forkguardDeliver(alive, lead, fmt.Sprintf("%s Хозяину %s не доставлено: %v.", letter.Message, letter.To, err))
 		}
 		if errors.Is(err, errQuiet) {
 			return

@@ -28,7 +28,8 @@ func TestForkguardLetterWaitsForQuietEnd(t *testing.T) {
 		if err := a.forkguardSendPCGap(cfg, 3, 7); err != nil {
 			t.Fatalf("пропуск PC: %v", err)
 		}
-		a.forkguardFlushHeld()
+		a.forkguardHold("gone", "письмо ушедшему")
+		a.forkguardFlushHeld("lead")
 		select {
 		case msg := <-received:
 			t.Fatalf("письмо сквозь тишину: %s", msg)
@@ -45,9 +46,9 @@ func TestForkguardLetterWaitsForQuietEnd(t *testing.T) {
 		}
 		var got strings.Builder
 		for range 2 {
-			a.forkguardFlushHeld()
+			a.forkguardFlushHeld("lead")
 		}
-		for range 3 {
+		for range 4 {
 			select {
 			case msg := <-received:
 				got.WriteString(msg + "\n")
@@ -55,7 +56,7 @@ func TestForkguardLetterWaitsForQuietEnd(t *testing.T) {
 				t.Fatalf("перезапуск=%t: дошло только: %s", restart, got.String())
 			}
 		}
-		for _, want := range []string{"своя лавина", "лавина PC", "Потеряны решения PC с 3 по 7"} {
+		for _, want := range []string{"своя лавина", "лавина PC", "Потеряны решения PC с 3 по 7", "письмо ушедшему Хозяину gone не доставлено"} {
 			if strings.Count(got.String(), want) != 1 {
 				t.Errorf("перезапуск=%t: %q не ровно раз: %s", restart, want, got.String())
 			}

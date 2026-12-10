@@ -113,7 +113,7 @@ func (a *app) forkguardRun(ctx context.Context, c *config.ForkguardConfig) error
 	}
 	defer a.forkguardWaitLetters()
 	a.forkguardLoadHeld()
-	go a.forkguardHeldLoop(ctx)
+	go a.forkguardHeldLoop(ctx, c.Lead)
 	engine := forkguard.New(c.EngineConfig())
 	attempts := map[string]int{}
 	active := map[string]bool{}
