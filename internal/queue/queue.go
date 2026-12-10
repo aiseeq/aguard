@@ -3,6 +3,7 @@ package queue
 
 import (
 	"bufio"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -248,6 +249,7 @@ const (
 	KindWakeAdmin     = "wake_admin"
 	KindBack          = "back"
 	KindBackLost      = "back_lost"
+	KindCardClosed    = "card_closed"
 	KindCancel        = "cancel"
 	KindCancelLost    = "cancel_lost"
 	KindCancelUnknown = "cancel_unknown"
@@ -310,7 +312,8 @@ type ticketState struct {
 	Closed            time.Time `json:"closed,omitzero"`
 	BackSent          bool      `json:"back_sent,omitempty"`
 	BackLost          bool      `json:"back_lost,omitempty"`
-	Gone              time.Time `json:"gone,omitzero"` // учтённый закрытый тикет пропал из прохода: состояние держится goneKeep, чтобы при возвращении «закрыт» не ушло повторно
+	CardDue           bool      `json:"card_due,omitempty"` // q-тикет закрыт при нас, админ пространства о карточке ещё не знает
+	Gone              time.Time `json:"gone,omitzero"`      // учтённый закрытый тикет пропал из прохода: состояние держится goneKeep, чтобы при возвращении «закрыт» не ушло повторно
 	Executor          string    `json:"executor,omitempty"`
 	Working           bool      `json:"working,omitempty"`
 	CancelAt          time.Time `json:"cancel_at,omitzero"`
@@ -753,7 +756,7 @@ func resetCancelOnReopen(st *ticketState, t Ticket, working bool) {
 		st.CancelSent, st.CancelLost = false, false
 		st.CancelAt = time.Time{}
 		st.CancelJournalRead, st.CancelAuthor, st.CancelReason = false, "", ""
-		st.Closed, st.BackSent, st.BackLost = time.Time{}, false, false
+		st.Closed, st.BackSent, st.BackLost, st.CardDue = time.Time{}, false, false, false
 	}
 	if !closed(t.Status) && !working {
 		st.Working = false
@@ -794,7 +797,7 @@ func (s *State) NeedsCancelJournal(t Ticket) bool {
 	if t.Status != "отклонён" {
 		return false
 	}
-	if t.Back != "" && !queuegate.Question(t.Slug) && (st == nil || !st.BackSent && !st.BackLost && !st.CancelJournalRead) {
+	if t.Back != "" && (st == nil || !st.CancelJournalRead && closedByMatters(t, st)) {
 		return true
 	}
 	if st != nil && st.Working && st.Executor != "" {
@@ -802,6 +805,14 @@ func (s *State) NeedsCancelJournal(t Ticket) bool {
 	}
 	d, ok := s.Delivered[t.Key]
 	return ok && !d.CancelJournalRead
+}
+
+// closedByMatters — от того, кто закрыл тикет, ещё зависит письмо: q-тикета — админу, прочих — заказчику.
+func closedByMatters(t Ticket, st *ticketState) bool {
+	if queuegate.Question(t.Slug) {
+		return st.Closed.IsZero() || st.CardDue
+	}
+	return !st.BackSent && !st.BackLost
 }
 
 // CancelJournal returns the author and reason cached for a rejected ticket.
@@ -1162,21 +1173,22 @@ func (s *State) highAdminNotice(t Ticket, st *ticketState, v View, reason string
 
 func (s *State) backNotices(t Ticket, st *ticketState, v View) []Notice {
 	if st.Closed.IsZero() {
-		st.Closed = v.Now
+		st.Closed, st.CardDue = v.Now, queuegate.Question(t.Slug)
 	}
+	out := cardNotices(t, st, v)
 	if t.Back == "" || st.BackSent || st.BackLost {
-		return nil
+		return out
 	}
 	// Закрыл или отклонил сам заказчик — письмо ему ничего не скажет. Для «отклонён» автор известен только
 	// после чтения журнала; если он неизвестен, письмо остаётся. q-тикет — всегда письмо: в нём ответ пользователя.
 	if !queuegate.Question(t.Slug) && ((t.Status == "готово" && sameActor(t.ClosedBy, t.Back)) ||
 		(t.Status == "отклонён" && t.CancelJournalRead && sameActor(t.CancelAuthor, t.Back))) {
 		st.BackSent = true
-		return nil
+		return out
 	}
 	if v.restingSessions[t.Back] {
 		st.Closed = v.Rest.End(v.Now) // срок 7 суток не идёт, пока получатель на дне отдыха
-		return nil
+		return out
 	}
 	line := fmt.Sprintf("aguard: закрыт %s/%s (%s) — %s", t.Project, t.Slug, t.Status, t.Title) + questionAnswer(t)
 	if t.Transfer != "" {
@@ -1184,10 +1196,32 @@ func (s *State) backNotices(t Ticket, st *ticketState, v View) []Notice {
 	}
 	if v.Now.Sub(st.Closed) >= 7*24*time.Hour {
 		st.BackLost = true
-		return []Notice{notice(t, v, KindBackLost, "", line)}
+		return append(out, notice(t, v, KindBackLost, "", line))
 	}
 	if alive(v, t.Back) && v.Free != nil && v.Free(t.Back) {
-		return []Notice{notice(t, v, KindBack, t.Back, line)}
+		return append(out, notice(t, v, KindBack, t.Back, line))
+	}
+	return out
+}
+
+// cardNotices — закрыт q-тикет: админ пространства снимает карточку из дока вопросов (q-closed-letter-admin). Закрыл сам
+// админ или он же заказчик — писать ему незачем.
+func cardNotices(t Ticket, st *ticketState, v View) []Notice {
+	by := t.ClosedBy
+	if t.Status == "отклонён" {
+		by = t.CancelAuthor
+	}
+	if !st.CardDue || t.Admin == "" || t.Admin == t.Back || sameActor(by, t.Admin) {
+		st.CardDue = false
+		return nil
+	}
+	line := fmt.Sprintf("aguard: закрыт %s/%s (%s), закрыл %s — сними карточку", t.Project, t.Slug, t.Status, cmp.Or(by, "неизвестно кто")) + questionAnswer(t)
+	if v.Now.Sub(st.Closed) >= 7*24*time.Hour {
+		st.CardDue = false
+		return []Notice{notice(t, v, KindBackLost, "", line)}
+	}
+	if !v.restingSessions[t.Admin] && alive(v, t.Admin) && v.Free != nil && v.Free(t.Admin) {
+		return []Notice{notice(t, v, KindCardClosed, t.Admin, line)}
 	}
 	return nil
 }
@@ -1377,6 +1411,8 @@ func confirmTicketNotice(st *ticketState, n Notice, v View, m mark) {
 		st.Admin = m
 	case KindBack:
 		st.BackSent = true
+	case KindCardClosed:
+		st.CardDue = false
 	}
 	if n.Serious && (n.Kind == KindCrit || n.Kind == KindHigh || n.Kind == KindHighAdmin) && !slices.Contains(st.Notes, n.Line) {
 		st.Notes = append(st.Notes, n.Line)

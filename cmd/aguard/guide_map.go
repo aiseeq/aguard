@@ -25,7 +25,7 @@ func queueGuideKind(kind string) guide.Kind {
 		return "queue.wake_stuck"
 	case queue.KindWakeAdmin:
 		return "queue.wake_admin"
-	case queue.KindBack:
+	case queue.KindBack, queue.KindCardClosed:
 		return "queue.back"
 	case queue.KindBackLost:
 		return "queue.back_lost"

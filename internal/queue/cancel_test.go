@@ -492,11 +492,6 @@ func TestNeedsCancelJournalForPendingBackNotice(t *testing.T) {
 	if !s.NeedsCancelJournal(tk) {
 		t.Fatal("автора нужно прочитать для ожидающего письма заказчику")
 	}
-	tk.Slug = "q-x"
-	if s.NeedsCancelJournal(tk) {
-		t.Fatal("журнал отклонения q-тикета для письма заказчику читать не нужно")
-	}
-	tk.Slug = "x"
 	s.Tickets[tk.Key].BackSent = true
 	if s.NeedsCancelJournal(tk) {
 		t.Fatal("после письма заказчику журнал повторно читать не нужно")
