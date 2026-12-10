@@ -144,11 +144,12 @@ func TestLiveUpgrade(t *testing.T) {
 	if l.liveUpgrade(cfg, now.Add(-humanQuiet-time.Minute), cmd.Process.Pid, 3, nil) || execs != 0 {
 		t.Error("человек вводил меньше минуты назад — не пробовать")
 	}
+	l.pause = &pauseNote{Session: "s1", At: now.UTC(), Waiting: true}
 	if !l.liveUpgrade(cfg, now, cmd.Process.Pid, 3, []string{"--resume", "s1"}) || execs != 1 {
 		t.Fatalf("exec: %d", execs)
 	}
 	// Clean: claude поднят под этой консолью, человек ничего не набирал — новый cl знает, что поле чисто (c794bfa).
-	if got.Pid != cmd.Process.Pid || got.Master == 0 || got.N != 3 || got.Typed != c.typed.Load() || got.Name != "x-master" || !got.Clean {
+	if got.Pid != cmd.Process.Pid || got.Master == 0 || got.N != 3 || got.Typed != c.typed.Load() || got.Name != "x-master" || !got.Clean || !got.Pause.waits("s1") {
 		t.Errorf("состояние: %+v", got)
 	}
 	if fdFlags(t, c.master)&unix.FD_CLOEXEC == 0 {

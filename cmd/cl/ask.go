@@ -15,6 +15,10 @@ import (
 // aguardTimeout — сколько ждать ответа: тик cl не должен висеть на мёртвом сокете.
 const aguardTimeout = 2 * time.Second
 
+// letterTimeout — сколько ждать доставки письма: aguard сам ждёт сокет сессии до 2 с, а письмо, дошедшее без ответа cl,
+// оставило бы сессию на паузе без «продолжай».
+const letterTimeout = 10 * time.Second
+
 // aguardSocket — сокет aguard: $XDG_RUNTIME_DIR/aguard/aguard.sock.
 func aguardSocket() string {
 	runtime := os.Getenv("XDG_RUNTIME_DIR")
@@ -27,8 +31,12 @@ func aguardSocket() string {
 // askAguard — вердикт aguard по сессии. Ошибка — ответа нет: сокета нет, срок вышел, другая версия, aguard не
 // разобрал вопрос.
 func askAguard(socket string, req restart.Request) (restart.Answer, error) {
+	return askAguardIn(socket, aguardTimeout, req)
+}
+
+func askAguardIn(socket string, timeout time.Duration, req restart.Request) (restart.Answer, error) {
 	var a restart.Answer
-	if err := linesock.Ask(socket, aguardTimeout, req, &a); err != nil {
+	if err := linesock.Ask(socket, timeout, req, &a); err != nil {
 		return restart.Answer{}, fmt.Errorf("aguard: %w", err)
 	}
 	switch {

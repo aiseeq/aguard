@@ -83,6 +83,8 @@ func TestPauseLetterNotDue(t *testing.T) {
 	fresh, ready := busyAnswer(), busyAnswer()
 	fresh.Running, fresh.Fresh = fresh.Installed, true
 	ready.Restart = true
+	compact, reset := busyAnswer(), busyAnswer()
+	compact.Compact, reset.Reset = true, true
 	for name, tc := range map[string]struct {
 		mode     string
 		released time.Duration
@@ -94,6 +96,8 @@ func TestPauseLetterNotDue(t *testing.T) {
 		"не в pause_names":           {modeAct, 2 * time.Hour, nil, busyAnswer()},
 		"свежая версия":              {modeAct, 2 * time.Hour, []string{"x-*"}, fresh},
 		"перезапуск и так разрешён":  {modeAct, 2 * time.Hour, []string{"x-*"}, ready},
+		"сейчас сжатие":              {modeAct, 2 * time.Hour, []string{"x-*"}, compact},
+		"сейчас сброс":               {modeAct, 2 * time.Hour, []string{"x-*"}, reset},
 		"log: письма нет, есть след": {modeLog, 2 * time.Hour, []string{"x-*"}, busyAnswer()},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -155,6 +159,23 @@ func TestPauseGiveUp(t *testing.T) {
 	}
 	if w.l.pause.waits("s1") {
 		t.Error("пауза кончилась")
+	}
+}
+
+// Пока пауза не кончилась, сброса и сжатия нет, а «продолжай» придёт и без записи chooks, и при выключенном режиме.
+func TestPauseFinishes(t *testing.T) {
+	w := newPauseWorld(t, modeAct, 2*time.Hour)
+	now := time.Now()
+	w.l.pauseTick(w.cfg, now, 7, busyAnswer("status"))
+	w.cfg.Restart.PauseMode = modeOff
+	a := busyAnswer("hook", "error")
+	a.Reset, a.Compact = true, true
+	if got := w.l.pauseTick(w.cfg, now.Add(time.Minute), 7, a); got.Reset || got.Compact {
+		t.Errorf("сброс посреди паузы: %+v", got)
+	}
+	w.l.pauseTick(w.cfg, now.Add(17*time.Minute), 7, a)
+	if len(w.letters) != 2 || w.l.pause.Waiting {
+		t.Errorf("«продолжай»: %q", w.letters)
 	}
 }
 

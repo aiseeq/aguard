@@ -73,16 +73,13 @@ func (c config) pauseMode(name string) string {
 	return c.Restart.PauseMode
 }
 
-// pauseTick — письмо-пауза на проверке: забыть чужое, написать «пауза» или «продолжай» и снять перезапуск, если человек
-// печатал, пока aguard отвечал. Сбой письма решения aguard не меняет.
+// pauseTick — письмо-пауза на проверке: написать «пауза» или «продолжай» и снять перезапуск, если человек печатал, пока
+// aguard отвечал. Начатую паузу доводит до конца и при выключенном режиме. Сбой письма решения aguard не меняет.
 func (l launcher) pauseTick(cfg config, now time.Time, pid int, a restart.Answer) restart.Answer {
 	name := firstNonEmpty(a.Name, l.name)
-	mode := cfg.pauseMode(name)
-	if mode == modeOff || a.Fresh || a.SessionID != "" && l.pause.Session != "" && l.pause.Session != a.SessionID {
-		*l.pause = pauseNote{}
-	}
 	say := func(line string) { journal(cfg.Restart.Journal, now, fmt.Sprintf("%s pid=%d: %s", name, pid, line)) }
 	if l.pause.waits(a.SessionID) {
+		a.Compact, a.Reset = false, false // сброс потерял бы «продолжай», сжатие перед перезапуском ни к чему
 		switch {
 		case a.Restart && l.console != nil && l.console.idle(time.Now()) < pauseInput:
 			a.Restart = false
@@ -105,7 +102,8 @@ func (l launcher) pauseTick(cfg config, now time.Time, pid int, a restart.Answer
 		}
 		return a
 	}
-	if mode == modeOff || a.Restart {
+	mode := cfg.pauseMode(name)
+	if mode == modeOff || a.Restart || a.Compact || a.Reset {
 		return a
 	}
 	info, err := os.Lstat(l.claude) // ссылка на бинарник версии меняется при установке новой
@@ -130,10 +128,10 @@ func (l launcher) pauseTick(cfg config, now time.Time, pid int, a restart.Answer
 	return a
 }
 
-// working — сессия ещё работает: статус, состояние chooks, инструмент без результата, свежая запись в транскрипте.
+// working — сессия ещё работает: статус, инструмент без результата, свежая запись в транскрипте.
 func working(against []restart.Reason) bool {
 	return slices.ContainsFunc(against, func(r restart.Reason) bool {
-		return slices.Contains([]string{"status", "hook", "pending", "quiet", "error"}, r.Code)
+		return slices.Contains([]string{"status", "pending", "quiet"}, r.Code)
 	})
 }
 
@@ -149,7 +147,7 @@ func reasons(against []restart.Reason) string {
 func (l launcher) letter(pid int, name, text string) error {
 	req := restart.NewRequest(pid, name, "")
 	req.Letter = text
-	a, err := askAguard(l.aguard, req)
+	a, err := askAguardIn(l.aguard, letterTimeout, req)
 	if err == nil && !a.LetterSent {
 		err = errors.New("aguard доставку не подтвердил")
 	}
