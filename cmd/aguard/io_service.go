@@ -534,6 +534,7 @@ func (s *ioService) offPass(now time.Time) {
 func (s *ioService) saveStop(now time.Time) {
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
+	s.saveSeq.Add(1) // ждущая замка часовая копия старше этой: не пишется
 	if err := iowatch.SaveCases(s.path, s.kept(now)); err != nil {
 		s.a.warn("io", "сводки случаев при остановке", "err", err)
 	} else if err := s.saveKwinCursor(s.kwinCursor); err != nil {

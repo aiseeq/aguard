@@ -73,6 +73,7 @@ type inputObserver struct {
 	devices   map[string]int
 	last      time.Time
 	rescanned time.Time
+	since     time.Time // наблюдение за вводом идёт отсюда: о фризе до этого момента ввод неизвестен
 }
 
 func newInputObserver() *inputObserver {
@@ -688,6 +689,7 @@ const kwinCursorFile = "kwin.cursor"
 // runUserFreezeObservation ведёт фризы пользователя; cursor — место в журнале kwin, ещё не записанное на диск.
 func (s *ioService) runUserFreezeObservation(ctx context.Context, cfg iowatch.Config, cursor string) {
 	inputs := newInputObserver()
+	inputs.since = time.Now()
 	defer inputs.close()
 	sources := make(chan iowatch.UserFreezeSource, 128)
 	// Open and configure evdev before journal replay can emit a current kwin record.
@@ -700,7 +702,7 @@ func (s *ioService) runUserFreezeObservation(ctx context.Context, cfg iowatch.Co
 	}
 	line := func(cursor string, hang *iowatch.UserFreezeSource) bool {
 		save := make(chan bool, 1)
-		s.post(ctx, func() { save <- s.kwinLine(cursor, hang, inputs) })
+		s.post(ctx, func() { save <- ctx.Err() == nil && s.kwinLine(cursor, hang, inputs) }) // цикл сменился — строку прочтёт новый
 		select {
 		case ok := <-save:
 			return ok
@@ -943,7 +945,7 @@ func (s *ioService) acceptUserFreezeAt(source iowatch.UserFreezeSource, inputs *
 		return false
 	}
 	age, unknown := inputs.age(source.At, observedAt)
-	if observedAt.Sub(source.At) > userJournalStale {
+	if observedAt.Sub(source.At) > userJournalStale || source.At.Before(inputs.since) {
 		unknown, age = true, nil // delayed journal delivery is retained, with input confidence marked unknown
 	} else if !userFreezeInputAccept(age, unknown) {
 		return false

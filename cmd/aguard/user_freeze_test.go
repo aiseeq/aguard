@@ -998,6 +998,36 @@ func TestKwinCursorWaitsForCases(t *testing.T) {
 	}
 }
 
+// Фриз до начала наблюдения за вводом (перезапуск) принимается с неизвестным вводом, а не отбрасывается.
+func TestKwinHangBeforeObserverStartIsKept(t *testing.T) {
+	base := time.Now().Truncate(time.Second)
+	inputs := newInputObserver()
+	inputs.devices["test"], inputs.since = -1, base
+	s := &ioService{cfg: iowatch.Default(), bootID: "boot", series: iowatch.NewSeries(time.Minute), a: &app{log: slog.New(slog.DiscardHandler)}}
+	if !s.acceptUserFreezeAt(iowatch.UserFreezeSource{Kind: "kwin", At: base.Add(-time.Second)}, inputs, base.Add(time.Second)) || !s.cases[0].UserFreeze.InputUnknown {
+		t.Fatalf("фриз до начала наблюдения: %+v", s.cases)
+	}
+	if s.acceptUserFreezeAt(iowatch.UserFreezeSource{Kind: "kwin", At: base.Add(time.Second)}, inputs, base.Add(2*time.Second)) {
+		t.Fatal("фриз без ввода при идущем наблюдении принят")
+	}
+}
+
+// Часовая копия случаев, дождавшаяся замка после остановки, не затирает копию остановки.
+func TestQueuedSaveSkippedAfterStop(t *testing.T) {
+	dir := t.TempDir()
+	s := &ioService{
+		ctx: t.Context(), extra: make(chan func(), 4), cfg: iowatch.Default(), a: &app{log: slog.New(slog.DiscardHandler)},
+		path: filepath.Join(dir, "cases.jsonl"), coverPath: filepath.Join(dir, "coverage.json"),
+		profilesPath: filepath.Join(dir, "profiles.jsonl"), seriesPath: filepath.Join(dir, "series.jsonl"),
+		series: iowatch.NewSeries(time.Minute), cover: iowatch.NewCoverer(iowatch.CoverRecord{}, time.Now()),
+	}
+	seq := s.saveSeq.Load()
+	s.saveStop(time.Now())
+	if s.saveSeq.Load() == seq {
+		t.Fatal("остановка не отменяет ждущую копию")
+	}
+}
+
 // Читатель журнала пишет курсор в файл, только когда строку разрешено считать сохранённой.
 func TestFollowKwinJournalSavesAcceptedCursorOnly(t *testing.T) {
 	dir := t.TempDir()
