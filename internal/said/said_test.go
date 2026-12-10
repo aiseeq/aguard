@@ -389,6 +389,22 @@ func TestInputListsSameSessionReserveBeforeWordMatches(t *testing.T) {
 	}
 }
 
+// Запись той же сессии помечена и временем, запись чужой — днём (случай 01baeeab:398 после :332#2).
+func TestInputMarksSameSessionCandidate(t *testing.T) {
+	at := time.Date(2026, 12, 7, 23, 10, 55, 0, time.Local)
+	p := &Pending{Event: Event{Session: "current", Text: "Только саге и до 7 утра завтра", At: at}}
+	input := Input(p, "/h", []Entry{
+		{Session: "current", Time: at.Add(-35 * time.Second), Kind: KindDecision, Scope: "~/work", Ref: "current:332#2", Quote: "своя"},
+		{Session: "other", Time: at.AddDate(0, 0, -6), Kind: KindDecision, Scope: "~/work", Ref: "other:940", Quote: "чужая"},
+	})
+	for _, want := range []string{"current:332#2 | decision | ~/work | эта же сессия, 35s назад | своя\n",
+		"other:940 | decision | ~/work | 01.12 | чужая\n"} {
+		if !strings.Contains(input, want) {
+			t.Errorf("нет строки %q в:\n%s", want, input)
+		}
+	}
+}
+
 func TestPromptKeepsConstraintsAcrossItems(t *testing.T) {
 	for _, phrase := range []string{"общее условие, ограничение и исключение", "повтори относящееся к ней", "quote каждой находки",
 		"следующая реплика в той же сессии уточняет", "ограничение по проекту или сроку",

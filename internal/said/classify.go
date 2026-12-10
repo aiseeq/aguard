@@ -117,13 +117,23 @@ func Input(p *Pending, home string, candidates []Entry) string {
 		b.WriteString("Прежние записи: нет\n")
 		return b.String()
 	}
-	b.WriteString("Прежние записи (ref | вид | область | цитата):\n")
+	b.WriteString("Прежние записи (ref | вид | область | когда | цитата):\n")
 	for i := range candidates {
 		e := &candidates[i]
 		q := []rune(e.Quote)
-		fmt.Fprintf(&b, "%s | %s | %s | %s\n", e.Ref, e.Kind, e.Scope, string(q[:min(300, len(q))]))
+		fmt.Fprintf(&b, "%s | %s | %s | %s | %s\n", e.Ref, e.Kind, e.Scope, candidateWhen(p, e), string(q[:min(300, len(q))]))
 	}
 	return b.String()
+}
+
+// candidateWhen — когда сказана прежняя запись: у записи той же сессии — сколько назад, иначе модель не отличит
+// уточнение своей же прошлой реплики от чужой записи (01baeeab:398 — продолжение :332, сказанной 35 секунд раньше).
+func candidateWhen(p *Pending, e *Entry) string {
+	if p.Event.Session == "" || e.Session != p.Event.Session {
+		return e.Time.Local().Format("02.01")
+	}
+	ago := p.Event.At.Sub(e.Time).Round(time.Second)
+	return "эта же сессия, " + max(ago, 0).String() + " назад"
 }
 
 // shortAnswerWords — сколько своих слов пользователя в цитате ещё считается коротким согласием или выбором («Да, норм,
