@@ -561,7 +561,7 @@ func markLoadedIORoutes(cases []iowatch.Case, now time.Time) {
 	for i := range cases {
 		c := &cases[i]
 		if c.UserFreeze != nil {
-			if !c.UserFreeze.Routed && !now.Before(c.End.Add(userFreezeRouteWait)) {
+			if c.UserFreeze.RouteStarted {
 				c.UserFreeze.Routed = true
 			}
 		} else if !c.AlertRouted && !now.Before(c.End.Add(userFreezeOverlapWindow)) {

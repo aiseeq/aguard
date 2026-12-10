@@ -976,6 +976,16 @@ func (s *ioService) routeReadyUserFreezes(now time.Time) {
 				pendingText = "; машинный случай ещё ждёт деталей"
 			}
 		}
+		c.UserFreeze.RouteStarted = true
+		if s.path != "" {
+			if err := iowatch.SaveCases(s.path, iowatch.CloneCases(s.cases)); err != nil {
+				c.UserFreeze.RouteStarted = false
+				if s.a != nil {
+					s.a.warn("io", "сохранить начало маршрута фриза", "err", err)
+				}
+				continue
+			}
+		}
 		s.routeUserFreezePending(c, pendingText)
 		c.UserFreeze.Routed = true
 	}
