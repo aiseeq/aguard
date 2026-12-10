@@ -461,3 +461,48 @@ func TestApprovedCodexTLUnavailableNotRejected(t *testing.T) {
 		t.Fatalf("после сбоя tl строка не взвела: %q %v", src, err)
 	}
 }
+
+// Роль user у брифа бойца и суб-агента — не слово пользователя.
+func TestFindUserEventRejectsProgramSessions(t *testing.T) {
+	const said = "Триггерни сброс личной учётки openai когда она кончится"
+	claude := func(entry, extra string) string {
+		return `{"type":"user","entrypoint":"` + entry + `",` + extra + `"origin":{"kind":"human"},"timestamp":"2026-11-22T13:50:05Z","message":{"role":"user","content":"` + said + `"}}` + "\n"
+	}
+	codex := func(originator string) string {
+		return `{"timestamp":"2026-11-22T13:50:00Z","type":"session_meta","payload":{"id":"e7192203-1111-4111-8111-111111111111","originator":"` + originator + `"}}` + "\n" +
+			`{"timestamp":"2026-11-22T13:50:05Z","type":"event_msg","payload":{"type":"user_message","message":"` + said + `"}}` + "\n"
+	}
+	for _, tc := range []struct {
+		name, dir, data, ref, why string
+	}{
+		{name: "мастер", data: claude("cli", ""), ref: ":1"},
+		{name: "codex в терминале", data: codex("codex-tui"), ref: ":2"},
+		{name: "боец codex", data: codex("codex_exec"), ref: ":2", why: "codex_exec"},
+		{name: "claude -p", data: claude("sdk-cli", ""), ref: ":1", why: "запущена программой"},
+		{name: "боковая ветка", data: claude("cli", `"isSidechain":true,`), ref: ":1", why: "суб-агент"},
+		{name: "файл суб-агента", dir: "e7192203-1111-4111-8111-111111111111/subagents", data: claude("cli", ""), ref: ":1", why: "суб-агент"},
+		{name: "цитата метки в реплике", data: claude("cli", `"note":"\"entrypoint\":\"sdk-cli\"",`), ref: ":1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			name := "rollout-e7192203-1111-4111-8111-111111111111.jsonl"
+			if tc.dir != "" {
+				name = "agent-a1b2c3.jsonl"
+			}
+			path := filepath.Join(home, ".claude", "projects", "p", tc.dir, name)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(tc.data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ev, err := findUserEvent(t.Context(), path+tc.ref, codexUserEventRoots(transcript.EventRootsForHome(home)), nil, nil, errors.New("база недоступна"))
+			switch {
+			case tc.why == "" && (err != nil || ev.Text != said):
+				t.Fatalf("реплика пользователя: %+v, %v", ev, err)
+			case tc.why != "" && (err == nil || !strings.Contains(err.Error(), tc.why) || errors.Is(err, errTLUnavailable)):
+				t.Fatalf("want отказ %q: %+v, %v", tc.why, ev, err)
+			}
+		})
+	}
+}

@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -220,7 +223,7 @@ func findUserEvent(ctx context.Context, ref string, roots transcript.EventRoots,
 	if backendErr != nil {
 		return findUserEventInFiles(ctx, ref, roots, fmt.Errorf("база транскриптов: %w", backendErr))
 	}
-	_, _, events, err := transcript.FindEventsInFiles(ctx, ref, roots, files, client, transcript.EventLookupOptions{})
+	source, _, events, err := transcript.FindEventsInFiles(ctx, ref, roots, files, client, transcript.EventLookupOptions{})
 	if ctx.Err() != nil {
 		return userEvent{}, fmt.Errorf("%w: ссылка %s: %w", errTLUnavailable, ref, errors.Join(ctx.Err(), err))
 	}
@@ -233,20 +236,20 @@ func findUserEvent(ctx context.Context, ref string, roots transcript.EventRoots,
 		}
 		return userEvent{}, fmt.Errorf("искать событие %s в транскриптах: %w", ref, err)
 	}
-	return userEventFromEvents(ref, events)
+	return userEventFromSource(ref, source, events, files)
 }
 
 // findUserEventInFiles ищет ссылку в транскриптах на диске после ошибки базы.
 func findUserEventInFiles(ctx context.Context, ref string, roots transcript.EventRoots, cause error) (userEvent, error) {
 	roots = codexFilesystemEventRoots(roots)
-	_, _, events, err := transcript.FindEvents(ref, roots)
+	source, _, events, err := transcript.FindEvents(ref, roots)
 	if ctx.Err() != nil {
 		return userEvent{}, fmt.Errorf("%w: ссылка %s: %w", errTLUnavailable, ref, errors.Join(ctx.Err(), err))
 	}
 	if err != nil {
 		return userEvent{}, fmt.Errorf("%w: ссылка %s: база: %v; файлы: %w", errTLUnavailable, ref, cause, err)
 	}
-	ev, err := userEventFromEvents(ref, events)
+	ev, err := userEventFromSource(ref, source, events, nil)
 	if err != nil {
 		return userEvent{}, err
 	}
@@ -262,6 +265,45 @@ func codexFilesystemEventRoots(roots transcript.EventRoots) transcript.EventRoot
 	roots.DatabaseSemantics = false
 	roots.RequireLiveCandidate = false
 	return roots
+}
+
+// codexTUI — Originator сессии codex, которую человек ведёт в терминале; codex_exec — боец worker.
+const codexTUI = "codex-tui"
+
+// sdkEntrypoint — запись Claude Code, запущенного программой (claude -p): у сессии в терминале здесь "cli".
+var sdkEntrypoint = []byte(`"entrypoint":"sdk-`)
+
+// userEventFromSource — событие строки, если транскрипт ведёт человек: в сессии бойца и суб-агента роль user у брифа,
+// и бриф с цитатой прошёл бы за слово пользователя.
+func userEventFromSource(ref string, source transcript.Source, events []transcript.Event, files []transcriptdb.File) (userEvent, error) {
+	ev, err := userEventFromEvents(ref, events)
+	if err != nil || !userRole(ev.Role) {
+		return ev, err
+	}
+	why := ""
+	if source.ParentID != "" || slices.ContainsFunc(events, func(e transcript.Event) bool { return e.Sidechain }) {
+		why = "суб-агент"
+	}
+	meta, err := transcript.Read(source.Path, func(raw []byte) bool {
+		if bytes.Contains(raw, sdkEntrypoint) {
+			why = "запущена программой"
+		}
+		return bytes.Contains(raw, []byte(`"session_meta"`))
+	}, func(transcript.Event) {})
+	// Старый файл Claude Code с диска убран, строка осталась в базе: вид сессии — по базе.
+	gone := errors.Is(err, fs.ErrNotExist) && slices.ContainsFunc(files, func(f transcriptdb.File) bool {
+		return f.Path == source.Path && f.Kind == "claude"
+	})
+	if err != nil && !gone {
+		return userEvent{}, fmt.Errorf("%w: ссылка %s: чья сессия: %w", errTLUnavailable, ref, err)
+	}
+	if meta.Originator != "" && meta.Originator != codexTUI {
+		why = meta.Originator
+	}
+	if why != "" {
+		return userEvent{}, fmt.Errorf("ссылка %s: сессия не пользователя (%s)", ref, why)
+	}
+	return ev, nil
 }
 
 // userEventFromEvents предпочитает реплику пользователя среди событий строки; пустой список означает отказ поиска.
