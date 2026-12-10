@@ -1128,8 +1128,11 @@ func TestIOOwnerOfflineSavedForSeed(t *testing.T) {
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	s.cfg = cfg
 	s.setRoute(cfg)
-	s.closed(alertCase(time.Now().Add(-time.Minute), 12000)) // хозяин sess7 не в реестре
-	s.routeReadyMachineCases(time.Now())
+	// Вчера в полдень: ночной случай (до day_start_hour) письма не ждёт, и с time.Now() тест падал ночью.
+	y, m, d := time.Now().AddDate(0, 0, -1).Date()
+	c := alertCase(time.Date(y, m, d, 12, 0, 0, 0, time.Local), 12000) // хозяин sess7 не в реестре
+	s.closed(c)
+	s.routeReadyMachineCases(c.End.Add(userFreezeOverlapWindow))
 	if len(s.cases) != 1 || !s.cases[0].OwnerOffline {
 		t.Fatalf("owner_offline не записан: %+v", s.cases)
 	}
