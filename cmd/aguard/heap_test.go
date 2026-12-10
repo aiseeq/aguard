@@ -95,8 +95,8 @@ func TestHWMCheckSnapshotsOnGrowth(t *testing.T) {
 	}
 }
 
-// Снимки роста пика старше hwmKeep удаляются, свежие и чужие файлы debug/ остаются.
-func TestPruneHWMSnapshotsKeepsFreshAndForeign(t *testing.T) {
+// Снимки роста пика старше hwmKeep и профили по сигналу старше profileKeep удаляются, свежие и чужие файлы debug/ остаются.
+func TestPruneProfilesKeepsFreshAndForeign(t *testing.T) {
 	a, _ := quietObservedApp(t)
 	dir := a.dir("debug")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -108,6 +108,9 @@ func TestPruneHWMSnapshotsKeepsFreshAndForeign(t *testing.T) {
 		"hwm-goroutine-old.txt":  hwmKeep + time.Hour,
 		"hwm-heap-fresh.pprof":   time.Hour,
 		"heap-old-by-usr1.pprof": hwmKeep + time.Hour,
+		"heap-older.pprof":       profileKeep + time.Hour,
+		"cpu-older.pprof":        profileKeep + time.Hour,
+		"notes.txt":              profileKeep + time.Hour,
 	} {
 		path := filepath.Join(dir, name)
 		if err := os.WriteFile(path, nil, 0o600); err != nil {
@@ -117,7 +120,7 @@ func TestPruneHWMSnapshotsKeepsFreshAndForeign(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	a.pruneHWMSnapshots(now)
+	a.pruneProfiles(now)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -126,7 +129,7 @@ func TestPruneHWMSnapshotsKeepsFreshAndForeign(t *testing.T) {
 	for _, e := range entries {
 		left = append(left, e.Name())
 	}
-	if strings.Join(left, " ") != "heap-old-by-usr1.pprof hwm-heap-fresh.pprof" {
+	if strings.Join(left, " ") != "heap-old-by-usr1.pprof hwm-heap-fresh.pprof notes.txt" {
 		t.Fatalf("осталось: %v", left)
 	}
 }

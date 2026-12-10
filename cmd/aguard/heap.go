@@ -97,6 +97,8 @@ const (
 	hwmStepKB = 32 << 10    // рост пика памяти, на котором снимаются стеки и куча
 	hwmPrefix = "hwm-"
 	hwmKeep   = 7 * 24 * time.Hour // снимки роста пика старше — удаляются при старте hwmLoop
+	// profileKeep — столько хранятся профили по сигналу (heap-*, cpu-*): как журналы по дням
+	profileKeep = 60 * 24 * time.Hour
 )
 
 // hwmLoop — как набирается пик памяти запуска: «итог запуска» даёт только VmHWM за весь запуск, а пик растёт за
@@ -106,7 +108,7 @@ const (
 // прошлым снимком — кто выделил) в debug/hwm-* (тикет rss-growth-1118). Снимки только по росту пика, а он за запуск
 // монотонный (решение daemon-telemetry-in-memory: «Просто писать файлики - только диск забивать»); старше hwmKeep — удаляются.
 func (a *app) hwmLoop(ctx context.Context, statusPath string) {
-	a.pruneHWMSnapshots(time.Now())
+	a.pruneProfiles(time.Now())
 	t := time.NewTicker(hwmEvery)
 	defer t.Stop()
 	var last int64
@@ -167,32 +169,39 @@ func (a *app) writeGoroutineProfile(now time.Time) (string, error) {
 	return path, nil
 }
 
-// pruneHWMSnapshots — удалить снимки роста пика старше hwmKeep; сбой — строка журнала, снимки не мешают работе.
-func (a *app) pruneHWMSnapshots(now time.Time) {
+// pruneProfiles — удалить снимки роста пика старше hwmKeep и профили по сигналу старше profileKeep; сбой — строка
+// журнала, снимки не мешают работе.
+func (a *app) pruneProfiles(now time.Time) {
 	entries, err := noatime.ReadDir(a.dir("debug"))
 	if errors.Is(err, fs.ErrNotExist) {
 		return
 	}
 	if err != nil {
-		a.log.Warn("aguard: снимки пика памяти не прочитаны", "err", err)
+		a.log.Warn("aguard: папка профилей не прочитана", "err", err)
 		return
 	}
 	for _, e := range entries {
-		if !strings.HasPrefix(e.Name(), hwmPrefix) {
+		var keep time.Duration
+		switch name := e.Name(); {
+		case strings.HasPrefix(name, hwmPrefix):
+			keep = hwmKeep
+		case strings.HasSuffix(name, ".pprof") && (strings.HasPrefix(name, "heap-") || strings.HasPrefix(name, "cpu-")):
+			keep = profileKeep
+		default:
 			continue
 		}
 		info, err := e.Info()
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
-		if err == nil && now.Sub(info.ModTime()) <= hwmKeep {
+		if err == nil && now.Sub(info.ModTime()) <= keep {
 			continue
 		}
 		if err == nil {
 			err = os.Remove(filepath.Join(a.dir("debug"), e.Name()))
 		}
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			a.log.Warn("aguard: старый снимок пика памяти не удалён", "name", e.Name(), "err", err)
+			a.log.Warn("aguard: старый профиль не удалён", "name", e.Name(), "err", err)
 		}
 	}
 }
