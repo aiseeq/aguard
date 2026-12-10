@@ -1055,11 +1055,12 @@ func (s *ioService) routeUserFreezePending(c *iowatch.Case, pendingText string) 
 	s.act(s.route.Route(rc, alive))
 }
 
+// caseOwner — кому уйдёт тикет о случае.
 func caseOwner(rc ioroute.Case) string {
-	if rc.Owner != "" {
-		return rc.Owner
+	if rc.TicketOwner != "" {
+		return rc.TicketOwner
 	}
-	return rc.TicketOwner
+	return rc.Owner
 }
 
 // aliveFunc — жива ли сессия по реестру сейчас; реестр не читается — в сети (письмо покажет).

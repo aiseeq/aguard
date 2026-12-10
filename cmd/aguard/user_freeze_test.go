@@ -500,6 +500,17 @@ func TestUserFreezePSIGapDoesNotCreateSingleLargeDelta(t *testing.T) {
 	}
 }
 
+func TestUserFreezePSISecondReadKeepsFirstInterval(t *testing.T) {
+	at := time.Now()
+	st := &sessionPSIState{}
+	for i := range int64(2) {
+		advanceSessionPSI(st, at.Add(time.Duration(i)*time.Second), i*100, true, 0, true, 0, "cpu-full", true)
+	}
+	if len(st.history) != 1 || st.history[0].io != 100 {
+		t.Fatalf("first interval lost: %+v", st)
+	}
+}
+
 // Счётчик пропал, уменьшился или сменил вид — другая cgroup: прежнее давление с новым не складывается. Ресурс, которого
 // нет с начала, остальным не мешает.
 func TestUserFreezePSIHistoryReset(t *testing.T) {

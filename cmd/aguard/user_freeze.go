@@ -770,7 +770,7 @@ func advanceSessionPSI(st *sessionPSIState, readAt time.Time, ioTotal int64, ioO
 		lost(st.totals.ioValid, ioOK, ioTotal, st.totals.io) ||
 		lost(st.totals.memValid, memOK, memTotal, st.totals.mem) ||
 		lost(st.totals.cpuValid, cpuOK, cpuTotal, st.totals.cpu) ||
-		st.totals.cpuValid && cpuOK && cpuKind != st.totals.cpuKind
+		st.totals.cpuValid && cpuOK && st.totals.cpuKind != "" && cpuKind != st.totals.cpuKind
 	if reset {
 		// A PSI total only gives an aggregate delta. Across a long sampling gap its
 		// time distribution is unknowable, so attributing any part to the 5 s window
