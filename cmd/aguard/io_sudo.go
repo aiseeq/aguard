@@ -591,7 +591,7 @@ func parseSudoMessage(message string) (iowatch.SudoInfo, bool) {
 	for _, prefix := range []string{"/usr/bin/", "/usr/sbin/"} {
 		command = strings.TrimPrefix(command, prefix)
 	}
-	return iowatch.SudoInfo{Command: truncateSudo(maskSudoSecrets(command), 512), TTY: values["TTY"], PWD: values["PWD"], User: user}, true
+	return iowatch.SudoInfo{Command: truncateBytes(maskSudoSecrets(command), 512), TTY: values["TTY"], PWD: values["PWD"], User: user}, true
 }
 
 func maskSudoSecrets(command string) string {
@@ -1364,7 +1364,7 @@ func looksLikeNiceAdjustment(value string) bool {
 	return true
 }
 
-func truncateSudo(value string, maxBytes int) string {
+func truncateBytes(value string, maxBytes int) string {
 	if len(value) <= maxBytes {
 		return value
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net"
 	"os"
@@ -79,22 +80,39 @@ func noIOTestLetter(t *testing.T, receiver <-chan string) {
 	}
 }
 
-func TestIOLeadLetterMachinePauseAcrossStop(t *testing.T) {
+// Письмо лиду ждёт конца паузы, SIGTERM, загрузка: письмо уходит ровно один раз и только после паузы.
+func TestIOLeadLetterPauseAcrossStop(t *testing.T) {
+	t.Run("машинный случай", func(t *testing.T) {
+		testLeadLetterPauseAcrossStop(t, func(at time.Time) iowatch.Case {
+			c := alertCase(at, 12000)
+			c.Culprits = nil
+			return c
+		})
+	})
+	t.Run("фриз пользователя", func(t *testing.T) {
+		testLeadLetterPauseAcrossStop(t, func(at time.Time) iowatch.Case {
+			return iowatch.Case{Start: at, End: at, DurMS: 3000, UserFreeze: &iowatch.UserFreeze{Sources: []iowatch.UserFreezeSource{{Kind: "kwin", At: at}}}}
+		})
+	})
+}
+
+func testLeadLetterPauseAcrossStop(t *testing.T, newCase func(time.Time) iowatch.Case) {
+	t.Helper()
 	a, _ := letterTestApp(t)
 	lead := liveNamed(t, a, "lead")["lead"]
 	s, cancel := newLetterTestService(t, a)
 	now := time.Now()
-	first := alertCase(now.Add(-66*time.Minute), 12000)
-	second := alertCase(now.Add(-16*time.Minute), 12000)
-	first.Culprits, second.Culprits = nil, nil
-	s.cases = []iowatch.Case{first}
-	s.routeReadyMachineCases(first.End.Add(userFreezeOverlapWindow))
+	first, second := newCase(now.Add(-66*time.Minute)), newCase(now.Add(-16*time.Minute))
+	route := func(c iowatch.Case) {
+		s.cases = append(s.cases, c)
+		s.routeReadyMachineCases(c.End.Add(userFreezeOverlapWindow))
+		s.routeReadyUserFreezes(c.End.Add(userFreezeOverlapWindow))
+	}
+	route(first)
 	awaitIOTestLetter(t, lead, "хозяина виновника нет")
-
-	s.cases = append(s.cases, second)
-	s.routeReadyMachineCases(second.End.Add(userFreezeOverlapWindow))
-	if !s.cases[1].AlertRouted || s.route.Pending() != 1 {
-		t.Fatal("второй машинный случай должен ждать конца паузы")
+	route(second)
+	if got := s.cases[1]; !got.AlertRouted && (got.UserFreeze == nil || !got.UserFreeze.Routed) || s.route.Pending() != 1 {
+		t.Fatal("второй случай должен ждать конца паузы")
 	}
 	due := first.End.Add(s.cfg.AlertEvery.D())
 	stopped := due.Add(-time.Minute)
@@ -185,8 +203,7 @@ func TestIOLeadLetterStopDuringSend(t *testing.T) {
 	}
 	writeIOFile(t, filepath.Join(a.reg.Dir, strconv.Itoa(pid)+".json"), string(data))
 	now := time.Now()
-	s.act([]ioroute.Action{{Kind: ioroute.Letter, To: "lead", Why: ioroute.WhyAfter,
-		Cases: []ioroute.Case{{End: now, Text: strings.Repeat("фриз", 1<<18)}}}})
+	s.sendLeadLetter(s.cfg, ioroute.WhyAfter, strings.Repeat("фриз", 1<<18), 0, now) // больше буфера сокета: отправка стоит
 	conn, err := listener.AcceptUnix()
 	if err != nil {
 		t.Fatal(err)
@@ -291,4 +308,35 @@ func TestIOLeadLetterPauseEndsAtStop(t *testing.T) {
 	awaitIOTestLetter(t, lead, "после паузы писем")
 	stopLetterTestService(after, cancelAfter, now)
 	noIOTestLetter(t, lead)
+}
+
+// Запись на маршрут — несколько КиБ: длинный список случаев в письме и тикете сокращён, их число осталось.
+func TestIOJobFilesStaySmall(t *testing.T) {
+	a, _ := letterTestApp(t)
+	s, cancel := newLetterTestService(t, a)
+	now := time.Now()
+	var cases []ioroute.Case
+	for i := range 200 {
+		cases = append(cases, ioroute.Case{Start: now.Add(time.Duration(i) * time.Second), End: now, DurMS: 3000, Owner: "dream-master", Class: "go", Text: fmt.Sprintf("случай %d %s", i, strings.Repeat("я", 120))})
+	}
+	s.act([]ioroute.Action{{Kind: ioroute.Letter, To: s.cfg.Lead, Why: ioroute.WhyAfter, Cases: cases},
+		{Kind: ioroute.Ticket, Owner: "dream-master", Class: "go", Cases: cases}})
+	s.letters.Wait()
+	job := <-s.tickets.queue
+	s.tickets.save(&job)
+	if text := ioTicketText(job, "", ""); !strings.Contains(text, "случай 199 ") || strings.Contains(text, "случай 189 ") || !strings.Contains(text, "и ещё 190 раньше") || !strings.Contains(ioTicketNote(job), "ещё 200:") {
+		t.Errorf("текст тикета: %s", text)
+	}
+	if saved := s.tickets.saved(); len(saved) != 1 || saved[0].count() != 200 {
+		t.Errorf("тикет из файла: %+v", saved)
+	}
+	stopLetterTestService(s, cancel, now)
+	for _, path := range append(letterFiles(t, a), job.file) {
+		if st, err := os.Stat(path); err != nil || st.Size() > 10<<10 {
+			t.Errorf("файл %s: %v, %v", path, st, err)
+		}
+	}
+	if len(letterFiles(t, a)) != 1 {
+		t.Error("письмо не в файле")
+	}
 }

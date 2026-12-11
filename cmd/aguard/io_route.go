@@ -606,6 +606,7 @@ type ioTicketJob struct {
 	owner, class string
 	why          ioroute.Why
 	cases        []ioroute.Case
+	more         int // ранние случаи сверх ioTicketCases: в тикете только их число
 	tk, lead     string
 	sendAuth     bool
 	log          bool // mode = log: только журнал «завёл бы»
@@ -618,10 +619,17 @@ type ioTicketFile struct {
 	Class    string         `json:"class"`
 	Why      ioroute.Why    `json:"why,omitempty"`
 	Cases    []ioroute.Case `json:"cases"`
+	More     int            `json:"more,omitempty"`
 	Tk       string         `json:"tk"`
 	Lead     string         `json:"lead"`
 	SendAuth bool           `json:"send_auth,omitempty"`
 }
+
+// ioTicketCases — столько последних случаев в тикете, ioLetterMax — байт в письме лиду: файл задания — несколько КиБ.
+const (
+	ioTicketCases = 10
+	ioLetterMax   = 8 << 10
+)
 
 // ioTicketRetryMax — столько незаведённых тикетов ждут повтора; сверх — самый старый теряется явно, в журнал.
 const ioTicketRetryMax = 64
@@ -680,7 +688,7 @@ func (t *ioTicketer) run(ctx context.Context) {
 		}
 		for len(retries) > ioTicketRetryMax {
 			old := &retries[0].job
-			t.a.warn("io", "тикетов в ожидании больше предела, самый старый брошен", "owner", old.owner, "class", old.class, "cases", len(old.cases))
+			t.a.warn("io", "тикетов в ожидании больше предела, самый старый брошен", "owner", old.owner, "class", old.class, "cases", old.count())
 			t.forget(*old)
 			retries = retries[1:]
 		}
@@ -744,7 +752,7 @@ func (t *ioTicketer) save(job *ioTicketJob) {
 	if t.dir == "" || job.log {
 		return
 	}
-	path, err := t.files().save(ioTicketFile{Owner: job.owner, Class: job.class, Why: job.why, Cases: job.cases, Tk: job.tk, Lead: job.lead, SendAuth: job.sendAuth})
+	path, err := t.files().save(ioTicketFile{Owner: job.owner, Class: job.class, Why: job.why, Cases: job.cases, More: job.more, Tk: job.tk, Lead: job.lead, SendAuth: job.sendAuth})
 	if err != nil {
 		t.a.warn("io", "тикет о фризе не сохранён, перезапуск его потеряет", "owner", job.owner, "class", job.class, "err", err)
 		return
@@ -768,7 +776,7 @@ func (t *ioTicketer) saved() []ioTicketJob {
 	out := make([]ioTicketJob, 0, len(saved))
 	for _, entry := range saved {
 		f := entry.job
-		out = append(out, ioTicketJob{owner: f.Owner, class: f.Class, why: f.Why, cases: f.Cases, tk: f.Tk, lead: f.Lead, sendAuth: f.SendAuth, file: entry.path})
+		out = append(out, ioTicketJob{owner: f.Owner, class: f.Class, why: f.Why, cases: f.Cases, more: f.More, tk: f.Tk, lead: f.Lead, sendAuth: f.SendAuth, file: entry.path})
 	}
 	return out
 }
@@ -792,27 +800,33 @@ func (t *ioTicketer) intake(ctx context.Context, ready chan<- ioTicketJob) {
 
 func (t *ioTicketer) failed(job ioTicketJob, err error) {
 	t.a.warn("io", "тикет о фризе", "owner", job.owner, "class", job.class, "err", err)
-	t.a.note("io", "ticket_failed", job.class, job.owner, int64(len(job.cases)), "cases")
+	t.a.note("io", "ticket_failed", job.class, job.owner, job.count(), "cases")
 }
 
 // add — в очередь; полна — потеря явно, в журнал.
 func (t *ioTicketer) add(job ioTicketJob) {
+	if n := len(job.cases) - ioTicketCases; n > 0 {
+		job.cases, job.more = job.cases[n:], n
+	}
 	select {
 	case t.queue <- job:
 	default:
-		t.a.warn("io", "очередь тикетов полна, случаи без тикета", "owner", job.owner, "class", job.class, "cases", len(job.cases))
-		t.a.note("io", "ticket_failed", job.class, job.owner, int64(len(job.cases)), "cases")
+		t.a.warn("io", "очередь тикетов полна, случаи без тикета", "owner", job.owner, "class", job.class, "cases", job.count())
+		t.a.note("io", "ticket_failed", job.class, job.owner, job.count(), "cases")
 	}
 }
 
 func (t *ioTicketer) apply(ctx context.Context, job ioTicketJob) error {
 	return t.a.classTicket(ctx, classTicket{watcher: "io", owner: job.owner, lead: job.lead, tk: job.tk, sendAuth: job.sendAuth, log: job.log,
-		base: "io-freeze-" + job.class, title: ioTicketTitle(job), what: job.class, count: int64(len(job.cases)), unit: "cases",
+		base: "io-freeze-" + job.class, title: ioTicketTitle(job), what: job.class, count: job.count(), unit: "cases",
 		text: func(prev, redirect string) string { return ioTicketText(job, prev, redirect) }, note: ioTicketNote(job),
 		fresh: func(closed time.Time, _ string) (int64, func(prev, redirect string) string, string) {
 			after := job
 			after.cases = nil
 			var old []string
+			if job.cases[0].Start.Before(closed) {
+				after.more = 0 // ранние старше показанных — тоже до закрытия
+			}
 			for _, c := range job.cases {
 				if c.Start.Before(closed) {
 					old = append(old, c.Start.Local().Format(time.DateTime))
@@ -820,10 +834,13 @@ func (t *ioTicketer) apply(ctx context.Context, job ioTicketJob) error {
 					after.cases = append(after.cases, c)
 				}
 			}
-			return int64(len(after.cases)), func(prev, redirect string) string { return ioTicketText(after, prev, redirect) },
+			return after.count(), func(prev, redirect string) string { return ioTicketText(after, prev, redirect) },
 				strings.Join(old, ", ")
 		}})
 }
+
+// count — случаев в тикете вместе с ранними, от которых осталось число.
+func (job ioTicketJob) count() int64 { return int64(len(job.cases) + job.more) }
 
 func ioTicketTitle(job ioTicketJob) string {
 	return "Фризы диска от " + job.class + " (aguard io)"
@@ -849,6 +866,9 @@ func ioTicketText(job ioTicketJob, prev, redirect string) string {
 	}
 	b.WriteString("\nСлучаи:\n")
 	writeRouteCases(&b, job.cases)
+	if job.more > 0 {
+		fmt.Fprintf(&b, "- и ещё %d раньше\n", job.more)
+	}
 	fmt.Fprintf(&b, "\nПодробнее: aguard io report -since %s (виновники, процессы, cwd).\n", ioReportSince(job.cases[0].Start, time.Now()))
 	b.WriteString("\n## Приёмка\n" + closeOnFixAcceptance + "\n")
 	return b.String()
@@ -860,7 +880,7 @@ const closeOnFixAcceptance = "Причина найдена и убрана (и�
 func ioTicketNote(job ioTicketJob) string {
 	var b strings.Builder
 	b.WriteString("aguard io: ещё ")
-	b.WriteString(strconv.Itoa(len(job.cases)))
+	b.WriteString(strconv.FormatInt(job.count(), 10))
 	b.WriteString(":")
 	for _, c := range job.cases {
 		b.WriteString(" ")
@@ -1233,6 +1253,9 @@ func (s *ioService) act(acts []ioroute.Action) {
 		kind := ioGuideKind(act.Why)
 		s.a.warnOtherGuideInput(kind, string(act.Why))
 		if act.To == cfg.Lead {
+			if len(msg) > ioLetterMax {
+				msg = truncateBytes(msg, ioLetterMax) + "\nписьмо сокращено, всё — aguard io report"
+			}
 			s.sendLeadLetter(cfg, act.Why, msg, dur, at)
 			continue
 		}
