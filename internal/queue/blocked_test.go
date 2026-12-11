@@ -93,7 +93,7 @@ func TestHighAdminChainInheritsMovingBlocker(t *testing.T) {
 	c := tick("HIGH", "открыт")
 	c.Key, c.Slug, c.Dir, c.BlockedBy = "c/20261210-c", "c", "/h/git/c", []string{"work/b/b"}
 	w.home = "/h"
-	ts := []Ticket{a, b, c}
+	ts := []Ticket{c, b, a} // обратный порядок: одного прохода по списку мало
 	step(s, ts, w)
 	w.now = w.now.Add(5 * time.Hour)
 	if ns := step(s, ts, w); len(highAdminKeys(ns)) != 0 {
@@ -150,19 +150,27 @@ func TestHighAdminOpenTakenBlockerHoldsDependent(t *testing.T) {
 	})
 }
 
-func TestHighAdminStationaryBlockerChainCycleStillSends(t *testing.T) {
+// Блокер моложе 4 ч и никем не взят: письмо будет по нему, когда выйдет его срок, а не по зависимому раньше.
+func TestHighAdminYoungOpenBlockerHoldsDependent(t *testing.T) {
 	w := newWorld(ModeOn)
 	w.live["git-admin"] = true
 	s := seeded(w)
-	b := tick("HIGH", "открыт")
-	b.Key, b.Slug, b.BlockedBy = "m/20261210-b", "b", []string{"c"}
-	c := tick("HIGH", "открыт")
-	c.Key, c.Slug, c.BlockedBy = "m/20261210-c", "c", []string{"b"}
-	ts := []Ticket{b, c}
+	x := tick("HIGH", "открыт")
+	x.Key, x.Slug, x.BlockedBy = "m/20261210-x", "x", []string{"y"}
+	x.Created = w.now
+	step(s, []Ticket{x}, w)
+	w.now = w.now.Add(2 * time.Hour)
+	y := tick("HIGH", "открыт")
+	y.Key, y.Slug, y.Created = "m/20261210-y", "y", w.now
+	ts := []Ticket{x, y}
 	step(s, ts, w)
-	w.now = w.now.Add(5 * time.Hour)
-	if ns := step(s, ts, w); !has(ns, KindHighAdmin, "git-admin") {
-		t.Fatalf("цикл без движущегося тикета не должен замолчать: %+v", ns)
+	w.now = w.now.Add(3 * time.Hour)
+	if keys := highAdminKeys(step(s, ts, w)); len(keys) != 0 {
+		t.Fatalf("блокеру 3 ч: писем нет, получено %v", keys)
+	}
+	w.now = w.now.Add(time.Hour)
+	if keys := highAdminKeys(step(s, ts, w)); len(keys) != 1 || keys[0] != y.Key {
+		t.Fatalf("блокеру 4 ч: ровно одно письмо, по нему, получено %v", keys)
 	}
 }
 

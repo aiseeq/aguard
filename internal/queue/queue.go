@@ -603,31 +603,31 @@ func blockers(ts []Ticket, v View) map[string]bool {
 		changed = false
 		for i := range ts {
 			t := ts[i]
-			if t.Status != "открыт" || t.Journal {
-				continue
-			}
 			k := t.Dir + "\x00" + t.Slug
-			waiting, _ := blockedByMoving(t, blockerView)
-			if out[k] || !waiting {
+			if out[k] || t.Status != "открыт" || t.Journal {
 				continue
 			}
-			out[k] = true
-			changed = true
+			if waiting, _ := blockedByMoving(t, blockerView); waiting {
+				out[k], changed = true, true
+			}
 		}
 	}
 	return out
 }
 
 // blockerMoving — тикет, который сам, без цепочки, держит зависимый не зря: «в работе» у живого исполнителя, «ждёт»
-// внешнего до срока или «открыт», но взят (highTaken). Исполнитель умер, срока нет или он прошёл, тикет открыт и не
-// взят, закрыт или журнальный — сам по себе блокер встал; движение по цепочке открытому тикету добавляет blockers.
+// внешнего до срока или «открыт», но взят (highTaken) либо HIGH моложе 4 ч. Исполнитель умер, срока нет или он прошёл,
+// тикет открыт и не взят, закрыт или журнальный — сам по себе блокер встал; движение по цепочке открытому тикету
+// добавляет blockers.
 func blockerMoving(t Ticket, v View) bool {
 	if t.Journal {
 		return false
 	}
 	switch t.Status {
 	case "открыт":
-		return highTaken(t, v)
+		// Срок самого блокера ещё не вышел: через 4 ч письмо уйдёт по нему.
+		young := t.Prio == "HIGH" && v.Now.Sub(t.Created) < highWait
+		return young || highTaken(t, v)
 	case "в работе":
 		return alive(v, t.Executor)
 	case "ждёт":
