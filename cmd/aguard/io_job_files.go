@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -25,15 +26,17 @@ type ioSavedJob[T any] struct {
 }
 
 func (f ioJobFiles[T]) save(job T) (string, error) {
-	b, err := json.Marshal(job)
-	if err != nil {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false) // < > & — как есть, а не по шесть байт
+	if err := enc.Encode(job); err != nil {
 		return "", fmt.Errorf("кодировать задание: %w", err)
 	}
 	if err := os.MkdirAll(f.dir, 0o700); err != nil {
 		return "", fmt.Errorf("создать папку заданий %s: %w", f.dir, err)
 	}
 	path := filepath.Join(f.dir, fmt.Sprintf("%020d-%s.json", time.Now().UnixNano(), rand.Text()))
-	if err := record.WriteFileAtomic(path, b, 0o600); err != nil {
+	if err := record.WriteFileAtomic(path, b.Bytes(), 0o600); err != nil {
 		return "", err
 	}
 	return path, nil
@@ -50,7 +53,7 @@ func (f ioJobFiles[T]) forget(path string) error {
 	return err
 }
 
-// saved читает задания старых запусков по порядку имён файлов. Повреждённые файлы откладываются.
+// saved читает задания старых запусков по порядку имён файлов. Битый откладывается в broken.bad, прежний битый затирая.
 func (f ioJobFiles[T]) saved(validate func(T) error) []ioSavedJob[T] {
 	if f.dir == "" {
 		return nil
@@ -74,7 +77,7 @@ func (f ioJobFiles[T]) saved(validate func(T) error) []ioSavedJob[T] {
 			err = validate(job)
 		}
 		if err != nil {
-			f.a.warn("io", "ожидающее задание не прочитано, файл отложен", "path", path, "err", errors.Join(err, os.Rename(path, path+".bad")))
+			f.a.warn("io", "ожидающее задание не прочитано, файл отложен", "path", path, "err", errors.Join(err, os.Rename(path, filepath.Join(f.dir, "broken.bad"))))
 			continue
 		}
 		out = append(out, ioSavedJob[T]{job: job, path: path})

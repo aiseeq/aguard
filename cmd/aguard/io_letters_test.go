@@ -317,7 +317,7 @@ func TestIOJobFilesStaySmall(t *testing.T) {
 	now := time.Now()
 	var cases []ioroute.Case
 	for i := range 200 {
-		cases = append(cases, ioroute.Case{Start: now.Add(time.Duration(i) * time.Second), End: now, DurMS: 3000, Owner: "dream-master", Class: "go", Text: fmt.Sprintf("случай %d %s", i, strings.Repeat("я", 120))})
+		cases = append(cases, ioroute.Case{Start: now.Add(time.Duration(i) * time.Second), End: now, DurMS: 3000, Owner: "dream-master", Class: "go", Text: fmt.Sprintf("случай %d %s", i, strings.Repeat("&<я", 1000))})
 	}
 	s.act([]ioroute.Action{{Kind: ioroute.Letter, To: s.cfg.Lead, Why: ioroute.WhyAfter, Cases: cases},
 		{Kind: ioroute.Ticket, Owner: "dream-master", Class: "go", Cases: cases}})
@@ -338,5 +338,21 @@ func TestIOJobFilesStaySmall(t *testing.T) {
 	}
 	if len(letterFiles(t, a)) != 1 {
 		t.Error("письмо не в файле")
+	}
+}
+
+// Битые задания не копятся: остаётся одна копия на папку.
+func TestIOBrokenJobsKeepOneCopy(t *testing.T) {
+	a, log := letterTestApp(t)
+	dir := filepath.Join(a.dir("io"), "letters")
+	for _, name := range []string{"1.json", "2.json"} {
+		writeIOFile(t, filepath.Join(dir, name), "{")
+	}
+	s, cancel := newLetterTestService(t, a)
+	s.load()
+	stopLetterTestService(s, cancel, time.Now())
+	names, err := filepath.Glob(filepath.Join(dir, "*"))
+	if err != nil || len(names) != 1 || filepath.Base(names[0]) != "broken.bad" || strings.Count(log.String(), "файл отложен") != 2 {
+		t.Fatalf("после загрузки: %v (%v), журнал %s", names, err, log.String())
 	}
 }

@@ -625,10 +625,12 @@ type ioTicketFile struct {
 	SendAuth bool           `json:"send_auth,omitempty"`
 }
 
-// ioTicketCases — столько последних случаев в тикете, ioLetterMax — байт в письме лиду: файл задания — несколько КиБ.
+// ioTicketCases — столько последних случаев в тикете, ioCaseMax — байт в строке случая, ioLetterMax — в письме лиду:
+// файл задания — несколько КиБ.
 const (
 	ioTicketCases = 10
-	ioLetterMax   = 8 << 10
+	ioCaseMax     = 512
+	ioLetterMax   = 6 << 10
 )
 
 // ioTicketRetryMax — столько незаведённых тикетов ждут повтора; сверх — самый старый теряется явно, в журнал.
@@ -807,6 +809,10 @@ func (t *ioTicketer) failed(job ioTicketJob, err error) {
 func (t *ioTicketer) add(job ioTicketJob) {
 	if n := len(job.cases) - ioTicketCases; n > 0 {
 		job.cases, job.more = job.cases[n:], n
+	}
+	job.cases = slices.Clone(job.cases) // срез действия общий с письмом
+	for i := range job.cases {
+		job.cases[i].Text = truncateBytes(job.cases[i].Text, ioCaseMax)
 	}
 	select {
 	case t.queue <- job:
