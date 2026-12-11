@@ -235,12 +235,12 @@ func findUserEvent(ctx context.Context, ref string, roots transcript.EventRoots,
 		if errors.Is(err, transcript.ErrEventQuery) {
 			return findUserEventInFiles(ctx, ref, roots, err)
 		}
-		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return userEvent{}, fmt.Errorf("%w: ссылка %s: %w", errTLUnavailable, ref, errors.Join(ctx.Err(), err))
 		}
 		return userEvent{}, fmt.Errorf("искать событие %s в транскриптах: %w", ref, err)
 	}
-	return userEventFromSource(ref, source, events, files)
+	return userEventFromSource(ref, source, events)
 }
 
 // findUserEventInFiles ищет ссылку в транскриптах на диске после ошибки базы.
@@ -253,7 +253,7 @@ func findUserEventInFiles(ctx context.Context, ref string, roots transcript.Even
 	if err != nil {
 		return userEvent{}, fmt.Errorf("%w: ссылка %s: база: %v; файлы: %w", errTLUnavailable, ref, cause, err)
 	}
-	ev, err := userEventFromSource(ref, source, events, nil)
+	ev, err := userEventFromSource(ref, source, events)
 	if err != nil {
 		return userEvent{}, err
 	}
@@ -279,7 +279,7 @@ var sdkEntrypoint = []byte(`"entrypoint":"sdk-`)
 
 // userEventFromSource — событие строки, если транскрипт ведёт человек: в сессии бойца и суб-агента роль user у брифа,
 // и бриф с цитатой прошёл бы за слово пользователя.
-func userEventFromSource(ref string, source transcript.Source, events []transcript.Event, files []transcriptdb.File) (userEvent, error) {
+func userEventFromSource(ref string, source transcript.Source, events []transcript.Event) (userEvent, error) {
 	ev, err := userEventFromEvents(ref, events)
 	if err != nil || !userRole(ev.Role) {
 		return ev, err
@@ -311,8 +311,11 @@ func userEventFromSource(ref string, source transcript.Source, events []transcri
 		}
 		return bytes.Contains(raw, []byte(`"session_meta"`))
 	}, func(transcript.Event) {})
-	// Старый файл Claude Code с диска убран, строка осталась в базе: вид сессии — по базе.
-	if err != nil && !(claudeFileInDB(files, source.Path) && errors.Is(err, fs.ErrNotExist)) {
+	// Файла нет — признак sdk не прочитать, а в базе его нет: такая реплика не засчитывается за слово пользователя.
+	if errors.Is(err, fs.ErrNotExist) {
+		return userEvent{}, fmt.Errorf("ссылка %s: %s: %w", ref, source.Path, errSessionFileGone)
+	}
+	if err != nil {
 		return userEvent{}, fmt.Errorf("%w: ссылка %s: чья сессия: %w", errTLUnavailable, ref, err)
 	}
 	if meta.Originator != "" && meta.Originator != codexTUI {
@@ -324,15 +327,10 @@ func userEventFromSource(ref string, source transcript.Source, events []transcri
 	return ev, nil
 }
 
-// claudeFileInDB — путь известен базе как транскрипт Claude Code.
-func claudeFileInDB(files []transcriptdb.File, path string) bool {
-	for i := range files {
-		if files[i].Path == path && files[i].Kind == "claude" {
-			return true
-		}
-	}
-	return false
-}
+// errSessionFileGone — файл сессии удалён: реплика есть в базе, но признак «запущена программой» есть только в файле.
+// В окне одобрения (codexWindow, 7 суток) файла это не касается: Claude Code хранит транскрипт 14 суток от последней
+// записи (cleanupPeriodDays), поэтому отказ задевает лишь старые окна.
+var errSessionFileGone = errors.New("файла сессии нет — чья она, не проверить")
 
 // userEventFromEvents предпочитает реплику пользователя среди событий строки; пустой список означает отказ поиска.
 func userEventFromEvents(ref string, events []transcript.Event) (userEvent, error) {

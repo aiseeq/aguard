@@ -517,6 +517,16 @@ func TestApprovedCodexTLUnavailableNotRejected(t *testing.T) {
 	}
 }
 
+// Файл сессии удалён, реплика осталась в базе: чья сессия, не проверить — не слово пользователя и не «недоступно».
+func TestUserEventFromSourceRejectsGoneFile(t *testing.T) {
+	gone := filepath.Join(t.TempDir(), "gone.jsonl")
+	_, err := userEventFromSource("abcd1234:5", transcript.Source{Path: gone},
+		[]transcript.Event{{Role: transcript.User, Text: "сбрось при 100%", Time: time.Now()}})
+	if !errors.Is(err, errSessionFileGone) || errors.Is(err, errTLUnavailable) {
+		t.Fatalf("удалённый файл: %v", err)
+	}
+}
+
 // Роль user у брифа бойца и суб-агента — не слово пользователя.
 func TestFindUserEventRejectsProgramSessions(t *testing.T) {
 	const said = "Триггерни сброс личной учётки openai когда она кончится"
@@ -580,6 +590,10 @@ func TestLiveUserRefMatchesTL(t *testing.T) {
 			cmd := exec.CommandContext(t.Context(), "tl", ref)
 			out, cmdErr := cmd.Output()
 			lines := strings.SplitN(string(out), "\n", 2)
+			if errors.Is(gotErr, errSessionFileGone) && cmdErr == nil {
+				t.Logf("%s: файл сессии удалён, tl нашёл реплику в базе — отказ по замыслу: %s", ref, strings.TrimSpace(lines[0]))
+				return
+			}
 			if gotErr != nil || cmdErr != nil {
 				if gotErr == nil || cmdErr == nil {
 					t.Fatalf("отказ разошёлся: tlUserRef=(%+v, %v), tl=(%q, %v)", got, gotErr, out, cmdErr)
