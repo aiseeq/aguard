@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -65,5 +67,69 @@ func TestForkguardLetterWaitsForQuietEnd(t *testing.T) {
 		if n := len(a.forkguardHeldQueue().letters); n != 0 {
 			t.Errorf("перезапуск=%t: в файле осталось %d писем", restart, n)
 		}
+	}
+}
+
+// Тишина не держит само снятие: лавина останавливается сразу, а письмо о ней приходит хозяину после тишины.
+func TestForkguardStopsAvalancheInQuietAndTellsAfter(t *testing.T) {
+	stopped := make(chan string, 4)
+	run, cfg, ctx, cancel := forkguardRunFixture(t, "act", "worker-job-42.service", []int64{100, 2243, 4096}, []int64{0, 0, 1},
+		func(_ context.Context, name string, args ...string) error {
+			stopped <- name + " " + strings.Join(args, " ")
+			return nil
+		})
+	defer cancel()
+	a := quietTestApp(t)
+	a.cgroupDir, a.uid, a.forkguardExec, a.forkguardNow, a.forkguardSampled = run.cgroupDir, run.uid, run.forkguardExec, run.forkguardNow, run.forkguardSampled
+	a.workerJobsDir = t.TempDir()
+	if err := os.MkdirAll(filepath.Join(a.workerJobsDir, "42"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a.workerJobsDir, "42", "job.json"), []byte(`{"id":"42","master":"master"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	received := liveNamed(t, a, "master")["master"]
+	a.forkguardAlive = a.reg.Alive
+	writeQuietState(t, a, time.Now().Add(time.Hour))
+	if err := a.forkguardRun(ctx, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-stopped:
+		if got != "worker stop 42 --other-master" {
+			t.Fatalf("снятие: %q", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("в тишину лавина не остановлена")
+	}
+	held := a.forkguardHeldQueue()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		held.mu.Lock()
+		n := len(held.letters)
+		held.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("отложено писем: %d", n)
+		}
+	}
+	a.forkguardFlushHeld("lead")
+	select {
+	case msg := <-received:
+		t.Fatalf("письмо сквозь тишину: %s", msg)
+	default:
+	}
+	if err := os.Remove(a.quietPath()); err != nil {
+		t.Fatal(err)
+	}
+	a.forkguardFlushHeld("lead")
+	select {
+	case msg := <-received:
+		if !strings.Contains(msg, "действие выполнено") || !strings.Contains(msg, "worker-job-42.service") {
+			t.Fatalf("письмо: %s", msg)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("письмо не дошло после тишины")
 	}
 }
