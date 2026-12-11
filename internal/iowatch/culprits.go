@@ -31,16 +31,16 @@ type Culprits struct {
 	// Readable — cgroup своего user-<uid>.slice (user@<uid>.service и вход session-N.scope): /proc/<pid>/io её процессов
 	// aguard читает, своя запись известна.
 	// У системных служб (postgres, journald) процессы чужого uid, их write_bytes не видны — ноль там не значит «не писал».
-	Readable        map[string]bool
-	cgroupWrite     map[string]int64  // запись процессов по пути cgroup
-	cgroupRead      map[string]int64  // чтение cgroup по пути
-	cgroupTotal     map[string]int64  // запись процессов + чтение: мера главной cgroup
-	cgroupPaths     map[string]string // путь cgroup по отображаемому имени
-	cgroupPathValue map[string]int64  // наибольший наблюдаемый I/O для выбора пути при совпавших именах
-	cgroupIdle      map[string]int64  // PSI full io по полному пути cgroup
-	procCgroup      map[string]string // имя процесса → путь его cgroup (последней записи)
-	procIO          map[string]int64  // имя процесса → запись и чтение
-	foreignIO       map[string]int64  // по имени cgroup чужого uid: запись и чтение по io.stat — мера, сравнимая с главной
+	Readable      map[string]bool
+	cgroupWrite   map[string]int64  // запись процессов по пути cgroup
+	cgroupIOWrite map[string]int64  // запись по io.stat по пути cgroup; nil — сумма из сводки, замеров по путям нет
+	cgroupRead    map[string]int64  // чтение cgroup по пути
+	cgroupTotal   map[string]int64  // запись процессов + чтение: мера главной cgroup
+	cgroupPaths   map[string]string // единственный путь по отображаемому имени, пустой при совпадении имён
+	cgroupIdle    map[string]int64  // PSI full io по полному пути cgroup
+	procCgroup    map[string]string // имя процесса → путь его cgroup (последней записи)
+	procIO        map[string]int64  // имя процесса → запись и чтение
+	foreignIO     map[string]int64  // по имени cgroup чужого uid: запись и чтение по io.stat — мера, сравнимая с главной
 }
 
 type procID struct {
@@ -55,7 +55,7 @@ func SumCulprits(details []Step) Culprits {
 	c := Culprits{ProcWrite: map[string]int64{}, ProcRead: map[string]int64{}, ProcMajflt: map[string]int64{},
 		CgroupWrite: map[string]int64{}, CgroupRead: map[string]int64{}, CgroupSwapIn: map[string]int64{},
 		CgroupIdle: map[string]int64{}, CgroupWriteOps: map[string]int64{}, CgroupDirty: map[string]int64{}, Readable: map[string]bool{},
-		cgroupWrite: map[string]int64{}, cgroupRead: map[string]int64{}, cgroupTotal: map[string]int64{}, cgroupPaths: map[string]string{}, cgroupPathValue: map[string]int64{}, cgroupIdle: map[string]int64{}, foreignIO: map[string]int64{}, procCgroup: map[string]string{}, procIO: map[string]int64{}}
+		cgroupWrite: map[string]int64{}, cgroupIOWrite: map[string]int64{}, cgroupRead: map[string]int64{}, cgroupTotal: map[string]int64{}, cgroupPaths: map[string]string{}, cgroupIdle: map[string]int64{}, foreignIO: map[string]int64{}, procCgroup: map[string]string{}, procIO: map[string]int64{}}
 	userTree := "/user-" + strconv.Itoa(os.Getuid()) + ".slice/"
 	foreign := map[string]bool{} // имя есть и вне user-<uid>.slice (dbus-broker.service и в system.slice): своя запись неизвестна
 	names := processNames(details)
@@ -74,21 +74,22 @@ func SumCulprits(details []Step) Culprits {
 			c.procIO[name] += p.WriteBytes + p.ReadBytes
 			if p.Cgroup != "" {
 				c.procCgroup[name] = p.Cgroup
-				c.rememberCgroupPath(CgroupName(p.Cgroup), p.Cgroup, p.WriteBytes+p.ReadBytes)
-			}
-			if p.Cgroup != "" && p.WriteBytes > 0 {
-				c.CgroupDirty[CgroupName(p.Cgroup)] += p.WriteBytes
-				c.cgroupWrite[p.Cgroup] += p.WriteBytes
-				c.cgroupTotal[p.Cgroup] += p.WriteBytes
+				group := rememberCgroupPath(c.cgroupPaths, p.Cgroup)
+				if p.WriteBytes > 0 {
+					c.CgroupDirty[group] += p.WriteBytes
+					c.cgroupWrite[p.Cgroup] += p.WriteBytes
+					c.cgroupTotal[p.Cgroup] += p.WriteBytes
+				}
 			}
 		}
 		for j := range d.Cgroups {
 			g := &d.Cgroups[j]
+			name := rememberCgroupPath(c.cgroupPaths, g.Path)
 			if !cgroupActive(*g) {
 				continue
 			}
-			name := CgroupName(g.Path)
 			c.CgroupWrite[name] += g.WriteBytes
+			c.cgroupIOWrite[g.Path] += g.WriteBytes
 			c.CgroupRead[name] += g.ReadBytes
 			c.CgroupSwapIn[name] += g.SwapIn
 			c.CgroupIdle[name] += g.IOFullUS / 1000
@@ -96,7 +97,6 @@ func SumCulprits(details []Step) Culprits {
 			c.CgroupWriteOps[name] += g.WriteOps
 			c.cgroupRead[g.Path] += g.ReadBytes
 			c.cgroupTotal[g.Path] += g.ReadBytes
-			c.rememberCgroupPath(name, g.Path, g.WriteBytes+g.ReadBytes)
 			if strings.Contains(g.Path, userTree) {
 				c.Readable[name] = true
 			} else {
@@ -111,19 +111,40 @@ func SumCulprits(details []Step) Culprits {
 	return c
 }
 
-// cgroupPath returns a path matching a displayed cgroup name.
-func (c *Culprits) cgroupPath(name string) string { return c.cgroupPaths[name] }
+// writerPath — путь cgroup с отображаемым именем name, записавшей по мере writes вдвое больше любой тёзки (запись тёзки —
+// по большей из мер); "" — замеры тёзок не различают.
+func (c *Culprits) writerPath(name string, writes map[string]int64) string {
+	rivals := make(map[string]int64)
+	for _, measure := range []map[string]int64{c.cgroupWrite, c.cgroupIOWrite} {
+		for path, v := range measure {
+			if CgroupName(path) == name {
+				rivals[path] = max(rivals[path], v)
+			}
+		}
+	}
+	for path := range rivals {
+		best := writes[path] > 0
+		for rival, v := range rivals {
+			best = best && (rival == path || writes[path] >= 2*v)
+		}
+		if best {
+			return path
+		}
+	}
+	return ""
+}
 
-func (c *Culprits) rememberCgroupPath(name, path string, value int64) {
-	if name == "" || path == "" {
-		return
+func rememberCgroupPath(paths map[string]string, path string) string {
+	name := CgroupName(path)
+	if !filepath.IsAbs(path) {
+		return name
 	}
-	c.cgroupPathValue[path] += value
-	value = c.cgroupPathValue[path]
-	best := c.cgroupPaths[name]
-	if best == "" || value > c.cgroupPathValue[best] || value == c.cgroupPathValue[best] && path < best {
-		c.cgroupPaths[name] = path
+	if previous, seen := paths[name]; seen && previous != path {
+		paths[name] = ""
+	} else {
+		paths[name] = path
 	}
+	return name
 }
 
 // ChildrenMark — пометка в имени процесса: в его I/O за окно вошёл I/O ушедших детей.
@@ -195,9 +216,12 @@ func (c *Culprits) MainCgroup() string {
 // MainProc — имя (comm(pid), как в списках процессов) процесса главной cgroup main с наибольшими записью и чтением;
 // "" — такого нет.
 func (c *Culprits) MainProc(main string) string {
+	if !filepath.IsAbs(main) {
+		return ""
+	}
 	var best string
 	for name, v := range c.procIO {
-		if main == "" || c.procCgroup[name] != main || v <= 0 {
+		if c.procCgroup[name] != main || v <= 0 {
 			continue
 		}
 		if best == "" || v > c.procIO[best] || v == c.procIO[best] && name < best {

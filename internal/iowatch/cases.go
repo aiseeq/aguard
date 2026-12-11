@@ -2,8 +2,8 @@ package iowatch
 
 import (
 	"fmt"
-	"maps"
 	"math"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -160,7 +160,8 @@ type Culprit struct {
 	IdleWindowMS       int64                     `json:"idle_window_ms,omitempty"`        // интервал деталей, из которого сложен CgroupIdle
 	CgroupMainProc     map[string]string         `json:"cgroup_main_proc,omitempty"`      // процесс с наибольшим I/O по имени cgroup (старые сводки)
 	CgroupMainProcPath map[string]string         `json:"cgroup_main_proc_path,omitempty"` // процесс с наибольшим I/O по полному пути cgroup
-	CgroupPaths        map[string]string         `json:"cgroup_paths,omitempty"`          // реальные пути cgroup, наблюдавшиеся в деталях
+	CgroupPaths        map[string]string         `json:"cgroup_paths,omitempty"`          // путь по отображаемому имени, пустой при совпадении имён
+	WriterPath         string                    `json:"writer_path,omitempty"`           // автор записи ядра среди cgroup с одним именем: путь по замерам при записи случая
 	ProcWrite          []Ranked                  `json:"proc_write,omitempty"`
 	ProcRead           []Ranked                  `json:"proc_read,omitempty"`
 	ProcMajflt         []Ranked                  `json:"proc_majflt,omitempty"`
@@ -172,11 +173,12 @@ type Culprit struct {
 	CgroupWrite        []Ranked                  `json:"cgroup_write,omitempty"`
 	CgroupRead         []Ranked                  `json:"cgroup_read,omitempty"`
 	CgroupSwapIn       []Ranked                  `json:"cgroup_swapin,omitempty"`
-	CgroupIdle         []Ranked                  `json:"cgroup_idle,omitempty"`    // мс PSI full io
-	CappedIdle         []Ranked                  `json:"capped_idle,omitempty"`    // мс PSI full io под потолками, в которые упирались
-	OutsideIdle        []Ranked                  `json:"outside_idle,omitempty"`   // целые пересекающие случай записи, мс
-	OutsideMajflt      []Ranked                  `json:"outside_majflt,omitempty"` // majflt cgroup вне упора, те же записи
-	OutsideSwapIn      []Ranked                  `json:"outside_swapin,omitempty"` // страницы, те же записи
+	CgroupIdle         []Ranked                  `json:"cgroup_idle,omitempty"`      // мс PSI full io
+	CgroupIdlePath     []Ranked                  `json:"cgroup_idle_path,omitempty"` // мс PSI full io по полному пути
+	CappedIdle         []Ranked                  `json:"capped_idle,omitempty"`      // мс PSI full io под потолками, в которые упирались
+	OutsideIdle        []Ranked                  `json:"outside_idle,omitempty"`     // целые пересекающие случай записи, мс
+	OutsideMajflt      []Ranked                  `json:"outside_majflt,omitempty"`   // majflt cgroup вне упора, те же записи
+	OutsideSwapIn      []Ranked                  `json:"outside_swapin,omitempty"`   // страницы, те же записи
 	// CgroupDirty — запись процессов cgroup (write_bytes, данные и метаданные): кто порождает запись.
 	CgroupDirty           []Ranked `json:"cgroup_dirty,omitempty"`
 	CgroupWriteback       []Ranked `json:"cgroup_writeback,omitempty"`        // пик уровня file_writeback по имени за окно
@@ -244,8 +246,12 @@ func (c *Culprit) KernelBackground() bool {
 	if c == nil || c.SnapshotDeletion() || !c.KernelOver() {
 		return false
 	}
-	mainWrite := max(c.MainWrite, cgroupIOStatWrite(c.CgroupWrite, c.Main))
-	if owner := kernelDirtyWritebackOwner(c.CgroupDirty, c.CgroupWrite, c.CgroupOwn); owner != "" && CgroupName(owner) == CgroupName(c.Main) {
+	mainWrite := c.MainWrite
+	paths := c.knownCgroupPaths()
+	if cgroupNameOrPath(paths, CgroupName(c.Main)) == c.Main {
+		mainWrite = max(mainWrite, cgroupIOStatWrite(c.CgroupWrite, c.Main))
+	}
+	if owner := kernelDirtyWritebackOwner(c.CgroupDirty, c.CgroupWrite, c.CgroupOwn); owner != "" && cgroupNameOrPath(paths, owner) == c.Main {
 		for _, dirty := range c.CgroupDirty {
 			if dirty.Name == owner {
 				mainWrite = max(mainWrite, dirty.Value)
@@ -570,7 +576,7 @@ func (r *Recorder) finish(c *Case) {
 	cgroupPaths := make(map[string]string)
 	for _, top := range [][]Ranked{Rank(sum.CgroupWrite, caseTop), Rank(sum.CgroupRead, caseTop), Rank(sum.CgroupDirty, caseTop), Rank(sum.CgroupIdle, caseTop)} {
 		for _, item := range top {
-			if path := sum.cgroupPath(item.Name); path != "" {
+			if path, known := sum.cgroupPaths[item.Name]; known {
 				cgroupPaths[item.Name] = path
 			}
 		}
@@ -582,7 +588,7 @@ func (r *Recorder) finish(c *Case) {
 		ProcWrite:   procWrite, ProcRead: procRead, ProcMajflt: Rank(sum.ProcMajflt, caseTop),
 		ProcessDetails: processDetails,
 		CgroupWrite:    Rank(sum.CgroupWrite, caseTop), CgroupRead: Rank(sum.CgroupRead, caseTop),
-		CgroupSwapIn: Rank(sum.CgroupSwapIn, caseTop), CgroupIdle: Rank(sum.CgroupIdle, caseTop),
+		CgroupSwapIn: Rank(sum.CgroupSwapIn, caseTop), CgroupIdle: Rank(sum.CgroupIdle, caseTop), CgroupIdlePath: Rank(sum.cgroupIdle, caseTop),
 		CgroupDirty: Rank(sum.CgroupDirty, caseTop), CgroupOwn: map[string]int64{}}
 	c.Culprits.Foreign, _ = sum.ForeignOver(c.Culprits.Main)
 	firstInterval := r.cfg.Detail.D()
@@ -758,7 +764,7 @@ func caseCgroupMainProcs(sum *Culprits, processDetails map[string]ProcessDetails
 	byPath := make(map[string]string)
 	for _, tops := range [][]Ranked{Rank(sum.CgroupDirty, caseTop), Rank(sum.CgroupRead, caseTop), Rank(sum.CgroupIdle, caseTop)} {
 		for _, item := range tops {
-			path := sum.cgroupPath(item.Name)
+			path := sum.cgroupPaths[item.Name]
 			procName := sum.MainProc(path)
 			if procName == "" {
 				continue
@@ -857,20 +863,20 @@ func resolveCaseMain(c *Case, sum *Culprits, wrappers []string) {
 	if main == c.Culprits.Main {
 		if writeFromIOStat {
 			c.Culprits.MainValue, _, c.Culprits.MainRead = cgroupMetrics(sum, main)
-			c.Culprits.MainWrite = cgroupIOStatWrite(c.Culprits.CgroupWrite, main)
+			c.Culprits.MainWrite = sum.ioStatWrite(c.Culprits.CgroupWrite, main)
 		}
 		return
 	}
 	c.Culprits.Main = main
+	c.Sudo = nil
 	c.Culprits.GraftKind, c.Culprits.ParentChain = "", nil
 	c.Culprits.MainValue, c.Culprits.MainWrite, c.Culprits.MainRead = cgroupMetrics(sum, main)
 	if writeFromIOStat {
-		c.Culprits.MainWrite = cgroupIOStatWrite(c.Culprits.CgroupWrite, main)
+		c.Culprits.MainWrite = sum.ioStatWrite(c.Culprits.CgroupWrite, main)
 	}
-	if main == "" {
-		c.Culprits.MainProc, c.Culprits.MainLeafProc = "", ""
-	} else {
-		c.Culprits.MainProc, c.Culprits.MainLeafProc = sum.MainProc(main), sum.LeafProc(main, wrappers)
+	c.Culprits.MainProc, c.Culprits.MainLeafProc = sum.MainProc(main), sum.LeafProc(main, wrappers)
+	if c.Culprits.MainProc == "" && filepath.IsAbs(main) {
+		c.Culprits.MainProc = c.Culprits.CgroupMainProcPath[main]
 	}
 	if info, ok := sum.ProcessDetails[c.Culprits.MainProc]; ok {
 		c.Culprits.ProcessDetails[c.Culprits.MainProc] = info
@@ -882,13 +888,33 @@ func kernelWritebackMain(cul *Culprit, sum *Culprits) (string, bool) {
 		return "", false
 	}
 	if owner := kernelDirtyWritebackOwner(Rank(sum.CgroupDirty, 2), cul.CgroupWrite, cul.CgroupOwn); owner != "" {
-		return cgroupNameOrPath(sum, owner), false
+		path, _ := writebackPath(cul, sum, owner, sum.cgroupWrite)
+		return path, false
 	}
 	dirty := Rank(sum.CgroupDirty, 2)
 	if writer, ok := strongWritebackCgroup(cul.CgroupWrite, cul.CgroupOwn, dirtyValue(dirty, 0)); ok {
-		return cgroupNameOrPath(sum, writer), true
+		return writebackPath(cul, sum, writer, sum.cgroupIOWrite)
 	}
 	return "", false
+}
+
+// writebackPath — cgroup, которую отображает имя name: её полный путь, у тёзок — по замерам записи. При пересчёте сводки
+// замеров по путям нет: путь — выбранный при записи случая, false — меры случая уже по нему.
+func writebackPath(cul *Culprit, sum *Culprits, name string, writes map[string]int64) (string, bool) {
+	if sum.cgroupPaths[name] != "" {
+		return sum.cgroupPaths[name], true
+	}
+	if sum.cgroupIOWrite == nil {
+		if cul.WriterPath != "" && CgroupName(cul.WriterPath) == name {
+			return cul.WriterPath, false
+		}
+		return name, true
+	}
+	if path := sum.writerPath(name, writes); path != "" {
+		cul.WriterPath = path
+		return path, true
+	}
+	return name, true
 }
 
 func kernelDirtyWritebackOwner(dirty, writes []Ranked, own map[string]int64) string {
@@ -899,8 +925,19 @@ func kernelDirtyWritebackOwner(dirty, writes []Ranked, own map[string]int64) str
 	return ""
 }
 
+// ioStatWrite — запись cgroup по io.stat: по пути, а в сумме из сводки — по отображаемому имени.
+func (c *Culprits) ioStatWrite(items []Ranked, main string) int64 {
+	if v, ok := c.cgroupIOWrite[main]; ok {
+		return v
+	}
+	return cgroupIOStatWrite(items, main)
+}
+
 func cgroupIOStatWrite(items []Ranked, main string) int64 {
-	name := CgroupName(main)
+	name := main
+	if filepath.IsAbs(main) {
+		name = CgroupName(main)
+	}
 	for _, item := range items {
 		if item.Name == name {
 			return item.Value
@@ -910,6 +947,10 @@ func cgroupIOStatWrite(items []Ranked, main string) int64 {
 }
 
 func cgroupMetrics(sum *Culprits, path string) (total, write, read int64) {
+	if !filepath.IsAbs(path) {
+		write, read = sum.CgroupDirty[path], sum.CgroupRead[path]
+		return write + read, write, read
+	}
 	return sum.cgroupTotal[path], sum.cgroupWrite[path], sum.cgroupRead[path]
 }
 
@@ -959,12 +1000,36 @@ func strongWritebackCgroup(items []Ranked, own map[string]int64, dirtyTop int64)
 	return first.Name, true
 }
 
-func cgroupNameOrPath(sum *Culprits, name string) string {
-	if path := sum.cgroupPath(name); path != "" {
+func cgroupNameOrPath(paths map[string]string, name string) string {
+	if path := paths[name]; path != "" {
 		return path
 	}
-	// Старые записи хранят только отображаемые имена, без достаточных данных для восстановления пути.
+	// Сохраняем отображаемое имя, если путь не записан или имя общее для нескольких путей.
 	return name
+}
+
+// knownCgroupPaths uses only the paths recorded in this case, including evidence of names shared by several paths.
+func (c *Culprit) knownCgroupPaths() map[string]string {
+	paths := make(map[string]string, len(c.CgroupPaths)+1)
+	for name, path := range c.CgroupPaths {
+		if path == "" {
+			paths[name] = ""
+		}
+		rememberCgroupPath(paths, path)
+	}
+	rememberCgroupPath(paths, c.Main)
+	for path := range c.CgroupMainProcPath {
+		rememberCgroupPath(paths, path)
+	}
+	for _, item := range c.CgroupIdlePath {
+		rememberCgroupPath(paths, item.Name)
+	}
+	return paths
+}
+
+// CgroupPath returns the unique full path recorded for a displayed name in the case.
+func (c *Culprit) CgroupPath(name string) string {
+	return c.knownCgroupPaths()[name]
 }
 
 // FsyncOverage is the known btrfs transaction commit that io.stat charges to an fsync caller.
@@ -981,48 +1046,39 @@ func ReattributeCases(cases []Case) {
 		if c.Culprits == nil {
 			continue
 		}
-		sum := Culprits{CgroupDirty: map[string]int64{}, CgroupRead: map[string]int64{}, cgroupIdle: map[string]int64{}, cgroupPaths: map[string]string{},
+		sum := Culprits{CgroupDirty: map[string]int64{}, CgroupRead: map[string]int64{}, cgroupIdle: map[string]int64{}, cgroupPaths: c.Culprits.knownCgroupPaths(),
 			cgroupTotal: map[string]int64{}, cgroupWrite: map[string]int64{}, cgroupRead: map[string]int64{},
-			procCgroup: map[string]string{}, procIO: map[string]int64{}, ProcessDetails: c.Culprits.ProcessDetails}
-		pathFor := func(name string) string {
-			if previous := c.Culprits.Main; previous != "" && CgroupName(previous) == name {
-				return previous // одно имя у двух cgroup: главная выбрана по полному пути, остаётся она
-			}
-			if path := c.Culprits.CgroupPaths[name]; path != "" {
-				return path
-			}
-			// Имя cgroup не является путём; не выдумываем user-uid, slice или pid.
-			return name
-		}
+			ProcessDetails: c.Culprits.ProcessDetails}
 		for _, item := range c.Culprits.CgroupDirty {
 			sum.CgroupDirty[item.Name] = item.Value
-			path := pathFor(item.Name)
-			sum.cgroupWrite[path] = item.Value
-			sum.cgroupTotal[path] = item.Value
-			sum.cgroupPaths[item.Name] = path
-		}
-		for path, procName := range c.Culprits.CgroupMainProcPath {
-			sum.procCgroup[procName] = path
-			sum.procIO[procName] = 1
+			if path := sum.cgroupPaths[item.Name]; path != "" {
+				sum.cgroupWrite[path] = item.Value
+				sum.cgroupTotal[path] = item.Value
+			}
 		}
 		for _, item := range c.Culprits.CgroupRead {
 			sum.CgroupRead[item.Name] = item.Value
-			path := sum.cgroupPaths[item.Name]
-			if path == "" {
-				path = pathFor(item.Name)
-				sum.cgroupPaths[item.Name] = path
+			if path := sum.cgroupPaths[item.Name]; path != "" {
+				sum.cgroupRead[path] = item.Value
+				sum.cgroupTotal[path] += item.Value
 			}
-			sum.cgroupRead[path] = item.Value
-			sum.cgroupTotal[path] += item.Value
 		}
-		for _, item := range c.Culprits.CgroupIdle {
-			sum.cgroupIdle[pathFor(item.Name)] = item.Value
+		if len(c.Culprits.CgroupIdlePath) > 0 {
+			for _, item := range c.Culprits.CgroupIdlePath {
+				sum.cgroupIdle[item.Name] = item.Value
+			}
+		} else {
+			for _, item := range c.Culprits.CgroupIdle {
+				sum.cgroupIdle[cgroupNameOrPath(sum.cgroupPaths, item.Name)] = item.Value
+			}
 		}
-		maps.Copy(sum.cgroupPaths, c.Culprits.CgroupPaths)
-		if c.Culprits.Main != "" {
-			sum.cgroupPaths[CgroupName(c.Culprits.Main)] = c.Culprits.Main
-		}
+		// Сохраняем неоднозначность даже после смены главной с полного пути на отображаемое имя.
+		c.Culprits.CgroupPaths = sum.cgroupPaths
 		resolveCaseMain(c, &sum, nil)
+		if !filepath.IsAbs(c.Culprits.Main) {
+			c.Culprits.MainProc = ""
+			c.Culprits.GraftKind, c.Culprits.ParentChain = "", nil
+		}
 		if c.Culprits.MainProc == "" {
 			c.Culprits.MainLeafProc = "" // лист без корня остался от прежней главной
 		}

@@ -1064,7 +1064,10 @@ func TestKwinCursorWaitsForCases(t *testing.T) {
 		t.Fatalf("курсор после аварии %q, %v — не до фриза", got, err)
 	}
 	after, inputs := newService(dir, lost)
-	if after.kwinLine("c2", &hang, inputs) || after.kwinLine("c2", &hang, inputs) || len(after.cases) != 1 || len(after.cases[0].UserFreeze.Sources) != 1 {
+	if after.kwinLine("c2", &hang, inputs) {
+		t.Fatal("после аварии курсор ушёл за фриз, чей случай не на диске")
+	}
+	if after.kwinLine("c2", &hang, inputs) || len(after.cases) != 1 || len(after.cases[0].UserFreeze.Sources) != 1 {
 		t.Fatalf("фриз после аварии принят не ровно один раз: %+v", after.cases)
 	}
 	saved, err := iowatch.LoadCases(s.path)

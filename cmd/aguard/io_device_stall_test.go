@@ -42,7 +42,7 @@ func TestDeviceStallObservedAndRouted(t *testing.T) {
 				t.Fatalf("cases = %+v; want device stall %v", cases, tc.want)
 			}
 			c := cases[0]
-			c.Culprits = &iowatch.Culprit{Main: "clickhouse.service", DeviceWrite: 100}
+			c.Culprits = &iowatch.Culprit{Main: "/system.slice/clickhouse.service", DeviceWrite: 100}
 			owners := &ioOwnerFinder{units: map[string]string{"clickhouse.service": "owner"}}
 			rc, err := owners.routeCase(&c)
 			if err != nil {
@@ -103,7 +103,7 @@ func TestDeviceStallKeepsAttributionAndThreshold(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := iowatch.Case{DeviceStall: true, DeviceStallAwaitMS: 967, DurMS: 3000,
-				Culprits: &iowatch.Culprit{Main: "clickhouse.service", MainWrite: tc.written, DeviceWrite: tc.device}}
+				Culprits: &iowatch.Culprit{Main: "/system.slice/clickhouse.service", MainWrite: tc.written, DeviceWrite: tc.device}}
 			c.End = time.Date(2026, 12, 2, 18, 34, 10, 0, time.UTC)
 			c.Start = c.End.Add(-3 * time.Second)
 			rc, err := owners.routeCase(&c)
@@ -133,7 +133,7 @@ func TestDeviceStallCrossKeepsOwnerAndClass(t *testing.T) {
 	router := ioroute.New(cfg.Route())
 	for i, name := range []string{"a", "b"} {
 		c := iowatch.Case{DeviceStall: true, DurMS: 3000, Culprits: &iowatch.Culprit{
-			Main: "clickhouse.service", MainWrite: 1, DeviceWrite: 100}}
+			Main: "/system.slice/clickhouse.service", MainWrite: 1, DeviceWrite: 100}}
 		c.End = time.Date(2026, 12, 2, 18, 34, 10+i, 0, time.UTC)
 		owners := &ioOwnerFinder{units: map[string]string{"clickhouse.service": name}}
 		rc, err := owners.routeCase(&c)

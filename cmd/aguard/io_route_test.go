@@ -1418,7 +1418,6 @@ func TestIOBlameMainDeterminesRouteOwnerAndWaitingIsNotAlertable(t *testing.T) {
 	}{
 		{"writeback preserves normal agent session route", "/user.slice/user-1000.slice/user@1000.service/agents.slice/agent-dream-master-1.scope", "dream-master", "writer(1)", false},
 		{"idle device follows waiting service", "/system.slice/adream.service", "adream-master", "", true},
-		{"stored service name still resolves owner", "adream.service", "adream-master", "", false},
 		{"desktop cgroup is not itself an owner", "/user.slice/user-1000.slice/user@1000.service/app.slice/app-com.google.Chrome@123.service", "", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1439,6 +1438,78 @@ func TestIOBlameMainDeterminesRouteOwnerAndWaitingIsNotAlertable(t *testing.T) {
 				t.Fatal("локальное ожидание ушло в маршрут фриза")
 			}
 		})
+	}
+}
+
+func TestIOStoredCgroupNameRoutesToLead(t *testing.T) {
+	dir := t.TempDir()
+	writeIOFile(t, filepath.Join(dir, "J", "job.json"), `{"id":"J","master":"worker-master","unit":"worker-J"}`)
+	o := &ioOwnerFinder{units: map[string]string{"adream.service": "adream-master"},
+		jobs: &cpuwatch.Jobs{Dir: dir, Units: []string{t.TempDir()}}, tools: map[string]string{"rsync": "tool-master"}}
+	defaults := iowatch.Default()
+	cfg := defaults.Route()
+	now := time.Now()
+	for _, name := range []string{"adream.service", "worker-J.service", "graft-heavy-1.scope", "session-c492.scope"} {
+		t.Run(name, func(t *testing.T) {
+			c := iowatch.Case{Start: now.Add(-cfg.UrgentMin), End: now, DurMS: cfg.UrgentMin.Milliseconds(),
+				Culprits: &iowatch.Culprit{Main: name, MainProc: "rsync(1)", GraftKind: "dream:exec:rsync"}}
+			if name == "session-c492.scope" {
+				c.Sudo = &iowatch.SudoInfo{Owner: "sudo-master"}
+			}
+			rc, err := o.routeCase(&c)
+			if err != nil || rc.Class != "unknown" || !rc.Generic || rc.Owner != "" || rc.TicketOwner != "" || !strings.Contains(rc.Text, name) {
+				t.Fatalf("route = %+v, err = %v", rc, err)
+			}
+			if c.Sudo != nil && (!strings.Contains(rc.Text, "хозяин не установлен") || strings.Contains(rc.Text, c.Sudo.Owner)) {
+				t.Fatalf("stored sudo owner leaked into route text: %s", rc.Text)
+			}
+			acts := ioroute.New(cfg).Route(rc, func(string) bool { return true })
+			if len(acts) != 1 || acts[0].Kind != ioroute.Letter || acts[0].To != cfg.Lead || acts[0].Why != ioroute.WhyNoOwner {
+				t.Fatalf("actions = %+v", acts)
+			}
+		})
+	}
+}
+
+func TestIOStoredLeafRequiresMainProcess(t *testing.T) {
+	const leaf = "rsync(4059998)"
+	o := &ioOwnerFinder{home: "/home/u", tools: map[string]string{"rsync": "tool-master"}, pathOwners: &disk.Owners{
+		Lead: "lead", Table: map[string]string{"/home/u/git/writer": "writer-master"},
+	}}
+	c := iowatch.Case{Culprits: &iowatch.Culprit{Main: "/system.slice/postgresql.service", MainLeafProc: leaf,
+		ProcessDetails: map[string]iowatch.ProcessDetails{leaf: {Cmdline: "/usr/bin/rsync", CWD: "/home/u/git/writer"}},
+	}}
+	path := filepath.Join(t.TempDir(), "cases.jsonl")
+	if err := iowatch.SaveCases(path, []iowatch.Case{c}); err != nil {
+		t.Fatal(err)
+	}
+	cases, err := iowatch.LoadCases(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, err := o.routeCase(&cases[0])
+	if err != nil || rc.Owner != "" || rc.TicketOwner != "" || rc.Class != "postgresql" {
+		t.Errorf("orphan leaf route = %+v, err = %v", rc, err)
+	}
+	cases[0].Culprits.MainProc = "bash(1)"
+	rc, err = o.routeCase(&cases[0])
+	if err != nil || rc.Owner != "writer-master" || rc.TicketOwner != "tool-master" || rc.Class != "rsync" {
+		t.Errorf("leaf with main process route = %+v, err = %v", rc, err)
+	}
+}
+
+func TestIOStoredGraftParentsRequireFullPath(t *testing.T) {
+	dir := t.TempDir()
+	writeIOFile(t, filepath.Join(dir, "J", "job.json"), `{"id":"J","master":"foreign-worker-master","unit":"worker-J"}`)
+	o := &ioOwnerFinder{jobs: &cpuwatch.Jobs{Dir: dir, Units: []string{t.TempDir()}}}
+	c := iowatch.Case{Culprits: &iowatch.Culprit{Main: "/user.slice/graft-heavy-1.scope", ParentChain: []iowatch.Process{
+		{Cgroup: "agent-foreign-1.scope"},
+		{Cgroup: "worker-J.service"},
+		{Cgroup: "/user.slice/user-1000.slice/user@1000.service/agents.slice/agent-local-2.scope"},
+	}}}
+	rc, err := o.routeCase(&c)
+	if err != nil || rc.Owner != "local" {
+		t.Fatalf("route = %+v, err = %v; want owner local", rc, err)
 	}
 }
 

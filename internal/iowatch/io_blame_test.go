@@ -3,10 +3,14 @@ package iowatch
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aiseeq/aguard/internal/policy"
 )
 
 type ioBlameFixture struct {
@@ -288,23 +292,128 @@ func TestWaiterWithSameNameAsWriter(t *testing.T) {
 	const mb = int64(1 << 20)
 	const waiter, writer = "/user.slice/user-1000.slice/user@1000.service/app.slice/same.service", "/system.slice/same.service"
 	start := time.Unix(1_800_000_000, 0)
-	sum := SumCulprits([]Step{{At: start, Processes: []Process{
-		{PID: 1, Start: 1, Comm: "waiter", WriteBytes: mb, Cgroup: waiter}, {PID: 2, Start: 1, Comm: "writer", WriteBytes: 200 * mb, Cgroup: writer}},
-		Cgroups: []Cgroup{{Path: waiter, IOFullUS: 9_000_000}, {Path: writer}}}})
-	c := Case{DurMS: 3000, Culprits: &Culprit{Main: writer, IdleWindowMS: 10_000, CgroupPaths: map[string]string{"same.service": writer},
-		CgroupIdle: []Ranked{{Name: "same.service", Value: 9_000}}, ProcessDetails: map[string]ProcessDetails{}}}
-	resolveCaseMain(&c, &sum, nil)
-	check := func(when string) {
+	for _, tc := range []struct {
+		name, main, process string
+		waiterUS, writerUS  int64
+		wantValue           int64
+		waiting             bool
+	}{
+		{"one waiter", waiter, "waiter(1)", 1_600_000, 0, mb, true},
+		{"two below threshold", writer, "writer(2)", 800_000, 800_000, 200 * mb, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewRecorder(Default())
+			r.cfg.Detail = policy.Duration(2 * time.Second)
+			r.ring.Add(Record{Kind: KindDetail, Step: Step{At: start, Processes: []Process{
+				{PID: 1, Start: 1, Comm: "waiter", WriteBytes: mb, Cgroup: waiter},
+				{PID: 2, Start: 1, Comm: "writer", WriteBytes: 200 * mb, Cgroup: writer}},
+				Cgroups: []Cgroup{{Path: waiter, IOFullUS: tc.waiterUS}, {Path: writer, IOFullUS: tc.writerUS}}}})
+			c := Case{Start: start, End: start, DurMS: 3000, WriteB: mb}
+			r.finish(&c)
+			check := func(when string, c Case) {
+				t.Helper()
+				if c.Culprits.Main != tc.main || c.Culprits.MainProc != tc.process || c.Culprits.MainValue != tc.wantValue || c.Waiting != tc.waiting {
+					t.Errorf("%s: main=%q proc=%q value=%d waiting=%v", when, c.Culprits.Main, c.Culprits.MainProc, c.Culprits.MainValue, c.Waiting)
+				}
+			}
+			check("запись", c)
+			path := filepath.Join(t.TempDir(), "cases.jsonl")
+			if err := SaveCases(path, []Case{c}); err != nil {
+				t.Fatal(err)
+			}
+			cases, err := LoadCases(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ReattributeCases(cases)
+			check("загрузка", cases[0])
+		})
+	}
+}
+
+func TestReattributeLegacyPSIRequiresUniquePath(t *testing.T) {
+	const name = "same.service"
+	const system, user = "/system.slice/same.service", "/user.slice/same.service"
+	for _, tc := range []struct {
+		name, previous, recordedPath, processPath, want, wantProc string
+	}{
+		{"no full path", name, "", name, name, ""},
+		{"unique previously selected path", user, "", user, user, "previous(1)"},
+		{"unique process path", "/system.slice/other.service", "", system, system, "same(2)"},
+		{"stored path conflicts with previous main", user, system, "", name, ""},
+		{"process path conflicts with stored path", "/system.slice/other.service", system, user, name, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cases := []Case{{DurMS: 3000, Culprits: &Culprit{
+				Main: tc.previous, MainProc: "previous(1)", MainLeafProc: "leaf(3)", IdleWindowMS: 2000,
+				CgroupIdle:  []Ranked{{Name: name, Value: 1600}},
+				CgroupPaths: map[string]string{name: tc.recordedPath}, CgroupMainProcPath: map[string]string{tc.processPath: "same(2)"},
+			}}}
+			if tc.recordedPath == "" {
+				delete(cases[0].Culprits.CgroupPaths, name)
+			}
+			for range 2 {
+				ReattributeCases(cases)
+				c := cases[0]
+				if !c.Waiting || c.Culprits.Main != tc.want || c.Culprits.MainProc != tc.wantProc ||
+					(tc.wantProc == "" && c.Culprits.MainLeafProc != "") {
+					t.Fatalf("waiting=%v main=%q proc=%q leaf=%q", c.Waiting, c.Culprits.Main, c.Culprits.MainProc, c.Culprits.MainLeafProc)
+				}
+			}
+		})
+	}
+}
+
+func TestWritebackWithSameNameInTwoCgroups(t *testing.T) {
+	const mb = int64(1 << 20)
+	const name = "same.service"
+	const system, user = "/system.slice/same.service", "/user.slice/same.service"
+	makeCase := func(sum *Culprits) Case {
+		return Case{DurMS: 3000, BusyMS: 3000, Culprits: &Culprit{
+			Main: "/system.slice/other.service", MainValue: 10 * mb, KernelWrite: 128 * mb,
+			CgroupWrite: Rank(sum.CgroupWrite, caseTop), CgroupDirty: Rank(sum.CgroupDirty, caseTop),
+			CgroupPaths: map[string]string{name: user}, CgroupMainProcPath: map[string]string{system: "other(2)", user: "writer(1)"},
+		}}
+	}
+	check := func(when string, c Case, main, proc string, write int64) {
 		t.Helper()
-		if c.Culprits.Main != waiter || c.Culprits.MainProc != "waiter(1)" || c.Culprits.MainValue != mb || !c.Waiting {
-			t.Errorf("%s: main=%q proc=%q value=%d waiting=%v", when, c.Culprits.Main, c.Culprits.MainProc, c.Culprits.MainValue, c.Waiting)
+		if c.Culprits.Main != main || c.Culprits.MainProc != proc || c.Culprits.MainLeafProc != "" || write > 0 && c.Culprits.MainWrite != write {
+			t.Errorf("%s: main=%q proc=%q leaf=%q write=%d", when, c.Culprits.Main, c.Culprits.MainProc, c.Culprits.MainLeafProc, c.Culprits.MainWrite)
 		}
 	}
-	check("запись")
-	cases := []Case{c}
-	ReattributeCases(cases)
-	c = cases[0]
-	check("загрузка")
+	for _, dirty := range []int64{0, 32 * mb} {
+		for _, twin := range []int64{0, 2 * mb, 40 * mb} { // запись тёзки по io.stat
+			t.Run(fmt.Sprintf("dirty=%d twin=%d", dirty, twin), func(t *testing.T) {
+				sum := SumCulprits([]Step{{
+					Processes: []Process{{PID: 1, Comm: "writer", Cgroup: user, WriteBytes: dirty, ReadBytes: 2 * mb}},
+					Cgroups:   []Cgroup{{Path: user, WriteBytes: 48 * mb, ReadBytes: 2 * mb}, {Path: system, WriteBytes: twin, CPUUS: 1}},
+				}})
+				main, proc, write := user, "writer(1)", max(dirty, 32*mb)
+				if dirty == 0 {
+					write = 48 * mb
+				}
+				if twin == 40*mb { // замеры тёзок не различают
+					main, proc, write = name, "", 0
+				}
+				live := makeCase(&sum)
+				resolveCaseMain(&live, &sum, nil)
+				check("запись", live, main, proc, write)
+				b, err := json.Marshal(live)
+				if err != nil {
+					t.Fatal(err)
+				}
+				loaded := make([]Case, 1)
+				if err := json.Unmarshal(b, &loaded[0]); err != nil {
+					t.Fatal(err)
+				}
+				ReattributeCases(loaded)
+				check("загрузка", loaded[0], main, proc, write)
+				old := []Case{makeCase(&sum)} // сводка прежней версии: пути автора нет
+				ReattributeCases(old)
+				check("загрузка старой", old[0], name, "", 0)
+			})
+		}
+	}
 }
 
 // Сводка прежней версии: лист остался от прежней главной, своего процесса у нынешней нет.
@@ -426,13 +535,13 @@ func TestWaitingRequiresSameWindowLowMemoryAndUncappedCase(t *testing.T) {
 	}
 }
 
-func TestCgroupPathUsesLargestValueForDuplicateDisplayName(t *testing.T) {
+func TestCgroupPathRecordsAmbiguousDisplayName(t *testing.T) {
 	low := "/user.slice/foo.service"
 	high := "/system.slice/foo.service"
 	sum := SumCulprits([]Step{{Processes: []Process{{PID: 1, Start: 1, Comm: "low", WriteBytes: 1, Cgroup: low},
 		{PID: 2, Start: 1, Comm: "high", WriteBytes: 10, Cgroup: high}}}})
-	if got := sum.cgroupPath("foo.service"); got != high {
-		t.Fatalf("path for foo.service = %q, want largest-value path %q", got, high)
+	if got, known := sum.cgroupPaths["foo.service"]; !known || got != "" {
+		t.Fatalf("path for foo.service = %q, known=%v; want ambiguity", got, known)
 	}
 }
 
