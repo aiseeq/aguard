@@ -110,7 +110,7 @@ const (
 // прошлым снимком — кто выделил) в debug/hwm-* (тикет rss-growth-1118). Снимки только по росту пика, а он за запуск
 // монотонный (решение daemon-telemetry-in-memory: «Просто писать файлики - только диск забивать»); старше hwmKeep — удаляются.
 func (a *app) hwmLoop(ctx context.Context, statusPath string) {
-	a.pruneProfiles(time.Now())
+	a.pruneState(time.Now())
 	pruned := time.Now()
 	t := time.NewTicker(hwmEvery)
 	defer t.Stop()
@@ -121,7 +121,7 @@ func (a *app) hwmLoop(ctx context.Context, statusPath string) {
 			return
 		case now := <-t.C:
 			if now.Sub(pruned) >= pruneEvery {
-				a.pruneProfiles(now)
+				a.pruneState(now)
 				pruned = now
 			}
 			hwm, err := a.hwmCheck(now, last, statusPath)
@@ -206,6 +206,14 @@ func (a *app) writeGoroutineProfile(now time.Time) (string, error) {
 		return "", fmt.Errorf("стеки горутин %s: %w", path, err)
 	}
 	return path, nil
+}
+
+// pruneState — уборка при старте и раз в pruneEvery: профили и временные файлы состояния.
+func (a *app) pruneState(now time.Time) {
+	a.pruneProfiles(now)
+	if err := sweepStateTemps(a.stateDir, now); err != nil {
+		a.log.Warn("aguard: временные файлы состояния", "err", err)
+	}
 }
 
 // pruneProfiles — удалить снимки роста пика старше hwmKeep и профили по сигналу старше profileKeep; сбой — строка
