@@ -12,7 +12,7 @@ import (
 	"github.com/aiseeq/aguard/internal/record"
 )
 
-// quietHelp — справка aguard quiet: группы писем совпадают с разделом «Тихий режим» docs/spec.md.
+// quietHelp — справка aguard quiet; почему письма разбиты на такие группы — docs/spec.md, «Тихий режим».
 const quietHelp = `aguard quiet — тишина писем сторожа сессиям на срок.
 
   aguard quiet                                         состояние
