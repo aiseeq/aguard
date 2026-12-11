@@ -27,4 +27,6 @@ var roleWhy = regexp.MustCompile(`cl начал новую беседу в \d\d:
 const PauseResume = "Перезапуск на новую версию Claude Code сделан, продолжай работу с места паузы."
 
 // IsCLLine — реплику подал cl (строка роли или PauseResume): Claude Code пишет её в транскрипт как набранную человеком.
-func IsCLLine(text string) bool { return roleWhy.MatchString(text) || strings.Contains(text, PauseResume) }
+func IsCLLine(text string) bool {
+	return roleWhy.MatchString(text) || strings.Contains(text, PauseResume)
+}
