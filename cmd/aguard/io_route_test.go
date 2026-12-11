@@ -1355,14 +1355,19 @@ func TestIOTicketerKeepsTicketsOverRestart(t *testing.T) {
 	tkr.add(job("first"))
 	until("отказ tk", func() bool { return strings.Contains(logged.String(), "тикет о фризе") })
 	stop()
-	// tk висит на первом — второй уже в файле: снятие демона (SIGKILL) его не теряет
-	if err := os.WriteFile(tk, []byte("#!/bin/sh\nexec sleep 60\n"), 0o700); err != nil {
+	// tk new висит на первом — второй уже в файле: снятие демона (SIGKILL) его не теряет
+	inNew := filepath.Join(bin, "in-new")
+	if err := os.WriteFile(tk, []byte("#!/bin/sh\nif [ \"$1\" = ls ]; then echo '[]'; exit 0; fi\nif [ \"$1\" = new ]; then : > "+inNew+"; fi\nexec sleep 60\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	tkr, stop = start()
 	tkr.add(job("second"))
+	until("tk new начат", func() bool { _, err := os.Stat(inNew); return err == nil })
 	until("оба тикета в файлах", func() bool { return files() == 2 })
 	stop()
+	if got := files(); got != 2 {
+		t.Fatalf("после прерванного tk new файлов %d, want 2", got)
+	}
 	tkr.add(job("third"))
 	tkr.drain()
 	if got := files(); got != 3 {
