@@ -198,11 +198,14 @@ func tlUserRef(ctx context.Context, ref string) (userEvent, error) {
 	if err != nil {
 		return findUserEvent(ctx, ref, roots, nil, nil, err)
 	}
-	// Временно до функции akit (тикет akit ref-candidate-files-lib): загружаем все files. Записи по пути сейчас не
-	// сводятся, но в базе 42415 строк на 42415 путей. Общий разбор ссылок должен оставаться в akit.
-	files, dbErr := client.Files(ctx, "1", nil)
-	if dbErr != nil {
-		return findUserEvent(ctx, ref, roots, nil, nil, dbErr)
+	files, filesErr := transcript.RefFiles(ctx, client, home, ref)
+	return findUserEventFromRefFiles(ctx, ref, roots, files, client, filesErr)
+}
+
+// findUserEventFromRefFiles keeps partial candidates from RefFiles; only an error without candidates goes straight to disk.
+func findUserEventFromRefFiles(ctx context.Context, ref string, roots transcript.EventRoots, files []transcriptdb.File, client transcript.EventDBReader, filesErr error) (userEvent, error) {
+	if filesErr != nil && len(files) == 0 {
+		return findUserEvent(ctx, ref, roots, nil, nil, filesErr)
 	}
 	return findUserEvent(ctx, ref, roots, files, client, nil)
 }
@@ -218,9 +221,10 @@ func codexUserEventRoots(roots transcript.EventRoots) transcript.EventRoots {
 // findUserEvent находит событие по ссылке: сначала в кандидатах базы, при ошибке чтения — в файлах, как tl.
 func findUserEvent(ctx context.Context, ref string, roots transcript.EventRoots, files []transcriptdb.File, client transcript.EventDBReader, backendErr error) (userEvent, error) {
 	if ctx.Err() != nil {
+		// Не обращаемся к базе по уже отменённой ссылке: иначе отмена может выглядеть как обычный отказ.
 		return userEvent{}, fmt.Errorf("%w: %w", errTLUnavailable, ctx.Err())
 	}
-	if backendErr != nil {
+	if backendErr != nil && len(files) == 0 {
 		return findUserEventInFiles(ctx, ref, roots, fmt.Errorf("база транскриптов: %w", backendErr))
 	}
 	source, _, events, err := transcript.FindEventsInFiles(ctx, ref, roots, files, client, transcript.EventLookupOptions{})
@@ -228,11 +232,11 @@ func findUserEvent(ctx context.Context, ref string, roots transcript.EventRoots,
 		return userEvent{}, fmt.Errorf("%w: ссылка %s: %w", errTLUnavailable, ref, errors.Join(ctx.Err(), err))
 	}
 	if err != nil {
-		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return userEvent{}, fmt.Errorf("%w: ссылка %s: %w", errTLUnavailable, ref, errors.Join(ctx.Err(), err))
-		}
 		if errors.Is(err, transcript.ErrEventQuery) {
 			return findUserEventInFiles(ctx, ref, roots, err)
+		}
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return userEvent{}, fmt.Errorf("%w: ссылка %s: %w", errTLUnavailable, ref, errors.Join(ctx.Err(), err))
 		}
 		return userEvent{}, fmt.Errorf("искать событие %s в транскриптах: %w", ref, err)
 	}

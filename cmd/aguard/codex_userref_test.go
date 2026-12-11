@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/codexwatch"
 	"github.com/aiseeq/akit/transcript"
 	"github.com/aiseeq/akit/transcriptdb"
 )
@@ -221,6 +223,36 @@ func TestFindUserEventEventQueryFallsBackToFiles(t *testing.T) {
 	}
 }
 
+func TestFindUserEventEventQueryDeadlineFallsBackToFiles(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(path, []byte(`{"type":"user","origin":{"kind":"human"},"timestamp":"2026-11-22T13:50:04Z","message":{"role":"user","content":"сбрось лимит при 100%"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client := failedEventDB{context.DeadlineExceeded}
+	file := transcriptdb.File{ID: 42, Path: path, Lines: 1, EvLines: 1}
+	ev, err := findUserEvent(context.Background(), path+":1", transcript.EventRoots{}, []transcriptdb.File{file}, client, nil)
+	if err != nil || ev.Role != "user" || ev.Text != "сбрось лимит при 100%" {
+		t.Fatalf("ErrEventQuery с deadline клиента должен искать по файлам: %+v, %v", ev, err)
+	}
+}
+
+func TestFindUserEventUsesPartialRefFiles(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(path, []byte(`{"type":"user","origin":{"kind":"human"},"timestamp":"2026-11-22T13:50:04Z","message":{"role":"user","content":"сбрось лимит при 100%"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	client := eventDBFunc(func(context.Context, transcriptdb.Query, func([]string) error) error {
+		calls++
+		return nil
+	})
+	file := transcriptdb.File{ID: 42, Path: path, Lines: 1, EvLines: 1}
+	_, _ = findUserEventFromRefFiles(context.Background(), path+":1", transcript.EventRoots{}, []transcriptdb.File{file}, client, errors.New("live session registry unavailable"))
+	if calls == 0 {
+		t.Fatal("частичные кандидаты RefFiles отброшены, выполнен файловый fallback")
+	}
+}
+
 func TestFindUserEventFallbackWarningIsOnce(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session.jsonl")
 	if err := os.WriteFile(path, []byte(`{"type":"user","origin":{"kind":"human"},"timestamp":"2026-11-22T13:50:04Z","message":{"role":"user","content":"сбрось лимит при 100%"}}`+"\n"), 0o600); err != nil {
@@ -242,6 +274,25 @@ func TestFindUserEventFallbackWarningIsOnce(t *testing.T) {
 	}
 	if warnings != 1 {
 		t.Fatalf("предупреждений=%d, нужно одно за проход", warnings)
+	}
+}
+
+func TestCodexReadAllConnectsFallbackWarning(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(path, []byte(`{"type":"user","origin":{"kind":"human"},"timestamp":"2026-11-22T13:50:04Z","message":{"role":"user","content":"сбрось лимит при 100%"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, logs, cfg := armedApp(t)
+	a.codexRead = func(_ context.Context, _, _ string, at time.Time) (codexwatch.Reading, error) {
+		return codexwatch.Reading{At: at, ResetsAt: time.Now().Add(time.Hour)}, nil
+	}
+	a.codexApproved = func(ctx context.Context, _ string, _ time.Time) (string, error) {
+		_, err := findUserEvent(ctx, path+":1", transcript.EventRoots{Home: t.TempDir()}, nil, nil, errors.New("database unavailable"))
+		return "", err
+	}
+	a.codexReadAll(context.Background(), &cfg)
+	if !strings.Contains(logs.String(), "событие найдено по файлам после ошибки базы транскриптов") {
+		t.Fatalf("codexReadAll не подключил предупреждение fallback:\n%s", logs.String())
 	}
 }
 
@@ -349,6 +400,10 @@ func TestFindUserEventReadFailureAndCanceledContextAreUnavailable(t *testing.T) 
 }
 
 func TestFindUserEventCanceledContextSkipsDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(path, []byte(`{"type":"user","origin":{"kind":"human"},"timestamp":"2026-11-22T13:50:04Z","message":{"role":"user","content":"сбрось лимит при 100%"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	calls := 0
 	client := eventDBFunc(func(context.Context, transcriptdb.Query, func([]string) error) error {
 		calls++
@@ -356,21 +411,21 @@ func TestFindUserEventCanceledContextSkipsDatabase(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := findUserEvent(ctx, "missing-session:1", transcript.EventRoots{}, []transcriptdb.File{{Path: "/missing/session.jsonl"}}, client, nil)
+	_, err := findUserEvent(ctx, path+":1", transcript.EventRoots{}, []transcriptdb.File{{ID: 7, Path: path, Lines: 1, EvLines: 1}}, client, nil)
 	if !errors.Is(err, errTLUnavailable) || calls != 0 {
 		t.Fatalf("запросы базы при отменённом ctx=%d, err=%v", calls, err)
 	}
 }
 
-func TestFindUserEventContextErrorWithoutCanceledContextIsUnavailable(t *testing.T) {
+func TestFindUserEventClientDeadlineWithoutCanceledContextFallsBackToFiles(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session.jsonl")
 	if err := os.WriteFile(path, []byte(`{"type":"user","origin":{"kind":"human"},"timestamp":"2026-11-22T13:50:04Z","message":{"role":"user","content":"сбрось лимит при 100%"}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	client := failedEventDB{context.DeadlineExceeded}
-	_, err := findUserEvent(context.Background(), path+":1", transcript.EventRoots{}, []transcriptdb.File{{ID: 51, Path: path, Lines: 1, EvLines: 1}}, client, nil)
-	if !errors.Is(err, errTLUnavailable) || errors.Is(err, errApprovalRejected) {
-		t.Fatalf("ошибка ctx без отменённого вызывающего ctx стала отказом: %v", err)
+	ev, err := findUserEvent(context.Background(), path+":1", transcript.EventRoots{}, []transcriptdb.File{{ID: 51, Path: path, Lines: 1, EvLines: 1}}, client, nil)
+	if err != nil || ev.Role != "user" || ev.Text != "сбрось лимит при 100%" {
+		t.Fatalf("client DeadlineExceeded при живом ctx должен искать по файлам: %+v, %v", ev, err)
 	}
 }
 
@@ -506,6 +561,47 @@ func TestFindUserEventRejectsProgramSessions(t *testing.T) {
 			case tc.why != "" && (err == nil || !strings.Contains(err.Error(), tc.why) || errors.Is(err, errTLUnavailable)):
 				t.Fatalf("want отказ %q: %+v, %v", tc.why, ev, err)
 			}
+		})
+	}
+}
+
+// Живая сверка с tl запускается явно, поскольку читает пользовательскую базу транскриптов.
+func TestLiveUserRefMatchesTL(t *testing.T) {
+	if os.Getenv("AGUARD_LIVE_USERREF") != "1" {
+		t.Skip("set AGUARD_LIVE_USERREF=1 to compare with tl")
+	}
+	refs := strings.Fields(os.Getenv("AGUARD_LIVE_USERREF_REFS"))
+	if len(refs) == 0 {
+		t.Fatal("AGUARD_LIVE_USERREF_REFS must contain references separated by spaces")
+	}
+	for _, ref := range refs {
+		t.Run(ref, func(t *testing.T) {
+			got, gotErr := tlUserRef(t.Context(), ref)
+			cmd := exec.CommandContext(t.Context(), "tl", ref)
+			out, cmdErr := cmd.Output()
+			lines := strings.SplitN(string(out), "\n", 2)
+			if gotErr != nil || cmdErr != nil {
+				if gotErr == nil || cmdErr == nil {
+					t.Fatalf("отказ разошёлся: tlUserRef=(%+v, %v), tl=(%q, %v)", got, gotErr, out, cmdErr)
+				}
+				t.Logf("%s: отказ с обеих сторон (tlUserRef: %v; tl: %s)", ref, gotErr, strings.TrimSpace(string(out)))
+				return
+			}
+			fields := strings.Fields(lines[0])
+			if len(fields) < 6 || fields[0] != "---" {
+				t.Fatalf("не удалось разобрать вывод tl как есть: %q", out)
+			}
+			when := strings.Join(fields[1:4], " ")
+			role := fields[5]
+			text := ""
+			if len(lines) == 2 {
+				text = strings.TrimSuffix(lines[1], "\n")
+			}
+			if role != got.Role || when != got.At.Local().Format("02.01.2006 15:04:05 MST") || text != got.Text {
+				t.Fatalf("tl и aguard разошлись: tl=(%s, %s, %q), aguard=(%s, %s, %q); raw=%q",
+					role, when, text, got.Role, got.At.Local().Format("02.01.2006 15:04:05 MST"), got.Text, out)
+			}
+			t.Logf("%s: совпало, %s %s %q", ref, role, when, text)
 		})
 	}
 }
