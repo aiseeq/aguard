@@ -654,6 +654,7 @@ func (t *ioTicketer) run(ctx context.Context) {
 	for _, job := range t.saved() {
 		retries = append(retries, ioTicketRetry{job: job})
 	}
+	retries = t.trim(retries) // до прохода: он долог при сбое tk, и обрыв на нём не должен копить файлы
 	ready := make(chan ioTicketJob, cap(t.queue))
 	var intake sync.WaitGroup
 	intake.Go(func() { t.intake(ctx, ready) })
@@ -688,12 +689,7 @@ func (t *ioTicketer) run(ctx context.Context) {
 				return
 			}
 		}
-		for len(retries) > ioTicketRetryMax {
-			old := &retries[0].job
-			t.a.warn("io", "тикетов в ожидании больше предела, самый старый брошен", "owner", old.owner, "class", old.class, "cases", old.count())
-			t.forget(*old)
-			retries = retries[1:]
-		}
+		retries = t.trim(retries)
 		if len(retries) == 0 {
 			timerC = nil
 		} else {
@@ -760,6 +756,17 @@ func (t *ioTicketer) save(job *ioTicketJob) {
 		return
 	}
 	job.file = path
+}
+
+// trim бросает самые старые сверх ioTicketRetryMax вместе с их файлами.
+func (t *ioTicketer) trim(retries []ioTicketRetry) []ioTicketRetry {
+	for len(retries) > ioTicketRetryMax {
+		old := &retries[0].job
+		t.a.warn("io", "тикетов в ожидании больше предела, самый старый брошен", "owner", old.owner, "class", old.class, "cases", old.count())
+		t.forget(*old)
+		retries = retries[1:]
+	}
+	return retries
 }
 
 func (t *ioTicketer) forget(job ioTicketJob) {

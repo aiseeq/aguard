@@ -265,6 +265,22 @@ func TestIOLeadLetterLimitAndLogMode(t *testing.T) {
 	}
 }
 
+// Обрыв на первой же доставке не держит на диске больше предела: он действует до прохода по загруженной очереди.
+func TestIOTicketQueueLimitedOnLoad(t *testing.T) {
+	a, _ := letterTestApp(t)
+	tickets := &ioTicketer{a: a, dir: filepath.Join(a.dir("io"), "tickets"), queue: make(chan ioTicketJob)}
+	for range ioTicketRetryMax + 3 {
+		tickets.save(&ioTicketJob{class: "fs", cases: []ioroute.Case{{}}, tk: "/nonexistent/tk", lead: "lead"})
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	tickets.run(ctx)
+	got, err := filepath.Glob(filepath.Join(tickets.dir, "*.json"))
+	if err != nil || len(got) != ioTicketRetryMax {
+		t.Fatalf("файлов %d, ждали %d: %v", len(got), ioTicketRetryMax, err)
+	}
+}
+
 // Файл письма не записался — письмо всё равно уходит.
 func TestIOLeadLetterSentWhenFileFails(t *testing.T) {
 	a, log := letterTestApp(t)
