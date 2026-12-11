@@ -301,6 +301,31 @@ func TestStartInitialMeasure(t *testing.T) {
 	}
 }
 
+// Папка переехала или удалена вместе с содержимым: её записи закрываются, хотя листинга у неё нет; у папки, которую не
+// удалось прочитать, остаются.
+func TestReconcileClosesEntriesOfGoneDirs(t *testing.T) {
+	dir := t.TempDir()
+	unread := filepath.Join(dir, "unread")
+	if err := os.Mkdir(unread, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	owners, err := openEventLog(filepath.Join(dir, record.OwnersFile), 0, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owners.close()
+	born := time.Now().Add(-time.Hour)
+	gone, kept := filepath.Join(dir, "moved", "a"), filepath.Join(unread, "b")
+	tr := &Tracker{log: slog.New(slog.DiscardHandler), owners: owners,
+		entries: map[string]*record.Entry{gone: {Path: gone, Born: born}, kept: {Path: kept, Born: born}}}
+	if err := tr.reconcile(map[string][]string{dir: {}}, time.Now(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if tr.entries[gone] != nil || tr.entries[kept] == nil {
+		t.Fatalf("после сверки: %v", tr.entries)
+	}
+}
+
 func TestFinishListingWithoutFullReconciles(t *testing.T) {
 	dir := t.TempDir()
 	newPath := filepath.Join(dir, "new")

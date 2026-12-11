@@ -317,7 +317,7 @@ func TestIOJobFilesStaySmall(t *testing.T) {
 	now := time.Now()
 	var cases []ioroute.Case
 	for i := range 200 {
-		cases = append(cases, ioroute.Case{Start: now.Add(time.Duration(i) * time.Second), End: now, DurMS: 3000, Owner: "dream-master", Class: "go", Text: fmt.Sprintf("случай %d %s", i, strings.Repeat("&<я", 1000))})
+		cases = append(cases, ioroute.Case{Start: now.Add(time.Duration(i) * time.Second), End: now, DurMS: 3000, Owner: "dream-master", Class: "go", Text: fmt.Sprintf("случай %d %s", i, strings.Repeat("\"\\\n\x01&<я", 1000))})
 	}
 	s.act([]ioroute.Action{{Kind: ioroute.Letter, To: s.cfg.Lead, Why: ioroute.WhyAfter, Cases: cases},
 		{Kind: ioroute.Ticket, Owner: "dream-master", Class: "go", Cases: cases}})

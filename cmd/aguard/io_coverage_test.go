@@ -369,7 +369,7 @@ func TestIOServiceCoverageLoadSeedBrokenSave(t *testing.T) {
 	before := time.Now()
 	broken := newIOService(context.Background(), a)
 	broken.load()
-	moved, _ := filepath.Glob(s.coverPath + ".broken-*")
+	moved, _ := filepath.Glob(s.coverPath + ".broken")
 	r := broken.cover.Record(time.Now())
 	if len(moved) != 1 || r.Start.Before(before) || len(r.Spans) != 0 || !strings.Contains(logged.String(), "файл отложен") {
 		t.Fatalf("битый учёт: отложено %v, учёт %+v, журнал:\n%s", moved, r, logged.String())

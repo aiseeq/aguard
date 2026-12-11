@@ -335,7 +335,7 @@ func TestCasesSurviveRestartKeepAndBrokenFile(t *testing.T) {
 	}
 	broken := newIOService(context.Background(), a)
 	broken.load()
-	moved, _ := filepath.Glob(s.path + ".broken-*")
+	moved, _ := filepath.Glob(s.path + ".broken")
 	if len(broken.cases) != 0 || len(moved) != 1 || !strings.Contains(logged.String(), "файл отложен") {
 		t.Fatalf("битый файл: cases=%d, отложено %v, журнал:\n%s", len(broken.cases), moved, logged.String())
 	}

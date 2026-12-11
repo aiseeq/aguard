@@ -625,7 +625,7 @@ type ioTicketFile struct {
 	SendAuth bool           `json:"send_auth,omitempty"`
 }
 
-// ioTicketCases — столько последних случаев в тикете, ioCaseMax — байт в строке случая, ioLetterMax — в письме лиду:
+// ioTicketCases — столько последних случаев в тикете, ioCaseMax — байт JSON в строке случая, ioLetterMax — в письме лиду:
 // файл задания — несколько КиБ.
 const (
 	ioTicketCases = 10
@@ -812,7 +812,7 @@ func (t *ioTicketer) add(job ioTicketJob) {
 	}
 	job.cases = slices.Clone(job.cases) // срез действия общий с письмом
 	for i := range job.cases {
-		job.cases[i].Text = truncateBytes(job.cases[i].Text, ioCaseMax)
+		job.cases[i].Text = truncateJSON(job.cases[i].Text, ioCaseMax)
 	}
 	select {
 	case t.queue <- job:
@@ -1259,8 +1259,8 @@ func (s *ioService) act(acts []ioroute.Action) {
 		kind := ioGuideKind(act.Why)
 		s.a.warnOtherGuideInput(kind, string(act.Why))
 		if act.To == cfg.Lead {
-			if len(msg) > ioLetterMax {
-				msg = truncateBytes(msg, ioLetterMax) + "\nписьмо сокращено, всё — aguard io report"
+			if cut := truncateJSON(msg, ioLetterMax); cut != msg {
+				msg = cut + "\nписьмо сокращено, всё — aguard io report"
 			}
 			s.sendLeadLetter(cfg, act.Why, msg, dur, at)
 			continue

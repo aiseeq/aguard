@@ -203,7 +203,7 @@ func TestLoadEvictorsQuarantinesCorruptFileAndWarns(t *testing.T) {
 	now := time.Date(2026, 11, 15, 1, 2, 3, 0, time.UTC)
 	service := ioService{a: &app{log: slog.New(slog.NewTextHandler(&log, nil))}, evictors: evictors.NewAggregate(), evictorPath: path}
 	service.loadEvictors(now)
-	bad := path + ".bad-20261115T010203"
+	bad := path + ".bad"
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("битый оригинал остался на месте: %v", err)
 	}
@@ -233,7 +233,7 @@ func TestLoadEvictorsDoesNotOverwriteWhenQuarantineFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 11, 15, 1, 2, 3, 0, time.UTC)
-	bad := path + ".bad-20261115T010203"
+	bad := path + ".bad"
 	if err := os.MkdirAll(filepath.Join(bad, "occupied"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +301,7 @@ func TestLoadEvictorsTempCleanupFailureDoesNotQuarantineSummary(t *testing.T) {
 	if len(service.evictors.Report(now.Add(-time.Hour), 15).Rows) != 1 {
 		t.Fatalf("ошибка удаления temp повредила загрузку сводки: %+v", service.evictors)
 	}
-	if _, err := os.Stat(path + ".bad-20261115T010000"); !os.IsNotExist(err) {
+	if _, err := os.Stat(path + ".bad"); !os.IsNotExist(err) {
 		t.Fatalf("сводка ошибочно перенесена в .bad: %v", err)
 	}
 	if !strings.Contains(log.String(), "удаление временных сводок кандидатов") {

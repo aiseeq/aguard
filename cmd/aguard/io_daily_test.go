@@ -170,7 +170,7 @@ func TestIODailyBrokenFileIsQuarantined(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.load()
-	moved, err := filepath.Glob(s.dailyPath + ".broken-*")
+	moved, err := filepath.Glob(s.dailyPath + ".broken")
 	if err != nil || len(moved) != 1 {
 		t.Fatalf("broken daily files: %v, err %v", moved, err)
 	}

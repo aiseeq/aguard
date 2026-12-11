@@ -1389,6 +1389,22 @@ func truncateBytes(value string, maxBytes int) string {
 	return value[:cut] + "…"
 }
 
+// truncateJSON — начало value, занимающее в строке JSON не больше maxBytes: кавычка, перевод строки и прочее
+// экранируемое считаются по шесть байт.
+func truncateJSON(value string, maxBytes int) string {
+	size := 0
+	for i, r := range value {
+		n := utf8.RuneLen(r)
+		if r < ' ' || r == '"' || r == '\\' || r == '\u2028' || r == '\u2029' || r == utf8.RuneError {
+			n = 6
+		}
+		if size += n; size > maxBytes {
+			return truncateBytes(value, max(i, len("…")))
+		}
+	}
+	return value
+}
+
 func (a *app) sessionPIDs(number string) ([]int, error) {
 	path := filepath.Join(a.cgroupRoot(), "user.slice/user-0.slice/session-c"+number+".scope/cgroup.procs")
 	b, err := os.ReadFile(path)

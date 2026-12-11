@@ -629,7 +629,7 @@ func (s *ioService) loadEvictors(now time.Time) {
 		s.evictors = a
 		return
 	}
-	bad := s.evictorPath + ".bad-" + now.Format("20060102T150405")
+	bad := s.evictorPath + ".bad" // одна копия: прежняя затирается
 	s.a.warn("io", "сводка кандидатов не разобрана, файл отложен", "err", err, "path", bad)
 	if renameErr := os.Rename(s.evictorPath, bad); renameErr != nil {
 		s.a.warn("io", "отложить битую сводку кандидатов", "err", renameErr, "path", bad)
@@ -644,7 +644,7 @@ func (s *ioService) loadCover(seconds []iowatch.MachineSecond, now time.Time) {
 	rec, err := iowatch.LoadCoverage(s.coverPath)
 	switch {
 	case err != nil:
-		broken := s.coverPath + ".broken-" + now.Format("20060102T150405")
+		broken := s.coverPath + ".broken"
 		s.a.warn("io", "учёт покрытия не прочитан, файл отложен", "err", err, "path", broken)
 		if err := os.Rename(s.coverPath, broken); err != nil {
 			s.a.warn("io", "отложить файл: учёт покрытия", "err", err)
@@ -656,14 +656,15 @@ func (s *ioService) loadCover(seconds []iowatch.MachineSecond, now time.Time) {
 	s.cover = iowatch.NewCoverer(rec, now)
 }
 
-// loadIOFile — копия прошлого запуска; файл не читается — он сохраняется рядом с пометкой, история
+// loadIOFile — копия прошлого запуска; файл не читается — он сохраняется рядом с пометкой (одна копия, прежняя
+// затирается), история
 // начинается заново (иначе следующая запись затёрла бы его).
 func loadIOFile[T any](s *ioService, path, what string, load func(string) ([]T, error)) []T {
 	items, err := load(path)
 	if err == nil {
 		return items
 	}
-	broken := path + ".broken-" + time.Now().Format("20060102T150405")
+	broken := path + ".broken"
 	s.a.warn("io", what+" не прочитаны, файл отложен", "err", err, "path", broken)
 	if err := os.Rename(path, broken); err != nil {
 		s.a.warn("io", "отложить файл: "+what, "err", err)

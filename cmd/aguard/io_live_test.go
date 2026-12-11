@@ -216,7 +216,7 @@ func TestSeriesProfilesSurviveRestartKeepAndBrokenFile(t *testing.T) {
 	}
 	broken := newIOService(context.Background(), a)
 	broken.load()
-	moved, _ := filepath.Glob(filepath.Join(filepath.Dir(s.seriesPath), "*.broken-*"))
+	moved, _ := filepath.Glob(filepath.Join(filepath.Dir(s.seriesPath), "*.broken"))
 	if broken.series.Len() != 0 || len(broken.ended) != 0 || len(moved) != 2 || strings.Count(logged.String(), "файл отложен") != 2 {
 		t.Fatalf("битые файлы: ряд %d, профили %d, отложено %v, журнал:\n%s", broken.series.Len(), len(broken.ended), moved, logged.String())
 	}

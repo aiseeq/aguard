@@ -757,7 +757,7 @@ func applyUsage(e *record.Entry, bytes, files int64, now time.Time) {
 }
 
 // reconcile сверяет таблицу с содержимым папок: незнакомое — запись без
-// создателя, пропавшее без события — закрыть.
+// создателя, пропавшее без события — закрыть, в том числе вместе со своей папкой.
 func (t *Tracker) reconcile(listing map[string][]string, scanStart, now time.Time) error {
 	present := map[string]bool{}
 	for dir, names := range listing {
@@ -769,8 +769,19 @@ func (t *Tracker) reconcile(listing map[string][]string, scanStart, now time.Tim
 			}
 		}
 	}
+	missing := map[string]bool{} // папка вне листинга → её нет на диске
 	for p, e := range t.entries {
-		if _, scanned := listing[filepath.Dir(p)]; !scanned || present[p] || !e.Born.Before(scanStart) {
+		dir := filepath.Dir(p)
+		_, look := listing[dir]
+		if !look {
+			gone, known := missing[dir]
+			if !known {
+				gone = !exists(dir)
+				missing[dir] = gone
+			}
+			look = gone
+		}
+		if !look || present[p] || !e.Born.Before(scanStart) {
 			continue
 		}
 		if !exists(p) {
