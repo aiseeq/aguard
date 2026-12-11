@@ -121,14 +121,15 @@ type Action struct {
 
 // Router — состояние маршрута. Не потокобезопасен: один владелец (горутина наблюдателя).
 type Router struct {
-	cfg     Config
-	series  map[string][]time.Time          // хозяин (без хозяина — класс) → концы случаев в SeriesWindow
-	machine []Case                          // случаи машины в SeriesWindow
-	told    map[string]time.Time            // адресат → последнее письмо
-	pending map[string][]Case               // адресат → срочное в паузе
-	cross   map[string]map[string]time.Time // класс → хозяин → последний случай
-	crossAt map[string]time.Time            // класс → письмо лиду
-	machAt  time.Time
+	cfg         Config
+	series      map[string][]time.Time          // хозяин (без хозяина — класс) → концы случаев в SeriesWindow
+	machine     []Case                          // случаи машины в SeriesWindow
+	told        map[string]time.Time            // адресат → последнее письмо
+	pending     map[string][]Case               // адресат → срочное в паузе
+	cross       map[string]map[string]time.Time // класс → хозяин → последний случай
+	crossAt     map[string]time.Time            // класс → письмо лиду
+	machAt      time.Time
+	resumedLead string // письмо лиду, ждавшее конца паузы при остановке
 }
 
 func New(cfg Config) *Router {
@@ -201,12 +202,18 @@ func (r *Router) Tick(now time.Time) []Action {
 	var out []Action
 	for _, to := range slices.Sorted(maps.Keys(r.pending)) {
 		cases := r.pending[to]
-		if now.Sub(r.told[to]) < r.cfg.Repeat {
+		due := r.told[to].Add(r.cfg.Repeat)
+		if now.Before(due) {
 			continue
 		}
 		delete(r.pending, to)
-		if now.Sub(cases[len(cases)-1].End) < r.cfg.SeriesWindow {
-			r.told[to] = now
+		at := now
+		if to == r.resumedLead {
+			// Во время простоя вред мог выйти из окна серии. Восстановить решение на конец паузы.
+			at, r.resumedLead = due, ""
+		}
+		if at.Sub(cases[len(cases)-1].End) < r.cfg.SeriesWindow {
+			r.told[to] = at
 			out = append(out, Action{Kind: Letter, To: to, Why: WhyAfter, Cases: cases})
 			continue
 		}
@@ -225,6 +232,9 @@ func (r *Router) Seed(cases []Case, stopped time.Time) {
 		r.Route(c, func(string) bool { return !c.Offline })
 	}
 	r.advance(stopped)
+	if len(r.pending[r.cfg.Lead]) > 0 {
+		r.resumedLead = r.cfg.Lead
+	}
 }
 
 // advance — концы пауз до until в свой момент, как их отметил бы идущий демон: от него считается следующая пауза.

@@ -347,7 +347,8 @@ type ioService struct {
 	route               *ioroute.Router
 	owners              *ioOwnerFinder
 	tickets             *ioTicketer
-	letters             sync.WaitGroup // горутины писем: тест дожидается их, прежде чем читать журнал
+	letters             sync.WaitGroup // первые попытки и письма хозяевам
+	leadLetters         ioLetterer
 	sudoWorkers         sync.WaitGroup // async sudo attribution is drained before persisting closed cases
 	tickAt              time.Time
 	evictors            *evictors.Aggregate
@@ -381,7 +382,8 @@ func newIOService(ctx context.Context, a *app) *ioService {
 		cgroupRoot: iowatch.SystemRoots().Cgroup, kindSources: iowatch.KindSources{WorkerState: filepath.Join(a.home, ".local", "state", "worker"), GraftHeavy: iowatch.GraftHeavyDir(record.RuntimeDir())},
 		series: iowatch.NewSeries(max(iowatch.Default().SeriesKeep.D(), ioSeriesMinKeep)), profiles: iowatch.NewProfiles(), live: iowatch.NewLive(),
 		extra: make(chan func(), 16), sudoCache: newSudoLookupCache(), bootID: bootID,
-		tickets: &ioTicketer{a: a, dir: filepath.Join(state, "tickets"), queue: make(chan ioTicketJob, 64)}}
+		tickets:     &ioTicketer{a: a, dir: filepath.Join(state, "tickets"), queue: make(chan ioTicketJob, 64)},
+		leadLetters: ioLetterer{files: ioJobFiles[ioLetterJob]{a: a, dir: filepath.Join(state, "letters")}, slots: make(chan struct{}, ioTicketRetryMax)}}
 }
 
 // Копии в папке состояния io: сводки случаев, посекундный ряд машины, профили cgroup.
@@ -462,18 +464,27 @@ func (a *app) ioLoop(ctx context.Context, usr2 <-chan os.Signal) {
 		}
 	}
 	stopJournal()
+	s.shutdown(ticketsDone, time.Now())
+}
+
+func (s *ioService) shutdown(ticketsDone <-chan struct{}, now time.Time) {
 	s.drainSudoWorkers()
+	if s.leadLetters.alert.Load() {
+		// Последний замер мог попасть между Tick. Провести маршрут до границы, по которой его засеет загрузка.
+		s.cover.Break()
+		s.act(s.route.Tick(s.stoppedAt(now)))
+	}
 	s.stopRoute(ticketsDone)
-	s.saveStop(time.Now())
+	s.saveStop(now)
 }
 
 // ioStopWait — столько остановка ждёт начатые письма и тикет.
 const ioStopWait = 10 * time.Second
 
-// stopRoute — письмам в пути дать уйти, незаведённые тикеты — в файлы до следующего запуска.
+// stopRoute — после отмены контекста дождаться записи писем и исхода уже начатой доставки.
 func (s *ioService) stopRoute(ticketsDone <-chan struct{}) {
 	letters := make(chan struct{})
-	go func() { defer close(letters); s.letters.Wait() }()
+	go func() { defer close(letters); s.leadLetters.pending.Wait(); s.letters.Wait() }()
 	stop := time.After(ioStopWait)
 	for _, done := range []<-chan struct{}{letters, ticketsDone} {
 		select {
@@ -519,6 +530,7 @@ func runIOExtra(action func()) {
 // offPass — проход цикла в mode=off: учёт пишет off (пробел mode_off, а не not_running); копия учёта раз в
 // ioSaveEvery — housekeep в off не идёт.
 func (s *ioService) offPass(now time.Time) {
+	s.leadLetters.alert.Store(false)
 	s.cover.Mark(now, iowatch.ModeOff)
 	if now.Before(s.offSaveAt) {
 		return
@@ -560,9 +572,11 @@ func (s *ioService) saveStop(now time.Time) {
 // load — сводки, ряд и профили прошлых запусков в сроке из конфига (не прочитался — по умолчанию).
 func (s *ioService) load() {
 	cfg := iowatch.Default()
-	if c, err := s.a.config(); err == nil {
+	c, cfgErr := s.a.config()
+	if cfgErr == nil {
 		cfg = c.IO
 	}
+	s.cfg = cfg
 	now := time.Now()
 	s.cases = loadIOFile(s, s.path, "сводки случаев", iowatch.LoadCases)
 	markLoadedIORoutes(s.cases, now)
@@ -581,15 +595,21 @@ func (s *ioService) load() {
 	})
 	s.loadEvictors(now)
 	s.seedRoute(cfg, now)
+	s.leadLetters.alert.Store(cfgErr == nil && cfg.Mode == iowatch.ModeAlert)
 	s.seedWeeklyGrowth(cfg, now)
+	for _, saved := range s.leadLetters.files.saved(ioLetterJob.validate) {
+		if !s.leadLetters.expire(saved.job, saved.path) {
+			s.leadLetters.start(s.ctx, &s.letters, saved.job, saved.path)
+		}
+	}
 }
 
 func markLoadedIORoutes(cases []iowatch.Case, now time.Time) {
 	for i := range cases {
 		c := &cases[i]
 		// Фриз пользователя загрузка не трогает: неотправленный уйдёт первым проходом маршрута, давний
-		// маршрут отметит без письма (userFreezeStale). Routed пишется сохранением после действия:
-		// при аварии до него фриз уйдёт ещё раз (тикет хозяина — заметкой).
+		// маршрут отметит без письма (userFreezeStale). Routed хранит решение маршрута, незавершённая
+		// доставка идёт из отдельных файлов. При аварии до записи Routed возможен повтор.
 		if c.UserFreeze != nil {
 			continue
 		}

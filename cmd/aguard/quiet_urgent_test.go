@@ -146,7 +146,7 @@ func TestQuietHelp(t *testing.T) {
 			t.Fatalf("%s: %v", arg, err)
 		}
 		for _, want := range []string{"сквозь неё (аварии): sigguard", "ceiling", "ждут её конца и уходят обычным повтором: queue, night, cpu, tmp, codex, disk, said",
-			"пропадают: io, bgtask, remote, orphans", "busy --quiet — другое"} {
+			"пропадают: bgtask, remote, orphans", "busy --quiet — другое"} {
 			if !strings.Contains(out.String(), want) {
 				t.Fatalf("%s: в справке нет %q:\n%s", arg, want, out.String())
 			}

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -10,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,7 +24,6 @@ import (
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/noatime"
-	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/worktree"
 	"github.com/aiseeq/akit/proc"
 )
@@ -739,18 +736,15 @@ func (t *ioTicketer) drain() {
 	}
 }
 
+func (t *ioTicketer) files() ioJobFiles[ioTicketFile] {
+	return ioJobFiles[ioTicketFile]{a: t.a, dir: t.dir}
+}
+
 func (t *ioTicketer) save(job *ioTicketJob) {
 	if t.dir == "" || job.log {
 		return
 	}
-	b, err := json.Marshal(ioTicketFile{Owner: job.owner, Class: job.class, Why: job.why, Cases: job.cases, Tk: job.tk, Lead: job.lead, SendAuth: job.sendAuth})
-	path := filepath.Join(t.dir, fmt.Sprintf("%020d.json", time.Now().UnixNano()))
-	if err == nil {
-		err = os.MkdirAll(t.dir, 0o700)
-	}
-	if err == nil {
-		err = record.WriteFileAtomic(path, b, 0o600)
-	}
+	path, err := t.files().save(ioTicketFile{Owner: job.owner, Class: job.class, Why: job.why, Cases: job.cases, Tk: job.tk, Lead: job.lead, SendAuth: job.sendAuth})
 	if err != nil {
 		t.a.warn("io", "тикет о фризе не сохранён, перезапуск его потеряет", "owner", job.owner, "class", job.class, "err", err)
 		return
@@ -759,38 +753,22 @@ func (t *ioTicketer) save(job *ioTicketJob) {
 }
 
 func (t *ioTicketer) forget(job ioTicketJob) {
-	if job.file == "" {
-		return
-	}
-	if err := os.Remove(job.file); err != nil {
+	if err := t.files().forget(job.file); err != nil {
 		t.a.warn("io", "файл заведённого тикета не убран, после перезапуска уйдёт ещё раз", "path", job.file, "err", err)
 	}
 }
 
-// saved — тикеты прошлых запусков, старые первыми; неразобранный файл отложен.
 func (t *ioTicketer) saved() []ioTicketJob {
-	if t.dir == "" {
+	saved := t.files().saved(func(f ioTicketFile) error {
+		if len(f.Cases) == 0 {
+			return errors.New("нет случаев")
+		}
 		return nil
-	}
-	paths, err := filepath.Glob(filepath.Join(t.dir, "*.json"))
-	if err != nil {
-		t.a.warn("io", "незаведённые тикеты", "err", err)
-	}
-	var out []ioTicketJob
-	for _, path := range paths {
-		var f ioTicketFile
-		b, err := os.ReadFile(path)
-		if err == nil {
-			err = json.Unmarshal(b, &f)
-		}
-		if err == nil && len(f.Cases) == 0 {
-			err = errors.New("нет случаев")
-		}
-		if err != nil {
-			t.a.warn("io", "незаведённый тикет не прочитан, файл отложен", "err", errors.Join(err, os.Rename(path, path+".bad")))
-			continue
-		}
-		out = append(out, ioTicketJob{owner: f.Owner, class: f.Class, why: f.Why, cases: f.Cases, tk: f.Tk, lead: f.Lead, sendAuth: f.SendAuth, file: path})
+	})
+	out := make([]ioTicketJob, 0, len(saved))
+	for _, entry := range saved {
+		f := entry.job
+		out = append(out, ioTicketJob{owner: f.Owner, class: f.Class, why: f.Why, cases: f.Cases, tk: f.Tk, lead: f.Lead, sendAuth: f.SendAuth, file: entry.path})
 	}
 	return out
 }
@@ -948,6 +926,7 @@ func alertable(c *iowatch.Case, cfg iowatch.Config) bool {
 
 // setRoute — пороги маршрута и поиск хозяев по конфигу цикла; состояние маршрута сохраняется.
 func (s *ioService) setRoute(cfg iowatch.Config) {
+	s.leadLetters.alert.Store(cfg.Mode == iowatch.ModeAlert)
 	if s.route == nil {
 		s.route = ioroute.New(cfg.Route())
 	} else {
@@ -961,7 +940,12 @@ func (s *ioService) setRoute(cfg iowatch.Config) {
 func (s *ioService) seedRoute(cfg iowatch.Config, now time.Time) {
 	s.route = nil
 	s.setRoute(cfg)
-	from := now.Add(-max(cfg.CrossWindow.D(), cfg.AlertEvery.D(), cfg.SeriesWindow.D()))
+	stopped := s.stoppedAt(now)
+	seedAt := now.Add(-ioLetterKeep)
+	if stopped.After(seedAt) {
+		seedAt = stopped
+	}
+	from := seedAt.Add(-max(cfg.CrossWindow.D(), cfg.AlertEvery.D(), cfg.SeriesWindow.D()))
 	var seed []ioroute.Case
 	for i := range s.cases {
 		c := &s.cases[i]
@@ -989,7 +973,7 @@ func (s *ioService) seedRoute(cfg iowatch.Config, now time.Time) {
 		seed = append(seed, rc)
 	}
 	slices.SortFunc(seed, func(x, y ioroute.Case) int { return x.End.Compare(y.End) })
-	s.route.Seed(seed, s.stoppedAt(now))
+	s.route.Seed(seed, stopped)
 	if len(seed) > 0 {
 		s.a.log.Info("aguard io: маршрут засеян", "cases", len(seed), "pending", s.route.Pending())
 	}
@@ -998,10 +982,12 @@ func (s *ioService) seedRoute(cfg iowatch.Config, now time.Time) {
 // stoppedAt — последний замер прежнего демона по учёту покрытия; учёта нет — now.
 func (s *ioService) stoppedAt(now time.Time) time.Time {
 	spans := s.cover.Record(now).Spans
-	if len(spans) == 0 {
-		return now
+	for i := len(spans) - 1; i >= 0; i-- {
+		if spans[i].Mode != iowatch.ModeOff {
+			return spans[i].To
+		}
 	}
-	return spans[len(spans)-1].To
+	return now
 }
 
 func (s *ioService) dayAlertable(c *iowatch.Case, cfg iowatch.Config) bool {
@@ -1101,11 +1087,7 @@ func (s *ioService) checkWeeklyGrowth(c *iowatch.Case, cfg iowatch.Config, now t
 	s.growthAlertActive = true
 	s.persistGrowthEpisode()
 	msg := fmt.Sprintf("aguard io: резкий рост машинных фризов от %s: %d случаев за 7 дней против %d за предыдущие 7 дней (порог роста %.0f%%).", ioSeconds(cfg.AlertMin.D().Milliseconds()), current, previous, cfg.WeeklyGrowth*100)
-	s.letters.Go(func() {
-		if !s.a.ioSend(cfg, cfg.Lead, ioGuideKind(ioroute.WhyMachine), string(ioroute.WhyMachine), msg, 0) {
-			return
-		}
-	})
+	s.sendLeadLetter(cfg, ioroute.WhyMachine, msg, 0, now)
 }
 
 func (s *ioService) persistGrowthEpisode() {
@@ -1241,18 +1223,22 @@ func (s *ioService) act(acts []ioroute.Action) {
 		}
 		msg := ioRouteLetter(act, s.fullCases(act.Cases), cfg.AlertMin.D(), owners)
 		var dur int64
+		var at time.Time
 		for _, c := range act.Cases {
 			dur = max(dur, c.DurMS)
+			if c.End.After(at) {
+				at = c.End
+			}
 		}
 		kind := ioGuideKind(act.Why)
 		s.a.warnOtherGuideInput(kind, string(act.Why))
+		if act.To == cfg.Lead {
+			s.sendLeadLetter(cfg, act.Why, msg, dur, at)
+			continue
+		}
 		s.letters.Go(func() {
-			defer func() {
-				if v := recover(); v != nil {
-					s.a.warn("io", "паника письма", "err", fmt.Sprint(v), "stack", string(debug.Stack()))
-				}
-			}()
-			if s.a.ioSend(cfg, act.To, kind, string(act.Why), msg, dur) || act.To == cfg.Lead {
+			defer s.a.recoverIOLetter()
+			if s.a.ioSend(cfg, act.To, kind, string(act.Why), msg, dur) {
 				return
 			}
 			// Письмо хозяину не ушло (сессия кончилась после проверки, тишина) — случаи в его тикет: иначе не дойдут никуда.
@@ -1264,6 +1250,17 @@ func (s *ioService) act(acts []ioroute.Action) {
 			}
 		})
 	}
+}
+
+func (s *ioService) sendLeadLetter(cfg iowatch.Config, why ioroute.Why, msg string, dur int64, at time.Time) {
+	if cfg.Mode == iowatch.ModeLog {
+		s.letters.Go(func() {
+			defer s.a.recoverIOLetter()
+			s.a.ioLogLetter(cfg.Lead, string(why), msg, dur)
+		})
+		return
+	}
+	s.leadLetters.start(s.ctx, &s.letters, ioLetterJob{To: cfg.Lead, Why: why, Message: msg, At: at.Round(0), DurMS: dur, SendAuth: cfg.SendAuth}, "")
 }
 
 // fullCases — сводки случаев действия из кеша службы (по началу).
@@ -1280,12 +1277,16 @@ func (s *ioService) fullCases(cases []ioroute.Case) []iowatch.Case {
 	return out
 }
 
+func (a *app) ioLogLetter(to, why, msg string, dur int64) {
+	a.log.Info("aguard io: написал бы", "to", to, "why", why, "message", msg)
+	a.note("io", "написал бы", why, to, dur, "ms")
+}
+
 // ioSend — письмо о фризе сессии to; mode = log — строка журнала «написал бы». Сбой и тишина — в журнал и учёт,
 // false: письмо не дошло.
 func (a *app) ioSend(cfg iowatch.Config, to string, guideKind guide.Kind, why, msg string, dur int64) bool {
 	if cfg.Mode == iowatch.ModeLog {
-		a.log.Info("aguard io: написал бы", "to", to, "why", why, "message", msg)
-		a.note("io", "написал бы", why, to, dur, "ms")
+		a.ioLogLetter(to, why, msg, dur)
 		return true
 	}
 	alive, err := a.reg.Alive()

@@ -979,10 +979,10 @@ func TestSeedRouteSendsLetterDueWhileStopped(t *testing.T) {
 func TestLoadRoutesCaseClosedBeforeStop(t *testing.T) {
 	a, _ := testIOApp(t)
 	lead := liveNamed(t, a, "lead")["lead"]
-	day := time.Date(2026, 12, 9, 12, 0, 0, 0, time.Local)
+	day := time.Now().Add(-5 * time.Minute)
 	cfg := iowatch.Default()
-	cfg.Mode, cfg.Lead, cfg.SendAuth = iowatch.ModeAlert, "lead", false
-	s := newIOService(context.Background(), a)
+	cfg.Mode, cfg.Lead, cfg.SendAuth, cfg.DayStartHour = iowatch.ModeAlert, "lead", false, 0
+	s := newIOService(t.Context(), a)
 	s.cfg = cfg
 	unsent, sent := alertCase(day, 12000), alertCase(day.Add(-3*time.Hour), 12000)
 	sent.AlertRouted = true
@@ -1732,7 +1732,7 @@ func TestIOOwnerGraftHeavyBrokenNamesTablePropagates(t *testing.T) {
 // Письмо хозяину не ушло (сессии нет в реестре) — его случаи в тикет хозяина; письмо лиду не ушло — тикета нет.
 func TestIOLetterFailedToTicket(t *testing.T) {
 	a, _ := testIOApp(t)
-	s := newIOService(context.Background(), a)
+	s := newIOService(t.Context(), a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeAlert, "lead"
 	s.cfg = cfg
