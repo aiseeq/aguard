@@ -11,7 +11,7 @@ import (
 )
 
 // HIGH открыт 5 ч без записей мастера, мастер поставил перед ним другой тикет (tk set X --blocks Y): пока блокер движется
-// («в работе» у живого исполнителя, «ждёт» до срока), письма админу «не взят» нет; блокер закрыт, отклонён, открыт,
+// («в работе» у живого исполнителя, «ждёт» до срока), письма админу «не взят» нет; блокер закрыт, отклонён, открыт и не взят,
 // журнальный, у мёртвого исполнителя, ждёт без срока или после него, из чужой папки — письмо как раньше. Случай 23.11 10:06.
 func TestHighAdminBlockedByMoving(t *testing.T) {
 	blocker := func(status, executor, dir string) Ticket {
@@ -80,6 +80,109 @@ func TestHighAdminBlockedByMoving(t *testing.T) {
 			t.Fatalf("через 4 ч после закрытия блокера письмо есть: %+v", ns)
 		}
 	})
+}
+
+func TestHighAdminChainInheritsMovingBlocker(t *testing.T) {
+	w := newWorld(ModeOn)
+	w.live["git-admin"], w.live["worker-a"] = true, true
+	s := seeded(w)
+	a := tick("HIGH", "в работе")
+	a.Key, a.Slug, a.Dir, a.Executor = "a/20261210-a", "a", "/h/git/a", "worker-a"
+	b := tick("HIGH", "открыт")
+	b.Key, b.Slug, b.Dir, b.BlockedBy = "b/20261210-b", "b", "/h/work/b", []string{"git/a/a"}
+	c := tick("HIGH", "открыт")
+	c.Key, c.Slug, c.Dir, c.BlockedBy = "c/20261210-c", "c", "/h/git/c", []string{"work/b/b"}
+	w.home = "/h"
+	ts := []Ticket{a, b, c}
+	step(s, ts, w)
+	w.now = w.now.Add(5 * time.Hour)
+	if ns := step(s, ts, w); len(highAdminKeys(ns)) != 0 {
+		t.Fatalf("живой исполнитель A должен удерживать письма по B и C: %+v", ns)
+	}
+
+	w.live["worker-a"] = false
+	step(s, ts, w) // с этого момента B начинает новый срок ожидания
+	w.now = w.now.Add(4*time.Hour - time.Minute)
+	if ns := step(s, ts, w); len(highAdminKeys(ns)) != 0 {
+		t.Fatalf("до четырёх часов после остановки A письма нет: %+v", ns)
+	}
+	w.now = w.now.Add(2 * time.Minute)
+	ns := step(s, ts, w)
+	keys := highAdminKeys(ns)
+	if len(keys) != 1 || keys[0] != b.Key {
+		t.Fatalf("после четырёх часов ровно B получает письмо, получено %v: %+v", keys, ns)
+	}
+}
+
+// Случай 10.12 19:44: блокер открыт, но мастер ведёт его заметками — по нему письма нет, и по зависимому тоже.
+func TestHighAdminOpenTakenBlockerHoldsDependent(t *testing.T) {
+	setup := func() (*world, *State, Ticket, Ticket) {
+		w := newWorld(ModeOn)
+		w.live["git-admin"] = true
+		y := tick("HIGH", "открыт")
+		y.Key, y.Slug = "m/20261210-y", "y"
+		x := tick("HIGH", "открыт")
+		x.Key, x.Slug, x.BlockedBy = "m/20261210-x", "x", []string{"y"}
+		return w, seeded(w), x, y
+	}
+	t.Run("запись мастера", func(t *testing.T) {
+		w, s, x, y := setup()
+		step(s, []Ticket{x, y}, w)
+		y.MasterNote = w.now.Add(20 * time.Minute)
+		w.now = w.now.Add(highWait + 10*time.Minute)
+		if ns := step(s, []Ticket{x, y}, w); len(highAdminKeys(ns)) != 0 {
+			t.Fatalf("блокер взят: писем нет, получено %+v", ns)
+		}
+		w.now = w.now.Add(20 * time.Minute)
+		if keys := highAdminKeys(step(s, []Ticket{x, y}, w)); len(keys) != 1 || keys[0] != y.Key {
+			t.Fatalf("запись старше 4 ч: ровно одно письмо, по блокеру, получено %v", keys)
+		}
+	})
+	t.Run("живой боец", func(t *testing.T) {
+		w, s, x, y := setup()
+		step(s, []Ticket{x, y}, w)
+		w.now = w.now.Add(highWait + 10*time.Minute)
+		v := w.view()
+		v.WorkerJobs = func() []WorkerJob { return []WorkerJob{{Task: "y", Master: y.Master}} }
+		if ns := s.Step([]Ticket{x, y}, v); len(highAdminKeys(ns)) != 0 {
+			t.Fatalf("блокером занят боец: писем нет, получено %+v", ns)
+		}
+	})
+}
+
+func TestHighAdminStationaryBlockerChainCycleStillSends(t *testing.T) {
+	w := newWorld(ModeOn)
+	w.live["git-admin"] = true
+	s := seeded(w)
+	b := tick("HIGH", "открыт")
+	b.Key, b.Slug, b.BlockedBy = "m/20261210-b", "b", []string{"c"}
+	c := tick("HIGH", "открыт")
+	c.Key, c.Slug, c.BlockedBy = "m/20261210-c", "c", []string{"b"}
+	ts := []Ticket{b, c}
+	step(s, ts, w)
+	w.now = w.now.Add(5 * time.Hour)
+	if ns := step(s, ts, w); !has(ns, KindHighAdmin, "git-admin") {
+		t.Fatalf("цикл без движущегося тикета не должен замолчать: %+v", ns)
+	}
+}
+
+func TestHighAdminOverdueWaitDoesNotInheritMovement(t *testing.T) {
+	w := newWorld(ModeOn)
+	w.live["git-admin"], w.live["worker-a"] = true, true
+	s := seeded(w)
+	a := tick("HIGH", "в работе")
+	a.Key, a.Slug, a.Executor = "m/20261210-a", "a", "worker-a"
+	b := tick("HIGH", "ждёт")
+	b.Key, b.Slug, b.BlockedBy = "m/20261210-b", "b", []string{"a"}
+	b.WaitDue, b.Overdue = true, true
+	c := tick("HIGH", "открыт")
+	c.Key, c.Slug, c.BlockedBy = "m/20261210-c", "c", []string{"b"}
+	ts := []Ticket{a, b, c}
+	step(s, ts, w)
+	w.now = w.now.Add(5 * time.Hour)
+	if ns := step(s, ts, w); !has(ns, KindHighAdmin, "git-admin") || !slices.Contains(highAdminKeys(ns), c.Key) {
+		t.Fatalf("просроченное ожидание B не удерживает письмо по C: %+v", ns)
+	}
 }
 
 func TestHighAdminOnlyAtHeadOfBlockedHighChain(t *testing.T) {

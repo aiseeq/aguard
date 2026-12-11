@@ -588,22 +588,46 @@ func ticketWorking(t Ticket) bool {
 
 // blockers — тикеты прохода как возможные блокеры: ключ есть — тикет найден, значение — движется ли. tk пишет в
 // «Заблокирован:» slug; один slug в папке бывает у двух тикетов (перенесённый и вернувшийся) — движение по любому.
+// Открытые не журнальные тикеты наследуют движение по цепочке; неподвижные циклы не получают источник движения.
 func blockers(ts []Ticket, v View) map[string]bool {
 	out := make(map[string]bool, len(ts))
 	for i := range ts {
 		k := ts[i].Dir + "\x00" + ts[i].Slug
 		out[k] = out[k] || blockerMoving(ts[i], v)
 	}
+	blockerView := v
+	blockerView.blockers = out
+	// Движение распространяется только от уже движущихся тикетов. Монотонный
+	// проход достигает любой длины цепочки, а цикл без источника остаётся неподвижным.
+	for changed := true; changed; {
+		changed = false
+		for i := range ts {
+			t := ts[i]
+			if t.Status != "открыт" || t.Journal {
+				continue
+			}
+			k := t.Dir + "\x00" + t.Slug
+			waiting, _ := blockedByMoving(t, blockerView)
+			if out[k] || !waiting {
+				continue
+			}
+			out[k] = true
+			changed = true
+		}
+	}
 	return out
 }
 
-// blockerMoving — тикет, который держит зависимый не зря: «в работе» у живого исполнителя или «ждёт» внешнего до срока.
-// Исполнитель умер, срока нет или он прошёл, тикет открыт, закрыт или журнальный — блокер встал, письмо по зависимому идёт.
+// blockerMoving — тикет, который сам, без цепочки, держит зависимый не зря: «в работе» у живого исполнителя, «ждёт»
+// внешнего до срока или «открыт», но взят (highTaken). Исполнитель умер, срока нет или он прошёл, тикет открыт и не
+// взят, закрыт или журнальный — сам по себе блокер встал; движение по цепочке открытому тикету добавляет blockers.
 func blockerMoving(t Ticket, v View) bool {
 	if t.Journal {
 		return false
 	}
 	switch t.Status {
+	case "открыт":
+		return highTaken(t, v)
 	case "в работе":
 		return alive(v, t.Executor)
 	case "ждёт":
@@ -1115,7 +1139,7 @@ func (s *State) highNotices(t Ticket, st *ticketState, v View) []Notice {
 		adminSince = st.HighUnblockedAt
 	}
 	adminAge := v.Now.Sub(adminSince)
-	if adminAge >= highWait && !t.Started && !masterNoted(t, v.Now) && !liveWorkerHasTicket(t, v) {
+	if adminAge >= highWait && !t.Started && !highTaken(t, v) {
 		if !waiting {
 			var reason strings.Builder
 			reason.WriteString("не взят за 4 ч, мастер " + t.Master)
@@ -1126,6 +1150,11 @@ func (s *State) highNotices(t Ticket, st *ticketState, v View) []Notice {
 		}
 	}
 	return out
+}
+
+// highTaken — открытый тикет взят без tk start: по нему письма «не взят за 4 ч» нет, и зависимый от него тикет ждёт.
+func highTaken(t Ticket, v View) bool {
+	return masterNoted(t, v.Now) || liveWorkerHasTicket(t, v)
 }
 
 func liveWorkerHasTicket(t Ticket, v View) bool {
