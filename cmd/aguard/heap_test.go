@@ -4,6 +4,9 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -92,6 +95,43 @@ func TestHWMCheckSnapshotsOnGrowth(t *testing.T) {
 	}
 	if s := log.String(); strings.Count(s, "aguard: пик памяти вырос") != 2 {
 		t.Fatalf("журнал: %s", s)
+	}
+}
+
+// Строка о росте пика делит память рантайма, и делит до сборки, которую делает снимок кучи: мусор, набравший пик, виден
+// в go_objects_kb (тикет rss-growth-1118).
+func TestHWMCheckSplitsRuntimeMemoryBeforeGC(t *testing.T) {
+	a, log := quietObservedApp(t)
+	status := filepath.Join(t.TempDir(), "status")
+	if err := os.WriteFile(status, []byte("VmHWM:\t 100000 kB\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	defer debug.SetGCPercent(debug.SetGCPercent(-1)) // мусор ниже доживает до замера
+	runtime.GC()
+	const garbage = 64 << 20
+	b := make([]byte, garbage)
+	b[0] = 1
+	runtime.KeepAlive(b)
+	if _, err := a.hwmCheck(time.Now(), 0, status); err != nil {
+		t.Fatal(err)
+	}
+	kb := map[string]int64{}
+	for f := range strings.FieldsSeq(log.String()) {
+		if name, v, ok := strings.Cut(f, "="); ok && strings.HasPrefix(name, "go_") {
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				t.Fatalf("%s: %v", f, err)
+			}
+			kb[name] = n
+		}
+	}
+	for _, m := range runtimeMem {
+		if _, ok := kb[m.attr]; !ok {
+			t.Errorf("в строке нет %s: %s", m.attr, log.String())
+		}
+	}
+	if kb["go_objects_kb"] < kb["go_live_kb"]+garbage>>10 || kb["go_total_kb"] < kb["go_objects_kb"] {
+		t.Fatalf("мусор %d КиБ не виден: %v", garbage>>10, kb)
 	}
 }
 

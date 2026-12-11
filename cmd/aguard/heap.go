@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/metrics"
 	"runtime/pprof"
 	"strings"
 	"sync"
@@ -141,7 +142,8 @@ func (a *app) hwmCheck(now time.Time, last int64, statusPath string) (int64, err
 	if hwm < last+hwmStepKB {
 		return last, nil
 	}
-	attrs := []any{"vm_hwm_kb", hwm, "prev_kb", last}
+	// до снимка кучи: он запускает сборку, и мусор, из которого сложился пик, пропадает
+	attrs := append([]any{"vm_hwm_kb", hwm, "prev_kb", last}, runtimeMemAttrs()...)
 	if path, err := a.writeGoroutineProfile(now); err != nil {
 		attrs = append(attrs, "goroutine_err", err.Error())
 	} else {
@@ -154,6 +156,37 @@ func (a *app) hwmCheck(now time.Time, last int64, statusPath string) (int64, err
 	}
 	a.log.Info("aguard: пик памяти вырос", attrs...)
 	return hwm, nil
+}
+
+// runtimeMem — на что рантайм Go делит свою память: живое на прошлой сборке и цель следующей, объекты кучи (живое и
+// мусор), место в занятых страницах без объектов, свободные страницы (ещё в RSS и уже возвращённые ядру), стеки, всё вместе.
+// Пик RSS был в 3 раза больше живой кучи, и снимок после сборки не говорил, чем занято остальное (тикет rss-growth-1118).
+var runtimeMem = []struct{ attr, metric string }{
+	{"go_live_kb", "/gc/heap/live:bytes"},
+	{"go_goal_kb", "/gc/heap/goal:bytes"},
+	{"go_objects_kb", "/memory/classes/heap/objects:bytes"},
+	{"go_unused_kb", "/memory/classes/heap/unused:bytes"},
+	{"go_free_kb", "/memory/classes/heap/free:bytes"},
+	{"go_released_kb", "/memory/classes/heap/released:bytes"},
+	{"go_stacks_kb", "/memory/classes/heap/stacks:bytes"},
+	{"go_total_kb", "/memory/classes/total:bytes"},
+}
+
+// runtimeMemAttrs — runtimeMem на этот момент парами «имя, КиБ» для журнала; меры, которой в рантайме нет, нет и в
+// строке.
+func runtimeMemAttrs() []any {
+	samples := make([]metrics.Sample, len(runtimeMem))
+	for i, m := range runtimeMem {
+		samples[i].Name = m.metric
+	}
+	metrics.Read(samples)
+	attrs := make([]any, 0, 2*len(samples))
+	for i, s := range samples {
+		if s.Value.Kind() == metrics.KindUint64 {
+			attrs = append(attrs, runtimeMem[i].attr, s.Value.Uint64()>>10)
+		}
+	}
+	return attrs
 }
 
 // writeGoroutineProfile — стеки всех горутин текстом (debug=1: одинаковые стеки сведены, с числом).
