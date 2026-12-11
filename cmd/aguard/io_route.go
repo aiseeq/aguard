@@ -104,21 +104,22 @@ func (o *ioOwnerFinder) routeAttribution(c *iowatch.Case) (ioroute.Case, error) 
 		rc.Class, rc.Generic = "kernel", true
 		return rc, nil
 	}
-	if cul == nil || cul.Main == "" {
+	if cul == nil || !filepath.IsAbs(cul.Main) {
 		rc.Class, rc.Generic = "unknown", true
 		return rc, nil
 	}
+	// Старая сводка может хранить лист от прежней главной. Маршрут работает и со сводками без пересчёта.
+	if cul.MainProc == "" && cul.MainLeafProc != "" {
+		current := *cul
+		current.MainLeafProc = ""
+		cul = &current
+	}
 	rc.Victim = c.PagingVictim()
 	unit := proc.ServiceUnit(cul.Main)
-	if unit == "" && strings.HasSuffix(cul.Main, ".service") {
-		// Пересчёт старой записи оставляет отображаемое имя, если в журнале не было пути cgroup.
-		unit = cul.Main
-	}
 	if isGraftHeavy(cul.Main) {
-		return o.routeGraftHeavy(c)
+		return o.routeGraftHeavy(cul, rc)
 	}
-	_, fullRootPath := sessionCandidate(cul.Main)
-	if fullRootPath || (storedSessionRE.MatchString(cul.Main) && c.Sudo != nil) {
+	if rootSessionRE.MatchString(cul.Main) {
 		rc.Class, rc.Generic = "root", true
 		if c.Sudo != nil {
 			rc.Owner = c.Sudo.Owner
@@ -164,10 +165,7 @@ func (o *ioOwnerFinder) routeAttribution(c *iowatch.Case) (ioroute.Case, error) 
 	return rc, errors.Join(err, toolErr)
 }
 
-func (o *ioOwnerFinder) routeGraftHeavy(c *iowatch.Case) (ioroute.Case, error) {
-	cul := c.Culprits
-	rc := ioRouteBase(c)
-	rc.Victim = c.PagingVictim()
+func (o *ioOwnerFinder) routeGraftHeavy(cul *iowatch.Culprit, rc ioroute.Case) (ioroute.Case, error) {
 	owner, err := o.graftHeavyOwner(cul)
 	if err != nil {
 		return rc, err
@@ -199,10 +197,12 @@ func (o *ioOwnerFinder) graftHeavyOwner(cul *iowatch.Culprit) (string, error) {
 	if err != nil || owner != "" {
 		return owner, err
 	}
-	chain := make([]graftowner.Process, len(cul.ParentChain))
+	chain := make([]graftowner.Process, 0, len(cul.ParentChain))
 	for i := range cul.ParentChain {
 		parent := &cul.ParentChain[i]
-		chain[i] = graftowner.Process{PID: parent.PID, PPID: parent.PPID, Comm: parent.Comm, Cgroup: parent.Cgroup}
+		if filepath.IsAbs(parent.Cgroup) {
+			chain = append(chain, graftowner.Process{PID: parent.PID, PPID: parent.PPID, Comm: parent.Comm, Cgroup: parent.Cgroup})
+		}
 	}
 	parentOwner, _, err := graftowner.ResolveParentOwner(chain, func(unit string) (string, string, error) {
 		name, err := o.workerOwner(unit)

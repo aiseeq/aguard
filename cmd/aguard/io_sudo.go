@@ -168,6 +168,7 @@ func (a *app) sudoInfoWithTimeout(ctx context.Context, c *iowatch.Case, cache *s
 		{caseSessionPath(c.Culprits, false), &c.Sudo}, {caseSessionPath(c.Culprits, true), &c.ForeignSudo},
 	} {
 		if *target.dst != nil {
+			*target.dst = sudoInfoForPath(*target.dst, target.path)
 			continue
 		}
 		number, fullRootPath := sessionCandidate(target.path)
@@ -177,7 +178,7 @@ func (a *app) sudoInfoWithTimeout(ctx context.Context, c *iowatch.Case, cache *s
 		info, cached := cache.find(number, c.BootID, c.Start)
 		if cached {
 			if info != nil {
-				*target.dst = info
+				*target.dst = sudoInfoForPath(info, target.path)
 			}
 			continue
 		}
@@ -196,7 +197,7 @@ func (a *app) sudoInfoWithTimeout(ctx context.Context, c *iowatch.Case, cache *s
 			cache.add(number, c.Start, infoBootID(info, c.BootID), info)
 		}
 		if info != nil {
-			*target.dst = info
+			*target.dst = sudoInfoForPath(info, target.path)
 		}
 	}
 	return errors.Join(lookupErrors...)
@@ -209,13 +210,23 @@ func caseSessionPath(c *iowatch.Culprit, foreign bool) string {
 	if !foreign {
 		return c.Main
 	}
-	if c.Foreign.Name == "" {
-		return ""
+	if !storedSessionRE.MatchString(c.Foreign.Name) {
+		return c.Foreign.Name
 	}
-	if path := c.CgroupPaths[c.Foreign.Name]; path != "" {
+	if path := c.CgroupPath(c.Foreign.Name); path != "" {
 		return path
 	}
 	return c.Foreign.Name
+}
+
+// Исторический журнал может подтвердить команду по сеансу logind. Хозяина показываем при полном пути root scope.
+func sudoInfoForPath(info *iowatch.SudoInfo, path string) *iowatch.SudoInfo {
+	if info == nil || rootSessionRE.MatchString(path) {
+		return info
+	}
+	sanitized := *info
+	sanitized.Owner, sanitized.OwnerLabel = "", "не установлен"
+	return &sanitized
 }
 
 func rootSessionCandidatePath(path string) bool {
@@ -548,6 +559,9 @@ func sudoCommandForPID(logger *slog.Logger, rows []journalRecord, pid, bootID, n
 }
 
 func sudoOwnerFromCgroup(cgroup string) (string, string) {
+	if !filepath.IsAbs(cgroup) {
+		return "", "запуск root"
+	}
 	if strings.Contains(cgroup, "/agents.slice/") {
 		if name, _, ok := proc.SessionScope(cgroup); ok {
 			return name, name

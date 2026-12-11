@@ -240,8 +240,9 @@ func TestDirtyPagesOnlyLeavesDoNotChangeCaseAttribution(t *testing.T) {
 		return s
 	}
 	base, more := SumCulprits([]Step{makeStep(false)}), SumCulprits([]Step{makeStep(true)})
-	if base.cgroupPath("foo") != active.Path || more.cgroupPath("foo") != active.Path || !base.Readable["init.scope"] || !more.Readable["init.scope"] {
-		t.Errorf("page-only leaves changed path/readability: base %q/%v, with %q/%v", base.cgroupPath("foo"), base.Readable["init.scope"], more.cgroupPath("foo"), more.Readable["init.scope"])
+	if base.cgroupPaths["foo"] != active.Path || more.cgroupPaths["foo"] != "" || !base.Readable["init.scope"] || !more.Readable["init.scope"] {
+		t.Errorf("page-only leaves should only make the display name ambiguous: base %q/%v, with %q/%v",
+			base.cgroupPaths["foo"], base.Readable["init.scope"], more.cgroupPaths["foo"], more.Readable["init.scope"])
 	}
 	run := func(extra bool) *Case {
 		r := NewRecorder(Default())
@@ -252,7 +253,9 @@ func TestDirtyPagesOnlyLeavesDoNotChangeCaseAttribution(t *testing.T) {
 		return c
 	}
 	a, b := run(false), run(true)
-	if !a.Waiting || !b.Waiting || a.Culprits.Main != active.Path || b.Culprits.Main != active.Path || a.Culprits.CgroupPaths["foo"] != active.Path || b.Culprits.CgroupPaths["foo"] != active.Path || !reflect.DeepEqual(a.Culprits.CgroupOwn, b.Culprits.CgroupOwn) || b.Culprits.CgroupOwn["init.scope"] != 10<<20 {
+	ambiguous, recorded := b.Culprits.CgroupPaths["foo"]
+	if !a.Waiting || !b.Waiting || a.Culprits.Main != active.Path || b.Culprits.Main != active.Path || !recorded || ambiguous != "" ||
+		!reflect.DeepEqual(a.Culprits.CgroupOwn, b.Culprits.CgroupOwn) || b.Culprits.CgroupOwn["init.scope"] != 10<<20 {
 		t.Fatalf("page-only leaves changed case: base=%+v with=%+v", a.Culprits, b.Culprits)
 	}
 }

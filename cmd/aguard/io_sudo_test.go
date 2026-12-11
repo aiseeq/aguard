@@ -108,7 +108,8 @@ func TestSudoInfoNoTTYCommandOwnerAndCgroupLabels(t *testing.T) {
 
 func TestStoredRootSessionAndBareUserSession(t *testing.T) {
 	rows := []journalRecord{
-		{Message: "aisee : TTY=pts/17 ; PWD=/home/aisee/Downloads ; USER=root ; COMMAND=dnf upgrade --refresh", PID: "492", Timestamp: "1000000", BootID: "boot"},
+		{Message: "aisee : TTY=pts/17 ; PWD=/home/aisee/Downloads ; USER=root ; COMMAND=dnf upgrade --refresh", PID: "492", Timestamp: "1000000", BootID: "boot",
+			CGroup: "/user.slice/user-1000.slice/user@1000.service/agents.slice/agent-dream-master-1.scope"},
 		{Message: "pam_unix(sudo:session): session opened for user root(uid=0) by aisee(uid=1000)", PID: "492", Timestamp: "1100000", Session: "c492", BootID: "boot"},
 	}
 	logind := []journalRecord{
@@ -120,11 +121,11 @@ func TestStoredRootSessionAndBareUserSession(t *testing.T) {
 	if err := a.sudoInfo(t.Context(), &rootCase, newSudoLookupCache(), false); err != nil {
 		t.Fatal(err)
 	}
-	if rootCase.Sudo == nil || rootCase.Sudo.Command != "dnf upgrade --refresh" {
+	if rootCase.Sudo == nil || rootCase.Sudo.Command != "dnf upgrade --refresh" || rootCase.Sudo.Owner != "" || rootCase.Sudo.OwnerLabel != "не установлен" {
 		t.Fatalf("stored root main session was not resolved: %+v", rootCase.Sudo)
 	}
 	route, err := (&ioOwnerFinder{}).routeCase(&rootCase)
-	if err != nil || route.Class != "root" || !route.Generic {
+	if err != nil || route.Class != "unknown" || !route.Generic || route.Owner != "" {
 		t.Fatalf("stored root session route=%+v err=%v", route, err)
 	}
 	userCase := iowatch.Case{Start: time.UnixMicro(1500000), BootID: "boot", Culprits: &iowatch.Culprit{Main: "session-c53.scope"}}

@@ -50,9 +50,9 @@ func ioCaseLine(c *iowatch.Case) string {
 		line += ", " + attribution
 	}
 	line += cloneWriterAttribution(c.Culprits)
-	line += sudoAttribution(c.Sudo, "главная")
+	line += sudoAttribution(c.Sudo, c.Culprits, false, "главная")
 	if c.Sudo == nil || c.ForeignSudo == nil || c.Sudo.Session == "" || c.Sudo.Session != c.ForeignSudo.Session {
-		line += sudoAttribution(c.ForeignSudo, "чужая")
+		line += sudoAttribution(c.ForeignSudo, c.Culprits, true, "чужая")
 	}
 	if c.Culprits != nil && len(c.Culprits.CappedIdle) > 0 {
 		who := make([]string, 0, len(c.Culprits.CappedIdle))
@@ -146,10 +146,11 @@ func ioCaseAttribution(c *iowatch.Case) string {
 	return main
 }
 
-func sudoAttribution(info *iowatch.SudoInfo, where string) string {
+func sudoAttribution(info *iowatch.SudoInfo, cul *iowatch.Culprit, foreign bool, where string) string {
 	if info == nil {
 		return ""
 	}
+	info = sudoInfoForPath(info, caseSessionPath(cul, foreign))
 	return fmt.Sprintf(", sudo (%s) %s (TTY %s, PWD %s, пользователь %s, хозяин %s)", where, info.Command, info.TTY, info.PWD, info.User, sudoOwnerLabel(info))
 }
 
@@ -166,11 +167,13 @@ func sudoOwnerLabel(info *iowatch.SudoInfo) string {
 // writeIOCase — машина за случай и до names виновников на меру.
 func writeIOCase(w io.Writer, c *iowatch.Case, names int) {
 	for _, entry := range []struct {
-		where string
-		info  *iowatch.SudoInfo
-	}{{"главная", c.Sudo}, {"чужая", c.ForeignSudo}} {
+		where   string
+		foreign bool
+		info    *iowatch.SudoInfo
+	}{{"главная", false, c.Sudo}, {"чужая", true, c.ForeignSudo}} {
 		if entry.info != nil {
-			fmt.Fprintf(w, "sudo %s: %s; TTY %s; PWD %s; пользователь %s; хозяин %s\n", entry.where, entry.info.Command, entry.info.TTY, entry.info.PWD, entry.info.User, sudoOwnerLabel(entry.info))
+			info := sudoInfoForPath(entry.info, caseSessionPath(c.Culprits, entry.foreign))
+			fmt.Fprintf(w, "sudo %s: %s; TTY %s; PWD %s; пользователь %s; хозяин %s\n", entry.where, info.Command, info.TTY, info.PWD, info.User, sudoOwnerLabel(info))
 		}
 	}
 	fmt.Fprintf(w, "машина: своп in/out %d/%d стр, majflt %d, диск R/W %.0f/%.0f МБ, занят %d мс, ожидание R/W %d/%d мс, очередь до %d, flush %d, dirty %.0f МБ, writeback %.0f МБ\n",
