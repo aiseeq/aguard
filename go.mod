@@ -6,7 +6,7 @@ require golang.org/x/sys v0.51.0
 
 require github.com/BurntSushi/toml v1.6.0
 
-require github.com/aiseeq/akit v1.104.0
+require github.com/aiseeq/akit v1.105.0
 
 require (
 	github.com/creack/pty v1.1.24
