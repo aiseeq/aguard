@@ -176,7 +176,7 @@ func (l *launcher) resumeArgs(keep []string, out outcome, paused bool) []string 
 		args = with
 	}
 	if paused { // сессия остановила работу по просьбе cl: без реплики стояла бы
-		args = append(args, pauseResume)
+		args = append(args, restart.PauseResume)
 	}
 	return args
 }

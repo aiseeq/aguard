@@ -42,24 +42,22 @@ func coverageJSON(t *testing.T, raw []byte) (iowatch.Coverage, []string) {
 	return *sum.Coverage, names
 }
 
-// В отчёте о фризах пользователя названы все пробелы замера: в любом из них фриз не пойман.
-func TestUserFreezeReportNamesEveryGap(t *testing.T) {
+// В отчёте названы все пробелы замера, есть фризы пользователя или нет: в любом из них фриз не пойман.
+func TestIOReportNamesEveryGap(t *testing.T) {
 	base := time.Date(2026, 12, 9, 10, 0, 0, 0, time.Local)
 	cover := iowatch.Coverage{Source: iowatch.CoverFile, WindowMS: 1000}
-	for i := range ioCoverGaps + 2 {
+	for i := range 9 {
 		at := base.Add(time.Duration(i) * time.Hour)
 		cover.Gaps = append(cover.Gaps, iowatch.Gap{From: at, To: at.Add(8 * time.Second), Why: iowatch.GapNotRunning})
 	}
-	var user, machine strings.Builder
-	writeIOReport(&user, &iowatch.Summary{UserFreezeTotal: 1, Coverage: &cover})
-	writeIOReport(&machine, &iowatch.Summary{Total: 1, Coverage: &cover})
-	for _, g := range cover.Gaps {
-		if !strings.Contains(user.String(), g.From.Format("15:04:05")+"–"+g.To.Format("02.01 15:04:05")) {
-			t.Fatalf("пробел %s не назван:\n%s", g.From.Format("15:04:05"), user.String())
+	for name, sum := range map[string]*iowatch.Summary{"фриз пользователя": {UserFreezeTotal: 1, Coverage: &cover}, "без фризов": {Coverage: &cover}} {
+		var out strings.Builder
+		writeIOReport(&out, sum)
+		for _, g := range cover.Gaps {
+			if !strings.Contains(out.String(), g.From.Format("15:04:05")+"–"+g.To.Format("02.01 15:04:05")) {
+				t.Fatalf("%s: пробел %s не назван:\n%s", name, g.From.Format("15:04:05"), out.String())
+			}
 		}
-	}
-	if strings.Contains(user.String(), "и ещё") || !strings.Contains(machine.String(), "и ещё 2") {
-		t.Fatalf("пользователь:\n%s\nмашина:\n%s", user.String(), machine.String())
 	}
 }
 

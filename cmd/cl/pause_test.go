@@ -237,7 +237,7 @@ exec sleep 25`)
 				t.Fatalf("код %d", code)
 			}
 			got := readLines(t, filepath.Join(d, "run2"))
-			if i := slices.Index(got, "--resume"); i < 0 || got[i+1] != "s1" || (got[len(got)-1] == pauseResume) != waiting {
+			if i := slices.Index(got, "--resume"); i < 0 || got[i+1] != "s1" || (got[len(got)-1] == restart.PauseResume) != waiting {
 				t.Errorf("подъём %q", got)
 			}
 		})

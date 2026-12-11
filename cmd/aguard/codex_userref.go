@@ -280,8 +280,8 @@ func userEventFromSource(ref string, source transcript.Source, events []transcri
 	if err != nil || !userRole(ev.Role) {
 		return ev, err
 	}
-	if restart.IsRoleLine(userWords(ev)) {
-		return userEvent{}, fmt.Errorf("ссылка %s: строка роли от cl, а не слово пользователя", ref)
+	if restart.IsCLLine(userWords(ev)) {
+		return userEvent{}, fmt.Errorf("ссылка %s: реплика от cl, а не слово пользователя", ref)
 	}
 	why := ""
 	if source.ParentID != "" {

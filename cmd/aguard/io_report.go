@@ -581,7 +581,7 @@ func writeIOReport(w io.Writer, s *iowatch.Summary) {
 	if s.UserFreezeTotal > 0 {
 		fmt.Fprintf(w, "фризы пользователя: %d (ввод неизвестен: %d)\n", s.UserFreezeTotal, s.UserFreezeUnknown)
 		if s.Coverage != nil { // в пробелах замера фриз пользователя не пойман
-			writeIOCoverage(w, s.Coverage, len(s.Coverage.Gaps))
+			writeIOCoverage(w, s.Coverage)
 		}
 		for i := range s.UserFreezeCases {
 			writeUserFreezeCase(w, &s.UserFreezeCases[i])
@@ -593,7 +593,7 @@ func writeIOReport(w io.Writer, s *iowatch.Summary) {
 	fmt.Fprintf(w, "Случаи фриза %s — %s: %d, простой всего %s\n", s.Since.Format("02.01 15:04"), s.Until.Format("02.01 15:04"),
 		s.Total, ioSeconds(s.IdleMS))
 	if s.Coverage != nil && s.UserFreezeTotal == 0 {
-		writeIOCoverage(w, s.Coverage, ioCoverGaps)
+		writeIOCoverage(w, s.Coverage)
 	}
 	var stallPercent float64
 	if s.Total > 0 {
@@ -771,11 +771,9 @@ var ioCoverWhy = map[string]string{
 // ioCoverSource — источник учёта человеку.
 var ioCoverSource = map[string]string{iowatch.CoverService: "служба", iowatch.CoverFile: "файл"}
 
-// ioCoverGaps — сколько пробелов в строке покрытия, когда фризов пользователя нет.
-const ioCoverGaps = 5
-
-// writeIOCoverage — строка покрытия: сколько окна замер шёл и первые shown пробелов с причиной.
-func writeIOCoverage(w io.Writer, c *iowatch.Coverage, shown int) {
+// writeIOCoverage — строка покрытия: сколько окна замер шёл и каждый пробел с причиной: в нём мог быть и непойманный
+// фриз пользователя.
+func writeIOCoverage(w io.Writer, c *iowatch.Coverage) {
 	pct := int64(0)
 	if c.WindowMS > 0 {
 		pct = c.CoveredMS * 100 / c.WindowMS
@@ -785,12 +783,9 @@ func writeIOCoverage(w io.Writer, c *iowatch.Coverage, shown int) {
 		line += ", режим " + strings.Join(c.Modes, ", ")
 	}
 	if len(c.Gaps) > 0 {
-		parts := make([]string, 0, shown+1)
-		for _, g := range c.Gaps[:min(shown, len(c.Gaps))] {
+		parts := make([]string, 0, len(c.Gaps))
+		for _, g := range c.Gaps {
 			parts = append(parts, fmt.Sprintf("%s–%s %s", g.From.Format("02.01 15:04:05"), g.To.Format("02.01 15:04:05"), ioCoverWhy[g.Why]))
-		}
-		if extra := len(c.Gaps) - shown; extra > 0 {
-			parts = append(parts, fmt.Sprintf("и ещё %d", extra))
 		}
 		line += "; пробелы: " + strings.Join(parts, "; ")
 	}
