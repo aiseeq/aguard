@@ -201,7 +201,7 @@ func Candidates(entries []Entry, scope, text, session string, limit int) []Entry
 // scored — индекс записи и число её общих слов с текстом.
 type scored struct{ i, n int }
 
-// scoreCandidates — записи области, ещё не отменённые: с двумя и больше общими словами (по убыванию счёта, затем
+// scoreCandidates — записи области и той же сессии (админ решает о разных проектах), ещё не отменённые: с двумя и больше общими словами (по убыванию счёта, затем
 // времени) и индексы записей той же сессии (от поздних к ранним).
 func scoreCandidates(entries []Entry, scope, text, session string) (matched []scored, sameSession []int) {
 	words := map[string]bool{}
@@ -218,13 +218,14 @@ func scoreCandidates(entries []Entry, scope, text, session string) (matched []sc
 	}
 	for i := range entries {
 		e := &entries[i]
-		if gone[e.Ref] || (e.Scope != scope && e.Scope != "global" && scope != "global") {
+		same := session != "" && e.Session == session
+		if gone[e.Ref] || (e.Scope != scope && e.Scope != "global" && scope != "global" && !same) {
 			continue
 		}
 		if n := commonWords(words, e.Words+" "+e.Quote); n >= 2 {
 			matched = append(matched, scored{i: i, n: n})
 		}
-		if session != "" && e.Session == session {
+		if same {
 			sameSession = append(sameSession, i)
 		}
 	}

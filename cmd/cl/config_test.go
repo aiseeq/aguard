@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -72,6 +73,11 @@ func TestRoleLine(t *testing.T) {
 	}
 	if got := c.systemPrompt("sc2go-master"); got != "" {
 		t.Errorf("роль без промпта: %q", got)
+	}
+	c.Roles = append(c.Roles, role{Names: []string{"bare"}, Text: "Роль.", OnStart: startAlways})
+	why := restart.RoleWhy(false, "2.1.311", time.Time{})
+	if got := c.roleLine("bare", why, "", eventStart); got != "Роль. ("+why+")" || !restart.IsCLLine(got) {
+		t.Errorf("роль без {why} не отличить от слов пользователя: %q", got)
 	}
 	if got := c.roleLine("lead-2", "старт", "", eventStart); got != "" {
 		t.Errorf("второй сессии в ~ роли лида нет: %q", got)
@@ -346,6 +352,7 @@ func TestRoleSettings(t *testing.T) {
 
 // Файл возобновления разовый: отдаётся не больше одного раза, а не убрался — не отдаётся, причина в журнале.
 func TestRoleLineHandsResumeOnce(t *testing.T) {
+	startWhy := regexp.MustCompile(` \(старт cl[^)]*\)`)
 	for _, tc := range []struct {
 		name  string
 		spoil func(t *testing.T, day string)
@@ -364,11 +371,11 @@ func TestRoleLineHandsResumeOnce(t *testing.T) {
 			tc.spoil(t, day)
 			log := filepath.Join(w.dir, "restart.log")
 			write(t, filepath.Join(w.dir, "config.json"), `{"restart":{"journal":"`+log+`","resume_dir":"`+filepath.Dir(day)+`"},`+
-				`"roles":[{"names":["x-*"],"text":"Роль.","on_start":"always"}],"resume_text":"Файл: {path}."}`)
+				`"roles":[{"names":["x-*"],"text":"Роль ({why}).","on_start":"always"}],"resume_text":"Файл: {path}."}`)
 			l := launcher{claude: w.claude, home: w.dir, configFile: filepath.Join(w.dir, "config.json"), name: "x-master"}
 			for i, want := range tc.want {
 				line, err := l.roleLine("x-master", eventStart, outcome{})
-				if got := strings.ReplaceAll(line, day+"/", ""); got != want {
+				if got := startWhy.ReplaceAllString(strings.ReplaceAll(line, day+"/", ""), ""); got != want {
 					t.Errorf("запуск %d: %q, want %q", i+1, got, want)
 				}
 				if failed := tc.want[0] == "Роль."; failed != (err != nil) {

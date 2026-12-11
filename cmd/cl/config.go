@@ -352,7 +352,11 @@ func (c config) roleLine(name, why, resume, event string) string {
 	case event == eventStart && r.OnStart != startAlways && (r.OnStart != startResume || resume == ""):
 		return ""
 	}
-	parts := []string{strings.ReplaceAll(r.Text, "{why}", why)}
+	text := r.Text
+	if !strings.Contains(text, "{why}") { // по why реплику cl отличают от слов пользователя (restart.IsCLLine)
+		text += " ({why})"
+	}
+	parts := []string{strings.ReplaceAll(text, "{why}", why)}
 	if resume != "" && c.ResumeText != "" {
 		parts = append(parts, strings.ReplaceAll(c.ResumeText, "{path}", resume))
 	}

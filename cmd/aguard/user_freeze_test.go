@@ -1077,6 +1077,78 @@ func TestKwinCursorWaitsForCases(t *testing.T) {
 	}
 }
 
+// Авария до первой записи случаев, журнал подставной: запуск читает с c1 фриз c2, и загрузка снова читает с c1, а не с
+// конца; фриз принят ровно один раз, запись случаев продвигает курсор.
+func TestKwinJournalRereadAfterCrash(t *testing.T) {
+	dir, bin := t.TempDir(), t.TempDir()
+	trace := filepath.Join(bin, "args")
+	base := time.Now().Truncate(time.Second)
+	row := fmt.Sprintf(`{"__CURSOR":"c2","__REALTIME_TIMESTAMP":"%d","_SYSTEMD_USER_UNIT":"plasma-kwin_wayland.service","SYSLOG_IDENTIFIER":"kwin_wayland","MESSAGE":"%s"}`,
+		base.UnixMicro(), "The main thread was hanging temporarily!")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TRACE\"\ncase \"$*\" in *--after-cursor=c1*) cat <<'ROW'\n" + row + "\nROW\n;; esac\nexec sleep 60\n"
+	if err := os.WriteFile(filepath.Join(bin, "journalctl"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	t.Setenv("TRACE", trace)
+	cursorPath := filepath.Join(dir, kwinCursorFile)
+	if err := saveUserFreezeCursor(cursorPath, "c1"); err != nil {
+		t.Fatal(err)
+	}
+	start := func() *ioService { // запуск демона: случаи с диска, журнал — с сохранённого места
+		cases, err := iowatch.LoadCases(filepath.Join(dir, "cases.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		inputs := newInputObserver()
+		inputs.devices["test"], inputs.last = -1, base
+		s := &ioService{
+			ctx: t.Context(), extra: make(chan func(), 4), cases: cases, cfg: iowatch.Default(), bootID: "boot",
+			path: filepath.Join(dir, "cases.jsonl"), coverPath: filepath.Join(dir, "coverage.json"),
+			profilesPath: filepath.Join(dir, "profiles.jsonl"), seriesPath: filepath.Join(dir, "series.jsonl"),
+			series: iowatch.NewSeries(time.Minute), cover: iowatch.NewCoverer(iowatch.CoverRecord{}, time.Now()),
+			a: &app{log: slog.New(slog.DiscardHandler)},
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		read, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			followKwinJournal(ctx, cursorPath, "", func(cursor string, hang *iowatch.UserFreezeSource) bool {
+				save := s.kwinLine(cursor, hang, inputs)
+				close(read)
+				return save
+			}, func(error) {})
+		}()
+		select {
+		case <-read:
+		case <-time.After(10 * time.Second):
+			t.Fatal("фриз из журнала не прочитан")
+		}
+		cancel()
+		<-done
+		return s
+	}
+	for range 2 { // второй запуск — после аварии: записи случаев не было
+		s := start()
+		if got, err := readUserFreezeCursor(cursorPath); err != nil || got != "c1" || len(s.cases) != 1 || len(s.cases[0].UserFreeze.Sources) != 1 {
+			t.Fatalf("курсор %q (%v), случаев %d", got, err, len(s.cases))
+		}
+	}
+	s := start()
+	s.save()
+	select {
+	case saved := <-s.extra:
+		saved()
+	case <-time.After(10 * time.Second):
+		t.Fatal("копия случаев не записала курсор")
+	}
+	got, err := readUserFreezeCursor(cursorPath)
+	cases, loadErr := iowatch.LoadCases(s.path)
+	if err != nil || loadErr != nil || got != "c2" || len(cases) != 1 || len(cases[0].UserFreeze.Sources) != 1 {
+		t.Fatalf("после записи: курсор %q (%v), случаи %+v (%v)", got, err, cases, loadErr)
+	}
+}
+
 // Фриз до начала наблюдения за вводом (перезапуск) принимается с неизвестным вводом, а не отбрасывается.
 func TestKwinHangBeforeObserverStartIsKept(t *testing.T) {
 	base := time.Now().Truncate(time.Second)

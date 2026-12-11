@@ -349,6 +349,19 @@ func TestCandidatesSameSessionReservedAmongManyWordMatches(t *testing.T) {
 	}
 }
 
+// TestCandidatesSameSessionOtherScope — решение админа о проекте остаётся кандидатом для его следующей реплики из своей
+// папки; чужое решение о том же проекте — нет.
+func TestCandidatesSameSessionOtherScope(t *testing.T) {
+	entries := []Entry{
+		{Session: "current", Scope: "~/work/one", Words: "запуск задач", Quote: "Разрешаю", Ref: "current:332#2"},
+		{Session: "other", Scope: "~/work/one", Words: "только первому утра завтра", Quote: "первому", Ref: "other:1"},
+	}
+	got := Candidates(entries, "~/work", "Естественно только первому и до 7 утра завтра", "current", 8)
+	if len(got) != 1 || got[0].Ref != "current:332#2" {
+		t.Errorf("кандидаты %+v, нужен только current:332#2", got)
+	}
+}
+
 // TestCandidatesSameSessionWordMatchDoesNotUseReserve — запись той же сессии, вошедшая в отбор по словам, места под
 // поздние записи сессии не тратит: его получает следующая поздняя запись сессии.
 func TestCandidatesSameSessionWordMatchDoesNotUseReserve(t *testing.T) {
