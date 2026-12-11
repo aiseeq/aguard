@@ -1035,6 +1035,27 @@ func TestPruneRemovesExpiredSliceAndJournalFiles(t *testing.T) {
 	}
 }
 
+// Журнал, записанный после удаления своего среза, уходит по сроку, свежий остаётся.
+func TestPruneRemovesOldJournalWithoutSlice(t *testing.T) {
+	_, dir, _, _ := fixture(t)
+	w := New("/proc", dir, Default(), nil)
+	now := time.Now()
+	w.now = func() time.Time { return now }
+	for name, age := range map[string]time.Duration{"old": w.Config.Keep.D() + time.Minute, "fresh": w.Config.Keep.D() - time.Minute} {
+		path := filepath.Join(dir, "journal-"+name+".json")
+		write(t, path, `[]`)
+		if err := os.Chtimes(path, now.Add(-age), now.Add(-age)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.prune(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := filepath.Glob(filepath.Join(dir, "journal-*")); err != nil || len(got) != 1 || filepath.Base(got[0]) != "journal-fresh.json" {
+		t.Fatalf("остались %v, %v", got, err)
+	}
+}
+
 func TestPruneChecksMaxBytesAtMostOncePerMinute(t *testing.T) {
 	_, dir, _, at := fixture(t)
 	w := New("/proc", dir, Default(), nil)

@@ -2390,8 +2390,16 @@ func (w *Watcher) scanStoredFiles() (int64, map[string]int64, error) {
 			return 0, nil, fmt.Errorf("получить размер %s: %w", ent.Name(), err)
 		}
 		if info.Mode().IsRegular() {
+			path := filepath.Join(w.Dir, ent.Name())
+			// Журнал пишут после конца среза: старше Keep — среза уже нет, и ротация по срезам журнал не найдёт.
+			if strings.HasPrefix(ent.Name(), "journal-") && info.ModTime().Before(w.now().Add(-w.Config.Keep.D())) {
+				if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return 0, nil, fmt.Errorf("удалить журнал без среза: %w", err)
+				}
+				continue
+			}
 			size += info.Size()
-			all[filepath.Join(w.Dir, ent.Name())] = info.Size()
+			all[path] = info.Size()
 		}
 	}
 	entries, err = os.ReadDir(filepath.Join(w.Dir, "slices"))
