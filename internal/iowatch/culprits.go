@@ -122,7 +122,7 @@ func (c *Culprits) writerPath(name string, writes map[string]int64) string {
 			}
 		}
 	}
-	for path := range rivals {
+	for _, path := range slices.Sorted(maps.Keys(rivals)) { // победитель один: вдвое больше любой тёзки
 		best := writes[path] > 0
 		for rival, v := range rivals {
 			best = best && (rival == path || writes[path] >= 2*v)

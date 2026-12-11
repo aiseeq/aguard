@@ -338,7 +338,12 @@ func TestIOJobFilesStaySmall(t *testing.T) {
 	s.act([]ioroute.Action{{Kind: ioroute.Letter, To: s.cfg.Lead, Why: ioroute.WhyAfter, Cases: cases},
 		{Kind: ioroute.Ticket, Owner: "dream-master", Class: "go", Cases: cases}})
 	s.letters.Wait()
-	job := <-s.tickets.queue
+	var job ioTicketJob
+	select {
+	case job = <-s.tickets.queue:
+	case <-time.After(3 * time.Second):
+		t.Fatal("тикет не пришёл в очередь")
+	}
 	s.tickets.save(&job)
 	if text := ioTicketText(job, "", ""); !strings.Contains(text, "случай 199 ") || strings.Contains(text, "случай 189 ") || !strings.Contains(text, "и ещё 190 раньше") || !strings.Contains(ioTicketNote(job), "ещё 200:") {
 		t.Errorf("текст тикета: %s", text)

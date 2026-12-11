@@ -651,8 +651,9 @@ type ioTicketRetry struct {
 
 func (t *ioTicketer) run(ctx context.Context) {
 	var retries []ioTicketRetry
-	for _, job := range t.saved() {
-		retries = append(retries, ioTicketRetry{job: job})
+	saved := t.saved()
+	for i := range saved {
+		retries = append(retries, ioTicketRetry{job: saved[i]})
 	}
 	retries = t.trim(retries) // до прохода: он долог при сбое tk, и обрыв на нём не должен копить файлы
 	ready := make(chan ioTicketJob, cap(t.queue))
@@ -783,9 +784,9 @@ func (t *ioTicketer) saved() []ioTicketJob {
 		return nil
 	})
 	out := make([]ioTicketJob, 0, len(saved))
-	for _, entry := range saved {
-		f := entry.job
-		out = append(out, ioTicketJob{owner: f.Owner, class: f.Class, why: f.Why, cases: f.Cases, more: f.More, tk: f.Tk, lead: f.Lead, sendAuth: f.SendAuth, file: entry.path})
+	for i := range saved {
+		f := &saved[i].job
+		out = append(out, ioTicketJob{owner: f.Owner, class: f.Class, why: f.Why, cases: f.Cases, more: f.More, tk: f.Tk, lead: f.Lead, sendAuth: f.SendAuth, file: saved[i].path})
 	}
 	return out
 }

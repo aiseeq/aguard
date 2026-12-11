@@ -308,11 +308,7 @@ func userEventFromSource(ref string, source transcript.Source, events []transcri
 		return bytes.Contains(raw, []byte(`"session_meta"`))
 	}, func(transcript.Event) {})
 	// Старый файл Claude Code с диска убран, строка осталась в базе: вид сессии — по базе.
-	gone := false
-	for i := range files {
-		gone = gone || files[i].Path == source.Path && files[i].Kind == "claude"
-	}
-	if err != nil && !(gone && errors.Is(err, fs.ErrNotExist)) {
+	if err != nil && !(claudeFileInDB(files, source.Path) && errors.Is(err, fs.ErrNotExist)) {
 		return userEvent{}, fmt.Errorf("%w: ссылка %s: чья сессия: %w", errTLUnavailable, ref, err)
 	}
 	if meta.Originator != "" && meta.Originator != codexTUI {
@@ -322,6 +318,16 @@ func userEventFromSource(ref string, source transcript.Source, events []transcri
 		return userEvent{}, fmt.Errorf("ссылка %s: сессия не пользователя (%s)", ref, why)
 	}
 	return ev, nil
+}
+
+// claudeFileInDB — путь известен базе как транскрипт Claude Code.
+func claudeFileInDB(files []transcriptdb.File, path string) bool {
+	for i := range files {
+		if files[i].Path == path && files[i].Kind == "claude" {
+			return true
+		}
+	}
+	return false
 }
 
 // userEventFromEvents предпочитает реплику пользователя среди событий строки; пустой список означает отказ поиска.
