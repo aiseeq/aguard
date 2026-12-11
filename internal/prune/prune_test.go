@@ -1878,6 +1878,203 @@ func TestScratchpadGoesOnlyWithKnownDeadOwner(t *testing.T) {
 	}
 }
 
+func TestFreshScratchpadMentionExpiresAtTwiceAge(t *testing.T) {
+	c, now := world(t)
+	const before, exact = "123456789012", "210987654321"
+	age := c.Age.D()
+	future := now.Add(20 * 24 * time.Hour)
+	for name, delta := range map[string]time.Duration{before: 2*age - time.Second, exact: 2 * age} {
+		path := filepath.Join(c.Root, "s", name)
+		makeProbe(t, path, future.Add(-delta))
+		if err := os.Chtimes(path, future.Add(-delta), future.Add(-delta)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ownScratchpads(t, c, deadSession, now.Add(-2*age), before, exact)
+	mentionSession := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	writeTranscript(t, c, mentionSession, "inspection mentions s/"+before+" and s/"+exact+"\n", future.Add(-time.Hour))
+	c.Mode, c.OutsideMode, c.Window = ModeAct, ModeAct, windowAround(future)
+	r := Run(context.Background(), c, dryRunHooks(c, emptyProcRoot(t), future))
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	if !exists(t, filepath.Join(c.Root, "s", before)) || exists(t, filepath.Join(c.Root, "s", exact)) {
+		t.Fatalf("fresh mention boundary: before=%v exact=%v items=%+v", exists(t, filepath.Join(c.Root, "s", before)), exists(t, filepath.Join(c.Root, "s", exact)), r.Items)
+	}
+}
+
+func TestOutsideFileChangedBetweenWalkAndRemovalStays(t *testing.T) {
+	c, now := world(t)
+	c.Mode, c.OutsideMode = ModeAct, ModeAct
+	path := makeOutside(t, c, "changed-during-prune", now.Add(-10*24*time.Hour))
+	file := filepath.Join(path, "payload")
+	if err := os.WriteFile(file, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	future := now.Add(20 * 24 * time.Hour)
+	old := future.Add(-10 * 24 * time.Hour)
+	if err := os.Chtimes(file, old, old); err != nil {
+		t.Fatal(err)
+	}
+	initial, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialChanged := statChangeTime(initial)
+	if initial.ModTime().After(initialChanged) {
+		initialChanged = initial.ModTime()
+	}
+	if future.Sub(initialChanged) <= c.Age.D() {
+		t.Fatalf("fixture is not old: age=%v", future.Sub(initialChanged))
+	}
+	changed := future.Add(time.Hour)
+	if err := os.Chtimes(file, changed, changed); err != nil {
+		t.Fatal(err)
+	}
+	h := baseHooks(t, future)
+	p := newScanPass(context.Background(), c, h, future)
+	p.yield = p.guardedYield
+	p.index = newTranscriptIndex()
+	slot := outsideSlot{parent: filepath.Dir(path), name: filepath.Base(path), id: "changed-during-prune", mode: ModeAct}
+	protected := ""
+	item := Candidate{Path: path, ID: slot.id}
+	err = p.beforeRemoveOutside(&item, slot, &protected)
+	if !errors.Is(err, ErrCandidateProtected) || protected != "свежее порога" || !exists(t, path) {
+		t.Fatalf("fresh child was not caught by removal recheck: err=%v protected=%q exists=%v item=%+v", err, protected, exists(t, path), item)
+	}
+}
+
+func TestOutsideReadOnlyTreeIsRemovedUnreadableStays(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	for _, tc := range []struct {
+		name    string
+		inner   os.FileMode
+		removed bool
+	}{{"read-only", 0o555, true}, {"unreadable", 0, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, now := world(t)
+			root := filepath.Join(filepath.Dir(c.Root), "tree-"+tc.name)
+			outer := filepath.Join(root, "outer")
+			inner := filepath.Join(outer, "inner")
+			if err := os.MkdirAll(inner, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for _, file := range []string{filepath.Join(outer, "a"), filepath.Join(inner, "b")} {
+				if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, dir := range []struct {
+				path string
+				mode os.FileMode
+			}{{inner, tc.inner}, {outer, 0o555}} {
+				if err := os.Chmod(dir.path, dir.mode); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if exists(t, root) {
+						_ = os.Chmod(outer, 0o700)
+						_ = os.Chmod(inner, 0o700)
+					}
+				})
+			}
+			future := now.Add(20 * 24 * time.Hour)
+			c.Mode, c.OutsideMode, c.Window = ModeAct, ModeAct, windowAround(future)
+			r := Run(context.Background(), c, baseHooks(t, future))
+			if r.Err != nil {
+				t.Fatal(r.Err)
+			}
+			if exists(t, root) == tc.removed {
+				t.Fatalf("exists=%v, want removed=%v: %+v", exists(t, root), tc.removed, r.Outside)
+			}
+			if tc.removed {
+				return
+			}
+			info, err := os.Stat(outer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !exists(t, filepath.Join(outer, "a")) || info.Mode().Perm() != 0o555 {
+				t.Fatalf("tree with an unreadable directory was touched: mode=%#o", info.Mode().Perm())
+			}
+		})
+	}
+}
+
+func TestOldScratchpadProtections(t *testing.T) {
+	const n, liveSession = "314159265358", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	tests := []struct {
+		name                                                     string
+		liveMention, unreadable, ownerLive, unknownOwner, ticket bool
+		reason                                                   string
+	}{
+		{name: "control removable"},
+		{name: "live foreign session mentions path", liveMention: true, reason: "упоминание в транскрипте живой сессии"},
+		{name: "live transcript unreadable", unreadable: true, reason: "сомнение: прямая проверка транскриптов живых сессий"},
+		{name: "owner live", ownerLive: true, reason: "scratchpad живой сессии"},
+		{name: "unknown owner", unknownOwner: true, reason: ReasonScratchpadNoOwner},
+		{name: "open ticket link", ticket: true, reason: "ссылка из открытого тикета"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c, now := world(t)
+			future := now.Add(20 * 24 * time.Hour)
+			path := filepath.Join(c.Root, "s", n)
+			makeProbe(t, path, future.Add(-2*c.Age.D()-time.Hour))
+			if !tc.unknownOwner {
+				ownScratchpads(t, c, deadSession, now.Add(-20*24*time.Hour), n)
+			}
+			livePath := filepath.Join(c.Projects, "-project", liveSession+".jsonl")
+			body := "unrelated transcript\n"
+			if tc.liveMention {
+				body = "inspection mentions s/" + n + "\n" // only a mention: the session does not own the directory
+			}
+			writeTranscript(t, c, liveSession, body, now)
+			if tc.unreadable {
+				t.Cleanup(func() { openLiveTranscript = os.Open })
+				openLiveTranscript = func(name string) (*os.File, error) {
+					if name == livePath {
+						return nil, fs.ErrPermission
+					}
+					return os.Open(name)
+				}
+			}
+			c.Mode, c.OutsideMode, c.Window = ModeAct, ModeAct, windowAround(future)
+			h := baseHooks(t, future)
+			h.Live = func(context.Context) (map[string]bool, error) {
+				live := map[string]bool{liveSession: true}
+				if tc.ownerLive {
+					live[deadSession] = true
+				}
+				return live, nil
+			}
+			if tc.ticket {
+				h.Tickets = func(context.Context) (map[string]bool, error) {
+					return map[string]bool{"outside:claude-1000/s/" + n: true}, nil
+				}
+			}
+			r := Run(context.Background(), c, h)
+			if r.Err != nil {
+				t.Fatal(r.Err)
+			}
+			if exists(t, path) != (tc.reason != "") {
+				t.Fatalf("path existence=%v, want reason %q: %+v", exists(t, path), tc.reason, r.Items)
+			}
+			reason := "no item"
+			for _, item := range r.Items {
+				if item.Path == path {
+					reason = item.Reason
+				}
+			}
+			if tc.reason != "" && !strings.HasPrefix(reason, tc.reason) {
+				t.Fatalf("reason %q, want %q", reason, tc.reason)
+			}
+		})
+	}
+}
+
 // TestFreshScratchpadWithoutOwnerIsCounted: the ownerless count covers entries kept for any reason, fresh ones too.
 func TestFreshScratchpadWithoutOwnerIsCounted(t *testing.T) {
 	c, now := world(t)

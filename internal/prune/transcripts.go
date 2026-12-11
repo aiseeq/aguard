@@ -24,6 +24,8 @@ import (
 	"github.com/aiseeq/aguard/internal/record"
 )
 
+var openLiveTranscript = os.Open
+
 // transcriptIndexVersion changes with the reading of transcript text or the index format: another version is dropped.
 const transcriptIndexVersion = 3
 
@@ -415,7 +417,7 @@ func scanTranscriptStream(ctx context.Context, path string, in io.Reader, yield 
 // transcriptNamesScratchpad reads a whole transcript and reports whether it names the scratchpad s/<name> by the
 // rule of eachScratchpadMention; the reading stops at the first such mention.
 func transcriptNamesScratchpad(ctx context.Context, path string, name []byte, yield func(context.Context) error) (found bool, retErr error) {
-	in, err := os.Open(path)
+	in, err := openLiveTranscript(path)
 	if err != nil {
 		return false, fmt.Errorf("open transcript %s: %w", path, err)
 	}

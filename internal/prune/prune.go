@@ -629,7 +629,7 @@ func (p *scanPass) outsideReason(item Candidate, busy bool) string {
 	if item.Age < p.cfg.Age.D() {
 		return "свежее порога"
 	}
-	if reason := p.outsideProtection(item.ID); reason != "" {
+	if reason := p.outsideProtection(item.ID, item.Age); reason != "" {
 		return reason
 	}
 	if p.procErr != nil {
@@ -642,9 +642,10 @@ func (p *scanPass) outsideReason(item Candidate, busy bool) string {
 }
 
 // outsideProtection keeps an entry named by an open ticket. A subagent scratchpad claude-1000/s/<N> also stays
-// while a transcript changed within the age window names it, and goes only when some main or subagent transcript
+// while a transcript changed within the age window names it and the entry itself is younger than 2 × age: sessions that
+// check the cleanup list old entries and would keep them forever. It goes only when some main or subagent transcript
 // names it as its scratchpadDirectory and none of those sessions is live: with no such transcript its owner is unknown.
-func (p *scanPass) outsideProtection(id string) string {
+func (p *scanPass) outsideProtection(id string, age time.Duration) string {
 	id = strings.ToLower(id)
 	if outsideTicketLinked(id, p.links) {
 		return "ссылка из открытого тикета"
@@ -652,7 +653,7 @@ func (p *scanPass) outsideProtection(id string) string {
 	if !strings.HasPrefix(id, scratchpadRefPrefix) {
 		return ""
 	}
-	if p.transcripts[id] {
+	if p.transcripts[id] && age < 2*p.cfg.Age.D() {
 		return "упоминание в свежем транскрипте"
 	}
 	if p.indexRebuilt {
@@ -788,7 +789,7 @@ func (p *scanPass) beforeRemoveOutside(item *Candidate, slot outsideSlot, protec
 		*protected = "свежее порога"
 		return ErrCandidateProtected
 	}
-	if reason := p.outsideProtection(item.ID); reason != "" {
+	if reason := p.outsideProtection(item.ID, item.Age); reason != "" {
 		*protected = reason
 		return ErrCandidateProtected
 	}
@@ -1143,6 +1144,9 @@ func removeDirAt(parentFD int, name string, rootDev, rootMountID uint64, yield f
 	if err := verifyDirectoryMount(fd, name, rootDev, rootMountID); err != nil {
 		return closeDirectoryAfterError(dir, err)
 	}
+	if err := allowDirWrite(fd, name); err != nil {
+		return closeDirectoryAfterError(dir, err)
+	}
 	entries, err := dir.ReadDir(-1)
 	if err != nil {
 		return closeDirectoryAfterError(dir, fmt.Errorf("read session directory %s: %w", name, err))
@@ -1169,6 +1173,22 @@ func removeDirAt(parentFD int, name string, rootDev, rootMountID uint64, yield f
 	}
 	if err := unix.Unlinkat(parentFD, name, unix.AT_REMOVEDIR); err != nil {
 		return fmt.Errorf("remove session directory %s: %w", name, err)
+	}
+	return nil
+}
+
+// allowDirWrite gives the owner back the right to remove entries of a read-only directory. The kernel refuses it for
+// a directory of another user. A directory that cannot be read never gets here: its contents cannot be checked first.
+func allowDirWrite(fd int, name string) error {
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil {
+		return fmt.Errorf("stat directory %s: %w", name, err)
+	}
+	if stat.Mode&0o200 != 0 {
+		return nil
+	}
+	if err := unix.Fchmod(fd, stat.Mode&0o7777|0o200); err != nil {
+		return fmt.Errorf("make directory writable %s: %w", name, err)
 	}
 	return nil
 }
