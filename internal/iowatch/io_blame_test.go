@@ -416,6 +416,34 @@ func TestWritebackWithSameNameInTwoCgroups(t *testing.T) {
 	}
 }
 
+// Тёзка с мелкой записью не прячет io.stat автора: фон ядра — его запись, случай не безымянный.
+func TestKernelBackgroundCountsWriterAmongSameNames(t *testing.T) {
+	const mb = int64(1 << 20)
+	const system, user = "/system.slice/same.service", "/user.slice/same.service"
+	at := time.Unix(1800000000, 0)
+	rec := NewRecorder(Default())
+	rec.ring.Add(Record{Kind: KindStep, Step: Step{At: at, WriteBytes: 226 * mb}})
+	rec.ring.Add(Record{Kind: KindDetail, Step: Step{At: at,
+		Processes: []Process{{PID: 1, Comm: "writer", Cgroup: user, WriteBytes: 32 * mb}},
+		Cgroups:   []Cgroup{{Path: user, WriteBytes: 96 * mb}, {Path: system, WriteBytes: 2 * mb}}}})
+	cases := []Case{{Start: at.Add(time.Second), End: at.Add(4 * time.Second), DurMS: 3000, BusyMS: 3000}}
+	rec.finish(&cases[0])
+	for _, when := range []string{"запись", "загрузка"} {
+		if cul := cases[0].Culprits; cul.Main != user || cul.KernelWrite != 128*mb || cul.KernelBackground() {
+			t.Errorf("%s: main=%q kernel=%d io=%d фон=%v", when, cul.Main, cul.KernelWrite, cul.MainIOWrite, cul.KernelBackground())
+		}
+		b, err := json.Marshal(cases)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cases = nil
+		if err := json.Unmarshal(b, &cases); err != nil {
+			t.Fatal(err)
+		}
+		ReattributeCases(cases)
+	}
+}
+
 // Сводка прежней версии: лист остался от прежней главной, своего процесса у нынешней нет.
 func TestReattributeDropsOrphanLeaf(t *testing.T) {
 	cases := []Case{{DurMS: 3000, BusyMS: 3000, Culprits: &Culprit{Main: "/system.slice/postgresql.service", MainLeafProc: "rsync(1)"}},

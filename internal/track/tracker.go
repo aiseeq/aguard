@@ -769,19 +769,8 @@ func (t *Tracker) reconcile(listing map[string][]string, scanStart, now time.Tim
 			}
 		}
 	}
-	missing := map[string]bool{} // папка вне листинга → её нет на диске
 	for p, e := range t.entries {
-		dir := filepath.Dir(p)
-		_, look := listing[dir]
-		if !look {
-			gone, known := missing[dir]
-			if !known {
-				gone = !exists(dir)
-				missing[dir] = gone
-			}
-			look = gone
-		}
-		if !look || present[p] || !e.Born.Before(scanStart) {
+		if present[p] || !e.Born.Before(scanStart) {
 			continue
 		}
 		if !exists(p) {

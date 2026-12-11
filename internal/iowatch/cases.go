@@ -161,6 +161,7 @@ type Culprit struct {
 	CgroupMainProc     map[string]string         `json:"cgroup_main_proc,omitempty"`      // процесс с наибольшим I/O по имени cgroup (старые сводки)
 	CgroupMainProcPath map[string]string         `json:"cgroup_main_proc_path,omitempty"` // процесс с наибольшим I/O по полному пути cgroup
 	CgroupPaths        map[string]string         `json:"cgroup_paths,omitempty"`          // путь по отображаемому имени, пустой при совпадении имён
+	MainIOWrite        int64                     `json:"main_io_write,omitempty"`         // запись главной cgroup по io.stat по её полному пути
 	WriterPath         string                    `json:"writer_path,omitempty"`           // автор записи ядра среди cgroup с одним именем: путь по замерам при записи случая
 	ProcWrite          []Ranked                  `json:"proc_write,omitempty"`
 	ProcRead           []Ranked                  `json:"proc_read,omitempty"`
@@ -246,7 +247,7 @@ func (c *Culprit) KernelBackground() bool {
 	if c == nil || c.SnapshotDeletion() || !c.KernelOver() {
 		return false
 	}
-	mainWrite := c.MainWrite
+	mainWrite := max(c.MainWrite, c.MainIOWrite)
 	paths := c.knownCgroupPaths()
 	if cgroupNameOrPath(paths, CgroupName(c.Main)) == c.Main {
 		mainWrite = max(mainWrite, cgroupIOStatWrite(c.CgroupWrite, c.Main))
@@ -621,6 +622,7 @@ func (r *Recorder) finish(c *Case) {
 		c.Culprits.KernelWrite = max(0, c.Culprits.DeviceWrite-cgroups)
 	}
 	resolveCaseMain(c, &sum, r.cfg.Wrappers)
+	c.Culprits.MainIOWrite = sum.cgroupIOWrite[c.Culprits.Main]
 	c.Culprits.ParentChain = graftParentChain(c.Culprits.Main, details)
 	c.Culprits.GraftKind = graftKindForCase(c.Culprits.Main, details)
 	cloneDetails := details
@@ -868,7 +870,7 @@ func resolveCaseMain(c *Case, sum *Culprits, wrappers []string) {
 		return
 	}
 	c.Culprits.Main = main
-	c.Sudo = nil
+	c.Sudo, c.Culprits.MainIOWrite = nil, 0
 	c.Culprits.GraftKind, c.Culprits.ParentChain = "", nil
 	c.Culprits.MainValue, c.Culprits.MainWrite, c.Culprits.MainRead = cgroupMetrics(sum, main)
 	if writeFromIOStat {

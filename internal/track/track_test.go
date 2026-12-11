@@ -301,12 +301,15 @@ func TestStartInitialMeasure(t *testing.T) {
 	}
 }
 
-// Папка переехала или удалена вместе с содержимым: её записи закрываются, хотя листинга у неё нет; у папки, которую не
-// удалось прочитать, остаются.
+// Папка переехала, удалена или стала файлом: её записи закрываются, хотя листинга у неё нет; запись, которую не удалось
+// проверить или которая на месте, остаётся.
 func TestReconcileClosesEntriesOfGoneDirs(t *testing.T) {
 	dir := t.TempDir()
-	unread := filepath.Join(dir, "unread")
-	if err := os.Mkdir(unread, 0o700); err != nil {
+	file, unlisted := filepath.Join(dir, "file"), filepath.Join(dir, "unlisted")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(unlisted, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	owners, err := openEventLog(filepath.Join(dir, record.OwnersFile), 0, slog.New(slog.DiscardHandler))
@@ -314,14 +317,19 @@ func TestReconcileClosesEntriesOfGoneDirs(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer owners.close()
-	born := time.Now().Add(-time.Hour)
-	gone, kept := filepath.Join(dir, "moved", "a"), filepath.Join(unread, "b")
-	tr := &Tracker{log: slog.New(slog.DiscardHandler), owners: owners,
-		entries: map[string]*record.Entry{gone: {Path: gone, Born: born}, kept: {Path: kept, Born: born}}}
+	kept := filepath.Join(unlisted, "b")
+	if err := os.WriteFile(kept, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tr := &Tracker{log: slog.New(slog.DiscardHandler), owners: owners, entries: map[string]*record.Entry{}}
+	gone := []string{filepath.Join(dir, "moved", "a"), filepath.Join(file, "c")}
+	for _, p := range append([]string{kept}, gone...) {
+		tr.entries[p] = &record.Entry{Path: p, Born: time.Now().Add(-time.Hour)}
+	}
 	if err := tr.reconcile(map[string][]string{dir: {}}, time.Now(), time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if tr.entries[gone] != nil || tr.entries[kept] == nil {
+	if tr.entries[gone[0]] != nil || tr.entries[gone[1]] != nil || tr.entries[kept] == nil {
 		t.Fatalf("после сверки: %v", tr.entries)
 	}
 }

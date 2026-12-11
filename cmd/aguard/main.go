@@ -529,6 +529,9 @@ func (a *app) run(ctx context.Context) error {
 			return fmt.Errorf("папка состояния: %w", err)
 		}
 	}
+	if err := sweepStateTemps(a.stateDir, started); err != nil {
+		a.log.Warn("aguard: временные файлы состояния", "err", err)
+	}
 	mw := memwatch.NewWatcher(a.reg)
 	defer a.closeWatcher(mw)
 	judge := restart.NewJudge(a.home) // общий разбор транскриптов для ответов cl и сжатия

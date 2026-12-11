@@ -192,24 +192,28 @@ func TestMeasureCancelInPause(t *testing.T) {
 // Прерванный замер не трогает записи и снимок; первый полный после старта процесса и полные с паузами — строкой INFO.
 func TestFinishMeasureLogsAndSkipsAborted(t *testing.T) {
 	dir := t.TempDir()
+	e := filepath.Join(dir, "e")
+	if err := os.WriteFile(e, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	var logged bytes.Buffer
 	tr := &Tracker{
 		cfg:     Config{Name: "track", RunDir: dir, StateDir: dir, Persist: time.Hour},
 		log:     slog.New(slog.NewTextHandler(&logged, nil)),
-		entries: map[string]*record.Entry{"/tmp/e": {Path: "/tmp/e", Born: time.Now().Add(-time.Hour)}},
+		entries: map[string]*record.Entry{e: {Path: e, Born: time.Now().Add(-time.Hour)}},
 	}
 	tr.measuring = true
-	tr.finishMeasure(measureDone{aborted: true, job: measureJob{full: true}, usages: []usage{{path: "/tmp/e", ok: true, bytes: 5}}})
-	if tr.measuring || tr.entries["/tmp/e"].Bytes != 0 || !tr.lastFull.IsZero() {
-		t.Fatalf("прерванный замер: measuring %v, байт %d, lastFull %v", tr.measuring, tr.entries["/tmp/e"].Bytes, tr.lastFull)
+	tr.finishMeasure(measureDone{aborted: true, job: measureJob{full: true}, usages: []usage{{path: e, ok: true, bytes: 5}}})
+	if tr.measuring || tr.entries[e].Bytes != 0 || !tr.lastFull.IsZero() {
+		t.Fatalf("прерванный замер: measuring %v, байт %d, lastFull %v", tr.measuring, tr.entries[e].Bytes, tr.lastFull)
 	}
 	if _, err := os.Stat(filepath.Join(dir, record.StateFile)); err == nil {
 		t.Fatal("прерванный замер записал снимок")
 	}
 	tr.lastFull = time.Now().Add(-time.Hour) // восстановленный недавний полный не считается полным в этом процессе
 	full := func(pauses int) measureDone {
-		return measureDone{job: measureJob{start: time.Now().Add(-3 * time.Second), full: true, items: []usage{{path: "/tmp/e"}}},
-			usages: []usage{{path: "/tmp/e", ok: true, bytes: 5, files: 1}}, listing: map[string][]string{},
+		return measureDone{job: measureJob{start: time.Now().Add(-3 * time.Second), full: true, items: []usage{{path: e}}},
+			usages: []usage{{path: e, ok: true, bytes: 5, files: 1}}, listing: map[string][]string{},
 			pauses: pauses, paused: time.Duration(pauses) * 2 * time.Second}
 	}
 	tr.finishMeasure(full(0))
