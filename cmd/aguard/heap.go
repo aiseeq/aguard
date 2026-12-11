@@ -97,9 +97,10 @@ const (
 	hwmEvery  = time.Second // всплеск короче 5 с (раунд раз в 5 мин): стеки снимаются, пока он идёт
 	hwmStepKB = 32 << 10    // рост пика памяти, на котором снимаются стеки и куча
 	hwmPrefix = "hwm-"
-	hwmKeep   = 7 * 24 * time.Hour // снимки роста пика старше — удаляются при старте hwmLoop
+	hwmKeep   = 7 * 24 * time.Hour // снимки роста пика старше — удаляются при старте hwmLoop и раз в pruneEvery
 	// profileKeep — столько хранятся профили по сигналу (heap-*, cpu-*): как журналы по дням
 	profileKeep = 60 * 24 * time.Hour
+	pruneEvery  = 24 * time.Hour
 )
 
 // hwmLoop — как набирается пик памяти запуска: «итог запуска» даёт только VmHWM за весь запуск, а пик растёт за
@@ -110,6 +111,7 @@ const (
 // монотонный (решение daemon-telemetry-in-memory: «Просто писать файлики - только диск забивать»); старше hwmKeep — удаляются.
 func (a *app) hwmLoop(ctx context.Context, statusPath string) {
 	a.pruneProfiles(time.Now())
+	pruned := time.Now()
 	t := time.NewTicker(hwmEvery)
 	defer t.Stop()
 	var last int64
@@ -118,6 +120,10 @@ func (a *app) hwmLoop(ctx context.Context, statusPath string) {
 		case <-ctx.Done():
 			return
 		case now := <-t.C:
+			if now.Sub(pruned) >= pruneEvery {
+				a.pruneProfiles(now)
+				pruned = now
+			}
 			hwm, err := a.hwmCheck(now, last, statusPath)
 			if err != nil {
 				a.log.Warn("aguard: пик памяти не прочитан", "err", err)

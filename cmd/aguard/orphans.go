@@ -474,9 +474,17 @@ func planText(t *orphans.Tree) string {
 	return fmt.Sprintf("SIGTERM %d процессам, через срок SIGKILL", len(t.Members))
 }
 
+// orphansJournalMax — журнал больше этого уходит в journal.log.1 вместо прежнего: хранится не больше двух таких файлов.
+const orphansJournalMax = 1 << 20
+
 func (a *app) appendJournal(lines []string) {
 	if len(lines) == 0 {
 		return
+	}
+	if info, err := os.Stat(a.orphansJournal()); err == nil && info.Size() > orphansJournalMax {
+		if err := os.Rename(a.orphansJournal(), a.orphansJournal()+".1"); err != nil {
+			a.log.Error("aguard orphans: журнал", "err", err)
+		}
 	}
 	f, err := os.OpenFile(a.orphansJournal(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {

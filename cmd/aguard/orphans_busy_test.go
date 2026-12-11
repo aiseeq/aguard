@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -605,5 +606,29 @@ func TestOrphansRoundObserveBusyDoesNotSendEmail(t *testing.T) {
 	b, err := os.ReadFile(a.orphansJournal())
 	if err != nil || !strings.Contains(string(b), "работает, не снял") {
 		t.Fatalf("нет строки observe Busy: %q, %v", b, err)
+	}
+}
+
+// Журнал orphans не растёт без предела: больше orphansJournalMax он уходит в .1, прежний .1 пропадает.
+func TestOrphansJournalRotates(t *testing.T) {
+	a := quietTestApp(t)
+	if err := os.MkdirAll(a.dir("orphans"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := a.orphansJournal() + ".1"
+	if err := os.WriteFile(old, []byte("позапрошлый"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(a.orphansJournal(), bytes.Repeat([]byte("x"), orphansJournalMax+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.appendJournal([]string{"первая"})
+	a.appendJournal([]string{"вторая"})
+	got, err := os.ReadFile(a.orphansJournal())
+	if err != nil || string(got) != "первая\nвторая\n" {
+		t.Fatalf("журнал %q, %v", got, err)
+	}
+	if info, err := os.Stat(old); err != nil || info.Size() != orphansJournalMax+1 {
+		t.Fatalf("прежний журнал: %v, %v", info, err)
 	}
 }
