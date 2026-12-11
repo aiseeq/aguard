@@ -1140,10 +1140,10 @@ func liveWorkerHasTicket(t Ticket, v View) bool {
 	return false
 }
 
-// masterNoted — мастер писал в журнал тикета меньше 4 ч назад. Запись из будущего (сдвиг часов, ручная правка) не
-// в счёт: tk пишет минуты с отбрасыванием секунд, своя запись позже now не бывает.
+// masterNoted — мастер или worker писал в журнал тикета меньше 4 ч назад. Запись из будущего (сдвиг часов, ручная
+// правка) не в счёт: tk пишет минуты с отбрасыванием секунд, своя запись позже now не бывает.
 func masterNoted(t Ticket, now time.Time) bool {
-	return noteWithin(t.MasterNote, now, highWait)
+	return noteWithin(t.MasterNote, now, highWait) || noteWithin(t.ActorNotes["worker"], now, highWait)
 }
 
 // noteWithin — отметка не из будущего и моложе заданного окна.

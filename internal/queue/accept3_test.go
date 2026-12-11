@@ -137,6 +137,37 @@ func TestHighMasterNoteCountsAsTaken(t *testing.T) {
 	}
 }
 
+func TestHighWorkerNoteCountsAsTaken(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		noteAge   time.Duration
+		author    string
+		wantAlert bool
+	}{
+		{name: "fresh worker note", noteAge: highWait - time.Minute, author: "worker"},
+		{name: "old worker note", noteAge: highWait + time.Minute, author: "worker", wantAlert: true},
+		{name: "future worker note", noteAge: -time.Minute, author: "worker", wantAlert: true},
+		{name: "fresh aguard note", noteAge: highWait - time.Minute, author: "aguard", wantAlert: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld(ModeOn)
+			s := seeded(w)
+			high := tick("HIGH", "открыт")
+			step(s, []Ticket{high}, w)
+			w.now = w.now.Add(5 * time.Hour)
+			high.MasterNote = w.now.Add(-highWait - time.Minute)
+			high.ActorNotes = map[string]time.Time{
+				tc.author: w.now.Add(-tc.noteAge),
+			}
+			notices := step(s, []Ticket{high}, w)
+			got := has(notices, KindHighAdmin, "git-admin")
+			if got != tc.wantAlert {
+				t.Fatalf("high_admin=%v, want %v; notices=%+v", got, tc.wantAlert, notices)
+			}
+		})
+	}
+}
+
 func TestHighLiveWorkerCountsAsTaken(t *testing.T) {
 	for _, tc := range []struct {
 		name string
