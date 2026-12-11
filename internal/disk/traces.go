@@ -2,13 +2,16 @@ package disk
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/aguard/internal/policy"
 )
 
@@ -322,12 +325,57 @@ func (g *Finding) Text(home string) string {
 }
 
 // ReferenceLine — строка справочного места для `aguard disk traces --all`; путь — от ~, как у находок.
-func (tc *TraceClass) ReferenceLine(home string) string {
+func (tc *TraceClass) ReferenceLine(home string, now time.Time) string {
 	lifetime := "без срока"
 	if tc.Lifetime.D() > 0 {
 		lifetime = policy.HumanAge(tc.Lifetime.D())
 	}
-	return fmt.Sprintf("%s → %s (справочная: %s; уборка: %q; срок: %s)", short(tc.Dir, home), tc.Owner, tc.What, tc.Cleanup, lifetime)
+	return fmt.Sprintf("%s → %s (справочная: %s; уборка: %q; срок: %s%s)", short(tc.Dir, home), tc.Owner, tc.What, tc.Cleanup, lifetime, tc.overdue(now))
+}
+
+// overdue — сверка срока справочной папки: сколько файлов не менялось дольше него. Обходит папку по метаданным, поэтому
+// только для ручного отчёта; следов и находок не даёт: часть таких файлов — состояние, которое редко меняется.
+func (tc *TraceClass) overdue(now time.Time) string {
+	if tc.Lifetime.D() <= 0 {
+		return ""
+	}
+	files, old := 0, 0
+	var bytes int64
+	failed := 0
+	err := noatime.WalkDir(tc.Dir, func(path string, d fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			failed++
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		info, err := d.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			failed++
+			return nil
+		}
+		files++
+		if now.Sub(info.ModTime()) > tc.Lifetime.D() {
+			old++
+			bytes += info.Size()
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Sprintf("; старше срока: не узнать, %v", err)
+	}
+	out := fmt.Sprintf("; старше срока: %d из %d файлов, %s", old, files, policy.HumanBytes(bytes))
+	if failed > 0 {
+		out += fmt.Sprintf(", не прочитано %d", failed)
+	}
+	return out
 }
 
 func short(path, home string) string {

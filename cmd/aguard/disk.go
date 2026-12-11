@@ -682,7 +682,7 @@ func (a *app) diskTracesNow(ctx context.Context, cfg *config.Config, all bool) e
 			if !tc.Reference {
 				continue
 			}
-			b.WriteString(tc.ReferenceLine(a.home))
+			b.WriteString(tc.ReferenceLine(a.home, now))
 			b.WriteByte('\n')
 		}
 		sort.Slice(traces, func(i, j int) bool { return traces[i].Bytes > traces[j].Bytes })

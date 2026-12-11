@@ -124,8 +124,22 @@ func TestReferenceTraceOnWalkRootGivesNoTraces(t *testing.T) {
 	if f := c.Findings(now, traces); len(f) != 0 {
 		t.Fatalf("находки по справочной строке: %+v", f)
 	}
-	if line := c.Traces[0].ReferenceLine(home); !strings.HasPrefix(line, "~/.cache → cache-owner (справочная") {
+	for name, age := range map[string]time.Duration{"old": 2 * time.Hour, "fresh": time.Minute} {
+		path := filepath.Join(child, name)
+		if err := os.WriteFile(path, []byte("12345"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, now, now.Add(-age)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if line := c.Traces[0].ReferenceLine(home, now); !strings.HasPrefix(line, "~/.cache → cache-owner (справочная") || !strings.Contains(line, "старше срока: 1 из 2 файлов, 5 Б") {
 		t.Fatalf("строка справочного места: %q", line)
+	}
+	noTerm := c.Traces[0]
+	noTerm.Lifetime = 0
+	if line := noTerm.ReferenceLine(home, now); !strings.HasSuffix(line, "срок: без срока)") {
+		t.Fatalf("строка без срока: %q", line)
 	}
 }
 
