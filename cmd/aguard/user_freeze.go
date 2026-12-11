@@ -398,7 +398,7 @@ func followKwinJournal(ctx context.Context, cursorPath, cursor string, line kwin
 			seedCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			seeded, seedErr := seedJournalCursor(seedCtx)
 			cancel()
-			if seedErr == nil {
+			if seedErr == nil && line(seeded, nil) { // принятый фриз ещё не на диске — место запишется вместе со случаями
 				seedErr = saveUserFreezeCursor(cursorPath, seeded)
 			}
 			if seedErr != nil {

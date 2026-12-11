@@ -42,6 +42,27 @@ func coverageJSON(t *testing.T, raw []byte) (iowatch.Coverage, []string) {
 	return *sum.Coverage, names
 }
 
+// В отчёте о фризах пользователя названы все пробелы замера: в любом из них фриз не пойман.
+func TestUserFreezeReportNamesEveryGap(t *testing.T) {
+	base := time.Date(2026, 12, 9, 10, 0, 0, 0, time.Local)
+	cover := iowatch.Coverage{Source: iowatch.CoverFile, WindowMS: 1000}
+	for i := range ioCoverGaps + 2 {
+		at := base.Add(time.Duration(i) * time.Hour)
+		cover.Gaps = append(cover.Gaps, iowatch.Gap{From: at, To: at.Add(8 * time.Second), Why: iowatch.GapNotRunning})
+	}
+	var user, machine strings.Builder
+	writeIOReport(&user, &iowatch.Summary{UserFreezeTotal: 1, Coverage: &cover})
+	writeIOReport(&machine, &iowatch.Summary{Total: 1, Coverage: &cover})
+	for _, g := range cover.Gaps {
+		if !strings.Contains(user.String(), g.From.Format("15:04:05")+"–"+g.To.Format("02.01 15:04:05")) {
+			t.Fatalf("пробел %s не назван:\n%s", g.From.Format("15:04:05"), user.String())
+		}
+	}
+	if strings.Contains(user.String(), "и ещё") || !strings.Contains(machine.String(), "и ещё 2") {
+		t.Fatalf("пользователь:\n%s\nмашина:\n%s", user.String(), machine.String())
+	}
+}
+
 // Служба отвечает и файл без службы — одна форма поля и одни пробелы: до начала учёта, служба стояла, mode=off.
 func TestIOReportCoverageServiceAndFile(t *testing.T) {
 	s, out, socket := ioLiveService(t, t.Context())

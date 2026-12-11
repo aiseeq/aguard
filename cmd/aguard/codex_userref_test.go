@@ -483,6 +483,7 @@ func TestFindUserEventRejectsProgramSessions(t *testing.T) {
 		{name: "claude -p в беседе пользователя", data: claude("cli", `"uuid":"u1",`) + claude("sdk-cli", `"uuid":"u2",`), ref: ":2", why: "запущена программой"},
 		{name: "боковая ветка", data: claude("cli", `"isSidechain":true,`), ref: ":1", why: "суб-агент"},
 		{name: "файл суб-агента", dir: "e7192203-1111-4111-8111-111111111111/subagents", data: claude("cli", ""), ref: ":1", why: "суб-агент"},
+		{name: "строка роли от cl", data: strings.ReplaceAll(claude("cli", ""), said, "Ты лид (cl поднял сессию заново в 22:36 на Claude Code 2.1.341): старт роли по скиллу coordinator."), ref: ":1", why: "строка роли"},
 		{name: "цитата метки в реплике", data: claude("cli", `"note":"\"entrypoint\":\"sdk-cli\"",`), ref: ":1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

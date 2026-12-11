@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/restart"
 	"github.com/aiseeq/akit/transcript"
 	"github.com/aiseeq/akit/transcriptdb"
 )
@@ -278,6 +279,9 @@ func userEventFromSource(ref string, source transcript.Source, events []transcri
 	ev, err := userEventFromEvents(ref, events)
 	if err != nil || !userRole(ev.Role) {
 		return ev, err
+	}
+	if restart.IsRoleLine(userWords(ev)) {
+		return userEvent{}, fmt.Errorf("ссылка %s: строка роли от cl, а не слово пользователя", ref)
 	}
 	why := ""
 	if source.ParentID != "" {

@@ -1,0 +1,26 @@
+package restart
+
+import (
+	"fmt"
+	"regexp"
+	"time"
+)
+
+// RoleWhy — {why} строки роли, первой реплики, которую cl подаёт сессии сам. Старт — «старт cl на Claude Code
+// 2.1.310»; at — cl решил перезапустить сессию (подъём --resume при потерянных таймерах), это не старт cl. Сброс
+// (reset) — что cl сделал и когда: строка без времени и причины выглядела сбоем (пользователь 27.10 09:39 CET, задание
+// лида). Время местное, без пояса: строку читает человек в своей консоли.
+func RoleWhy(reset bool, version string, at time.Time) string {
+	switch {
+	case reset:
+		return fmt.Sprintf("cl начал новую беседу в %s вместо простаивавшей; Claude Code %s", at.Local().Format("15:04"), version)
+	case !at.IsZero():
+		return fmt.Sprintf("cl поднял сессию заново в %s на Claude Code %s", at.Local().Format("15:04"), version)
+	}
+	return "старт cl на Claude Code " + version
+}
+
+var roleWhy = regexp.MustCompile(`cl начал новую беседу в \d\d:\d\d вместо простаивавшей; Claude Code \d|cl поднял сессию заново в \d\d:\d\d на Claude Code \d|старт cl на Claude Code \d`)
+
+// IsRoleLine — реплика со строкой роли от cl: Claude Code пишет её в транскрипт как набранную человеком.
+func IsRoleLine(text string) bool { return roleWhy.MatchString(text) }

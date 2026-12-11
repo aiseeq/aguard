@@ -409,7 +409,7 @@ func (l launcher) roleLine(name, event string, out outcome) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	why := whyText(event, version, out.at)
+	why := restart.RoleWhy(event == eventReset, version, out.at)
 	resume, err := freshResume(cfg.Restart.ResumeDir, name, time.Duration(max(cfg.Restart.ResumeHours, 1))*time.Hour, time.Now())
 	if err != nil {
 		return "", err
@@ -427,20 +427,6 @@ func (l launcher) roleLine(name, event string, out outcome) (string, error) {
 		return cfg.roleLine(name, why, "", event), err
 	}
 	return strings.ReplaceAll(line, resume, used), nil
-}
-
-// whyText — {why} строки роли. Старт — «старт cl на Claude Code 2.1.310»; at — cl решил перезапустить сессию (подъём
-// --resume при потерянных таймерах), это не старт cl. Сброс — что cl сделал и когда: строка без времени и причины
-// выглядела сбоем (пользователь 27.10 09:39 CET, задание лида). Время местное, без пояса: строку читает человек в
-// своей консоли.
-func whyText(event, version string, at time.Time) string {
-	switch {
-	case event == eventReset:
-		return fmt.Sprintf("cl начал новую беседу в %s вместо простаивавшей; Claude Code %s", at.Local().Format("15:04"), version)
-	case !at.IsZero():
-		return fmt.Sprintf("cl поднял сессию заново в %s на Claude Code %s", at.Local().Format("15:04"), version)
-	}
-	return eventStart + " cl на Claude Code " + version
 }
 
 // start — запуск n claude с аргументами args в своём scope.

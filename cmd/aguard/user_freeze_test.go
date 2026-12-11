@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -867,6 +868,61 @@ func TestFollowKwinJournalOnceClassifiesCursorFailure(t *testing.T) {
 	}
 }
 
+// Отказ курсора journalctl: новое место журнала не пишется в файл, пока принятый фриз не на диске.
+func TestKwinInvalidCursorWaitsForCases(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	trace := filepath.Join(dir, "args")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TRACE\"\nif [ \"$1\" = -n ]; then printf '%s\\n' '-- cursor: end-1'; exit 0; fi\n" +
+		"case \"$*\" in *--after-cursor=end-1*) exit 0;; esac\nprintf '%s\\n' 'Failed to seek to cursor: Invalid argument' >&2\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(bin, "journalctl"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	t.Setenv("TRACE", trace)
+	for _, tc := range []struct {
+		name string
+		save bool
+		want string
+	}{{name: "случай не на диске", want: "bad"}, {name: "держать нечего", save: true, want: "end-1"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(trace, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cursorPath := filepath.Join(t.TempDir(), kwinCursorFile)
+			if err := saveUserFreezeCursor(cursorPath, "bad"); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			var held atomic.Value
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				followKwinJournal(ctx, cursorPath, "", func(cursor string, _ *iowatch.UserFreezeSource) bool {
+					held.Store(cursor)
+					return tc.save
+				}, func(error) {})
+			}()
+			deadline := time.Now().Add(10 * time.Second)
+			for time.Now().Before(deadline) {
+				if data, _ := os.ReadFile(trace); strings.Contains(string(data), "--after-cursor=end-1") {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			cancel()
+			<-done
+			got, err := readUserFreezeCursor(cursorPath)
+			if err != nil || got != tc.want || held.Load() != "end-1" {
+				t.Fatalf("курсор в файле %q (%v), ждали %q; циклу io отдан %v", got, err, tc.want, held.Load())
+			}
+		})
+	}
+}
+
 func TestInputDeviceWarningUsesPerDeviceThrottleKey(t *testing.T) {
 	ctx := t.Context()
 	extra := make(chan func(), 1)
@@ -990,6 +1046,26 @@ func TestKwinCursorWaitsForCases(t *testing.T) {
 	got, err := readUserFreezeCursor(filepath.Join(filepath.Dir(s.path), kwinCursorFile))
 	if err != nil || got != "c3" || s.kwinCursor != "" || !s.kwinLine("c4", nil, inputs) {
 		t.Fatalf("после записи случаев: курсор %q (%v), держится %q", got, err, s.kwinCursor)
+	}
+	// Авария до первой записи случаев: на диске нет ни случая, ни курсора за фризом — фриз принимается заново.
+	dir := t.TempDir()
+	if err := saveUserFreezeCursor(filepath.Join(dir, kwinCursorFile), "c1"); err != nil {
+		t.Fatal(err)
+	}
+	crashed, inputs := newService(dir, nil)
+	if crashed.kwinLine("c2", &hang, inputs) {
+		t.Fatal("курсор ушёл за фриз, чей случай не на диске")
+	}
+	lost, err := iowatch.LoadCases(crashed.path)
+	if err != nil || len(lost) != 0 {
+		t.Fatalf("случаи до первой записи: %+v, %v", lost, err)
+	}
+	if got, err := readUserFreezeCursor(filepath.Join(dir, kwinCursorFile)); err != nil || got != "c1" {
+		t.Fatalf("курсор после аварии %q, %v — не до фриза", got, err)
+	}
+	after, inputs := newService(dir, lost)
+	if after.kwinLine("c2", &hang, inputs) || after.kwinLine("c2", &hang, inputs) || len(after.cases) != 1 || len(after.cases[0].UserFreeze.Sources) != 1 {
+		t.Fatalf("фриз после аварии принят не ровно один раз: %+v", after.cases)
 	}
 	saved, err := iowatch.LoadCases(s.path)
 	if err != nil {
