@@ -496,10 +496,26 @@ func planText(t *orphans.Tree) string {
 // orphansJournalMax — журнал больше этого уходит в journal.log.1 вместо прежнего: хранится не больше двух таких файлов.
 const orphansJournalMax = 1 << 20
 
+// appendJournal дописывает строки под блокировкой: демон и ручной `orphans tick` не переносят журнал вдвоём — второй
+// перенос затёр бы journal.log.1 свежим коротким файлом.
 func (a *app) appendJournal(lines []string) {
 	if len(lines) == 0 {
 		return
 	}
+	if err := os.MkdirAll(a.dir("orphans"), 0o700); err != nil {
+		a.log.Error("aguard orphans: журнал", "err", err)
+		return
+	}
+	err := withFileLock(filepath.Join(a.dir("orphans"), ".journal.lock"), func() error {
+		a.appendJournalLocked(lines)
+		return nil
+	})
+	if err != nil {
+		a.log.Error("aguard orphans: журнал", "err", err)
+	}
+}
+
+func (a *app) appendJournalLocked(lines []string) {
 	if info, err := os.Stat(a.orphansJournal()); err == nil && info.Size() > orphansJournalMax {
 		if err := os.Rename(a.orphansJournal(), a.orphansJournal()+".1"); err != nil {
 			a.log.Error("aguard orphans: журнал", "err", err)

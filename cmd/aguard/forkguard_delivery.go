@@ -84,7 +84,7 @@ func appendForkguardEvents(dir string, events []forkguardEvent) error {
 	if err := os.MkdirAll(dir, forkguardStateDirMode); err != nil {
 		return fmt.Errorf("create decisions directory: %w", err)
 	}
-	return withForkguardLogLock(dir, func() error {
+	return withFileLock(filepath.Join(dir, ".decisions.lock"), func() error {
 		if _, err := forkguardDecisionEpoch(dir, true); err != nil {
 			return err
 		}
@@ -329,17 +329,15 @@ func writeForkguardDecisionState(path string, state forkguardDecisionState) erro
 	return nil
 }
 
-func withForkguardLogLock(dir string, fn func() error) error {
-	f, err := os.OpenFile(filepath.Join(dir, ".decisions.lock"), os.O_CREATE|os.O_RDWR, forkguardStateFileMode)
+// withFileLock — fn под исключительной flock-блокировкой файла lockPath (создаётся при нужде): процессы демона и ручные
+// команды не пишут один файл вдвоём.
+func withFileLock(lockPath string, fn func() error) error {
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, forkguardStateFileMode)
 	if err != nil {
-		return fmt.Errorf("open decisions lock: %w", err)
+		return fmt.Errorf("open lock %s: %w", lockPath, err)
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		closeErr := f.Close()
-		if closeErr != nil {
-			return fmt.Errorf("lock decisions: %w (close lock: %v)", err, closeErr)
-		}
-		return fmt.Errorf("lock decisions: %w", err)
+		return errors.Join(fmt.Errorf("lock %s: %w", lockPath, err), f.Close())
 	}
 	fnErr := fn()
 	unlockErr := syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
@@ -348,10 +346,10 @@ func withForkguardLogLock(dir string, fn func() error) error {
 		return fnErr
 	}
 	if unlockErr != nil {
-		return fmt.Errorf("unlock decisions: %w", unlockErr)
+		return fmt.Errorf("unlock %s: %w", lockPath, unlockErr)
 	}
 	if closeErr != nil {
-		return fmt.Errorf("close decisions lock: %w", closeErr)
+		return fmt.Errorf("close lock %s: %w", lockPath, closeErr)
 	}
 	return nil
 }
@@ -369,7 +367,7 @@ func (a *app) forkguardDecisionsCmd(args []string) error {
 		return fmt.Errorf("create decisions directory: %w", err)
 	}
 	var batch forkguardDecisionBatch
-	err = withForkguardLogLock(dir, func() error {
+	err = withFileLock(filepath.Join(dir, ".decisions.lock"), func() error {
 		if _, err := forkguardDecisionEpoch(dir, true); err != nil {
 			return err
 		}

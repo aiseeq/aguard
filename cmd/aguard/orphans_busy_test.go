@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -620,6 +621,41 @@ func TestOrphansRoundObserveBusyDoesNotSendEmail(t *testing.T) {
 	b, err := os.ReadFile(a.orphansJournal())
 	if err != nil || !strings.Contains(string(b), "работает, не снял") {
 		t.Fatalf("нет строки observe Busy: %q, %v", b, err)
+	}
+}
+
+// Демон и ручной tick переносят журнал по очереди: дозапись ждёт блокировку другого процесса, иначе второй перенос затёр
+// бы journal.log.1 свежим коротким журналом.
+func TestOrphansJournalWaitsForLock(t *testing.T) {
+	a := quietTestApp(t)
+	if err := os.MkdirAll(a.dir("orphans"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	held, err := os.OpenFile(filepath.Join(a.dir("orphans"), ".journal.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	if err := syscall.Flock(int(held.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		a.appendJournal([]string{"после блокировки"})
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("журнал дописан, пока блокировку держит другой")
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := syscall.Flock(int(held.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("журнал не дописан после снятия блокировки")
 	}
 }
 
