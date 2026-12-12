@@ -107,7 +107,10 @@ func TestCollectAddsEarlierQuotedQuestionToModelContext(t *testing.T) {
 	if len(st.Pending) != 1 || len(st.Pending[0].QuestionContext) != 1 {
 		t.Fatalf("цитируемый вопрос не добавлен: %+v", st.Pending)
 	}
-	input := Input(&st.Pending[0], "/h", nil)
+	input, err := Input(&st.Pending[0], "/h", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, want := range []string{"❓ Разрешения кабинета: вносим три правки?", "Срок — до приёмки", "исключение — только по подтверждению"} {
 		if !strings.Contains(input, want) {
 			t.Errorf("контекст модели без %q: %s", want, input)
@@ -200,6 +203,34 @@ func TestClassify(t *testing.T) {
 	rec, _ = c.Classify(context.Background(), fake("не json", nil), p, home, prior, time.Now())
 	if !strings.Contains(rec.Err, "JSON") {
 		t.Errorf("не JSON: %+v", rec)
+	}
+}
+
+func TestSaidClassifyFallsBackForInvalidScopes(t *testing.T) {
+	c := Default()
+	home := t.TempDir()
+	projectDir := filepath.Join(home, "git", "demo-project")
+	if err := os.MkdirAll(projectDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := filepath.Join(home, ".cache", "worktrees", "x")
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := &Pending{Event: Event{At: time.Now(), Text: "Правило, решение и кэш", Cwd: projectDir, Session: "session01",
+		Name: "demo-project-master", Line: 9}}
+	out := `{"items":[
+		{"kind":"rule","quote":"Правило","scope":"~/git/missing-project","words":"правило", "supersedes":""},
+		{"kind":"decision","quote":"решение","scope":"~work","words":"решение", "supersedes":""},
+		{"kind":"rule","quote":"кэш","scope":"~/.cache/worktrees/x","words":"кэш", "supersedes":""}]}`
+	_, entries := c.Classify(context.Background(), fake(out, nil), p, home, nil, time.Now())
+	if len(entries) != 3 {
+		t.Fatalf("entries = %+v", entries)
+	}
+	for _, entry := range entries {
+		if entry.Scope != "~/git/demo-project" {
+			t.Errorf("неверная область должна стать проектом сессии: %+v", entry)
+		}
 	}
 }
 
@@ -394,7 +425,10 @@ func TestInputListsSameSessionReserveBeforeWordMatches(t *testing.T) {
 			Scope: "~/work", Words: "orbit silver amber", Quote: "совпавшая запись", Ref: fmt.Sprintf("other:%d", i)})
 	}
 	candidates := Candidates(entries, "~/work", "orbit silver amber", "current", 8)
-	input := Input(&Pending{Event: Event{Text: "orbit silver amber"}}, "/h", candidates)
+	input, err := Input(&Pending{Event: Event{Text: "orbit silver amber"}}, "/h", candidates)
+	if err != nil {
+		t.Fatal(err)
+	}
 	firstPrior := strings.Index(input, "current:1 |")
 	firstWordMatch := strings.Index(input, "other:")
 	if firstPrior < 0 || firstWordMatch < 0 || firstPrior > firstWordMatch {
@@ -402,15 +436,45 @@ func TestInputListsSameSessionReserveBeforeWordMatches(t *testing.T) {
 	}
 }
 
+func TestSaidInputListsExistingProjectsInOrder(t *testing.T) {
+	home := t.TempDir()
+	for _, dir := range []string{"git/zeta", "git/alpha", "work/beta", "work/.hidden"} {
+		if err := os.MkdirAll(filepath.Join(home, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	input, err := Input(&Pending{Event: Event{Text: "реплика"}}, home, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "Проекты: ~/git/alpha, ~/git/zeta, ~/work/beta\n"
+	if !strings.Contains(input, want) || strings.Contains(input, ".hidden") {
+		t.Fatalf("список проектов не отсортирован или включает скрытый каталог; хотим %q в:\n%s", want, input)
+	}
+}
+
+func TestSaidInputReturnsProjectRootReadError(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "git"), []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Input(&Pending{Event: Event{Text: "реплика"}}, home, nil); err == nil {
+		t.Fatal("Input accepted an unreadable project root")
+	}
+}
+
 // Запись той же сессии помечена и временем, запись чужой — днём (случай 01baeeab:398 после :332#2).
 func TestInputMarksSameSessionCandidate(t *testing.T) {
 	at := time.Date(2026, 12, 7, 23, 10, 55, 0, time.Local)
 	p := &Pending{Event: Event{Session: "current", Text: "Только саге и до 7 утра завтра", At: at}}
-	input := Input(p, "/h", []Entry{
+	input, err := Input(p, "/h", []Entry{
 		{Session: "current", Time: at.Add(-35 * time.Second), Kind: KindDecision, Scope: "~/work", Ref: "current:332#2", Quote: "своя"},
 		{Session: "current", Time: at.Add(time.Minute), Kind: KindRule, Scope: "~/work", Ref: "current:461", Quote: "поздняя"},
 		{Session: "other", Time: at.AddDate(0, 0, -6), Kind: KindDecision, Scope: "~/work", Ref: "other:940", Quote: "чужая"},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, want := range []string{"current:332#2 | decision | ~/work | эта же сессия, 35s назад | своя\n",
 		"current:461 | rule | ~/work | 07.12 | поздняя\n", "other:940 | decision | ~/work | 01.12 | чужая\n"} {
 		if !strings.Contains(input, want) {
@@ -426,6 +490,15 @@ func TestPromptKeepsConstraintsAcrossItems(t *testing.T) {
 		"от вставленного вопроса с его кавычками до ответа"} {
 		if !strings.Contains(Prompt, phrase) {
 			t.Errorf("prompt misses cross-item boundary instruction %q", phrase)
+		}
+	}
+}
+
+func TestSaidPromptLimitsProjectScopesToInputList(t *testing.T) {
+	for _, phrase := range []string{"относится к другому проекту", "Упоминание проекта только в прежних записях-кандидатах",
+		"Временные папки никогда не являются scope"} {
+		if !strings.Contains(Prompt, phrase) {
+			t.Errorf("prompt misses project scope constraint %q", phrase)
 		}
 	}
 }
@@ -475,7 +548,10 @@ func TestWorktreeProject(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			want := tilde(tc.want, home)
 			p := &Pending{Event: Event{At: time.Now(), Text: "правило", Cwd: tc.cwd, Session: "0123456789ab", Name: "x", Line: 1}}
-			input := Input(p, home, nil)
+			input, err := Input(p, home, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if !strings.Contains(input, "папка "+want) {
 				t.Errorf("заголовок не содержит папку %q: %s", want, input)
 			}

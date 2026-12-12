@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -100,11 +101,70 @@ func projectDir(cwd string) string {
 	}
 }
 
+// projectScopes lists currently existing, visible project directories in the two project roots.
+func projectScopes(home string) ([]string, error) {
+	var projects []string
+	for _, root := range []string{"git", "work"} {
+		path := filepath.Join(home, root)
+		entries, err := os.ReadDir(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, fmt.Errorf("read project root %s: %w", path, err)
+		}
+		for _, entry := range entries {
+			if entry.IsDir() && !strings.HasPrefix(entry.Name(), ".") {
+				projects = append(projects, "~/"+root+"/"+entry.Name())
+			}
+		}
+	}
+	sort.Strings(projects)
+	return projects, nil
+}
+
+func validScope(scope, home string) bool {
+	if scope == "~" {
+		return true
+	}
+	rel, ok := strings.CutPrefix(scope, "~/")
+	if !ok || rel == "" || filepath.Clean(rel) != rel {
+		return false
+	}
+	if rel == "git" || rel == "work" {
+		return true
+	}
+	info, err := os.Stat(filepath.Join(home, rel))
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	projects, err := projectScopes(home)
+	if err != nil {
+		return false
+	}
+	for _, project := range projects {
+		projectRel, _ := strings.CutPrefix(project, "~/")
+		if rel == projectRel || strings.HasPrefix(rel, projectRel+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
 // Input — текст для модели: сессия, время, конец сообщения агента, реплика и прежние записи-кандидаты.
-func Input(p *Pending, home string, candidates []Entry) string {
+func Input(p *Pending, home string, candidates []Entry) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Сессия: %s, папка %s\nВремя: %s\n", p.Event.Name, tilde(projectDir(p.Event.Cwd), home),
 		p.Event.At.Local().Format("02.01 15:04 MST"))
+	projects, err := projectScopes(home)
+	if err != nil {
+		return "", err
+	}
+	if len(projects) == 0 {
+		b.WriteString("Проекты: нет\n")
+	} else {
+		fmt.Fprintf(&b, "Проекты: %s\n", strings.Join(projects, ", "))
+	}
 	fmt.Fprintf(&b, "В ответ на (конец сообщения агента): %s\nРеплика:\n%s\n", strings.TrimSpace(p.InReply+" "), p.Event.Text)
 	if len(p.QuestionContext) > 0 {
 		b.WriteString("Вопрос агента из предыдущего сообщения (дополнительный контекст для ответа):\n")
@@ -115,7 +175,7 @@ func Input(p *Pending, home string, candidates []Entry) string {
 	}
 	if len(candidates) == 0 {
 		b.WriteString("Прежние записи: нет\n")
-		return b.String()
+		return b.String(), nil
 	}
 	b.WriteString("Прежние записи (ref | вид | область | когда | цитата):\n")
 	for i := range candidates {
@@ -123,7 +183,7 @@ func Input(p *Pending, home string, candidates []Entry) string {
 		q := []rune(e.Quote)
 		fmt.Fprintf(&b, "%s | %s | %s | %s | %s\n", e.Ref, e.Kind, e.Scope, candidateWhen(p, e), string(q[:min(300, len(q))]))
 	}
-	return b.String()
+	return b.String(), nil
 }
 
 // candidateWhen — когда сказана прежняя запись: у записи той же сессии — сколько назад, иначе модель не отличит
@@ -174,7 +234,12 @@ func (c *Config) Classify(ctx context.Context, model Model, p *Pending, home str
 	ctx, cancel := context.WithTimeout(ctx, c.Timeout.D())
 	defer cancel()
 	start := time.Now()
-	out, err := model(ctx, Input(p, home, candidates))
+	input, err := Input(p, home, candidates)
+	if err != nil {
+		rec.Err = err.Error()
+		return rec, nil
+	}
+	out, err := model(ctx, input)
 	rec.Ms, rec.Model, rec.Usage = time.Since(start).Milliseconds(), out.ID, out.Usage
 	if err != nil {
 		rec.Err, rec.Down = err.Error(), true
@@ -202,7 +267,7 @@ func (c *Config) Classify(ctx context.Context, model Model, p *Pending, home str
 			rec.Dropped = append(rec.Dropped, it)
 			continue
 		}
-		if it.Scope != "global" && !strings.HasPrefix(it.Scope, "~") {
+		if it.Scope != "global" && it.Scope != "~" && !validScope(it.Scope, home) {
 			it.Scope = project
 		}
 		it.Scope = filepath.Clean(it.Scope)

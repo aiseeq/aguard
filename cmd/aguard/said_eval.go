@@ -67,11 +67,15 @@ func readSaidEvalCases(path string) ([]saidEvalGroup, error) {
 		if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
 			return nil, fmt.Errorf("said eval cases %s:%d: ожидались ref, kind, scope через TAB", path, line)
 		}
-		idx, ok := byRef[parts[0]]
+		base := evalRefBase(parts[0])
+		if _, _, err := parseSaidEvalRef(parts[0]); err != nil {
+			return nil, fmt.Errorf("said eval cases %s:%d: %w", path, line, err)
+		}
+		idx, ok := byRef[base]
 		if !ok {
 			idx = len(groups)
-			byRef[parts[0]] = idx
-			groups = append(groups, saidEvalGroup{Ref: parts[0]})
+			byRef[base] = idx
+			groups = append(groups, saidEvalGroup{Ref: base})
 		}
 		groups[idx].Expected = append(groups[idx].Expected, saidEvalPair{Kind: parts[1], Scope: parts[2]})
 	}
@@ -304,6 +308,16 @@ func parseSaidEvalRef(ref string) (string, int64, error) {
 	id, lineText, ok := strings.Cut(ref, ":")
 	if !ok || len(id) != 8 || strings.Contains(lineText, ":") {
 		return "", 0, fmt.Errorf("неверный ref %q", ref)
+	}
+	lineText, suffix, hasSuffix := strings.Cut(lineText, "#")
+	if hasSuffix {
+		if strings.Contains(suffix, "#") {
+			return "", 0, fmt.Errorf("неверный суффикс ref %q", ref)
+		}
+		n, err := strconv.Atoi(suffix)
+		if err != nil || n < 2 {
+			return "", 0, fmt.Errorf("неверный суффикс ref %q", ref)
+		}
 	}
 	line, err := strconv.ParseInt(lineText, 10, 64)
 	if err != nil || line < 1 {

@@ -25,6 +25,11 @@ func TestSaidEvalReplay(t *testing.T) {
 	if err := os.MkdirAll(folder, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	for _, project := range []string{"project", "other", "elsewhere", "another", "wrong"} {
+		if err := os.MkdirAll(filepath.Join(dir, "git", project), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	transcript := strings.Join([]string{
 		`{"type":"agent-name","agentName":"lead"}`,
 		`{"type":"assistant","timestamp":"2026-11-16T09:59:30Z","cwd":"` + dir + `/git/project","message":{"content":[{"type":"text","text":"Первый ответ."}]}}`,
@@ -52,7 +57,7 @@ func TestSaidEvalReplay(t *testing.T) {
 	}
 
 	casesPath := filepath.Join(dir, "cases.tsv")
-	if err := os.WriteFile(casesPath, []byte("12345678:5\trule\t~/git/project\nabcdefgh:3\trule\t~/git/other\n"), 0o600); err != nil {
+	if err := os.WriteFile(casesPath, []byte("12345678:5\trule\t~/git/project\n12345678:5#2\tdecision\t~/git/project\nabcdefgh:3\trule\t~/git/other\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	priorPath := filepath.Join(dir, "said.tsv")
@@ -125,13 +130,27 @@ func TestSaidEvalReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	if calls != 2 {
-		t.Fatalf("вызовов модели %d, ожидалось два разных refs", calls)
+		t.Fatalf("вызовов модели %d, ожидалось по одному на базовый ref", calls)
 	}
-	if len(got.Cases) != 2 || got.ExpectedN != 2 || got.FoundN != 6 || got.MatchedN != 1 || got.ExtraRecords != 5 || got.Errors != 0 {
+	if len(got.Cases) != 2 || got.Cases[0].Ref != "12345678:5" || got.ExpectedN != 3 || got.FoundN != 6 || got.MatchedN != 3 || got.ExtraRecords != 3 || got.Errors != 0 {
 		t.Fatalf("итог eval: %+v", got)
 	}
-	if got.Cases[0].MatchedN != 0 || got.Cases[0].Extra != 3 || got.Cases[1].MatchedN != 1 || got.Cases[1].Extra != 2 {
+	if got.Cases[0].MatchedN != 2 || got.Cases[0].Extra != 1 || got.Cases[1].MatchedN != 1 || got.Cases[1].Extra != 2 {
 		t.Fatalf("пары и лишние записи: %+v", got.Cases)
+	}
+}
+
+func TestSaidEvalParsesOccurrenceSuffix(t *testing.T) {
+	for _, ref := range []string{"12345678:17#2", "12345678:17#3"} {
+		id, line, err := parseSaidEvalRef(ref)
+		if err != nil || id != "12345678" || line != 17 || evalRefBase(ref) != "12345678:17" {
+			t.Errorf("parse %q = %q:%d, %v", ref, id, line, err)
+		}
+	}
+	for _, ref := range []string{"12345678:17#1", "12345678:17#x", "12345678:17#2#3"} {
+		if _, _, err := parseSaidEvalRef(ref); err == nil {
+			t.Errorf("parse accepted malformed occurrence ref %q", ref)
+		}
 	}
 }
 
