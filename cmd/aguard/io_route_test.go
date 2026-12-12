@@ -2243,7 +2243,12 @@ func TestIOTicketKeepsEarlyCaseBounds(t *testing.T) {
 		cases[i] = ioroute.Case{Start: at, End: at, DurMS: 3000, Class: "rg", Text: "случай"}
 	}
 	tkr.add(ioTicketJob{class: "rg", cases: cases, tk: "tk", lead: "lead"})
-	job := <-tkr.queue
+	var job ioTicketJob
+	select {
+	case job = <-tkr.queue:
+	default: // add кладёт в очередь сразу, без горутины
+		t.Fatal("add не положил тикет в очередь")
+	}
 	if job.more != 3 || !job.moreFrom.Equal(base) || !job.moreTo.Equal(base.Add(2*time.Minute)) {
 		t.Fatalf("ранние: %d с %v по %v", job.more, job.moreFrom, job.moreTo)
 	}
