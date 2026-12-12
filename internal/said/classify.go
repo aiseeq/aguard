@@ -186,7 +186,6 @@ func scopeOf(scope, home string) string {
 	return tilde(scope, home)
 }
 
-
 // Input — текст для модели: сессия, время, конец сообщения агента, реплика и прежние записи-кандидаты.
 func Input(p *Pending, home string, candidates []Entry, projects []string) (string, error) {
 	var b strings.Builder
