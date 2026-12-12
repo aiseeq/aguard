@@ -70,16 +70,17 @@ func WalkDir(root string, fn fs.WalkDirFunc) error {
 }
 
 // WalkDirStat is the allocation-conscious walker used by disk accounting. The
-// callback receives the parent path, entry name and type separately. The name
-// bytes and Stat_t are reused after the callback returns. Directories are
-// visited in name order; errors are reported with a nil stat, as in WalkDir.
-func WalkDirStat(root string, fn func(parent string, name []byte, typeID uint8, st *unix.Stat_t, err error) error) error {
+// callback receives the parent directory descriptor, parent path, entry name and type separately: name is relative
+// to dirfd (the root — AT_FDCWD and the root path). dirfd, the name bytes and Stat_t are valid only during the
+// callback. Stat and directory opens go through the same dirfd, so a directory swapped mid-walk does not mix two trees.
+// Directories are visited in name order; errors are reported with a nil stat, as in WalkDir.
+func WalkDirStat(root string, fn func(dirfd int, parent string, name []byte, typeID uint8, st *unix.Stat_t, err error) error) error {
 	var rootStat unix.Stat_t
 	if err := unix.Fstatat(unix.AT_FDCWD, root, &rootStat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return fn("", []byte(root), 0, nil, pathError("lstat", root, err))
+		return fn(unix.AT_FDCWD, "", []byte(root), 0, nil, pathError("lstat", root, err))
 	}
 	rootType := direntType(rootStat.Mode)
-	err := walkStat(root, "", []byte(root), rootType, &rootStat, fn)
+	err := walkStat(unix.AT_FDCWD, root, "", []byte(root), rootType, &rootStat, fn)
 	if errors.Is(err, filepath.SkipDir) || errors.Is(err, filepath.SkipAll) {
 		return nil
 	}
@@ -113,21 +114,22 @@ func direntType(mode uint32) uint8 {
 	}
 }
 
-func walkStat(path, parent string, name []byte, typeID uint8, st *unix.Stat_t, fn func(string, []byte, uint8, *unix.Stat_t, error) error) error {
-	if err := fn(parent, name, typeID, st, nil); err != nil {
+func walkStat(parentFD int, path, parent string, name []byte, typeID uint8, st *unix.Stat_t, fn func(int, string, []byte, uint8, *unix.Stat_t, error) error) error {
+	if err := fn(parentFD, parent, name, typeID, st, nil); err != nil {
 		return err
 	}
 	if typeID != unix.DT_DIR {
 		return nil
 	}
-	fd, err := Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	// Папка открывается от того же дескриптора, что дал её stat: подменённая посреди обхода папка не смешивает деревья.
+	fd, err := Openat(parentFD, unsafe.String(unsafe.SliceData(name), len(name)), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return fn(parent, name, 0, nil, pathError("open", path, err))
+		return fn(parentFD, parent, name, 0, nil, pathError("open", path, err))
 	}
 	defer unix.Close(fd)
 	names, entries, readErr := readDirents(fd)
 	if readErr != nil {
-		return fn(parent, name, 0, nil, pathError("readdir", path, readErr))
+		return fn(parentFD, parent, name, 0, nil, pathError("readdir", path, readErr))
 	}
 	slices.SortFunc(entries, func(a, b rawDirent) int {
 		return bytes.Compare(names[a.start:a.start+a.length], names[b.start:b.start+b.length])
@@ -141,7 +143,7 @@ func walkStat(path, parent string, name []byte, typeID uint8, st *unix.Stat_t, f
 			}
 			childNameString := unsafe.String(unsafe.SliceData(childName), len(childName))
 			childPath := filepath.Join(path, childNameString)
-			if err := fn(path, childName, 0, nil, pathError("lstat", childPath, err)); err != nil {
+			if err := fn(fd, path, childName, 0, nil, pathError("lstat", childPath, err)); err != nil {
 				return err
 			}
 			continue
@@ -151,7 +153,7 @@ func walkStat(path, parent string, name []byte, typeID uint8, st *unix.Stat_t, f
 		if child.typeID == unix.DT_DIR {
 			childNameString := unsafe.String(unsafe.SliceData(childName), len(childName))
 			childPath := filepath.Join(path, childNameString)
-			if err := walkStat(childPath, path, childName, child.typeID, &childStat, fn); err != nil {
+			if err := walkStat(fd, childPath, path, childName, child.typeID, &childStat, fn); err != nil {
 				if errors.Is(err, filepath.SkipAll) {
 					return err
 				}
@@ -160,7 +162,7 @@ func walkStat(path, parent string, name []byte, typeID uint8, st *unix.Stat_t, f
 				}
 				return err
 			}
-		} else if err := fn(path, childName, child.typeID, &childStat, nil); err != nil {
+		} else if err := fn(fd, path, childName, child.typeID, &childStat, nil); err != nil {
 			if errors.Is(err, filepath.SkipAll) {
 				return err
 			}

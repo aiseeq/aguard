@@ -27,7 +27,7 @@ func BenchmarkWalkEntry20K(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if _, err := walkEntry(context.Background(), root, func(string, []byte, uint8, *unix.Stat_t) error { return nil }); err != nil {
+		if _, err := walkEntry(context.Background(), root, func(int, string, []byte, uint8, *unix.Stat_t) error { return nil }); err != nil {
 			b.Fatal(err)
 		}
 	}

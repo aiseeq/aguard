@@ -51,7 +51,7 @@ func TestWalkDirStatSkipsEntryRemovedAfterRead(t *testing.T) {
 	}
 	var seen []string
 	var errs []error
-	err := WalkDirStat(root, func(parent string, name []byte, _ uint8, _ *unix.Stat_t, err error) error {
+	err := WalkDirStat(root, func(_ int, parent string, name []byte, _ uint8, _ *unix.Stat_t, err error) error {
 		if err != nil {
 			errs = append(errs, err)
 			return nil
