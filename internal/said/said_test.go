@@ -107,10 +107,7 @@ func TestCollectAddsEarlierQuotedQuestionToModelContext(t *testing.T) {
 	if len(st.Pending) != 1 || len(st.Pending[0].QuestionContext) != 1 {
 		t.Fatalf("цитируемый вопрос не добавлен: %+v", st.Pending)
 	}
-	input, err := Input(&st.Pending[0], "/h", nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	input := Input(&st.Pending[0], "~", nil, nil)
 	for _, want := range []string{"❓ Разрешения кабинета: вносим три правки?", "Срок — до приёмки", "исключение — только по подтверждению"} {
 		if !strings.Contains(input, want) {
 			t.Errorf("контекст модели без %q: %s", want, input)
@@ -562,10 +559,7 @@ func TestInputListsSameSessionReserveBeforeWordMatches(t *testing.T) {
 			Scope: "~/work", Words: "orbit silver amber", Quote: "совпавшая запись", Ref: fmt.Sprintf("other:%d", i)})
 	}
 	candidates := Candidates(entries, "~/work", "orbit silver amber", "current", 8)
-	input, err := Input(&Pending{Event: Event{Text: "orbit silver amber"}}, "/h", candidates, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	input := Input(&Pending{Event: Event{Text: "orbit silver amber"}}, "~", candidates, nil)
 	firstPrior := strings.Index(input, "current:1 |")
 	firstWordMatch := strings.Index(input, "other:")
 	if firstPrior < 0 || firstWordMatch < 0 || firstPrior > firstWordMatch {
@@ -584,10 +578,7 @@ func TestSaidInputListsExistingProjectsInOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	input, err := Input(&Pending{Event: Event{Text: "реплика"}}, home, nil, projects)
-	if err != nil {
-		t.Fatal(err)
-	}
+	input := Input(&Pending{Event: Event{Text: "реплика"}}, "~", nil, projects)
 	want := "Проекты: ~/git/alpha, ~/git/zeta, ~/work/beta\n"
 	if !strings.Contains(input, want) || strings.Contains(input, ".hidden") {
 		t.Fatalf("список проектов не отсортирован или включает скрытый каталог; хотим %q в:\n%s", want, input)
@@ -608,14 +599,11 @@ func TestSaidInputReturnsProjectRootReadError(t *testing.T) {
 func TestInputMarksSameSessionCandidate(t *testing.T) {
 	at := time.Date(2026, 12, 7, 23, 10, 55, 0, time.Local)
 	p := &Pending{Event: Event{Session: "current", Text: "Только саге и до 7 утра завтра", At: at}}
-	input, err := Input(p, "/h", []Entry{
+	input := Input(p, "~", []Entry{
 		{Session: "current", Time: at.Add(-35 * time.Second), Kind: KindDecision, Scope: "~/work", Ref: "current:332#2", Quote: "своя"},
 		{Session: "current", Time: at.Add(time.Minute), Kind: KindRule, Scope: "~/work", Ref: "current:461", Quote: "поздняя"},
 		{Session: "other", Time: at.AddDate(0, 0, -6), Kind: KindDecision, Scope: "~/work", Ref: "other:940", Quote: "чужая"},
 	}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, want := range []string{"current:332#2 | decision | ~/work | эта же сессия, 35s назад | своя\n",
 		"current:461 | rule | ~/work | 07.12 | поздняя\n", "other:940 | decision | ~/work | 01.12 | чужая\n"} {
 		if !strings.Contains(input, want) {
@@ -699,10 +687,11 @@ func TestWorktreeProject(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			input, err := Input(p, home, nil, projects)
+			project, err := sessionProject(&p.Event, home, projects)
 			if err != nil {
 				t.Fatal(err)
 			}
+			input := Input(p, project, nil, projects)
 			if !strings.Contains(input, "папка "+want) {
 				t.Errorf("заголовок не содержит папку %q: %s", want, input)
 			}
@@ -841,6 +830,16 @@ func TestClassifySessionProject(t *testing.T) {
 	}
 	transcript("s-alpha", filepath.Join(home, "git", "alpha"))
 	transcript("s-temp", scratch)
+	if err := os.WriteFile(filepath.Join(home, ".claude", "projects", "-p", "s-broken.jsonl"), []byte("{битая\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	notTemp := filepath.Join(home, ".cache", "claude-tmpX")
+	if err := os.MkdirAll(notTemp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "git", "file"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	prior := []Entry{{Ref: "aaaaaaaa:1", Project: "~/git/alpha", Scope: "~/git/alpha", Kind: KindRule,
 		Words: "моки база", Quote: "без моков"}}
 	out := `{"items":[{"kind":"rule","quote":"правило","scope":"~/git/nope","words":"моки"}]}`
@@ -851,6 +850,9 @@ func TestClassifySessionProject(t *testing.T) {
 		{"снятый worktree — проект по имени", "s-x", filepath.Join(home, ".cache", "worktrees", "alpha", "br", "sub"), "~/git/alpha"},
 		{"снятый worktree — имя в двух пространствах", "s-x", filepath.Join(home, ".cache", "worktrees", "beta", "br"), "~"},
 		{"обычная папка", "s-x", filepath.Join(home, "git", "beta"), "~/git/beta"},
+		{"системная временная вне дома", "s-alpha", filepath.Join(os.TempDir(), "said-scratch"), "~/git/alpha"},
+		{"claude-tmpX — не временная", "s-alpha", notTemp, "~/.cache/claude-tmpX"},
+		{"папка под файлом", "s-x", filepath.Join(home, "git", "file", "sub"), "~"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var input string
@@ -883,5 +885,9 @@ func TestClassifySessionProject(t *testing.T) {
 	p := &Pending{Event: Event{At: time.Now(), Text: "правило", Cwd: filepath.Join(locked, "x"), Session: "s-x", Name: "x", Line: 1}}
 	if rec, entries := c.Classify(context.Background(), fake(out, nil), p, home, prior, time.Now()); !rec.Down || len(entries) != 0 {
 		t.Fatalf("сбой чтения папки — простой, реплика в очереди: %+v %+v", rec, entries)
+	}
+	p = &Pending{Event: Event{At: time.Now(), Text: "правило", Cwd: scratch, Session: "s-broken", Name: "x", Line: 1}}
+	if rec, entries := c.Classify(context.Background(), fake(out, nil), p, home, prior, time.Now()); !rec.Down || len(entries) != 0 {
+		t.Fatalf("сбой чтения транскрипта — простой, реплика в очереди: %+v %+v", rec, entries)
 	}
 }

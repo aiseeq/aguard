@@ -239,12 +239,9 @@ func scopeOf(scope, home string) string {
 	return tilde(scope, home)
 }
 
-// Input — текст для модели: сессия, время, конец сообщения агента, реплика и прежние записи-кандидаты.
-func Input(p *Pending, home string, candidates []Entry, projects []string) (string, error) {
-	project, err := sessionProject(&p.Event, home, projects)
-	if err != nil {
-		return "", err
-	}
+// Input — текст для модели: сессия и её проект (sessionProject, с ~), время, конец сообщения агента, реплика и прежние
+// записи-кандидаты.
+func Input(p *Pending, project string, candidates []Entry, projects []string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Сессия: %s, папка %s\nВремя: %s\n", p.Event.Name, project,
 		p.Event.At.Local().Format("02.01 15:04 MST"))
@@ -263,7 +260,7 @@ func Input(p *Pending, home string, candidates []Entry, projects []string) (stri
 	}
 	if len(candidates) == 0 {
 		b.WriteString("Прежние записи: нет\n")
-		return b.String(), nil
+		return b.String()
 	}
 	b.WriteString("Прежние записи (ref | вид | область | когда | цитата):\n")
 	for i := range candidates {
@@ -271,7 +268,7 @@ func Input(p *Pending, home string, candidates []Entry, projects []string) (stri
 		q := []rune(e.Quote)
 		fmt.Fprintf(&b, "%s | %s | %s | %s | %s\n", e.Ref, e.Kind, e.Scope, candidateWhen(p, e), string(q[:min(300, len(q))]))
 	}
-	return b.String(), nil
+	return b.String()
 }
 
 // candidateWhen — когда сказана прежняя запись: у записи той же сессии — сколько назад, иначе модель не отличит
@@ -331,12 +328,7 @@ func (c *Config) Classify(ctx context.Context, model Model, p *Pending, home str
 	ctx, cancel := context.WithTimeout(ctx, c.Timeout.D())
 	defer cancel()
 	start := time.Now()
-	input, err := Input(p, home, candidates, projects)
-	if err != nil {
-		rec.Err = err.Error()
-		return rec, nil
-	}
-	out, err := model(ctx, input)
+	out, err := model(ctx, Input(p, project, candidates, projects))
 	rec.Ms, rec.Model, rec.Usage = time.Since(start).Milliseconds(), out.ID, out.Usage
 	if err != nil {
 		rec.Err, rec.Down = err.Error(), true
