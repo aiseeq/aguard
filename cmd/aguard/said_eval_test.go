@@ -22,8 +22,11 @@ func TestSaidEvalReplay(t *testing.T) {
 	dir := t.TempDir()
 	projects := filepath.Join(dir, "projects")
 	folder := filepath.Join(projects, "-home-user-git-project")
-	if err := os.MkdirAll(folder, 0o700); err != nil {
-		t.Fatal(err)
+	for _, path := range []string{folder, filepath.Join(dir, "git", "project"), filepath.Join(dir, "git", "other"),
+		filepath.Join(dir, "elsewhere"), filepath.Join(dir, "another"), filepath.Join(dir, "wrong")} {
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	transcript := strings.Join([]string{
 		`{"type":"agent-name","agentName":"lead"}`,

@@ -203,6 +203,86 @@ func TestClassify(t *testing.T) {
 	}
 }
 
+func TestClassifyNormalizesModelScopes(t *testing.T) {
+	home := t.TempDir()
+	repo := filepath.Join(home, "git", "project")
+	cwd := filepath.Join(repo, "worktree", "src")
+	otherRepo := filepath.Join(home, "git", "glint")
+	otherWorktree := filepath.Join(home, ".cache", "worktrees", "glint", "x")
+	for _, dir := range []string{cwd, filepath.Join(repo, "docs"), filepath.Join(home, "other", "existing"),
+		filepath.Join(home, "git", "dream"), filepath.Join(home, ".cache", "claude-tmp", "session", "scratchpad"),
+		otherWorktree, home} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".git"), []byte("gitdir: "+filepath.Join(repo, ".git", "worktrees", "project")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(otherWorktree, ".git"), []byte("gitdir: "+filepath.Join(otherRepo, ".git", "worktrees", "x")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := Default()
+	cases := []struct{ scope, cwd, want string }{
+		{"~work", cwd, "~/git/project"},
+		{"~/work/vertex", cwd, "~/git/project"},
+		{"~/git/project/docs", cwd, "~/git/project"},
+		{"~/.cache/worktrees/glint/x", cwd, "~/git/glint"},
+		{"~/.cache/claude-tmp/session/scratchpad", cwd, "~/git/project"},
+		{"~/other/existing", cwd, "~/other/existing"},
+		{"~/git/dream", home, "~/git/dream"},
+		{"global", cwd, "global"},
+	}
+	for i, tc := range cases {
+		t.Run(tc.scope, func(t *testing.T) {
+			p := &Pending{Event: Event{At: time.Now(), Text: "правило", Cwd: tc.cwd, Session: "session01", Name: "x-master", Line: int64(i + 1)}}
+			out := fmt.Sprintf(`{"items":[{"kind":"rule","quote":"правило","scope":%q,"words":"тест"}]}`, tc.scope)
+			_, entries := c.Classify(context.Background(), fake(out, nil), p, home, nil, time.Now())
+			if len(entries) != 1 || entries[0].Scope != tc.want {
+				t.Fatalf("scope = %+v, want %q", entries, tc.want)
+			}
+		})
+	}
+}
+
+// AGUARD_SAID_SCOPE_MEASURE=1 runs the requested read-only measurement on the live pointer.
+func TestMeasureLiveScopeNormalization(t *testing.T) {
+	if os.Getenv("AGUARD_SAID_SCOPE_MEASURE") != "1" {
+		t.Skip("set AGUARD_SAID_SCOPE_MEASURE=1 for the live pointer measurement")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, bad, err := Read(filepath.Join(home, ".claude", "said.tsv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type transition struct{ from, to string }
+	counts := map[transition]int{}
+	changed := 0
+	for _, e := range entries {
+		projectPath := e.Project
+		if strings.HasPrefix(projectPath, "~") {
+			projectPath = filepath.Join(home, strings.TrimLeft(projectPath[1:], "/\\"))
+		}
+		next := normalizeScope(e.Scope, projectPath, home)
+		if next != e.Scope {
+			changed++
+			counts[transition{e.Scope, next}]++
+		}
+	}
+	t.Logf("entries=%d malformed=%d changed=%d distinct_scope_transitions=%d", len(entries), bad, changed, len(counts))
+	var transitions []string
+	for tr, n := range counts {
+		transitions = append(transitions, fmt.Sprintf("%s → %s: %d", tr.from, tr.to, n))
+	}
+	slices.Sort(transitions)
+	for _, line := range transitions {
+		t.Log(line)
+	}
+}
+
 func TestClassifyShortAgreementWritesAboutIntoWords(t *testing.T) {
 	c := Default()
 	p := &Pending{Event: Event{At: time.Now(), Text: "да", Cwd: "/h/git/x", Session: "session01", Name: "x-master", Line: 9},

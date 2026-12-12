@@ -3,11 +3,14 @@ package said
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/worktree"
@@ -80,6 +83,31 @@ func tilde(path, home string) string {
 		return "~/" + rest
 	}
 	return path
+}
+
+// normalizeScope keeps only existing project folders as model scopes. Temporary
+// session folders and paths that no longer exist belong to the session project.
+func normalizeScope(scope, sessionProject, home string) string {
+	if scope == "global" {
+		return scope
+	}
+	if !strings.HasPrefix(scope, "~") {
+		return tilde(sessionProject, home)
+	}
+	rest := strings.TrimLeft(strings.TrimPrefix(scope, "~"), "/\\")
+	dir := filepath.Clean(filepath.Join(home, rest))
+	info, err := os.Stat(dir)
+	switch {
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR), err == nil && !info.IsDir():
+		return tilde(sessionProject, home) // папки нет: модель назвала несуществующую область
+	case err != nil:
+		return tilde(dir, home) // есть ли папка, не узнать — область модели остаётся как есть
+	}
+	tmp := filepath.Join(home, ".cache", "claude-tmp")
+	if rel, err := filepath.Rel(tmp, dir); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return tilde(sessionProject, home)
+	}
+	return tilde(projectDir(dir), home)
 }
 
 // projectDir resolves a cwd inside a worktree to the repository folder.
@@ -169,7 +197,8 @@ func (c *Config) Classify(ctx context.Context, model Model, p *Pending, home str
 	ref := Ref(ev.Session, ev.Line)
 	rec := Record{At: now, Said: ev.At, Session: ev.Session, Name: ev.Name, Ref: ref, Chars: len([]rune(ev.Text)),
 		Attempt: p.Attempts}
-	project := tilde(projectDir(ev.Cwd), home)
+	projectPath := projectDir(ev.Cwd)
+	project := tilde(projectPath, home)
 	candidates := Candidates(prior, project, ev.Text, ev.Session, c.Candidates)
 	ctx, cancel := context.WithTimeout(ctx, c.Timeout.D())
 	defer cancel()
@@ -202,10 +231,7 @@ func (c *Config) Classify(ctx context.Context, model Model, p *Pending, home str
 			rec.Dropped = append(rec.Dropped, it)
 			continue
 		}
-		if it.Scope != "global" && !strings.HasPrefix(it.Scope, "~") {
-			it.Scope = project
-		}
-		it.Scope = filepath.Clean(it.Scope)
+		it.Scope = normalizeScope(it.Scope, projectPath, home)
 		if !known[it.Supersedes] {
 			it.Supersedes = ""
 		}
