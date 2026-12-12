@@ -324,10 +324,20 @@ func busyMessage(t *orphans.Tree, now time.Time, result orphans.WindowResult, cw
 	if result.Progress == "unknown" {
 		status = "прогресс неизвестен"
 	}
-	return fmt.Sprintf("aguard orphans: %s, снятие не выполнялось.\nПроцесс: %s pid %d (%s), живёт %s; %s.\nСессия %d %s умерла; cwd %s.\nЕсли после разбора нужно снять: %s. Снимите после разбора.",
+	return fmt.Sprintf("aguard orphans: %s, снятие не выполнялось.\nПроцесс: %s pid %d (%s), живёт %s; %s.\nСессия %d %s умерла; cwd %s.\n%s",
 		status,
 		t.Root.Comm, t.Root.Pid, clip(t.Root.Args), policy.HumanAge(now.Sub(t.Root.StartAt)), busyDelta(result),
-		t.Session.Pid, t.Session.ID, cwd, busyCommand(t))
+		t.Session.Pid, t.Session.ID, cwd, busyRemoval(t))
+}
+
+// busyRemoval — кто и чем снимает работающее дерево: контейнер останавливает любой агент, а сигнал процессу мёртвой
+// сессии агенту не даст agent-signal-guard (12.12: akit-master дважды получил отказ) — его посылает пользователь.
+func busyRemoval(t *orphans.Tree) string {
+	if t.Container != "" {
+		return "Если после разбора нужно снять: " + busyCommand(t) + ". Снимите после разбора."
+	}
+	return "Если после разбора нужно снять — это делает пользователь в своём терминале: " + busyCommand(t) +
+		". Агенту сигнал чужому процессу запрещает agent-signal-guard: передайте команду пользователю, сами не посылайте."
 }
 
 // orphansAct снимает деревья, пишет журнал и шлёт сводки.

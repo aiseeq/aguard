@@ -390,7 +390,8 @@ func TestOrphansBusyActRepeatsAfter24Hours(t *testing.T) {
 	if !state.Busy[trees[0].RootKey()].Equal(now) {
 		t.Fatal("успешная доставка не отмечена")
 	}
-	if msg := <-received; !strings.Contains(msg, "kill -TERM 12345") || !strings.Contains(msg, "прирост за окно") {
+	if msg := <-received; !strings.Contains(msg, "kill -TERM 12345") || !strings.Contains(msg, "прирост за окно") ||
+		!strings.Contains(msg, "делает пользователь") || strings.Contains(msg, "Снимите после разбора") {
 		t.Fatalf("неполное письмо: %s", msg)
 	}
 	// У 23-часового срока активный получатель подтверждает, что отправки нет.
