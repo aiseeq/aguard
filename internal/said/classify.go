@@ -3,12 +3,15 @@ package said
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/worktree"
@@ -123,24 +126,27 @@ func projectScopes(home string) ([]string, error) {
 	return projects, nil
 }
 
-func validScope(scope, home string, projects []string) bool {
+// validScope — допустима ли область «~/…»: «~», корень ~/git или ~/work, проект из списка или папка внутри него, и
+// папка существует. Ошибка — сбой проверки, а не ответ «нет»: реплика остаётся в очереди.
+func validScope(scope, home string, projects []string) (bool, error) {
 	if scope == "~" {
-		return true
+		return true, nil
 	}
-	scope = filepath.Clean(scope)
 	rel, ok := strings.CutPrefix(scope, "~/")
 	if !ok || rel == "" || filepath.Clean(rel) != rel {
-		return false
+		return false, nil
 	}
-	if rel == "git" || rel == "work" {
-		return true
+	if rel != "git" && rel != "work" && !inProjectScope(scope, projects) {
+		return false, nil
 	}
-	path := filepath.Join(home, rel)
-	info, err := os.Stat(path)
-	if err != nil || !info.IsDir() {
-		return false
+	info, err := os.Stat(filepath.Join(home, rel))
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return false, nil
 	}
-	return inProjectScope(scope, projects)
+	if err != nil {
+		return false, fmt.Errorf("проверка области %s: %w", scope, err)
+	}
+	return info.IsDir(), nil
 }
 
 func inProjectScope(scope string, projects []string) bool {
@@ -155,23 +161,17 @@ func inProjectScope(scope string, projects []string) bool {
 	return false
 }
 
-func worktreeScope(scope, home string) string {
+// scopeOf — область модели в виде «~/…»: путь чистится, абсолютный путь в доме пишется через «~», папка внутри
+// worktree, где бы он ни лежал, — его основной репозиторий.
+func scopeOf(scope, home string) string {
+	scope = tilde(filepath.Clean(scope), home)
 	rel, ok := strings.CutPrefix(scope, "~/")
 	if !ok {
 		return scope
 	}
-	path := filepath.Join(home, filepath.FromSlash(rel))
-	root := filepath.Join(home, ".cache", "worktrees")
-	if !within(path, root) {
-		return scope
-	}
-	for dir := path; within(dir, root); dir = filepath.Dir(dir) {
-		repo, err := worktree.Repo(dir)
-		if err == nil && repo != "" {
+	for dir := filepath.Join(home, rel); dir != home && within(dir, home); dir = filepath.Dir(dir) {
+		if repo, err := worktree.Repo(dir); err == nil && repo != "" {
 			return tilde(repo, home)
-		}
-		if dir == root {
-			break
 		}
 	}
 	return scope
@@ -299,10 +299,16 @@ func (c *Config) Classify(ctx context.Context, model Model, p *Pending, home str
 			rec.Dropped = append(rec.Dropped, it)
 			continue
 		}
-		it.Scope = filepath.Clean(it.Scope)
-		it.Scope = worktreeScope(it.Scope, home)
-		if it.Scope != "global" && it.Scope != "~" && !validScope(it.Scope, home, projects) {
-			it.Scope = project
+		if it.Scope != "global" {
+			it.Scope = scopeOf(it.Scope, home)
+			ok, err := validScope(it.Scope, home, projects)
+			if err != nil {
+				rec.Err, rec.Down = err.Error(), true
+				return rec, nil
+			}
+			if !ok {
+				it.Scope = project
+			}
 		}
 		if !known[it.Supersedes] {
 			it.Supersedes = ""

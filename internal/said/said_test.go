@@ -276,6 +276,74 @@ func TestClassifyCleansTrailingSlashFromListedProjectScope(t *testing.T) {
 	}
 }
 
+// Область — worktree внутри корня проектов или абсолютный путь в доме: запись получает основной репозиторий в виде «~/…».
+func TestClassifyScopeWorktreeInRootAndAbsolutePath(t *testing.T) {
+	c := Default()
+	home := t.TempDir()
+	repo := filepath.Join(home, "work", "shop")
+	wt := filepath.Join(home, "git", "shop-fix")
+	gitdir := filepath.Join(repo, ".git", "worktrees", "shop-fix")
+	for _, dir := range []string{filepath.Join(home, "git", "alpha"), gitdir, filepath.Join(wt, "sub")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: "+gitdir+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := &Pending{Event: Event{Text: "правило и решение", Cwd: filepath.Join(home, "git", "alpha"), Session: "session01",
+		Name: "alpha-master"}}
+	out := `{"items":[{"kind":"rule","quote":"правило","scope":"~/git/shop-fix/sub","words":"w"},
+		{"kind":"decision","quote":"решение","scope":"` + repo + `/","words":"w"}]}`
+	_, entries := c.Classify(context.Background(), fake(out, nil), p, home, nil, time.Now())
+	if len(entries) != 2 || entries[0].Scope != "~/work/shop" || entries[1].Scope != "~/work/shop" {
+		t.Fatalf("области: %+v", entries)
+	}
+}
+
+// Корня ~/work нет: область «~/work» — несуществующая папка, запись получает проект сессии.
+func TestClassifyMissingSpaceRootFallsBack(t *testing.T) {
+	c := Default()
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, "git", "alpha"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := &Pending{Event: Event{Text: "решение", Cwd: filepath.Join(home, "git", "alpha"), Session: "session01",
+		Name: "alpha-master"}}
+	_, entries := c.Classify(context.Background(), fake(`{"items":[{"kind":"decision","quote":"решение","scope":"~/work","words":"w"}]}`, nil),
+		p, home, nil, time.Now())
+	if len(entries) != 1 || entries[0].Scope != "~/git/alpha" {
+		t.Fatalf("отсутствующий корень принят: %+v", entries)
+	}
+}
+
+// Проверить папку проекта не удалось (не отсутствие, а отказ): это сбой, реплика не размечается и остаётся в очереди,
+// правило не уходит в проект сессии.
+func TestClassifyScopeStatFailureIsDown(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root обходит права")
+	}
+	c := Default()
+	home := t.TempDir()
+	for _, dir := range []string{filepath.Join(home, "git", "alpha"), filepath.Join(home, "work", "shop")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	work := filepath.Join(home, "work")
+	if err := os.Chmod(work, 0o400); err != nil { // список читается, проход внутрь запрещён
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(work, 0o700) })
+	p := &Pending{Event: Event{Text: "правило", Cwd: filepath.Join(home, "git", "alpha"), Session: "session01",
+		Name: "alpha-master"}}
+	rec, entries := c.Classify(context.Background(), fake(`{"items":[{"kind":"rule","quote":"правило","scope":"~/work/shop","words":"w"}]}`, nil),
+		p, home, nil, time.Now())
+	if !rec.Down || rec.Err == "" || len(entries) != 0 {
+		t.Fatalf("сбой проверки области не отмечен как Down: rec=%+v entries=%+v", rec, entries)
+	}
+}
+
 func TestClassifyShortAgreementWritesAboutIntoWords(t *testing.T) {
 	c := Default()
 	p := &Pending{Event: Event{At: time.Now(), Text: "да", Cwd: "/h/git/x", Session: "session01", Name: "x-master", Line: 9},
@@ -544,7 +612,8 @@ func TestSaidPromptLimitsProjectScopesToInputList(t *testing.T) {
 	for _, phrase := range []string{"относится к другому проекту", "Упоминание проекта только в прежних записях-кандидатах",
 		"Временные папки никогда не являются scope", "Только если реплика лида или админа именно о деле одного проекта",
 		"Одного упоминания проекта в вопросе недостаточно", "личный или общий критерий пользователя",
-		"имеет приоритет над общим выбором другого проекта в пункте 2"} {
+		"имеет приоритет над общим выбором другого проекта в пункте 2", "сказанное (правило, решение или поручение) относится к другому проекту",
+		"Явно названное другое пространство выбирается так у любой сессии"} {
 		if !strings.Contains(Prompt, phrase) {
 			t.Errorf("prompt misses project scope constraint %q", phrase)
 		}
