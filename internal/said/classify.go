@@ -86,16 +86,18 @@ func tilde(path, home string) string {
 	return path
 }
 
-// projectDir resolves a cwd inside a worktree to the repository folder.
+// projectDir resolves a cwd inside a worktree to the repository folder, and a cwd inside an ordinary repository to its
+// root: a session working in a subfolder speaks for the whole project (said.tsv 12.12: 31 records of llmark-master
+// with project ~/git/llmark/tool/cmd/worker).
 func projectDir(cwd string) string {
 	for dir := cwd; ; dir = filepath.Dir(dir) {
 		repo, err := worktree.Repo(dir)
 		if err == nil && repo != "" {
 			return repo
 		}
-		// A malformed .git file marks the worktree root too; retain the event cwd.
+		// A .git directory or a malformed .git file marks the repository root.
 		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
-			return cwd
+			return dir
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {

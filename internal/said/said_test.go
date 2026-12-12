@@ -658,6 +658,7 @@ func TestWorktreeProject(t *testing.T) {
 		{"worktree root", wt, repo},
 		{"nested worktree folder", nested, repo},
 		{"nested git directory", filepath.Join(wt, "nested"), filepath.Join(wt, "nested")},
+		{"subfolder of a git directory", filepath.Join(wt, "nested", "sub"), filepath.Join(wt, "nested")},
 		{"nested malformed git file", brokenNested, brokenNested},
 		{"ordinary folder", ordinary, ordinary},
 		{"broken git file", broken, broken},
