@@ -116,10 +116,12 @@ func sessionProject(ev *Event, home string, projects []string) (string, error) {
 	dir := projectDir(ev.Cwd)
 	if tempDir(dir, home) {
 		t, err := session.Describe(session.ProjectsDir(home), ev.Session)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return "~", nil
+		case err != nil:
 			return "", fmt.Errorf("проект сессии из временной папки: %w", err)
-		}
-		if err != nil || t.Cwd == "" || tempDir(t.Cwd, home) {
+		case t.Cwd == "" || tempDir(t.Cwd, home):
 			return "~", nil
 		}
 		dir = projectDir(t.Cwd)
