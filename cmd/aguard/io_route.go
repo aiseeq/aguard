@@ -949,7 +949,7 @@ func ioRouteLetter(act ioroute.Action, full []iowatch.Case, alertMin time.Durati
 	if act.Why == ioroute.WhyMachine || act.Why == ioroute.WhyAfter {
 		writeRouteCases(&b, act.Cases)
 	}
-	if len(act.Cases) > 0 && act.Cases[0].UserFreeze {
+	if len(act.Cases) > 0 && act.Cases[0].UserFreeze && act.Why != ioroute.WhyMachine && act.Why != ioroute.WhyAfter {
 		writeRouteCases(&b, act.Cases)
 	}
 	if len(full) > 0 {
@@ -1176,27 +1176,12 @@ type freezeOverlap struct {
 	route   ioroute.Case
 }
 
-// freezeCulprit — виновник фриза c: самый долгий из его машинных случаев в кеше; nil — случаев нет.
-func (s *ioService) freezeCulprit(c *iowatch.Case) *iowatch.Case {
-	var culprit *iowatch.Case
-	for i := range s.cases {
-		if machine := &s.cases[i]; freezeOverlapsMachine(c, machine) && (culprit == nil || machine.DurMS > culprit.DurMS) {
-			culprit = machine
-		}
-	}
-	return culprit
-}
-
-func freezeOverlapsMachine(c, machine *iowatch.Case) bool {
-	return machine.UserFreeze == nil && slices.Contains(c.UserFreeze.Overlaps, machine.Start)
-}
-
 // freezeOverlaps — машинные случаи фриза c; best — самый долгий, виновник (-1 — случаев нет).
 func (s *ioService) freezeOverlaps(c *iowatch.Case) (overlaps []freezeOverlap, best int) {
 	best = -1
 	for i := range s.cases {
 		machine := &s.cases[i]
-		if !freezeOverlapsMachine(c, machine) {
+		if machine.UserFreeze != nil || !slices.Contains(c.UserFreeze.Overlaps, machine.Start) {
 			continue
 		}
 		o := freezeOverlap{machine: machine}
@@ -1328,24 +1313,42 @@ func (s *ioService) sendLeadLetter(cfg iowatch.Config, why ioroute.Why, msg stri
 	s.leadLetters.start(s.ctx, &s.letters, ioLetterJob{To: cfg.Lead, Why: why, Message: msg, At: at.Round(0), DurMS: dur, SendAuth: cfg.SendAuth}, "")
 }
 
-// fullCases — сводки случаев действия из кеша службы (по началу). У фриза пользователя своей машинной сводки нет:
-// в письмо идёт сводка его виновника (freezeOverlaps), а без виновника — ничего.
+// fullCases — машинные сводки случаев действия из кеша службы (по началу), каждая один раз. У фриза пользователя своей
+// машинной сводки нет: в письмо идут сводки машинных случаев, забранных им при маршруте (RoutedWith; самый долгий из
+// них — виновник), а без них — ничего.
 func (s *ioService) fullCases(cases []ioroute.Case) []iowatch.Case {
 	out := make([]iowatch.Case, 0, len(cases))
-	for _, rc := range cases {
-		for i := len(s.cases) - 1; i >= 0; i-- {
-			if !s.cases[i].Start.Equal(rc.Start) || (s.cases[i].UserFreeze != nil) != rc.UserFreeze {
-				continue
+	for i := range cases {
+		if !cases[i].UserFreeze {
+			s.appendMachineCase(&out, cases[i].Start)
+			continue
+		}
+		for j := len(s.cases) - 1; j >= 0; j-- {
+			if uf := s.cases[j].UserFreeze; uf != nil && s.cases[j].Start.Equal(cases[i].Start) {
+				for _, start := range uf.RoutedWith {
+					s.appendMachineCase(&out, start)
+				}
+				break
 			}
-			if !rc.UserFreeze {
-				out = append(out, s.cases[i])
-			} else if culprit := s.freezeCulprit(&s.cases[i]); culprit != nil {
-				out = append(out, *culprit)
-			}
-			break
 		}
 	}
 	return out
+}
+
+// appendMachineCase дописывает машинный случай с началом start из кеша, если его ещё нет в out: виновник фриза
+// пользователя бывает и среди случаев действия.
+func (s *ioService) appendMachineCase(out *[]iowatch.Case, start time.Time) {
+	for i := range *out {
+		if (*out)[i].Start.Equal(start) {
+			return
+		}
+	}
+	for j := len(s.cases) - 1; j >= 0; j-- {
+		if s.cases[j].UserFreeze == nil && s.cases[j].Start.Equal(start) {
+			*out = append(*out, s.cases[j])
+			return
+		}
+	}
 }
 
 func (a *app) ioLogLetter(to, why, msg string, dur int64) {
