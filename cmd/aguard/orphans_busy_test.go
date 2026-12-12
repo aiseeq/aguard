@@ -478,6 +478,19 @@ func TestOrphansBusyMessageSaysUnknownProgress(t *testing.T) {
 	}
 }
 
+// Сигнал процессу мёртвой сессии агенту не даст agent-signal-guard: журнал и план называют исполнителем пользователя,
+// контейнер агент останавливает сам.
+func TestOrphansBusyActionNamesUser(t *testing.T) {
+	_, _, trees, _, _, _ := busyOrphanFixture(t)
+	if action := busyAction(&trees[0], orphans.WindowResult{}); !strings.Contains(action, "kill -TERM") || !strings.Contains(action, "посылает пользователь") {
+		t.Fatalf("строка журнала: %q", action)
+	}
+	trees[0].Container = "abcdef0123456789"
+	if action := busyAction(&trees[0], orphans.WindowResult{}); !strings.Contains(action, "podman ") || strings.Contains(action, "пользователь") {
+		t.Fatalf("строка журнала контейнера: %q", action)
+	}
+}
+
 func TestOrphansLockWaitBusyMessageDefersToMaster(t *testing.T) {
 	_, _, trees, _, _, now := busyOrphanFixture(t)
 	trees[0].Reason = "ждёт замка"

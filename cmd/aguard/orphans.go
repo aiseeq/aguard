@@ -284,7 +284,7 @@ func busyAction(t *orphans.Tree, result orphans.WindowResult) string {
 		}
 		return "ожидание замка неизвестно, снимать — решение мастера"
 	}
-	return busyDelta(result) + "; " + busyCommand(t)
+	return busyDelta(result) + "; " + busyCommandBy(t)
 }
 
 func busyDelta(result orphans.WindowResult) string {
@@ -328,6 +328,15 @@ func busyMessage(t *orphans.Tree, now time.Time, result orphans.WindowResult, cw
 		status,
 		t.Root.Comm, t.Root.Pid, clip(t.Root.Args), policy.HumanAge(now.Sub(t.Root.StartAt)), busyDelta(result),
 		t.Session.Pid, t.Session.ID, cwd, busyRemoval(t))
+}
+
+// busyCommandBy — команда снятия с исполнителем для журнала и плана: сигнал процессу мёртвой сессии посылает только
+// пользователь.
+func busyCommandBy(t *orphans.Tree) string {
+	if t.Container != "" {
+		return busyCommand(t)
+	}
+	return busyCommand(t) + " (посылает пользователь: агенту сигнал чужому процессу запрещает agent-signal-guard)"
 }
 
 // busyRemoval — кто и чем снимает работающее дерево: контейнер останавливает любой агент, а сигнал процессу мёртвой
@@ -538,7 +547,7 @@ func (a *app) printPlan(trees []orphans.Tree, info map[string]orphans.SessionInf
 		in := info[t.Session.ID]
 		action := planText(t)
 		if t.Verdict == orphans.Busy {
-			action = t.Reason + "; ручное снятие: " + busyCommand(t)
+			action = t.Reason + "; ручное снятие: " + busyCommandBy(t)
 		}
 		fmt.Fprintf(a.out, "[%s] %s pid %d, процессов %d, жил %s — %s\n    сессия %d %s, cwd %s; cwd процесса %s\n    действие: %s\n    :: %s\n",
 			t.Verdict, t.Root.Comm, t.Root.Pid, len(t.Members), policy.HumanAge(now.Sub(t.Root.StartAt)), t.Reason,

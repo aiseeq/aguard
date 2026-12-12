@@ -260,6 +260,9 @@ func TestStrayMessageStorm(t *testing.T) {
 		list = append(list, Stray{Detail: Detail{Pid: i + 1, Cgroup: sessionCg}, Comm: "x", CPU: float64(i)})
 	}
 	msg := StrayMessage("pc", list, false, "sc2demu-master")
+	if !strings.Contains(msg, "передай PID пользователю") {
+		t.Fatalf("письмо не называет исполнителя снятия чужого дерева: %s", msg)
+	}
 	if !strings.Contains(msg, "(500)") || !strings.Contains(msg, "pid 500 ") || strings.Contains(msg, "pid 1 ") ||
 		!strings.Contains(msg, "… и ещё 495") || !strings.Contains(msg, "sc2demu-master нет в сессиях") {
 		t.Fatalf("%s", msg)

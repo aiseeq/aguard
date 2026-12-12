@@ -441,6 +441,6 @@ func StrayMessage(host string, strays []Stray, repeat bool, absent string) strin
 		fmt.Fprintf(&b, "\n- pid %d %s, живёт %s, процессора %s, сейчас %.0f %% ядра, потомков %d, cwd %s, %s: `%s`", s.Pid, s.Comm,
 			bgtask.Span(s.Age), bgtask.Span(time.Duration(s.CPU)*time.Second), s.Rate*100, s.Descend, s.Cwd, unitOf(s.Cgroup), CleanCmd(s.Cmd))
 	}
-	b.WriteString("\nНичего не снимаю. Не нужен — сними дерево (TERM может держать, тогда KILL). Нужен как фон — запусти службой (`systemd-run --user`), о ней не пишу.")
+	b.WriteString("\nНичего не снимаю. Не нужен и он из твоей сессии — сними дерево (TERM может держать, тогда KILL); из чужой или умершей сессии — передай PID пользователю: такой сигнал агенту не даст agent-signal-guard. Нужен как фон — запусти службой (`systemd-run --user`), о ней не пишу.")
 	return b.String()
 }
