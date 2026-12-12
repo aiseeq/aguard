@@ -65,7 +65,7 @@ func TestDiskFactsStopsWaitingForGrandchildStdoutOnCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	marker := filepath.Join(tmp, "child.pid")
-	graft := "#!/bin/sh\nsleep 60 & child=$!\nprintf '%s\\n' \"$child\" > \"$GRAFT_TEST_MARKER\"\necho x\nwait \"$child\"\n"
+	graft := "#!/bin/sh\nsleep 60 & child=$!\nprintf '%s\\n' \"$child\" > \"$GRAFT_TEST_MARKER.tmp\" && mv \"$GRAFT_TEST_MARKER.tmp\" \"$GRAFT_TEST_MARKER\"\necho x\nwait \"$child\"\n"
 	if err := os.WriteFile(filepath.Join(bin, "graft"), []byte(graft), 0o700); err != nil {
 		t.Fatal(err)
 	}
