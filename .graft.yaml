@@ -31,6 +31,7 @@ tasks:
   # Запущенные консоли держат старый cl, новые получат новый. Конфиги кладутся, только если их ещё нет.
   install:
     desc: aguard в ~/.local/bin с user-службой, cl в ~/bin
+    heavy: true # с зависимостями 22–39 мин (graft stats 12.12): ждёт очереди тяжёлых, как просит graft
     deps: [race, build]
     run:
       - {install: bin/aguard, to: ~/.local/bin}
