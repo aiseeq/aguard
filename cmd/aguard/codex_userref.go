@@ -305,7 +305,15 @@ func userEventFromSource(ref string, source transcript.Source, events []transcri
 		}
 		return false
 	}
+	// Запись с UUID должна найтись в файле: иначе файл по этому пути уже другой, и признак sdk не той записи.
+	needUUID, seen := false, false
+	for i := range events {
+		needUUID = needUUID || events[i].UUID != ""
+	}
 	meta, err := transcript.Read(source.Path, func(raw []byte) bool {
+		for i := range events {
+			seen = seen || events[i].UUID != "" && bytes.Contains(raw, []byte(`"uuid":"`+events[i].UUID+`"`))
+		}
 		if bytes.Contains(raw, sdkEntrypoint) && own(raw) {
 			why = "запущена программой"
 		}
@@ -318,6 +326,9 @@ func userEventFromSource(ref string, source transcript.Source, events []transcri
 	if err != nil {
 		return userEvent{}, fmt.Errorf("%w: ссылка %s: чья сессия: %w", errTLUnavailable, ref, err)
 	}
+	if needUUID && !seen {
+		return userEvent{}, fmt.Errorf("ссылка %s: записи нет в %s: %w", ref, source.Path, errSessionFileGone)
+	}
 	if meta.Originator != "" && meta.Originator != codexTUI {
 		why = meta.Originator
 	}
@@ -327,7 +338,8 @@ func userEventFromSource(ref string, source transcript.Source, events []transcri
 	return ev, nil
 }
 
-// errSessionFileGone — файл сессии удалён: реплика есть в базе, но признак «запущена программой» есть только в файле.
+// errSessionFileGone — файла сессии или записи в нём нет: реплика есть в базе, но признак «запущена программой» есть
+// только в файле.
 // В окне одобрения (codexWindow, 7 суток) файла это не касается: Claude Code хранит транскрипт 14 суток от последней
 // записи (cleanupPeriodDays), поэтому отказ задевает лишь старые окна.
 var errSessionFileGone = errors.New("файла сессии нет — чья она, не проверить")

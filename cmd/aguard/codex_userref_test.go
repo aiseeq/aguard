@@ -525,6 +525,17 @@ func TestUserEventFromSourceRejectsGoneFile(t *testing.T) {
 	if !errors.Is(err, errSessionFileGone) || errors.Is(err, errTLUnavailable) {
 		t.Fatalf("удалённый файл: %v", err)
 	}
+	// Файл по тому же пути уже с другими записями: найденной в нём нет — тоже не слово пользователя.
+	other := filepath.Join(t.TempDir(), "other.jsonl")
+	line := `{"type":"user","entrypoint":"cli","uuid":"другая","origin":{"kind":"human"},"timestamp":"2026-11-22T13:50:05Z","message":{"role":"user","content":"x"}}` + "\n"
+	if err := os.WriteFile(other, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = userEventFromSource("abcd1234:5", transcript.Source{Path: other},
+		[]transcript.Event{{Role: transcript.User, Text: "сбрось при 100%", Time: time.Now(), UUID: "та-самая"}})
+	if !errors.Is(err, errSessionFileGone) {
+		t.Fatalf("запись не из файла: %v", err)
+	}
 }
 
 // Роль user у брифа бойца и суб-агента — не слово пользователя.
