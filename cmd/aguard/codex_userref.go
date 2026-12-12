@@ -287,55 +287,65 @@ func userEventFromSource(ref string, source transcript.Source, events []transcri
 	if restart.IsCLLine(userWords(ev)) {
 		return userEvent{}, fmt.Errorf("ссылка %s: реплика от cl, а не слово пользователя", ref)
 	}
+	why, err := recordOrigin(ref, source, events)
+	if err != nil {
+		return userEvent{}, err
+	}
+	if why != "" {
+		return userEvent{}, fmt.Errorf("ссылка %s: сессия не пользователя (%s)", ref, why)
+	}
+	return ev, nil
+}
+
+// recordOrigin — чья реплика по файлу сессии: "" — пользователя, иначе причина (суб-агент, запущена программой,
+// originator codex). Файла или самой записи в нём нет — errSessionFileGone: признак sdk есть только в файле.
+func recordOrigin(ref string, source transcript.Source, events []transcript.Event) (string, error) {
 	why := ""
 	if source.ParentID != "" {
 		why = "суб-агент"
 	}
+	// Запись с UUID должна найтись в файле: иначе файл по этому пути уже другой, и признак sdk не той записи.
+	needUUID, noUUID, seen := false, false, false
 	for i := range events {
 		if events[i].Sidechain {
 			why = "суб-агент"
 		}
-	}
-	// Метка — у самой записи: cl сжимает беседу пользователя через claude -p --resume, и чужие записи sdk в ней бывают.
-	own := func(raw []byte) bool {
-		for i := range events {
-			if id := events[i].UUID; id == "" || bytes.Contains(raw, []byte(`"uuid":"`+id+`"`)) {
-				return true
-			}
-		}
-		return false
-	}
-	// Запись с UUID должна найтись в файле: иначе файл по этому пути уже другой, и признак sdk не той записи.
-	needUUID, seen := false, false
-	for i := range events {
 		needUUID = needUUID || events[i].UUID != ""
+		noUUID = noUUID || events[i].UUID == ""
 	}
 	meta, err := transcript.Read(source.Path, func(raw []byte) bool {
-		for i := range events {
-			seen = seen || events[i].UUID != "" && bytes.Contains(raw, []byte(`"uuid":"`+events[i].UUID+`"`))
-		}
-		if bytes.Contains(raw, sdkEntrypoint) && own(raw) {
+		// Метка — у самой записи: cl сжимает беседу пользователя через claude -p --resume, и чужие записи sdk в ней бывают.
+		mine := hasEventUUID(raw, events)
+		seen = seen || mine
+		if bytes.Contains(raw, sdkEntrypoint) && (mine || noUUID) {
 			why = "запущена программой"
 		}
 		return bytes.Contains(raw, []byte(`"session_meta"`))
 	}, func(transcript.Event) {})
 	// Файла нет — признак sdk не прочитать, а в базе его нет: такая реплика не засчитывается за слово пользователя.
 	if errors.Is(err, fs.ErrNotExist) {
-		return userEvent{}, fmt.Errorf("ссылка %s: %s: %w", ref, source.Path, errSessionFileGone)
+		return "", fmt.Errorf("ссылка %s: %s: %w", ref, source.Path, errSessionFileGone)
 	}
 	if err != nil {
-		return userEvent{}, fmt.Errorf("%w: ссылка %s: чья сессия: %w", errTLUnavailable, ref, err)
+		return "", fmt.Errorf("%w: ссылка %s: чья сессия: %w", errTLUnavailable, ref, err)
 	}
 	if needUUID && !seen {
-		return userEvent{}, fmt.Errorf("ссылка %s: записи нет в %s: %w", ref, source.Path, errSessionFileGone)
+		return "", fmt.Errorf("ссылка %s: записи нет в %s: %w", ref, source.Path, errSessionFileGone)
 	}
 	if meta.Originator != "" && meta.Originator != codexTUI {
 		why = meta.Originator
 	}
-	if why != "" {
-		return userEvent{}, fmt.Errorf("ссылка %s: сессия не пользователя (%s)", ref, why)
+	return why, nil
+}
+
+// hasEventUUID — строка файла — одна из записей реплики (по UUID).
+func hasEventUUID(raw []byte, events []transcript.Event) bool {
+	for i := range events {
+		if id := events[i].UUID; id != "" && bytes.Contains(raw, []byte(`"uuid":"`+id+`"`)) {
+			return true
+		}
 	}
-	return ev, nil
+	return false
 }
 
 // errSessionFileGone — файла сессии или записи в нём нет: реплика есть в базе, но признак «запущена программой» есть
