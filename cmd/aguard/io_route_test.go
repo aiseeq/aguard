@@ -2259,8 +2259,9 @@ func TestIOTicketKeepsEarlyCaseBounds(t *testing.T) {
 	}
 }
 
-// TestUserFreezeLetterSummarisesCulpritNotFreeze: the letter about a user freeze carries the culprit machine case summary,
-// not the zero summary of the freeze case itself (letters to lead 10.12 19:26 and 11.12 23:18, freeze-letter-empty-part).
+// TestUserFreezeLetterSummarisesCulpritNotFreeze: the letter about a user freeze carries the summaries of the machine
+// cases it took at routing, not the zero summary of the freeze case itself (letters to lead 10.12 19:26 and 11.12 23:18,
+// freeze-letter-empty-part); a longer overlap found after routing does not change it, and a case in both is summarised once.
 func TestUserFreezeLetterSummarisesCulpritNotFreeze(t *testing.T) {
 	a, _ := testIOApp(t)
 	s := testIOService(t, a)
@@ -2269,15 +2270,24 @@ func TestUserFreezeLetterSummarisesCulpritNotFreeze(t *testing.T) {
 		Culprits: &iowatch.Culprit{Main: "/system.slice/unowned.service", MainWrite: 10 << 20}}
 	user := iowatch.Case{Start: at, End: at, UserFreeze: &iowatch.UserFreeze{Overlaps: []time.Time{machine.Start}}}
 	s.cases = []iowatch.Case{machine, user}
+	// routing records the cases the letter takes (routeUserFreezePending)
 	overlaps, best := s.freezeOverlaps(&s.cases[1])
+	s.cases[1].UserFreeze.RoutedWith = []time.Time{overlaps[best].machine.Start}
 	rc := userFreezeCase(&s.cases[1], "", overlaps, best)
+	later := iowatch.Case{Start: at.Add(time.Second), End: at.Add(5 * time.Second), DurMS: 4000}
+	s.cases = append(s.cases, later)
+	s.cases[1].UserFreeze.Overlaps = append(s.cases[1].UserFreeze.Overlaps, later.Start)
 	full := s.fullCases([]ioroute.Case{rc})
 	if len(full) != 1 || full[0].DurMS != machine.DurMS || full[0].UserFreeze != nil {
-		t.Fatalf("letter summary case = %+v, want culprit machine case", full)
+		t.Fatalf("letter summary cases = %+v, want the culprit taken at routing", full)
+	}
+	machineRoute := ioroute.Case{Start: machine.Start, End: machine.End, DurMS: machine.DurMS}
+	if got := s.fullCases([]ioroute.Case{machineRoute, rc}); len(got) != 1 {
+		t.Fatalf("culprit summarised %d times", len(got))
 	}
 	lone := iowatch.Case{Start: at.Add(time.Minute), End: at.Add(time.Minute), UserFreeze: &iowatch.UserFreeze{}}
 	s.cases = append(s.cases, lone)
-	alone := userFreezeCase(&s.cases[2], "", nil, -1)
+	alone := userFreezeCase(&s.cases[3], "", nil, -1)
 	if got := s.fullCases([]ioroute.Case{alone}); len(got) != 0 {
 		t.Fatalf("freeze without culprit got a summary: %+v", got)
 	}
