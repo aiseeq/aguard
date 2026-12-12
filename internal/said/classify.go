@@ -166,23 +166,26 @@ func inProjectScope(scope string, projects []string) bool {
 // scopeOf — область модели в виде «~/…»: путь чистится, абсолютный путь в доме пишется через «~», папка внутри
 // worktree, где бы он ни лежал, — его основной репозиторий.
 func scopeOf(scope, home string) string {
-	scope = tilde(filepath.Clean(scope), home)
-	rel, ok := strings.CutPrefix(scope, "~/")
-	if !ok {
+	scope = filepath.Clean(scope)
+	path := scope
+	if rel, ok := strings.CutPrefix(scope, "~/"); ok {
+		path = filepath.Join(home, rel)
+	} else if !filepath.IsAbs(scope) {
 		return scope
 	}
-	for dir := filepath.Join(home, rel); dir != home && within(dir, home); dir = filepath.Dir(dir) {
+	for dir := path; dir != home; {
 		if repo, err := worktree.Repo(dir); err == nil && repo != "" {
 			return tilde(repo, home)
 		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
 	}
-	return scope
+	return tilde(scope, home)
 }
 
-func within(path, root string) bool {
-	rel, err := filepath.Rel(root, path)
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
-}
 
 // Input — текст для модели: сессия, время, конец сообщения агента, реплика и прежние записи-кандидаты.
 func Input(p *Pending, home string, candidates []Entry, projects []string) (string, error) {

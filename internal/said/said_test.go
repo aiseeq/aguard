@@ -301,6 +301,30 @@ func TestClassifyScopeWorktreeInRootAndAbsolutePath(t *testing.T) {
 	}
 }
 
+// Область — абсолютный путь в worktree вне дома: запись получает его основной репозиторий в доме, не проект сессии.
+func TestClassifyScopeWorktreeOutsideHome(t *testing.T) {
+	c := Default()
+	home := t.TempDir()
+	repo := filepath.Join(home, "work", "shop")
+	gitdir := filepath.Join(repo, ".git", "worktrees", "shop-tmp")
+	wt := filepath.Join(t.TempDir(), "shop-tmp")
+	for _, dir := range []string{filepath.Join(home, "git", "alpha"), gitdir, filepath.Join(wt, "sub")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: "+gitdir+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := &Pending{Event: Event{Text: "правило", Cwd: filepath.Join(home, "git", "alpha"), Session: "session01",
+		Name: "alpha-master"}}
+	out := `{"items":[{"kind":"rule","quote":"правило","scope":"` + filepath.Join(wt, "sub") + `","words":"w"}]}`
+	_, entries := c.Classify(context.Background(), fake(out, nil), p, home, nil, time.Now())
+	if len(entries) != 1 || entries[0].Scope != "~/work/shop" || entries[0].Project != "~/git/alpha" {
+		t.Fatalf("worktree вне дома: %+v", entries)
+	}
+}
+
 // Корня ~/work нет: область «~/work» — несуществующая папка, запись получает проект сессии.
 func TestClassifyMissingSpaceRootFallsBack(t *testing.T) {
 	c := Default()
