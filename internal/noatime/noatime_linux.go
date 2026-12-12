@@ -136,6 +136,9 @@ func walkStat(path, parent string, name []byte, typeID uint8, st *unix.Stat_t, f
 	for _, child := range entries {
 		childName := names[child.start : child.start+child.length]
 		if err := fstatatNoAlloc(fd, childName, &childStat); err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				continue // запись удалили после чтения папки: её нет, и это не нечитаемое
+			}
 			childNameString := unsafe.String(unsafe.SliceData(childName), len(childName))
 			childPath := filepath.Join(path, childNameString)
 			if err := fn(path, childName, 0, nil, pathError("lstat", childPath, err)); err != nil {

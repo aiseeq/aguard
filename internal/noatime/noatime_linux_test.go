@@ -2,6 +2,8 @@ package noatime
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -36,5 +38,33 @@ func TestOpenatDoesNotRetryOtherErrors(t *testing.T) {
 	_, err := Openat(unix.AT_FDCWD, "/some/dir", unix.O_RDONLY, 0)
 	if !errors.Is(err, want) || calls != 1 {
 		t.Fatalf("Openat error = %v, calls=%d; want %v, 1 call", err, calls, want)
+	}
+}
+
+// TestWalkDirStatSkipsEntryRemovedAfterRead: an entry gone between getdents and fstatat is skipped, not reported as an error.
+func TestWalkDirStatSkipsEntryRemovedAfterRead(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"a", "b", "c"} {
+		if err := os.WriteFile(filepath.Join(root, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var seen []string
+	var errs []error
+	err := WalkDirStat(root, func(parent string, name []byte, _ uint8, _ *unix.Stat_t, err error) error {
+		if err != nil {
+			errs = append(errs, err)
+			return nil
+		}
+		seen = append(seen, string(name))
+		if string(name) == "a" {
+			if err := os.Remove(filepath.Join(root, "b")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return nil
+	})
+	if err != nil || len(errs) != 0 || len(seen) != 3 || seen[1] != "a" || seen[2] != "c" {
+		t.Fatalf("seen=%q errs=%v err=%v", seen, errs, err)
 	}
 }
