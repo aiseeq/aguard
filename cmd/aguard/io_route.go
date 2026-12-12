@@ -1176,12 +1176,27 @@ type freezeOverlap struct {
 	route   ioroute.Case
 }
 
+// freezeCulprit — виновник фриза c: самый долгий из его машинных случаев в кеше; nil — случаев нет.
+func (s *ioService) freezeCulprit(c *iowatch.Case) *iowatch.Case {
+	var culprit *iowatch.Case
+	for i := range s.cases {
+		if machine := &s.cases[i]; freezeOverlapsMachine(c, machine) && (culprit == nil || machine.DurMS > culprit.DurMS) {
+			culprit = machine
+		}
+	}
+	return culprit
+}
+
+func freezeOverlapsMachine(c, machine *iowatch.Case) bool {
+	return machine.UserFreeze == nil && slices.Contains(c.UserFreeze.Overlaps, machine.Start)
+}
+
 // freezeOverlaps — машинные случаи фриза c; best — самый долгий, виновник (-1 — случаев нет).
 func (s *ioService) freezeOverlaps(c *iowatch.Case) (overlaps []freezeOverlap, best int) {
 	best = -1
 	for i := range s.cases {
 		machine := &s.cases[i]
-		if machine.UserFreeze != nil || !slices.Contains(c.UserFreeze.Overlaps, machine.Start) {
+		if !freezeOverlapsMachine(c, machine) {
 			continue
 		}
 		o := freezeOverlap{machine: machine}
@@ -1313,15 +1328,21 @@ func (s *ioService) sendLeadLetter(cfg iowatch.Config, why ioroute.Why, msg stri
 	s.leadLetters.start(s.ctx, &s.letters, ioLetterJob{To: cfg.Lead, Why: why, Message: msg, At: at.Round(0), DurMS: dur, SendAuth: cfg.SendAuth}, "")
 }
 
-// fullCases — сводки случаев действия из кеша службы (по началу).
+// fullCases — сводки случаев действия из кеша службы (по началу). У фриза пользователя своей машинной сводки нет:
+// в письмо идёт сводка его виновника (freezeOverlaps), а без виновника — ничего.
 func (s *ioService) fullCases(cases []ioroute.Case) []iowatch.Case {
 	out := make([]iowatch.Case, 0, len(cases))
 	for _, rc := range cases {
 		for i := len(s.cases) - 1; i >= 0; i-- {
-			if s.cases[i].Start.Equal(rc.Start) && (s.cases[i].UserFreeze != nil) == rc.UserFreeze {
-				out = append(out, s.cases[i])
-				break
+			if !s.cases[i].Start.Equal(rc.Start) || (s.cases[i].UserFreeze != nil) != rc.UserFreeze {
+				continue
 			}
+			if !rc.UserFreeze {
+				out = append(out, s.cases[i])
+			} else if culprit := s.freezeCulprit(&s.cases[i]); culprit != nil {
+				out = append(out, *culprit)
+			}
+			break
 		}
 	}
 	return out
