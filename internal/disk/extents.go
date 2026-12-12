@@ -8,6 +8,8 @@ import (
 	"slices"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 // Занятое место на btrfs — по экстентам (FIEMAP), а не по st_blocks: reflink-копии и снимки делят экстенты, du
@@ -65,18 +67,20 @@ type span struct {
 var errNoFiemap = errors.New("FIEMAP не поддержан")
 
 // extents — место файла: своё (экстенты без флага shared, их никто не делит) и общие экстенты, дописанные в shared.
-func extents(path string, buf *fiemapBuf, shared []span) (int64, int64, []span, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+// Файл открывается от дескриптора папки, давшей его stat (name — имя в dirfd, path — для текста ошибки): подменённая
+// посреди обхода папка не даёт экстентов чужого дерева.
+func extents(dirfd int, name, path string, buf *fiemapBuf, shared []span) (int64, int64, []span, error) {
+	fd, err := unix.Openat(dirfd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return 0, 0, shared, fmt.Errorf("экстенты: %w", err)
+		return 0, 0, shared, fmt.Errorf("экстенты: %w", &os.PathError{Op: "open", Path: path, Err: err})
 	}
-	defer f.Close()
+	defer unix.Close(fd)
 	var own int64
 	var encoded int64
 	start := uint64(0)
 	for {
 		buf.Head = fiemapHead{Start: start, Length: ^uint64(0), Count: extentBatch}
-		if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), fsIocFiemap, uintptr(unsafe.Pointer(buf))); e != 0 {
+		if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), fsIocFiemap, uintptr(unsafe.Pointer(buf))); e != 0 {
 			if e == syscall.EOPNOTSUPP || e == syscall.ENOTTY {
 				return 0, 0, shared, errNoFiemap
 			}

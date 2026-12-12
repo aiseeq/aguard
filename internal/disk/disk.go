@@ -285,7 +285,7 @@ const unreadKept = 3
 
 // walkEntry обходит запись в пределах её файловой системы. Нечитаемое не прерывает обход: оно считается в unread,
 // первые ошибки — в err; ошибка visit — тоже.
-func walkEntry(ctx context.Context, path string, visit func(parent string, name []byte, typeID uint8, st *unix.Stat_t) error) (int, error) {
+func walkEntry(ctx context.Context, path string, visit func(dirfd int, parent string, name []byte, typeID uint8, st *unix.Stat_t) error) (int, error) {
 	var dev uint64
 	unread := 0
 	var errs []error
@@ -295,7 +295,7 @@ func walkEntry(ctx context.Context, path string, visit func(parent string, name 
 			errs = append(errs, err)
 		}
 	}
-	werr := noatime.WalkDirStat(path, func(parent string, name []byte, typeID uint8, st *unix.Stat_t, err error) error {
+	werr := noatime.WalkDirStat(path, func(dirfd int, parent string, name []byte, typeID uint8, st *unix.Stat_t, err error) error {
 		if cerr := ctx.Err(); cerr != nil { // остановка: обход в 2 млн файлов держал бы её минуту
 			return cerr
 		}
@@ -308,7 +308,7 @@ func walkEntry(ctx context.Context, path string, visit func(parent string, name 
 		} else if st.Dev != dev {
 			return filepath.SkipDir // другая файловая система
 		}
-		if err := visit(parent, name, typeID, st); err != nil {
+		if err := visit(dirfd, parent, name, typeID, st); err != nil {
 			note(err)
 		}
 		return nil
@@ -331,12 +331,13 @@ type fileSpace struct {
 	encoded int64
 }
 
-func (f *fileSpace) add(p string, isRegular bool, st *unix.Stat_t) (int64, error) {
+// add — место записи name в папке dirfd; p — её полный путь для текста ошибки (пусто, если FIEMAP не нужен).
+func (f *fileSpace) add(dirfd int, name []byte, p string, isRegular bool, st *unix.Stat_t) (int64, error) {
 	if !f.exact || !isRegular || st.Blocks == 0 || st.Blocks*512 < f.min {
 		return st.Blocks * 512, nil
 	}
 	f.fiemaps++
-	own, encoded, more, err := extents(p, f.buf, f.shared)
+	own, encoded, more, err := extents(dirfd, unsafe.String(unsafe.SliceData(name), len(name)), p, f.buf, f.shared)
 	if errors.Is(err, errNoFiemap) {
 		f.exact = false
 		return st.Blocks * 512, nil
@@ -356,7 +357,7 @@ func (f *fileSpace) add(p string, isRegular bool, st *unix.Stat_t) (int64, error
 func measure(ctx context.Context, path string, seen map[inode]bool, buf *fiemapBuf, exact bool, fiemapMin int64, tick func()) Usage {
 	var u Usage
 	space := fileSpace{exact: exact, min: fiemapMin, buf: buf}
-	u.Unread, u.Err = walkEntry(ctx, path, func(parent string, name []byte, typeID uint8, st *unix.Stat_t) error {
+	u.Unread, u.Err = walkEntry(ctx, path, func(dirfd int, parent string, name []byte, typeID uint8, st *unix.Stat_t) error {
 		if tick != nil {
 			tick()
 		}
@@ -380,7 +381,7 @@ func measure(ctx context.Context, path string, seen map[inode]bool, buf *fiemapB
 		if space.exact && isRegular && st.Blocks != 0 && st.Blocks*512 >= space.min {
 			p = entryPath(parent, name)
 		}
-		n, err := space.add(p, isRegular, st)
+		n, err := space.add(dirfd, name, p, isRegular, st)
 		u.Bytes += n
 		return err
 	})
@@ -406,7 +407,7 @@ func ByDay(ctx context.Context, path string, exact bool, fiemapMin int64) (map[t
 	days := map[time.Time]*fileSpace{}
 	seen := map[inode]bool{}
 	buf := new(fiemapBuf)
-	_, err := walkEntry(ctx, path, func(parent string, name []byte, typeID uint8, st *unix.Stat_t) error {
+	_, err := walkEntry(ctx, path, func(dirfd int, parent string, name []byte, typeID uint8, st *unix.Stat_t) error {
 		if inodeAlreadyCounted(seen, typeID == unix.DT_DIR, st) {
 			return nil
 		}
@@ -422,7 +423,7 @@ func ByDay(ctx context.Context, path string, exact bool, fiemapMin int64) (map[t
 		if f.exact && isRegular && st.Blocks != 0 && st.Blocks*512 >= f.min {
 			p = entryPath(parent, name)
 		}
-		n, err := f.add(p, isRegular, st)
+		n, err := f.add(dirfd, name, p, isRegular, st)
 		v := out[day]
 		v.Bytes += n
 		v.EncodedBytes = f.encoded
