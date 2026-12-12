@@ -2258,3 +2258,27 @@ func TestIOTicketKeepsEarlyCaseBounds(t *testing.T) {
 		t.Fatalf("после файла: %+v", saved)
 	}
 }
+
+// TestUserFreezeLetterSummarisesCulpritNotFreeze: the letter about a user freeze carries the culprit machine case summary,
+// not the zero summary of the freeze case itself (letters to lead 10.12 19:26 and 11.12 23:18, freeze-letter-empty-part).
+func TestUserFreezeLetterSummarisesCulpritNotFreeze(t *testing.T) {
+	a, _ := testIOApp(t)
+	s := testIOService(t, a)
+	at := time.Now().Truncate(time.Second)
+	machine := iowatch.Case{Start: at.Add(-3 * time.Second), End: at, DurMS: 2600,
+		Culprits: &iowatch.Culprit{Main: "/system.slice/unowned.service", MainWrite: 10 << 20}}
+	user := iowatch.Case{Start: at, End: at, UserFreeze: &iowatch.UserFreeze{Overlaps: []time.Time{machine.Start}}}
+	s.cases = []iowatch.Case{machine, user}
+	overlaps, best := s.freezeOverlaps(&s.cases[1])
+	rc := userFreezeCase(&s.cases[1], "", overlaps, best)
+	full := s.fullCases([]ioroute.Case{rc})
+	if len(full) != 1 || full[0].DurMS != machine.DurMS || full[0].UserFreeze != nil {
+		t.Fatalf("letter summary case = %+v, want culprit machine case", full)
+	}
+	lone := iowatch.Case{Start: at.Add(time.Minute), End: at.Add(time.Minute), UserFreeze: &iowatch.UserFreeze{}}
+	s.cases = append(s.cases, lone)
+	alone := userFreezeCase(&s.cases[2], "", nil, -1)
+	if got := s.fullCases([]ioroute.Case{alone}); len(got) != 0 {
+		t.Fatalf("freeze without culprit got a summary: %+v", got)
+	}
+}
