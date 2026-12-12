@@ -12,6 +12,7 @@ limits: {gate: 1m30s}
 tasks:
   test:
     desc: все тесты
+    heavy: true
     tests: go
     remote: true # тесты не читают вне дерева того, чего нет на PC: reflink без кэша пользователя — пропуск, живая проба night — только по AGUARD_NIGHT_PROBE
     run:
@@ -20,12 +21,14 @@ tasks:
   # Однопоточные бюджетные тесты под -race пропускают себя сами (testutil.SkipBudgetUnderRace).
   race:
     desc: все тесты под -race
+    heavy: true
     tests: go
     remote: true
     run:
       - go test -race -timeout 0 -p {threads} -json {args} ./...
   build:
     desc: aguard, cl и aguard-track-helper в bin/
+    heavy: true
     run:
       - go build -o bin/ ./cmd/...
   # Запущенные консоли держат старый cl, новые получат новый. Конфиги кладутся, только если их ещё нет.
