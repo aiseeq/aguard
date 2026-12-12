@@ -58,7 +58,7 @@ func TestCpuRoundCgroupDetailOwnerLetter(t *testing.T) {
 	h.cpuDetailAt = base
 	cpuStatWrite(t, h.cgroup, "", 400_000_000)
 	cpuStatWrite(t, h.cgroup, "app.slice", 400_000_000)
-	io := newIOService(context.Background(), a)
+	io := testIOService(t, a)
 	io.rec = iowatch.NewRecorder(iowatch.Default())
 	io.detail(iowatch.Step{At: base.Add(-time.Second), Cgroups: []iowatch.Cgroup{{Path: "/user.slice/user-1000.slice/user@1000.service/app.slice/worker-stale.service", CPUUS: 400_000_000}}})
 	io.detail(iowatch.Step{At: base.Add(30 * time.Second), Cgroups: []iowatch.Cgroup{{Path: "/user.slice/user-1000.slice/user@1000.service/app.slice/worker-short.service", CPUUS: 400_000_000}}})

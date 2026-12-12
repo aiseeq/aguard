@@ -169,7 +169,7 @@ func TestMachineCaseRouteWithOverlappingUserFreeze(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, _ := testIOApp(t)
-			s := newIOService(context.Background(), a)
+			s := testIOService(t, a)
 			cfg := iowatch.Default()
 			cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 			s.cfg = cfg
@@ -189,7 +189,7 @@ func TestMachineCaseRouteWithOverlappingUserFreeze(t *testing.T) {
 // Давний фриз письма не даёт, и пересекающийся машинный случай идёт своим маршрутом в том же проходе.
 func TestStaleUserFreezeLeavesMachineCase(t *testing.T) {
 	a, _ := testIOApp(t)
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	s.cfg = cfg
@@ -208,7 +208,7 @@ func TestStaleUserFreezeLeavesMachineCase(t *testing.T) {
 // Письмо о фризе забирает виновника без хозяина, но не случай с хозяином: тот о нём из письма лиду не узнает.
 func TestUserFreezeLeavesCaseOfAnotherOwner(t *testing.T) {
 	a, _ := testIOApp(t)
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	s.cfg = cfg
@@ -231,7 +231,7 @@ func TestUserFreezeLeavesCaseOfAnotherOwner(t *testing.T) {
 // Письмо о фризе запоминает случаи, с которыми ушло: позже закрывшийся случай в Overlaps его не получает.
 func TestUserFreezeRouteRecordsMachineCases(t *testing.T) {
 	a, _ := testIOApp(t)
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	s.cfg = cfg
@@ -304,7 +304,7 @@ func TestUserFreezeChoosesLongestOverlapEvenWithoutOwner(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	s.cfg = cfg
@@ -326,7 +326,7 @@ func TestUserFreezeTicketKeyUsesGenericClassAcrossProcessNames(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	s.cfg = cfg
@@ -381,7 +381,7 @@ func TestUserFreezeTicketKeyUsesGenericClassAcrossProcessNames(t *testing.T) {
 
 func TestUserFreezeSimilarOwnersKeepDistinctTicketKeys(t *testing.T) {
 	a, _ := testIOApp(t)
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	s.cfg = cfg
@@ -414,7 +414,7 @@ func TestUserFreezeRoutesToLeadWithoutMachineOverlap(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	s.cfg = cfg
@@ -441,7 +441,7 @@ func TestUserFreezeWaitsForOpenMachineCaseThenCapsAtTwoMinutes(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	s.cfg = cfg
@@ -466,7 +466,7 @@ func TestUserFreezeWaitsForClosedMachineCaseQueuedForDetails(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	s.cfg = cfg
@@ -495,7 +495,7 @@ func TestUserFreezeOverlapRoutesToMachineOwner(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	s.cfg = cfg
@@ -529,7 +529,7 @@ func TestUserFreezeNonUrgentOverlapCreatesProjectTicket(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	s.cfg = cfg
@@ -559,7 +559,7 @@ func TestUserFreezeTinyUnownedOverlapStillReachesLead(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	s.cfg = cfg
@@ -580,7 +580,7 @@ func TestUserFreezeTinyUnownedOverlapStillReachesLead(t *testing.T) {
 
 func TestUserFreezeSelectsBestAttributableOverlap(t *testing.T) {
 	a, _ := testIOApp(t)
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	s.cfg = cfg
@@ -609,7 +609,7 @@ func TestUserFreezeNoTicketAttributionGoesToLead(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	s.cfg = cfg
@@ -632,7 +632,7 @@ func TestDayCaseAndUserFreezeRouteOnce(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	s.cfg = cfg
@@ -661,7 +661,7 @@ func TestUserFreezeRoutedOnlyOnceAcrossSteps(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	s.cfg = cfg
@@ -685,7 +685,7 @@ func TestUserFreezeWaitsForOpenMachineCaseStartedThirtySecondsEarlier(t *testing
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	s.cfg = cfg
@@ -723,7 +723,7 @@ func TestUserFreezeWaitsForOpenMachineCaseStartedThirtySecondsEarlier(t *testing
 
 func TestOverlappedMachineCaseDoesNotSeedSeriesOrWeeklyCount(t *testing.T) {
 	a, _ := testIOApp(t)
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	now := time.Now()
 	machine := iowatch.Case{Start: now.Add(-time.Hour), End: now.Add(-time.Hour), DurMS: 6000}
@@ -768,7 +768,7 @@ func TestUserFreezeStaleCutoffBoundary(t *testing.T) {
 			a, _ := testIOApp(t)
 			var logged bytes.Buffer
 			a.log = slog.New(slog.NewTextHandler(&logged, nil))
-			s := newIOService(context.Background(), a)
+			s := testIOService(t, a)
 			cfg := iowatch.Default()
 			cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 			s.cfg = cfg
@@ -800,7 +800,7 @@ func TestLoadedFreezeAtDeadlineRoutesOnFirstPass(t *testing.T) {
 			a, _ := testIOApp(t)
 			var logged bytes.Buffer
 			a.log = slog.New(slog.NewTextHandler(&logged, nil))
-			s := newIOService(context.Background(), a)
+			s := testIOService(t, a)
 			cfg := iowatch.Default()
 			cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 			s.cfg = cfg
@@ -823,7 +823,7 @@ func TestLoadedFreezeAtDeadlineRoutesOnFirstPass(t *testing.T) {
 
 func TestLoadSeedsExistingWeeklyGrowthEpisode(t *testing.T) {
 	a, _ := testIOApp(t)
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	now := time.Now()
 	var cases []iowatch.Case
 	for i := range 2 {
@@ -880,7 +880,7 @@ func TestSeedRouteDoesNotQueueNightCasesForLaterTick(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	s.cfg = cfg
@@ -913,7 +913,7 @@ func TestSeedRouteKeepsPendingUserFreeze(t *testing.T) {
 		at := now.Add(-ago)
 		return iowatch.Case{Start: at, End: at, DurMS: 3000, UserFreeze: &iowatch.UserFreeze{Routed: true}}
 	}
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	s.cfg = cfg
 	s.cases = []iowatch.Case{freeze(50 * time.Minute), freeze(time.Minute)} // о первом лиду писали, второй — в паузе
 	s.seedRoute(cfg, now)
@@ -956,7 +956,7 @@ func TestSeedRouteSendsLetterDueWhileStopped(t *testing.T) {
 		{"до остановки", now.Add(-30 * time.Second), 0},
 	} {
 		a, _ := testIOApp(t)
-		s := newIOService(context.Background(), a)
+		s := testIOService(t, a)
 		cfg := iowatch.Default()
 		cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 		s.cfg = cfg
@@ -982,7 +982,7 @@ func TestLoadRoutesCaseClosedBeforeStop(t *testing.T) {
 	day := time.Now().Add(-5 * time.Minute)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead, cfg.SendAuth, cfg.DayStartHour = iowatch.ModeAlert, "lead", false, 0
-	s := newIOService(t.Context(), a)
+	s := testIOService(t, a)
 	s.cfg = cfg
 	unsent, sent := alertCase(day, 12000), alertCase(day.Add(-3*time.Hour), 12000)
 	sent.AlertRouted = true
@@ -1039,7 +1039,7 @@ func TestMachineRouteDayThresholdAndNightSuppression(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
-	routed := newIOService(context.Background(), a)
+	routed := testIOService(t, a)
 	cfg.Mode, cfg.Lead = iowatch.ModeAlert, "lead"
 	routed.cfg = cfg
 	routed.setRoute(cfg)
@@ -1061,7 +1061,7 @@ func TestStartupDoesNotRouteHistoricalDayCase(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	s.cfg = cfg
@@ -1078,7 +1078,7 @@ func TestWeeklyGrowthSendsOneLeadLetterAndSeedsExistingGrowth(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	cfg.WeeklyGrowth = .5
@@ -1808,7 +1808,7 @@ func TestIOOwnerGraftHeavyBrokenNamesTablePropagates(t *testing.T) {
 // Письмо хозяину не ушло (сессии нет в реестре) — его случаи в тикет хозяина; письмо лиду не ушло — тикета нет.
 func TestIOLetterFailedToTicket(t *testing.T) {
 	a, _ := testIOApp(t)
-	s := newIOService(t.Context(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeAlert, "lead"
 	s.cfg = cfg

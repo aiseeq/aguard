@@ -156,7 +156,7 @@ func TestIOReportCoverageText(t *testing.T) {
 // не покрыт.
 func TestIOServiceCoverageStepsAndNoDevice(t *testing.T) {
 	a, _ := testIOApp(t)
-	s := newIOService(t.Context(), a)
+	s := testIOService(t, a)
 	s.load()
 	s.cfg = iowatch.Default()
 	s.cfg.Mode = iowatch.ModeLog
@@ -298,7 +298,7 @@ func TestJournalLagCasesKeepReachesReader(t *testing.T) {
 // Остановка службы пишет учёт в сроке cases_keep: интервалы глубже срезаны, начало учёта — на границе.
 func TestIOServiceCoverageSaveStopKeep(t *testing.T) {
 	a, _ := testIOApp(t)
-	s := newIOService(t.Context(), a)
+	s := testIOService(t, a)
 	now := time.Now().Round(0)
 	s.cover = iowatch.NewCoverer(iowatch.CoverRecord{Start: now.Add(-20 * 24 * time.Hour), Spans: []iowatch.Span{
 		{From: now.Add(-20 * 24 * time.Hour), To: now.Add(-19 * 24 * time.Hour), Mode: iowatch.ModeAlert},
@@ -315,7 +315,7 @@ func TestIOServiceCoverageSaveStopKeep(t *testing.T) {
 // mode=off: первый проход пишет копию учёта сразу (housekeep в off не идёт), дальше — раз в ioSaveEvery.
 func TestIOServiceOffPassSaves(t *testing.T) {
 	a, _ := testIOApp(t)
-	s := newIOService(t.Context(), a)
+	s := testIOService(t, a)
 	now := time.Now()
 	s.offPass(now)
 	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
@@ -337,7 +337,7 @@ func TestIOServiceCoverageLoadSeedBrokenSave(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	first := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
 	var seconds []iowatch.MachineSecond
 	for i := range 10 {
@@ -367,7 +367,7 @@ func TestIOServiceCoverageLoadSeedBrokenSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := time.Now()
-	broken := newIOService(context.Background(), a)
+	broken := testIOService(t, a)
 	broken.load()
 	moved, _ := filepath.Glob(s.coverPath + ".broken")
 	r := broken.cover.Record(time.Now())

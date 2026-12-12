@@ -19,15 +19,33 @@ import (
 	"github.com/aiseeq/akit/session"
 )
 
+// testIOService — служба io теста: при уборке её контекст отменяется, а начатые письма дописываются до того, как
+// TempDir удаляет папку состояния (иначе письмо в io/letters роняет уборку теста под нагрузкой).
+func testIOService(t *testing.T, a *app) *ioService {
+	t.Helper()
+	s, _ := newCancelableTestIOService(t, a)
+	return s
+}
+
+func newCancelableTestIOService(t *testing.T, a *app) (*ioService, context.CancelFunc) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	s := newIOService(ctx, a)
+	t.Cleanup(func() {
+		cancel()
+		s.leadLetters.pending.Wait()
+		s.letters.Wait()
+	})
+	return s, cancel
+}
+
 func newLetterTestService(t *testing.T, a *app) (*ioService, context.CancelFunc) {
 	t.Helper()
 	cfg, err := a.config()
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
-	s := newIOService(ctx, a)
+	s, cancel := newCancelableTestIOService(t, a)
 	s.cfg = cfg.IO
 	s.setRoute(cfg.IO)
 	return s, cancel

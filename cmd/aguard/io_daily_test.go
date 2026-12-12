@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -15,7 +14,7 @@ import (
 func newDailyTestService(t *testing.T) *ioService {
 	t.Helper()
 	a, _ := testIOApp(t)
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	s.cfg = iowatch.Default()
 	s.rec = iowatch.NewRecorder(s.cfg)
 	s.rec.Attach(s.series, s.profiles, s.live)

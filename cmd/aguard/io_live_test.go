@@ -196,14 +196,14 @@ func TestSeriesProfilesSurviveRestartKeepAndBrokenFile(t *testing.T) {
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
 	now := time.Now()
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	s.cfg = iowatch.Default()
 	for _, at := range []time.Time{now.Add(-25 * time.Hour), now.Add(-2 * time.Hour), now.Add(-time.Hour)} {
 		s.series.Add(iowatch.MachineSecond{At: at, WriteB: 5 << 20, Dirty: 3 << 20})
 	}
 	s.ended = []iowatch.Profile{{Kind: "agent", End: now.Add(-31 * 24 * time.Hour)}, {Kind: "worker:x", End: now.Add(-time.Hour), WriteB: 70 << 20}}
 	s.saveStop(now)
-	next := newIOService(context.Background(), a)
+	next := testIOService(t, a)
 	next.load()
 	seconds := next.series.Rows(time.Time{}).Seconds()
 	if len(seconds) != 3 || seconds[0].WriteB != 5<<20 || seconds[0].Dirty != 3<<20 || len(next.ended) != 1 || next.ended[0].WriteB != 70<<20 {
@@ -214,7 +214,7 @@ func TestSeriesProfilesSurviveRestartKeepAndBrokenFile(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	broken := newIOService(context.Background(), a)
+	broken := testIOService(t, a)
 	broken.load()
 	moved, _ := filepath.Glob(filepath.Join(filepath.Dir(s.seriesPath), "*.broken"))
 	if broken.series.Len() != 0 || len(broken.ended) != 0 || len(moved) != 2 || strings.Count(logged.String(), "файл отложен") != 2 {

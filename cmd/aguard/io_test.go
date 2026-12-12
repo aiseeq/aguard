@@ -234,7 +234,7 @@ func TestIOServiceRoutes(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	cfg.DayAlertMin = cfg.AlertMin
@@ -319,13 +319,13 @@ func TestCasesSurviveRestartKeepAndBrokenFile(t *testing.T) {
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
 	now := time.Now()
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	s.cfg = iowatch.Default()
 	s.cases = []iowatch.Case{{Start: now.Add(-15 * 24 * time.Hour)}, {Start: now.Add(-time.Hour), DurMS: 2500}}
 	if err := iowatch.SaveCases(s.path, s.kept(now)); err != nil {
 		t.Fatal(err)
 	}
-	next := newIOService(context.Background(), a)
+	next := testIOService(t, a)
 	next.load()
 	if len(next.cases) != 1 || next.cases[0].DurMS != 2500 {
 		t.Fatalf("после перезапуска: %+v", next.cases)
@@ -333,7 +333,7 @@ func TestCasesSurviveRestartKeepAndBrokenFile(t *testing.T) {
 	if err := os.WriteFile(s.path, []byte("{битая\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	broken := newIOService(context.Background(), a)
+	broken := testIOService(t, a)
 	broken.load()
 	moved, _ := filepath.Glob(s.path + ".broken")
 	if len(broken.cases) != 0 || len(moved) != 1 || !strings.Contains(logged.String(), "файл отложен") {
@@ -661,7 +661,7 @@ func TestIONoDeviceWarnsDaily(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	now := time.Now()
 	for i := range 3 {
 		s.warnEvery(now.Add(time.Duration(i)*time.Hour), "device", ioNoDeviceEvery, "нет диска", iowatch.ErrNoDevice)
@@ -676,7 +676,7 @@ func TestIOVRateReadWarningIsHourly(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
 	a.log = slog.New(slog.NewTextHandler(&logged, nil))
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	now := time.Now()
 	for _, at := range []time.Time{now, now.Add(30 * time.Minute), now.Add(time.Hour)} {
 		s.sampleErrAt(at, "vrate", errors.New("io.stat unavailable"))
@@ -712,7 +712,7 @@ func TestIORecordSampleWarningsAreHourlyPerKind(t *testing.T) {
 // «ни одного прохода» (29.10).
 func TestIOStepNotesPassEveryMinute(t *testing.T) {
 	a, _ := testIOApp(t)
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	s.cfg = iowatch.Default()
 	s.rec = iowatch.NewRecorder(s.cfg)
 	base := time.Now()
@@ -1086,7 +1086,7 @@ func TestIOCaseAttribution(t *testing.T) {
 // добавлена после выкатки 08.11 17:03 и до перезапуска не работала.
 func TestIOReconfigureRefreshesRoute(t *testing.T) {
 	a, _ := testIOApp(t)
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	s.cfg = iowatch.Default()
 	s.rec = iowatch.NewRecorder(s.cfg)
 	s.setRoute(s.cfg)
@@ -1107,7 +1107,7 @@ func TestIOReconfigureRefreshesRoute(t *testing.T) {
 
 func TestIOReconfigureRestartsForDetailIdle(t *testing.T) {
 	a, _ := testIOApp(t)
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	s.cfg = iowatch.Default()
 	s.rec = iowatch.NewRecorder(s.cfg)
 	s.restart = func() {}
@@ -1123,7 +1123,7 @@ func TestIOReconfigureRestartsForDetailIdle(t *testing.T) {
 // сессиям в сети сейчас.
 func TestIOOwnerOfflineSavedForSeed(t *testing.T) {
 	a, _ := testIOApp(t)
-	s := newIOService(context.Background(), a)
+	s := testIOService(t, a)
 	cfg := iowatch.Default()
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	s.cfg = cfg
@@ -1139,7 +1139,7 @@ func TestIOOwnerOfflineSavedForSeed(t *testing.T) {
 	if err := iowatch.SaveCases(s.path, s.kept(time.Now())); err != nil {
 		t.Fatal(err)
 	}
-	next := newIOService(context.Background(), a)
+	next := testIOService(t, a)
 	next.load()
 	if len(next.cases) != 1 || !next.cases[0].OwnerOffline {
 		t.Fatalf("после перезапуска: %+v", next.cases)
