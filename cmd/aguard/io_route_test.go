@@ -1235,13 +1235,22 @@ func TestIOTicketerOldSeriesAfterClose(t *testing.T) {
 		log   string // в строке журнала демона «находки старой серии»; "" — строки нет
 		oldN  int64  // учёт ticket_old_series: число отсеянных; 0 — записи нет
 		newN  int64  // учёт ticket_new: случаев в новом тикете
+		more  int    // ранних сверх показанных и начало первого и последнего из них
+		from  string
+		to    string
 	}{
-		{"только старые — без тикета", []ioroute.Case{old, straddle}, nil, nil, started + " fresh=0", 2, 0},
+		{"только старые — без тикета", []ioroute.Case{old, straddle}, nil, nil, started + " fresh=0", 2, 0, 0, "", ""},
 		{"старые и новые — новый тикет без старых", []ioroute.Case{old, straddle, edge, late},
 			[]string{"|new io-freeze-rg-3", "Прежний тикет класса: io-freeze-rg-2", edge.Text, late.Text}, []string{old.Text, straddle.Text},
-			started + " fresh=2", 2, 2},
+			started + " fresh=2", 2, 2, 0, "", ""},
 		{"только новые — строки старой серии нет", []ioroute.Case{edge, late},
-			[]string{"|new io-freeze-rg-3", edge.Text, late.Text}, nil, "", 0, 2},
+			[]string{"|new io-freeze-rg-3", edge.Text, late.Text}, nil, "", 0, 2, 0, "", ""},
+		{"ранние все после закрытия — точное число", []ioroute.Case{late},
+			[]string{"|new io-freeze-rg-3", "и ещё 3 раньше"}, []string{"до 3"}, "", 0, 4, 3, "11:25:00", "11:28:00"},
+		{"ранние через закрытие — число как верхняя граница", []ioroute.Case{late},
+			[]string{"|new io-freeze-rg-3", "и ещё до 3 раньше"}, nil, "", 0, 4, 3, "11:00:00", "11:28:00"},
+		{"ранние все до закрытия — не в счёт", []ioroute.Case{late},
+			[]string{"|new io-freeze-rg-3", late.Text}, []string{"раньше"}, "", 0, 1, 3, "10:00:00", "11:10:00"},
 	} {
 		a, _ := testIOApp(t)
 		var logBuf bytes.Buffer
@@ -1256,7 +1265,10 @@ func TestIOTicketerOldSeriesAfterClose(t *testing.T) {
 		tkr := &ioTicketer{a: a}
 		dir := t.TempDir()
 		tk, calls := fakeTk(t, dir, ls)
-		job := ioTicketJob{owner: "dream-master", class: "rg", cases: tc.cases, tk: tk, lead: "lead"}
+		job := ioTicketJob{owner: "dream-master", class: "rg", cases: tc.cases, tk: tk, lead: "lead", more: tc.more}
+		if tc.more > 0 {
+			job.moreFrom, job.moreTo = at(tc.from), at(tc.to)
+		}
 		if err := tkr.apply(context.Background(), job); err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
@@ -2216,5 +2228,28 @@ func TestIOSystemProgramByArgv0(t *testing.T) {
 	c := iowatch.Case{Culprits: &iowatch.Culprit{Main: unit, MainProc: "graft(1)"}}
 	if rc, err := broken.routeCase(&c); err == nil || rc.Owner != "dream-master" || rc.TicketOwner != "" {
 		t.Fatalf("служба при битой таблице: %+v, err=%v — want хозяин службы, без владельца инструмента, с ошибкой", rc, err)
+	}
+}
+
+// Ранние случаи сверх ioTicketCases оставляют начало первого и последнего, и оно переживает файл тикета: по ним после
+// закрытия прежнего тикета ранние считаются точно или как верхняя граница.
+func TestIOTicketKeepsEarlyCaseBounds(t *testing.T) {
+	a, _ := testIOApp(t)
+	tkr := &ioTicketer{a: a, dir: filepath.Join(t.TempDir(), "tickets"), queue: make(chan ioTicketJob, 1)}
+	base := time.Date(2026, 12, 12, 1, 0, 0, 0, time.Local)
+	cases := make([]ioroute.Case, ioTicketCases+3)
+	for i := range cases {
+		at := base.Add(time.Duration(i) * time.Minute)
+		cases[i] = ioroute.Case{Start: at, End: at, DurMS: 3000, Class: "rg", Text: "случай"}
+	}
+	tkr.add(ioTicketJob{class: "rg", cases: cases, tk: "tk", lead: "lead"})
+	job := <-tkr.queue
+	if job.more != 3 || !job.moreFrom.Equal(base) || !job.moreTo.Equal(base.Add(2*time.Minute)) {
+		t.Fatalf("ранние: %d с %v по %v", job.more, job.moreFrom, job.moreTo)
+	}
+	tkr.save(&job)
+	saved := tkr.saved()
+	if len(saved) != 1 || saved[0].more != 3 || !saved[0].moreFrom.Equal(base) || !saved[0].moreTo.Equal(base.Add(2*time.Minute)) {
+		t.Fatalf("после файла: %+v", saved)
 	}
 }

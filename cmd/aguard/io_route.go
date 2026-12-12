@@ -606,7 +606,10 @@ type ioTicketJob struct {
 	owner, class string
 	why          ioroute.Why
 	cases        []ioroute.Case
-	more         int // ранние случаи сверх ioTicketCases: в тикете только их число
+	more         int       // ранние случаи сверх ioTicketCases: в тикете только их число
+	moreFrom     time.Time // начало первого и последнего из ранних: по ним — сколько ранних после закрытия прежнего тикета
+	moreTo       time.Time
+	moreUpTo     bool // число ранних — верхняя граница: закрытие прежнего тикета пришлось между ними
 	tk, lead     string
 	sendAuth     bool
 	log          bool // mode = log: только журнал «завёл бы»
@@ -620,6 +623,8 @@ type ioTicketFile struct {
 	Why      ioroute.Why    `json:"why,omitempty"`
 	Cases    []ioroute.Case `json:"cases"`
 	More     int            `json:"more,omitempty"`
+	MoreFrom time.Time      `json:"more_from,omitzero"`
+	MoreTo   time.Time      `json:"more_to,omitzero"`
 	Tk       string         `json:"tk"`
 	Lead     string         `json:"lead"`
 	SendAuth bool           `json:"send_auth,omitempty"`
@@ -751,7 +756,7 @@ func (t *ioTicketer) save(job *ioTicketJob) {
 	if t.dir == "" || job.log {
 		return
 	}
-	path, err := t.files().save(ioTicketFile{Owner: job.owner, Class: job.class, Why: job.why, Cases: job.cases, More: job.more, Tk: job.tk, Lead: job.lead, SendAuth: job.sendAuth})
+	path, err := t.files().save(ioTicketFile{Owner: job.owner, Class: job.class, Why: job.why, Cases: job.cases, More: job.more, MoreFrom: job.moreFrom, MoreTo: job.moreTo, Tk: job.tk, Lead: job.lead, SendAuth: job.sendAuth})
 	if err != nil {
 		t.a.warn("io", "тикет о фризе не сохранён, перезапуск его потеряет", "owner", job.owner, "class", job.class, "err", err)
 		return
@@ -786,7 +791,7 @@ func (t *ioTicketer) saved() []ioTicketJob {
 	out := make([]ioTicketJob, 0, len(saved))
 	for i := range saved {
 		f := &saved[i].job
-		out = append(out, ioTicketJob{owner: f.Owner, class: f.Class, why: f.Why, cases: f.Cases, more: f.More, tk: f.Tk, lead: f.Lead, sendAuth: f.SendAuth, file: saved[i].path})
+		out = append(out, ioTicketJob{owner: f.Owner, class: f.Class, why: f.Why, cases: f.Cases, more: f.More, moreFrom: f.MoreFrom, moreTo: f.MoreTo, tk: f.Tk, lead: f.Lead, sendAuth: f.SendAuth, file: saved[i].path})
 	}
 	return out
 }
@@ -816,6 +821,7 @@ func (t *ioTicketer) failed(job ioTicketJob, err error) {
 // add — в очередь; полна — потеря явно, в журнал.
 func (t *ioTicketer) add(job ioTicketJob) {
 	if n := len(job.cases) - ioTicketCases; n > 0 {
+		job.moreFrom, job.moreTo = job.cases[0].Start, job.cases[n-1].Start
 		job.cases, job.more = job.cases[n:], n
 	}
 	job.cases = slices.Clone(job.cases) // срез действия общий с письмом
@@ -838,8 +844,11 @@ func (t *ioTicketer) apply(ctx context.Context, job ioTicketJob) error {
 			after := job
 			after.cases = nil
 			var old []string
-			if job.cases[0].Start.Before(closed) {
+			switch {
+			case job.cases[0].Start.Before(closed) || !job.moreTo.IsZero() && job.moreTo.Before(closed):
 				after.more = 0 // ранние старше показанных — тоже до закрытия
+			case job.moreFrom.IsZero() || job.moreFrom.Before(closed):
+				after.moreUpTo = after.more > 0 // часть ранних могла быть до закрытия; файл старой версии — без границ
 			}
 			for _, c := range job.cases {
 				if c.Start.Before(closed) {
@@ -881,7 +890,11 @@ func ioTicketText(job ioTicketJob, prev, redirect string) string {
 	b.WriteString("\nСлучаи:\n")
 	writeRouteCases(&b, job.cases)
 	if job.more > 0 {
-		fmt.Fprintf(&b, "- и ещё %d раньше\n", job.more)
+		upTo := ""
+		if job.moreUpTo {
+			upTo = "до "
+		}
+		fmt.Fprintf(&b, "- и ещё %s%d раньше\n", upTo, job.more)
 	}
 	fmt.Fprintf(&b, "\nПодробнее: aguard io report -since %s (виновники, процессы, cwd).\n", ioReportSince(job.cases[0].Start, time.Now()))
 	b.WriteString("\n## Приёмка\n" + closeOnFixAcceptance + "\n")
