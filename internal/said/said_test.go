@@ -210,7 +210,11 @@ func TestClassifyNormalizesModelScopes(t *testing.T) {
 	otherRepo := filepath.Join(home, "git", "glint")
 	otherWorktree := filepath.Join(home, ".cache", "worktrees", "glint", "x")
 	for _, dir := range []string{cwd, filepath.Join(repo, "docs"), filepath.Join(home, "other", "existing"),
-		filepath.Join(home, "git", "dream"), filepath.Join(home, ".cache", "claude-tmp", "session", "scratchpad"),
+		filepath.Join(home, "git", "dream"), filepath.Join(home, "work"), filepath.Join(home, "work", "shop"),
+		filepath.Join(home, "git", "ambiguous"), filepath.Join(home, "work", "ambiguous"),
+		filepath.Join(home, ".cache", "claude-tmp", "session", "scratchpad"),
+		filepath.Join(home, ".cache", "claude-tmp", "claude-1000", "-home-aisee-git-project", "session", "scratchpad"),
+		filepath.Join(home, ".cache", "claude-tmp", "claude-1000", "-home-aisee-git-project", "session", "scratchpad", "new"),
 		otherWorktree, home} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
@@ -225,7 +229,11 @@ func TestClassifyNormalizesModelScopes(t *testing.T) {
 	c := Default()
 	cases := []struct{ scope, cwd, want string }{
 		{"~work", cwd, "~/git/project"},
+		{"~git", cwd, "~/git/project"},
+		{"~/work", cwd, "~/work"},
 		{"~/work/vertex", cwd, "~/git/project"},
+		{"~/git/shop", cwd, "~/work/shop"},
+		{"~/missing/ambiguous", cwd, "~/git/project"},
 		{"~/git/project/docs", cwd, "~/git/project"},
 		{"~/.cache/worktrees/glint/x", cwd, "~/git/glint"},
 		{"~/.cache/claude-tmp/session/scratchpad", cwd, "~/git/project"},
@@ -245,6 +253,53 @@ func TestClassifyNormalizesModelScopes(t *testing.T) {
 	}
 }
 
+func TestSessionProjectResolvesTemporaryCWD(t *testing.T) {
+	home := t.TempDir()
+	project := filepath.Join(home, "git", "shop")
+	if err := os.MkdirAll(project, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, space := range []string{"old", "new"} {
+		cwd := filepath.Join(home, ".cache", "claude-tmp", "claude-1000", "-home-aisee-git-shop", "session", space)
+		if err := os.MkdirAll(cwd, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if got := sessionProject(cwd, projectSlug(home)+"-git-shop", home); got != project {
+			t.Errorf("scratchpad %s project = %q, want %q", space, got, project)
+		}
+	}
+	tmpCWD := filepath.Join(home, ".cache", "claude-tmp", "claude-1000", "-home-aisee-git-shop", "session", "scratchpad", "old")
+	p := &Pending{Event: Event{At: time.Now(), Text: "правило", Cwd: tmpCWD, Project: projectSlug(home) + "-git-shop", Session: "session01", Name: "shop-master", Line: 1}}
+	var modelInput string
+	model := func(_ context.Context, input string) (oneshot.Result, error) {
+		modelInput = input
+		return oneshot.Result{Text: `{"items":[{"kind":"rule","quote":"правило","scope":"project","words":"тест"}]}`}, nil
+	}
+	prior := []Entry{{Scope: "~/git/shop", Session: "session01", Words: "правило тест", Quote: "кандидат", Ref: "prior:1"}}
+	c := Default()
+	_, entries := c.Classify(context.Background(), model, p, home, prior, time.Now())
+	if len(entries) != 1 || entries[0].Project != "~/git/shop" || entries[0].Scope != "~/git/shop" {
+		t.Errorf("scratchpad classification project/scope = %+v", entries)
+	}
+	if !strings.Contains(modelInput, "кандидат") {
+		t.Errorf("scratchpad session did not select the project candidate: %s", modelInput)
+	}
+	worktree := filepath.Join(home, ".cache", "worktrees", "shop", "detached", "src")
+	if err := os.MkdirAll(worktree, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := sessionProject(worktree, projectSlug(home)+"-git-other", home); got != project {
+		t.Errorf("detached worktree project = %q, want %q", got, project)
+	}
+	if got := transcriptProjectPath(projectSlug(home), home); got != home {
+		t.Errorf("home slug = %q, want %q", got, home)
+	}
+	work := filepath.Join(home, "work")
+	if got := transcriptProjectPath(projectSlug(home)+"-work", home); got != work {
+		t.Errorf("work slug = %q, want %q", got, work)
+	}
+}
+
 // AGUARD_SAID_SCOPE_MEASURE=1 runs the requested read-only measurement on the live pointer.
 func TestMeasureLiveScopeNormalization(t *testing.T) {
 	if os.Getenv("AGUARD_SAID_SCOPE_MEASURE") != "1" {
@@ -261,18 +316,23 @@ func TestMeasureLiveScopeNormalization(t *testing.T) {
 	type transition struct{ from, to string }
 	counts := map[transition]int{}
 	changed := 0
+	projectsChanged := 0
 	for _, e := range entries {
 		projectPath := e.Project
 		if strings.HasPrefix(projectPath, "~") {
 			projectPath = filepath.Join(home, strings.TrimLeft(projectPath[1:], "/\\"))
 		}
-		next := normalizeScope(e.Scope, projectPath, home)
+		resolvedProject := sessionProject(projectPath, storedTranscriptProject(projectPath, home), home)
+		if tilde(resolvedProject, home) != e.Project {
+			projectsChanged++
+		}
+		next := normalizeScope(e.Scope, resolvedProject, home)
 		if next != e.Scope {
 			changed++
 			counts[transition{e.Scope, next}]++
 		}
 	}
-	t.Logf("entries=%d malformed=%d changed=%d distinct_scope_transitions=%d", len(entries), bad, changed, len(counts))
+	t.Logf("entries=%d malformed=%d changed_scope=%d distinct_scope_transitions=%d projects_resolved=%d", len(entries), bad, changed, len(counts), projectsChanged)
 	var transitions []string
 	for tr, n := range counts {
 		transitions = append(transitions, fmt.Sprintf("%s → %s: %d", tr.from, tr.to, n))
@@ -281,6 +341,17 @@ func TestMeasureLiveScopeNormalization(t *testing.T) {
 	for _, line := range transitions {
 		t.Log(line)
 	}
+}
+
+func storedTranscriptProject(projectPath, home string) string {
+	tmp := filepath.Join(home, ".cache", "claude-tmp")
+	if rel, err := filepath.Rel(tmp, projectPath); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		parts := strings.Split(filepath.Clean(rel), string(filepath.Separator))
+		if len(parts) >= 2 {
+			return parts[1]
+		}
+	}
+	return ""
 }
 
 func TestClassifyShortAgreementWritesAboutIntoWords(t *testing.T) {
@@ -670,5 +741,38 @@ func TestAppendChmodFailureWritesNothing(t *testing.T) {
 	}
 	if string(data) != Header+"\n" {
 		t.Errorf("файл дописан при отказе chmod: %q", data)
+	}
+}
+
+// TestNormalizeScopeNameOnlyAtProjectDepth: a missing deep path is not renamed to an unrelated project that shares its last name.
+func TestNormalizeScopeNameOnlyAtProjectDepth(t *testing.T) {
+	home := t.TempDir()
+	session := filepath.Join(home, "git", "project")
+	for _, dir := range []string{session, filepath.Join(home, "git", "docs"), filepath.Join(home, "work", "shop")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for scope, want := range map[string]string{
+		"~/git/project/missing/docs": "~/git/project",
+		"~/git/shop":                 "~/work/shop",
+		"~/shop":                     "~/work/shop",
+	} {
+		if got := normalizeScope(scope, session, home); got != want {
+			t.Errorf("normalizeScope(%q) = %q, want %q", scope, got, want)
+		}
+	}
+}
+
+// TestProjectSlugMatchesClaude: the slug is Claude's transcript folder name for the path.
+func TestProjectSlugMatchesClaude(t *testing.T) {
+	for path, want := range map[string]string{
+		"/home/u/git/dream-tls":     "-home-u-git-dream-tls",
+		"/home/u/.cache/claude-tmp": "-home-u--cache-claude-tmp",
+		"/home/u/work/a_b":          "-home-u-work-a-b",
+	} {
+		if got := projectSlug(path); got != want {
+			t.Errorf("projectSlug(%q) = %q, want %q", path, got, want)
+		}
 	}
 }

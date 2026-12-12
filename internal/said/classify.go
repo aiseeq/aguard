@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/aiseeq/aguard/internal/worktree"
 	"github.com/aiseeq/akit/oneshot"
@@ -85,21 +86,97 @@ func tilde(path, home string) string {
 	return path
 }
 
-// normalizeScope keeps only existing project folders as model scopes. Temporary
-// session folders and paths that no longer exist belong to the session project.
+// resolveProjectName finds the unique git/work project with this name.
+func resolveProjectName(name, home string) string {
+	if name == "" || name == "." || name == ".." || filepath.Base(name) != name {
+		return home
+	}
+	var found string
+	for _, space := range []string{"git", "work"} {
+		dir := filepath.Join(home, space, name)
+		info, err := os.Stat(dir)
+		if err == nil && info.IsDir() {
+			if found != "" {
+				return home
+			}
+			found = dir
+		}
+	}
+	if found == "" {
+		return home
+	}
+	return found
+}
+
+// transcriptProjectPath maps Claude's project slug to a local project folder.
+func transcriptProjectPath(slug, home string) string {
+	homeSlug := projectSlug(home)
+	switch slug {
+	case homeSlug:
+		return home
+	case homeSlug + "-work":
+		return filepath.Join(home, "work")
+	}
+	for _, space := range []string{"git", "work"} {
+		prefix := homeSlug + "-" + space + "-"
+		if name, ok := strings.CutPrefix(slug, prefix); ok && name != "" {
+			return resolveProjectName(name, home)
+		}
+	}
+	return home
+}
+
+// projectSlug — имя папки транскриптов Claude для пути: каждый знак, кроме латинских букв и цифр, становится «-».
+func projectSlug(path string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 128 && (unicode.IsLetter(r) || unicode.IsDigit(r)) {
+			return r
+		}
+		return '-'
+	}, path)
+}
+
+// sessionProject resolves a session's real project even when cwd is scratchpad
+// or a detached worktree. Its result is an absolute path.
+func sessionProject(cwd, transcriptProject, home string) string {
+	tmp := filepath.Join(home, ".cache", "claude-tmp")
+	if rel, err := filepath.Rel(tmp, cwd); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return transcriptProjectPath(transcriptProject, home)
+	}
+	worktrees := filepath.Join(home, ".cache", "worktrees")
+	if rel, err := filepath.Rel(worktrees, cwd); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		parts := strings.Split(filepath.Clean(rel), string(filepath.Separator))
+		if len(parts) > 0 {
+			return resolveProjectName(parts[0], home)
+		}
+	}
+	return projectDir(cwd)
+}
+
+// normalizeScope keeps only existing, well-formed project folders as model scopes.
 func normalizeScope(scope, sessionProject, home string) string {
 	if scope == "global" {
 		return scope
 	}
-	if !strings.HasPrefix(scope, "~") {
+	if scope != "~" && !strings.HasPrefix(scope, "~/") {
 		return tilde(sessionProject, home)
 	}
-	rest := strings.TrimLeft(strings.TrimPrefix(scope, "~"), "/\\")
-	dir := filepath.Clean(filepath.Join(home, rest))
+	dir := home
+	if scope != "~" {
+		dir = filepath.Clean(filepath.Join(home, strings.TrimPrefix(scope, "~/")))
+	}
 	info, err := os.Stat(dir)
 	switch {
 	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR), err == nil && !info.IsDir():
-		return tilde(sessionProject, home) // папки нет: модель назвала несуществующую область
+		// По имени уточняется только сам проект с ошибочным корнем (~/<имя>, ~/git/<имя>, ~/work/<имя>), не подпапка:
+		// у глубокого пути последнее имя — не имя проекта.
+		project := sessionProject
+		if rel, err := filepath.Rel(home, dir); err == nil && len(strings.Split(rel, string(filepath.Separator))) <= 2 {
+			if found := resolveProjectName(filepath.Base(dir), home); found != home {
+				project = found
+			}
+		}
+		return tilde(project, home) // папки нет: уточняем ошибочный корень по имени проекта
 	case err != nil:
 		return tilde(dir, home) // есть ли папка, не узнать — область модели остаётся как есть
 	}
@@ -131,7 +208,7 @@ func projectDir(cwd string) string {
 // Input — текст для модели: сессия, время, конец сообщения агента, реплика и прежние записи-кандидаты.
 func Input(p *Pending, home string, candidates []Entry) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Сессия: %s, папка %s\nВремя: %s\n", p.Event.Name, tilde(projectDir(p.Event.Cwd), home),
+	fmt.Fprintf(&b, "Сессия: %s, папка %s\nВремя: %s\n", p.Event.Name, tilde(sessionProject(p.Event.Cwd, p.Event.Project, home), home),
 		p.Event.At.Local().Format("02.01 15:04 MST"))
 	fmt.Fprintf(&b, "В ответ на (конец сообщения агента): %s\nРеплика:\n%s\n", strings.TrimSpace(p.InReply+" "), p.Event.Text)
 	if len(p.QuestionContext) > 0 {
@@ -197,7 +274,7 @@ func (c *Config) Classify(ctx context.Context, model Model, p *Pending, home str
 	ref := Ref(ev.Session, ev.Line)
 	rec := Record{At: now, Said: ev.At, Session: ev.Session, Name: ev.Name, Ref: ref, Chars: len([]rune(ev.Text)),
 		Attempt: p.Attempts}
-	projectPath := projectDir(ev.Cwd)
+	projectPath := sessionProject(ev.Cwd, ev.Project, home)
 	project := tilde(projectPath, home)
 	candidates := Candidates(prior, project, ev.Text, ev.Session, c.Candidates)
 	ctx, cancel := context.WithTimeout(ctx, c.Timeout.D())
