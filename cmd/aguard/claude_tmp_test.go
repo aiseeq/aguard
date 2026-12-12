@@ -262,3 +262,15 @@ func TestClaudeTmpSummaryCountsOwnerlessScratchpads(t *testing.T) {
 		t.Fatalf("summary misses ownerless scratchpads:\n%s", logs.String())
 	}
 }
+
+// TestClaudeTmpSkipLineNamesAge: a skipped claude-1000 entry carries its age, so a mention hold past two terms is visible in the journal.
+func TestClaudeTmpSkipLineNamesAge(t *testing.T) {
+	var logs bytes.Buffer
+	a := &app{log: slog.New(slog.NewTextHandler(&logs, nil))}
+	a.logClaudeTmpReport(prune.Report{Items: []prune.Candidate{
+		{Path: "/c/claude-1000/s/123456789012", ID: "claude-1000/s/123456789012", Bytes: 7, Age: 400*time.Hour + 20*time.Minute, Reason: "упоминание в свежем транскрипте"},
+	}})
+	if !strings.Contains(logs.String(), "age=400h0m0s") {
+		t.Fatalf("skip line misses age:\n%s", logs.String())
+	}
+}

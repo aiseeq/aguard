@@ -108,7 +108,7 @@ func (a *app) logClaudeTmpReport(r prune.Report) {
 		case it.Reason == "удалил бы":
 			a.log.Info("aguard claude-tmp: удалил бы", "path", it.Path, "bytes", it.Bytes)
 		default:
-			a.log.Info("aguard claude-tmp: пропущен", "path", it.Path, "bytes", it.Bytes, "reason", it.Reason)
+			a.log.Info("aguard claude-tmp: пропущен", "path", it.Path, "bytes", it.Bytes, "age", it.Age.Round(time.Hour).String(), "reason", it.Reason)
 		}
 	}
 	for _, it := range r.Outside {
