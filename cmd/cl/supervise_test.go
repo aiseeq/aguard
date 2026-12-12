@@ -491,6 +491,18 @@ func TestWithRoleFlags(t *testing.T) {
 		t.Errorf("без сбоев журнал пуст: %q", readLines(t, journalFile))
 	}
 
+	config(good)
+	for _, flag := range [][]string{{"--system-prompt", "Свой."}, {"--system-prompt-file=/own.md"},
+		{"--append-system-prompt=Свой."}, {"--append-system-prompt-file", "/own.md"}} {
+		withOwn := append(slices.Clone(args), flag...)
+		if got := l.withRoleFlags(slices.Clone(withOwn), "x-master"); slices.Contains(got, "Ты x-master.") {
+			t.Errorf("свой флаг промпта %q заменяет роль, а промпт роли добавлен: %q", flag, got)
+		}
+	}
+	if got := l.withRoleFlags(slices.Clone(args), "z-admin"); slices.ContainsFunc(got, promptFlag) {
+		t.Errorf("без роли промпта нет: %q", got)
+	}
+
 	own := append(slices.Clone(args), "--settings=/own.json")
 	if got := l.withRoleFlags(slices.Clone(own), "x-master"); !slices.Equal(got, append([]string{"--append-system-prompt", "Ты x-master."}, own...)) {
 		t.Errorf("свой --settings — файл роли не добавляется: %q", got)
