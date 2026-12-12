@@ -368,7 +368,11 @@ func measure(ctx context.Context, path string, seen map[inode]bool, buf *fiemapB
 		}
 		u.Blocks += st.Blocks * 512
 		u.Files++
-		if copyName.Match(name) {
+		base := name
+		if parent == "" { // корень обхода: name — весь путь, копию узнаём по последнему имени
+			base = []byte(filepath.Base(string(name)))
+		}
+		if copyName.Match(base) {
 			u.Copies += st.Blocks * 512
 		}
 		p := ""

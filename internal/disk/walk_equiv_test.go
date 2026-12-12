@@ -1,6 +1,7 @@
 package disk
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io/fs"
@@ -105,5 +106,17 @@ func unixDirentType(typeID uint8) fs.FileMode {
 		return fs.ModeDevice
 	default:
 		return 0
+	}
+}
+
+// TestMeasureRootFileCountsCopy: a transcript copy given as the walk root itself still counts as a copy.
+func TestMeasureRootFileCountsCopy(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "agent-abc123.jsonl")
+	if err := os.WriteFile(path, bytes.Repeat([]byte("x"), 8192), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	u := measure(context.Background(), path, map[inode]bool{}, new(fiemapBuf), false, 0, nil)
+	if u.Copies == 0 || u.Copies != u.Blocks {
+		t.Fatalf("root copy not counted: %+v", u)
 	}
 }

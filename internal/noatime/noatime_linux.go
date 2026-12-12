@@ -179,6 +179,9 @@ func readDirents(fd int) ([]byte, []rawDirent, error) {
 	var entries []rawDirent
 	for {
 		n, err := unix.Getdents(fd, raw[:])
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
 		if err != nil {
 			return nil, nil, fmt.Errorf("get directory entries: %w", err)
 		}
@@ -186,7 +189,7 @@ func readDirents(fd int) ([]byte, []rawDirent, error) {
 			return names, entries, nil
 		}
 		for off := 0; off < n; {
-			reclen := int(binary.LittleEndian.Uint16(raw[off+reclenOffset : off+reclenOffset+2]))
+			reclen := int(binary.NativeEndian.Uint16(raw[off+reclenOffset : off+reclenOffset+2]))
 			if reclen < nameOffset+1 || off+reclen > n {
 				return nil, nil, unix.EIO
 			}
@@ -195,7 +198,7 @@ func readDirents(fd int) ([]byte, []rawDirent, error) {
 				end++
 			}
 			entryName := raw[off+nameOffset : end]
-			if !bytes.Equal(entryName, []byte(".")) && !bytes.Equal(entryName, []byte("..")) {
+			if len(entryName) > 0 && !bytes.Equal(entryName, []byte(".")) && !bytes.Equal(entryName, []byte("..")) {
 				start := len(names)
 				names = append(names, entryName...)
 				names = append(names, 0)
@@ -204,14 +207,6 @@ func readDirents(fd int) ([]byte, []rawDirent, error) {
 			off += reclen
 		}
 	}
-}
-
-func fstatatNoAlloc(dirfd int, name []byte, st *unix.Stat_t) error {
-	_, _, errno := unix.Syscall6(unix.SYS_NEWFSTATAT, uintptr(dirfd), uintptr(unsafe.Pointer(&name[0])), uintptr(unsafe.Pointer(st)), uintptr(unix.AT_SYMLINK_NOFOLLOW), 0, 0)
-	if errno != 0 {
-		return errno
-	}
-	return nil
 }
 
 func walk(path string, entry fs.DirEntry, fn fs.WalkDirFunc) error {
