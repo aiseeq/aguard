@@ -2277,9 +2277,14 @@ func TestUserFreezeLetterSummarisesCulpritNotFreeze(t *testing.T) {
 	later := iowatch.Case{Start: at.Add(time.Second), End: at.Add(5 * time.Second), DurMS: 4000}
 	s.cases = append(s.cases, later)
 	s.cases[1].UserFreeze.Overlaps = append(s.cases[1].UserFreeze.Overlaps, later.Start)
+	s.cases[1].Start = at.Add(-time.Second) // a late journal record moves the freeze start earlier
 	full := s.fullCases([]ioroute.Case{rc})
 	if len(full) != 1 || full[0].DurMS != machine.DurMS || full[0].UserFreeze != nil {
 		t.Fatalf("letter summary cases = %+v, want the culprit taken at routing", full)
+	}
+	reseeded, _ := s.freezeOverlaps(&s.cases[1])
+	if best := routedCulprit(reseeded, s.cases[1].UserFreeze.RoutedWith); best < 0 || !reseeded[best].machine.Start.Equal(machine.Start) {
+		t.Fatalf("reseeded culprit = %d of %d, want the case taken at routing", best, len(reseeded))
 	}
 	machineRoute := ioroute.Case{Start: machine.Start, End: machine.End, DurMS: machine.DurMS}
 	if got := s.fullCases([]ioroute.Case{machineRoute, rc}); len(got) != 1 {
