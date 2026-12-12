@@ -160,6 +160,23 @@ func wantCalls(t *testing.T, got []string, want ...string) {
 	}
 }
 
+func TestSaidProjectRootReadFailureKeepsPendingAndMarksDown(t *testing.T) {
+	b := newSaidBench(t)
+	if err := os.WriteFile(filepath.Join(b.dir, "git"), []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recs := b.classify(t)
+	if len(recs) != 1 || !recs[0].Down || recs[0].Err == "" {
+		t.Fatalf("ошибка чтения корня не отмечена как Down: %+v", recs)
+	}
+	if len(b.st.Pending) != 2 || b.st.Pending[0].Attempts != 0 || b.st.Pause.IsZero() || b.st.DownSince.IsZero() {
+		t.Fatalf("реплика выбыла или попытка списана: pending=%+v pause=%v down=%v", b.st.Pending, b.st.Pause, b.st.DownSince)
+	}
+	if got := b.calls(t); len(got) != 0 {
+		t.Fatalf("модель вызвана при ошибке списка проектов: %v", got)
+	}
+}
+
 // С1: настоящий отказ — код 1 и turn.failed на stdout; та же реплика тем же проходом идёт следующей учётке, попытка не
 // тратится, вторая реплика сразу на живой учётке.
 func TestSaidRefusalSwitchesAccountInPass(t *testing.T) {

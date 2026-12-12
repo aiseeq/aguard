@@ -123,10 +123,11 @@ func projectScopes(home string) ([]string, error) {
 	return projects, nil
 }
 
-func validScope(scope, home string) bool {
+func validScope(scope, home string, projects []string) bool {
 	if scope == "~" {
 		return true
 	}
+	scope = filepath.Clean(scope)
 	rel, ok := strings.CutPrefix(scope, "~/")
 	if !ok || rel == "" || filepath.Clean(rel) != rel {
 		return false
@@ -134,32 +135,58 @@ func validScope(scope, home string) bool {
 	if rel == "git" || rel == "work" {
 		return true
 	}
-	info, err := os.Stat(filepath.Join(home, rel))
+	path := filepath.Join(home, rel)
+	info, err := os.Stat(path)
 	if err != nil || !info.IsDir() {
 		return false
 	}
-	projects, err := projectScopes(home)
-	if err != nil {
-		return false
-	}
+	return inProjectScope(scope, projects)
+}
+
+func inProjectScope(scope string, projects []string) bool {
+	rel, _ := strings.CutPrefix(scope, "~/")
 	for _, project := range projects {
 		projectRel, _ := strings.CutPrefix(project, "~/")
-		if rel == projectRel || strings.HasPrefix(rel, projectRel+string(filepath.Separator)) {
+		if scope == project || strings.HasPrefix(scope, project+"/") ||
+			rel == projectRel || strings.HasPrefix(rel, projectRel+string(filepath.Separator)) {
 			return true
 		}
 	}
 	return false
 }
 
+func worktreeScope(scope, home string) string {
+	rel, ok := strings.CutPrefix(scope, "~/")
+	if !ok {
+		return scope
+	}
+	path := filepath.Join(home, filepath.FromSlash(rel))
+	root := filepath.Join(home, ".cache", "worktrees")
+	if !within(path, root) {
+		return scope
+	}
+	for dir := path; within(dir, root); dir = filepath.Dir(dir) {
+		repo, err := worktree.Repo(dir)
+		if err == nil && repo != "" {
+			return tilde(repo, home)
+		}
+		if dir == root {
+			break
+		}
+	}
+	return scope
+}
+
+func within(path, root string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 // Input — текст для модели: сессия, время, конец сообщения агента, реплика и прежние записи-кандидаты.
-func Input(p *Pending, home string, candidates []Entry) (string, error) {
+func Input(p *Pending, home string, candidates []Entry, projects []string) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Сессия: %s, папка %s\nВремя: %s\n", p.Event.Name, tilde(projectDir(p.Event.Cwd), home),
 		p.Event.At.Local().Format("02.01 15:04 MST"))
-	projects, err := projectScopes(home)
-	if err != nil {
-		return "", err
-	}
 	if len(projects) == 0 {
 		b.WriteString("Проекты: нет\n")
 	} else {
@@ -234,7 +261,12 @@ func (c *Config) Classify(ctx context.Context, model Model, p *Pending, home str
 	ctx, cancel := context.WithTimeout(ctx, c.Timeout.D())
 	defer cancel()
 	start := time.Now()
-	input, err := Input(p, home, candidates)
+	projects, err := projectScopes(home)
+	if err != nil {
+		rec.Err, rec.Down = err.Error(), true
+		return rec, nil
+	}
+	input, err := Input(p, home, candidates, projects)
 	if err != nil {
 		rec.Err = err.Error()
 		return rec, nil
@@ -267,10 +299,11 @@ func (c *Config) Classify(ctx context.Context, model Model, p *Pending, home str
 			rec.Dropped = append(rec.Dropped, it)
 			continue
 		}
-		if it.Scope != "global" && it.Scope != "~" && !validScope(it.Scope, home) {
+		it.Scope = filepath.Clean(it.Scope)
+		it.Scope = worktreeScope(it.Scope, home)
+		if it.Scope != "global" && it.Scope != "~" && !validScope(it.Scope, home, projects) {
 			it.Scope = project
 		}
-		it.Scope = filepath.Clean(it.Scope)
 		if !known[it.Supersedes] {
 			it.Supersedes = ""
 		}
