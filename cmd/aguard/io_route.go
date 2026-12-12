@@ -1001,8 +1001,8 @@ func (s *ioService) seedRoute(cfg iowatch.Config, now time.Time) {
 		}
 		if c.UserFreeze != nil && c.UserFreeze.Routed && !c.UserFreeze.Unsent {
 			// письмо о фризе могло ждать конца паузы адресата
-			overlaps, best := s.freezeOverlaps(c)
-			rc := userFreezeCase(c, "", overlaps, best)
+			overlaps, _ := s.freezeOverlaps(c)
+			rc := userFreezeCase(c, "", overlaps, routedCulprit(overlaps, c.UserFreeze.RoutedWith))
 			rc.Offline = c.OwnerOffline
 			seed = append(seed, rc)
 		}
@@ -1222,6 +1222,18 @@ func (s *ioService) routeUserFreezePending(c *iowatch.Case, pendingText string) 
 	s.act(s.route.Route(rc, alive))
 }
 
+// routedCulprit — виновник из случаев, забранных письмом при маршруте (RoutedWith): самый долгий из них, как при
+// маршруте; позже закрывшийся случай, которого в письме не было, виновником не становится. -1 — таких нет.
+func routedCulprit(overlaps []freezeOverlap, routedWith []time.Time) int {
+	best := -1
+	for i := range overlaps {
+		if slices.ContainsFunc(routedWith, overlaps[i].machine.Start.Equal) && (best < 0 || overlaps[i].machine.DurMS > overlaps[best].machine.DurMS) {
+			best = i
+		}
+	}
+	return best
+}
+
 // userFreezeCase — фриз пользователя для маршрута: хозяин — у виновника, без него — лид.
 func userFreezeCase(c *iowatch.Case, pendingText string, overlaps []freezeOverlap, best int) ioroute.Case {
 	rc := ioroute.Case{Start: c.Start, End: c.End, DurMS: c.DurMS, Class: "user-freeze", Text: "фриз пользователя " + c.Start.Format(time.RFC3339) + pendingText, Generic: true, UserFreeze: true}
@@ -1324,7 +1336,8 @@ func (s *ioService) fullCases(cases []ioroute.Case) []iowatch.Case {
 			continue
 		}
 		for j := len(s.cases) - 1; j >= 0; j-- {
-			if uf := s.cases[j].UserFreeze; uf != nil && s.cases[j].Start.Equal(cases[i].Start) {
+			// запоздавшая запись журнала сдвигает начало фриза только раньше, конец — только позже
+			if uf := s.cases[j].UserFreeze; uf != nil && !cases[i].Start.Before(s.cases[j].Start) && !cases[i].Start.After(s.cases[j].End) {
 				for _, start := range uf.RoutedWith {
 					s.appendMachineCase(&out, start)
 				}
