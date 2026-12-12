@@ -1071,6 +1071,11 @@ func ReattributeCases(cases []Case) {
 			}
 		} else {
 			for _, item := range c.Culprits.CgroupIdle {
+				// Старая сводка складывала ожидание тёзок под одно имя: у имени нескольких путей это сумма, а не
+				// ожидание одной группы — за «ожидание» её не принимаем.
+				if path, ok := sum.cgroupPaths[item.Name]; ok && path == "" {
+					continue
+				}
 				sum.cgroupIdle[cgroupNameOrPath(sum.cgroupPaths, item.Name)] = item.Value
 			}
 		}

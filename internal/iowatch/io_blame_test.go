@@ -336,12 +336,14 @@ func TestReattributeLegacyPSIRequiresUniquePath(t *testing.T) {
 	const system, user = "/system.slice/same.service", "/user.slice/same.service"
 	for _, tc := range []struct {
 		name, previous, recordedPath, processPath, want, wantProc string
+		waiting                                                   bool
 	}{
-		{"no full path", name, "", name, name, ""},
-		{"unique previously selected path", user, "", user, user, "previous(1)"},
-		{"unique process path", "/system.slice/other.service", "", system, system, "same(2)"},
-		{"stored path conflicts with previous main", user, system, "", name, ""},
-		{"process path conflicts with stored path", "/system.slice/other.service", system, user, name, ""},
+		{"no full path", name, "", name, name, "", true},
+		{"unique previously selected path", user, "", user, user, "previous(1)", true},
+		{"unique process path", "/system.slice/other.service", "", system, system, "same(2)", true},
+		// Имя нескольких путей: 1600 мс могли сложиться из двух пауз по 800 — это не ожидание одной группы.
+		{"stored path conflicts with previous main", user, system, "", user, "previous(1)", false},
+		{"process path conflicts with stored path", "/system.slice/other.service", system, user, "/system.slice/other.service", "previous(1)", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cases := []Case{{DurMS: 3000, Culprits: &Culprit{
@@ -355,7 +357,7 @@ func TestReattributeLegacyPSIRequiresUniquePath(t *testing.T) {
 			for range 2 {
 				ReattributeCases(cases)
 				c := cases[0]
-				if !c.Waiting || c.Culprits.Main != tc.want || c.Culprits.MainProc != tc.wantProc ||
+				if c.Waiting != tc.waiting || c.Culprits.Main != tc.want || c.Culprits.MainProc != tc.wantProc ||
 					(tc.wantProc == "" && c.Culprits.MainLeafProc != "") {
 					t.Fatalf("waiting=%v main=%q proc=%q leaf=%q", c.Waiting, c.Culprits.Main, c.Culprits.MainProc, c.Culprits.MainLeafProc)
 				}
