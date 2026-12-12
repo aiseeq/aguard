@@ -1205,6 +1205,35 @@ func (s *ioService) routeUserFreezePending(c *iowatch.Case, pendingText string) 
 		return
 	}
 	overlaps, best := s.freezeOverlaps(c)
+	var evictorRoute *ioroute.Case
+	evictorReason := ""
+	if c.UserFreeze.Evidence != nil && len(c.UserFreeze.Evidence.CgroupSwapIn) > 0 {
+		if len(c.UserFreeze.Evictors) == 0 {
+			evictorReason = "вытесняющий не виден: в почасовой сводке за последние 24 ч нет кандидатов"
+		} else {
+			candidate := c.UserFreeze.Evictors[0]
+			for _, row := range c.UserFreeze.Evictors {
+				if row.Session {
+					candidate = row
+					break
+				}
+			}
+			synthetic := &iowatch.Case{Start: c.Start, End: c.End, DurMS: c.DurMS,
+				Culprits: &iowatch.Culprit{Main: candidate.Cgroup, MainProc: candidate.Process}}
+			route, err := s.ownerFinder().routeCase(synthetic)
+			if err != nil && s.a != nil {
+				s.a.warn("io", "хозяин вытесняющего фриза пользователя", "err", err)
+			}
+			if route.Owner != "" || route.TicketOwner != "" {
+				route.Class, route.UserFreeze = "user-freeze", true
+				route.Text = "фриз пользователя " + c.Start.Format(time.RFC3339) + pendingText + "; вытесняющий: " + candidate.Process + " в " + candidate.Cgroup
+				evictorRoute = &route
+			} else {
+				evictorReason = "вытесняющий виден, но это не агент с владельцем: " + candidate.Process + " в " + candidate.Cgroup
+			}
+		}
+	}
+	c.UserFreeze.EvictorReason = evictorReason
 	// Письмо о фризе забирает виновника, случаи его хозяина и случаи без хозяина; случай другого хозяина идёт своим
 	// маршрутом: иначе тот о нём не узнает.
 	c.UserFreeze.RoutedWith = nil
@@ -1214,6 +1243,12 @@ func (s *ioService) routeUserFreezePending(c *iowatch.Case, pendingText string) 
 		}
 	}
 	rc := userFreezeCase(c, pendingText, overlaps, best)
+	if evictorRoute != nil {
+		rc = *evictorRoute
+	} else if evictorReason != "" {
+		rc.Owner, rc.TicketOwner, rc.ForceLead = "", "", true
+		rc.Text += "; " + evictorReason
+	}
 	alive := func(string) bool { return true }
 	if s.a != nil {
 		alive = s.aliveFunc()

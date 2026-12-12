@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/evictors"
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"golang.org/x/sys/unix"
 )
@@ -409,6 +410,26 @@ func TestUserFreezeSnapshotWaitsUntilEpisodeEndPlusTwentySeconds(t *testing.T) {
 	s.refreshUserFreezeSnapshots(base.Add(61 * time.Second))
 	if !s.cases[0].UserFreeze.SnapshotComplete {
 		t.Fatal("snapshot did not complete after the end of the episode plus 20 seconds")
+	}
+}
+
+func TestUserFreezeCapturesSwapAndMajfltDetailsWithHourlyEvictor(t *testing.T) {
+	base := time.Now().Truncate(time.Second)
+	rec := iowatch.NewRecorder(iowatch.Default())
+	rec.Detail(iowatch.Step{At: base, Cgroups: []iowatch.Cgroup{{Path: "/user.slice/chrome.service", SwapIn: 7, SwapOut: 3}},
+		Processes: []iowatch.Process{{PID: 42, Start: 1, Comm: "chrome", Majflt: 11}}})
+	agg := evictors.NewAggregate()
+	agg.Add(&evictors.Interval{At: base.Add(-time.Hour), Changes: []evictors.Change{{Path: "/user.slice/agent-owner-9.scope",
+		Session: true, Process: "agent", Anon: 2 << 20, OtherSwap: 5 << 20, Candidate: true}}})
+	s := &ioService{rec: rec, evictors: agg}
+	c := iowatch.Case{Start: base.Add(time.Second), End: base.Add(2 * time.Second), UserFreeze: &iowatch.UserFreeze{}}
+	s.captureUserFreezeEvidence(&c)
+	if got := c.UserFreeze.Evidence; got == nil || len(got.CgroupSwapIn) != 1 || got.CgroupSwapIn[0].Value != 7 ||
+		len(got.CgroupSwapOut) != 1 || got.CgroupSwapOut[0].Value != 3 || len(got.ProcessMajflt) != 1 || got.ProcessMajflt[0].Value != 11 {
+		t.Fatalf("freeze detail evidence = %+v", got)
+	}
+	if len(c.UserFreeze.Evictors) != 1 || c.UserFreeze.Evictors[0].Process != "agent" {
+		t.Fatalf("hourly evictor evidence = %+v", c.UserFreeze.Evictors)
 	}
 }
 

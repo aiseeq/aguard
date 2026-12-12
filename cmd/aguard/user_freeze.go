@@ -914,7 +914,28 @@ func (s *ioService) refreshUserFreezeSnapshots(now time.Time) {
 			continue
 		}
 		c.UserFreeze.Machine = userFreezeMachineRange(s.series, c.Start, c.End)
+		s.captureUserFreezeEvidence(c)
 		c.UserFreeze.SnapshotComplete = true
+	}
+}
+
+func (s *ioService) captureUserFreezeEvidence(c *iowatch.Case) {
+	if c == nil || c.UserFreeze == nil || s.rec == nil {
+		return
+	}
+	from, to := c.Start.Add(-20*time.Second), c.End.Add(20*time.Second)
+	details := s.rec.Details(from, to)
+	sum := iowatch.SumCulprits(details)
+	c.UserFreeze.Evidence = &iowatch.UserFreezeEvidence{From: from, To: to,
+		CgroupSwapIn: iowatch.Rank(sum.CgroupSwapIn, 15), CgroupSwapOut: iowatch.Rank(sum.CgroupSwapOut, 15),
+		ProcessMajflt: iowatch.Rank(sum.ProcMajflt, 15)}
+	if s.evictors == nil {
+		return
+	}
+	report := s.evictors.ReportBetween(c.Start.Add(-24*time.Hour), c.End, 15)
+	for _, row := range report.Rows {
+		c.UserFreeze.Evictors = append(c.UserFreeze.Evictors, iowatch.UserFreezeEvictor{Cgroup: row.Cgroup,
+			Process: row.Process, Session: row.Session, Matched: row.Matched, From: report.From, To: report.To})
 	}
 }
 

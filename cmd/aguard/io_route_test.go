@@ -17,6 +17,7 @@ import (
 	"github.com/aiseeq/aguard/internal/disk"
 	"github.com/aiseeq/aguard/internal/ioroute"
 	"github.com/aiseeq/aguard/internal/iowatch"
+	"github.com/aiseeq/akit/session"
 )
 
 func TestKernelOverWithMainRoutesKernelWithoutOwnerTicket(t *testing.T) {
@@ -423,7 +424,8 @@ func TestUserFreezeRoutesToLeadWithoutMachineOverlap(t *testing.T) {
 	at := time.Now()
 	unrelated := iowatch.Case{Start: at.Add(-time.Second), End: at, DurMS: 12_000,
 		Culprits: &iowatch.Culprit{Main: "/system.slice/clickhouse.service", MainWrite: 10 << 20}}
-	c := iowatch.Case{Start: at, End: at, UserFreeze: &iowatch.UserFreeze{InputUnknown: true}}
+	c := iowatch.Case{Start: at, End: at, UserFreeze: &iowatch.UserFreeze{InputUnknown: true,
+		Evidence: &iowatch.UserFreezeEvidence{CgroupSwapIn: []iowatch.Ranked{{Name: "chrome", Value: 5}}}}}
 	s.cases = []iowatch.Case{unrelated, c}
 	s.routeReadyUserFreezes(at.Add(userFreezeOverlapWindow - time.Nanosecond))
 	s.letters.Wait()
@@ -434,6 +436,32 @@ func TestUserFreezeRoutesToLeadWithoutMachineOverlap(t *testing.T) {
 	s.letters.Wait()
 	if !strings.Contains(logged.String(), "to=lead") || strings.Contains(logged.String(), "to=clickhouse-master") || len(s.tickets.queue) != 0 {
 		t.Fatalf("user freeze without overlap must reach lead: %s", logged.String())
+	}
+}
+
+func TestUserFreezeSwapInRoutesToAgentEvictorOwner(t *testing.T) {
+	a, _ := testIOApp(t)
+	var logged bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logged, nil))
+	registryFile := filepath.Join(t.TempDir(), "broken-session-registry")
+	if err := os.WriteFile(registryFile, []byte("broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.reg = session.Registry{Dir: registryFile, ProcRoot: "/proc"}
+	s := testIOService(t, a)
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+	s.cfg, s.route, s.owners = cfg, ioroute.New(cfg.Route()), &ioOwnerFinder{}
+	at := time.Now()
+	c := iowatch.Case{Start: at, End: at, DurMS: cfg.Route().UrgentMin.Milliseconds(), UserFreeze: &iowatch.UserFreeze{
+		Evidence: &iowatch.UserFreezeEvidence{CgroupSwapIn: []iowatch.Ranked{{Name: "chrome", Value: 90}}},
+		Evictors: []iowatch.UserFreezeEvictor{{Cgroup: "/user.slice/user-1000.slice/user@1000.service/app.slice/agent-swapin-123.scope",
+			Process: "agent", Session: true, Matched: 30 << 20}}}}
+	s.cases = []iowatch.Case{c}
+	s.routeUserFreezePending(&s.cases[0], "")
+	s.letters.Wait()
+	if !strings.Contains(logged.String(), "to=swapin") || strings.Contains(logged.String(), "to=lead") || len(s.tickets.queue) != 0 {
+		t.Fatalf("freeze with Chrome victim went to wrong recipient: %s", logged.String())
 	}
 }
 

@@ -630,11 +630,41 @@ func writeUserFreezeCase(w io.Writer, c *iowatch.Case) {
 		fmt.Fprintf(w, "; пересекает случаи: %s", strings.Join(timeLabels(uf.Overlaps), ", "))
 	}
 	fmt.Fprintln(w)
+	if uf.Evidence == nil {
+		fmt.Fprintln(w, "  Детальные данные окна не сохранены; жертвы и вытесняющий неизвестны.")
+	} else {
+		fmt.Fprintf(w, "  Детали окна %s–%s:\n", uf.Evidence.From.Format("15:04:05"), uf.Evidence.To.Format("15:04:05"))
+		writeUserFreezeRanks(w, "жертвы swap-in по cgroup", uf.Evidence.CgroupSwapIn, " стр")
+		writeUserFreezeRanks(w, "swap-out по cgroup", uf.Evidence.CgroupSwapOut, " стр")
+		writeUserFreezeRanks(w, "majflt процессов", uf.Evidence.ProcessMajflt, "")
+		if len(uf.Evictors) == 0 {
+			fmt.Fprintln(w, "  Вытесняющий не виден: почасовая сводка evictors не содержит кандидатов за 24 ч до фриза.")
+		} else {
+			fmt.Fprintln(w, "  Кандидаты вытеснения по почасовой сводке (совпадение роста anon со свопом других cgroup; не доказанная причина):")
+			for _, row := range uf.Evictors {
+				fmt.Fprintf(w, "    %s %s; matched swap %.0f МБ; окно %s–%s\n", row.Process, row.Cgroup, megabytes(row.Matched), row.From.Format("02.01 15:04"), row.To.Format("02.01 15:04"))
+			}
+			if uf.EvictorReason != "" {
+				fmt.Fprintf(w, "  Вытесняющий не отнесён к хозяину: %s\n", uf.EvictorReason)
+			}
+		}
+	}
 	for i := range uf.Machine {
 		row := &uf.Machine[i]
 		fmt.Fprintf(w, "  %s: диск R/W %.0f/%.0f МБ; своп in %d стр; PSI CPU %d мс; память доступна %.0f МБ, своп занят %.0f МБ; коммит btrfs %d мс\n",
 			row.At.Format("15:04:05"), megabytes(row.ReadB), megabytes(row.WriteB), row.SwapIn, row.CPUSomeMS,
 			megabytes(row.MemAvail), megabytes(row.SwapUsed), max(row.BtrfsCommitCurMS, row.BtrfsCommitLastMS))
+	}
+}
+
+func writeUserFreezeRanks(w io.Writer, label string, rows []iowatch.Ranked, unit string) {
+	if len(rows) == 0 {
+		fmt.Fprintf(w, "    %s: нет данных\n", label)
+		return
+	}
+	fmt.Fprintf(w, "    %s:\n", label)
+	for _, row := range rows {
+		fmt.Fprintf(w, "      %s: %d%s\n", row.Name, row.Value, unit)
 	}
 }
 

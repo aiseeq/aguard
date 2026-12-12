@@ -369,10 +369,18 @@ type Report struct {
 }
 
 func (a *Aggregate) Report(since time.Time, top int) Report {
+	return a.ReportBetween(since, time.Time{}, top)
+}
+
+// ReportBetween ranks rows in [since, until]. Hour buckets that overlap either edge are included.
+func (a *Aggregate) ReportBetween(since, until time.Time, top int) Report {
 	byKey := map[string]*Row{}
 	var from, to time.Time
 	for _, h := range a.Hours {
 		if h.At.Before(since.Truncate(time.Hour)) {
+			continue
+		}
+		if !until.IsZero() && h.At.After(until.Truncate(time.Hour)) {
 			continue
 		}
 		includedHour := false

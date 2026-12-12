@@ -69,15 +69,37 @@ type Case struct {
 // UserFreeze is an observed user-visible freeze. It is deliberately independent of
 // the machine-wide PSI case counters and carries only the evidence needed by reports.
 type UserFreeze struct {
-	Sources          []UserFreezeSource `json:"sources"`
-	InputAgeMS       *int64             `json:"input_age_ms,omitempty"`
-	InputUnknown     bool               `json:"input_unknown,omitempty"`
-	Machine          []MachineSecond    `json:"machine,omitempty"`
-	Overlaps         []time.Time        `json:"overlaps,omitempty"`
-	RoutedWith       []time.Time        `json:"routed_with,omitempty"` // начала машинных случаев, ушедших в письме о фризе
-	SnapshotComplete bool               `json:"snapshot_complete,omitempty"`
-	Routed           bool               `json:"routed,omitempty"`
-	Unsent           bool               `json:"unsent,omitempty"` // Routed без письма: давний
+	Sources          []UserFreezeSource  `json:"sources"`
+	InputAgeMS       *int64              `json:"input_age_ms,omitempty"`
+	InputUnknown     bool                `json:"input_unknown,omitempty"`
+	Machine          []MachineSecond     `json:"machine,omitempty"`
+	Evidence         *UserFreezeEvidence `json:"evidence,omitempty"`
+	Evictors         []UserFreezeEvictor `json:"evictors,omitempty"`
+	EvictorReason    string              `json:"evictor_reason,omitempty"`
+	Overlaps         []time.Time         `json:"overlaps,omitempty"`
+	RoutedWith       []time.Time         `json:"routed_with,omitempty"` // начала машинных случаев, ушедших в письме о фризе
+	SnapshotComplete bool                `json:"snapshot_complete,omitempty"`
+	Routed           bool                `json:"routed,omitempty"`
+	Unsent           bool                `json:"unsent,omitempty"` // Routed без письма: давний
+}
+
+// UserFreezeEvidence summarizes detailed cgroup and process deltas in the freeze window.
+type UserFreezeEvidence struct {
+	From          time.Time `json:"from"`
+	To            time.Time `json:"to"`
+	CgroupSwapIn  []Ranked  `json:"cgroup_swapin,omitempty"`
+	CgroupSwapOut []Ranked  `json:"cgroup_swapout,omitempty"`
+	ProcessMajflt []Ranked  `json:"process_majflt,omitempty"`
+}
+
+// UserFreezeEvictor is a ranked row from the existing hourly anon/swap aggregate.
+type UserFreezeEvictor struct {
+	Cgroup  string    `json:"cgroup"`
+	Process string    `json:"process,omitempty"`
+	Session bool      `json:"session,omitempty"`
+	Matched int64     `json:"matched_swap"`
+	From    time.Time `json:"from"`
+	To      time.Time `json:"to"`
 }
 
 type UserFreezeSource struct {
@@ -98,6 +120,14 @@ func CloneCases(cases []Case) []Case {
 		uf := *cases[i].UserFreeze
 		uf.Sources = slices.Clone(uf.Sources)
 		uf.Machine = slices.Clone(uf.Machine)
+		if uf.Evidence != nil {
+			evidence := *uf.Evidence
+			evidence.CgroupSwapIn = slices.Clone(evidence.CgroupSwapIn)
+			evidence.CgroupSwapOut = slices.Clone(evidence.CgroupSwapOut)
+			evidence.ProcessMajflt = slices.Clone(evidence.ProcessMajflt)
+			uf.Evidence = &evidence
+		}
+		uf.Evictors = slices.Clone(uf.Evictors)
 		uf.Overlaps = slices.Clone(uf.Overlaps)
 		uf.RoutedWith = slices.Clone(uf.RoutedWith)
 		if uf.InputAgeMS != nil {
@@ -411,6 +441,9 @@ func (r *Recorder) Attach(series *Series, profiles *Profiles, live *Live) {
 
 // Pressure reports whether a fast step currently belongs to an open case.
 func (r *Recorder) Pressure() bool { return r.open != nil }
+
+// Details returns the recorder's retained detailed rows in (from, to].
+func (r *Recorder) Details(from, to time.Time) []Step { return r.ring.Details(from, to) }
 
 // PendingCaseOverlap reports whether an open or detail-queued machine case may
 // overlap the supplied interval. Such cases have not yet been returned by Step.
