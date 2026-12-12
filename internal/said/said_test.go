@@ -177,9 +177,12 @@ func fake(out string, err error) Model {
 
 func TestClassify(t *testing.T) {
 	c := Default()
-	home := "/h"
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, "git", "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	p := &Pending{Event: Event{At: time.Date(2026, 10, 26, 13, 1, 33, 0, time.UTC), Text: "Ладно.\nДелаем   без\nмоков, всегда.",
-		Cwd: "/h/git/x", Session: "0123456789ab", Name: "x-master", Line: 4}, Attempts: 1}
+		Cwd: filepath.Join(home, "git", "x"), Session: "0123456789ab", Name: "x-master", Line: 4}, Attempts: 1}
 	prior := []Entry{{Ref: "aaaaaaaa:1", Scope: "~/git/x", Kind: KindRule, Words: "моков всегда", Quote: "с моками"}}
 	out := `{"items":[
 		{"kind":"rule","quote":"Делаем без моков, всегда.","scope":"project","words":"Моки  База","supersedes":"aaaaaaaa:1"},
@@ -650,8 +653,10 @@ func TestWorktreeProject(t *testing.T) {
 	repo := filepath.Join(home, "main-repo")
 	wt := filepath.Join(home, "worktree")
 	nested := filepath.Join(wt, "inside", "folder")
-	if err := os.MkdirAll(nested, 0o700); err != nil {
-		t.Fatal(err)
+	for _, dir := range []string{nested, filepath.Join(repo, ".git", "worktrees", "branch")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: "+filepath.Join(repo, ".git", "worktrees", "branch")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -812,5 +817,71 @@ func TestAppendChmodFailureWritesNothing(t *testing.T) {
 	}
 	if string(data) != Header+"\n" {
 		t.Errorf("файл дописан при отказе chmod: %q", data)
+	}
+}
+
+// Сессия ушла во временную папку: проект — первая рабочая папка из транскрипта, по нему ищутся кандидаты и запасная
+// область; без транскрипта или снова временная папка — дом. Снятый worktree — проект с его именем; сбой чтения — простой.
+func TestClassifySessionProject(t *testing.T) {
+	c := Default()
+	home := t.TempDir()
+	scratch := filepath.Join(home, ".cache", "claude-tmp", "claude-1000", "s", "1", "scratchpad", "x")
+	for _, dir := range []string{filepath.Join(home, "git", "alpha"), filepath.Join(home, "git", "beta"),
+		filepath.Join(home, "work", "beta"), scratch, filepath.Join(home, ".claude", "projects", "-p")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	transcript := func(session, cwd string) {
+		t.Helper()
+		line := `{"type":"summary"}` + "\n" + `{"type":"user","cwd":"` + cwd + `"}` + "\n"
+		if err := os.WriteFile(filepath.Join(home, ".claude", "projects", "-p", session+".jsonl"), []byte(line), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	transcript("s-alpha", filepath.Join(home, "git", "alpha"))
+	transcript("s-temp", scratch)
+	prior := []Entry{{Ref: "aaaaaaaa:1", Project: "~/git/alpha", Scope: "~/git/alpha", Kind: KindRule,
+		Words: "моки база", Quote: "без моков"}}
+	out := `{"items":[{"kind":"rule","quote":"правило","scope":"~/git/nope","words":"моки"}]}`
+	for _, tc := range []struct{ name, session, cwd, want string }{
+		{"scratchpad — проект из транскрипта", "s-alpha", scratch, "~/git/alpha"},
+		{"транскрипта нет", "s-none", scratch, "~"},
+		{"транскрипт тоже во временной папке", "s-temp", scratch, "~"},
+		{"снятый worktree — проект по имени", "s-x", filepath.Join(home, ".cache", "worktrees", "alpha", "br", "sub"), "~/git/alpha"},
+		{"снятый worktree — имя в двух пространствах", "s-x", filepath.Join(home, ".cache", "worktrees", "beta", "br"), "~"},
+		{"обычная папка", "s-x", filepath.Join(home, "git", "beta"), "~/git/beta"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var input string
+			model := func(_ context.Context, in string) (oneshot.Result, error) {
+				input = in
+				return oneshot.Result{Text: out, ID: "m"}, nil
+			}
+			p := &Pending{Event: Event{At: time.Now(), Text: "правило моки база", Cwd: tc.cwd, Session: tc.session, Name: "x", Line: 1}}
+			rec, entries := c.Classify(context.Background(), model, p, home, prior, time.Now())
+			if rec.Err != "" || len(entries) != 1 || entries[0].Project != tc.want || entries[0].Scope != tc.want {
+				t.Fatalf("want %s: %+v %+v", tc.want, rec, entries)
+			}
+			if !strings.Contains(input, "папка "+tc.want+"\n") {
+				t.Errorf("заголовок без папки %s:\n%s", tc.want, input)
+			}
+			if got := strings.Contains(input, "aaaaaaaa:1"); got != (tc.want == "~/git/alpha") {
+				t.Errorf("кандидат alpha в выдаче: %v, проект %s:\n%s", got, tc.want, input)
+			}
+		})
+	}
+
+	locked := filepath.Join(home, "git", "locked")
+	if err := os.MkdirAll(filepath.Join(locked, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+	p := &Pending{Event: Event{At: time.Now(), Text: "правило", Cwd: filepath.Join(locked, "x"), Session: "s-x", Name: "x", Line: 1}}
+	if rec, entries := c.Classify(context.Background(), fake(out, nil), p, home, prior, time.Now()); !rec.Down || len(entries) != 0 {
+		t.Fatalf("сбой чтения папки — простой, реплика в очереди: %+v %+v", rec, entries)
 	}
 }

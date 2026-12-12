@@ -17,6 +17,7 @@ import (
 	"github.com/aiseeq/aguard/internal/worktree"
 	"github.com/aiseeq/akit/oneshot"
 	"github.com/aiseeq/akit/price"
+	"github.com/aiseeq/akit/session"
 )
 
 // Model — разовый вызов модели: инструкция Prompt, ответ по Schema; в ответе id модели и токены вызова.
@@ -106,6 +107,58 @@ func projectDir(cwd string) string {
 	}
 }
 
+// sessionProject — проект сессии ev с ~: репозиторий её cwd (projectDir). Сессия ушла во временную папку (scratchpad
+// в ~/.cache/claude-tmp, /tmp) — репозиторий первой рабочей папки из транскрипта: временная папка — не проект, по ней
+// не найти ни кандидатов, ни области (said.tsv 12.12: 219 записей из 2725). Папки нет (снятый worktree
+// ~/.cache/worktrees/<имя>/…) — проект с тем же именем из projects, если он один. Не нашлось — дом «~». Ошибка —
+// сбой чтения (не отсутствие): реплика остаётся в очереди.
+func sessionProject(ev *Event, home string, projects []string) (string, error) {
+	dir := projectDir(ev.Cwd)
+	if tempDir(dir, home) {
+		t, err := session.Describe(session.ProjectsDir(home), ev.Session)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return "", fmt.Errorf("проект сессии из временной папки: %w", err)
+		}
+		if err != nil || t.Cwd == "" || tempDir(t.Cwd, home) {
+			return "~", nil
+		}
+		dir = projectDir(t.Cwd)
+	}
+	_, err := os.Stat(dir)
+	if err == nil {
+		return tilde(dir, home), nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+		return "", fmt.Errorf("папка проекта сессии: %w", err)
+	}
+	rel, ok := strings.CutPrefix(dir, filepath.Join(home, ".cache", "worktrees")+"/")
+	if !ok {
+		return "~", nil
+	}
+	name, _, _ := strings.Cut(rel, "/")
+	var found []string
+	for _, p := range projects {
+		if filepath.Base(p) == name {
+			found = append(found, p)
+		}
+	}
+	if len(found) == 1 {
+		return found[0], nil
+	}
+	return "~", nil
+}
+
+// tempDir — путь во временной папке: claude-tmp Claude Code в доме или системная вне дома (дом под /tmp — в тестах).
+func tempDir(path, home string) bool {
+	if within(path, home) {
+		return within(path, filepath.Join(home, ".cache", "claude-tmp"))
+	}
+	return within(path, os.TempDir())
+}
+
+// within — path и есть root или лежит в нём.
+func within(path, root string) bool { return path == root || strings.HasPrefix(path, root+"/") }
+
 // projectScopes lists currently existing, visible project directories in the two project roots.
 func projectScopes(home string) ([]string, error) {
 	var projects []string
@@ -188,8 +241,12 @@ func scopeOf(scope, home string) string {
 
 // Input — текст для модели: сессия, время, конец сообщения агента, реплика и прежние записи-кандидаты.
 func Input(p *Pending, home string, candidates []Entry, projects []string) (string, error) {
+	project, err := sessionProject(&p.Event, home, projects)
+	if err != nil {
+		return "", err
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "Сессия: %s, папка %s\nВремя: %s\n", p.Event.Name, tilde(projectDir(p.Event.Cwd), home),
+	fmt.Fprintf(&b, "Сессия: %s, папка %s\nВремя: %s\n", p.Event.Name, project,
 		p.Event.At.Local().Format("02.01 15:04 MST"))
 	if len(projects) == 0 {
 		b.WriteString("Проекты: нет\n")
@@ -260,16 +317,20 @@ func (c *Config) Classify(ctx context.Context, model Model, p *Pending, home str
 	ref := Ref(ev.Session, ev.Line)
 	rec := Record{At: now, Said: ev.At, Session: ev.Session, Name: ev.Name, Ref: ref, Chars: len([]rune(ev.Text)),
 		Attempt: p.Attempts}
-	project := tilde(projectDir(ev.Cwd), home)
-	candidates := Candidates(prior, project, ev.Text, ev.Session, c.Candidates)
-	ctx, cancel := context.WithTimeout(ctx, c.Timeout.D())
-	defer cancel()
-	start := time.Now()
 	projects, err := projectScopes(home)
 	if err != nil {
 		rec.Err, rec.Down = err.Error(), true
 		return rec, nil
 	}
+	project, err := sessionProject(ev, home, projects)
+	if err != nil {
+		rec.Err, rec.Down = err.Error(), true
+		return rec, nil
+	}
+	candidates := Candidates(prior, project, ev.Text, ev.Session, c.Candidates)
+	ctx, cancel := context.WithTimeout(ctx, c.Timeout.D())
+	defer cancel()
+	start := time.Now()
 	input, err := Input(p, home, candidates, projects)
 	if err != nil {
 		rec.Err = err.Error()
