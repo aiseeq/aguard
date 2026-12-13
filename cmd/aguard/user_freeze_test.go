@@ -438,6 +438,35 @@ func TestUserFreezeCapturesSwapAndMajfltDetailsWithHourlyEvictor(t *testing.T) {
 	}
 }
 
+func TestUserFreezeEvictorWindowAtEpisodeEndAndMissingTimes(t *testing.T) {
+	end := time.Date(2026, 12, 12, 19, 56, 8, 0, time.Local)
+	start := end.Add(-8 * time.Second)
+	c := iowatch.Case{Start: start, End: end, UserFreeze: &iowatch.UserFreeze{}}
+	a := evictors.NewAggregate()
+	a.Hours = []evictors.Hour{{At: end.Add(-time.Hour).Truncate(time.Hour), Rows: []evictors.Row{{Cgroup: "/untimed", Intervals: 1, Matched: 99 << 20}}}}
+	for _, sample := range []struct {
+		path string
+		when time.Time
+	}{
+		{"/outside", end.Add(-24*time.Hour - time.Second)},
+		{"/boundary", end.Add(-24 * time.Hour)},
+		{"/last", end},
+	} {
+		a.Add(&evictors.Interval{At: sample.when, Changes: []evictors.Change{{Path: sample.path, Anon: 8 << 20, OtherSwap: 8 << 20, Candidate: true}}})
+	}
+	s := ioService{evictors: a}
+	s.captureUserFreezeEvidence(&c)
+	got := c.UserFreeze.Evictors
+	if !c.UserFreeze.EvictorTimesMissing || len(got) != 2 || got[0].Cgroup != "/boundary" || got[1].Cgroup != "/last" {
+		t.Fatalf("freeze candidates = %+v, omitted unknown times = %t", got, c.UserFreeze.EvictorTimesMissing)
+	}
+	var out bytes.Buffer
+	writeUserFreezeCase(&out, &c)
+	if !strings.Contains(out.String(), "время вкладов не сохранялось") || strings.Contains(out.String(), "/untimed") {
+		t.Fatalf("missing candidate timestamp not explained: %s", out.String())
+	}
+}
+
 func TestUserFreezeSwapReportAndLeadLetter(t *testing.T) {
 	a, _ := testIOApp(t)
 	var logged bytes.Buffer
@@ -507,6 +536,107 @@ func TestUserFreezeSwapReportAndLeadLetter(t *testing.T) {
 	writeUserFreezeCase(&report, &cases[0])
 	check(report.String())
 	check((&ioService{}).freezeLetterText("", &cases[0]))
+}
+
+func TestUserFreezeLateKwinExtendsClosedSnapshotWithoutRerouting(t *testing.T) {
+	at := time.Date(2026, 12, 12, 19, 56, 8, 0, time.Local)
+	a, _ := testIOApp(t)
+	s := testIOService(t, a)
+	s.rec = iowatch.NewRecorder(iowatch.Default())
+	inputs := newInputObserver()
+	accept := func(offset, observed time.Duration) {
+		t.Helper()
+		if !s.acceptUserFreezeAt(iowatch.UserFreezeSource{Kind: "kwin", At: at.Add(offset)}, inputs, at.Add(observed)) {
+			t.Fatalf("KWin record at offset %s rejected", offset)
+		}
+	}
+	detail := func(offset time.Duration, path string, pages int64) {
+		when := at.Add(offset)
+		s.series.Add(iowatch.MachineSecond{At: when, SwapIn: pages})
+		s.rec.Detail(iowatch.Step{At: when, Cgroups: []iowatch.Cgroup{{Path: path, SwapIn: pages}}})
+	}
+	detail(-23*time.Second, "/earlier", 20)
+	detail(0, "/first", 50)
+	accept(0, 0)
+	c := &s.cases[0]
+	uf := c.UserFreeze
+	uf.Routed = true
+	uf.RoutedWith = []time.Time{at}
+	for _, when := range []time.Time{at.Add(-24 * time.Hour), at.Add(8 * time.Second)} {
+		s.evictors.Add(&evictors.Interval{At: when, Changes: []evictors.Change{{Path: "/agent", Anon: 8 << 20, OtherSwap: 8 << 20, Candidate: true}}})
+	}
+	s.refreshUserFreezeSnapshots(at.Add(21 * time.Second))
+	if !uf.SnapshotComplete || len(uf.Evidence.CgroupSwapIn) != 1 || len(uf.Evictors) != 1 || !uf.Evictors[0].At.Equal(at.Add(-24*time.Hour)) {
+		t.Fatalf("first snapshot = %+v", uf)
+	}
+	detail(24*time.Second, "/second", 300)
+	accept(8*time.Second, 25*time.Second)
+	if uf.SnapshotComplete || !c.End.Equal(at.Add(8*time.Second)) || !uf.Evidence.To.Equal(at.Add(28*time.Second)) {
+		t.Fatalf("late extension kept closed snapshot: %+v", uf)
+	}
+	detail(27*time.Second, "/second", 2)
+	s.refreshUserFreezeSnapshots(at.Add(29 * time.Second))
+	if !uf.SnapshotComplete || len(uf.Machine) != 3 || len(uf.Evidence.CgroupSwapIn) != 2 || uf.Evidence.CgroupSwapIn[0].Value != 302 ||
+		len(uf.Evictors) != 1 || !uf.Evictors[0].At.Equal(c.End) || uf.Evictors[0].Matched != 8<<20 {
+		t.Fatalf("extended window: %+v, candidates: %+v, seconds: %d", uf.Evidence, uf.Evictors, len(uf.Machine))
+	}
+	accept(-5*time.Second, 30*time.Second)
+	s.refreshUserFreezeSnapshots(at.Add(31 * time.Second))
+	if len(uf.Machine) != 4 || len(uf.Evidence.CgroupSwapIn) != 3 || !uf.Evidence.From.Equal(at.Add(-25*time.Second)) {
+		t.Fatalf("earlier start: %+v", uf.Evidence)
+	}
+	if !uf.Routed || len(uf.RoutedWith) != 1 || !uf.RoutedWith[0].Equal(at) || len(s.cases) != 1 {
+		t.Fatalf("extension changed route: %+v", uf)
+	}
+}
+
+func TestUserFreezeEarlyLetterSurvivesRestartBeforeSnapshotTick(t *testing.T) {
+	a, _ := testIOApp(t)
+	var logged bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logged, nil))
+	s := testIOService(t, a)
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+	s.cfg = cfg
+	s.setRoute(cfg)
+	s.rec = iowatch.NewRecorder(cfg)
+	at := time.Now().Truncate(time.Second).Add(-21 * time.Second)
+	s.cases = []iowatch.Case{{Start: at, End: at, UserFreeze: &iowatch.UserFreeze{}}}
+	s.rec.Detail(iowatch.Step{At: at, Cgroups: []iowatch.Cgroup{{Path: "/app.slice/chrome.service", SwapIn: 300}},
+		Processes: []iowatch.Process{{PID: 42, Comm: "chrome", Majflt: 11}}})
+	s.series.Add(iowatch.MachineSecond{At: at, SwapIn: 300, SwapOut: new(int64(7))})
+	s.evictors.Add(&evictors.Interval{At: at, Changes: []evictors.Change{{Path: "/agent", Anon: 8 << 20, OtherSwap: 8 << 20, Candidate: true}}})
+	s.routeReadyUserFreezes(at.Add(20 * time.Second))
+	s.letters.Wait()
+	if !strings.Contains(logged.String(), "chrome.service: 300 стр") || !strings.Contains(logged.String(), "to=lead") {
+		t.Fatalf("early letter: %s", logged.String())
+	}
+	s.saveStop(at.Add(20 * time.Second))
+	saved, err := iowatch.LoadCases(s.path)
+	if err != nil || len(saved) != 1 {
+		t.Fatalf("saved cases: %+v, %v", saved, err)
+	}
+	uf := saved[0].UserFreeze
+	if uf.SnapshotComplete || !uf.Routed || uf.Evidence == nil || len(uf.Evictors) != 1 || len(uf.Machine) != 1 {
+		t.Fatalf("early snapshot not saved with case: %+v", uf)
+	}
+	restarted := testIOService(t, a)
+	restarted.cases = saved
+	restarted.rec = iowatch.NewRecorder(cfg)
+	restarted.refreshUserFreezeSnapshots(at.Add(21 * time.Second))
+	var out bytes.Buffer
+	writeUserFreezeCase(&out, &saved[0])
+	for _, want := range []string{"chrome.service: 300 стр", "chrome(42): 11", "своп in/out 300/7 стр", "/agent: совпало 8.0 МиБ"} {
+		if !uf.SnapshotComplete || !strings.Contains(out.String(), want) {
+			t.Errorf("after restart missing %q: %s", want, out.String())
+		}
+	}
+	// Without restart a detail pass can still arrive after the early letter.
+	s.rec.Detail(iowatch.Step{At: at.Add(20 * time.Second), Cgroups: []iowatch.Cgroup{{Path: "/late", SwapIn: 22}}})
+	s.refreshUserFreezeSnapshots(at.Add(21 * time.Second))
+	if got := s.cases[0].UserFreeze.Evidence; len(got.CgroupSwapIn) != 2 || got.CgroupSwapIn[1].Value != 22 {
+		t.Fatalf("early letter blocked final detail pass: %+v", got)
+	}
 }
 
 func TestUserFreezeSwapWindowAndNoDetails(t *testing.T) {
@@ -793,11 +923,15 @@ func TestCloneCasesDetachesUserFreezeEvidenceForAsyncReaders(t *testing.T) {
 		Sources: []iowatch.UserFreezeSource{{Kind: "kwin"}}, Machine: []iowatch.MachineSecond{{ReadB: 1}},
 		Overlaps: []time.Time{time.Now()}, InputAgeMS: &age,
 		Evictors: []iowatch.UserFreezeEvictor{{Cgroup: "/agent.slice"}},
-		Evidence: &iowatch.UserFreezeEvidence{CgroupSwapIn: []iowatch.Ranked{{Value: 9}}},
+		Evidence: &iowatch.UserFreezeEvidence{CgroupSwapIn: []iowatch.Ranked{{Value: 9}}, ProcessMajflt: []iowatch.Ranked{{Name: "chrome(42)", Value: 11}}},
 	}}}
 	copy := iowatch.CloneCases(original)
 	original[0].UserFreeze.Evictors[0].Cgroup = "/changed.slice"
 	original[0].UserFreeze.Evidence.CgroupSwapIn[0].Value = 99
+	original[0].UserFreeze.Evidence.ProcessMajflt[0].Value = 88
+	if copy[0].UserFreeze.Evidence.ProcessMajflt[0].Value != 11 {
+		t.Fatalf("cloned majflt shares the original slice: %+v", copy[0].UserFreeze.Evidence)
+	}
 	if copy[0].UserFreeze.Evictors[0].Cgroup != "/agent.slice" || copy[0].UserFreeze.Evidence.CgroupSwapIn[0].Value != 9 {
 		t.Fatalf("evictor evidence is not detached: %+v", copy[0].UserFreeze.Evictors)
 	}

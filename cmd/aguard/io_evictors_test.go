@@ -214,6 +214,16 @@ func TestLoadEvictorsQuarantinesCorruptFileAndWarns(t *testing.T) {
 	if service.evictors == nil || service.evictors.Dirty() || !strings.Contains(log.String(), "сводка кандидатов не разобрана") {
 		t.Fatalf("пустой старт или предупреждение отсутствует: aggregate=%+v log=%s", service.evictors, log.String())
 	}
+	c := iowatch.Case{Start: now, End: now, UserFreeze: &iowatch.UserFreeze{}}
+	service.captureUserFreezeEvidence(&c)
+	if service.evictorLoadError == "" || c.UserFreeze.EvictorLoadError != service.evictorLoadError {
+		t.Fatalf("load error %q not preserved in freeze: %+v", service.evictorLoadError, c.UserFreeze)
+	}
+	var report bytes.Buffer
+	writeUserFreezeCase(&report, &c)
+	if !strings.Contains(report.String(), service.evictorLoadError) || strings.Contains(report.String(), "нет кандидатов") {
+		t.Fatalf("lost load failure: %s", report.String())
+	}
 	service.evictors.Add(&evictors.Interval{At: now, Changes: []evictors.Change{{Path: "/app.slice/fresh.service", Anon: 2 << 20, OtherSwap: 2 << 20, Candidate: true}}})
 	if err := service.saveEvictorsStop(now); err != nil {
 		t.Fatal(err)

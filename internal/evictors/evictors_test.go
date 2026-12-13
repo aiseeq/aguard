@@ -335,6 +335,23 @@ func TestLoadPrunesHoursOlderThanRetention(t *testing.T) {
 	}
 }
 
+func TestTimedRowsPruneKeepsSpareHourForDelayedFreeze(t *testing.T) {
+	// The snapshot crosses an hour boundary 20 seconds after the freeze.
+	end := time.Date(2026, 12, 12, 19, 59, 50, 0, time.UTC)
+	start := end.Add(-24 * time.Hour)
+	a := NewAggregate()
+	a.Add(&Interval{At: start, Changes: []Change{{Path: "/edge", Candidate: true, Anon: 1 << 20, OtherSwap: 2 << 20}}})
+	now := end.Add(20 * time.Second)
+	a.Prune(now)
+	if rows, missing := a.TimedRows(start, end, 15); missing || len(rows) != 1 || !rows[0].At.Equal(start) {
+		t.Fatalf("lost first contribution across the hour: %+v, missing=%t", rows, missing)
+	}
+	a.Prune(now.Add(time.Hour))
+	if rows, missing := a.TimedRows(start, end, 15); !missing || len(rows) != 0 {
+		t.Fatalf("kept timing beyond the spare hour: %+v, missing=%t", rows, missing)
+	}
+}
+
 func TestTimedRowsCutBothBoundaryHoursAndRankAcrossHours(t *testing.T) {
 	end := time.Date(2026, 12, 12, 19, 56, 8, 0, time.UTC)
 	start := end.Add(-24 * time.Hour)

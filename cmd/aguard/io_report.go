@@ -654,39 +654,145 @@ func (s *ioService) leadLetterCases(cases []ioroute.Case) []ioroute.Case {
 		if !out[i].UserFreeze {
 			continue
 		}
-		for j := len(s.cases) - 1; j >= 0; j-- {
-			c := &s.cases[j]
-			if c.UserFreeze == nil || out[i].Start.Before(c.Start) || out[i].Start.After(c.End) {
-				continue
-			}
+		if c := s.freezeForLetter(out[i].Start); c != nil {
 			out[i].Text = s.freezeLetterText(out[i].Text, c)
-			break
 		}
 	}
 	return out
 }
 
-func (s *ioService) freezeLetterText(header string, c *iowatch.Case) string {
-	// Быстрый шаг может опередить секундный таймер снимка. Для письма берём
-	// уже доступные замеры, не закрывая снимок и не задерживая отправку.
-	uf := *c.UserFreeze
-	if !uf.SnapshotComplete {
-		snapshot := *c
-		snapshot.UserFreeze = &uf
-		s.captureUserFreezeEvidence(&snapshot)
-		if s.series != nil {
-			uf.Machine = userFreezeMachineRange(s.series, c.Start, c.End)
+func (s *ioService) freezeForLetter(start time.Time) *iowatch.Case {
+	for j := len(s.cases) - 1; j >= 0; j-- {
+		c := &s.cases[j]
+		if c.UserFreeze != nil && !start.Before(c.Start) && !start.After(c.End) {
+			return c
 		}
+	}
+	return nil
+}
+
+func (s *ioService) freezeLetterText(header string, c *iowatch.Case) string {
+	// До тика снимка сохраняем уже доступные данные вместе со случаем.
+	// Сам тик ещё сможет дополнить их последними замерами окна.
+	uf := c.UserFreeze
+	if !uf.SnapshotComplete {
+		s.captureUserFreezeEvidence(c)
 	}
 	var b strings.Builder
 	b.WriteString(header)
 	b.WriteByte('\n')
-	writeFreezeDetails(&b, &uf, 3)
+	writeFreezeDetails(&b, uf, 3)
 	for i := range uf.Machine {
 		row := &uf.Machine[i]
 		fmt.Fprintf(&b, "  %s: %s\n", row.At.Format("15:04:05"), freezeSwap(row))
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// Сначала распределяем место между случаями. Подробная машинная сводка
+// остаётся в конце письма и занимает только остаток.
+func (s *ioService) shortLeadLetter(act ioroute.Action, full []iowatch.Case, owners []string) string {
+	const note = "\nписьмо сокращено, всё — aguard io report"
+	limit := ioLetterMax - jsonTextSize(note)
+	heading := ioRouteHeading(act, owners)
+	available := limit - jsonTextSize(heading)
+	// Если целиком не влезают даже заголовки, сохраняем время каждого
+	// случая. При переполнении и этого списка приоритет у свежих случаев.
+	const minLine = len("- 02.01 15:04:05") + 6 // перевод строки в оценке truncateJSON
+	n := min(len(act.Cases), max(1, available/minLine))
+	cases := slices.Clone(act.Cases[len(act.Cases)-n:])
+	share := available/max(n, 1) - jsonTextSize("- \n")
+	for i := range cases {
+		rc := &cases[i]
+		if share < 64 {
+			rc.Text = rc.Start.Format("02.01 15:04:05")
+			continue
+		}
+		if rc.UserFreeze {
+			if c := s.freezeForLetter(rc.Start); c != nil {
+				rc.Text = shortFreezeText(rc.Text, c, share)
+				continue
+			}
+		}
+		rc.Text = truncateJSON(rc.Text, share)
+	}
+	var b strings.Builder
+	b.WriteString(heading)
+	writeRouteCases(&b, cases)
+	if len(full) > 0 {
+		text, _ := ioAlertText(full, s.cfg.AlertMin.D())
+		b.WriteString(text)
+	}
+	return truncateJSON(strings.TrimRight(b.String(), "\n"), limit) + note
+}
+
+// В короткой строке приоритет у заголовка, первых строк рейтингов и
+// секунды конца эпизода. Из остальных секунд оставляем ближайшие к ней.
+func shortFreezeText(header string, c *iowatch.Case, budget int) string {
+	uf := c.UserFreeze
+	var b strings.Builder
+	b.WriteString(truncateJSON(header, max(80, budget/4)))
+	b.WriteByte('\n')
+	writeFreezeDetails(&b, uf, 1)
+	details := strings.TrimSuffix(b.String(), "\n")
+	left := budget - jsonTextSize(details)
+	rows := uf.Machine
+	end := len(rows) - 1
+	for end > 0 && rows[end].At.Unix() > c.End.Unix() {
+		end--
+	}
+	if left < 0 || end >= 0 && left < jsonTextSize(freezeSecondLine(&rows[end])) {
+		details = compactFreezeText(header, uf, budget)
+		left = budget - jsonTextSize(details)
+	}
+	if end < 0 {
+		return details
+	}
+	// Начиная с конца фриза, добавляем целые строки попеременно до и после него.
+	lo, hi := end, end
+	lines := make([]string, len(rows))
+	for lo > 0 || hi < len(rows) {
+		j := hi
+		if hi == len(rows) || lo > 0 && hi-end > end-lo {
+			j = lo - 1
+		}
+		line := freezeSecondLine(&rows[j])
+		left -= jsonTextSize(line)
+		if left < 0 {
+			break
+		}
+		lines[j] = line
+		lo, hi = min(lo, j), max(hi, j+1)
+	}
+	return details + strings.Join(lines[lo:hi], "")
+}
+
+func freezeSecondLine(row *iowatch.MachineSecond) string {
+	return fmt.Sprintf("\n  %s: %s", row.At.Format("15:04:05"), freezeSwap(row))
+}
+
+func compactFreezeText(header string, uf *iowatch.UserFreeze, budget int) string {
+	const nameBytes = 48 // место на имя жертвы или процесса в коротком письме
+	var b strings.Builder
+	b.WriteString(truncateJSON(header, 80))
+	if e := uf.Evidence; e != nil {
+		if len(e.CgroupSwapIn) > 0 {
+			fmt.Fprintf(&b, "\n  swap-in %s %d стр", truncateJSON(e.CgroupSwapIn[0].Name, nameBytes), e.CgroupSwapIn[0].Value)
+		}
+		if len(e.ProcessMajflt) > 0 {
+			fmt.Fprintf(&b, ", majflt %s %d", truncateJSON(e.ProcessMajflt[0].Name, nameBytes), e.ProcessMajflt[0].Value)
+		}
+	} else {
+		b.WriteString("\n  Детальные данные окна не сохранены.")
+	}
+	for _, row := range uf.Evictors {
+		if !row.At.IsZero() {
+			fmt.Fprintf(&b, "\n  Кандидат (рост anon и свопа, связь не доказана): %s %.1f МиБ, %s",
+				truncateJSON(row.Cgroup, 64), megabytes(row.Matched), row.At.Format("02.01 15:04:05"))
+			break
+		}
+	}
+	return truncateJSON(b.String(), budget)
 }
 
 func writeFreezeDetails(w io.Writer, uf *iowatch.UserFreeze, limit int) {
@@ -701,23 +807,28 @@ func writeFreezeDetails(w io.Writer, uf *iowatch.UserFreeze, limit int) {
 	if uf.EvictorLoadError != "" {
 		fmt.Fprintf(w, "  Ошибка загрузки сводки вытеснений: %s\n", uf.EvictorLoadError)
 	}
-	if uf.EvictorTimesMissing {
-		fmt.Fprintln(w, "  В старой сводке время вкладов не сохранялось. Эти вклады пропущены.")
-	}
-	if len(uf.Evictors) == 0 {
-		if uf.Evidence != nil && uf.EvictorLoadError == "" && !uf.EvictorTimesMissing {
-			fmt.Fprintln(w, "  В сводке нет кандидатов за 24 ч до конца фриза.")
+	// Старые почасовые суммы могут включать вклад после конца фриза.
+	missing := uf.EvictorTimesMissing
+	shown := 0
+	for _, row := range uf.Evictors {
+		if row.At.IsZero() {
+			missing = true
+			continue
 		}
-		return
-	}
-	fmt.Fprintln(w, "  Кандидаты: рост anon при росте свопа других сессий за 24 ч до конца фриза, связь с жертвами не доказана.")
-	for _, row := range uf.Evictors[:min(limit, len(uf.Evictors))] {
-		when := "не сохранялось"
-		if !row.At.IsZero() {
-			when = row.At.Format("02.01 15:04:05")
+		if shown == limit {
+			continue
+		}
+		if shown == 0 {
+			fmt.Fprintln(w, "  Кандидаты: рост anon при росте свопа других сессий за 24 ч до конца фриза, связь с жертвами не доказана.")
 		}
 		fmt.Fprintf(w, "    %s: совпало %.1f МиБ, время последнего вклада %s\n",
-			strings.TrimSpace(row.Process+" "+row.Cgroup), megabytes(row.Matched), when)
+			strings.TrimSpace(row.Process+" "+row.Cgroup), megabytes(row.Matched), row.At.Format("02.01 15:04:05"))
+		shown++
+	}
+	if missing {
+		fmt.Fprintln(w, "  В старой сводке время вкладов не сохранялось. Вклады без времени пропущены, их попадание в окно неизвестно.")
+	} else if shown == 0 && uf.Evidence != nil && uf.EvictorLoadError == "" {
+		fmt.Fprintln(w, "  В сводке нет кандидатов за 24 ч до конца фриза.")
 	}
 }
 

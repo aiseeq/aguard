@@ -583,7 +583,66 @@ func TestUserFreezeReportLegacyAndMissingData(t *testing.T) {
 	if err := json.Unmarshal([]byte(`[{"cgroup":"/old","matched_swap":2097152,"from":"2026-12-12T18:00:00+01:00","to":"2026-12-12T19:00:00+01:00"}]`), &uf.Evictors); err != nil {
 		t.Fatal(err)
 	}
-	check([]string{"/old: совпало 2.0 МиБ, время последнего вклада не сохранялось"}, "18:00:00", "нет кандидатов")
+	check([]string{"время вкладов не сохранялось", "попадание в окно неизвестно"}, "/old", "до конца фриза", "нет кандидатов")
+	uf.Evictors = append(uf.Evictors, iowatch.UserFreezeEvictor{Cgroup: "/timed", At: c.End, Matched: 1 << 20})
+	check([]string{"время вкладов не сохранялось", "/timed: совпало 1.0 МиБ", "до конца фриза"}, "/old", "нет кандидатов")
+}
+
+func TestUserFreezeLeadLetterSharesLimitAcrossEpisodes(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		count, duration int
+	}{
+		{"after-pause", 4, 0},
+		{"long-freeze", 1, 100},
+		{"compact", 12, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _ := testIOApp(t)
+			var log bytes.Buffer
+			a.log = slog.New(slog.NewJSONHandler(&log, nil))
+			s := testIOService(t, a)
+			s.cfg = iowatch.Default()
+			s.cfg.Mode, s.cfg.Lead = iowatch.ModeLog, "lead"
+			act := ioroute.Action{Kind: ioroute.Letter, To: "lead", Why: ioroute.WhyAfter}
+			base := time.Date(2026, 12, 12, 19, 56, 0, 0, time.Local)
+			for i := range tc.count {
+				start := base.Add(time.Duration(i) * time.Minute)
+				end := start.Add(time.Duration(tc.duration) * time.Second)
+				uf := &iowatch.UserFreeze{SnapshotComplete: true, Evidence: &iowatch.UserFreezeEvidence{From: start.Add(-20 * time.Second), To: end.Add(20 * time.Second),
+					CgroupSwapIn:  []iowatch.Ranked{{Name: fmt.Sprintf("victim-%02d", i), Value: 300}},
+					ProcessMajflt: []iowatch.Ranked{{Name: fmt.Sprintf("chrome(%d)", i), Value: 11}}},
+					Evictors: []iowatch.UserFreezeEvictor{{Cgroup: fmt.Sprintf("/agent-%02d", i), At: start, Matched: 8 << 20}}}
+				for j := -20; j <= tc.duration+20; j++ {
+					uf.Machine = append(uf.Machine, iowatch.MachineSecond{At: start.Add(time.Duration(j) * time.Second), SwapIn: int64(100 + j), SwapOut: new(int64(7))})
+				}
+				s.cases = append(s.cases, iowatch.Case{Start: start, End: end, UserFreeze: uf})
+				act.Cases = append(act.Cases, userFreezeCase(&s.cases[i], "", nil, -1))
+			}
+			s.act([]ioroute.Action{act})
+			s.letters.Wait()
+			var sent struct{ Message, To string }
+			if err := json.Unmarshal(log.Bytes(), &sent); err != nil || sent.To != "lead" {
+				t.Fatalf("letter: %s (%v)", log.String(), err)
+			}
+			msg := sent.Message
+			if truncateJSON(msg, ioLetterMax) != msg || !strings.Contains(msg, "письмо сокращено") || strings.Count(msg, "фриз пользователя") != tc.count {
+				t.Fatalf("unbalanced summary (%d bytes): %s", jsonTextSize(msg), msg)
+			}
+			for i, rc := range act.Cases {
+				want := []string{"фриз пользователя " + rc.Start.Format(time.RFC3339), fmt.Sprintf("victim-%02d", i), fmt.Sprintf("chrome(%d)", i), fmt.Sprintf("/agent-%02d", i)}
+				want = append(want, fmt.Sprintf("%s: своп in/out %d/7 стр", rc.End.Format("15:04:05"), 100+tc.duration))
+				for _, part := range want {
+					if !strings.Contains(msg, part) {
+						t.Fatalf("missing %q in letter: %s", part, msg)
+					}
+				}
+				if strings.Contains(rc.Text, "victim-") || len(s.cases[i].UserFreeze.Machine) != 41+tc.duration {
+					t.Fatalf("letter shortened original case: %+v", rc)
+				}
+			}
+		})
+	}
 }
 
 func TestUserFreezeReportLeadExcerptLeavesRouteTextIntact(t *testing.T) {

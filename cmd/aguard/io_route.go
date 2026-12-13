@@ -923,8 +923,46 @@ func writeRouteCases(b *strings.Builder, cases []ioroute.Case) {
 	}
 }
 
+// formatRouteLetter дополняет только письмо лиду после решения маршрута.
+func (s *ioService) formatRouteLetter(act ioroute.Action, owners []string) string {
+	full := s.fullCases(act.Cases)
+	letter := act
+	lead := act.To == s.cfg.Lead
+	withFreezes := lead && slices.ContainsFunc(act.Cases, func(c ioroute.Case) bool { return c.UserFreeze })
+	if withFreezes {
+		letter.Cases = s.leadLetterCases(act.Cases)
+	}
+	msg := ioRouteLetter(letter, full, s.cfg.AlertMin.D(), owners)
+	if !lead {
+		return msg
+	}
+	if cut := truncateJSON(msg, ioLetterMax); cut != msg {
+		if withFreezes {
+			return s.shortLeadLetter(act, full, owners)
+		}
+		return cut + "\nписьмо сокращено, всё — aguard io report"
+	}
+	return msg
+}
+
 // ioRouteLetter — текст письма по действию маршрута; полная сводка главного случая — из кешированных сводок.
 func ioRouteLetter(act ioroute.Action, full []iowatch.Case, alertMin time.Duration, owners []string) string {
+	var b strings.Builder
+	b.WriteString(ioRouteHeading(act, owners))
+	if act.Why == ioroute.WhyMachine || act.Why == ioroute.WhyAfter {
+		writeRouteCases(&b, act.Cases)
+	}
+	if len(act.Cases) > 0 && act.Cases[0].UserFreeze && act.Why != ioroute.WhyMachine && act.Why != ioroute.WhyAfter {
+		writeRouteCases(&b, act.Cases)
+	}
+	if len(full) > 0 {
+		text, _ := ioAlertText(full, alertMin)
+		b.WriteString(text)
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func ioRouteHeading(act ioroute.Action, owners []string) string {
 	var b strings.Builder
 	switch act.Why {
 	case ioroute.WhyMachine:
@@ -946,17 +984,7 @@ func ioRouteLetter(act ioroute.Action, full []iowatch.Case, alertMin time.Durati
 	case ioroute.WhyAfter:
 		fmt.Fprintf(&b, "aguard io: вред идёт и после паузы писем — %d случаев.\n", len(act.Cases))
 	}
-	if act.Why == ioroute.WhyMachine || act.Why == ioroute.WhyAfter {
-		writeRouteCases(&b, act.Cases)
-	}
-	if len(act.Cases) > 0 && act.Cases[0].UserFreeze && act.Why != ioroute.WhyMachine && act.Why != ioroute.WhyAfter {
-		writeRouteCases(&b, act.Cases)
-	}
-	if len(full) > 0 {
-		text, _ := ioAlertText(full, alertMin)
-		b.WriteString(text)
-	}
-	return strings.TrimRight(b.String(), "\n")
+	return b.String()
 }
 
 func ioTicketRecipient(c ioroute.Case) string {
@@ -1280,11 +1308,7 @@ func (s *ioService) act(acts []ioroute.Action) {
 		if act.Why == ioroute.WhyCross {
 			owners = s.route.Owners(act.Class)
 		}
-		letter := act
-		if act.To == cfg.Lead {
-			letter.Cases = s.leadLetterCases(act.Cases)
-		}
-		msg := ioRouteLetter(letter, s.fullCases(act.Cases), cfg.AlertMin.D(), owners)
+		msg := s.formatRouteLetter(act, owners)
 		var dur int64
 		var at time.Time
 		for _, c := range act.Cases {
@@ -1296,9 +1320,6 @@ func (s *ioService) act(acts []ioroute.Action) {
 		kind := ioGuideKind(act.Why)
 		s.a.warnOtherGuideInput(kind, string(act.Why))
 		if act.To == cfg.Lead {
-			if cut := truncateJSON(msg, ioLetterMax); cut != msg {
-				msg = cut + "\nписьмо сокращено, всё — aguard io report"
-			}
 			s.sendLeadLetter(cfg, act.Why, msg, dur, at)
 			continue
 		}

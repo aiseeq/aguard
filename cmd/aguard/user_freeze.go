@@ -910,10 +910,9 @@ func (s *ioService) logUserFreezeCalibration(path, resource string, value int64,
 func (s *ioService) refreshUserFreezeSnapshots(now time.Time) {
 	for i := range s.cases {
 		c := &s.cases[i]
-		if c.UserFreeze == nil || c.UserFreeze.SnapshotComplete || !now.After(c.End.Add(20*time.Second)) {
+		if c.UserFreeze == nil || c.UserFreeze.SnapshotComplete || !now.After(c.End.Add(userFreezeOverlapWindow)) {
 			continue
 		}
-		c.UserFreeze.Machine = userFreezeMachineRange(s.series, c.Start, c.End)
 		s.captureUserFreezeEvidence(c)
 		c.UserFreeze.SnapshotComplete = true
 	}
@@ -923,14 +922,28 @@ func (s *ioService) refreshUserFreezeSnapshots(now time.Time) {
 // Рост anon после конца фриза в кандидаты не включаем, даже в том же часу.
 func (s *ioService) captureUserFreezeEvidence(c *iowatch.Case) {
 	uf := c.UserFreeze
-	if s.rec != nil {
-		uf.Evidence = s.rec.FreezeEvidence(c.Start.Add(-userFreezeOverlapWindow), c.End.Add(userFreezeOverlapWindow))
+	// После перезапуска ряд и кольцо могут быть пусты. Не затираем
+	// уже записанную со случаем часть снимка из раннего письма.
+	if s.series != nil {
+		if rows := userFreezeMachineRange(s.series, c.Start, c.End); len(rows) >= len(uf.Machine) {
+			uf.Machine = rows
+		}
 	}
-	uf.EvictorLoadError = s.evictorLoadError
+	if s.rec != nil {
+		if evidence := s.rec.FreezeEvidence(c.Start.Add(-userFreezeOverlapWindow), c.End.Add(userFreezeOverlapWindow)); evidence != nil {
+			uf.Evidence = evidence
+		}
+	}
+	if uf.EvictorLoadError == "" {
+		uf.EvictorLoadError = s.evictorLoadError
+	}
 	if s.evictors == nil {
 		return
 	}
 	rows, missing := s.evictors.TimedRows(c.End.Add(-24*time.Hour), c.End, 15)
+	if len(rows) == 0 && !missing {
+		return
+	}
 	uf.EvictorTimesMissing = missing
 	uf.Evictors = nil
 	for _, row := range rows {
@@ -976,12 +989,7 @@ func (s *ioService) acceptUserFreezeAt(source iowatch.UserFreezeSource, inputs *
 		if c.UserFreeze == nil || source.At.Sub(c.End) > userFreezeMerge || source.At.Before(c.Start.Add(-userFreezeMerge)) {
 			continue
 		}
-		if source.At.Before(c.Start) {
-			c.Start = source.At
-		}
-		if source.At.After(c.End) {
-			c.End = source.At
-		}
+		s.extendUserFreeze(c, source.At)
 		c.DurMS = max(int64(0), c.End.Sub(c.Start).Milliseconds())
 		c.UserFreeze.Sources = append(c.UserFreeze.Sources, source)
 		if unknown {
@@ -1003,6 +1011,27 @@ func (s *ioService) acceptUserFreezeAt(source iowatch.UserFreezeSource, inputs *
 	s.refreshUserFreezeOverlapsFor(&s.cases[len(s.cases)-1])
 	s.a.log.Info("aguard io: фриз пользователя", "source", source.Kind, "cgroup", source.Cgroup, "input_unknown", unknown)
 	return true
+}
+
+// Запоздавшая строка журнала может расширить уже отправленный эпизод.
+// Обновляем имеющийся снимок сразу и оставляем таймеру сбор конца окна.
+func (s *ioService) extendUserFreeze(c *iowatch.Case, at time.Time) {
+	uf := c.UserFreeze
+	hadSnapshot := uf.SnapshotComplete || uf.Evidence != nil || len(uf.Evictors) > 0
+	switch {
+	case at.Before(c.Start):
+		c.Start = at
+	case at.After(c.End):
+		c.End = at
+		// При сдвиге конца меняются обе границы суток кандидатов.
+		uf.Evictors, uf.EvictorTimesMissing = nil, false
+	default:
+		return
+	}
+	uf.SnapshotComplete = false
+	if hadSnapshot {
+		s.captureUserFreezeEvidence(c)
+	}
 }
 
 // knownKwinHang — фриз журнала kwin с этим моментом уже есть в случаях.

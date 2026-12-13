@@ -1394,15 +1394,28 @@ func truncateBytes(value string, maxBytes int) string {
 func truncateJSON(value string, maxBytes int) string {
 	size := 0
 	for i, r := range value {
-		n := utf8.RuneLen(r)
-		if r < ' ' || r == '"' || r == '\\' || r == '\u2028' || r == '\u2029' || r == utf8.RuneError {
-			n = 6
-		}
+		n := jsonRuneSize(r)
 		if size += n; size > maxBytes {
 			return truncateBytes(value, max(i, len("…")))
 		}
 	}
 	return value
+}
+
+func jsonRuneSize(r rune) int {
+	n := utf8.RuneLen(r)
+	if r < ' ' || r == '"' || r == '\\' || r == '\u2028' || r == '\u2029' || r == utf8.RuneError {
+		n = 6
+	}
+	return n
+}
+
+func jsonTextSize(value string) int {
+	size := 0
+	for _, r := range value {
+		size += jsonRuneSize(r)
+	}
+	return size
 }
 
 func (a *app) sessionPIDs(number string) ([]int, error) {
