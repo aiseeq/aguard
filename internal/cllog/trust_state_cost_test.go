@@ -76,3 +76,50 @@ func TestTrustStateLongLineErrorDoesNotReplayParsedLines(t *testing.T) {
 		t.Fatalf("событий %d, ждали 1: разобранная строка добавлена повторно", len(s.events))
 	}
 }
+
+// Остаток после большого фрагмента не держит ёмкость фрагмента: 13.12 журнал cl при старте
+// (21 МБ) оставался в tail до конца работы демона, 20 МиБ живой кучи (rss-growth-1118).
+func TestTrustStateTailDropsChunkCapacity(t *testing.T) {
+	var b strings.Builder
+	for b.Len() < 4<<20 {
+		b.WriteString("2026-10-28T10:05:00+01:00 other pid=1 2.1.1→2.1.1 act: ok\n")
+	}
+	for _, lead := range []string{"", "2026-10-28T10:05:00+01:00 other "} {
+		var s TrustState
+		if lead != "" {
+			if err := s.Append([]byte(lead)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		chunk := []byte("pid=1 act: ok\n" + b.String() + "2026-10-28T10:06:00+01:00 s1: подтвердил")
+		if err := s.Append(chunk); err != nil {
+			t.Fatal(err)
+		}
+		if cap(s.tail) > tailKeep {
+			t.Fatalf("начало %q: ёмкость остатка %d после фрагмента %d, ждали ≤ %d", lead, cap(s.tail), len(chunk), tailKeep)
+		}
+		// Остаток — копия: вызывающий может переиспользовать свой буфер.
+		for i := range chunk {
+			chunk[i] = 'x'
+		}
+		if got, want := string(s.tail), "2026-10-28T10:06:00+01:00 s1: подтвердил"; got != want {
+			t.Fatalf("начало %q: остаток %q, ждали %q", lead, got, want)
+		}
+	}
+}
+
+// После ошибки длинной строки остаток тоже копия: буфер вызывающего не меняет tail.
+func TestTrustStateLongLineTailIsCopy(t *testing.T) {
+	var s TrustState
+	long := strings.Repeat("a", 1024*1024+1)
+	chunk := []byte("2026-10-28T10:05:00+01:00 other pid=1 act: ok\n" + long + "\n")
+	if err := s.Append(chunk); err == nil {
+		t.Fatal("строка длиннее 1 МБ принята")
+	}
+	for i := range chunk {
+		chunk[i] = 'x'
+	}
+	if got, want := string(s.tail), long+"\n"; got != want {
+		t.Fatalf("остаток после ошибки изменился вместе с буфером вызывающего: %d байт, начало %q", len(got), got[:min(len(got), 20)])
+	}
+}

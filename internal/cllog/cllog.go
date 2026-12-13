@@ -216,28 +216,47 @@ type TrustState struct {
 
 // Append добавляет очередной непрерывный фрагмент журнала.
 func (s *TrustState) Append(data []byte) error {
-	s.tail = append(s.tail, data...)
+	// Без остатка фрагмент разбирается на месте: журнал целиком при старте (21 МБ на 13.12)
+	// не копируется в tail, и tail не держит его ёмкость до конца работы демона.
+	buf := data
+	if len(s.tail) > 0 {
+		s.tail = append(s.tail, data...)
+		buf = s.tail
+	}
 	// Строки снимаются со смещения start, остаток сдвигается один раз в конце:
 	// сдвиг после каждой строки делал разбор квадратичным по длине фрагмента.
 	start := 0
 	for {
-		i := bytes.IndexByte(s.tail[start:], '\n')
+		i := bytes.IndexByte(buf[start:], '\n')
 		if i < 0 {
 			break
 		}
 		if i > 1024*1024 {
 			// Разобранные строки срезаются: повторный Append без Reset не добавит их событий снова.
-			s.tail = s.tail[:copy(s.tail, s.tail[start:])]
+			s.keep(buf[start:])
 			return errors.New("журнал cl: строка превышает 1 МБ")
 		}
-		s.addLine(string(s.tail[start : start+i]))
+		s.addLine(string(buf[start : start+i]))
 		start += i + 1
 	}
-	s.tail = s.tail[:copy(s.tail, s.tail[start:])]
+	s.keep(buf[start:])
 	if len(s.tail) > 1024*1024 {
 		return errors.New("журнал cl: строка превышает 1 МБ")
 	}
 	return nil
+}
+
+// tailKeep — наибольшая ёмкость tail, которую остаток переиспользует; больший буфер
+// (после длинной недописанной строки) заменяется копией остатка.
+const tailKeep = 64 << 10
+
+// keep оставляет в tail недописанный остаток rest; rest может лежать внутри tail.
+func (s *TrustState) keep(rest []byte) {
+	if len(rest) <= cap(s.tail) && cap(s.tail) <= tailKeep {
+		s.tail = s.tail[:copy(s.tail[:cap(s.tail)], rest)]
+		return
+	}
+	s.tail = append([]byte(nil), rest...)
 }
 
 func (s *TrustState) addLine(text string) {
