@@ -81,11 +81,11 @@ func (s *ioService) answer(line []byte) any {
 		}
 		return iowatch.Answer{V: iowatch.ProtoVersion, Cases: got.cases, Coverage: &got.cover}
 	default: // QueryProfiles: CheckRequest других не пропускает
-		profiles, err := ioAsk(s, func() []iowatch.Profile { return iowatch.FilterProfiles(s.ended, req.Kind, since) })
+		profiles, err := ioAsk(s, func() iowatch.HistorySource { return s.profileHistory(req.Kind, since).source })
 		if err != nil {
 			return fail(err)
 		}
-		return iowatch.Answer{V: iowatch.ProtoVersion, Profiles: profiles}
+		return iowatch.Answer{V: iowatch.ProtoVersion, ProfilesSource: profiles}
 	}
 }
 

@@ -105,16 +105,25 @@ func saveLineWriter(path, what string, encode func(*json.Encoder) error) error {
 // writeAtomic пишет файл через свой временный рядом (path.*.part) и переименование: под именем
 // path он появляется целиком, два писателя друг другу не мешают.
 func writeAtomic(path string, write func(*bufio.Writer) error) error {
+	return writeAtomicFile(path, func(f *os.File) error {
+		return writeBuffered(f, write)
+	})
+}
+
+func writeBuffered(f *os.File, write func(*bufio.Writer) error) error {
+	buf := bufio.NewWriterSize(f, 64*1024)
+	if err := write(buf); err != nil {
+		return err
+	}
+	return buf.Flush()
+}
+
+func writeAtomicFile(path string, write func(*os.File) error) error {
 	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.part")
 	if err != nil {
 		return fmt.Errorf("временный файл: %w", err)
 	}
-	buf := bufio.NewWriterSize(f, 64*1024)
-	err = write(buf)
-	if err == nil {
-		err = buf.Flush()
-	}
-	err = errors.Join(err, f.Close())
+	err = errors.Join(write(f), f.Close())
 	if err == nil {
 		err = os.Chmod(f.Name(), 0o600)
 	}
@@ -246,15 +255,31 @@ func loadLinesMap[T any](path, what string, countFirst bool, decode func(*json.D
 		}
 		out = make([]T, 0, count)
 	}
-	dec := json.NewDecoder(bufio.NewReaderSize(f, 64*1024))
-	for dec.More() {
+	err = decodeLines(f, path, what, func(dec *json.Decoder) error {
 		item, err := decode(dec)
 		if err != nil {
-			return nil, fmt.Errorf("%s %s, запись %d: %w", what, path, len(out)+1, err)
+			return err
 		}
 		out = append(out, item)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
+}
+
+// decodeLines задаёт одну границу чтения для файловых отчётов и загрузки
+// службы. More завершает ввод на ] или } между значениями, а ошибка внутри
+// начатого значения отбрасывает всю копию.
+func decodeLines(f io.Reader, path, what string, decode func(*json.Decoder) error) error {
+	dec := json.NewDecoder(bufio.NewReaderSize(f, 64*1024))
+	for line := 1; dec.More(); line++ {
+		if err := decode(dec); err != nil {
+			return fmt.Errorf("%s %s, запись %d: %w", what, path, line, err)
+		}
+	}
+	return nil
 }
 
 func countJSONLines(f *os.File) (int, error) {
