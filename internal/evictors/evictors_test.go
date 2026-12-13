@@ -335,6 +335,27 @@ func TestLoadPrunesHoursOlderThanRetention(t *testing.T) {
 	}
 }
 
+func TestTimedRowsExcludeFutureAndRetainVictimAttribution(t *testing.T) {
+	base := time.Date(2026, 12, 12, 19, 0, 0, 0, time.UTC)
+	a := NewAggregate()
+	a.Add(&Interval{At: base.Add(-time.Second), Changes: []Change{{Path: "/agent", Session: true, Anon: 4 << 20, OtherSwap: 4 << 20, Candidate: true, Victims: []Victim{{Cgroup: "/chrome", Swap: 4 << 20}}}}})
+	a.Add(&Interval{At: base.Add(time.Second), Changes: []Change{{Path: "/future", Session: true, Anon: 8 << 20, OtherSwap: 8 << 20, Candidate: true, Victims: []Victim{{Cgroup: "/chrome", Swap: 8 << 20}}}}})
+	rows := a.TimedRows(base.Add(-time.Hour), base, 10)
+	if len(rows) != 1 || rows[0].Cgroup != "/agent" || rows[0].At != base.Add(-time.Second).UnixNano() || len(rows[0].Victims) != 1 || rows[0].Victims[0].Cgroup != "/chrome" {
+		t.Fatalf("timed candidates = %+v", rows)
+	}
+}
+
+func TestSnapshotClonesVictimAttribution(t *testing.T) {
+	a := NewAggregate()
+	a.Add(&Interval{At: time.Now(), Changes: []Change{{Path: "/agent", Session: true, Anon: 2 << 20, OtherSwap: 2 << 20, Candidate: true, Victims: []Victim{{Cgroup: "/chrome", Swap: 2 << 20}}}}})
+	copy, _ := a.Snapshot()
+	copy.Hours[0].Rows[0].Victims[0].Cgroup = "/changed"
+	if a.Hours[0].Rows[0].Victims[0].Cgroup != "/chrome" {
+		t.Fatal("snapshot shares mutable victim slice")
+	}
+}
+
 func BenchmarkAggregateAddFullHistory(b *testing.B) {
 	const historyHours, rowsPerHour, changes = 1439, 20, 180
 	base := time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC)

@@ -356,6 +356,7 @@ type ioService struct {
 	evictorSaveDone     chan error                              // only the io sampling goroutine starts and collects this writer
 	evictorWriter       func(string, *evictors.Aggregate) error // injectable file writer for tests
 	evictorStoreBlocked bool                                    // quarantine failed; never overwrite unreadable history
+	evictorLoadError    string
 	dailyPath           string
 	dailyDate           string
 	dailyLastAt         int64
@@ -607,9 +608,6 @@ func (s *ioService) load() {
 func markLoadedIORoutes(cases []iowatch.Case, now time.Time) {
 	for i := range cases {
 		c := &cases[i]
-		// Фриз пользователя загрузка не трогает: неотправленный уйдёт первым проходом маршрута, давний
-		// маршрут отметит без письма (userFreezeStale). Routed хранит решение маршрута, незавершённая
-		// доставка идёт из отдельных файлов. При аварии до записи Routed возможен повтор.
 		if c.UserFreeze != nil {
 			continue
 		}
@@ -627,8 +625,10 @@ func (s *ioService) loadEvictors(now time.Time) {
 	a, err := evictors.Load(s.evictorPath, now)
 	if err == nil {
 		s.evictors = a
+		s.evictorLoadError = ""
 		return
 	}
+	s.evictorLoadError = err.Error()
 	bad := s.evictorPath + ".bad" // одна копия: прежняя затирается
 	s.a.warn("io", "сводка кандидатов не разобрана, файл отложен", "err", err, "path", bad)
 	if renameErr := os.Rename(s.evictorPath, bad); renameErr != nil {

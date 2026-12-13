@@ -1000,9 +1000,17 @@ func (s *ioService) seedRoute(cfg iowatch.Config, now time.Time) {
 			continue
 		}
 		if c.UserFreeze != nil && c.UserFreeze.Routed && !c.UserFreeze.Unsent {
-			// письмо о фризе могло ждать конца паузы адресата
-			overlaps, _ := s.freezeOverlaps(c)
-			rc := userFreezeCase(c, "", overlaps, routedCulprit(overlaps, c.UserFreeze.RoutedWith))
+			// Persisted recipient is the decision that was actually routed. Old records without it
+			// cannot safely be reinterpreted as a lead route after restart.
+			var rc ioroute.Case
+			if c.UserFreeze.RouteOwner == "" && c.UserFreeze.RouteTicketOwner == "" && !c.UserFreeze.RouteForceLead {
+				overlaps, _ := s.freezeOverlaps(c)
+				rc = userFreezeCase(c, "", overlaps, routedCulprit(overlaps, c.UserFreeze.RoutedWith))
+			} else {
+				rc = ioroute.Case{Start: c.Start, End: c.End, DurMS: c.DurMS, Owner: c.UserFreeze.RouteOwner,
+					TicketOwner: c.UserFreeze.RouteTicketOwner, Class: "user-freeze", UserFreeze: true,
+					ForceLead: c.UserFreeze.RouteForceLead, ForceUrgent: c.UserFreeze.ChosenEvictor != "", Text: "фриз пользователя " + c.Start.Format(time.RFC3339)}
+			}
 			rc.Offline = c.OwnerOffline
 			seed = append(seed, rc)
 		}
@@ -1207,41 +1215,37 @@ func (s *ioService) routeUserFreezePending(c *iowatch.Case, pendingText string) 
 	overlaps, best := s.freezeOverlaps(c)
 	var evictorRoute *ioroute.Case
 	evictorReason := ""
-	if c.UserFreeze.Evidence != nil && len(c.UserFreeze.Evidence.CgroupSwapIn) > 0 {
+	if c.UserFreeze.Evidence != nil && swapInPages(c.UserFreeze.Evidence.CgroupSwapIn) >= 256 {
 		if len(c.UserFreeze.Evictors) == 0 {
-			evictorReason = "вытесняющий не виден: в почасовой сводке за последние 24 ч нет кандидатов"
-		} else {
-			candidate := c.UserFreeze.Evictors[0]
-			for _, row := range c.UserFreeze.Evictors {
-				if row.Session {
-					candidate = row
-					break
-				}
+			if c.UserFreeze.EvictorLoadError != "" {
+				evictorReason = "сводка вытеснений недоступна: " + c.UserFreeze.EvictorLoadError
+			} else {
+				evictorReason = "вытесняющий не виден: кандидатов с временем до конца фриза в сохранённом агрегате нет"
 			}
+		} else if candidate, ok := linkedFreezeEvictor(c.UserFreeze.Evictors, c.UserFreeze.Evidence.CgroupSwapInPaths); !ok {
+			evictorReason = "связь вытесняющего с жертвами swap-in фриза установить нельзя"
+		} else if !candidate.Session {
+			evictorReason = "кандидат, связанный с жертвами, не является сессией агента: " + candidate.Cgroup
+		} else {
 			synthetic := &iowatch.Case{Start: c.Start, End: c.End, DurMS: c.DurMS,
 				Culprits: &iowatch.Culprit{Main: candidate.Cgroup, MainProc: candidate.Process}}
 			route, err := s.ownerFinder().routeCase(synthetic)
-			if err != nil && s.a != nil {
-				s.a.warn("io", "хозяин вытесняющего фриза пользователя", "err", err)
-			}
-			if route.Owner != "" || route.TicketOwner != "" {
-				route.Class, route.UserFreeze = "user-freeze", true
+			if err != nil {
+				evictorReason = "ошибка поиска хозяина вытесняющего: " + err.Error()
+				if s.a != nil {
+					s.a.warn("io", "хозяин вытесняющего фриза пользователя", "err", err)
+				}
+			} else if route.Owner != "" || route.TicketOwner != "" {
+				route.Class, route.UserFreeze, route.ForceUrgent = "user-freeze", true, true
 				route.Text = "фриз пользователя " + c.Start.Format(time.RFC3339) + pendingText + "; вытесняющий: " + candidate.Process + " в " + candidate.Cgroup
 				evictorRoute = &route
+				c.UserFreeze.ChosenEvictor = candidate.Cgroup
 			} else {
-				evictorReason = "вытесняющий виден, но это не агент с владельцем: " + candidate.Process + " в " + candidate.Cgroup
+				evictorReason = "связанный вытесняющий не имеет владельца агента: " + candidate.Process + " в " + candidate.Cgroup
 			}
 		}
 	}
 	c.UserFreeze.EvictorReason = evictorReason
-	// Письмо о фризе забирает виновника, случаи его хозяина и случаи без хозяина; случай другого хозяина идёт своим
-	// маршрутом: иначе тот о нём не узнает.
-	c.UserFreeze.RoutedWith = nil
-	for i := range overlaps {
-		if who := overlaps[i].route.TicketTo(); i == best || who == "" || who == overlaps[best].route.TicketTo() {
-			c.UserFreeze.RoutedWith = append(c.UserFreeze.RoutedWith, overlaps[i].machine.Start)
-		}
-	}
 	rc := userFreezeCase(c, pendingText, overlaps, best)
 	if evictorRoute != nil {
 		rc = *evictorRoute
@@ -1249,12 +1253,61 @@ func (s *ioService) routeUserFreezePending(c *iowatch.Case, pendingText string) 
 		rc.Owner, rc.TicketOwner, rc.ForceLead = "", "", true
 		rc.Text += "; " + evictorReason
 	}
+	// Coverage is computed only after the final recipient is known.
+	c.UserFreeze.RoutedWith = nil
+	to := rc.TicketTo()
+	for i := range overlaps {
+		who := overlaps[i].route.TicketTo()
+		if who == "" || who == to || (evictorRoute == nil && i == best) {
+			c.UserFreeze.RoutedWith = append(c.UserFreeze.RoutedWith, overlaps[i].machine.Start)
+		}
+	}
+	c.UserFreeze.RouteOwner, c.UserFreeze.RouteTicketOwner, c.UserFreeze.RouteForceLead = rc.Owner, rc.TicketOwner, rc.ForceLead
 	alive := func(string) bool { return true }
 	if s.a != nil {
 		alive = s.aliveFunc()
 	}
 	c.OwnerOffline = rc.Owner != "" && !alive(rc.Owner)
 	s.act(s.route.Route(rc, alive))
+}
+
+func swapInPages(rows []iowatch.Ranked) int64 {
+	var n int64
+	for _, r := range rows {
+		n += r.Value
+	}
+	return n
+}
+
+func linkedFreezeEvictor(rows []iowatch.UserFreezeEvictor, victims []iowatch.Ranked) (iowatch.UserFreezeEvictor, bool) {
+	var best iowatch.UserFreezeEvictor
+	var bestMatched int64
+	for _, row := range rows {
+		isVictim := false
+		for _, victim := range victims {
+			if row.Cgroup == victim.Name {
+				isVictim = true
+				break
+			}
+		}
+		if isVictim {
+			continue
+		}
+		var matched int64
+		for _, v := range row.Victims {
+			for _, freezeVictim := range victims {
+				if v.Cgroup == freezeVictim.Name {
+					if freezeVictim.Value > 0 {
+						matched += v.Matched
+					}
+				}
+			}
+		}
+		if matched > bestMatched {
+			best, bestMatched = row, matched
+		}
+	}
+	return best, bestMatched > 0
 }
 
 // routedCulprit — виновник из случаев, забранных письмом при маршруте (RoutedWith): самый долгий из них, как при

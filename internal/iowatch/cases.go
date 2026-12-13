@@ -76,6 +76,11 @@ type UserFreeze struct {
 	Evidence         *UserFreezeEvidence `json:"evidence,omitempty"`
 	Evictors         []UserFreezeEvictor `json:"evictors,omitempty"`
 	EvictorReason    string              `json:"evictor_reason,omitempty"`
+	EvictorLoadError string              `json:"evictor_load_error,omitempty"`
+	ChosenEvictor    string              `json:"chosen_evictor,omitempty"`
+	RouteOwner       string              `json:"route_owner,omitempty"`
+	RouteTicketOwner string              `json:"route_ticket_owner,omitempty"`
+	RouteForceLead   bool                `json:"route_force_lead,omitempty"`
 	Overlaps         []time.Time         `json:"overlaps,omitempty"`
 	RoutedWith       []time.Time         `json:"routed_with,omitempty"` // начала машинных случаев, ушедших в письме о фризе
 	SnapshotComplete bool                `json:"snapshot_complete,omitempty"`
@@ -85,21 +90,28 @@ type UserFreeze struct {
 
 // UserFreezeEvidence summarizes detailed cgroup and process deltas in the freeze window.
 type UserFreezeEvidence struct {
-	From          time.Time `json:"from"`
-	To            time.Time `json:"to"`
-	CgroupSwapIn  []Ranked  `json:"cgroup_swapin,omitempty"`
-	CgroupSwapOut []Ranked  `json:"cgroup_swapout,omitempty"`
-	ProcessMajflt []Ranked  `json:"process_majflt,omitempty"`
+	From              time.Time `json:"from"`
+	To                time.Time `json:"to"`
+	CgroupSwapIn      []Ranked  `json:"cgroup_swapin,omitempty"`
+	CgroupSwapOut     []Ranked  `json:"cgroup_swapout,omitempty"`
+	ProcessMajflt     []Ranked  `json:"process_majflt,omitempty"`
+	CgroupSwapInPaths []Ranked  `json:"cgroup_swapin_paths,omitempty"`
 }
 
 // UserFreezeEvictor is a ranked row from the existing hourly anon/swap aggregate.
 type UserFreezeEvictor struct {
-	Cgroup  string    `json:"cgroup"`
-	Process string    `json:"process,omitempty"`
-	Session bool      `json:"session,omitempty"`
-	Matched int64     `json:"matched_swap"`
-	From    time.Time `json:"from"`
-	To      time.Time `json:"to"`
+	Cgroup  string             `json:"cgroup"`
+	Process string             `json:"process,omitempty"`
+	Session bool               `json:"session,omitempty"`
+	Matched int64              `json:"matched_swap"`
+	From    time.Time          `json:"from"`
+	To      time.Time          `json:"to"`
+	At      time.Time          `json:"at,omitempty"`
+	Victims []UserFreezeVictim `json:"victims,omitempty"`
+}
+type UserFreezeVictim struct {
+	Cgroup  string `json:"cgroup"`
+	Matched int64  `json:"matched_swap"`
 }
 
 type UserFreezeSource struct {
@@ -125,9 +137,13 @@ func CloneCases(cases []Case) []Case {
 			evidence.CgroupSwapIn = slices.Clone(evidence.CgroupSwapIn)
 			evidence.CgroupSwapOut = slices.Clone(evidence.CgroupSwapOut)
 			evidence.ProcessMajflt = slices.Clone(evidence.ProcessMajflt)
+			evidence.CgroupSwapInPaths = slices.Clone(evidence.CgroupSwapInPaths)
 			uf.Evidence = &evidence
 		}
 		uf.Evictors = slices.Clone(uf.Evictors)
+		for j := range uf.Evictors {
+			uf.Evictors[j].Victims = slices.Clone(cases[i].UserFreeze.Evictors[j].Victims)
+		}
 		uf.Overlaps = slices.Clone(uf.Overlaps)
 		uf.RoutedWith = slices.Clone(uf.RoutedWith)
 		if uf.InputAgeMS != nil {

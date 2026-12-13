@@ -401,7 +401,9 @@ func TestUserFreezePSIWindowDoesNotTreatShortHistoryAsReady(t *testing.T) {
 
 func TestUserFreezeSnapshotWaitsUntilEpisodeEndPlusTwentySeconds(t *testing.T) {
 	base := time.Now().Truncate(time.Second)
-	s := &ioService{series: iowatch.NewSeries(time.Second)}
+	rec := iowatch.NewRecorder(iowatch.Default())
+	rec.Detail(iowatch.Step{At: base, Cgroups: []iowatch.Cgroup{{Path: "/user.slice/chrome.service", SwapIn: 7}}})
+	s := &ioService{series: iowatch.NewSeries(time.Second), rec: rec}
 	s.cases = []iowatch.Case{{Start: base, End: base.Add(40 * time.Second), UserFreeze: &iowatch.UserFreeze{}}}
 	s.refreshUserFreezeSnapshots(base.Add(25 * time.Second))
 	if s.cases[0].UserFreeze.SnapshotComplete {
@@ -410,6 +412,9 @@ func TestUserFreezeSnapshotWaitsUntilEpisodeEndPlusTwentySeconds(t *testing.T) {
 	s.refreshUserFreezeSnapshots(base.Add(61 * time.Second))
 	if !s.cases[0].UserFreeze.SnapshotComplete {
 		t.Fatal("snapshot did not complete after the end of the episode plus 20 seconds")
+	}
+	if got := s.cases[0].UserFreeze.Evidence; got == nil || len(got.CgroupSwapIn) != 1 || got.CgroupSwapIn[0].Value != 7 {
+		t.Fatalf("snapshot completed without capturing swap-in evidence: %+v", got)
 	}
 }
 
@@ -693,8 +698,14 @@ func TestCloneCasesDetachesUserFreezeEvidenceForAsyncReaders(t *testing.T) {
 	original := []iowatch.Case{{UserFreeze: &iowatch.UserFreeze{
 		Sources: []iowatch.UserFreezeSource{{Kind: "kwin"}}, Machine: []iowatch.MachineSecond{{ReadB: 1}},
 		Overlaps: []time.Time{time.Now()}, InputAgeMS: &age,
+		Evictors: []iowatch.UserFreezeEvictor{{Cgroup: "/agent.slice", Victims: []iowatch.UserFreezeVictim{{Cgroup: "/chrome.slice", Matched: 9}}}},
 	}}}
 	copy := iowatch.CloneCases(original)
+	original[0].UserFreeze.Evictors[0].Cgroup = "/changed.slice"
+	original[0].UserFreeze.Evictors[0].Victims[0].Matched = 99
+	if copy[0].UserFreeze.Evictors[0].Cgroup != "/agent.slice" || copy[0].UserFreeze.Evictors[0].Victims[0].Matched != 9 {
+		t.Fatalf("evictor evidence is not detached: %+v", copy[0].UserFreeze.Evictors)
+	}
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {

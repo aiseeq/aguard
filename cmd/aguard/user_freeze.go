@@ -910,7 +910,7 @@ func (s *ioService) logUserFreezeCalibration(path, resource string, value int64,
 func (s *ioService) refreshUserFreezeSnapshots(now time.Time) {
 	for i := range s.cases {
 		c := &s.cases[i]
-		if c.UserFreeze == nil || c.UserFreeze.SnapshotComplete || !now.After(c.End.Add(20*time.Second)) {
+		if c.UserFreeze == nil || c.UserFreeze.SnapshotComplete || now.Before(c.End.Add(20*time.Second)) {
 			continue
 		}
 		c.UserFreeze.Machine = userFreezeMachineRange(s.series, c.Start, c.End)
@@ -928,14 +928,18 @@ func (s *ioService) captureUserFreezeEvidence(c *iowatch.Case) {
 	sum := iowatch.SumCulprits(details)
 	c.UserFreeze.Evidence = &iowatch.UserFreezeEvidence{From: from, To: to,
 		CgroupSwapIn: iowatch.Rank(sum.CgroupSwapIn, 15), CgroupSwapOut: iowatch.Rank(sum.CgroupSwapOut, 15),
-		ProcessMajflt: iowatch.Rank(sum.ProcMajflt, 15)}
+		ProcessMajflt: iowatch.Rank(sum.ProcMajflt, 15), CgroupSwapInPaths: iowatch.Rank(sum.CgroupSwapInPath, 64)}
+	c.UserFreeze.EvictorLoadError = s.evictorLoadError
 	if s.evictors == nil {
 		return
 	}
-	report := s.evictors.ReportBetween(c.Start.Add(-24*time.Hour), c.End, 15)
-	for _, row := range report.Rows {
+	for _, row := range s.evictors.TimedRows(c.Start.Add(-24*time.Hour), c.End, 15) {
+		victims := make([]iowatch.UserFreezeVictim, 0, len(row.Victims))
+		for _, v := range row.Victims {
+			victims = append(victims, iowatch.UserFreezeVictim{Cgroup: v.Cgroup, Matched: v.Swap})
+		}
 		c.UserFreeze.Evictors = append(c.UserFreeze.Evictors, iowatch.UserFreezeEvictor{Cgroup: row.Cgroup,
-			Process: row.Process, Session: row.Session, Matched: row.Matched, From: report.From, To: report.To})
+			Process: row.Process, Session: row.Session, Matched: row.Matched, From: time.Unix(0, row.At), To: time.Unix(0, row.At), At: time.Unix(0, row.At), Victims: victims})
 	}
 }
 
@@ -1073,6 +1077,12 @@ func (s *ioService) routeReadyUserFreezes(now time.Time) {
 				pendingText = "; машинный случай ещё идёт"
 			} else if queued {
 				pendingText = "; машинный случай ещё ждёт деталей"
+			}
+		}
+		if !c.UserFreeze.SnapshotComplete {
+			s.refreshUserFreezeSnapshots(now)
+			if !c.UserFreeze.SnapshotComplete {
+				continue
 			}
 		}
 		s.routeUserFreezePending(c, pendingText)

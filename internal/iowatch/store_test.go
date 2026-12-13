@@ -11,6 +11,16 @@ import (
 	"time"
 )
 
+func TestSeriesRetainsPerSecondSwapOut(t *testing.T) {
+	at := time.Date(2026, 12, 12, 19, 56, 8, 0, time.UTC)
+	series := NewSeries(time.Minute)
+	series.Add(MachineSecond{At: at, SwapIn: 7, SwapOut: 11})
+	rows := series.Rows(time.Time{}).Seconds()
+	if len(rows) != 1 || rows[0].SwapIn != 7 || rows[0].SwapOut != 11 {
+		t.Fatalf("per-second swap in/out = %+v", rows)
+	}
+}
+
 func BenchmarkSeriesResponse93600(b *testing.B) {
 	const count = 93_600
 	series := NewSeries(26 * time.Hour)

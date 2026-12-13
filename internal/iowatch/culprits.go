@@ -24,6 +24,7 @@ import (
 // записи процессов cgroup (CgroupDirty), а не по io.stat.
 type Culprits struct {
 	ProcWrite, ProcRead, ProcMajflt                                  map[string]int64 // байты, majflt
+	CgroupSwapInPath                                                 map[string]int64 // страницы по полному пути
 	CgroupWrite, CgroupRead, CgroupSwapIn, CgroupSwapOut, CgroupIdle map[string]int64 // байты, страницы, мс PSI full io
 	CgroupWriteOps                                                   map[string]int64
 	CgroupDirty                                                      map[string]int64 // write_bytes процессов топа cgroup: данные и метаданные
@@ -55,7 +56,7 @@ func SumCulprits(details []Step) Culprits {
 	c := Culprits{ProcWrite: map[string]int64{}, ProcRead: map[string]int64{}, ProcMajflt: map[string]int64{},
 		CgroupWrite: map[string]int64{}, CgroupRead: map[string]int64{}, CgroupSwapIn: map[string]int64{}, CgroupSwapOut: map[string]int64{},
 		CgroupIdle: map[string]int64{}, CgroupWriteOps: map[string]int64{}, CgroupDirty: map[string]int64{}, Readable: map[string]bool{},
-		cgroupWrite: map[string]int64{}, cgroupIOWrite: map[string]int64{}, cgroupRead: map[string]int64{}, cgroupTotal: map[string]int64{}, cgroupPaths: map[string]string{}, cgroupIdle: map[string]int64{}, foreignIO: map[string]int64{}, procCgroup: map[string]string{}, procIO: map[string]int64{}}
+		CgroupSwapInPath: map[string]int64{}, cgroupWrite: map[string]int64{}, cgroupIOWrite: map[string]int64{}, cgroupRead: map[string]int64{}, cgroupTotal: map[string]int64{}, cgroupPaths: map[string]string{}, cgroupIdle: map[string]int64{}, foreignIO: map[string]int64{}, procCgroup: map[string]string{}, procIO: map[string]int64{}}
 	userTree := "/user-" + strconv.Itoa(os.Getuid()) + ".slice/"
 	foreign := map[string]bool{} // имя есть и вне user-<uid>.slice (dbus-broker.service и в system.slice): своя запись неизвестна
 	names := processNames(details)
@@ -92,6 +93,7 @@ func SumCulprits(details []Step) Culprits {
 			c.cgroupIOWrite[g.Path] += g.WriteBytes
 			c.CgroupRead[name] += g.ReadBytes
 			c.CgroupSwapIn[name] += g.SwapIn
+			c.CgroupSwapInPath[g.Path] += g.SwapIn
 			c.CgroupSwapOut[name] += g.SwapOut
 			c.CgroupIdle[name] += g.IOFullUS / 1000
 			c.cgroupIdle[g.Path] += g.IOFullUS / 1000

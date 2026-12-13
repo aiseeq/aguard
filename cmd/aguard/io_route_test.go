@@ -453,15 +453,161 @@ func TestUserFreezeSwapInRoutesToAgentEvictorOwner(t *testing.T) {
 	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
 	s.cfg, s.route, s.owners = cfg, ioroute.New(cfg.Route()), &ioOwnerFinder{}
 	at := time.Now()
-	c := iowatch.Case{Start: at, End: at, DurMS: cfg.Route().UrgentMin.Milliseconds(), UserFreeze: &iowatch.UserFreeze{
-		Evidence: &iowatch.UserFreezeEvidence{CgroupSwapIn: []iowatch.Ranked{{Name: "chrome", Value: 90}}},
-		Evictors: []iowatch.UserFreezeEvictor{{Cgroup: "/user.slice/user-1000.slice/user@1000.service/app.slice/agent-swapin-123.scope",
-			Process: "agent", Session: true, Matched: 30 << 20}}}}
-	s.cases = []iowatch.Case{c}
-	s.routeUserFreezePending(&s.cases[0], "")
+	candidate := "/user.slice/user-1000.slice/user@1000.service/app.slice/agent-swapin-123.scope"
+	for i := 0; i < 5; i++ {
+		start := at.Add(-time.Duration(5-i) * time.Minute)
+		s.cases = append(s.cases, iowatch.Case{Start: start, End: start, DurMS: 0, UserFreeze: &iowatch.UserFreeze{Routed: true}})
+	}
+	c := iowatch.Case{Start: at, End: at, DurMS: 0, UserFreeze: &iowatch.UserFreeze{
+		Evidence: &iowatch.UserFreezeEvidence{CgroupSwapIn: []iowatch.Ranked{{Name: "chrome", Value: 300}}, CgroupSwapInPaths: []iowatch.Ranked{{Name: "/user.slice/user-1000.slice/user@1000.service/app.slice/chrome.scope", Value: 300}}},
+		Evictors: []iowatch.UserFreezeEvictor{{Cgroup: candidate,
+			Process: "agent", Session: true, Matched: 30 << 20, Victims: []iowatch.UserFreezeVictim{{Cgroup: "/user.slice/user-1000.slice/user@1000.service/app.slice/chrome.scope", Matched: 30 << 20}}}}}}
+	s.cases = append(s.cases, c)
+	urgentMin := cfg.Route().UrgentMin.Milliseconds()
+	if len(s.cases) != 6 {
+		t.Fatalf("persisted user freeze count = %d, want 6", len(s.cases))
+	}
+	for i := range s.cases {
+		if s.cases[i].DurMS >= urgentMin {
+			t.Fatalf("freeze %d duration %dms reached urgent threshold %dms", i, s.cases[i].DurMS, urgentMin)
+		}
+	}
+	s.routeUserFreezePending(&s.cases[5], "")
 	s.letters.Wait()
 	if !strings.Contains(logged.String(), "to=swapin") || strings.Contains(logged.String(), "to=lead") || len(s.tickets.queue) != 0 {
 		t.Fatalf("freeze with Chrome victim went to wrong recipient: %s", logged.String())
+	}
+}
+
+func TestUserFreezeEvictorRouteLeavesOtherOwnerMachineCaseUncovered(t *testing.T) {
+	a, _ := testIOApp(t)
+	var logged bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logged, nil))
+	registryFile := filepath.Join(t.TempDir(), "broken-session-registry")
+	if err := os.WriteFile(registryFile, []byte("broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.reg = session.Registry{Dir: registryFile, ProcRoot: "/proc"}
+	s := testIOService(t, a)
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+	s.cfg = cfg
+	s.setRoute(cfg)
+	s.owners = &ioOwnerFinder{units: map[string]string{"agent.service": "swapin", "other.service": "other-owner"}}
+	at := time.Date(2026, 12, 9, 12, 0, 0, 0, time.Local)
+	victim := "/user.slice/chrome.service"
+	machine := iowatch.Case{Start: at.Add(-time.Second), End: at, DurMS: 12_000,
+		Culprits: &iowatch.Culprit{Main: "/system.slice/other.service", MainWrite: 10 << 20}}
+	freeze := iowatch.Case{Start: at, End: at, UserFreeze: &iowatch.UserFreeze{SnapshotComplete: true,
+		Overlaps: []time.Time{machine.Start}, Evidence: &iowatch.UserFreezeEvidence{
+			CgroupSwapIn:      []iowatch.Ranked{{Name: victim, Value: 300}},
+			CgroupSwapInPaths: []iowatch.Ranked{{Name: victim, Value: 300}},
+		}, Evictors: []iowatch.UserFreezeEvictor{{Cgroup: "/system.slice/agent.service", Process: "agent", Session: true,
+			Victims: []iowatch.UserFreezeVictim{{Cgroup: victim, Matched: 30 << 20}}}}}}
+	s.cases = []iowatch.Case{machine, freeze}
+	now := at.Add(userFreezeOverlapWindow)
+	s.routeReadyUserFreezes(now)
+	s.letters.Wait()
+	if !s.cases[1].UserFreeze.Routed || len(s.cases[1].UserFreeze.RoutedWith) != 0 {
+		t.Fatalf("freeze coverage should exclude the other owner's case: %+v", s.cases[1].UserFreeze)
+	}
+	s.routeReadyMachineCases(now)
+	s.letters.Wait()
+	if !s.cases[0].AlertRouted || !strings.Contains(logged.String(), "to=swapin") || !strings.Contains(logged.String(), "to=other-owner") {
+		t.Fatalf("evictor route swallowed the other owner's machine alert: cases=%+v log=%s", s.cases, logged.String())
+	}
+}
+
+func TestLinkedFreezeEvictorRequiresVictimRelationAndRanksContribution(t *testing.T) {
+	victims := []iowatch.Ranked{{Name: "/chrome", Value: 900}}
+	rows := []iowatch.UserFreezeEvictor{
+		{Cgroup: "/chrome", Session: true, Victims: []iowatch.UserFreezeVictim{{Cgroup: "/chrome", Matched: 900 << 10}}}, // victim cannot evict itself
+		{Cgroup: "/small", Session: true, Victims: []iowatch.UserFreezeVictim{{Cgroup: "/chrome", Matched: 1 << 20}}},
+		{Cgroup: "/large", Session: true, Victims: []iowatch.UserFreezeVictim{{Cgroup: "/chrome", Matched: 80 << 20}}},
+		{Cgroup: "/unrelated", Session: true, Victims: []iowatch.UserFreezeVictim{{Cgroup: "/other", Matched: 500 << 20}}},
+		{Cgroup: "/non-agent", Session: false, Victims: []iowatch.UserFreezeVictim{{Cgroup: "/chrome", Matched: 900 << 20}}},
+	}
+	got, ok := linkedFreezeEvictor(rows, victims)
+	if !ok || got.Cgroup != "/non-agent" {
+		t.Fatalf("linked evictor = %+v, %v", got, ok)
+	}
+	if _, ok := linkedFreezeEvictor(rows[:1], victims); ok {
+		t.Fatal("victim cgroup selected as its own evictor")
+	}
+	if _, ok := linkedFreezeEvictor(rows[3:4], victims); ok {
+		t.Fatal("unrelated candidate selected without victim link")
+	}
+	if got, ok := linkedFreezeEvictor(rows[4:], victims); !ok || got.Cgroup != "/non-agent" {
+		t.Fatalf("non-agent attribution was discarded before route classification: %+v, %v", got, ok)
+	}
+}
+
+func TestLinkedNonAgentFreezeEvictorRoutesToLeadWithReason(t *testing.T) {
+	a, _ := testIOApp(t)
+	var logged bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logged, nil))
+	s := testIOService(t, a)
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+	s.cfg, s.route = cfg, ioroute.New(cfg.Route())
+	s.owners = &ioOwnerFinder{units: map[string]string{"chrome.service": "chrome-owner"}}
+	at := time.Now()
+	c := iowatch.Case{Start: at, End: at, UserFreeze: &iowatch.UserFreeze{
+		Evidence: &iowatch.UserFreezeEvidence{CgroupSwapIn: []iowatch.Ranked{{Name: "/victim", Value: 300}},
+			CgroupSwapInPaths: []iowatch.Ranked{{Name: "/victim", Value: 300}}},
+		Evictors: []iowatch.UserFreezeEvictor{{Cgroup: "/system.slice/chrome.service", Process: "chrome", Session: false,
+			Victims: []iowatch.UserFreezeVictim{{Cgroup: "/victim", Matched: 20 << 20}}}},
+	}}
+	s.cases = []iowatch.Case{c}
+	s.routeUserFreezePending(&s.cases[0], "")
+	s.letters.Wait()
+	if !strings.Contains(logged.String(), "to=lead") || strings.Contains(logged.String(), "to=chrome-owner") || !strings.Contains(s.cases[0].UserFreeze.EvictorReason, "не является сессией агента") {
+		t.Fatalf("linked non-agent evictor route=%+v log=%s", s.cases[0].UserFreeze, logged.String())
+	}
+}
+
+func TestFreezeEvictorOwnerLookupFailureHasExplicitLeadReason(t *testing.T) {
+	a, _ := testIOApp(t)
+	s := testIOService(t, a)
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+	s.cfg, s.route = cfg, ioroute.New(cfg.Route())
+	jobDir := filepath.Join(t.TempDir(), "J")
+	if err := os.MkdirAll(jobDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(jobDir, "job.json"), []byte("broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.owners = &ioOwnerFinder{jobs: &cpuwatch.Jobs{Dir: filepath.Dir(jobDir)}}
+	c := iowatch.Case{Start: time.Now(), End: time.Now(), UserFreeze: &iowatch.UserFreeze{
+		Evidence: &iowatch.UserFreezeEvidence{CgroupSwapIn: []iowatch.Ranked{{Name: "/chrome", Value: 300}},
+			CgroupSwapInPaths: []iowatch.Ranked{{Name: "/chrome", Value: 300}}},
+		Evictors: []iowatch.UserFreezeEvictor{{Cgroup: "/user.slice/user-1000.slice/user@1000.service/agents.slice/worker-job-J.service", Process: "agent", Session: true,
+			Victims: []iowatch.UserFreezeVictim{{Cgroup: "/chrome", Matched: 8 << 20}}}},
+	}}
+	s.cases = []iowatch.Case{c}
+	s.routeUserFreezePending(&s.cases[0], "")
+	s.letters.Wait()
+	reason := s.cases[0].UserFreeze.EvictorReason
+	if !strings.Contains(reason, "ошибка поиска хозяина") || strings.Contains(reason, "не является сессией") || !s.cases[0].UserFreeze.RouteForceLead {
+		t.Fatalf("owner lookup failure was misreported: reason=%q route=%+v", reason, s.cases[0].UserFreeze)
+	}
+}
+
+func TestSeedRoutedFreezePreservesEvictorOwnerAfterRestart(t *testing.T) {
+	a, _ := testIOApp(t)
+	s := testIOService(t, a)
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+	s.cfg = cfg
+	now := time.Now()
+	s.cases = []iowatch.Case{{Start: now.Add(-time.Minute), End: now.Add(-time.Minute), UserFreeze: &iowatch.UserFreeze{
+		Routed: true, ChosenEvictor: "/user.slice/agent.service", RouteOwner: "agent-owner",
+	}}}
+	s.seedRoute(cfg, now)
+	if pending := s.route.Pending(); pending != 0 {
+		t.Fatalf("already routed evictor freeze reentered notification route: pending=%d", pending)
 	}
 }
 

@@ -44,6 +44,13 @@ type Change struct {
 	Sessions  int
 	Candidate bool
 	Process   string
+	Victims   []Victim
+}
+
+// Victim is swap growth in one other session during this candidate interval.
+type Victim struct {
+	Cgroup string `json:"cgroup"`
+	Swap   int64  `json:"swap"`
 }
 
 // Interval contains only changes from a tick interval where other sessions passed the swap threshold.
@@ -83,6 +90,7 @@ func (t *Tracker) Sample(at time.Time, groups []Group) *Interval {
 	for _, candidate := range groups {
 		var otherSwap int64
 		otherSessions := 0
+		var victims []Victim
 		for path, session := range current {
 			if !session.Session || path == candidate.Path {
 				continue
@@ -93,6 +101,7 @@ func (t *Tracker) Sample(at time.Time, groups []Group) *Interval {
 			}
 			otherSwap += session.Swap - old.Swap
 			otherSessions++
+			victims = append(victims, Victim{Cgroup: path, Swap: session.Swap - old.Swap})
 		}
 		if otherSwap < t.swapMin {
 			continue
@@ -105,8 +114,19 @@ func (t *Tracker) Sample(at time.Time, groups []Group) *Interval {
 		if anonDelta == 0 {
 			continue
 		}
+		matched := min(max(anonDelta, int64(0)), otherSwap)
+		remaining := matched
+		for i := range victims {
+			contribution := min(remaining, victims[i].Swap)
+			victims[i].Swap = contribution
+			remaining -= contribution
+		}
+		if remaining > 0 && len(victims) > 0 {
+			victims[0].Swap += remaining
+		}
+		slices.SortFunc(victims, func(a, b Victim) int { return cmp.Compare(a.Cgroup, b.Cgroup) })
 		out.Changes = append(out.Changes, Change{Path: candidate.Path, Session: candidate.Session, Anon: anonDelta,
-			OtherSwap: otherSwap, Sessions: otherSessions, Candidate: anonDelta >= t.anonMin})
+			OtherSwap: otherSwap, Sessions: otherSessions, Candidate: anonDelta >= t.anonMin, Victims: victims})
 	}
 	t.previous = current
 	if len(out.Changes) == 0 {
@@ -118,14 +138,16 @@ func (t *Tracker) Sample(at time.Time, groups []Group) *Interval {
 
 // Row is an hourly aggregate for one cgroup/session; Process is the latest nonempty source name.
 type Row struct {
-	Cgroup    string `json:"cgroup"`
-	Process   string `json:"process,omitempty"`
-	Session   bool   `json:"session,omitempty"`
-	Anon      int64  `json:"anon"`
-	Swap      int64  `json:"swap"`
-	Matched   int64  `json:"matched_swap"`
-	Intervals int    `json:"intervals"`
-	Sessions  int    `json:"sessions"` // count in the last qualifying interval
+	Cgroup    string   `json:"cgroup"`
+	Process   string   `json:"process,omitempty"`
+	Session   bool     `json:"session,omitempty"`
+	Anon      int64    `json:"anon"`
+	Swap      int64    `json:"swap"`
+	Matched   int64    `json:"matched_swap"`
+	Intervals int      `json:"intervals"`
+	Sessions  int      `json:"sessions"`     // count in the last qualifying interval
+	At        int64    `json:"at,omitempty"` // latest candidate interval, Unix nanoseconds
+	Victims   []Victim `json:"victims,omitempty"`
 }
 
 type Hour struct {
@@ -208,6 +230,16 @@ func (a *Aggregate) Add(in *Interval) {
 			x.Matched += min(change.Anon, change.OtherSwap)
 			x.Intervals++
 			x.Sessions = change.Sessions
+			x.At = in.At.UnixNano()
+			for _, victim := range change.Victims {
+				at := slices.IndexFunc(x.Victims, func(v Victim) bool { return v.Cgroup == victim.Cgroup })
+				if at < 0 {
+					x.Victims = append(x.Victims, victim)
+				} else {
+					x.Victims[at].Swap += victim.Swap
+				}
+			}
+			slices.SortFunc(x.Victims, func(a, b Victim) int { return cmp.Compare(a.Cgroup, b.Cgroup) })
 		}
 		changed = true
 	}
@@ -259,8 +291,38 @@ func (a *Aggregate) Snapshot() (*Aggregate, uint64) {
 	copy.Hours = make([]Hour, len(a.Hours))
 	for i, hour := range a.Hours {
 		copy.Hours[i] = Hour{At: hour.At, Rows: slices.Clone(hour.Rows)}
+		for j := range copy.Hours[i].Rows {
+			copy.Hours[i].Rows[j].Victims = slices.Clone(hour.Rows[j].Victims)
+		}
 	}
 	return copy, a.revision
+}
+
+// TimedRows returns candidate rows with their latest contribution in [since, until].
+// Legacy aggregate rows without event timestamps cannot be attributed to a freeze window.
+func (a *Aggregate) TimedRows(since, until time.Time, top int) []Row {
+	var rows []Row
+	for _, h := range a.Hours {
+		for _, r := range h.Rows {
+			at := time.Unix(0, r.At)
+			if r.Intervals == 0 || r.At == 0 || at.Before(since) || at.After(until) {
+				continue
+			}
+			copy := r
+			copy.Victims = slices.Clone(r.Victims)
+			rows = append(rows, copy)
+		}
+	}
+	slices.SortFunc(rows, func(a, b Row) int {
+		if n := cmp.Compare(b.Matched, a.Matched); n != 0 {
+			return n
+		}
+		return rowKey(a, b)
+	})
+	if top >= 0 && len(rows) > top {
+		rows = rows[:top]
+	}
+	return rows
 }
 
 // MarkSaved acknowledges only the snapshot version that reached disk.
@@ -390,6 +452,7 @@ func (a *Aggregate) ReportBetween(since, until time.Time, top int) Report {
 			r := byKey[key]
 			if r == nil {
 				copy := x
+				copy.Victims = slices.Clone(x.Victims)
 				r = &copy
 				byKey[key] = r
 			} else {
@@ -402,6 +465,17 @@ func (a *Aggregate) ReportBetween(since, until time.Time, top int) Report {
 				}
 				if x.Process != "" {
 					r.Process = x.Process
+				}
+				if x.At > r.At {
+					r.At = x.At
+				}
+				for _, victim := range x.Victims {
+					at := slices.IndexFunc(r.Victims, func(v Victim) bool { return v.Cgroup == victim.Cgroup })
+					if at < 0 {
+						r.Victims = append(r.Victims, victim)
+					} else {
+						r.Victims[at].Swap += victim.Swap
+					}
 				}
 			}
 		}

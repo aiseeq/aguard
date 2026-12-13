@@ -546,6 +546,26 @@ func TestReportSeparatesUserFreezeFromMachineSummaryAndKindFilter(t *testing.T) 
 	}
 }
 
+func TestUserFreezeReportPrintsSwapOutAndCandidateTimeAndFailureReason(t *testing.T) {
+	at := time.Date(2026, 12, 12, 19, 56, 8, 0, time.UTC)
+	c := iowatch.Case{Start: at, End: at, DurMS: 0, UserFreeze: &iowatch.UserFreeze{
+		Evidence: &iowatch.UserFreezeEvidence{From: at, To: at,
+			CgroupSwapIn:  []iowatch.Ranked{{Name: "/chrome", Value: 5}},
+			CgroupSwapOut: []iowatch.Ranked{{Name: "/agent", Value: 3}}},
+		Evictors:      []iowatch.UserFreezeEvictor{{Cgroup: "/agent", Process: "agent", At: at.Add(-time.Hour)}},
+		EvictorReason: "ошибка поиска хозяина вытесняющего: тестовая ошибка",
+		Machine:       []iowatch.MachineSecond{{At: at, SwapOut: 7}},
+	}}
+	var out bytes.Buffer
+	writeUserFreezeCase(&out, &c)
+	text := out.String()
+	for _, want := range []string{"swap-out по cgroup", "своп in/out 0/7 стр", "время кандидата 12.12 18:56:08", "ошибка поиска хозяина вытесняющего"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("user freeze report lacks %q:\n%s", want, text)
+		}
+	}
+}
+
 // Старые снимки событий — через тот же Recorder в сводки; в файл службы — только при остановленной
 // службе (в тесте её нет), с -remove снимки удаляются, ручные остаются. Не файл службы — службу не спрашивают:
 // systemctl в PATH подменён и оставляет метку.
