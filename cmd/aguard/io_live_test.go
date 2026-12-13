@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/linesock"
+	"github.com/aiseeq/aguard/internal/policy"
 )
 
 // ioLiveService — служба с сокетом в t.TempDir() по конфигу; шаги и проход уже в Recorder.
@@ -31,6 +33,100 @@ func ioLiveService(t *testing.T, ctx context.Context) (*ioService, *bytes.Buffer
 	s.rec = iowatch.NewRecorder(s.cfg)
 	s.rec.Attach(s.series, s.profiles, s.live)
 	return s, out, socket
+}
+
+func TestKeptProfilesCompactsAndClearsTail(t *testing.T) {
+	now := time.Now()
+	since := now.Add(-iowatch.Default().ProfilesKeep.D())
+	profiles := []iowatch.Profile{
+		{Kind: "recent-first", Name: "kept-before-expired", End: since.Add(time.Hour)},
+		{Kind: "expired", Name: "drop-with-references", End: since.Add(-time.Hour), Procs: []iowatch.Ranked{{Name: "worker", Value: 1}}},
+		{Kind: "boundary", Name: "keep-boundary", End: since},
+		{Kind: "recent", Name: "keep-after", End: since.Add(2 * time.Hour)},
+	}
+	expectedProfiles := iowatch.FilterProfiles(profiles, "", since)
+	s := &ioService{cfg: iowatch.Default(), ended: profiles}
+	backing := &s.ended[0]
+	capacity := cap(s.ended)
+
+	got := s.keptProfiles(now)
+	if !reflect.DeepEqual(got, expectedProfiles) {
+		t.Fatalf("оставшиеся профили: got %+v, want %+v", got, expectedProfiles)
+	}
+	if &s.ended[0] != backing || cap(s.ended) != capacity {
+		t.Fatalf("срез пересоздан/расширен: backing %p→%p, cap %d→%d", backing, &s.ended[0], capacity, cap(s.ended))
+	}
+	if tail := profiles[len(got):]; !reflect.DeepEqual(tail, []iowatch.Profile{{}}) {
+		t.Fatalf("хвост не обнулён: %+v", tail)
+	}
+
+	dir := t.TempDir()
+	actualPath, expectedPath := filepath.Join(dir, "actual.jsonl"), filepath.Join(dir, "expected.jsonl")
+	if err := iowatch.SaveProfiles(actualPath, got); err != nil {
+		t.Fatal(err)
+	}
+	if err := iowatch.SaveProfiles(expectedPath, expectedProfiles); err != nil {
+		t.Fatal(err)
+	}
+	actual, err := os.ReadFile(actualPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected, err := os.ReadFile(expectedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(actual, expected) {
+		t.Fatalf("profiles.jsonl differs:\nactual %q\nexpected %q", actual, expected)
+	}
+	var actualReport, expectedReport bytes.Buffer
+	writeIOProfiles(&actualReport, got)
+	writeIOProfiles(&expectedReport, expectedProfiles)
+	if !bytes.Equal(actualReport.Bytes(), expectedReport.Bytes()) {
+		t.Fatalf("io profiles report differs:\nactual %q\nexpected %q", actualReport.String(), expectedReport.String())
+	}
+}
+
+func TestKeptProfilesNoExpiryKeepsBackingArray(t *testing.T) {
+	now := time.Now()
+	s := &ioService{cfg: iowatch.Default(), ended: make([]iowatch.Profile, 1, 4)}
+	s.ended[0].End = now.Add(time.Hour)
+	backing, capacity := &s.ended[0], cap(s.ended)
+	got := s.keptProfiles(now)
+	if len(got) != 1 || &got[0] != backing || cap(got) != capacity {
+		t.Fatalf("backing изменился без удалений: len=%d cap=%d, want cap=%d", len(got), cap(got), capacity)
+	}
+}
+
+func TestKeptProfilesAcrossRetentionWindows(t *testing.T) {
+	origin := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		now  time.Time
+		keep time.Duration
+	}{
+		{name: "same-day narrow", now: origin, keep: 6 * time.Hour},
+		{name: "hours later", now: origin.Add(9 * time.Hour), keep: 24 * time.Hour},
+		{name: "next day wide", now: origin.Add(24 * time.Hour), keep: 45 * 24 * time.Hour},
+		{name: "day earlier", now: origin.Add(-24 * time.Hour), keep: 7 * 24 * time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := iowatch.Default()
+			cfg.ProfilesKeep = policy.Duration(tc.keep)
+			profiles := []iowatch.Profile{
+				{Kind: "later", End: tc.now.Add(time.Hour)},
+				{Kind: "old", End: tc.now.Add(-tc.keep - time.Hour)},
+				{Kind: "boundary", End: tc.now.Add(-tc.keep)},
+				{Kind: "middle", End: tc.now.Add(-tc.keep / 2)},
+			}
+			expected := iowatch.FilterProfiles(profiles, "", tc.now.Add(-tc.keep))
+			s := &ioService{cfg: cfg, ended: profiles}
+			got := s.keptProfiles(tc.now)
+			if !reflect.DeepEqual(got, expected) {
+				t.Fatalf("got %+v, want %+v", got, expected)
+			}
+		})
+	}
 }
 
 // Живые запросы через настоящий unix-сокет: службы нет — «не запущена»; now (с писателями; kind

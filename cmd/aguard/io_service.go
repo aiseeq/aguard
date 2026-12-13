@@ -698,8 +698,19 @@ func (s *ioService) keptCover(now time.Time) iowatch.CoverRecord {
 // keptProfiles — профили в сроке profiles_keep.
 func (s *ioService) keptProfiles(now time.Time) []iowatch.Profile {
 	since := now.Add(-s.keepCfg().ProfilesKeep.D())
-	if len(s.ended) > 0 && s.ended[0].End.Before(since) {
-		s.ended = iowatch.FilterProfiles(s.ended, "", since)
+	// Удаление на месте, без второго среза на все профили (rss-growth-1118). Порядок по End не гарантирован:
+	// LoadProfiles сохраняет порядок старого файла, поэтому проходится весь срез.
+	write := 0
+	for read := range s.ended {
+		if s.ended[read].End.Before(since) {
+			continue
+		}
+		s.ended[write] = s.ended[read]
+		write++
+	}
+	clear(s.ended[write:])
+	if write < len(s.ended) {
+		s.ended = s.ended[:write]
 	}
 	return s.ended
 }
