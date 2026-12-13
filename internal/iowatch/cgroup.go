@@ -33,13 +33,14 @@ const filePagesMin = 1 << 20
 // короткий scope иначе не попал бы в итог совсем.
 type cgroupReader struct {
 	root        string
+	userSlice   string
 	devices     []string // major:minor: диск и dm поверх него, см. blockDevices
 	leaves      []string
 	graftLeaves []string // graft-heavy scopes; refreshed with leaves, not scanned on each detail pass
 	leavesAt    time.Time
 	inner       map[string]time.Time // внутренние папки (и корень) → время изменения при обходе
 	emptyLeaves []string
-	emptyStats  map[string]*cachedFile
+	emptyStats  map[string]*cgroupEntry
 	newEmpty    map[string]bool // новые пустые листья прошлого обхода: процессы в них вот-вот перенесут
 	groups      map[string]*cgroupEntry
 	buf         []byte
@@ -59,7 +60,7 @@ type cgroupEntry struct {
 }
 
 func newCgroupReader(root string, devices []string) *cgroupReader {
-	return &cgroupReader{root: root, devices: devices, groups: map[string]*cgroupEntry{}, emptyStats: map[string]*cachedFile{}, inner: map[string]time.Time{},
+	return &cgroupReader{root: root, devices: devices, groups: map[string]*cgroupEntry{}, emptyStats: map[string]*cgroupEntry{}, userSlice: fmt.Sprintf("user.slice/user-%d.slice/", os.Getuid()), inner: map[string]time.Time{},
 		buf: make([]byte, 8192), ioScr: make([][ioFields]int64, len(devices)), capFiles: map[string]*cachedFile{}, capPass: map[string]Cap{}}
 }
 
@@ -137,14 +138,12 @@ func (r *cgroupReader) read(s *Step) (skipped, err error) {
 			}
 			s.Cgroups = append(s.Cgroups, item)
 		}
-		memoryGroup, err := r.memoryGroup(rel, g, item)
+		err = r.addMemoryGroup(s, rel, g, item.AnonB)
 		if err != nil {
 			if failed++; first == nil {
 				first = err
 			}
-			continue
 		}
-		s.memoryGroups = append(s.memoryGroups, memoryGroup)
 	}
 	emptyComplete, emptyFailed, emptyFirst := r.readEmptyPages(s, totals)
 	complete = complete && emptyComplete
@@ -167,12 +166,13 @@ func (r *cgroupReader) readEmptyPages(s *Step, totals *CgroupPageTotals) (comple
 	for _, rel := range r.emptyLeaves {
 		f := r.emptyStats[rel]
 		if f == nil {
-			f = &cachedFile{path: filepath.Join(r.root, rel, "memory.stat")}
+			f = &cgroupEntry{memStat: cachedFile{path: filepath.Join(r.root, rel, "memory.stat")},
+				swapCurrent: cachedFile{path: filepath.Join(r.root, rel, "memory.swap.current")}}
 			r.emptyStats[rel] = f
 		}
 		var data []byte
 		var e error
-		r.buf, data, e = f.read(r.buf)
+		r.buf, data, e = f.memStat.read(r.buf)
 		var m memStat
 		if e == nil {
 			m, e = parseMemStat(data)
@@ -190,6 +190,13 @@ func (r *cgroupReader) readEmptyPages(s *Step, totals *CgroupPageTotals) (comple
 				first = fmt.Errorf("memory.stat %s: %w", rel, e)
 			}
 			continue
+		}
+		if strings.HasPrefix(rel, r.userSlice) {
+			if e := r.addMemoryGroup(s, rel, f, m.anon); e != nil {
+				if failed++; first == nil {
+					first = e
+				}
+			}
 		}
 		if !m.fileDirtyKnown || !m.fileWritebackKnown {
 			complete = false
@@ -214,41 +221,45 @@ func cgroupActive(g Cgroup) bool {
 	return g.ReadBytes|g.WriteBytes|g.ReadOps|g.WriteOps|g.SwapIn|g.SwapOut|g.Majflt|g.IOFullUS|g.MemFullUS|g.CPUUS != 0
 }
 
-func (r *cgroupReader) memoryGroup(rel string, entry *cgroupEntry, item Cgroup) (evictors.Group, error) {
-	group := evictors.Group{Path: "/" + rel, Anon: item.AnonB}
-	if !isAgentScope(rel) {
-		return group, nil
-	}
-	var data []byte
+// Anon remains a candidate machine-wide. A missing swap reading breaks the
+// pair of samples, so returning counters cannot look like growth from zero.
+func (r *cgroupReader) addMemoryGroup(s *Step, rel string, entry *cgroupEntry, anon int64) error {
+	group := evictors.Group{Path: "/" + rel, Anon: anon}
 	var err error
-	if r.buf, data, err = entry.swapCurrent.read(r.buf); err == nil {
-		group.Swap, err = strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+	if strings.HasPrefix(rel, r.userSlice) {
+		group.Session = isAgentScope(rel)
+		var data []byte
+		if r.buf, data, err = entry.swapCurrent.read(r.buf); err == nil {
+			group.Swap, err = parseIntBytes(bytes.TrimSpace(data))
+		}
+		group.SwapMissing = err != nil
 	}
+	s.memoryGroups = append(s.memoryGroups, group)
 	if missingCgroupFile(err) {
-		err = nil
+		entry.swapCurrent.close()
+		return nil
 	}
 	if err != nil {
-		return evictors.Group{}, fmt.Errorf("memory.swap.current %s: %w", rel, err)
+		return fmt.Errorf("memory.swap.current %s: %w", rel, err)
 	}
-	group.Session = true
-	return group, nil
+	return nil
 }
 
 func missingCgroupFile(err error) bool {
 	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENODEV)
 }
 
-// isAgentScope matches direct session scopes, excluding nested services and other cgroups.
+// isAgentScope recognizes cl sessions and worker jobs with a routable unit.
 func isAgentScope(rel string) bool {
-	parts := strings.Split(rel, string(filepath.Separator))
-	for i, part := range parts {
-		if part != "agents.slice" || i+1 != len(parts)-1 {
-			continue
-		}
-		_, _, ok := proc.ScopeName(parts[i+1])
-		return ok
+	unit := proc.ServiceUnit(rel)
+	if strings.HasPrefix(unit, "worker-job-") && len(unit) > len("worker-job-.service") {
+		return true
 	}
-	return false
+	if filepath.Base(filepath.Dir(rel)) != "agents.slice" {
+		return false
+	}
+	_, _, ok := proc.ScopeName(filepath.Base(rel))
+	return ok
 }
 
 // processSource chooses the member with greatest RssAnon for an eligible changed cgroup.

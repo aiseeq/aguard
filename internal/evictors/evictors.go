@@ -1,4 +1,4 @@
-// Package evictors finds cgroups whose anon growth coincides with swap growth in other sessions.
+// Package evictors finds cgroups whose anon growth coincides with swap growth in other user cgroups.
 package evictors
 
 import (
@@ -29,10 +29,11 @@ const (
 
 // Group is a cgroup memory snapshot from one existing iowatch detail pass.
 type Group struct {
-	Path    string
-	Anon    int64
-	Swap    int64
-	Session bool
+	Path        string
+	Anon        int64
+	Swap        int64
+	SwapMissing bool // no comparable reading, even if the next value is positive
+	Session     bool
 }
 
 // Change is an in-memory delta. It is consumed immediately and never persisted as a time series.
@@ -46,10 +47,17 @@ type Change struct {
 	Process   string
 }
 
-// Interval contains only changes from a tick interval where other sessions passed the swap threshold.
+// Interval shares one sorted list of positive swap deltas across all candidates.
+// The candidate's own path is excluded when computing totals and pairwise matches.
 type Interval struct {
 	At      time.Time
 	Changes []Change
+	Swaps   []swapGrowth
+}
+
+type swapGrowth struct {
+	path  string
+	bytes int64
 }
 
 // Tracker compares consecutive snapshots; its first sample seeds state without an event.
@@ -71,33 +79,34 @@ func NewTracker(swapMin, anonMin int64) Tracker {
 
 // Sample advances the baseline on every tick, including intervals without swap growth.
 func (t *Tracker) Sample(at time.Time, groups []Group) *Interval {
-	current := make(map[string]Group, len(groups))
+	previous := t.previous
+	t.previous = make(map[string]Group, len(groups))
+	out := &Interval{At: at}
+	var total int64
 	for _, g := range groups {
-		current[g.Path] = g
+		t.previous[g.Path] = g
+		old, ok := previous[g.Path]
+		if !ok || old.SwapMissing || g.SwapMissing || g.Swap <= old.Swap {
+			continue
+		}
+		delta := g.Swap - old.Swap
+		total += delta
+		out.Swaps = append(out.Swaps, swapGrowth{g.Path, delta})
 	}
-	if t.previous == nil {
-		t.previous = current
+	if total < t.swapMin {
 		return nil
 	}
-	out := &Interval{At: at}
+	slices.SortFunc(out.Swaps, func(a, b swapGrowth) int { return cmp.Compare(a.path, b.path) })
 	for _, candidate := range groups {
-		var otherSwap int64
-		otherSessions := 0
-		for path, session := range current {
-			if !session.Session || path == candidate.Path {
-				continue
-			}
-			old, ok := t.previous[path]
-			if !ok || session.Swap <= old.Swap {
-				continue
-			}
-			otherSwap += session.Swap - old.Swap
-			otherSessions++
+		old, ok := previous[candidate.Path]
+		otherSwap, otherSessions := total, len(out.Swaps)
+		if ok && !old.SwapMissing && !candidate.SwapMissing && candidate.Swap > old.Swap {
+			otherSwap -= candidate.Swap - old.Swap
+			otherSessions--
 		}
 		if otherSwap < t.swapMin {
 			continue
 		}
-		old, ok := t.previous[candidate.Path]
 		anonDelta := candidate.Anon
 		if ok {
 			anonDelta -= old.Anon
@@ -108,7 +117,6 @@ func (t *Tracker) Sample(at time.Time, groups []Group) *Interval {
 		out.Changes = append(out.Changes, Change{Path: candidate.Path, Session: candidate.Session, Anon: anonDelta,
 			OtherSwap: otherSwap, Sessions: otherSessions, Candidate: anonDelta >= t.anonMin})
 	}
-	t.previous = current
 	if len(out.Changes) == 0 {
 		return nil
 	}
@@ -119,7 +127,8 @@ func (t *Tracker) Sample(at time.Time, groups []Group) *Interval {
 // A match keeps only the contribution needed to cut a freeze window inside an hour.
 // The hourly totals alone cannot separate two contributions on opposite sides of a freeze.
 type match struct {
-	At      int64  `json:"at"` // Unix nanoseconds
+	At      int64  `json:"at"`               // Unix nanoseconds
+	Sample  int    `json:"sample,omitempty"` // 1-based index in Hour.Swaps, zero for old data
 	Bytes   int64  `json:"bytes"`
 	Process string `json:"process,omitempty"`
 }
@@ -140,6 +149,24 @@ type Row struct {
 type Hour struct {
 	At   time.Time `json:"at"`
 	Rows []Row     `json:"rows"`
+	// Store paths once per hour and the deltas once per qualifying sample,
+	// even when many candidates grew together. Each pair is [path index, bytes].
+	SwapPaths []string     `json:"swap_paths,omitempty"`
+	Swaps     [][][2]int64 `json:"swaps,omitempty"`
+}
+
+func (h *Hour) addSwaps(growth []swapGrowth) int {
+	deltas := make([][2]int64, len(growth))
+	for i, g := range growth {
+		index := slices.Index(h.SwapPaths, g.path)
+		if index < 0 {
+			index = len(h.SwapPaths)
+			h.SwapPaths = append(h.SwapPaths, g.path)
+		}
+		deltas[i] = [2]int64{int64(index), g.bytes}
+	}
+	h.Swaps = append(h.Swaps, deltas)
+	return len(h.Swaps)
 }
 
 // Aggregate retains hourly totals and the timing of recent matches.
@@ -189,6 +216,7 @@ func (a *Aggregate) Add(in *Interval) {
 		h = &a.Hours[index]
 	}
 	changed := false
+	sample := 0
 	for _, change := range in.Changes {
 		row := Row{Cgroup: change.Path, Session: change.Session}
 		key := candidateKey{cgroup: change.Path, session: change.Session}
@@ -217,10 +245,13 @@ func (a *Aggregate) Add(in *Interval) {
 			x.Process = change.Process
 		}
 		if change.Candidate {
+			if sample == 0 && len(in.Swaps) > 0 {
+				sample = h.addSwaps(in.Swaps)
+			}
 			x.Swap += change.OtherSwap
 			matched := min(change.Anon, change.OtherSwap)
 			x.Matched += matched
-			x.Matches = append(x.Matches, match{At: in.At.UnixNano(), Bytes: matched, Process: change.Process})
+			x.Matches = append(x.Matches, match{At: in.At.UnixNano(), Sample: sample, Bytes: matched, Process: change.Process})
 			x.Intervals++
 			x.Sessions = change.Sessions
 		}
@@ -273,7 +304,11 @@ func (a *Aggregate) Snapshot() (*Aggregate, uint64) {
 	}
 	copy.Hours = make([]Hour, len(a.Hours))
 	for i, hour := range a.Hours {
-		copy.Hours[i] = Hour{At: hour.At, Rows: slices.Clone(hour.Rows)}
+		copy.Hours[i] = Hour{At: hour.At, Rows: slices.Clone(hour.Rows),
+			SwapPaths: slices.Clone(hour.SwapPaths), Swaps: slices.Clone(hour.Swaps)}
+		for j, deltas := range hour.Swaps {
+			copy.Hours[i].Swaps[j] = slices.Clone(deltas)
+		}
 		for j := range hour.Rows {
 			copy.Hours[i].Rows[j].Matches = slices.Clone(hour.Rows[j].Matches)
 		}
@@ -296,10 +331,12 @@ func (a *Aggregate) Prune(now time.Time) {
 	}
 	// Keep one spare hour for snapshot collection after the end of the 24 h window.
 	since := now.Add(-25 * time.Hour).Truncate(time.Hour)
-	for _, h := range a.Hours {
+	for j := range a.Hours {
+		h := &a.Hours[j]
 		if !h.At.Before(since) {
 			break
 		}
+		h.SwapPaths, h.Swaps = nil, nil
 		for i := range h.Rows {
 			if h.Rows[i].Matches != nil {
 				h.Rows[i].Matches = nil
@@ -389,18 +426,41 @@ func Load(path string, now time.Time) (*Aggregate, error) {
 	return a, nil
 }
 
+// Victim records a pairwise coincidence, not an allocation. Two victims can
+// both coincide with the same anon growth, so these amounts must not be added.
+type Victim struct {
+	Cgroup  string    `json:"cgroup"`
+	Matched int64     `json:"matched_swap"`
+	At      time.Time `json:"at"` // last contribution for this pair
+}
+
 // TimedRow represents one candidate across the window, with its latest qualifying sample.
 type TimedRow struct {
 	Cgroup, Process string
 	Session         bool
 	Matched         int64
 	At              time.Time
+	Victims         []Victim
 }
 
 // TimedRows ranks matches in [since, until]. The flag marks skipped
 // contributions from overlapping hours with no individual timestamps.
 func (a *Aggregate) TimedRows(since, until time.Time, top int) ([]TimedRow, bool) {
+	return a.timedRows(since, until, top, nil)
+}
+
+// FreezeRows keeps all candidates until the caller has selected the ones
+// linked to swap-in in this freeze. Display names can merge unrelated scopes.
+func (a *Aggregate) FreezeRows(since, until time.Time, swapIn map[string]int64) ([]TimedRow, bool) {
+	if swapIn == nil {
+		swapIn = map[string]int64{}
+	}
+	return a.timedRows(since, until, -1, swapIn)
+}
+
+func (a *Aggregate) timedRows(since, until time.Time, top int, swapIn map[string]int64) ([]TimedRow, bool) {
 	byKey := make(map[candidateKey]TimedRow)
+	pairs := make(map[candidateKey]map[string]Victim)
 	missing := false
 	for _, h := range a.Hours {
 		if h.At.After(until) || !h.At.Add(time.Hour).After(since) {
@@ -421,11 +481,43 @@ func (a *Aggregate) TimedRows(since, until time.Time, top int) ([]TimedRow, bool
 					x.At, x.Process = at, m.Process
 				}
 				byKey[key] = x
+				if m.Sample <= 0 || m.Sample > len(h.Swaps) {
+					continue // pre-collector contribution
+				}
+				if pairs[key] == nil {
+					pairs[key] = make(map[string]Victim)
+				}
+				for _, d := range h.Swaps[m.Sample-1] {
+					if d[0] < 0 || d[0] >= int64(len(h.SwapPaths)) {
+						continue
+					}
+					path := h.SwapPaths[d[0]]
+					if path == r.Cgroup || swapIn != nil && swapIn[path] == 0 {
+						continue
+					}
+					v := pairs[key][path]
+					v.Cgroup = path
+					// m.Bytes already caps anon by the sum of other positive deltas.
+					v.Matched += min(m.Bytes, d[1])
+					if at.After(v.At) {
+						v.At = at
+					}
+					pairs[key][path] = v
+				}
 			}
 		}
 	}
 	rows := make([]TimedRow, 0, len(byKey))
-	for _, row := range byKey {
+	for key, row := range byKey {
+		for _, v := range pairs[key] {
+			row.Victims = append(row.Victims, v)
+		}
+		slices.SortFunc(row.Victims, func(a, b Victim) int {
+			if n := cmp.Compare(b.Matched, a.Matched); n != 0 {
+				return n
+			}
+			return cmp.Compare(a.Cgroup, b.Cgroup)
+		})
 		rows = append(rows, row)
 	}
 	slices.SortFunc(rows, func(a, b TimedRow) int {
@@ -440,7 +532,7 @@ func (a *Aggregate) TimedRows(since, until time.Time, top int) ([]TimedRow, bool
 	return rows, missing
 }
 
-// Report ranks candidates by the part of other-session swap coincident with anon growth.
+// Report ranks candidates by the part of other cgroups' swap coincident with anon growth.
 type Report struct {
 	Rows []Row
 	Bad  int
@@ -518,7 +610,7 @@ func (r Report) Print(w io.Writer) error {
 		return fmt.Errorf("период отчёта кандидатов: %w", err)
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(tw, "кандидат (cgroup)\tпроцесс с наибольшим RssAnon\tчистый прирост anon\tсвоп сессий, совпавший с ростом anon\tприрост swap других сессий\tинтервалов\tсессий в последнем интервале"); err != nil {
+	if _, err := fmt.Fprintln(tw, "кандидат (cgroup)\tпроцесс с наибольшим RssAnon\tчистый прирост anon\tсвоп групп, совпавший с ростом anon\tприрост swap других групп\tинтервалов\tгрупп в последнем интервале"); err != nil {
 		return fmt.Errorf("шапка таблицы кандидатов: %w", err)
 	}
 	if len(r.Rows) == 0 {

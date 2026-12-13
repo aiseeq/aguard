@@ -631,7 +631,7 @@ func writeUserFreezeCase(w io.Writer, c *iowatch.Case) {
 		fmt.Fprintf(w, "; пересекает случаи: %s", strings.Join(timeLabels(uf.Overlaps), ", "))
 	}
 	fmt.Fprintln(w)
-	writeFreezeDetails(w, uf, 15)
+	writeFreezeDetails(w, uf, 15, true)
 	for i := range uf.Machine {
 		row := &uf.Machine[i]
 		fmt.Fprintf(w, "  %s: диск R/W %.0f/%.0f МБ; %s; PSI CPU %d мс; память доступна %.0f МБ, своп занят %.0f МБ; коммит btrfs %d мс\n",
@@ -681,7 +681,7 @@ func (s *ioService) freezeLetterText(header string, c *iowatch.Case) string {
 	var b strings.Builder
 	b.WriteString(header)
 	b.WriteByte('\n')
-	writeFreezeDetails(&b, uf, 3)
+	writeFreezeDetails(&b, uf, 3, false)
 	for i := range uf.Machine {
 		row := &uf.Machine[i]
 		fmt.Fprintf(&b, "  %s: %s\n", row.At.Format("15:04:05"), freezeSwap(row))
@@ -733,7 +733,7 @@ func shortFreezeText(header string, c *iowatch.Case, budget int) string {
 	var b strings.Builder
 	b.WriteString(truncateJSON(header, max(80, budget/4)))
 	b.WriteByte('\n')
-	writeFreezeDetails(&b, uf, 1)
+	writeFreezeDetails(&b, uf, 1, false)
 	details := strings.TrimSuffix(b.String(), "\n")
 	left := budget - jsonTextSize(details)
 	rows := uf.Machine
@@ -795,7 +795,7 @@ func compactFreezeText(header string, uf *iowatch.UserFreeze, budget int) string
 	return truncateJSON(b.String(), budget)
 }
 
-func writeFreezeDetails(w io.Writer, uf *iowatch.UserFreeze, limit int) {
+func writeFreezeDetails(w io.Writer, uf *iowatch.UserFreeze, limit int, showVictims bool) {
 	if e := uf.Evidence; e == nil {
 		fmt.Fprintln(w, "  Детальные данные окна не сохранены. Жертвы swap-in и вытесняющий неизвестны.")
 	} else {
@@ -810,7 +810,15 @@ func writeFreezeDetails(w io.Writer, uf *iowatch.UserFreeze, limit int) {
 	// Старые почасовые суммы могут включать вклад после конца фриза.
 	missing := uf.EvictorTimesMissing
 	shown := 0
-	for _, row := range uf.Evictors {
+	rows := uf.Evictors
+	if showVictims {
+		// Report linked candidates first without reordering the saved ranking.
+		rows = slices.Clone(rows)
+		slices.SortStableFunc(rows, func(a, b iowatch.UserFreezeEvictor) int {
+			return min(1, len(b.Victims)) - min(1, len(a.Victims))
+		})
+	}
+	for _, row := range rows {
 		if row.At.IsZero() {
 			missing = true
 			continue
@@ -819,10 +827,16 @@ func writeFreezeDetails(w io.Writer, uf *iowatch.UserFreeze, limit int) {
 			continue
 		}
 		if shown == 0 {
-			fmt.Fprintln(w, "  Кандидаты: рост anon при росте свопа других сессий за 24 ч до конца фриза, связь с жертвами не доказана.")
+			fmt.Fprintln(w, "  Кандидаты: рост anon при росте свопа других групп за 24 ч до конца фриза, связь с жертвами не доказана.")
 		}
 		fmt.Fprintf(w, "    %s: совпало %.1f МиБ, время последнего вклада %s\n",
 			strings.TrimSpace(row.Process+" "+row.Cgroup), megabytes(row.Matched), row.At.Format("02.01 15:04:05"))
+		if showVictims {
+			for _, v := range row.Victims {
+				fmt.Fprintf(w, "      Возможная жертва со swap-in %s, совпало %.1f МиБ, последний вклад %s\n",
+					v.Cgroup, megabytes(v.Matched), v.At.Format("02.01 15:04:05"))
+			}
+		}
 		shown++
 	}
 	if missing {
