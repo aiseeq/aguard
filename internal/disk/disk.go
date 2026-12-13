@@ -220,8 +220,19 @@ func (c *Config) Entries() ([]string, error) {
 			}
 		}
 	}
-	holds := func(p string) bool {
-		return slices.ContainsFunc(containers, func(ct string) bool { return ct == p || strings.HasPrefix(ct, p+"/") })
+	// Контейнеры и все их предки: запись, которая держит контейнер, не мерится. Набор строится один раз из
+	// подстрок контейнеров — без новой строки на каждую пару «запись × контейнер»: её мусор тех же классов размеров,
+	// что пути в out, оставлял после обхода 100–250 МиБ полупустых span (rss-growth-1118).
+	held := map[string]bool{}
+	for _, ct := range containers {
+		for p := ct; !held[p]; {
+			held[p] = true
+			i := strings.LastIndexByte(p, '/')
+			if i <= 0 {
+				break
+			}
+			p = p[:i]
+		}
 	}
 	var out []string
 	for _, dir := range append(slices.Clone(c.Roots), containers...) {
@@ -234,7 +245,7 @@ func (c *Config) Entries() ([]string, error) {
 			continue
 		}
 		for _, de := range des {
-			if p := filepath.Join(dir, de.Name()); !holds(p) && de.Type()&fs.ModeSymlink == 0 {
+			if p := filepath.Join(dir, de.Name()); !held[p] && de.Type()&fs.ModeSymlink == 0 {
 				out = append(out, p)
 			}
 		}

@@ -901,3 +901,27 @@ func TestDefaultExpandsTrackPaths(t *testing.T) {
 		t.Fatalf("persistent track path = %q, want %q", c.Track[1], want)
 	}
 }
+
+// TestEntriesHeldBoundary — запись, которая держит контейнер на любой глубине, не мерится; соседи с тем же началом
+// имени («a-b», «ab» рядом с «a») — отдельные записи.
+func TestEntriesHeldBoundary(t *testing.T) {
+	home := t.TempDir()
+	c := Default()
+	c.Roots = []string{"~/.cache"}
+	c.Containers = []string{"~/.cache/a/b/*"}
+	if err := c.Validate(home); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(home, ".cache")
+	for _, d := range []string{"a/b/x/s1", "a-b", "ab", "a/c"} {
+		mkdir(t, filepath.Join(cache, d))
+	}
+	got, err := c.Entries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{filepath.Join(cache, "a-b"), filepath.Join(cache, "a/b/x/s1"), filepath.Join(cache, "ab")}
+	if !slices.Equal(got, want) {
+		t.Errorf("Entries = %v, want %v", got, want)
+	}
+}
