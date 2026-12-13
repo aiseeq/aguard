@@ -1537,3 +1537,153 @@ func BenchmarkUserFreezePSIPass(b *testing.B) {
 		}
 	}
 }
+
+// All links here must originate in the same file reads used by the daemon.
+func TestUserFreezeCollectorChromeAndWorker(t *testing.T) {
+	root := t.TempDir()
+	roots := iowatch.Roots{Proc: filepath.Join(root, "proc"), Cgroup: filepath.Join(root, "cg"), Block: filepath.Join(root, "block")}
+	writeIOFile(t, filepath.Join(roots.Proc, "meminfo"), "MemAvailable: 100000 kB\nDirty: 0 kB\nWriteback: 0 kB\nSwapTotal: 100000 kB\nSwapFree: 90000 kB\n")
+	writeIOFile(t, filepath.Join(roots.Block, "nvme0n1/dev"), "259:0\n")
+	if err := os.MkdirAll(filepath.Join(roots.Block, "nvme0n1/holders"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	user := fmt.Sprintf("/user.slice/user-%d.slice/user@%d.service/", os.Getuid(), os.Getuid())
+	chrome, other := user+"app.slice/app-chrome-42.scope", user+"app.slice/app-chrome-43.scope"
+	agent, worker := user+"agents.slice/agent-alice-123.scope", user+"agents.slice/worker-job-J.service"
+	kwin, konsole := user+"session.slice/plasma-kwin.service", user+"app.slice/app-konsole-45.scope"
+	foreign := fmt.Sprintf("/user.slice/user-%d.slice/session-1.scope", os.Getuid()+1)
+	const system = "/system.slice/db.service"
+	write := func(path string, anon, swap, in int) {
+		dir := filepath.Join(roots.Cgroup, path)
+		for file, value := range map[string]string{
+			"cgroup.procs": "42\n", "cpu.stat": "usage_usec 0\n", "io.stat": "259:0 rbytes=0 wbytes=0 rios=0 wios=0\n",
+			"io.pressure": "some total=0\nfull total=0\n", "memory.pressure": "some total=0\nfull total=0\n",
+			"memory.stat":         fmt.Sprintf("anon %d\npswpin %d\npswpout 0\npgmajfault 0\n", anon<<20, in),
+			"memory.swap.current": fmt.Sprintln(swap << 20),
+		} {
+			writeIOFile(t, filepath.Join(dir, file), value)
+		}
+	}
+	for _, path := range []string{chrome, other, agent, worker, kwin, konsole, foreign, system} {
+		write(path, 1, 10, 0)
+	}
+	r, err := iowatch.NewDetailReader(roots, "nvme0n1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	end := time.Date(2026, 12, 12, 19, 56, 8, 0, time.Local)
+	s := ioService{a: &app{stateDir: root}, rec: iowatch.NewRecorder(iowatch.Default()), evictors: evictors.NewAggregate(), evictorPath: filepath.Join(root, "evictors.json")}
+	read := func(at time.Time) {
+		t.Helper()
+		step, skip, err := r.Read(at)
+		if err != nil || skip != nil {
+			t.Fatalf("detail: %v %v", skip, err)
+		}
+		s.detail(step)
+	}
+	read(end.Add(-time.Minute))
+	if s.evictors.Dirty() {
+		t.Fatal("seed produced a match")
+	}
+	write(agent, 9, 10, 0)
+	write(worker, 9, 10, 0)
+	write(chrome, 1, 18, 0)
+	write(system, 3, 20, 0)
+	write(foreign, 1, 20, 0)
+	read(end.Add(-30 * time.Second))
+	write(agent, 13, 10, 0)
+	write(other, 1, 16, 0)
+	write(konsole, 1, 12, 0)
+	write(kwin, 1, 13, 0)
+	read(end.Add(-10 * time.Second))
+	write(chrome, 1, 18, 300)
+	read(end)
+	write(chrome, 1, 58, 301)
+	write(worker, 49, 10, 0)
+	read(end.Add(time.Second))
+	if err := s.saveEvictorsStop(end.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	s.evictors, err = evictors.Load(s.evictorPath, end.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, missing := s.evictors.TimedRows(end.Add(-time.Minute), end, -1)
+	if missing || len(rows) != 3 || rows[0].Cgroup != agent || rows[0].Matched != 12<<20 || len(rows[0].Victims) != 4 ||
+		rows[0].Victims[1].Cgroup != other || rows[0].Victims[2].Cgroup != kwin || rows[0].Victims[3].Cgroup != konsole ||
+		rows[2].Cgroup != system || rows[2].Session {
+		t.Fatalf("full rows: %+v", rows)
+	}
+	s.cases = []iowatch.Case{{Start: end, End: end, UserFreeze: &iowatch.UserFreeze{}}}
+	s.refreshUserFreezeSnapshots(end.Add(time.Minute))
+	cases := iowatch.CloneCases(s.cases)
+	uf := s.cases[0].UserFreeze
+	if len(uf.Evictors) != 3 || len(uf.Evictors[0].Victims) != 1 {
+		t.Fatalf("snapshot: %+v", uf)
+	}
+	uf.Evictors[0].Victims[0].Cgroup = "changed"
+	uf.Evidence.SwapInPaths[chrome] = 0
+	path := filepath.Join(root, "cases.jsonl")
+	if err := iowatch.SaveCases(path, cases); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := iowatch.LoadCases(path)
+	if err != nil || len(loaded) != 1 {
+		t.Fatalf("reload: %v %+v", err, loaded)
+	}
+	got := loaded[0].UserFreeze
+	if got.Evidence.SwapInPaths[chrome] != 301 || len(got.Evidence.SwapInPaths) != 1 || !got.Evictors[0].At.Equal(end.Add(-10*time.Second)) {
+		t.Fatalf("evidence: %+v", got)
+	}
+	for i, path := range []string{agent, worker, system} {
+		row := got.Evictors[i]
+		if row.Cgroup != path || row.Session != (path != system) || len(row.Victims) != 1 || row.Victims[0].Cgroup != chrome ||
+			!row.Victims[0].At.Equal(end.Add(-30*time.Second)) || row.Victims[0].Matched != min(row.Matched, 8<<20) {
+			t.Fatalf("link for %s: %+v", path, row)
+		}
+	}
+	var out bytes.Buffer
+	writeUserFreezeCase(&out, &loaded[0])
+	if strings.Count(out.String(), "Возможная жертва со swap-in "+chrome+", совпало 8.0 МиБ, последний вклад 12.12 19:55:38") != 2 ||
+		strings.Contains(out.String(), other) || !strings.Contains(out.String(), worker) {
+		t.Fatalf("report: %s", out.String())
+	}
+	t.Log(out.String())
+}
+
+func TestUserFreezeCollectorBeforeTopLimit(t *testing.T) {
+	at := time.Date(2026, 12, 12, 19, 56, 8, 0, time.Local)
+	tr := evictors.NewTracker(0, 0)
+	groups := []evictors.Group{{Path: "/chrome"}, {Path: "/other"}, {Path: "/linked"}, {Path: "/unrelated"}}
+	for i := range 15 {
+		groups = append(groups, evictors.Group{Path: fmt.Sprintf("/large-%02d", i)})
+	}
+	tr.Sample(at.Add(-time.Minute), groups)
+	s := ioService{evictors: evictors.NewAggregate(), rec: iowatch.NewRecorder(iowatch.Default())}
+	groups[1].Swap = 4 << 20
+	groups[3].Anon = 1 << 20
+	for i := 4; i < len(groups); i++ {
+		groups[i].Anon = 4 << 20
+	}
+	s.evictors.Add(tr.Sample(at.Add(-30*time.Second), groups))
+	groups[0].Swap = 2 << 20
+	groups[2].Anon = 2 << 20
+	s.evictors.Add(tr.Sample(at, groups))
+	s.rec.Detail(iowatch.Step{At: at, Cgroups: []iowatch.Cgroup{{Path: "/chrome", SwapIn: 300}}})
+	c := iowatch.Case{Start: at, End: at, UserFreeze: &iowatch.UserFreeze{}}
+	s.captureUserFreezeEvidence(&c)
+	var out bytes.Buffer
+	writeUserFreezeCase(&out, &c)
+	rows := c.UserFreeze.Evictors
+	if len(rows) != 16 || rows[15].Cgroup != "/linked" || len(rows[0].Victims) != 0 ||
+		!strings.Contains(out.String(), "Возможная жертва со swap-in /chrome") || strings.Contains(out.String(), "/large-14") ||
+		strings.Contains(out.String(), "/unrelated") {
+		t.Fatalf("rows: %+v\n%s", rows, out.String())
+	}
+	var letter bytes.Buffer
+	writeFreezeDetails(&letter, c.UserFreeze, 3, false)
+	if strings.Contains(letter.String(), "/linked") || !strings.Contains(letter.String(), "/large-02") {
+		t.Fatal(letter.String())
+	}
+}

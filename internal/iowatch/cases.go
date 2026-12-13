@@ -2,11 +2,14 @@ package iowatch
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/aiseeq/aguard/internal/evictors"
 )
 
 // Case — сводка случая фриза: подряд шаги с простоем (Stalled), спокойные промежутки до gap случай
@@ -86,19 +89,22 @@ type UserFreeze struct {
 
 // UserFreezeEvidence summarizes detailed cgroup and process deltas in the freeze window.
 type UserFreezeEvidence struct {
-	From          time.Time `json:"from"`
-	To            time.Time `json:"to"`
-	CgroupSwapIn  []Ranked  `json:"cgroup_swapin,omitempty"`
-	CgroupSwapOut []Ranked  `json:"cgroup_swapout,omitempty"`
-	ProcessMajflt []Ranked  `json:"process_majflt,omitempty"`
+	From          time.Time        `json:"from"`
+	To            time.Time        `json:"to"`
+	CgroupSwapIn  []Ranked         `json:"cgroup_swapin,omitempty"`
+	SwapInPaths   map[string]int64 `json:"swapin_paths,omitempty"` // full paths, before display name grouping
+	CgroupSwapOut []Ranked         `json:"cgroup_swapout,omitempty"`
+	ProcessMajflt []Ranked         `json:"process_majflt,omitempty"`
 }
 
 // UserFreezeEvictor records a candidate's total and last match in the freeze lookback.
 type UserFreezeEvictor struct {
-	Cgroup  string    `json:"cgroup"`
-	Process string    `json:"process,omitempty"`
-	Matched int64     `json:"matched_swap"`
-	At      time.Time `json:"at,omitzero"`
+	Cgroup  string            `json:"cgroup"`
+	Process string            `json:"process,omitempty"`
+	Session bool              `json:"session,omitempty"`
+	Victims []evictors.Victim `json:"victims,omitempty"`
+	Matched int64             `json:"matched_swap"`
+	At      time.Time         `json:"at,omitzero"`
 }
 
 type UserFreezeSource struct {
@@ -122,11 +128,15 @@ func CloneCases(cases []Case) []Case {
 		if uf.Evidence != nil {
 			evidence := *uf.Evidence
 			evidence.CgroupSwapIn = slices.Clone(evidence.CgroupSwapIn)
+			evidence.SwapInPaths = maps.Clone(evidence.SwapInPaths)
 			evidence.CgroupSwapOut = slices.Clone(evidence.CgroupSwapOut)
 			evidence.ProcessMajflt = slices.Clone(evidence.ProcessMajflt)
 			uf.Evidence = &evidence
 		}
 		uf.Evictors = slices.Clone(uf.Evictors)
+		for j := range uf.Evictors {
+			uf.Evictors[j].Victims = slices.Clone(uf.Evictors[j].Victims)
+		}
 		uf.Overlaps = slices.Clone(uf.Overlaps)
 		uf.RoutedWith = slices.Clone(uf.RoutedWith)
 		if uf.InputAgeMS != nil {
@@ -449,7 +459,15 @@ func (r *Recorder) FreezeEvidence(from, to time.Time) *UserFreezeEvidence {
 		return nil
 	}
 	sum := SumCulprits(details)
-	return &UserFreezeEvidence{From: from, To: to, CgroupSwapIn: Rank(sum.CgroupSwapIn, 15),
+	paths := make(map[string]int64)
+	for _, step := range details {
+		for _, g := range step.Cgroups {
+			if g.SwapIn > 0 {
+				paths[g.Path] += g.SwapIn
+			}
+		}
+	}
+	return &UserFreezeEvidence{From: from, To: to, SwapInPaths: paths, CgroupSwapIn: Rank(sum.CgroupSwapIn, 15),
 		CgroupSwapOut: Rank(sum.CgroupSwapOut, 15), ProcessMajflt: Rank(sum.ProcMajflt, 15)}
 }
 

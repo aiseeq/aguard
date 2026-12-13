@@ -56,7 +56,7 @@ type Config struct {
 	// остановке (профили — и раз в час, как сводки).
 	SeriesKeep          policy.Duration `toml:"series_keep"`      // срок посекундного ряда в памяти
 	ProfilesKeep        policy.Duration `toml:"profiles_keep"`    // срок профилей cgroup
-	EvictorSwapMin      int64           `toml:"evictor_swap_min"` // минимум прироста свопа других сессий для интервала
+	EvictorSwapMin      int64           `toml:"evictor_swap_min"` // минимум прироста свопа других групп пользователя для интервала
 	EvictorAnonMin      int64           `toml:"evictor_anon_min"` // минимум прироста anon кандидата для зачёта
 	BtrfsSysfsRoot      string          `toml:"-"`
 	BtrfsCommitReportMS int64           `toml:"btrfs_commit_report_ms"`

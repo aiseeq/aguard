@@ -940,15 +940,25 @@ func (s *ioService) captureUserFreezeEvidence(c *iowatch.Case) {
 	if s.evictors == nil {
 		return
 	}
-	rows, missing := s.evictors.TimedRows(c.End.Add(-24*time.Hour), c.End, 15)
+	var swapIn map[string]int64
+	if uf.Evidence != nil {
+		swapIn = uf.Evidence.SwapInPaths
+	}
+	rows, missing := s.evictors.FreezeRows(c.End.Add(-24*time.Hour), c.End, swapIn)
 	if len(rows) == 0 && !missing {
 		return
 	}
 	uf.EvictorTimesMissing = missing
 	uf.Evictors = nil
-	for _, row := range rows {
+	// Keep the general ranking for letters and every linked candidate for
+	// later analysis, even if it falls below the report's display limit.
+	for i, row := range rows {
+		if i >= 15 && len(row.Victims) == 0 {
+			continue
+		}
 		uf.Evictors = append(uf.Evictors, iowatch.UserFreezeEvictor{
-			Cgroup: row.Cgroup, Process: row.Process, Matched: row.Matched, At: row.At})
+			Cgroup: row.Cgroup, Process: row.Process, Matched: row.Matched, At: row.At,
+			Session: row.Session, Victims: row.Victims})
 	}
 }
 

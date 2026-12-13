@@ -17,12 +17,12 @@ import (
 )
 
 func TestIsAgentScopeOnlyDirectSessionScope(t *testing.T) {
-	for _, path := range []string{"user.slice/user-1000.slice/user@1000.service/agents.slice/agent-lead-41.scope", "agents.slice/agent-worker-9.scope"} {
+	for _, path := range []string{"user.slice/user-1000.slice/user@1000.service/agents.slice/agent-lead-41.scope", "agents.slice/agent-worker-9.scope", "agents.slice/worker-job-J.service"} {
 		if !isAgentScope(path) {
 			t.Errorf("не распознан scope сессии: %s", path)
 		}
 	}
-	for _, path := range []string{"app.slice/adream.service", "agents.slice/service.scope", "agents.slice/agent-lead-41.scope/nested.service"} {
+	for _, path := range []string{"app.slice/adream.service", "app.slice/agent-bob-12.scope", "agents.slice/service.scope", "agents.slice/worker-job-.service", "agents.slice/worker-round-J.service", "agents.slice/worker-job-J.scope", "agents.slice/agent-lead-41.scope/nested.service"} {
 		if isAgentScope(path) {
 			t.Errorf("ошибочно распознан scope: %s", path)
 		}
@@ -72,7 +72,9 @@ func TestMissingSwapCurrentIncludesENODEV(t *testing.T) {
 func TestDetailReaderEvictorsFlowThroughAggregateStorage(t *testing.T) {
 	root := t.TempDir()
 	procRoot := filepath.Join(root, "proc")
-	cgRoot := filepath.Join(root, "cgroup")
+	tree := filepath.Join(root, "cgroup")
+	user := fmt.Sprintf("/user.slice/user-%d.slice/user@%d.service", os.Getuid(), os.Getuid())
+	cgRoot := filepath.Join(tree, user)
 	blockRoot := filepath.Join(root, "block")
 	writeFile(t, filepath.Join(procRoot, "meminfo"), "MemAvailable: 100000 kB\nDirty: 0 kB\nWriteback: 0 kB\nSwapTotal: 100000 kB\nSwapFree: 90000 kB\n")
 	writeFile(t, filepath.Join(blockRoot, "nvme0n1", "dev"), "259:0\n")
@@ -119,12 +121,12 @@ func TestDetailReaderEvictorsFlowThroughAggregateStorage(t *testing.T) {
 				rss = 1024
 			}
 			procs.set(pid, 1, uint64(pid), comm, 0, 0, 0)
-			cgPath := "/" + g.path
+			cgPath := user + "/" + g.path
 			writeFile(t, filepath.Join(procRoot, strconv.Itoa(pid), "cgroup"), "0::"+cgPath+"\n")
 			writeFile(t, filepath.Join(procRoot, strconv.Itoa(pid), "status"), "Name:\t"+comm+"\nRssAnon:\t"+strconv.FormatInt(rss, 10)+" kB\n")
 		}
 	}
-	r, err := NewDetailReader(Roots{Proc: procRoot, Cgroup: cgRoot, Block: blockRoot}, "nvme0n1")
+	r, err := NewDetailReader(Roots{Proc: procRoot, Cgroup: tree, Block: blockRoot}, "nvme0n1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,14 +180,14 @@ func TestDetailReaderEvictorsFlowThroughAggregateStorage(t *testing.T) {
 	for _, c := range in.Changes {
 		byPath[c.Path] = c
 	}
-	service := byPath["/app.slice/adream.service"]
+	service := byPath[user+"/app.slice/adream.service"]
 	if !service.Candidate || service.Anon != 4<<20 || service.OtherSwap != 4<<20 || service.Process != "chrome" {
 		t.Fatalf("кандидат из связки cgroup/anon/swap/status: %+v", service)
 	}
-	if byPath["/app.slice/noise.service"].Candidate || byPath["/app.slice/noise.service"].Process != "" {
-		t.Fatalf("для субпорогового anon не должен читаться источник процесса: %+v", byPath["/app.slice/noise.service"])
+	if byPath[user+"/app.slice/noise.service"].Candidate || byPath[user+"/app.slice/noise.service"].Process != "" {
+		t.Fatalf("для субпорогового anon не должен читаться источник процесса: %+v", byPath[user+"/app.slice/noise.service"])
 	}
-	if !byPath["/agents.slice/agent-alpha-101.scope"].Session {
+	if !byPath[user+"/agents.slice/agent-alpha-101.scope"].Session {
 		t.Fatalf("session не отмечена кандидатом: %+v", byPath)
 	}
 	agg := evictors.NewAggregate()
@@ -230,7 +232,7 @@ func TestDetailReaderEvictorsFlowThroughAggregateStorage(t *testing.T) {
 	report = agg.Report(at, 15)
 	for i := range report.Rows {
 		row := &report.Rows[i]
-		if row.Cgroup == "/app.slice/adream.service" {
+		if row.Cgroup == user+"/app.slice/adream.service" {
 			chromeRow = row
 		}
 	}
@@ -2304,6 +2306,57 @@ func TestQuietNotMemoryStall(t *testing.T) {
 	} {
 		if got := quietCase(&tc.c, q); got != tc.quiet {
 			t.Errorf("%+v: тихий %v, ждали %v", tc.c, got, tc.quiet)
+		}
+	}
+}
+
+func TestCollectorEmptyLeafAndMissingSwap(t *testing.T) {
+	root := t.TempDir()
+	r := newCgroupReader(root, nil)
+	defer r.close()
+	empty := filepath.Join(root, r.userSlice, "session-3.scope")
+	active := filepath.Join(root, r.userSlice, "user@1.service", "app.slice", "demo.service")
+	for _, dir := range []string{empty, active, filepath.Join(root, "system.slice", "empty.service")} {
+		writeFile(t, filepath.Join(dir, "cgroup.procs"), "")
+		writeFile(t, filepath.Join(dir, "memory.stat"), "anon 1000\nfile_dirty 0\nfile_writeback 0\n")
+	}
+	writeFile(t, filepath.Join(active, "cgroup.procs"), "42\n")
+	for _, name := range []string{"io.pressure", "memory.pressure"} {
+		writeFile(t, filepath.Join(active, name), "some total=0\nfull total=0\n")
+	}
+	writeFile(t, filepath.Join(empty, "memory.swap.current"), "4096\n")
+	read := func(wantErr bool) map[string]evictors.Group {
+		t.Helper()
+		s := Step{At: time.Now()}
+		skipped, err := r.read(&s)
+		if err != nil || (skipped != nil) != wantErr || wantErr && !strings.Contains(skipped.Error(), "memory.swap.current") {
+			t.Fatalf("read: %v %v", skipped, err)
+		}
+		groups := make(map[string]evictors.Group)
+		for _, g := range s.memoryGroups {
+			groups[filepath.Base(g.Path)] = g
+		}
+		if len(groups) != 2 || groups["demo.service"].Anon != 1000 || groups["session-3.scope"].Anon != 1000 {
+			t.Fatalf("groups: %+v", groups)
+		}
+		return groups
+	}
+	got := read(false)
+	if !got["demo.service"].SwapMissing || got["session-3.scope"].Swap != 4096 {
+		t.Fatalf("empty and missing: %+v", got)
+	}
+	for _, dir := range []string{active, empty} {
+		writeFile(t, filepath.Join(dir, "memory.swap.current"), "invalid\n")
+		got = read(true)
+		if !got[filepath.Base(dir)].SwapMissing {
+			t.Fatalf("bad counter: %+v", got)
+		}
+		writeFile(t, filepath.Join(dir, "memory.swap.current"), "16384\n")
+	}
+	got = read(false)
+	for _, g := range got {
+		if g.SwapMissing || g.Swap != 16384 {
+			t.Fatalf("recovered: %+v", g)
 		}
 	}
 }
