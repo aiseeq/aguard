@@ -272,14 +272,14 @@ func TestDirtyPagesEmptyLeafKeepsCapFileOnRefresh(t *testing.T) {
 	if skipped, err := r.read(&Step{At: now}); err != nil || skipped != nil {
 		t.Fatalf("read: %v %v", skipped, err)
 	}
-	f := r.capFiles["empty.scope"]
-	if f == nil || f.f == nil {
+	f := &r.groups["empty.scope"].ioMax
+	if f.f == nil {
 		t.Fatal("empty leaf cap not opened")
 	}
 	if err := r.refresh(now.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if r.capFiles["empty.scope"] != f || f.f == nil {
+	if &r.groups["empty.scope"].ioMax != f || f.f == nil {
 		t.Fatal("refresh closed cap of surviving empty leaf")
 	}
 }

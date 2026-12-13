@@ -27,11 +27,9 @@ const (
 	Keep           = 60 * 24 * time.Hour
 )
 
-// Instance identifies one lifetime of a leaf directory. The initial ctime
-// also distinguishes reused inode numbers, including across boots.
+// Instance identifies a cgroup v2 directory within one boot.
 type Instance struct {
-	Inode   uint64 `json:"inode"`
-	CTimeNS int64  `json:"ctime_ns"`
+	Inode uint64 `json:"inode"`
 }
 
 // Group is a cgroup memory snapshot from one existing iowatch detail pass.
@@ -165,9 +163,10 @@ type Hour struct {
 	Rows []Row     `json:"rows"`
 	// Store paths once per hour and the deltas once per qualifying sample,
 	// even when many candidates grew together. Each pair is [path index, bytes].
-	SwapPaths []string     `json:"swap_paths,omitempty"`
-	SwapIDs   []Instance   `json:"swap_ids,omitempty"` // parallel to SwapPaths, absent in older hours
-	Swaps     [][][2]int64 `json:"swaps,omitempty"`
+	SwapBootID string       `json:"swap_boot_id,omitempty"`
+	SwapPaths  []string     `json:"swap_paths,omitempty"`
+	SwapIDs    []Instance   `json:"swap_ids,omitempty"` // parallel to SwapPaths, absent in older hours
+	Swaps      [][][2]int64 `json:"swaps,omitempty"`
 }
 
 func (h *Hour) victim(i int) victimKey {
@@ -206,6 +205,7 @@ func (h *Hour) addSwaps(growth []swapGrowth) int {
 // Aggregate retains hourly totals and the timing of recent matches.
 type Aggregate struct {
 	Hours    []Hour `json:"hours"`
+	bootID   string
 	known    map[candidateKey]struct{}
 	revision uint64
 	saved    atomic.Uint64
@@ -217,6 +217,19 @@ type candidateKey struct {
 }
 
 func NewAggregate() *Aggregate { return &Aggregate{known: make(map[candidateKey]struct{})} }
+
+// StartBoot scopes saved inode numbers to this kernel boot. Keep historical
+// totals and paths even when the previous boot is unknown or different.
+func (a *Aggregate) StartBoot(id string) {
+	a.bootID = id
+	for i := range a.Hours {
+		h := &a.Hours[i]
+		if id == "" || h.SwapBootID != id {
+			h.SwapIDs = nil
+			h.SwapBootID = ""
+		}
+	}
+}
 
 func rowKey(a, b Row) int {
 	return compareCandidates(candidateKey{a.Cgroup, a.Session}, candidateKey{b.Cgroup, b.Session})
@@ -280,6 +293,7 @@ func (a *Aggregate) Add(in *Interval) {
 		}
 		if change.Candidate {
 			if sample == 0 && len(in.Swaps) > 0 {
+				h.SwapBootID = a.bootID
 				sample = h.addSwaps(in.Swaps)
 			}
 			x.Swap += change.OtherSwap
@@ -332,13 +346,14 @@ func (a *Aggregate) Snapshot() (*Aggregate, uint64) {
 		return nil, 0
 	}
 	copy := NewAggregate()
+	copy.bootID = a.bootID
 	copy.revision = a.revision
 	for key := range a.known {
 		copy.known[key] = struct{}{}
 	}
 	copy.Hours = make([]Hour, len(a.Hours))
 	for i, hour := range a.Hours {
-		copy.Hours[i] = Hour{At: hour.At, Rows: slices.Clone(hour.Rows),
+		copy.Hours[i] = Hour{At: hour.At, Rows: slices.Clone(hour.Rows), SwapBootID: hour.SwapBootID,
 			SwapPaths: slices.Clone(hour.SwapPaths), SwapIDs: slices.Clone(hour.SwapIDs), Swaps: slices.Clone(hour.Swaps)}
 		for j, deltas := range hour.Swaps {
 			copy.Hours[i].Swaps[j] = slices.Clone(deltas)
@@ -370,6 +385,7 @@ func (a *Aggregate) Prune(now time.Time) {
 		if !h.At.Before(since) {
 			break
 		}
+		h.SwapBootID = ""
 		h.SwapPaths, h.SwapIDs, h.Swaps = nil, nil, nil
 		for i := range h.Rows {
 			if h.Rows[i].Matches != nil {
@@ -561,7 +577,7 @@ func (a *Aggregate) timedRows(since, until time.Time, top int, swapIn map[string
 				return n
 			}
 			return cmp.Or(cmp.Compare(a.Cgroup, b.Cgroup),
-				cmp.Compare(a.Instance.CTimeNS, b.Instance.CTimeNS), cmp.Compare(a.Instance.Inode, b.Instance.Inode))
+				cmp.Compare(a.Instance.Inode, b.Instance.Inode))
 		})
 		rows = append(rows, row)
 	}

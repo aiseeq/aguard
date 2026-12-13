@@ -157,18 +157,17 @@ func TestCollectorSwapResetDoesNotOffsetGrowth(t *testing.T) {
 	}
 }
 
-// A directory can be replaced between two samples, or its inode can be reused
-// after removal. Neither the swap nor the anon baseline may cross that boundary.
+// A replacement between samples must not inherit the swap or anon baseline.
 func TestCollectorInstanceCounters(t *testing.T) {
 	tr := NewTracker(0, 0)
 	at := time.Unix(1800000000, 0)
 	g := []Group{
-		{Path: "/browser", Instance: Instance{Inode: 42, CTimeNS: 10}, Swap: 2 << 20, Anon: 12 << 20},
+		{Path: "/browser", Instance: Instance{Inode: 42}, Swap: 2 << 20, Anon: 12 << 20},
 		{Path: "/other"},
 		{Path: "/agent"},
 	}
 	tr.Sample(at, g)
-	g[0].Instance.CTimeNS = 20
+	g[0].Instance.Inode = 43
 	g[0].Anon, g[0].Swap = 3<<20, 10<<20
 	g[1].Swap = 2 << 20
 	g[2].Anon = 8 << 20
@@ -196,8 +195,8 @@ func TestCollectorInstanceDictionaryAndLegacyHour(t *testing.T) {
 	add(Instance{}, 2<<20)
 	// The old format persisted paths but no directory identities.
 	a.Hours[0].SwapIDs = nil
-	first := Instance{Inode: 42, CTimeNS: 10}
-	second := Instance{Inode: 42, CTimeNS: 20}
+	first := Instance{Inode: 42}
+	second := Instance{Inode: 43}
 	for _, id := range []Instance{first, second} {
 		add(id, 0)
 		add(id, 2<<20)
@@ -218,6 +217,52 @@ func TestCollectorInstanceDictionaryAndLegacyHour(t *testing.T) {
 		rows, _ = snap.FreezeRows(start, at, map[string][]Instance{"/browser": {second, first}})
 		if len(rows[0].Victims) != 2 || rows[0].Victims[0].Instance != first || rows[0].Victims[1].Instance != second {
 			t.Fatalf("merged or unordered instances: %+v", rows[0])
+		}
+	}
+}
+
+func TestCollectorBootBoundary(t *testing.T) {
+	at := time.Unix(1800000000, 0)
+	const browser = "/browser"
+	id := Instance{Inode: 42}
+	g := []Group{{Path: "/worker"}, {Path: browser, Instance: id}}
+	add := func(a *Aggregate, n int64) {
+		tr := NewTracker(0, 0)
+		tr.Sample(at, g)
+		g[0].Anon += n
+		g[1].Swap += n
+		a.Add(tr.Sample(at.Add(time.Second), g))
+	}
+	for _, tc := range []struct {
+		from, to string
+		want     int64
+	}{
+		{"same", "same", 11 << 20},
+		{"old", "new", 2 << 20},
+		{"", "", 2 << 20},
+		{"", "known", 2 << 20},
+	} {
+		a := NewAggregate()
+		a.StartBoot(tc.from)
+		add(a, 9<<20)
+		path := filepath.Join(t.TempDir(), "evictors.json")
+		snapshot, _ := a.Snapshot()
+		if err := Save(path, snapshot); err != nil {
+			t.Fatal(err)
+		}
+		b, err := Load(path, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.StartBoot(tc.to)
+		add(b, 2<<20)
+		rows, _ := b.FreezeRows(at, at.Add(time.Minute), map[string][]Instance{browser: {id}})
+		if len(rows) != 1 || rows[0].Matched != 11<<20 || len(rows[0].Victims) != 1 || rows[0].Victims[0].Matched != tc.want {
+			t.Fatalf("boot %q to %q: %+v", tc.from, tc.to, rows)
+		}
+		b.Prune(at.Add(28 * time.Hour))
+		if b.Hours[0].SwapBootID != "" {
+			t.Fatal("boot ID retained after pruning")
 		}
 	}
 }

@@ -2192,7 +2192,7 @@ func TestCaptureGraftScopeWhenChildHasIOButGraftIsNotTop(t *testing.T) {
 	graftDir := t.TempDir()
 	writeFile(t, filepath.Join(graftDir, "graft-heavy-4018124.scope"), "dream:exec:user-word\n")
 	r := &DetailReader{procRoot: fp.root, graftDir: graftDir, cgroups: &cgroupReader{leaves: []string{"user.slice/agents.slice/agents-graft.slice/graft-heavy-4018124.scope"},
-		graftLeaves: []string{main}}}
+		groups: map[string]*cgroupEntry{strings.TrimPrefix(main, "/"): {}}, graftLeaves: []string{main}}}
 	step := Step{Processes: []Process{{PID: 500, PPID: 4018124, Comm: "user-word", ReadBytes: 2 << 30, Cgroup: main},
 		{PID: 900, PPID: 1, Comm: "chrome", WriteBytes: 1 << 20, Cgroup: "/user.slice/app.slice/chrome.scope"}}}
 	if err := r.captureGraftScopes(&step); err != nil {
@@ -2220,6 +2220,17 @@ func TestCaptureGraftScopeWhenChildHasIOButGraftIsNotTop(t *testing.T) {
 	if got := step.graftScopes[len(step.graftScopes)-1].Kind; got != "dream:exec:user-word" {
 		t.Fatalf("scope cache reread kind after observation: %q", got)
 	}
+	// A descriptor can report ENODEV between the tree walk and scope capture.
+	rel := strings.TrimPrefix(main, "/")
+	r.cgroups.forget(rel)
+	step = Step{}
+	if err := r.captureGraftScopes(&step); err != nil || len(step.graftScopes) != 0 {
+		t.Fatalf("captured a removed scope: %+v %v", step.graftScopes, err)
+	}
+	r.cgroups.groups[rel] = &cgroupEntry{instance: evictors.Instance{Inode: 42}}
+	if err := r.captureGraftScopes(&step); err != nil || len(step.graftScopes) != 1 || step.graftScopes[0].Kind != "shop:test-unit" {
+		t.Fatalf("failed to capture the replacement: %+v %v", step.graftScopes, err)
+	}
 }
 
 func TestCaptureGraftScopesDropsCacheWhenScopeDisappears(t *testing.T) {
@@ -2229,13 +2240,13 @@ func TestCaptureGraftScopesDropsCacheWhenScopeDisappears(t *testing.T) {
 	writeFile(t, filepath.Join(fp.root, "4018124", "cgroup"), "0::"+main+"\n")
 	graftDir := t.TempDir()
 	writeFile(t, filepath.Join(graftDir, "graft-heavy-4018124.scope"), "dream:exec:user-word\n")
-	r := &DetailReader{procRoot: fp.root, graftDir: graftDir, graftSeen: map[string]GraftScope{},
-		cgroups: &cgroupReader{graftLeaves: []string{main}}}
+	r := &DetailReader{procRoot: fp.root, graftDir: graftDir,
+		cgroups: &cgroupReader{groups: map[string]*cgroupEntry{strings.TrimPrefix(main, "/"): {}}, graftLeaves: []string{main}}}
 	var step Step
 	if err := r.captureGraftScopes(&step); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := r.graftSeen[main]; !ok {
+	if _, ok := r.cgroups.graftSeen[main]; !ok {
 		t.Fatal("active scope missing from cache")
 	}
 	r.cgroups.graftLeaves = nil
@@ -2243,8 +2254,8 @@ func TestCaptureGraftScopesDropsCacheWhenScopeDisappears(t *testing.T) {
 	if err := r.captureGraftScopes(&step); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.graftSeen) != 0 || len(step.graftScopes) != 0 {
-		t.Fatalf("disappeared scope retained: cache=%v step=%+v", r.graftSeen, step.graftScopes)
+	if len(r.cgroups.graftSeen) != 0 || len(step.graftScopes) != 0 {
+		t.Fatalf("disappeared scope retained: cache=%v step=%+v", r.cgroups.graftSeen, step.graftScopes)
 	}
 }
 
@@ -2385,5 +2396,110 @@ func TestCollectorEmptyLeafReplacedBetweenPasses(t *testing.T) {
 	}
 	if second := read(at.Add(cgroupLeavesEvery), 8192); second == first {
 		t.Fatalf("reused empty leaf instance %+v", first)
+	}
+}
+
+// A removed path and one replaced between walks must both release the entire
+// entry. Keep the old directory outside the tree to preclude test inode reuse.
+func TestCollectorDropWholeEntry(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replace=%t", replace), func(t *testing.T) {
+			root := t.TempDir()
+			r := newCgroupReader(root, []string{"259:0"})
+			defer r.close()
+			rel := filepath.Join(r.userSlice, "graft-heavy-4018124.scope")
+			dir := filepath.Join(root, rel)
+			write := func(n int) {
+				for name, data := range map[string]string{
+					"cgroup.procs":        "25\n",
+					"io.pressure":         fmt.Sprintf("some total=%d\nfull total=%d\n", n, n),
+					"memory.pressure":     fmt.Sprintf("some total=%d\nfull total=%d\n", n, n),
+					"cpu.stat":            fmt.Sprintf("usage_usec %d\n", n),
+					"io.stat":             fmt.Sprintf("259:0 rbytes=%d wbytes=0 rios=1 wios=0\n", n),
+					"io.max":              fmt.Sprintf("259:0 rbps=%d\n", n),
+					"memory.stat":         fmt.Sprintf("anon 65536\npswpin %d\npswpout %d\npgmajfault %d\n", n, n, n),
+					"memory.swap.current": fmt.Sprintln(n),
+				} {
+					writeFile(t, filepath.Join(dir, name), data)
+				}
+			}
+			at := time.Now()
+			read := func() Step {
+				at = at.Add(cgroupLeavesEvery)
+				s := Step{At: at}
+				if skip, err := r.read(&s); skip != nil || err != nil {
+					t.Fatalf("%v %v", skip, err)
+				}
+				return s
+			}
+			write(1)
+			read()
+			write(10)
+			read()
+			old := r.groups[rel]
+			files := []*cachedFile{&old.ioStat, &old.memStat, &old.ioPSI, &old.memPSI, &old.cpuStat, &old.swapCurrent, &old.ioMax}
+			for _, f := range files {
+				if f.f == nil {
+					t.Fatalf("not opened: %s", f.path)
+				}
+			}
+			r.graftSeen = map[string]GraftScope{"/" + rel: {Kind: "old"}}
+			if err := os.Rename(dir, filepath.Join(t.TempDir(), "old")); err != nil {
+				t.Fatal(err)
+			}
+			if replace {
+				write(20)
+			}
+			s := read()
+			for _, f := range files {
+				if f.f != nil {
+					t.Errorf("left open: %s", f.path)
+				}
+			}
+			if _, ok := r.graftSeen["/"+rel]; ok {
+				t.Error("old scope metadata retained")
+			}
+			if !replace {
+				if r.groups[rel] != nil || len(s.memoryGroups) != 0 {
+					t.Fatal("removed group still cached")
+				}
+				return
+			}
+			if len(s.Cgroups) != 1 || len(s.memoryGroups) != 1 || s.memoryGroups[0].Swap != 20 || s.memoryGroups[0].Instance == old.instance {
+				t.Fatalf("missing replacement: %+v %+v", s.Cgroups, s.memoryGroups)
+			}
+			g := s.Cgroups[0]
+			if g.ReadBytes != 20 || g.Cap.RBps != 20 || g.SwapIn != 20 || g.SwapOut != 20 || g.Majflt != 20 ||
+				g.IOFullUS != 20 || g.MemFullUS != 20 || g.CPUUS != 20 {
+				t.Fatalf("mixed counter baselines: %+v", g)
+			}
+		})
+	}
+}
+
+func TestCollectorNewEmptyLeafBecomesActive(t *testing.T) {
+	root := t.TempDir()
+	r := newCgroupReader(root, []string{"259:0"})
+	defer r.close()
+	start := time.Now()
+	read := func(offset time.Duration) Step {
+		t.Helper()
+		s := Step{At: start.Add(offset)}
+		if skip, err := r.read(&s); skip != nil || err != nil {
+			t.Fatalf("%v %v", skip, err)
+		}
+		return s
+	}
+	read(0)
+	dir := filepath.Join(root, "new.scope")
+	writeFile(t, filepath.Join(dir, "cgroup.procs"), "")
+	writeFile(t, filepath.Join(dir, "io.pressure"), "some total=0\nfull total=0\n")
+	writeFile(t, filepath.Join(dir, "memory.pressure"), "some total=0\nfull total=0\n")
+	writeFile(t, filepath.Join(dir, "io.stat"), "259:0 rbytes=345 wbytes=0 rios=1 wios=0\n")
+	read(cgroupLeavesEvery)
+	writeFile(t, filepath.Join(dir, "cgroup.procs"), "42\n")
+	got := read(cgroupLeavesEvery + time.Second)
+	if len(got.Cgroups) != 1 || got.Cgroups[0].ReadBytes != 345 || r.newEmpty {
+		t.Fatalf("missed activation: %+v", got.Cgroups)
 	}
 }

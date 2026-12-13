@@ -103,11 +103,7 @@ func (r *cgroupReader) capOf(rel string) (Cap, error) {
 
 // readIOMax — пределы io.max папки rel; файла нет (контроллер io не включён у родителя) — без пределов.
 func (r *cgroupReader) readIOMax(rel string) (Cap, error) {
-	f := r.capFiles[rel]
-	if f == nil {
-		f = &cachedFile{path: filepath.Join(r.root, rel, "io.max")}
-		r.capFiles[rel] = f
-	}
+	f := &r.groups[rel].ioMax
 	var data []byte
 	var err error
 	r.buf, data, err = f.read(r.buf)
@@ -123,16 +119,6 @@ func (r *cgroupReader) readIOMax(rel string) (Cap, error) {
 		return Cap{}, fmt.Errorf("разобрать %s: %w", f.path, err)
 	}
 	return c, nil
-}
-
-// dropCapFiles закрывает io.max папок, которых больше нет в дереве (keep — живые пути от root).
-func (r *cgroupReader) dropCapFiles(keep map[string]bool) {
-	for rel, f := range r.capFiles {
-		if !keep[rel] {
-			f.close()
-			delete(r.capFiles, rel)
-		}
-	}
 }
 
 const (

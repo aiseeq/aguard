@@ -19,7 +19,6 @@ import (
 type DetailReader struct {
 	procRoot  string
 	graftDir  string
-	graftSeen map[string]GraftScope
 	meminfo   cachedFile
 	buf       []byte
 	cgroups   *cgroupReader
@@ -109,25 +108,28 @@ func (r *DetailReader) captureGraftScopes(s *Step) error {
 	active := make(map[string]bool, len(r.cgroups.graftLeaves))
 	var first error
 	for _, path := range r.cgroups.graftLeaves {
+		if r.cgroups.groups[strings.TrimPrefix(path, "/")] == nil {
+			continue // readGroup observed removal after the walk, don't repopulate the old scope
+		}
 		active[path] = true
-		info, ok := r.graftSeen[path]
+		info, ok := r.cgroups.graftSeen[path]
 		if !ok {
 			var err error
 			info, err = r.readGraftScope(path)
 			if err != nil && first == nil {
 				first = err
 			}
-			if r.graftSeen == nil {
-				r.graftSeen = make(map[string]GraftScope)
+			if r.cgroups.graftSeen == nil {
+				r.cgroups.graftSeen = make(map[string]GraftScope)
 			}
-			r.graftSeen[path] = info
+			r.cgroups.graftSeen[path] = info
 		}
 		info.ParentChain = slices.Clone(info.ParentChain)
 		s.graftScopes = append(s.graftScopes, info)
 	}
-	for path := range r.graftSeen {
+	for path := range r.cgroups.graftSeen {
 		if !active[path] {
-			delete(r.graftSeen, path)
+			delete(r.cgroups.graftSeen, path)
 		}
 	}
 	return first

@@ -595,6 +595,7 @@ func (s *ioService) load() {
 		return iowatch.LoadProfiles(path, now.Add(-cfg.ProfilesKeep.D()))
 	})
 	s.loadEvictors(now)
+	s.evictors.StartBoot(s.bootID)
 	s.seedRoute(cfg, now)
 	s.leadLetters.alert.Store(cfgErr == nil && cfg.Mode == iowatch.ModeAlert)
 	s.seedWeeklyGrowth(cfg, now)

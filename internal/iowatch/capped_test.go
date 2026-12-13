@@ -505,8 +505,13 @@ func TestCgroupReaderDropsCapFilesOfGoneLeaves(t *testing.T) {
 	if _, err := r.read(&Step{At: now.Add(time.Second)}); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.capFiles) != 3 {
-		t.Fatalf("открыты io.max листьев: %v", r.capFiles)
+	var limits []*cachedFile
+	for _, rel := range leaves {
+		f := &r.groups[rel].ioMax
+		if f.f == nil {
+			t.Fatalf("io.max not open for %s", rel)
+		}
+		limits = append(limits, f)
 	}
 	time.Sleep(10 * time.Millisecond) // время папки u.slice сменится
 	for _, rel := range leaves[1:] {
@@ -517,8 +522,9 @@ func TestCgroupReaderDropsCapFilesOfGoneLeaves(t *testing.T) {
 	if _, err := r.read(&Step{At: now.Add(2 * time.Second)}); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.capFiles) != 1 || r.capFiles[leaves[0]] == nil {
-		t.Fatalf("после ухода двух листьев: %v", r.capFiles)
+	if limits[0].f == nil || limits[1].f != nil || limits[2].f != nil ||
+		r.groups[leaves[1]] != nil || r.groups[leaves[2]] != nil {
+		t.Fatal("expected only the surviving leaf to keep its io.max")
 	}
 }
 

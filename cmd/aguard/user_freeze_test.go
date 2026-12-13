@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/evictors"
+	"github.com/aiseeq/aguard/internal/ioroute"
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"golang.org/x/sys/unix"
 )
@@ -1538,7 +1539,7 @@ func BenchmarkUserFreezePSIPass(b *testing.B) {
 	}
 }
 
-func newFreezeCollector(t *testing.T) (service *ioService, cgRoot string, write func(string, int, int, int), read func(time.Time)) {
+func newFreezeCollector(t *testing.T) (service *ioService, cgRoot string, write func(string, int, int, int), read func(time.Time) iowatch.Step) {
 	t.Helper()
 	root := t.TempDir()
 	roots := iowatch.Roots{Proc: filepath.Join(root, "proc"), Cgroup: filepath.Join(root, "cg"), Block: filepath.Join(root, "block")}
@@ -1564,13 +1565,14 @@ func newFreezeCollector(t *testing.T) (service *ioService, cgRoot string, write 
 	}
 	t.Cleanup(r.Close)
 	s := ioService{a: &app{stateDir: root}, rec: iowatch.NewRecorder(iowatch.Default()), evictors: evictors.NewAggregate(), evictorPath: filepath.Join(root, "evictors.json")}
-	read = func(at time.Time) {
+	read = func(at time.Time) iowatch.Step {
 		t.Helper()
 		step, skip, err := r.Read(at)
 		if err != nil || skip != nil {
 			t.Fatalf("detail: %v %v", skip, err)
 		}
 		s.detail(step)
+		return step
 	}
 	return &s, roots.Cgroup, write, read
 }
@@ -1725,6 +1727,13 @@ func TestUserFreezeCollectorServiceInstance(t *testing.T) {
 			write(browser, 1, 8, 0)
 			read(oldAt)
 			if tc.remove {
+				// The fixture filesystem, unlike cgroup2, can recycle an inode
+				// as soon as the reader closes its last descriptor.
+				old, err := os.Open(filepath.Join(root, browser))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer old.Close()
 				if err := os.RemoveAll(filepath.Join(root, browser)); err != nil {
 					t.Fatal(err)
 				}
@@ -1803,5 +1812,131 @@ func TestUserFreezeCollectorTwoInstancesInWindow(t *testing.T) {
 	got := uf.Evictors[0].Victims
 	if got[0].Instance == got[1].Instance || got[0].Matched != 8<<20 || got[1].Matched != 2<<20 {
 		t.Fatalf("merged contributions: %+v", got)
+	}
+}
+
+func TestUserFreezeCollectorChmodAndEmpty(t *testing.T) {
+	for _, transition := range []string{"active-to-empty", "empty-to-active"} {
+		t.Run(transition, func(t *testing.T) {
+			s, root, write, read := newFreezeCollector(t)
+			user := fmt.Sprintf("/user.slice/user-%d.slice/user@%d.service/", os.Getuid(), os.Getuid())
+			worker := user + "agents.slice/worker-job-audit.service"
+			victim, peer := user+"app.slice/audit.service", user+"app.slice/peer.scope"
+			dir := filepath.Join(root, victim)
+			procs := filepath.Join(dir, "cgroup.procs")
+			end := time.Now().Truncate(time.Second)
+			write(worker, 12, 0, 0)
+			write(peer, 5, 30, 0)
+			write(victim, 64, 1, 0)
+			if transition == "empty-to-active" {
+				writeIOFile(t, procs, "")
+			}
+			read(end.Add(-75 * time.Second))
+			write(worker, 21, 0, 0)
+			writeIOFile(t, filepath.Join(dir, "memory.swap.current"), fmt.Sprintln(10<<20))
+			read(end.Add(-63 * time.Second))
+
+			var before, after unix.Stat_t
+			if err := unix.Stat(dir, &before); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(15 * time.Millisecond)
+			if err := os.Chmod(dir, 0750); err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Stat(dir, &after); err != nil || before.Ino != after.Ino || before.Ctim == after.Ctim {
+				t.Fatalf("expected unchanged inode and different ctime: %v, %v, %v", before.Ctim, after.Ctim, err)
+			}
+			if transition == "active-to-empty" {
+				writeIOFile(t, procs, "")
+			} else {
+				writeIOFile(t, procs, "42\n")
+			}
+			write(peer, 5, 42, 0)
+			read(end.Add(-45 * time.Second))
+			writeIOFile(t, procs, "42\n")
+			read(end.Add(-31 * time.Second))
+			write(victim, 64, 10, 314)
+			write(peer, 5, 42, 101)
+			read(end)
+			if err := s.saveEvictorsStop(end); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			s.evictors, err = evictors.Load(s.evictorPath, end)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := iowatch.Case{Start: end, End: end, UserFreeze: &iowatch.UserFreeze{}}
+			s.captureUserFreezeEvidence(&c)
+			uf := c.UserFreeze
+			if uf.Evidence == nil || uf.Evidence.SwapInPaths[victim] != 314 || uf.Evidence.SwapInPaths[peer] != 101 ||
+				len(uf.Evictors) != 1 || uf.Evictors[0].Cgroup != worker || !uf.Evictors[0].Session || uf.Evictors[0].Matched != 9<<20 {
+				t.Fatalf("expected only worker, victim anon stayed at 64 MiB: %+v %+v", uf.Evidence, uf.Evictors)
+			}
+			got := uf.Evictors[0].Victims
+			if len(got) != 1 || got[0].Cgroup != victim || got[0].Instance.Inode != before.Ino || got[0].Matched != 9<<20 {
+				t.Fatalf("lost victim after chmod: %+v", got)
+			}
+		})
+	}
+}
+
+func TestUserFreezeCollectorReplacedServiceIO(t *testing.T) {
+	for _, mode := range []string{"unchanged", "replace-leaf", "replace-parent"} {
+		t.Run(mode, func(t *testing.T) {
+			s, root, write, read := newFreezeCollector(t)
+			user := fmt.Sprintf("/user.slice/user-%d.slice/user@%d.service/", os.Getuid(), os.Getuid())
+			a, b := user+"app.slice/audit.service", user+"peer.slice/peer.service"
+			dir := filepath.Join(root, a)
+			limitDir := dir
+			if mode == "replace-parent" {
+				limitDir = filepath.Dir(dir)
+			}
+			start := time.Now().Add(-3 * time.Second)
+			write(a, 64, 1, 0)
+			write(b, 5, 30, 0)
+			writeIOFile(t, filepath.Join(limitDir, "io.max"), "259:0 rbps=1048576\n")
+			read(start.Add(-13 * time.Second))
+			write(a, 64, 1, 30)
+			old := read(start.Add(-7 * time.Second))
+			if len(old.Cgroups) != 1 || old.Cgroups[0].Cap.RBps != 1<<20 {
+				t.Fatalf("old cap not observed: %+v", old.Cgroups)
+			}
+			if mode != "unchanged" {
+				if err := os.RemoveAll(limitDir); err != nil {
+					t.Fatal(err)
+				}
+				write(a, 64, 1, 0)
+			}
+			writeIOFile(t, filepath.Join(limitDir, "io.max"), "259:0 rbps=419430400\n")
+			writeIOFile(t, filepath.Join(dir, "io.stat"), "259:0 rbytes=104857600 wbytes=0 rios=100 wios=0\n")
+			writeIOFile(t, filepath.Join(root, b, "io.stat"), "259:0 rbytes=8388608 wbytes=0 rios=8 wios=0\n")
+			writeIOFile(t, filepath.Join(dir, "io.pressure"), "some total=2800000\nfull total=2700000\n")
+			for i := 1; i <= 30; i++ {
+				s.rec.Step(iowatch.Step{At: start.Add(time.Duration(i) * 100 * time.Millisecond), IOFullUS: 90000, ReadBytes: 4 << 20})
+			}
+			step := read(start.Add(3300 * time.Millisecond))
+			if len(step.Cgroups) != 2 || step.Cgroups[0].Path != a || step.Cgroups[0].ReadBytes != 100<<20 ||
+				step.Cgroups[0].Cap.RBps != 400<<20 || step.Cgroups[1].Path != b || step.Cgroups[1].ReadBytes != 8<<20 {
+				t.Fatalf("wrong counters or limit: %+v", step.Cgroups)
+			}
+			s.cases = s.rec.Close()
+			cfg := iowatch.Default()
+			cfg.Lead, cfg.Mode = "lead", iowatch.ModeLog
+			if len(s.cases) != 1 || s.cases[0].Capped || !alertable(&s.cases[0], cfg) {
+				t.Fatalf("expected one alertable, uncapped case: %+v", s.cases)
+			}
+			if got := s.cases[0].Culprits; got == nil || got.Main != a || got.MainRead != 100<<20 {
+				t.Fatalf("expected A to lead with 100 MiB: %+v", got)
+			}
+			s.owners = &ioOwnerFinder{units: map[string]string{"audit.service": "owner-A", "peer.service": "owner-B"}}
+			c := iowatch.Case{Start: start, End: start.Add(12 * time.Second), DurMS: 12000, UserFreeze: &iowatch.UserFreeze{Overlaps: []time.Time{s.cases[0].Start}}}
+			overlaps, best := s.freezeOverlaps(&c)
+			actions := ioroute.New(cfg.Route()).Route(userFreezeCase(&c, "", overlaps, best), func(string) bool { return true })
+			if len(actions) != 1 || actions[0].Kind != ioroute.Letter || actions[0].To != "owner-A" {
+				t.Fatalf("expected owner-A: %+v", actions)
+			}
+		})
 	}
 }
