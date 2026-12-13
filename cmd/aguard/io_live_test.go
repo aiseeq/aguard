@@ -206,8 +206,16 @@ func TestSeriesProfilesSurviveRestartKeepAndBrokenFile(t *testing.T) {
 	next := testIOService(t, a)
 	next.load()
 	seconds := next.series.Rows(time.Time{}).Seconds()
-	if len(seconds) != 3 || seconds[0].WriteB != 5<<20 || seconds[0].Dirty != 3<<20 || len(next.ended) != 1 || next.ended[0].WriteB != 70<<20 {
+	if len(seconds) != 3 || seconds[0].WriteB != 5<<20 || seconds[0].Dirty != 3<<20 || len(next.ended) != 0 || len(next.profileArchive.rows) != 1 {
 		t.Fatalf("после перезапуска: ряд %+v, профили %+v", seconds, next.ended)
+	}
+	var buf bytes.Buffer
+	if err := (iowatch.Answer{ProfilesSource: next.profileHistory("", time.Time{}).source}).StreamJSON(&buf); err != nil {
+		t.Fatal(err)
+	}
+	var got iowatch.Answer
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil || len(got.Profiles) != 1 || got.Profiles[0].WriteB != 70<<20 {
+		t.Fatalf("profiles after restart: %+v, %v", got.Profiles, err)
 	}
 	for _, path := range []string{s.seriesPath, s.profilesPath} {
 		if err := os.WriteFile(path, []byte("{битая\n"), 0o600); err != nil {

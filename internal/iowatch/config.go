@@ -52,8 +52,7 @@ type Config struct {
 	CasesKeep     policy.Duration   `toml:"cases_keep"`     // срок сводок случаев
 	Keep          policy.Duration   `toml:"keep"`           // срок файлов ручных снимков буфера
 	Device        string            `toml:"device"`         // диск в /proc/diskstats и /sys/block
-	// Посекундный ряд машины и профили завершившихся cgroup — в памяти службы; файлы — их копия при
-	// остановке (профили — и раз в час, как сводки).
+	// Ряд сохраняется при остановке, завершённые профили ещё и раз в час.
 	SeriesKeep          policy.Duration `toml:"series_keep"`      // срок посекундного ряда в памяти
 	ProfilesKeep        policy.Duration `toml:"profiles_keep"`    // срок профилей cgroup
 	EvictorSwapMin      int64           `toml:"evictor_swap_min"` // минимум прироста свопа других сессий для интервала

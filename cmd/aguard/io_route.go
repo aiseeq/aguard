@@ -1079,17 +1079,37 @@ func dayAlertable(c *iowatch.Case, cfg iowatch.Config) bool {
 
 func (s *ioService) weeklyCounts(cfg iowatch.Config, now time.Time) (current, previous int) {
 	currentFrom, previousFrom := now.Add(-7*24*time.Hour), now.Add(-14*24*time.Hour)
-	for i := range s.cases {
-		c := &s.cases[i]
-		if !alertable(c, cfg) || s.machineCaseHasUserFreeze(c) || c.End.After(now) || c.End.Before(previousFrom) {
-			continue
+	// The threshold can change on reload, and a delayed freeze can cover
+	// a machine case already on disk. Re-evaluate both from the small index.
+	var freezes []ioCaseKey
+	visit := func(f func(ioCaseKey)) {
+		for _, r := range s.caseArchive.rows {
+			f(r.key)
 		}
-		if !c.End.Before(currentFrom) {
+		for i := range s.cases {
+			f(caseKey(&s.cases[i]))
+		}
+	}
+	visit(func(k ioCaseKey) {
+		if k.user {
+			freezes = append(freezes, k)
+		}
+	})
+	visit(func(k ioCaseKey) {
+		if k.user || k.duration < cfg.AlertMin.D() || k.end.After(now) || k.end.Before(previousFrom) {
+			return
+		}
+		for _, uf := range freezes {
+			if uf.near(k) {
+				return
+			}
+		}
+		if !k.end.Before(currentFrom) {
 			current++
 		} else {
 			previous++
 		}
-	}
+	})
 	return current, previous
 }
 
@@ -1106,8 +1126,12 @@ func (s *ioService) machineCaseHasUserFreeze(machine *iowatch.Case) bool {
 	return false
 }
 
+func (uf ioCaseKey) near(k ioCaseKey) bool {
+	return !uf.start.After(k.end.Add(userFreezeOverlapWindow)) && !uf.end.Before(k.start.Add(-userFreezeOverlapWindow))
+}
+
 func freezeNearMachine(uf, machine *iowatch.Case) bool {
-	return !uf.Start.After(machine.End.Add(userFreezeOverlapWindow)) && !uf.End.Before(machine.Start.Add(-userFreezeOverlapWindow))
+	return caseKey(uf).near(caseKey(machine))
 }
 
 // machineCaseFreezeRoute — что пересекающийся фриз пользователя значит для маршрута машинного случая: wait — фриз

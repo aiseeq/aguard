@@ -131,20 +131,30 @@ func (c *Coverer) Record(now time.Time) CoverRecord {
 func SeedCoverage(seconds []MachineSecond) CoverRecord {
 	rec := CoverRecord{Spans: []Span{}}
 	for i := range seconds {
-		from := seconds[i].At.Round(0)
-		to := from.Add(time.Second)
-		if n := len(rec.Spans); n > 0 {
-			if d := from.Sub(rec.Spans[n-1].To); d >= 0 && d <= CoverGapMax {
-				rec.Spans[n-1].To = to
-				continue
-			}
-		}
-		rec.Spans = append(rec.Spans, Span{From: from, To: to, Mode: SpanSeries})
-	}
-	if len(rec.Spans) > 0 {
-		rec.Start = rec.Spans[0].From
+		rec.seedSecond(seconds[i])
 	}
 	return rec
+}
+
+// SeedCoverage восстанавливает учёт без разворачивания кольца целиком.
+func (s *Series) SeedCoverage() CoverRecord {
+	rec := CoverRecord{Spans: []Span{}}
+	s.VisitSince(time.Time{}, rec.seedSecond)
+	return rec
+}
+
+func (rec *CoverRecord) seedSecond(sec MachineSecond) {
+	from := sec.At.Round(0)
+	to := from.Add(time.Second)
+	if n := len(rec.Spans); n > 0 {
+		if d := from.Sub(rec.Spans[n-1].To); d >= 0 && d <= CoverGapMax {
+			rec.Spans[n-1].To = to
+			return
+		}
+	} else {
+		rec.Start = from
+	}
+	rec.Spans = append(rec.Spans, Span{From: from, To: to, Mode: SpanSeries})
 }
 
 const whatCoverage = "учёт покрытия"

@@ -41,8 +41,10 @@ type Answer struct {
 	Profiles []Profile              `json:"profiles,omitempty"`
 	Cases    []Case                 `json:"cases,omitempty"`
 	// Coverage — учёт покрытия замера на момент ответа cases (всегда в ответе cases; нет — служба старее учёта).
-	Coverage     *CoverRecord `json:"coverage,omitempty"`
-	SeriesSource SeriesRows   `json:"-"`
+	Coverage       *CoverRecord  `json:"coverage,omitempty"`
+	SeriesSource   SeriesRows    `json:"-"`
+	CasesSource    HistorySource `json:"-"`
+	ProfilesSource HistorySource `json:"-"`
 }
 
 // CheckRequest — версия и вид запроса; since — разобранное время (ноль — не задано).
@@ -100,6 +102,12 @@ func (a Answer) StreamJSON(w io.Writer) error {
 	if err := streamList(sw, "cases", cases); err != nil {
 		return err
 	}
+	if err := streamHistory(sw, "profiles", a.ProfilesSource); err != nil {
+		return err
+	}
+	if err := streamHistory(sw, "cases", a.CasesSource); err != nil {
+		return err
+	}
 	if coverage != nil && sw.Err() == nil {
 		b, err := json.Marshal(coverage)
 		if err != nil {
@@ -125,4 +133,28 @@ func streamList[T any](sw *jsonstream.Writer, key string, list []T) error {
 		return fmt.Errorf("%s: %w", key, err)
 	}
 	return nil
+}
+
+func streamHistory(sw *jsonstream.Writer, key string, source HistorySource) error {
+	if source == nil {
+		return nil
+	}
+	started := false
+	err := source(func(b []byte) error {
+		if !started {
+			sw.Raw([]byte(`,"` + key + `":[`))
+			started = true
+		} else {
+			sw.Raw([]byte(","))
+		}
+		sw.Raw(b)
+		return sw.Err()
+	})
+	if err != nil {
+		return fmt.Errorf("%s: %w", key, err)
+	}
+	if started {
+		sw.Raw([]byte("]"))
+	}
+	return sw.Err()
 }

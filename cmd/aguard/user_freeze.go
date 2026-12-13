@@ -701,14 +701,7 @@ func (s *ioService) runUserFreezeObservation(ctx context.Context, cfg iowatch.Co
 		s.warnInputPoll(ctx, time.Now(), pollErr)
 	}
 	line := func(cursor string, hang *iowatch.UserFreezeSource) bool {
-		save := make(chan bool, 1)
-		s.post(ctx, func() { save <- ctx.Err() == nil && s.kwinLine(cursor, hang, inputs) }) // цикл сменился — строку прочтёт новый
-		select {
-		case ok := <-save:
-			return ok
-		case <-ctx.Done():
-			return false
-		}
+		return s.journalLine(ctx, cursor, hang, inputs)
 	}
 	go followKwinJournal(ctx, filepath.Join(filepath.Dir(s.path), kwinCursorFile), cursor, line, func(err error) {
 		now := time.Now()
@@ -989,6 +982,7 @@ func (s *ioService) acceptUserFreezeAt(source iowatch.UserFreezeSource, inputs *
 		if c.UserFreeze == nil || source.At.Sub(c.End) > userFreezeMerge || source.At.Before(c.Start.Add(-userFreezeMerge)) {
 			continue
 		}
+		s.caseRevision++
 		s.extendUserFreeze(c, source.At)
 		c.DurMS = max(int64(0), c.End.Sub(c.Start).Milliseconds())
 		c.UserFreeze.Sources = append(c.UserFreeze.Sources, source)
@@ -1069,6 +1063,11 @@ func (s *ioService) refreshUserFreezeOverlapsFor(ufCase *iowatch.Case) {
 	}
 	ufCase.UserFreeze.Overlaps = nil
 	start, end := ufCase.Start.Add(-userFreezeOverlapWindow), ufCase.End.Add(userFreezeOverlapWindow)
+	for _, r := range s.caseArchive.rows {
+		if !r.key.user && r.key.start.Before(end) && r.key.end.After(start) {
+			ufCase.UserFreeze.Overlaps = append(ufCase.UserFreeze.Overlaps, r.key.start)
+		}
+	}
 	for i := range s.cases {
 		machine := &s.cases[i]
 		if machine.UserFreeze != nil || !machine.Start.Before(end) || !machine.End.After(start) {

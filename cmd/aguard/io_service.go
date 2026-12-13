@@ -307,7 +307,7 @@ var kindUnknownWhat = map[string]string{
 // errIORestart — изменились параметры замера (mode, step, detail, ring, device): цикл строится заново.
 var errIORestart = errors.New("io: параметры замера изменились")
 
-// ioService — наблюдатель io в демоне: сводки случаев фриза в памяти, их копия в файл, письма о
+// ioService — наблюдатель io в демоне: свежие сводки и индекс сохранённых, письма о
 // длинных случаях, ручной снимок буфера. Всё состояние — у горутины ioLoop; конфиг, чистка, запись
 // файлов и письма идут в своих горутинах и возвращаются через extra: быстрый цикл не ждёт ни диска,
 // ни сокетов.
@@ -325,14 +325,18 @@ type ioService struct {
 	cfg          iowatch.Config
 	// Ряд, накопление профилей и живое состояние — дольше цикла замера: каждый Recorder получает их
 	// через Attach. live читают и соединения сокета (под своим мьютексом).
-	series   *iowatch.Series
-	profiles *iowatch.Profiles
-	live     *iowatch.Live
-	ended    []iowatch.Profile // профили кончившихся cgroup в сроке profiles_keep
-	rec      *iowatch.Recorder
-	extra    chan func()
-	saveMu   sync.Mutex
-	saveSeq  atomic.Uint64
+	series         *iowatch.Series
+	profiles       *iowatch.Profiles
+	live           *iowatch.Live
+	ended          []iowatch.Profile // append-only until the hourly write succeeds
+	profileArchive ioArchive[ioProfileKey]
+	profileSince   time.Time
+	caseArchive    ioArchive[ioCaseKey]
+	caseRevision   uint64
+	rec            *iowatch.Recorder
+	extra          chan func()
+	saveMu         sync.Mutex
+	saveSeq        atomic.Uint64
 	// kwinCursor — место в журнале kwin, дочитанное после фриза, чей случай ещё не на диске; пусто — в файле последнее.
 	kwinCursor string
 	restart    context.CancelFunc
@@ -548,7 +552,7 @@ func (s *ioService) saveStop(now time.Time) {
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
 	s.saveSeq.Add(1) // ждущая замка часовая копия старше этой: не пишется
-	if err := iowatch.SaveCases(s.path, s.kept(now)); err != nil {
+	if err := iowatch.SaveHistory(s.path, s.caseHistory(now, time.Time{}).source); err != nil {
 		s.a.warn("io", "сводки случаев при остановке", "err", err)
 	} else if err := s.saveKwinCursor(s.kwinCursor); err != nil {
 		s.a.warn("io", "курсор журнала kwin при остановке", "err", err)
@@ -556,10 +560,11 @@ func (s *ioService) saveStop(now time.Time) {
 	if err := iowatch.SaveCoverage(s.coverPath, s.keptCover(now)); err != nil {
 		s.a.warn("io", "учёт покрытия при остановке", "err", err)
 	}
-	if err := iowatch.SaveProfiles(s.profilesPath, s.keptProfiles(now)); err != nil {
+	s.trimProfiles(now)
+	if err := iowatch.SaveHistory(s.profilesPath, s.profileHistory("", time.Time{}).source); err != nil {
 		s.a.warn("io", "профили cgroup при остановке", "err", err)
 	}
-	if err := iowatch.SaveSeries(s.seriesPath, s.series.Rows(time.Time{}).Seconds()); err != nil {
+	if err := iowatch.SaveRing(s.seriesPath, s.series); err != nil {
 		s.a.warn("io", "ряд машины при остановке", "err", err)
 	}
 	if err := s.saveEvictorsStop(now); err != nil {
@@ -579,21 +584,18 @@ func (s *ioService) load() {
 	}
 	s.cfg = cfg
 	now := time.Now()
-	s.cases = loadIOFile(s, s.path, "сводки случаев", iowatch.LoadCases)
-	markLoadedIORoutes(s.cases, now)
-	seconds := loadIOFile(s, s.seriesPath, "ряд машины", func(path string) ([]iowatch.MachineSecond, error) {
-		return iowatch.LoadSeries(path, now.Add(-max(cfg.SeriesKeep.D(), ioSeriesMinKeep)))
-	})
-	s.series = iowatch.NewSeries(max(cfg.SeriesKeep.D(), ioSeriesMinKeep))
-	for i := range seconds {
-		s.series.Add(seconds[i])
+	s.checkIOFile(s.path, "сводки случаев", s.loadCases(now))
+	keep := max(cfg.SeriesKeep.D(), ioSeriesMinKeep)
+	s.resizeSeries(cfg)
+	if err := iowatch.RestoreSeries(s.seriesPath, s.series, now.Add(-keep)); err != nil {
+		s.series = iowatch.NewSeries(keep)
+		s.checkIOFile(s.seriesPath, "ряд машины", err)
 	}
-	loadIOFile(s, s.dailyPath, "суточные свёртки памяти", iowatch.LoadDaily)
+	_, dailyErr := iowatch.LoadDaily(s.dailyPath)
+	s.checkIOFile(s.dailyPath, "суточные свёртки памяти", dailyErr)
 	s.seedDailyDate(now)
-	s.loadCover(seconds, now)
-	s.ended = loadIOFile(s, s.profilesPath, "профили cgroup", func(path string) ([]iowatch.Profile, error) {
-		return iowatch.LoadProfiles(path, now.Add(-cfg.ProfilesKeep.D()))
-	})
+	s.loadCover(now)
+	s.checkIOFile(s.profilesPath, "профили cgroup", s.loadProfiles(now))
 	s.loadEvictors(now)
 	s.seedRoute(cfg, now)
 	s.leadLetters.alert.Store(cfgErr == nil && cfg.Mode == iowatch.ModeAlert)
@@ -643,7 +645,7 @@ func (s *ioService) loadEvictors(now time.Time) {
 
 // loadCover — учёт покрытия прошлых запусков; файла нет — засев из посекундного ряда (до учёта замер шёл там,
 // где есть секунды ряда); файл битый — отложен, учёт с now (раньше — no_record, а не пустое покрытие).
-func (s *ioService) loadCover(seconds []iowatch.MachineSecond, now time.Time) {
+func (s *ioService) loadCover(now time.Time) {
 	rec, err := iowatch.LoadCoverage(s.coverPath)
 	switch {
 	case err != nil:
@@ -654,25 +656,21 @@ func (s *ioService) loadCover(seconds []iowatch.MachineSecond, now time.Time) {
 		}
 		rec = iowatch.CoverRecord{}
 	case rec.Start.IsZero():
-		rec = iowatch.SeedCoverage(seconds)
+		rec = s.series.SeedCoverage()
 	}
 	s.cover = iowatch.NewCoverer(rec, now)
 }
 
-// loadIOFile — копия прошлого запуска; файл не читается — он сохраняется рядом с пометкой (одна копия, прежняя
-// затирается), история
-// начинается заново (иначе следующая запись затёрла бы его).
-func loadIOFile[T any](s *ioService, path, what string, load func(string) ([]T, error)) []T {
-	items, err := load(path)
+// checkIOFile откладывает повреждённый снимок, чтобы следующая запись его не затёрла.
+func (s *ioService) checkIOFile(path, what string, err error) {
 	if err == nil {
-		return items
+		return
 	}
 	broken := path + ".broken"
 	s.a.warn("io", what+" не прочитаны, файл отложен", "err", err, "path", broken)
 	if err := os.Rename(path, broken); err != nil {
 		s.a.warn("io", "отложить файл: "+what, "err", err)
 	}
-	return nil
 }
 
 // keepCfg — сроки по текущему циклу; замер не шёл — по умолчанию.
@@ -685,7 +683,14 @@ func (s *ioService) keepCfg() iowatch.Config {
 
 // kept — сводки в сроке cases_keep.
 func (s *ioService) kept(now time.Time) []iowatch.Case {
-	s.cases = iowatch.MergeCases(s.cases, nil, now.Add(-s.keepCfg().CasesKeep.D()))
+	since := now.Add(-s.keepCfg().CasesKeep.D())
+	rows := s.caseArchive.rows
+	start, _ := slices.BinarySearchFunc(rows, since, func(r ioEntry[ioCaseKey], at time.Time) int { return r.key.start.Compare(at) })
+	if start > 0 {
+		s.caseArchive.rows = rows[start:]
+		s.caseRevision++
+	}
+	s.cases = iowatch.MergeCases(s.cases, nil, since)
 	return s.cases
 }
 
@@ -695,19 +700,10 @@ func (s *ioService) keptCover(now time.Time) iowatch.CoverRecord {
 	return s.cover.Record(now)
 }
 
-// keptProfiles — профили в сроке profiles_keep.
-func (s *ioService) keptProfiles(now time.Time) []iowatch.Profile {
-	since := now.Add(-s.keepCfg().ProfilesKeep.D())
-	if len(s.ended) > 0 && s.ended[0].End.Before(since) {
-		s.ended = iowatch.FilterProfiles(s.ended, "", since)
-	}
-	return s.ended
-}
-
 // save — часовая копия сводок, профилей и учёта покрытия в файлы своей горутиной.
 func (s *ioService) save() {
 	now := time.Now()
-	cases, profiles, cover := iowatch.CloneCases(s.kept(now)), slices.Clone(s.keptProfiles(now)), s.keptCover(now)
+	cases, profiles, cover := s.saveCaseHistory(now), s.saveProfileHistory(now), s.keptCover(now)
 	seq, cursor := s.saveSeq.Add(1), s.kwinCursor
 	go func() {
 		s.saveMu.Lock()
@@ -715,13 +711,26 @@ func (s *ioService) save() {
 		if seq != s.saveSeq.Load() {
 			return
 		}
-		if err := iowatch.SaveCases(s.path, cases); err != nil {
+		applyCases, err := cases()
+		if err != nil {
 			s.postWarn(s.ctx, time.Now(), "save", "сводки случаев", err)
 		} else if cursor != "" {
 			s.saveKwinCursorAfterCases(cursor)
 		}
 		s.postWarn(s.ctx, time.Now(), "save-coverage", "учёт покрытия", iowatch.SaveCoverage(s.coverPath, cover))
-		s.postWarn(s.ctx, time.Now(), "save-profiles", "профили cgroup", iowatch.SaveProfiles(s.profilesPath, profiles))
+		applyProfiles, err := profiles()
+		s.postWarn(s.ctx, time.Now(), "save-profiles", "профили cgroup", err)
+		s.post(s.ctx, func() {
+			if seq != s.saveSeq.Load() {
+				return
+			}
+			if applyCases != nil {
+				applyCases()
+			}
+			if applyProfiles != nil {
+				applyProfiles()
+			}
+		})
 	}()
 }
 
@@ -774,6 +783,7 @@ func (s *ioService) run(cfg iowatch.Config) (err error) {
 	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
 	s.gen++
+	s.recheckDayRoute(cfg)
 	s.cfg, s.restart, s.restarted = cfg, cancel, false
 	s.setRoute(cfg)
 	s.rec = iowatch.NewRecorder(cfg)
@@ -1080,6 +1090,7 @@ func (s *ioService) reconfigure(gen int, next iowatch.Config, err error) {
 		s.restart()
 		return
 	}
+	s.recheckDayRoute(next)
 	s.cfg = next
 	s.setRoute(next)
 	s.rec.SetConfig(next)
@@ -1125,15 +1136,14 @@ func (s *ioService) checkCgroups(ctx context.Context, now time.Time) {
 	}
 }
 
-// endProfiles — профили кончившихся cgroup в память; свод по видам для now обновляется.
+// endProfiles — до успешной записи на диск завершённые профили только дописываются в хвост.
 func (s *ioService) endProfiles(gone map[string]string, now time.Time) {
 	ended := s.profiles.End(gone, s.keepCfg().Detail.D())
 	if len(ended) == 0 {
 		return
 	}
 	s.ended = append(s.ended, ended...)
-	iowatch.SortProfiles(s.ended)
-	s.keptProfiles(now)
+	s.trimProfiles(now)
 }
 
 // closed — случай в сводки; от case_min — строка журнала, от alert_min — в маршрут (письмо или тикет).

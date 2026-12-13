@@ -61,31 +61,22 @@ func (s *ioService) answer(line []byte) any {
 		}
 		return iowatch.Answer{V: iowatch.ProtoVersion, SeriesSource: rows}
 	case iowatch.QueryCases:
-		type casesCover struct {
-			cases []iowatch.Case
-			cover iowatch.CoverRecord
-		}
-		got, err := ioAsk(s, func() casesCover {
+		ans, err := ioAsk(s, func() iowatch.Answer {
 			now := time.Now()
-			kept := s.kept(now)
-			filtered := make([]iowatch.Case, 0, len(kept))
-			for i := range kept {
-				if !kept[i].End.Before(since) {
-					filtered = append(filtered, kept[i])
-				}
-			}
-			return casesCover{iowatch.CloneCases(filtered), s.keptCover(now)} // ответ отделён от изменяемого состояния цикла
+			cases := s.caseHistory(now, since)
+			cover := s.keptCover(now)
+			return iowatch.Answer{V: iowatch.ProtoVersion, CasesSource: cases.source, Coverage: &cover}
 		})
 		if err != nil {
 			return fail(err)
 		}
-		return iowatch.Answer{V: iowatch.ProtoVersion, Cases: got.cases, Coverage: &got.cover}
-	default: // QueryProfiles: CheckRequest других не пропускает
-		profiles, err := ioAsk(s, func() []iowatch.Profile { return iowatch.FilterProfiles(s.ended, req.Kind, since) })
+		return ans
+	default:
+		profiles, err := ioAsk(s, func() iowatch.HistorySource { return s.profileHistory(req.Kind, since).source })
 		if err != nil {
 			return fail(err)
 		}
-		return iowatch.Answer{V: iowatch.ProtoVersion, Profiles: profiles}
+		return iowatch.Answer{V: iowatch.ProtoVersion, ProfilesSource: profiles}
 	}
 }
 
