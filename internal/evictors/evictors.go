@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -53,7 +54,13 @@ type Interval struct {
 	At      time.Time
 	Changes []Change
 	Swaps   []swapGrowth
-	present map[string]bool // path set on startup or disappearance, nil otherwise
+	present map[string]bool // directory names, independent of counter availability
+}
+
+// IncludeDirectory retains a directory seen by the walk even when its counters
+// could not be read. Called before the interval is handed to the aggregator.
+func (in *Interval) IncludeDirectory(path string) {
+	in.present[path] = true
 }
 
 type swapGrowth struct {
@@ -82,10 +89,13 @@ func NewTracker(swapMin, anonMin int64) Tracker {
 func (t *Tracker) Sample(at time.Time, groups []Group) *Interval {
 	previous := t.previous
 	t.previous = make(map[string]Group, len(groups))
-	out := &Interval{At: at}
+	// Only Aggregate.Add knows which passes succeeded. Even a quiet pass
+	// carries the current paths, so a discarded interval cannot lose a removal.
+	out := &Interval{At: at, present: make(map[string]bool, len(groups))}
 	var total int64
 	for _, g := range groups {
 		t.previous[g.Path] = g
+		out.present[g.Path] = true
 		old, ok := previous[g.Path]
 		if !ok || old.SwapMissing || g.SwapMissing || g.Swap <= old.Swap {
 			continue
@@ -94,27 +104,11 @@ func (t *Tracker) Sample(at time.Time, groups []Group) *Interval {
 		total += delta
 		out.Swaps = append(out.Swaps, swapGrowth{g.Path, delta})
 	}
-	// Reconcile persisted paths on startup, then only when a leaf disappears.
-	// A missing counter (SwapMissing) still counts as a present leaf.
-	reconcile := previous == nil
-	for path := range previous {
-		if _, ok := t.previous[path]; !ok {
-			reconcile = true
-			break
-		}
-	}
-	if reconcile {
-		// Keep raw counters in the tracker, out of the detail ring.
-		out.present = make(map[string]bool, len(groups))
-		for _, g := range groups {
-			out.present[g.Path] = true
-		}
-	}
 	if total >= t.swapMin {
 		t.collectChanges(out, groups, previous, total)
 	}
-	if len(out.Changes) == 0 && out.present == nil {
-		return nil
+	if len(out.Changes) == 0 {
+		out.Swaps = nil
 	}
 	return out
 }
@@ -173,15 +167,20 @@ type Hour struct {
 	// even when many candidates grew together. Each pair is [path index, bytes].
 	SwapPaths []string     `json:"swap_paths,omitempty"`
 	Swaps     [][][2]int64 `json:"swaps,omitempty"`
+	// Last observed disappearance for paths with links, in Unix nanoseconds.
+	SwapGaps map[string]int64 `json:"swap_gaps,omitempty"`
 }
 
-func (h *Hour) addSwaps(growth []swapGrowth) int {
+func (h *Hour) addSwaps(growth []swapGrowth, gaps map[string]int64) int {
 	deltas := make([][2]int64, len(growth))
 	for i, g := range growth {
 		index := slices.Index(h.SwapPaths, g.path)
 		if index < 0 {
 			index = len(h.SwapPaths)
 			h.SwapPaths = append(h.SwapPaths, g.path)
+			if gap, ok := gaps[g.path]; ok {
+				h.recordGap(g.path, gap)
+			}
 		}
 		deltas[i] = [2]int64{int64(index), g.bytes}
 	}
@@ -193,6 +192,8 @@ func (h *Hour) addSwaps(growth []swapGrowth) int {
 type Aggregate struct {
 	Hours    []Hour `json:"hours"`
 	known    map[candidateKey]struct{}
+	present  map[string]bool // last successful pass
+	gaps     map[string]int64
 	revision uint64
 	saved    atomic.Uint64
 }
@@ -227,7 +228,7 @@ func (a *Aggregate) Add(in *Interval) {
 		return
 	}
 	if in.present != nil {
-		a.forgetAbsent(in.present)
+		a.reconcile(in.At, in.present)
 	}
 	if len(in.Changes) == 0 {
 		return
@@ -272,7 +273,7 @@ func (a *Aggregate) Add(in *Interval) {
 		}
 		if change.Candidate {
 			if sample == 0 && len(in.Swaps) > 0 {
-				sample = h.addSwaps(in.Swaps)
+				sample = h.addSwaps(in.Swaps, a.gaps)
 			}
 			x.Swap += change.OtherSwap
 			matched := min(change.Anon, change.OtherSwap)
@@ -295,13 +296,38 @@ func (a *Aggregate) Add(in *Interval) {
 	}
 }
 
-// All samples in an hour share path indices. Clear the name in place so that
-// other indices and candidate totals stay intact. A returning path gets a new index.
-func (a *Aggregate) forgetAbsent(present map[string]bool) {
-	for _, h := range a.Hours {
+func (h *Hour) recordGap(path string, at int64) {
+	if h.SwapGaps == nil {
+		h.SwapGaps = make(map[string]int64)
+	}
+	h.SwapGaps[path] = at
+}
+
+// Reconcile on the first successful pass after loading and whenever a path
+// disappears. The old group may have had swap-in but no earlier match.
+func (a *Aggregate) reconcile(at time.Time, present map[string]bool) {
+	if a.gaps == nil {
+		a.gaps = make(map[string]int64)
+	}
+	check := a.present == nil
+	for path := range a.present {
+		if !present[path] {
+			a.gaps[path] = at.UnixNano()
+			check = true
+		}
+	}
+	a.present = present
+	if !check {
+		return
+	}
+	// Clearing a name leaves the other path indices and candidate totals intact.
+	for j := range a.Hours {
+		h := &a.Hours[j]
 		for i, path := range h.SwapPaths {
 			if path != "" && !present[path] {
 				h.SwapPaths[i] = ""
+				a.gaps[path] = at.UnixNano()
+				h.recordGap(path, at.UnixNano())
 				a.revision++
 			}
 		}
@@ -338,13 +364,14 @@ func (a *Aggregate) Snapshot() (*Aggregate, uint64) {
 	}
 	copy := NewAggregate()
 	copy.revision = a.revision
+	copy.gaps = maps.Clone(a.gaps)
 	for key := range a.known {
 		copy.known[key] = struct{}{}
 	}
 	copy.Hours = make([]Hour, len(a.Hours))
 	for i, hour := range a.Hours {
 		copy.Hours[i] = Hour{At: hour.At, Rows: slices.Clone(hour.Rows),
-			SwapPaths: slices.Clone(hour.SwapPaths), Swaps: slices.Clone(hour.Swaps)}
+			SwapPaths: slices.Clone(hour.SwapPaths), Swaps: slices.Clone(hour.Swaps), SwapGaps: maps.Clone(hour.SwapGaps)}
 		for j, deltas := range hour.Swaps {
 			copy.Hours[i].Swaps[j] = slices.Clone(deltas)
 		}
@@ -370,12 +397,13 @@ func (a *Aggregate) Prune(now time.Time) {
 	}
 	// Keep one spare hour for snapshot collection after the end of the 24 h window.
 	since := now.Add(-25 * time.Hour).Truncate(time.Hour)
+	maps.DeleteFunc(a.gaps, func(_ string, at int64) bool { return at < since.UnixNano() })
 	for j := range a.Hours {
 		h := &a.Hours[j]
 		if !h.At.Before(since) {
 			break
 		}
-		h.SwapPaths, h.Swaps = nil, nil
+		h.SwapPaths, h.Swaps, h.SwapGaps = nil, nil, nil
 		for i := range h.Rows {
 			if h.Rows[i].Matches != nil {
 				h.Rows[i].Matches = nil
@@ -457,6 +485,12 @@ func Load(path string, now time.Time) (*Aggregate, error) {
 		return nil, fmt.Errorf("разобрать сводку вытеснений: %w", err)
 	}
 	slices.SortFunc(a.Hours, func(x, y Hour) int { return x.At.Compare(y.At) })
+	a.gaps = make(map[string]int64)
+	for _, h := range a.Hours {
+		for path, at := range h.SwapGaps {
+			a.gaps[path] = max(a.gaps[path], at)
+		}
+	}
 	a.Prune(now)
 	for i := range a.Hours {
 		slices.SortFunc(a.Hours[i].Rows, rowKey)
@@ -486,6 +520,18 @@ type TimedRow struct {
 // contributions from overlapping hours with no individual timestamps.
 func (a *Aggregate) TimedRows(since, until time.Time, top int) ([]TimedRow, bool) {
 	return a.timedRows(since, until, top, nil)
+}
+
+// ContinuousSwapIn excludes paths that disappeared in the recorder's (from, to]
+// window. Keep the raw swap-in evidence intact for reporting and later snapshots.
+func (a *Aggregate) ContinuousSwapIn(from, to time.Time, swapIn map[string]int64) map[string]int64 {
+	paths := maps.Clone(swapIn)
+	for path := range paths {
+		if gap, ok := a.gaps[path]; ok && gap > from.UnixNano() && gap <= to.UnixNano() {
+			delete(paths, path)
+		}
+	}
+	return paths
 }
 
 // FreezeRows keeps all candidates until the caller has selected the ones

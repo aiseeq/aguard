@@ -1,0 +1,103 @@
+package iowatch
+
+import (
+	"fmt"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/aiseeq/aguard/internal/evictors"
+)
+
+func TestPriceRetry(t *testing.T) {
+	root := t.TempDir()
+	roots := Roots{Proc: root + "/proc", Cgroup: root + "/cg", Block: root + "/block"}
+	writeFile(t, roots.Proc+"/meminfo", "MemAvailable: 100000 kB\nDirty: 0 kB\nWriteback: 0 kB\nSwapTotal: 100000 kB\nSwapFree: 90000 kB\n")
+	writeFile(t, roots.Block+"/nvme0n1/dev", "259:0\n")
+	if e := os.MkdirAll(roots.Block+"/nvme0n1/holders", 0700); e != nil {
+		t.Fatal(e)
+	}
+	a := evictors.NewAggregate()
+	at := time.Unix(1800000000, 0)
+	prefix := fmt.Sprintf("/user.slice/user-%d.slice/", os.Getuid())
+	write := func(p string, an, sw int) {
+		d := roots.Cgroup + prefix + p + "/"
+		for k, v := range map[string]string{
+			"cgroup.procs": "42\n", "io.pressure": "some total=0\nfull total=0\n",
+			"memory.pressure":     "some total=0\nfull total=0\n",
+			"memory.stat":         fmt.Sprintf("anon %d\n", an<<20),
+			"memory.swap.current": fmt.Sprintln(sw << 20),
+		} {
+			writeFile(t, d+k, v)
+		}
+	}
+	r, e := NewDetailReader(roots, "nvme0n1")
+	if e != nil {
+		t.Fatal(e)
+	}
+	pass := func(i int, fail bool) {
+		step, skip, err := r.Read(at.Add(time.Duration(i) * time.Second))
+		if (err != nil) != fail || skip != nil {
+			t.Fatalf("pass %d: %v, %v", i, err, skip)
+		}
+		if err == nil {
+			a.Add(step.TakeEvictorInterval())
+		}
+	}
+	write("a", 1, 0)
+	write("v", 1, 0)
+	pass(0, false)
+	write("a", 9, 0)
+	write("v", 1, 8)
+	pass(1, false)
+	r.Close()
+	f := root + "/evictors.json"
+	if e := evictors.Save(f, a); e != nil {
+		t.Fatal(e)
+	}
+	a, e = evictors.Load(f, at)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = os.RemoveAll(roots.Cgroup + prefix + "v"); e != nil {
+		t.Fatal(e)
+	}
+	r, e = NewDetailReader(roots, "nvme0n1")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer r.Close()
+	// A regular file can be opened and rewound but fails the PID directory read.
+	r.processes.dir, e = os.Open(roots.Proc + "/meminfo")
+	if e != nil {
+		t.Fatal(e)
+	}
+	pass(2, true)
+	seeded, _ := a.TimedRows(at, at.Add(time.Minute), -1)
+	if len(seeded) != 1 || len(seeded[0].Victims) != 1 || seeded[0].Victims[0].Matched != 8<<20 {
+		t.Fatalf("lost link before first success: %+v", seeded)
+	}
+	r.processes.dir.Close()
+	r.processes.dir = nil
+	pass(3, false)
+	rows, _ := a.TimedRows(at, at.Add(time.Minute), -1)
+	if len(rows) != 1 || rows[0].Matched != 8<<20 || len(rows[0].Victims) != 0 {
+		t.Fatalf("first successful pass did not clear old victim: %+v", rows)
+	}
+	pass(4, false)
+	write("v", 1, 12)
+	pass(15, false)
+	writeFile(t, roots.Cgroup+prefix+"v/memory.stat", "anon 1048576\npswpin 300\n")
+	st, _, e := r.Read(at.Add(16 * time.Second))
+	if e != nil {
+		t.Fatal(e)
+	}
+	a.Add(st.TakeEvictorInterval())
+	rec := NewRecorder(Default())
+	rec.Detail(st)
+	ev := rec.FreezeEvidence(at, at.Add(time.Minute))
+	rows, _ = a.FreezeRows(at, at.Add(time.Minute), ev.SwapInPaths)
+	if ev.SwapInPaths[prefix+"v"] != 300 || len(rows) != 1 || len(rows[0].Victims) != 0 {
+		t.Fatalf("returned: swap-in=%v, rows=%+v", ev.SwapInPaths, rows)
+	}
+}

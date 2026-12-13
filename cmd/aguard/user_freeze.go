@@ -942,7 +942,7 @@ func (s *ioService) captureUserFreezeEvidence(c *iowatch.Case) {
 	}
 	var swapIn map[string]int64
 	if uf.Evidence != nil {
-		swapIn = uf.Evidence.SwapInPaths
+		swapIn = s.evictors.ContinuousSwapIn(uf.Evidence.From, uf.Evidence.To, uf.Evidence.SwapInPaths)
 	}
 	rows, missing := s.evictors.FreezeRows(c.End.Add(-24*time.Hour), c.End, swapIn)
 	if len(rows) == 0 && !missing {

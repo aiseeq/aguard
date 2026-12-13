@@ -82,14 +82,14 @@ func TestCollectorMissingAndOwnSwap(t *testing.T) {
 	g[0].SwapMissing = true
 	g[0].Swap = 10 << 20
 	g[1].Anon = 10 << 20
-	if got := tr.Sample(at.Add(time.Second), g); got != nil {
+	if got := tr.Sample(at.Add(time.Second), g); got == nil || len(got.Changes) != 0 || len(got.Swaps) != 0 {
 		t.Fatalf("invalid sample: %+v", got)
 	}
 	g[0].SwapMissing = false
 	g[0].Swap = 20 << 20
 	g[1].Anon += 10 << 20
 	g[1].Swap = 5 << 20
-	if got := tr.Sample(at.Add(2*time.Second), g); got != nil {
+	if got := tr.Sample(at.Add(2*time.Second), g); got == nil || len(got.Changes) != 0 || len(got.Swaps) != 0 {
 		t.Fatalf("missing baseline or own swap: %+v", got)
 	}
 	g[0].Swap += 1 << 20
@@ -133,7 +133,7 @@ func TestCollectorForgetsDisappearedGroup(t *testing.T) {
 	tr.Sample(at, g)
 	tr.Sample(at.Add(time.Second), g[:1])
 	g[0].Anon, g[1].Swap = 8<<20, 10<<20
-	if got := tr.Sample(at.Add(2*time.Second), g); got != nil {
+	if got := tr.Sample(at.Add(2*time.Second), g); got == nil || len(got.Changes) != 0 || len(got.Swaps) != 0 {
 		t.Fatalf("first counter after absence is a baseline: %+v", got)
 	}
 	g[0].Anon, g[1].Swap = 10<<20, 13<<20
@@ -195,6 +195,9 @@ func TestCollectorForgetsVictimsAcrossHours(t *testing.T) {
 	if len(rows) != 1 || rows[0].Matched != 20<<20 || !slices.Equal(rows[0].Victims, []Victim{{"/kept", 4 << 20, at}}) {
 		t.Fatalf("old links after reload: %+v", rows)
 	}
+	if kept := a.ContinuousSwapIn(at, at.Add(time.Second), map[string]int64{"/gone": 300, "/kept": 400}); len(kept) != 1 || kept["/kept"] != 400 {
+		t.Fatalf("gap not persisted before path returned: %v", kept)
+	}
 	g[1].SwapMissing = false
 	a.Add(tr.Sample(at.Add(2*time.Second), g))
 	end := at.Add(3 * time.Second)
@@ -236,5 +239,85 @@ func TestCollectorReconcilesPersistedVictimsOnSeed(t *testing.T) {
 	a.Add(tr.Sample(end.Add(time.Second), g[1:3]))
 	if a.Dirty() {
 		t.Fatal("disappearing non-victim dirtied aggregate")
+	}
+}
+
+// The wall clock can move backwards between two contributions in one hour.
+func TestVerifyTime(t *testing.T) {
+	b := time.Unix(1800000000, 0).Truncate(time.Hour)
+	a := NewAggregate()
+	tr := NewTracker(0, 0)
+	g := []Group{{Path: "/C"}, {Path: "/A"}, {Path: "/B"}}
+	a.Add(tr.Sample(b, g))
+	g[0].Anon, g[1].Swap = 5<<20, 5<<20
+	a.Add(tr.Sample(b.Add(20*time.Second), g))
+	g[0].Anon += 5 << 20
+	g[2].Swap = 5 << 20
+	a.Add(tr.Sample(b.Add(10*time.Second), g))
+	rows, _ := a.FreezeRows(b, b.Add(time.Minute), map[string]int64{"/B": 512})
+	if len(rows) != 1 || !rows[0].At.Equal(b.Add(20*time.Second)) || len(rows[0].Victims) != 1 ||
+		!rows[0].Victims[0].At.Equal(b.Add(10*time.Second)) {
+		t.Fatalf("B inherited the time of A: %+v", rows)
+	}
+}
+
+func TestCollectorGapWindow(t *testing.T) {
+	at := time.Unix(1800000000, 0)
+	tr := NewTracker(0, 0)
+	a := NewAggregate()
+	g := []Group{{Path: "/agent"}, {Path: "/stable"}, {Path: "/browser"}}
+	// The first browser did not contribute any swap growth. It could still
+	// have supplied all the swap-in pages in the recorder's window.
+	a.Add(tr.Sample(at.Add(-time.Second), g))
+	a.Add(tr.Sample(at, g[:2]))
+	a.Add(tr.Sample(at.Add(time.Second), g))
+	g[0].Anon, g[1].Swap, g[2].Swap = 9<<20, 3<<20, 6<<20
+	end := at.Add(2 * time.Second)
+	a.Add(tr.Sample(end, g))
+	snap, _ := a.Snapshot()
+	path := filepath.Join(t.TempDir(), "evictors.json")
+	if err := Save(path, snap); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path, end)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := map[string]int64{"/browser": 512, "/stable": 100}
+	for _, agg := range []*Aggregate{a, snap, loaded} {
+		for _, tc := range []struct {
+			from, to time.Time
+			want     int64
+		}{
+			{at.Add(-time.Second), at, 0},
+			{at.Add(-time.Second), end, 0},
+			{at, end, 512},
+			{at.Add(-time.Second), at.Add(-time.Nanosecond), 512},
+		} {
+			got := agg.ContinuousSwapIn(tc.from, tc.to, raw)
+			if got["/browser"] != tc.want || got["/stable"] != 100 || raw["/browser"] != 512 {
+				t.Fatalf("window (%v, %v]: filtered=%v raw=%v", tc.from, tc.to, got, raw)
+			}
+		}
+	}
+	a.Prune(end.Add(28 * time.Hour))
+	if len(a.gaps) != 0 || len(a.Hours[0].SwapGaps) != 0 || len(snap.Hours[0].SwapGaps) != 1 {
+		t.Fatal("gap retention or snapshot isolation")
+	}
+}
+
+func TestCollectorDiscardedAbsence(t *testing.T) {
+	tr := NewTracker(0, 0)
+	a := NewAggregate()
+	at := time.Unix(1800000000, 0)
+	g := []Group{{Path: "/worker"}, {Path: "/browser"}}
+	a.Add(tr.Sample(at, g))
+	g[0].Anon, g[1].Swap = 8<<20, 8<<20
+	a.Add(tr.Sample(at.Add(time.Second), g))
+	tr.Sample(at.Add(2*time.Second), g[:1]) // failed detail, no Add
+	a.Add(tr.Sample(at.Add(3*time.Second), g))
+	rows, _ := a.TimedRows(at, at.Add(time.Minute), -1)
+	if len(rows) != 1 || len(rows[0].Victims) != 1 || len(a.gaps) != 0 {
+		t.Fatalf("a discarded pass erased a link: %+v", rows)
 	}
 }

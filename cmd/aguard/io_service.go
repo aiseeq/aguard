@@ -282,7 +282,7 @@ func readIODetail(r *iowatch.DetailReader, now time.Time) (res ioDetailResult) {
 			res.err = fmt.Errorf("паника детального прохода: %v\n%s", v, debug.Stack())
 		}
 	}()
-	res.step, res.skipped, res.err = r.Read(now)
+	res.step, res.skipped, res.err = r.ReadWithEvictors(now)
 	return res
 }
 

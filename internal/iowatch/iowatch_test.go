@@ -247,7 +247,7 @@ func TestDetailReaderEvictorsFlowThroughAggregateStorage(t *testing.T) {
 	if err != nil || skipped != nil {
 		t.Fatalf("интервал без прироста swap: %v %v", skipped, err)
 	}
-	if got := quiet.TakeEvictorInterval(); got != nil {
+	if got := quiet.TakeEvictorInterval(); got == nil || len(got.Changes) != 0 || len(got.Swaps) != 0 {
 		t.Fatalf("интервал без прироста swap засчитан: %+v", got)
 	}
 	writeFile(t, filepath.Join(graftBase, "agents.slice", "agents-graft.slice", "memory.current"), "invalid\n")

@@ -58,7 +58,7 @@ func TestTrackerNewCgroupStartsAtZeroAndNoSwapAdvancesBaseline(t *testing.T) {
 	at := time.Date(2026, 11, 15, 1, 0, 0, 0, time.UTC)
 	tr := NewTracker(1<<20, 1<<20)
 	tr.Sample(at, []Group{{Path: "/agents.slice/agent-1.scope", Session: true}, {Path: "/app.slice/chrome.service", Anon: 3 << 20}})
-	if got := tr.Sample(at.Add(time.Second), []Group{{Path: "/agents.slice/agent-1.scope", Session: true}, {Path: "/app.slice/chrome.service", Anon: 5 << 20}}); got != nil {
+	if got := tr.Sample(at.Add(time.Second), []Group{{Path: "/agents.slice/agent-1.scope", Session: true}, {Path: "/app.slice/chrome.service", Anon: 5 << 20}}); got == nil || len(got.Changes) != 0 || len(got.Swaps) != 0 {
 		t.Fatalf("без прироста swap кандидат создан: %+v", got)
 	}
 	got := tr.Sample(at.Add(2*time.Second), []Group{{Path: "/agents.slice/agent-1.scope", Session: true, Swap: 2 << 20}, {Path: "/app.slice/chrome.service", Anon: 5 << 20}, {Path: "/app.slice/new.service", Anon: 1 << 20}})
