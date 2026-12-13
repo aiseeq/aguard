@@ -293,27 +293,30 @@ func TestIOHistoryDayRouteReload(t *testing.T) {
 	next.DayStartHour, next.DayEndHour = 0, 24
 	s.recheckDayRoute(next)
 	s.cfg = next
-	select {
-	case f := <-s.extra:
-		f()
-	case <-time.After(3 * time.Second):
-		t.Fatal("missing route update")
+	reviewUpdate(t, s)
+	s.routeReadyMachineCases(now)
+	if len(s.cases) != 0 || len(s.caseArchive.rows) != 3 || s.dayRead != nil {
+		t.Fatal("full history retained after reload")
 	}
-	if len(s.cases) != 2 || len(s.caseArchive.rows) != 1 || !s.caseArchive.rows[0].key.start.Equal(sent.Start) {
-		t.Fatal("restored wrong cases")
-	}
-	if wait, covered := s.machineCaseFreezeRoute(&machine); wait || !covered {
-		t.Fatal("forgot routed freeze")
+	got := historyAnswer(t, iowatch.Answer{CasesSource: s.caseHistory(now, time.Time{}).source}).Cases
+	if len(got) != 3 || !got[0].AlertRouted || got[1].UserFreeze == nil || !got[2].AlertRouted {
+		t.Fatalf("routing flags: %+v", got)
 	}
 	// Loading the same on-disk state seeds old cases. They must never
 	// become new delivery candidates even if the threshold changes.
 	restarted := testIOService(t, a)
-	restarted.cfg = s.cfg
+	restarted.cfg = iowatch.Default()
 	if err := restarted.loadCases(now); err != nil {
 		t.Fatal(err)
 	}
-	got, err := dayRouteHistory(restarted.caseArchive, next)
-	if err != nil || len(got) != 0 {
-		t.Fatalf("restart would re-route: %v %v", got, err)
+	restarted.recheckDayRoute(next)
+	restarted.cfg = next
+	reviewUpdate(t, restarted)
+	if len(restarted.dayRead.cases) != 3 || !restarted.dayRead.cases[0].AlertRouted || !restarted.dayRead.cases[2].AlertRouted {
+		t.Fatal("reopened a machine case already seeded at restart")
+	}
+	restarted.routeReadyMachineCases(now)
+	if len(restarted.cases) != 0 || len(restarted.caseArchive.rows) != 3 || restarted.dayRead != nil {
+		t.Fatal("full history retained after restart")
 	}
 }

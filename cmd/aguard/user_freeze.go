@@ -966,6 +966,10 @@ func (s *ioService) acceptUserFreeze(source iowatch.UserFreezeSource, inputs *in
 	return s.acceptUserFreezeAt(source, inputs, time.Now())
 }
 
+func freezeMatches(start, end, at time.Time) bool {
+	return at.Sub(end) <= userFreezeMerge && !at.Before(start.Add(-userFreezeMerge))
+}
+
 // acceptUserFreezeAt добавляет признак фриза в случай; нет — признак отброшен или уже принят (журнал перечитан).
 func (s *ioService) acceptUserFreezeAt(source iowatch.UserFreezeSource, inputs *inputObserver, observedAt time.Time) bool {
 	if s.knownKwinHang(source) {
@@ -979,7 +983,7 @@ func (s *ioService) acceptUserFreezeAt(source iowatch.UserFreezeSource, inputs *
 	}
 	for i := range s.cases {
 		c := &s.cases[i]
-		if c.UserFreeze == nil || source.At.Sub(c.End) > userFreezeMerge || source.At.Before(c.Start.Add(-userFreezeMerge)) {
+		if c.UserFreeze == nil || !freezeMatches(c.Start, c.End, source.At) {
 			continue
 		}
 		s.caseRevision++

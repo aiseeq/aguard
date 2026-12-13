@@ -333,6 +333,7 @@ type ioService struct {
 	profileSince   time.Time
 	caseArchive    ioArchive[ioCaseKey]
 	caseRevision   uint64
+	dayRead        *ioCaseRead
 	rec            *iowatch.Recorder
 	extra          chan func()
 	saveMu         sync.Mutex
@@ -685,7 +686,7 @@ func (s *ioService) keepCfg() iowatch.Config {
 func (s *ioService) kept(now time.Time) []iowatch.Case {
 	since := now.Add(-s.keepCfg().CasesKeep.D())
 	rows := s.caseArchive.rows
-	start, _ := slices.BinarySearchFunc(rows, since, func(r ioEntry[ioCaseKey], at time.Time) int { return r.key.start.Compare(at) })
+	start, _ := slices.BinarySearchFunc(rows, since, compareCaseStart)
 	if start > 0 {
 		s.caseArchive.rows = rows[start:]
 		s.caseRevision++
@@ -768,6 +769,10 @@ func (s *ioService) wait(d time.Duration) {
 func (s *ioService) run(cfg iowatch.Config) (err error) {
 	defer func() {
 		s.cover.Break()
+		if s.dayRead != nil {
+			// Keep the pending recheck across mode=off, release any decoded rows.
+			s.dayRead = &ioCaseRead{}
+		}
 		if v := recover(); v != nil {
 			err = fmt.Errorf("паника в цикле io: %v\n%s", v, debug.Stack())
 		}
@@ -808,7 +813,9 @@ func (s *ioService) step(st iowatch.Step) {
 	for i := range closed {
 		s.closed(closed[i])
 	}
-	s.routeReadyUserFreezes(st.At)
+	if s.dayRead == nil {
+		s.routeReadyUserFreezes(st.At)
+	}
 	s.routeReadyMachineCases(st.At)
 	s.collectDailySave(st.At)
 	s.collectDailyRows()
@@ -820,7 +827,7 @@ func (s *ioService) step(st iowatch.Step) {
 		s.dailyDate = day
 	}
 	s.collectDailyRows()
-	if !st.At.Before(s.tickAt) {
+	if s.dayRead == nil && !st.At.Before(s.tickAt) {
 		s.tickAt = st.At.Add(time.Second)
 		s.act(s.route.Tick(st.At))
 	}
@@ -1206,6 +1213,10 @@ func (s *ioService) finishClosedCase(value iowatch.Case) {
 
 // routeReadyMachineCases waits for the same overlap window as user freezes, then assigns a shared event once.
 func (s *ioService) routeReadyMachineCases(now time.Time) {
+	if s.dayRead != nil {
+		s.replayDayRoute(now)
+		return
+	}
 	for i := range s.cases {
 		c := &s.cases[i]
 		if c.UserFreeze != nil || c.AlertRouted || !s.dayAlertable(c, s.cfg) || now.Before(c.End.Add(userFreezeOverlapWindow)) {

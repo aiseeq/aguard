@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"slices"
 	"time"
@@ -20,6 +19,15 @@ type ioArchive[K any] struct {
 	rows []ioEntry[K]
 }
 
+func (a ioArchive[K]) read(row iowatch.FileRow, buf []byte) ([]byte, error) {
+	if int64(cap(buf)) < row.Size {
+		buf = make([]byte, row.Size)
+	}
+	buf = buf[:row.Size]
+	_, err := a.file.ReadAt(buf, row.Offset)
+	return buf, err
+}
+
 type ioEntry[K any] struct {
 	key K
 	row iowatch.FileRow
@@ -31,11 +39,11 @@ type ioProfileKey struct {
 }
 
 type ioCaseKey struct {
-	start, end time.Time
-	duration   time.Duration // zero for cases excluded from weekly counts
-	user       bool
-	pending    bool // a machine case from this run may qualify after a change to the daytime threshold
-	markRouted bool // old machine case from a file predating the last restart
+	start, end   time.Time
+	duration     time.Duration // zero for cases excluded from weekly counts
+	user         bool
+	markRouted   bool // routing decision newer than the pinned file
+	ownerOffline bool
 }
 
 func profileKey(p *iowatch.Profile) ioProfileKey { return ioProfileKey{p.End, p.Kind} }
@@ -44,7 +52,6 @@ func caseKey(c *iowatch.Case) ioCaseKey {
 	k := ioCaseKey{start: c.Start, end: c.End, user: c.UserFreeze != nil}
 	if !k.user && !c.Quiet && !c.Capped && !c.Waiting {
 		k.duration = c.Dur()
-		k.pending = !c.AlertRouted
 	}
 	return k
 }
@@ -59,6 +66,10 @@ func archiveCase(c *iowatch.Case, cutoff time.Time) bool {
 	return c.Start.Before(cutoff) && c.End.Before(cutoff) && (c.UserFreeze == nil || c.UserFreeze.Routed && c.UserFreeze.SnapshotComplete)
 }
 
+func compareCaseStart(r ioEntry[ioCaseKey], at time.Time) int {
+	return r.key.start.Compare(at)
+}
+
 func (s *ioService) loadCases(now time.Time) error {
 	cutoff := ioCaseCutoff(s.cfg, now)
 	var disk ioArchive[ioCaseKey]
@@ -67,7 +78,7 @@ func (s *ioService) loadCases(now time.Time) error {
 		if archiveCase(c, cutoff) {
 			k := caseKey(c)
 			k.markRouted = !k.user && !c.AlertRouted
-			k.pending = false // the restart already seeded this machine case
+			k.ownerOffline = c.OwnerOffline
 			disk.rows = append(disk.rows, ioEntry[ioCaseKey]{k, row})
 		} else {
 			tail = append(tail, *c)
@@ -78,6 +89,31 @@ func (s *ioService) loadCases(now time.Time) error {
 	}
 	disk.file = file
 	slices.SortStableFunc(disk.rows, func(a, b ioEntry[ioCaseKey]) int { return a.key.start.Compare(b.key.start) })
+	// End determines retention, but MergeCases picks the first version by
+	// Start in file order. Keep a split group together until the next save.
+	var split map[time.Time]bool
+	for i := range tail {
+		at := tail[i].Start
+		if _, ok := slices.BinarySearchFunc(disk.rows, at, compareCaseStart); ok {
+			if split == nil {
+				split = make(map[time.Time]bool)
+			}
+			split[at.UTC()] = true
+		}
+	}
+	if len(split) != 0 {
+		all, err := iowatch.LoadCases(s.path)
+		if err != nil {
+			return err
+		}
+		disk.rows = slices.DeleteFunc(disk.rows, func(e ioEntry[ioCaseKey]) bool { return split[e.key.start.UTC()] })
+		tail = tail[:0]
+		for _, c := range iowatch.MergeCases(all, nil, time.Time{}) {
+			if split[c.Start.UTC()] || !archiveCase(&c, cutoff) {
+				tail = append(tail, c)
+			}
+		}
+	}
 	disk.rows = slices.CompactFunc(disk.rows, func(a, b ioEntry[ioCaseKey]) bool { return a.key.start.Equal(b.key.start) && a.key.user == b.key.user })
 	markLoadedIORoutes(tail, now)
 	s.caseArchive, s.cases = disk, tail
@@ -144,11 +180,8 @@ func (h ioHistory[T, K]) walk(emit func(K, []byte, bool) error) error {
 			if !h.include(k) {
 				continue
 			}
-			if int64(cap(buf)) < e.row.Size {
-				buf = make([]byte, e.row.Size)
-			}
-			raw = buf[:e.row.Size]
-			_, err = h.disk.file.ReadAt(raw, e.row.Offset)
+			buf, err = h.disk.read(e.row, buf)
+			raw = buf
 			if err == nil && h.normalize != nil {
 				raw, err = h.normalize(k, raw)
 			}
@@ -186,15 +219,27 @@ func (h ioHistory[T, K]) save(path string, keep func(K) bool) (ioArchive[K], err
 	return disk, err
 }
 
+func decodeArchiveCase(k ioCaseKey, raw []byte, c *iowatch.Case) error {
+	if err := json.Unmarshal(raw, c); err != nil {
+		return err
+	}
+	if (c.UserFreeze != nil) != k.user || !c.Start.Equal(k.start) {
+		return fmt.Errorf("в архиве ожидался случай %v", k.start)
+	}
+	if k.markRouted {
+		c.AlertRouted, c.OwnerOffline = true, k.ownerOffline
+	}
+	return nil
+}
+
 func routedCaseJSON(k ioCaseKey, raw []byte) ([]byte, error) {
 	if !k.markRouted {
 		return raw, nil
 	}
 	var c iowatch.Case
-	if err := json.Unmarshal(raw, &c); err != nil {
+	if err := decodeArchiveCase(k, raw, &c); err != nil {
 		return nil, err
 	}
-	c.AlertRouted = true
 	return json.Marshal(&c)
 }
 
@@ -277,60 +322,110 @@ func (s *ioService) trimProfiles(now time.Time) {
 	}
 }
 
-// A delayed KWin event can amend an already archived user freeze. The
-// sampler selects the record but leaves disk I/O to the journal goroutine.
-type ioJournalResult struct {
-	save  bool
-	file  *os.File
-	entry ioEntry[ioCaseKey]
+// The journal reader and the config reload worker decode the pinned archive
+// off the sampling loop. A save, a trim or another replay can replace it
+// before the sampler gets the result. Never mix different generations.
+type ioCaseRead struct {
+	disk  ioArchive[ioCaseKey]
+	cases []iowatch.Case
 }
 
-func readHistoryCase(f *os.File, e ioEntry[ioCaseKey]) (*iowatch.Case, error) {
-	row := e.row
-	var c iowatch.Case
-	if err := json.NewDecoder(io.NewSectionReader(f, row.Offset, row.Size)).Decode(&c); err != nil {
-		return nil, err
-	}
-	if (c.UserFreeze != nil) != e.key.user || !c.Start.Equal(e.key.start) {
-		return nil, fmt.Errorf("в %s по смещению %d ожидался фриз %v", f.Name(), row.Offset, e.key.start)
-	}
-	return &c, nil
+func (r *ioCaseRead) current(disk ioArchive[ioCaseKey]) bool {
+	return r != nil && len(disk.rows) > 0 && len(r.disk.rows) == len(disk.rows) && &r.disk.rows[0] == &disk.rows[0]
 }
 
-// Recheck the index on the sampler after the read. An hourly save or
-// retention trim may have intervened. Older replies still use the old slice.
-func (s *ioService) restoreForKwin(at time.Time, restored *iowatch.Case) ioJournalResult {
-	rows := s.caseArchive.rows
-	for i, e := range rows {
-		k := e.key
-		if !k.user || at.Sub(k.end) > userFreezeMerge || at.Before(k.start.Add(-userFreezeMerge)) {
+func readCaseArchive(disk ioArchive[ioCaseKey]) ([]iowatch.Case, error) {
+	cases := make([]iowatch.Case, len(disk.rows))
+	var buf []byte
+	for i, e := range disk.rows {
+		var err error
+		buf, err = disk.read(e.row, buf)
+		if err != nil {
+			return nil, err
+		}
+		if err := decodeArchiveCase(e.key, buf, &cases[i]); err != nil {
+			return nil, err
+		}
+	}
+	return cases, nil
+}
+
+// Use the ordinary handlers on the same chronological slice as before
+// archiving. They update cases in place and may append a freeze. Keep only
+// routing flags and amended freezes, never a subslice of the full history.
+func (s *ioService) withFullCases(old []iowatch.Case, process func()) {
+	disk, tail := s.caseArchive, s.cases
+	sources := make(map[*iowatch.UserFreeze]int)
+	for i := range old {
+		if uf := old[i].UserFreeze; uf != nil {
+			sources[uf] = len(uf.Sources)
+		}
+	}
+	s.cases = iowatch.MergeCases(old, tail, time.Time{})
+	s.caseArchive.rows = nil // overlaps and counts now see these rows in s.cases
+	defer s.splitHistory(disk, old, tail, sources)
+	process()
+}
+
+func (s *ioService) splitHistory(disk ioArchive[ioCaseKey], old, tail []iowatch.Case, sources map[*iowatch.UserFreeze]int) {
+	rows := make([]ioEntry[ioCaseKey], 0, len(old))
+	clear(tail)
+	tail = tail[:0]
+	for i := range s.cases {
+		c := &s.cases[i]
+		// A KWin amendment may shift Start. The freeze pointer stays
+		// the same even when it moves across the cutoff.
+		if len(old) == 0 || c.UserFreeze != old[0].UserFreeze || c.UserFreeze == nil && !c.Start.Equal(old[0].Start) {
+			tail = append(tail, *c)
 			continue
 		}
-		if restored == nil || !restored.Start.Equal(k.start) {
-			return ioJournalResult{file: s.caseArchive.file, entry: e}
+		e := disk.rows[0]
+		if uf := c.UserFreeze; uf != nil && len(uf.Sources) != sources[uf] {
+			tail = append(tail, *c)
+		} else {
+			if c.AlertRouted && !old[0].AlertRouted {
+				e.key.markRouted, e.key.ownerOffline = true, c.OwnerOffline
+			}
+			rows = append(rows, e)
 		}
-		s.caseArchive.rows = slices.Concat(rows[:i], rows[i+1:])
-		s.cases = append(s.cases, *restored)
-		s.caseRevision++
-		break
+		old, disk.rows = old[1:], disk.rows[1:]
 	}
-	return ioJournalResult{}
+	disk.rows = rows
+	s.caseArchive, s.cases = disk, tail
+	s.caseRevision++
+}
+
+func (s *ioService) archivedFreezeAt(at time.Time) bool {
+	for _, e := range s.caseArchive.rows {
+		if e.key.user && freezeMatches(e.key.start, e.key.end, at) {
+			return true
+		}
+	}
+	return false
+}
+
+type ioJournalResult struct {
+	save bool
+	read *ioCaseRead
 }
 
 func (s *ioService) journalLine(ctx context.Context, cursor string, hang *iowatch.UserFreezeSource, inputs *inputObserver) bool {
 	done := make(chan ioJournalResult, 1)
-	var restored *iowatch.Case
+	var restored *ioCaseRead
 	for ctx.Err() == nil {
 		s.post(ctx, func() {
 			if ctx.Err() != nil {
 				return
 			}
 			var r ioJournalResult
-			if hang != nil {
-				r = s.restoreForKwin(hang.At, restored)
-			}
-			if r.file == nil {
-				r.save = s.kwinLine(cursor, hang, inputs)
+			accept := func() { r.save = s.kwinLine(cursor, hang, inputs) }
+			switch {
+			case hang == nil || !s.archivedFreezeAt(hang.At):
+				accept()
+			case restored.current(s.caseArchive):
+				s.withFullCases(restored.cases, accept)
+			default:
+				r.read = &ioCaseRead{disk: s.caseArchive}
 			}
 			done <- r
 		})
@@ -338,85 +433,79 @@ func (s *ioService) journalLine(ctx context.Context, cursor string, hang *iowatc
 		case <-ctx.Done():
 			return false
 		case r := <-done:
-			if r.file == nil {
+			if r.read == nil {
 				return r.save
 			}
-			var err error
-			restored, err = readHistoryCase(r.file, r.entry)
-			if err != nil {
-				// Do not advance the cursor past an unread record. A new cycle
-				// can resume from the previous cursor if this one stops.
-				s.postUserFreezeWarnEvery(ctx, time.Now(), "kwin-history", "чтение случая для поздней записи KWin", err)
-				select {
-				case <-ctx.Done():
-				case <-time.After(time.Second):
-				}
+			cases, err := readCaseArchive(r.read.disk)
+			if err == nil {
+				restored = r.read
+				restored.cases = cases
+				continue
+			}
+			s.postUserFreezeWarnEvery(ctx, time.Now(), "kwin-history", "чтение случая для поздней записи KWin", err)
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
 			}
 		}
 	}
 	return false
 }
 
-// A lower daytime threshold or a wider time window used to pick up old
-// unreported machine cases on the next step. Reopen only those candidates
-// and their overlapping freezes. A restart clears pending in loadCases.
 func (s *ioService) recheckDayRoute(next iowatch.Config) {
 	old := s.cfg
 	if next.DayAlertMin == old.DayAlertMin && next.DayStartHour == old.DayStartHour && next.DayEndHour == old.DayEndHour {
 		return
 	}
-	s.caseRevision++ // the concurrent save selected its tail under the old rules
-	disk := s.caseArchive
-	if len(disk.rows) == 0 {
+	s.caseRevision++
+	if s.dayRead == nil {
+		s.startDayRead()
+	}
+}
+
+func (s *ioService) startDayRead() {
+	if len(s.caseArchive.rows) == 0 {
+		s.dayRead = nil
 		return
 	}
+	r := &ioCaseRead{disk: s.caseArchive}
+	s.dayRead = r
 	go func() {
-		cases, err := dayRouteHistory(disk, next)
-		if err != nil {
-			s.postWarn(s.ctx, time.Now(), "day-route", "прочитать прежние случаи при смене дневного порога", err)
-			return
-		}
-		if len(cases) == 0 {
-			return
-		}
+		cases, err := readCaseArchive(r.disk)
 		s.post(s.ctx, func() {
-			// Rows may have expired or moved to the tail while the read ran.
-			rows := slices.Clone(s.caseArchive.rows)
-			s.caseArchive.rows = slices.DeleteFunc(rows, func(e ioEntry[ioCaseKey]) bool {
-				c, ok := cases[e.key]
-				if ok {
-					s.cases = append(s.cases, c)
-				}
-				return ok
-			})
-			s.caseRevision++
+			if s.dayRead != r {
+				return // stopped sampling while reading
+			}
+			if err != nil {
+				s.warn(time.Now(), "day-route", "прочитать прежние случаи при смене дневного порога", err)
+				time.AfterFunc(time.Second, func() {
+					s.post(s.ctx, func() {
+						if s.dayRead == r {
+							s.startDayRead()
+						}
+					})
+				})
+				return
+			}
+			r.cases = cases
 		})
 	}()
 }
 
-func dayRouteHistory(disk ioArchive[ioCaseKey], cfg iowatch.Config) (map[ioCaseKey]iowatch.Case, error) {
-	cases := map[ioCaseKey]iowatch.Case{}
-	var machines []ioCaseKey
-	for _, e := range disk.rows {
-		k := e.key
-		if k.pending && dayAlertable(&iowatch.Case{Start: k.start, DurMS: k.duration.Milliseconds()}, cfg) {
-			machines = append(machines, k)
-			cases[k] = iowatch.Case{}
-		}
+// Hold back the entire route, including Tick, until we can see older
+// decisions. Processing the tail first changes the owner's cooldown.
+func (s *ioService) replayDayRoute(now time.Time) {
+	r := s.dayRead
+	if !r.current(s.caseArchive) {
+		s.startDayRead()
+		return
 	}
-	if len(machines) == 0 {
-		return nil, nil
+	if r.cases == nil {
+		return
 	}
-	for _, e := range disk.rows {
-		_, selected := cases[e.key]
-		if !selected && (!e.key.user || !slices.ContainsFunc(machines, e.key.near)) {
-			continue
-		}
-		c, err := readHistoryCase(disk.file, e)
-		if err != nil {
-			return nil, err
-		}
-		cases[e.key] = *c
-	}
-	return cases, nil
+	s.dayRead = nil
+	s.withFullCases(r.cases, func() {
+		s.routeReadyUserFreezes(now)
+		s.routeReadyMachineCases(now)
+	})
 }
