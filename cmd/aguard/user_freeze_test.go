@@ -1549,6 +1549,7 @@ func TestUserFreezeCollectorChromeAndWorker(t *testing.T) {
 	}
 	user := fmt.Sprintf("/user.slice/user-%d.slice/user@%d.service/", os.Getuid(), os.Getuid())
 	chrome, other := user+"app.slice/app-chrome-42.scope", user+"app.slice/app-chrome-43.scope"
+	browser := user + "app.slice/web-browser.service"
 	agent, worker := user+"agents.slice/agent-alice-123.scope", user+"agents.slice/worker-job-J.service"
 	kwin, konsole := user+"session.slice/plasma-kwin.service", user+"app.slice/app-konsole-45.scope"
 	foreign := fmt.Sprintf("/user.slice/user-%d.slice/session-1.scope", os.Getuid()+1)
@@ -1564,7 +1565,7 @@ func TestUserFreezeCollectorChromeAndWorker(t *testing.T) {
 			writeIOFile(t, filepath.Join(dir, file), value)
 		}
 	}
-	for _, path := range []string{chrome, other, agent, worker, kwin, konsole, foreign, system} {
+	for _, path := range []string{chrome, browser, other, agent, worker, kwin, konsole, foreign, system} {
 		write(path, 1, 10, 0)
 	}
 	r, err := iowatch.NewDetailReader(roots, "nvme0n1")
@@ -1589,15 +1590,28 @@ func TestUserFreezeCollectorChromeAndWorker(t *testing.T) {
 	write(agent, 9, 10, 0)
 	write(worker, 9, 10, 0)
 	write(chrome, 1, 18, 0)
+	write(browser, 1, 18, 0)
 	write(system, 3, 20, 0)
 	write(foreign, 1, 20, 0)
 	read(end.Add(-30 * time.Second))
+	// Both browsers gained 8 MiB. Only one disappears for a quiet pass.
+	before, _ := s.evictors.TimedRows(end.Add(-time.Minute), end, -1)
+	if len(before) != 3 || len(before[0].Victims) != 2 || before[0].Victims[0].Cgroup != chrome ||
+		before[0].Victims[1].Cgroup != browser || before[0].Victims[1].Matched != 8<<20 {
+		t.Fatalf("initial browser links: %+v", before)
+	}
+	if err := os.RemoveAll(filepath.Join(roots.Cgroup, browser)); err != nil {
+		t.Fatal(err)
+	}
+	read(end.Add(-20 * time.Second))
+	write(browser, 0, 18, 0) // no anon growth while the other apps swap out
 	write(agent, 13, 10, 0)
 	write(other, 1, 16, 0)
 	write(konsole, 1, 12, 0)
 	write(kwin, 1, 13, 0)
 	read(end.Add(-10 * time.Second))
 	write(chrome, 1, 18, 300)
+	write(browser, 1, 18, 300)
 	read(end)
 	write(chrome, 1, 58, 301)
 	write(worker, 49, 10, 0)
@@ -1633,7 +1647,8 @@ func TestUserFreezeCollectorChromeAndWorker(t *testing.T) {
 		t.Fatalf("reload: %v %+v", err, loaded)
 	}
 	got := loaded[0].UserFreeze
-	if got.Evidence.SwapInPaths[chrome] != 301 || len(got.Evidence.SwapInPaths) != 1 || !got.Evictors[0].At.Equal(end.Add(-10*time.Second)) {
+	if got.Evidence.SwapInPaths[chrome] != 301 || got.Evidence.SwapInPaths[browser] != 300 ||
+		len(got.Evidence.SwapInPaths) != 2 || !got.Evictors[0].At.Equal(end.Add(-10*time.Second)) {
 		t.Fatalf("evidence: %+v", got)
 	}
 	for i, path := range []string{agent, worker, system} {

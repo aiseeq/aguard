@@ -53,6 +53,7 @@ type Interval struct {
 	At      time.Time
 	Changes []Change
 	Swaps   []swapGrowth
+	present map[string]bool // path set on startup or disappearance, nil otherwise
 }
 
 type swapGrowth struct {
@@ -60,7 +61,7 @@ type swapGrowth struct {
 	bytes int64
 }
 
-// Tracker compares consecutive snapshots; its first sample seeds state without an event.
+// Tracker compares consecutive snapshots. Its first sample only seeds state.
 type Tracker struct {
 	previous map[string]Group
 	swapMin  int64
@@ -93,9 +94,32 @@ func (t *Tracker) Sample(at time.Time, groups []Group) *Interval {
 		total += delta
 		out.Swaps = append(out.Swaps, swapGrowth{g.Path, delta})
 	}
-	if total < t.swapMin {
+	// Reconcile persisted paths on startup, then only when a leaf disappears.
+	// A missing counter (SwapMissing) still counts as a present leaf.
+	reconcile := previous == nil
+	for path := range previous {
+		if _, ok := t.previous[path]; !ok {
+			reconcile = true
+			break
+		}
+	}
+	if reconcile {
+		// Keep raw counters in the tracker, out of the detail ring.
+		out.present = make(map[string]bool, len(groups))
+		for _, g := range groups {
+			out.present[g.Path] = true
+		}
+	}
+	if total >= t.swapMin {
+		t.collectChanges(out, groups, previous, total)
+	}
+	if len(out.Changes) == 0 && out.present == nil {
 		return nil
 	}
+	return out
+}
+
+func (t *Tracker) collectChanges(out *Interval, groups []Group, previous map[string]Group, total int64) {
 	slices.SortFunc(out.Swaps, func(a, b swapGrowth) int { return cmp.Compare(a.path, b.path) })
 	for _, candidate := range groups {
 		old, ok := previous[candidate.Path]
@@ -117,11 +141,7 @@ func (t *Tracker) Sample(at time.Time, groups []Group) *Interval {
 		out.Changes = append(out.Changes, Change{Path: candidate.Path, Session: candidate.Session, Anon: anonDelta,
 			OtherSwap: otherSwap, Sessions: otherSessions, Candidate: anonDelta >= t.anonMin})
 	}
-	if len(out.Changes) == 0 {
-		return nil
-	}
 	slices.SortFunc(out.Changes, func(a, b Change) int { return cmp.Compare(a.Path, b.Path) })
-	return out
 }
 
 // A match keeps only the contribution needed to cut a freeze window inside an hour.
@@ -206,6 +226,12 @@ func (a *Aggregate) Add(in *Interval) {
 	if in == nil {
 		return
 	}
+	if in.present != nil {
+		a.forgetAbsent(in.present)
+	}
+	if len(in.Changes) == 0 {
+		return
+	}
 	if a.known == nil {
 		a.rebuildKnown()
 	}
@@ -266,6 +292,19 @@ func (a *Aggregate) Add(in *Interval) {
 	if changed {
 		slices.SortFunc(a.Hours, func(x, y Hour) int { return x.At.Compare(y.At) })
 		a.revision++
+	}
+}
+
+// All samples in an hour share path indices. Clear the name in place so that
+// other indices and candidate totals stay intact. A returning path gets a new index.
+func (a *Aggregate) forgetAbsent(present map[string]bool) {
+	for _, h := range a.Hours {
+		for i, path := range h.SwapPaths {
+			if path != "" && !present[path] {
+				h.SwapPaths[i] = ""
+				a.revision++
+			}
+		}
 	}
 }
 
@@ -492,7 +531,7 @@ func (a *Aggregate) timedRows(since, until time.Time, top int, swapIn map[string
 						continue
 					}
 					path := h.SwapPaths[d[0]]
-					if path == r.Cgroup || swapIn != nil && swapIn[path] == 0 {
+					if path == "" || path == r.Cgroup || swapIn != nil && swapIn[path] == 0 {
 						continue
 					}
 					v := pairs[key][path]

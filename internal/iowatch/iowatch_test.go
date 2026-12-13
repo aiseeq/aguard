@@ -141,8 +141,8 @@ func TestDetailReaderEvictorsFlowThroughAggregateStorage(t *testing.T) {
 	if err != nil || skipped != nil {
 		t.Fatalf("seed: %v %v", skipped, err)
 	}
-	if seed.TakeEvictorInterval() != nil {
-		t.Fatal("seed создал интервал")
+	if in := seed.TakeEvictorInterval(); in == nil || len(in.Changes) != 0 || len(in.Swaps) != 0 {
+		t.Fatalf("первый проход должен передать только базу: %+v", in)
 	}
 	if seed.GraftSliceMem != 6912 || !seed.GraftSliceMemKnown {
 		t.Fatalf("graft memory from same detail read: %d known=%v", seed.GraftSliceMem, seed.GraftSliceMemKnown)

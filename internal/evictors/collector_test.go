@@ -125,3 +125,116 @@ func TestCollectorLegacyAndUnknownSample(t *testing.T) {
 		}
 	}
 }
+
+func TestCollectorForgetsDisappearedGroup(t *testing.T) {
+	tr := NewTracker(0, 0)
+	at := time.Unix(1800000000, 0)
+	g := []Group{{Path: "/agent"}, {Path: "/browser", Swap: 2 << 20}}
+	tr.Sample(at, g)
+	tr.Sample(at.Add(time.Second), g[:1])
+	g[0].Anon, g[1].Swap = 8<<20, 10<<20
+	if got := tr.Sample(at.Add(2*time.Second), g); got != nil {
+		t.Fatalf("first counter after absence is a baseline: %+v", got)
+	}
+	g[0].Anon, g[1].Swap = 10<<20, 13<<20
+	got := tr.Sample(at.Add(3*time.Second), g)
+	if got == nil || len(got.Changes) != 1 || got.Changes[0].Anon != 2<<20 || got.Changes[0].OtherSwap != 3<<20 {
+		t.Fatalf("next reading must use the new baseline: %+v", got)
+	}
+}
+
+func TestCollectorSwapResetDoesNotOffsetGrowth(t *testing.T) {
+	tr := NewTracker(0, 0)
+	at := time.Unix(1800000000, 0)
+	g := []Group{{Path: "/reset", Swap: 16 << 20}, {Path: "/browser"}, {Path: "/agent"}}
+	tr.Sample(at, g)
+	g[0].Swap, g[1].Swap, g[2].Anon = 0, 8<<20, 8<<20
+	got := tr.Sample(at.Add(time.Second), g)
+	if got == nil || len(got.Changes) != 1 || got.Changes[0].Path != "/agent" ||
+		got.Changes[0].OtherSwap != 8<<20 || got.Changes[0].Sessions != 1 ||
+		len(got.Swaps) != 1 || got.Swaps[0].path != "/browser" {
+		t.Fatalf("expected only the browser's positive delta: %+v", got)
+	}
+}
+
+func TestCollectorForgetsVictimsAcrossHours(t *testing.T) {
+	at := time.Unix(1800000000, 0).Truncate(time.Hour)
+	start := at.Add(-time.Minute)
+	tr := NewTracker(0, 0)
+	a := NewAggregate()
+	g := []Group{{Path: "/agent"}, {Path: "/kept"}, {Path: "/gone"}}
+	a.Add(tr.Sample(start, g))
+	for _, when := range []time.Time{start.Add(time.Second), at} {
+		g[0].Anon += 10 << 20
+		g[1].Swap += 2 << 20
+		g[2].Swap += 8 << 20
+		a.Add(tr.Sample(when, g))
+	}
+	before, rev := a.Snapshot()
+	a.MarkSaved(rev)
+	// A missing counter still identifies a live leaf. The other path vanishes
+	// in a quiet interval, which must be persisted even without new matches.
+	g[1].SwapMissing = true
+	a.Add(tr.Sample(at.Add(time.Second), g[:2]))
+	if !a.Dirty() {
+		t.Fatal("forgetting a victim did not trigger a save")
+	}
+	rows, _ := before.TimedRows(start, at, -1)
+	if len(rows) != 1 || len(rows[0].Victims) != 2 || rows[0].Victims[0].Matched != 16<<20 {
+		t.Fatalf("in-flight snapshot changed: %+v", rows)
+	}
+	path := filepath.Join(t.TempDir(), "evictors.json")
+	if err := Save(path, a); err != nil {
+		t.Fatal(err)
+	}
+	a, err := Load(path, at.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, _ = a.TimedRows(start, at, -1)
+	if len(rows) != 1 || rows[0].Matched != 20<<20 || !slices.Equal(rows[0].Victims, []Victim{{"/kept", 4 << 20, at}}) {
+		t.Fatalf("old links after reload: %+v", rows)
+	}
+	g[1].SwapMissing = false
+	a.Add(tr.Sample(at.Add(2*time.Second), g))
+	end := at.Add(3 * time.Second)
+	g[2].Swap += 3 << 20
+	g[0].Anon += 3 << 20
+	a.Add(tr.Sample(end, g))
+	rows, _ = a.FreezeRows(start, end, map[string]int64{"/gone": 300})
+	if len(rows) != 1 || rows[0].Matched != 23<<20 || !slices.Equal(rows[0].Victims, []Victim{{"/gone", 3 << 20, end}}) {
+		t.Fatalf("returning victim inherited earlier matches: %+v", rows)
+	}
+}
+
+func TestCollectorReconcilesPersistedVictimsOnSeed(t *testing.T) {
+	at := time.Unix(1800000000, 0)
+	g := []Group{{Path: "/agent"}, {Path: "/browser"}, {Path: "/kept"}, {Path: "/other"}}
+	tr := NewTracker(0, 0)
+	a := NewAggregate()
+	a.Add(tr.Sample(at.Add(-time.Second), g))
+	g[0].Anon, g[1].Swap, g[3].Swap = 9<<20, 8<<20, 1<<20
+	a.Add(tr.Sample(at, g))
+	tr = NewTracker(0, 0)
+	a.Add(tr.Sample(at.Add(time.Second), g[:3]))
+	rows, _ := a.TimedRows(at, at, -1)
+	if len(rows) != 1 || !slices.Equal(rows[0].Victims, []Victim{{"/browser", 8 << 20, at}}) {
+		t.Fatalf("wrong victims on restart: %+v", rows)
+	}
+	// Group count stays constant while one path disappears and another grows.
+	g[1] = Group{Path: "/new"}
+	g[0].Anon += 2 << 20
+	g[2].Swap = 2 << 20
+	end := at.Add(2 * time.Second)
+	a.Add(tr.Sample(end, g[:3]))
+	rows, _ = a.TimedRows(at, end, -1)
+	if len(rows) != 1 || rows[0].Matched != 11<<20 || !slices.Equal(rows[0].Victims, []Victim{{"/kept", 2 << 20, end}}) {
+		t.Fatalf("wrong victims after replacement: %+v", rows)
+	}
+	_, rev := a.Snapshot()
+	a.MarkSaved(rev)
+	a.Add(tr.Sample(end.Add(time.Second), g[1:3]))
+	if a.Dirty() {
+		t.Fatal("disappearing non-victim dirtied aggregate")
+	}
+}

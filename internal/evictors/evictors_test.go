@@ -15,7 +15,7 @@ func TestTrackerSeedsAndCountsSessionCandidatesAgainstOtherSessions(t *testing.T
 	tr := NewTracker(1<<20, 1<<20)
 	at := time.Date(2026, 11, 15, 1, 0, 0, 0, time.UTC)
 	base := []Group{{Path: "/agents.slice/agent-a-1.scope", Session: true, Swap: 10 << 20, Anon: 2 << 20}, {Path: "/agents.slice/agent-b-2.scope", Session: true, Swap: 20 << 20, Anon: 2 << 20}, {Path: "/app.slice/adream.service", Anon: 4 << 20}}
-	if got := tr.Sample(at, base); got != nil {
+	if got := tr.Sample(at, base); got == nil || len(got.Changes) != 0 || len(got.Swaps) != 0 {
 		t.Fatalf("первый проход должен засеять состояние: %+v", got)
 	}
 	next := []Group{{Path: "/agents.slice/agent-a-1.scope", Session: true, Swap: 12 << 20, Anon: 4 << 20}, {Path: "/agents.slice/agent-b-2.scope", Session: true, Swap: 22 << 20, Anon: 4 << 20}, {Path: "/app.slice/adream.service", Anon: 6 << 20}}
