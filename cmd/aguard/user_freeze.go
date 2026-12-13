@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/evictors"
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"golang.org/x/sys/unix"
 )
@@ -940,9 +941,9 @@ func (s *ioService) captureUserFreezeEvidence(c *iowatch.Case) {
 	if s.evictors == nil {
 		return
 	}
-	var swapIn map[string]int64
+	var swapIn map[string][]evictors.Instance
 	if uf.Evidence != nil {
-		swapIn = uf.Evidence.SwapInPaths
+		swapIn = uf.Evidence.SwapInInstances
 	}
 	rows, missing := s.evictors.FreezeRows(c.End.Add(-24*time.Hour), c.End, swapIn)
 	if len(rows) == 0 && !missing {

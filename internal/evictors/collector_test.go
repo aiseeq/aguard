@@ -58,8 +58,8 @@ func TestCollectorDeterministicPairs(t *testing.T) {
 		}
 		rows, missing := snapshot.TimedRows(start, end, 15)
 		if missing || len(rows) != 2 || rows[0].Matched != 9<<20 || rows[0].Cgroup != "/candidate" ||
-			!slices.Equal(rows[0].Victims, []Victim{{"/z", 9 << 20, end}, {"/a", 8 << 20, start}}) ||
-			!slices.Equal(rows[1].Victims, []Victim{{"/a", 3 << 20, start}, {"/candidate", 3 << 20, start}, {"/z", 3 << 20, start}}) {
+			!slices.Equal(rows[0].Victims, []Victim{{Cgroup: "/z", Matched: 9 << 20, At: end}, {Cgroup: "/a", Matched: 8 << 20, At: start}}) ||
+			!slices.Equal(rows[1].Victims, []Victim{{Cgroup: "/a", Matched: 3 << 20, At: start}, {Cgroup: "/candidate", Matched: 3 << 20, At: start}, {Cgroup: "/z", Matched: 3 << 20, At: start}}) {
 			t.Fatalf("pair totals and times: %+v", rows)
 		}
 		if noEvidence, _ := snapshot.FreezeRows(start, end, nil); len(noEvidence[0].Victims) != 0 {
@@ -67,7 +67,7 @@ func TestCollectorDeterministicPairs(t *testing.T) {
 		}
 		snapshot.Prune(end.Add(28 * time.Hour))
 		for _, h := range snapshot.Hours {
-			if len(h.Swaps)+len(h.SwapPaths) != 0 {
+			if len(h.Swaps)+len(h.SwapPaths)+len(h.SwapIDs) != 0 {
 				t.Fatal("victim history retained after pruning matches")
 			}
 		}
@@ -122,6 +122,102 @@ func TestCollectorLegacyAndUnknownSample(t *testing.T) {
 		rows, missing := a.TimedRows(now.Add(-time.Hour), now, 15)
 		if !missing || len(rows) != 1 || rows[0].Matched != 10 || len(rows[0].Victims) != 0 {
 			t.Fatalf("legacy rows %+v, missing=%v", rows, missing)
+		}
+	}
+}
+
+func TestCollectorForgetsDisappearedGroup(t *testing.T) {
+	tr := NewTracker(0, 0)
+	at := time.Unix(1800000000, 0)
+	g := []Group{{Path: "/agent"}, {Path: "/browser", Swap: 2 << 20}}
+	tr.Sample(at, g)
+	tr.Sample(at.Add(time.Second), g[:1])
+	g[0].Anon, g[1].Swap = 8<<20, 10<<20
+	if got := tr.Sample(at.Add(2*time.Second), g); got != nil {
+		t.Fatalf("first counter after absence is a baseline: %+v", got)
+	}
+	g[0].Anon, g[1].Swap = 10<<20, 13<<20
+	got := tr.Sample(at.Add(3*time.Second), g)
+	if got == nil || len(got.Changes) != 1 || got.Changes[0].Anon != 2<<20 || got.Changes[0].OtherSwap != 3<<20 {
+		t.Fatalf("next reading must use the new baseline: %+v", got)
+	}
+}
+
+func TestCollectorSwapResetDoesNotOffsetGrowth(t *testing.T) {
+	tr := NewTracker(0, 0)
+	at := time.Unix(1800000000, 0)
+	g := []Group{{Path: "/reset", Swap: 16 << 20}, {Path: "/browser"}, {Path: "/agent"}}
+	tr.Sample(at, g)
+	g[0].Swap, g[1].Swap, g[2].Anon = 0, 8<<20, 8<<20
+	got := tr.Sample(at.Add(time.Second), g)
+	if got == nil || len(got.Changes) != 1 || got.Changes[0].Path != "/agent" ||
+		got.Changes[0].OtherSwap != 8<<20 || got.Changes[0].Sessions != 1 ||
+		len(got.Swaps) != 1 || got.Swaps[0].path != "/browser" {
+		t.Fatalf("expected only the browser's positive delta: %+v", got)
+	}
+}
+
+// A directory can be replaced between two samples, or its inode can be reused
+// after removal. Neither the swap nor the anon baseline may cross that boundary.
+func TestCollectorInstanceCounters(t *testing.T) {
+	tr := NewTracker(0, 0)
+	at := time.Unix(1800000000, 0)
+	g := []Group{
+		{Path: "/browser", Instance: Instance{Inode: 42, CTimeNS: 10}, Swap: 2 << 20, Anon: 12 << 20},
+		{Path: "/other"},
+		{Path: "/agent"},
+	}
+	tr.Sample(at, g)
+	g[0].Instance.CTimeNS = 20
+	g[0].Anon, g[0].Swap = 3<<20, 10<<20
+	g[1].Swap = 2 << 20
+	g[2].Anon = 8 << 20
+	got := tr.Sample(at.Add(time.Second), g)
+	if got == nil || len(got.Changes) != 2 || got.Changes[0].OtherSwap != 2<<20 ||
+		got.Changes[1].Path != "/browser" || got.Changes[1].OtherSwap != 2<<20 ||
+		!got.Changes[1].Candidate || got.Changes[1].Anon != 3<<20 {
+		t.Fatalf("carried old counters into replacement: %+v", got)
+	}
+}
+
+func TestCollectorInstanceDictionaryAndLegacyHour(t *testing.T) {
+	at := time.Unix(1800000000, 0)
+	tr := NewTracker(0, 0)
+	g := []Group{{Path: "/agent"}, {Path: "/browser"}}
+	a := NewAggregate()
+	tr.Sample(at, g)
+	add := func(id Instance, swap int64) {
+		at = at.Add(time.Second)
+		g[1].Instance = id
+		g[1].Swap = swap
+		g[0].Anon += 2 << 20
+		a.Add(tr.Sample(at, g))
+	}
+	add(Instance{}, 2<<20)
+	// The old format persisted paths but no directory identities.
+	a.Hours[0].SwapIDs = nil
+	first := Instance{Inode: 42, CTimeNS: 10}
+	second := Instance{Inode: 42, CTimeNS: 20}
+	for _, id := range []Instance{first, second} {
+		add(id, 0)
+		add(id, 2<<20)
+		add(id, 4<<20)
+	}
+	snap, _ := a.Snapshot()
+	if !slices.Equal(a.Hours[0].SwapIDs, []Instance{{}, first, second}) {
+		t.Fatalf("expected aligned dictionary with one entry per instance: %+v", a.Hours[0])
+	}
+	a.Hours[0].SwapIDs[2] = first
+	start := at.Add(-time.Minute)
+	rows, missing := snap.FreezeRows(start, at, map[string][]Instance{"/browser": {{}, second}})
+	if missing || len(rows) != 1 || rows[0].Matched != 10<<20 || len(rows[0].Victims) != 1 ||
+		rows[0].Victims[0].Instance != second || rows[0].Victims[0].Matched != 4<<20 || !rows[0].Victims[0].At.Equal(at) {
+		t.Fatalf("wrong instance or old path-only data matched: %+v", rows)
+	}
+	for range 16 {
+		rows, _ = snap.FreezeRows(start, at, map[string][]Instance{"/browser": {second, first}})
+		if len(rows[0].Victims) != 2 || rows[0].Victims[0].Instance != first || rows[0].Victims[1].Instance != second {
+			t.Fatalf("merged or unordered instances: %+v", rows[0])
 		}
 	}
 }

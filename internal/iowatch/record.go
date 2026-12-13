@@ -59,6 +59,9 @@ type Step struct {
 	Cgroups            []Cgroup          `json:"cgroups,omitempty"`
 	CgroupPageTotals   *CgroupPageTotals `json:"cgroup_page_totals,omitempty"`
 
+	// Only paths with a positive swap-in delta need an identity in the ring.
+	SwapInInstances map[string]evictors.Instance `json:"swapin_instances,omitempty"`
+
 	graftScopes  []GraftScope // временные данные для обогащения сводки случая; не сериализуются
 	processSeen  []procID     // неизменяемый снимок PID+starttime, общий для шагов без смены состава
 	processIO    []Process    // процессы с приростом wchar или rchar

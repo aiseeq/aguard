@@ -1538,8 +1538,8 @@ func BenchmarkUserFreezePSIPass(b *testing.B) {
 	}
 }
 
-// All links here must originate in the same file reads used by the daemon.
-func TestUserFreezeCollectorChromeAndWorker(t *testing.T) {
+func newFreezeCollector(t *testing.T) (service *ioService, cgRoot string, write func(string, int, int, int), read func(time.Time)) {
+	t.Helper()
 	root := t.TempDir()
 	roots := iowatch.Roots{Proc: filepath.Join(root, "proc"), Cgroup: filepath.Join(root, "cg"), Block: filepath.Join(root, "block")}
 	writeIOFile(t, filepath.Join(roots.Proc, "meminfo"), "MemAvailable: 100000 kB\nDirty: 0 kB\nWriteback: 0 kB\nSwapTotal: 100000 kB\nSwapFree: 90000 kB\n")
@@ -1547,13 +1547,7 @@ func TestUserFreezeCollectorChromeAndWorker(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(roots.Block, "nvme0n1/holders"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	user := fmt.Sprintf("/user.slice/user-%d.slice/user@%d.service/", os.Getuid(), os.Getuid())
-	chrome, other := user+"app.slice/app-chrome-42.scope", user+"app.slice/app-chrome-43.scope"
-	agent, worker := user+"agents.slice/agent-alice-123.scope", user+"agents.slice/worker-job-J.service"
-	kwin, konsole := user+"session.slice/plasma-kwin.service", user+"app.slice/app-konsole-45.scope"
-	foreign := fmt.Sprintf("/user.slice/user-%d.slice/session-1.scope", os.Getuid()+1)
-	const system = "/system.slice/db.service"
-	write := func(path string, anon, swap, in int) {
+	write = func(path string, anon, swap, in int) {
 		dir := filepath.Join(roots.Cgroup, path)
 		for file, value := range map[string]string{
 			"cgroup.procs": "42\n", "cpu.stat": "usage_usec 0\n", "io.stat": "259:0 rbytes=0 wbytes=0 rios=0 wios=0\n",
@@ -1564,23 +1558,35 @@ func TestUserFreezeCollectorChromeAndWorker(t *testing.T) {
 			writeIOFile(t, filepath.Join(dir, file), value)
 		}
 	}
-	for _, path := range []string{chrome, other, agent, worker, kwin, konsole, foreign, system} {
-		write(path, 1, 10, 0)
-	}
 	r, err := iowatch.NewDetailReader(roots, "nvme0n1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Close()
-	end := time.Date(2026, 12, 12, 19, 56, 8, 0, time.Local)
+	t.Cleanup(r.Close)
 	s := ioService{a: &app{stateDir: root}, rec: iowatch.NewRecorder(iowatch.Default()), evictors: evictors.NewAggregate(), evictorPath: filepath.Join(root, "evictors.json")}
-	read := func(at time.Time) {
+	read = func(at time.Time) {
 		t.Helper()
 		step, skip, err := r.Read(at)
 		if err != nil || skip != nil {
 			t.Fatalf("detail: %v %v", skip, err)
 		}
 		s.detail(step)
+	}
+	return &s, roots.Cgroup, write, read
+}
+
+// All links here must originate in the same file reads used by the daemon.
+func TestUserFreezeCollectorChromeAndWorker(t *testing.T) {
+	s, _, write, read := newFreezeCollector(t)
+	end := time.Date(2026, 12, 12, 19, 56, 8, 0, time.Local)
+	user := fmt.Sprintf("/user.slice/user-%d.slice/user@%d.service/", os.Getuid(), os.Getuid())
+	chrome, other := user+"app.slice/app-chrome-42.scope", user+"app.slice/app-chrome-43.scope"
+	agent, worker := user+"agents.slice/agent-alice-123.scope", user+"agents.slice/worker-job-J.service"
+	kwin, konsole := user+"session.slice/plasma-kwin.service", user+"app.slice/app-konsole-45.scope"
+	foreign := fmt.Sprintf("/user.slice/user-%d.slice/session-1.scope", os.Getuid()+1)
+	const system = "/system.slice/db.service"
+	for _, path := range []string{chrome, other, agent, worker, kwin, konsole, foreign, system} {
+		write(path, 1, 10, 0)
 	}
 	read(end.Add(-time.Minute))
 	if s.evictors.Dirty() {
@@ -1605,6 +1611,7 @@ func TestUserFreezeCollectorChromeAndWorker(t *testing.T) {
 	if err := s.saveEvictorsStop(end.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
+	var err error
 	s.evictors, err = evictors.Load(s.evictorPath, end.Add(time.Minute))
 	if err != nil {
 		t.Fatal(err)
@@ -1624,7 +1631,9 @@ func TestUserFreezeCollectorChromeAndWorker(t *testing.T) {
 	}
 	uf.Evictors[0].Victims[0].Cgroup = "changed"
 	uf.Evidence.SwapInPaths[chrome] = 0
-	path := filepath.Join(root, "cases.jsonl")
+	uf.Evidence.SwapInInstances[chrome][0] = evictors.Instance{}
+	delete(uf.Evidence.SwapInInstances, chrome)
+	path := filepath.Join(t.TempDir(), "cases.jsonl")
 	if err := iowatch.SaveCases(path, cases); err != nil {
 		t.Fatal(err)
 	}
@@ -1633,6 +1642,9 @@ func TestUserFreezeCollectorChromeAndWorker(t *testing.T) {
 		t.Fatalf("reload: %v %+v", err, loaded)
 	}
 	got := loaded[0].UserFreeze
+	if ids := got.Evidence.SwapInInstances[chrome]; len(ids) != 1 || ids[0].Inode == 0 || ids[0] != got.Evictors[0].Victims[0].Instance {
+		t.Fatalf("lost or aliased swap-in instances: %+v", ids)
+	}
 	if got.Evidence.SwapInPaths[chrome] != 301 || len(got.Evidence.SwapInPaths) != 1 || !got.Evictors[0].At.Equal(end.Add(-10*time.Second)) {
 		t.Fatalf("evidence: %+v", got)
 	}
@@ -1655,7 +1667,8 @@ func TestUserFreezeCollectorChromeAndWorker(t *testing.T) {
 func TestUserFreezeCollectorBeforeTopLimit(t *testing.T) {
 	at := time.Date(2026, 12, 12, 19, 56, 8, 0, time.Local)
 	tr := evictors.NewTracker(0, 0)
-	groups := []evictors.Group{{Path: "/chrome"}, {Path: "/other"}, {Path: "/linked"}, {Path: "/unrelated"}}
+	id := evictors.Instance{Inode: 42}
+	groups := []evictors.Group{{Path: "/chrome", Instance: id}, {Path: "/other"}, {Path: "/linked"}, {Path: "/unrelated"}}
 	for i := range 15 {
 		groups = append(groups, evictors.Group{Path: fmt.Sprintf("/large-%02d", i)})
 	}
@@ -1670,7 +1683,7 @@ func TestUserFreezeCollectorBeforeTopLimit(t *testing.T) {
 	groups[0].Swap = 2 << 20
 	groups[2].Anon = 2 << 20
 	s.evictors.Add(tr.Sample(at, groups))
-	s.rec.Detail(iowatch.Step{At: at, Cgroups: []iowatch.Cgroup{{Path: "/chrome", SwapIn: 300}}})
+	s.rec.Detail(iowatch.Step{At: at, Cgroups: []iowatch.Cgroup{{Path: "/chrome", SwapIn: 300}}, SwapInInstances: map[string]evictors.Instance{"/chrome": id}})
 	c := iowatch.Case{Start: at, End: at, UserFreeze: &iowatch.UserFreeze{}}
 	s.captureUserFreezeEvidence(&c)
 	var out bytes.Buffer
@@ -1685,5 +1698,110 @@ func TestUserFreezeCollectorBeforeTopLimit(t *testing.T) {
 	writeFreezeDetails(&letter, c.UserFreeze, 3, false)
 	if strings.Contains(letter.String(), "/linked") || !strings.Contains(letter.String(), "/large-02") {
 		t.Fatal(letter.String())
+	}
+}
+
+func TestUserFreezeCollectorServiceInstance(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		remove, gap, newGrowth bool
+		wantMiB                int64
+	}{
+		{"same", false, false, false, 8},
+		{"removed", true, true, false, 0},
+		{"replaced between passes", true, false, false, 0},
+		{"new contribution", true, true, true, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, root, write, read := newFreezeCollector(t)
+			user := fmt.Sprintf("/user.slice/user-%d.slice/user@%d.service/", os.Getuid(), os.Getuid())
+			agent, browser := user+"agents.slice/agent-alice-123.scope", user+"app.slice/web-browser.service"
+			end := time.Date(2026, 12, 12, 19, 56, 8, 0, time.Local)
+			oldAt := end.Add(-48 * time.Second)
+			write(agent, 1, 0, 0)
+			write(browser, 1, 0, 0)
+			read(end.Add(-time.Minute))
+			write(agent, 9, 0, 0)
+			write(browser, 1, 8, 0)
+			read(oldAt)
+			if tc.remove {
+				if err := os.RemoveAll(filepath.Join(root, browser)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !tc.remove || tc.gap {
+				read(end.Add(-36 * time.Second))
+			}
+			write(browser, 1, 8, 0)
+			read(end.Add(-24 * time.Second))
+			swap, wantAt := 8, oldAt
+			if tc.newGrowth {
+				swap, wantAt = 10, end.Add(-12*time.Second)
+				write(browser, 1, swap, 0)
+				write(agent, 11, 0, 0)
+				read(wantAt)
+			}
+			write(browser, 1, swap, 300)
+			read(end)
+			if err := s.saveEvictorsStop(end); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			s.evictors, err = evictors.Load(s.evictorPath, end)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := iowatch.Case{Start: end, End: end, UserFreeze: &iowatch.UserFreeze{}}
+			s.captureUserFreezeEvidence(&c)
+			uf := c.UserFreeze
+			if uf.Evidence == nil || uf.Evidence.SwapInPaths[browser] != 300 ||
+				len(uf.Evictors) != 1 || uf.Evictors[0].Cgroup != agent || uf.Evictors[0].Matched != int64(swap)<<20 {
+				t.Fatalf("missing swap-in or historical candidate: %+v %+v", uf.Evidence, uf.Evictors)
+			}
+			got := uf.Evictors[0].Victims
+			if tc.wantMiB == 0 {
+				if len(got) != 0 {
+					t.Fatalf("old instance attributed to new browser: %+v", got)
+				}
+			} else if len(got) != 1 || got[0].Cgroup != browser || got[0].Matched != tc.wantMiB<<20 || !got[0].At.Equal(wantAt) {
+				t.Fatalf("want %d MiB at %v, got %+v", tc.wantMiB, wantAt, got)
+			}
+		})
+	}
+}
+
+func TestUserFreezeCollectorTwoInstancesInWindow(t *testing.T) {
+	s, root, write, read := newFreezeCollector(t)
+	user := fmt.Sprintf("/user.slice/user-%d.slice/user@%d.service/", os.Getuid(), os.Getuid())
+	agent, browser := user+"agents.slice/agent-alice-123.scope", user+"app.slice/web-browser.service"
+	end := time.Date(2026, 12, 12, 19, 56, 8, 0, time.Local)
+	write(agent, 1, 0, 0)
+	write(browser, 1, 0, 0)
+	read(end.Add(-48 * time.Second))
+	write(agent, 9, 0, 0)
+	write(browser, 1, 8, 0)
+	read(end.Add(-36 * time.Second))
+	write(browser, 1, 8, 300)
+	read(end.Add(-16 * time.Second))
+	if err := os.RemoveAll(filepath.Join(root, browser)); err != nil {
+		t.Fatal(err)
+	}
+	write(browser, 1, 0, 0)
+	read(end.Add(-5 * time.Second))
+	write(browser, 1, 2, 0)
+	write(agent, 11, 0, 0)
+	read(end)
+	write(browser, 1, 2, 30)
+	read(end.Add(time.Second))
+	c := iowatch.Case{Start: end, End: end, UserFreeze: &iowatch.UserFreeze{}}
+	s.captureUserFreezeEvidence(&c)
+	uf := c.UserFreeze
+	if uf.Evidence == nil || uf.Evidence.SwapInPaths[browser] != 330 || len(uf.Evidence.SwapInInstances[browser]) != 2 ||
+		len(uf.Evictors) != 1 || len(uf.Evictors[0].Victims) != 2 {
+		t.Fatalf("missing instances: %+v %+v", uf.Evidence, uf.Evictors)
+	}
+	got := uf.Evictors[0].Victims
+	if got[0].Instance == got[1].Instance || got[0].Matched != 8<<20 || got[1].Matched != 2<<20 {
+		t.Fatalf("merged contributions: %+v", got)
 	}
 }

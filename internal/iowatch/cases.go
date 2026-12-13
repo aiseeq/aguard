@@ -89,12 +89,13 @@ type UserFreeze struct {
 
 // UserFreezeEvidence summarizes detailed cgroup and process deltas in the freeze window.
 type UserFreezeEvidence struct {
-	From          time.Time        `json:"from"`
-	To            time.Time        `json:"to"`
-	CgroupSwapIn  []Ranked         `json:"cgroup_swapin,omitempty"`
-	SwapInPaths   map[string]int64 `json:"swapin_paths,omitempty"` // full paths, before display name grouping
-	CgroupSwapOut []Ranked         `json:"cgroup_swapout,omitempty"`
-	ProcessMajflt []Ranked         `json:"process_majflt,omitempty"`
+	From            time.Time                      `json:"from"`
+	To              time.Time                      `json:"to"`
+	CgroupSwapIn    []Ranked                       `json:"cgroup_swapin,omitempty"`
+	SwapInPaths     map[string]int64               `json:"swapin_paths,omitempty"` // full paths, before display name grouping
+	SwapInInstances map[string][]evictors.Instance `json:"swapin_instances,omitempty"`
+	CgroupSwapOut   []Ranked                       `json:"cgroup_swapout,omitempty"`
+	ProcessMajflt   []Ranked                       `json:"process_majflt,omitempty"`
 }
 
 // UserFreezeEvictor records a candidate's total and last match in the freeze lookback.
@@ -129,6 +130,10 @@ func CloneCases(cases []Case) []Case {
 			evidence := *uf.Evidence
 			evidence.CgroupSwapIn = slices.Clone(evidence.CgroupSwapIn)
 			evidence.SwapInPaths = maps.Clone(evidence.SwapInPaths)
+			evidence.SwapInInstances = maps.Clone(evidence.SwapInInstances)
+			for path, ids := range evidence.SwapInInstances {
+				evidence.SwapInInstances[path] = slices.Clone(ids)
+			}
 			evidence.CgroupSwapOut = slices.Clone(evidence.CgroupSwapOut)
 			evidence.ProcessMajflt = slices.Clone(evidence.ProcessMajflt)
 			uf.Evidence = &evidence
@@ -460,14 +465,18 @@ func (r *Recorder) FreezeEvidence(from, to time.Time) *UserFreezeEvidence {
 	}
 	sum := SumCulprits(details)
 	paths := make(map[string]int64)
+	instances := make(map[string][]evictors.Instance)
 	for _, step := range details {
 		for _, g := range step.Cgroups {
 			if g.SwapIn > 0 {
 				paths[g.Path] += g.SwapIn
+				if id, ok := step.SwapInInstances[g.Path]; ok && !slices.Contains(instances[g.Path], id) {
+					instances[g.Path] = append(instances[g.Path], id)
+				}
 			}
 		}
 	}
-	return &UserFreezeEvidence{From: from, To: to, SwapInPaths: paths, CgroupSwapIn: Rank(sum.CgroupSwapIn, 15),
+	return &UserFreezeEvidence{From: from, To: to, SwapInPaths: paths, SwapInInstances: instances, CgroupSwapIn: Rank(sum.CgroupSwapIn, 15),
 		CgroupSwapOut: Rank(sum.CgroupSwapOut, 15), ProcessMajflt: Rank(sum.ProcMajflt, 15)}
 }
 

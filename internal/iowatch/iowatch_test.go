@@ -2360,3 +2360,30 @@ func TestCollectorEmptyLeafAndMissingSwap(t *testing.T) {
 		}
 	}
 }
+
+func TestCollectorEmptyLeafReplacedBetweenPasses(t *testing.T) {
+	root := t.TempDir()
+	r := newCgroupReader(root, nil)
+	defer r.close()
+	dir := filepath.Join(root, r.userSlice, "session-1.scope")
+	read := func(at time.Time, swap int64) evictors.Instance {
+		t.Helper()
+		writeFile(t, filepath.Join(dir, "cgroup.procs"), "")
+		writeFile(t, filepath.Join(dir, "memory.stat"), "anon 10\n")
+		writeFile(t, filepath.Join(dir, "memory.swap.current"), fmt.Sprintln(swap))
+		s := Step{At: at}
+		skip, err := r.read(&s)
+		if skip != nil || err != nil || len(s.memoryGroups) != 1 || s.memoryGroups[0].Swap != swap || s.memoryGroups[0].Instance.Inode == 0 {
+			t.Fatalf("empty leaf: %+v, %v %v", s.memoryGroups, skip, err)
+		}
+		return s.memoryGroups[0].Instance
+	}
+	at := time.Now()
+	first := read(at, 4096)
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if second := read(at.Add(cgroupLeavesEvery), 8192); second == first {
+		t.Fatalf("reused empty leaf instance %+v", first)
+	}
+}

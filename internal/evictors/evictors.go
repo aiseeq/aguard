@@ -27,9 +27,17 @@ const (
 	Keep           = 60 * 24 * time.Hour
 )
 
+// Instance identifies one lifetime of a leaf directory. The initial ctime
+// also distinguishes reused inode numbers, including across boots.
+type Instance struct {
+	Inode   uint64 `json:"inode"`
+	CTimeNS int64  `json:"ctime_ns"`
+}
+
 // Group is a cgroup memory snapshot from one existing iowatch detail pass.
 type Group struct {
 	Path        string
+	Instance    Instance
 	Anon        int64
 	Swap        int64
 	SwapMissing bool // no comparable reading, even if the next value is positive
@@ -55,8 +63,13 @@ type Interval struct {
 	Swaps   []swapGrowth
 }
 
+type victimKey struct {
+	path     string
+	instance Instance
+}
+
 type swapGrowth struct {
-	path  string
+	victimKey
 	bytes int64
 }
 
@@ -86,12 +99,12 @@ func (t *Tracker) Sample(at time.Time, groups []Group) *Interval {
 	for _, g := range groups {
 		t.previous[g.Path] = g
 		old, ok := previous[g.Path]
-		if !ok || old.SwapMissing || g.SwapMissing || g.Swap <= old.Swap {
+		if !ok || old.Instance != g.Instance || old.SwapMissing || g.SwapMissing || g.Swap <= old.Swap {
 			continue
 		}
 		delta := g.Swap - old.Swap
 		total += delta
-		out.Swaps = append(out.Swaps, swapGrowth{g.Path, delta})
+		out.Swaps = append(out.Swaps, swapGrowth{victimKey{g.Path, g.Instance}, delta})
 	}
 	if total < t.swapMin {
 		return nil
@@ -99,6 +112,7 @@ func (t *Tracker) Sample(at time.Time, groups []Group) *Interval {
 	slices.SortFunc(out.Swaps, func(a, b swapGrowth) int { return cmp.Compare(a.path, b.path) })
 	for _, candidate := range groups {
 		old, ok := previous[candidate.Path]
+		ok = ok && old.Instance == candidate.Instance
 		otherSwap, otherSessions := total, len(out.Swaps)
 		if ok && !old.SwapMissing && !candidate.SwapMissing && candidate.Swap > old.Swap {
 			otherSwap -= candidate.Swap - old.Swap
@@ -152,17 +166,37 @@ type Hour struct {
 	// Store paths once per hour and the deltas once per qualifying sample,
 	// even when many candidates grew together. Each pair is [path index, bytes].
 	SwapPaths []string     `json:"swap_paths,omitempty"`
+	SwapIDs   []Instance   `json:"swap_ids,omitempty"` // parallel to SwapPaths, absent in older hours
 	Swaps     [][][2]int64 `json:"swaps,omitempty"`
+}
+
+func (h *Hour) victim(i int) victimKey {
+	key := victimKey{path: h.SwapPaths[i]}
+	if i < len(h.SwapIDs) {
+		key.instance = h.SwapIDs[i]
+	}
+	return key
+}
+
+func (h *Hour) victimIndex(key victimKey) int {
+	for i := range h.SwapPaths {
+		if h.victim(i) == key {
+			return i
+		}
+	}
+	// An hour loaded from an older daemon may already have path-only entries.
+	for len(h.SwapIDs) < len(h.SwapPaths) {
+		h.SwapIDs = append(h.SwapIDs, Instance{})
+	}
+	h.SwapPaths = append(h.SwapPaths, key.path)
+	h.SwapIDs = append(h.SwapIDs, key.instance)
+	return len(h.SwapPaths) - 1
 }
 
 func (h *Hour) addSwaps(growth []swapGrowth) int {
 	deltas := make([][2]int64, len(growth))
 	for i, g := range growth {
-		index := slices.Index(h.SwapPaths, g.path)
-		if index < 0 {
-			index = len(h.SwapPaths)
-			h.SwapPaths = append(h.SwapPaths, g.path)
-		}
+		index := h.victimIndex(g.victimKey)
 		deltas[i] = [2]int64{int64(index), g.bytes}
 	}
 	h.Swaps = append(h.Swaps, deltas)
@@ -305,7 +339,7 @@ func (a *Aggregate) Snapshot() (*Aggregate, uint64) {
 	copy.Hours = make([]Hour, len(a.Hours))
 	for i, hour := range a.Hours {
 		copy.Hours[i] = Hour{At: hour.At, Rows: slices.Clone(hour.Rows),
-			SwapPaths: slices.Clone(hour.SwapPaths), Swaps: slices.Clone(hour.Swaps)}
+			SwapPaths: slices.Clone(hour.SwapPaths), SwapIDs: slices.Clone(hour.SwapIDs), Swaps: slices.Clone(hour.Swaps)}
 		for j, deltas := range hour.Swaps {
 			copy.Hours[i].Swaps[j] = slices.Clone(deltas)
 		}
@@ -336,7 +370,7 @@ func (a *Aggregate) Prune(now time.Time) {
 		if !h.At.Before(since) {
 			break
 		}
-		h.SwapPaths, h.Swaps = nil, nil
+		h.SwapPaths, h.SwapIDs, h.Swaps = nil, nil, nil
 		for i := range h.Rows {
 			if h.Rows[i].Matches != nil {
 				h.Rows[i].Matches = nil
@@ -429,9 +463,10 @@ func Load(path string, now time.Time) (*Aggregate, error) {
 // Victim records a pairwise coincidence, not an allocation. Two victims can
 // both coincide with the same anon growth, so these amounts must not be added.
 type Victim struct {
-	Cgroup  string    `json:"cgroup"`
-	Matched int64     `json:"matched_swap"`
-	At      time.Time `json:"at"` // last contribution for this pair
+	Instance Instance  `json:"instance,omitzero"`
+	Cgroup   string    `json:"cgroup"`
+	Matched  int64     `json:"matched_swap"`
+	At       time.Time `json:"at"` // last contribution for this pair
 }
 
 // TimedRow represents one candidate across the window, with its latest qualifying sample.
@@ -443,6 +478,34 @@ type TimedRow struct {
 	Victims         []Victim
 }
 
+func (h *Hour) addVictims(pairs map[victimKey]Victim, m match, at time.Time, candidate string, swapIn map[string][]Instance) {
+	if m.Sample <= 0 || m.Sample > len(h.Swaps) {
+		return
+	}
+	for _, d := range h.Swaps[m.Sample-1] {
+		if d[0] < 0 || d[0] >= int64(len(h.SwapPaths)) {
+			continue
+		}
+		key := h.victim(int(d[0]))
+		if key.path == candidate {
+			continue
+		}
+		// Path-only history is still available in TimedRows, but cannot
+		// establish that the group doing swap-in was alive at this match.
+		if swapIn != nil && (key.instance.Inode == 0 || !slices.Contains(swapIn[key.path], key.instance)) {
+			continue
+		}
+		v := pairs[key]
+		v.Cgroup, v.Instance = key.path, key.instance
+		// m.Bytes already caps anon by the sum of other positive deltas.
+		v.Matched += min(m.Bytes, d[1])
+		if at.After(v.At) {
+			v.At = at
+		}
+		pairs[key] = v
+	}
+}
+
 // TimedRows ranks matches in [since, until]. The flag marks skipped
 // contributions from overlapping hours with no individual timestamps.
 func (a *Aggregate) TimedRows(since, until time.Time, top int) ([]TimedRow, bool) {
@@ -451,16 +514,16 @@ func (a *Aggregate) TimedRows(since, until time.Time, top int) ([]TimedRow, bool
 
 // FreezeRows keeps all candidates until the caller has selected the ones
 // linked to swap-in in this freeze. Display names can merge unrelated scopes.
-func (a *Aggregate) FreezeRows(since, until time.Time, swapIn map[string]int64) ([]TimedRow, bool) {
+func (a *Aggregate) FreezeRows(since, until time.Time, swapIn map[string][]Instance) ([]TimedRow, bool) {
 	if swapIn == nil {
-		swapIn = map[string]int64{}
+		swapIn = map[string][]Instance{}
 	}
 	return a.timedRows(since, until, -1, swapIn)
 }
 
-func (a *Aggregate) timedRows(since, until time.Time, top int, swapIn map[string]int64) ([]TimedRow, bool) {
+func (a *Aggregate) timedRows(since, until time.Time, top int, swapIn map[string][]Instance) ([]TimedRow, bool) {
 	byKey := make(map[candidateKey]TimedRow)
-	pairs := make(map[candidateKey]map[string]Victim)
+	pairs := make(map[candidateKey]map[victimKey]Victim)
 	missing := false
 	for _, h := range a.Hours {
 		if h.At.After(until) || !h.At.Add(time.Hour).After(since) {
@@ -481,29 +544,10 @@ func (a *Aggregate) timedRows(since, until time.Time, top int, swapIn map[string
 					x.At, x.Process = at, m.Process
 				}
 				byKey[key] = x
-				if m.Sample <= 0 || m.Sample > len(h.Swaps) {
-					continue // pre-collector contribution
-				}
 				if pairs[key] == nil {
-					pairs[key] = make(map[string]Victim)
+					pairs[key] = make(map[victimKey]Victim)
 				}
-				for _, d := range h.Swaps[m.Sample-1] {
-					if d[0] < 0 || d[0] >= int64(len(h.SwapPaths)) {
-						continue
-					}
-					path := h.SwapPaths[d[0]]
-					if path == r.Cgroup || swapIn != nil && swapIn[path] == 0 {
-						continue
-					}
-					v := pairs[key][path]
-					v.Cgroup = path
-					// m.Bytes already caps anon by the sum of other positive deltas.
-					v.Matched += min(m.Bytes, d[1])
-					if at.After(v.At) {
-						v.At = at
-					}
-					pairs[key][path] = v
-				}
+				h.addVictims(pairs[key], m, at, r.Cgroup, swapIn)
 			}
 		}
 	}
@@ -516,7 +560,8 @@ func (a *Aggregate) timedRows(since, until time.Time, top int, swapIn map[string
 			if n := cmp.Compare(b.Matched, a.Matched); n != 0 {
 				return n
 			}
-			return cmp.Compare(a.Cgroup, b.Cgroup)
+			return cmp.Or(cmp.Compare(a.Cgroup, b.Cgroup),
+				cmp.Compare(a.Instance.CTimeNS, b.Instance.CTimeNS), cmp.Compare(a.Instance.Inode, b.Instance.Inode))
 		})
 		rows = append(rows, row)
 	}

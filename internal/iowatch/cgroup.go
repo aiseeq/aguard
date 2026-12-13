@@ -51,6 +51,7 @@ type cgroupReader struct {
 }
 
 type cgroupEntry struct {
+	instance                                evictors.Instance
 	ioStat, memStat, ioPSI, memPSI, cpuStat cachedFile
 	io                                      [][ioFields]int64 // накопительные по устройствам
 	swapIn, swapOut, majflt                 int64
@@ -138,6 +139,12 @@ func (r *cgroupReader) read(s *Step) (skipped, err error) {
 			}
 			s.Cgroups = append(s.Cgroups, item)
 		}
+		if item.SwapIn > 0 {
+			if s.SwapInInstances == nil {
+				s.SwapInInstances = make(map[string]evictors.Instance)
+			}
+			s.SwapInInstances[item.Path] = g.instance
+		}
 		err = r.addMemoryGroup(s, rel, g, item.AnonB)
 		if err != nil {
 			if failed++; first == nil {
@@ -165,11 +172,6 @@ func (r *cgroupReader) readEmptyPages(s *Step, totals *CgroupPageTotals) (comple
 	// Пустые листья могут ещё держать грязные страницы после выхода последнего процесса.
 	for _, rel := range r.emptyLeaves {
 		f := r.emptyStats[rel]
-		if f == nil {
-			f = &cgroupEntry{memStat: cachedFile{path: filepath.Join(r.root, rel, "memory.stat")},
-				swapCurrent: cachedFile{path: filepath.Join(r.root, rel, "memory.swap.current")}}
-			r.emptyStats[rel] = f
-		}
 		var data []byte
 		var e error
 		r.buf, data, e = f.memStat.read(r.buf)
@@ -224,7 +226,7 @@ func cgroupActive(g Cgroup) bool {
 // Anon remains a candidate machine-wide. A missing swap reading breaks the
 // pair of samples, so returning counters cannot look like growth from zero.
 func (r *cgroupReader) addMemoryGroup(s *Step, rel string, entry *cgroupEntry, anon int64) error {
-	group := evictors.Group{Path: "/" + rel, Anon: anon}
+	group := evictors.Group{Path: "/" + rel, Instance: entry.instance, Anon: anon}
 	var err error
 	if strings.HasPrefix(rel, r.userSlice) {
 		group.Session = isAgentScope(rel)
@@ -363,14 +365,18 @@ func (r *cgroupReader) refresh(now time.Time) error {
 			graftSeen[path] = true
 			graftLeaves = append(graftLeaves, path)
 		}
-		if r.groups[rel] == nil {
-			base := filepath.Join(r.root, rel)
-			created, err := createdAfter(base, prev)
-			if err != nil {
-				return err
+		id := tree.instances[rel]
+		g := r.groups[rel]
+		if g == nil || g.instance.Inode != id.Inode {
+			// A unit may be replaced between two walks without an absent
+			// sample. Never keep open counters from its old directory.
+			if g != nil {
+				g.close()
 			}
+			base := filepath.Join(r.root, rel)
+			created := !prev.IsZero() && id.CTimeNS > prev.UnixNano()
 			file := func(name string) cachedFile { return cachedFile{path: filepath.Join(base, name)} }
-			r.groups[rel] = &cgroupEntry{ioStat: file("io.stat"), memStat: file("memory.stat"), ioPSI: file("io.pressure"),
+			r.groups[rel] = &cgroupEntry{instance: id, ioStat: file("io.stat"), memStat: file("memory.stat"), ioPSI: file("io.pressure"),
 				memPSI: file("memory.pressure"), cpuStat: file("cpu.stat"), swapCurrent: file("memory.swap.current"), io: make([][ioFields]int64, len(r.devices)),
 				primed: r.newEmpty[rel] || created}
 		}
@@ -382,20 +388,24 @@ func (r *cgroupReader) refresh(now time.Time) error {
 		}
 	}
 	newEmpty := map[string]bool{}
-	for _, rel := range tree.empty {
-		created, err := createdAfter(filepath.Join(r.root, rel), prev)
-		if err != nil {
-			return err
-		}
-		if created {
-			newEmpty[rel] = true
-		}
-	}
-	r.newEmpty = newEmpty
 	empty := make(map[string]bool, len(tree.empty))
 	for _, rel := range tree.empty {
 		empty[rel] = true
+		id := tree.instances[rel]
+		if !prev.IsZero() && id.CTimeNS > prev.UnixNano() {
+			newEmpty[rel] = true
+		}
+		f := r.emptyStats[rel]
+		if f == nil || f.instance.Inode != id.Inode {
+			if f != nil {
+				f.close()
+			}
+			r.emptyStats[rel] = &cgroupEntry{instance: id,
+				memStat:     cachedFile{path: filepath.Join(r.root, rel, "memory.stat")},
+				swapCurrent: cachedFile{path: filepath.Join(r.root, rel, "memory.swap.current")}}
+		}
 	}
+	r.newEmpty = newEmpty
 	for rel, f := range r.emptyStats {
 		if !empty[rel] {
 			f.close()
@@ -420,23 +430,6 @@ func (r *cgroupReader) refresh(now time.Time) error {
 	}
 	r.dropCapFiles(keep)
 	return nil
-}
-
-// createdAfter — папка cgroup создана после t (время папки — её создание; первый обход — нет).
-// Пропавшая папка — не новая: следующий обход её уберёт.
-func createdAfter(dir string, t time.Time) (bool, error) {
-	if t.IsZero() {
-		return false, nil
-	}
-	var st syscall.Stat_t
-	err := syscall.Stat(dir, &st)
-	if errors.Is(err, syscall.ENOENT) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("время создания %s: %w", dir, err)
-	}
-	return time.Unix(st.Ctim.Unix()).After(t), nil
 }
 
 // readGroup читает пять файлов листа и считает дельты. Нет io.stat, memory.stat или cpu.stat
@@ -499,6 +492,7 @@ func (r *cgroupReader) readGroup(rel string, g *cgroupEntry) (Cgroup, error) {
 
 // cgroupTree — итог обхода: листья с процессами и без (пути от root), внутренние папки со временем.
 type cgroupTree struct {
+	instances     map[string]evictors.Instance
 	leaves, empty []string
 	inner         map[string]time.Time
 }
@@ -506,7 +500,7 @@ type cgroupTree struct {
 // walkCgroups обходит дерево cgroup: листья (без подпапок) с непустым cgroup.procs — по правилу
 // cgroup v2 процессы с контроллерами живут только в листьях.
 func walkCgroups(root string) (cgroupTree, error) {
-	tree := cgroupTree{inner: map[string]time.Time{}}
+	tree := cgroupTree{inner: map[string]time.Time{}, instances: map[string]evictors.Instance{}}
 	buf := make([]byte, 16)
 	var walk func(dir, rel string) error
 	walk = func(dir, rel string) error {
@@ -542,6 +536,8 @@ func walkCgroups(root string) (cgroupTree, error) {
 		if err != nil {
 			return err
 		}
+		st := info.Sys().(*syscall.Stat_t)
+		tree.instances[rel] = evictors.Instance{Inode: st.Ino, CTimeNS: st.Ctim.Nano()}
 		if populated {
 			tree.leaves = append(tree.leaves, rel)
 		} else {
