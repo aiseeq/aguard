@@ -26,6 +26,7 @@ type MachineSecond struct {
 	Dirty              int64     `json:"dirty,omitempty"`
 	Writeback          int64     `json:"writeback,omitempty"`
 	SwapIn             int64     `json:"swapin,omitempty"`
+	SwapOut            *int64    `json:"swapout,omitempty"` // nil в старых рядах, где pswpout не сохранялся
 	Majflt             int64     `json:"majflt,omitempty"`
 	MemAvail           int64     `json:"mem_avail,omitempty"`       // байт
 	SwapUsed           int64     `json:"swap_used,omitempty"`       // байт
@@ -42,7 +43,7 @@ type secondRow struct {
 	at, readB, writeB                                             int64 // at — unix-секунды
 	vrateMin, vrateLast                                           int32 // сотые доли процента; -1 — нет данных
 	ioFull, ioSome, memFull, stall, wAwait, inflight              int32
-	flushes, swapIn, majflt, dirtyKiB, writebackKiB               int32
+	flushes, swapIn, swapOut, majflt, dirtyKiB, writebackKiB      int32
 	cpuSome, runnable, memAvailKiB, swapUsedKiB, graftSliceMemKiB int32
 	btrfsCommitCurMS, btrfsCommits, btrfsCommitLastMS             int32
 }
@@ -62,6 +63,9 @@ func (r *secondRow) second() MachineSecond {
 		BtrfsCommitCurMS: int64(r.btrfsCommitCurMS), BtrfsCommits: int64(r.btrfsCommits), BtrfsCommitLastMS: int64(r.btrfsCommitLastMS),
 		SwapIn: int64(r.swapIn), Majflt: int64(r.majflt), CPUSomeMS: int64(r.cpuSome), RunnableMax: int64(r.runnable),
 		MemAvail: int64(r.memAvailKiB) << 10, SwapUsed: int64(r.swapUsedKiB) << 10, GraftSliceMem: graftBytes, GraftSliceMemKnown: known}
+	if r.swapOut >= 0 {
+		sec.SwapOut = new(int64(r.swapOut))
+	}
 	if r.vrateMin >= 0 {
 		v := float64(r.vrateMin) / 100
 		sec.VRateMin = &v
@@ -80,11 +84,14 @@ func rowOf(s *MachineSecond) secondRow {
 	}
 	row := secondRow{at: s.At.Unix(), readB: s.ReadB, writeB: s.WriteB, ioFull: i32(s.IOFullMS), ioSome: i32(s.IOSomeMS),
 		memFull: i32(s.MemFullMS), stall: i32(s.StallMS), wAwait: i32(s.WAwaitMS), inflight: i32(s.InFlightMax),
-		flushes: i32(s.Flushes), swapIn: i32(s.SwapIn), majflt: i32(s.Majflt), dirtyKiB: i32(s.Dirty >> 10),
+		flushes: i32(s.Flushes), swapIn: i32(s.SwapIn), swapOut: -1, majflt: i32(s.Majflt), dirtyKiB: i32(s.Dirty >> 10),
 		writebackKiB: i32(s.Writeback >> 10), cpuSome: i32(s.CPUSomeMS), runnable: i32(s.RunnableMax),
 		memAvailKiB: i32(s.MemAvail >> 10), swapUsedKiB: i32(s.SwapUsed >> 10), graftSliceMemKiB: graftMem,
 		btrfsCommitCurMS: i32(s.BtrfsCommitCurMS), btrfsCommits: i32(s.BtrfsCommits), btrfsCommitLastMS: i32(s.BtrfsCommitLastMS),
 		vrateMin: -1, vrateLast: -1}
+	if s.SwapOut != nil {
+		row.swapOut = i32(*s.SwapOut)
+	}
 	if s.VRateMin != nil {
 		row.vrateMin = i32(int64(math.Round(*s.VRateMin * 100)))
 	}
@@ -96,12 +103,12 @@ func rowOf(s *MachineSecond) secondRow {
 
 // secondAcc — идущая секунда: суммы быстрых шагов в их единицах.
 type secondAcc struct {
-	at                                                int64 // unix-секунды; 0 — секунды нет
-	ioFull, ioSome, memFull, cpuSome, stall           int64 // мкс
-	rd, wr, wms, wios, inflight, flush, swap, majflt  int64
-	runnable                                          int64 // пик
-	vrateMin, vrateLast                               int32 // сотые доли процента; -1 — нет данных
-	btrfsCommitCurMS, btrfsCommits, btrfsCommitLastMS int32
+	at                                                        int64 // unix-секунды; 0 — секунды нет
+	ioFull, ioSome, memFull, cpuSome, stall                   int64 // мкс
+	rd, wr, wms, wios, inflight, flush, swap, swapOut, majflt int64
+	runnable                                                  int64 // пик
+	vrateMin, vrateLast                                       int32 // сотые доли процента; -1 — нет данных
+	btrfsCommitCurMS, btrfsCommits, btrfsCommitLastMS         int32
 }
 
 // detailLast — последние значения детального прохода: идут в секунды, закрытые после него. Байты.
@@ -187,6 +194,7 @@ func (s *Series) step(st *Step, stallUS int64, interval time.Duration) {
 	c.inflight = max(c.inflight, st.InFlight)
 	c.flush += st.FIOS
 	c.swap += st.SwapIn
+	c.swapOut += st.SwapOut
 	c.majflt += st.Majflt
 	c.btrfsCommitCurMS = max(c.btrfsCommitCurMS, i32(st.BtrfsCommitCurMS))
 	c.btrfsCommits = i32(int64(c.btrfsCommits) + st.BtrfsCommits)
@@ -216,7 +224,7 @@ func (s *Series) flush() {
 	c, d := &s.cur, &s.last
 	s.push(secondRow{at: c.at, readB: c.rd, writeB: c.wr, vrateMin: c.vrateMin, vrateLast: c.vrateLast, ioFull: i32(c.ioFull / 1000), ioSome: i32(c.ioSome / 1000),
 		memFull: i32(c.memFull / 1000), stall: i32(c.stall / 1000), wAwait: i32(AwaitMS(c.wms, c.wios)), inflight: i32(c.inflight),
-		flushes: i32(c.flush), swapIn: i32(c.swap), majflt: i32(c.majflt), dirtyKiB: i32(d.dirty >> 10), writebackKiB: i32(d.writeback >> 10),
+		flushes: i32(c.flush), swapIn: i32(c.swap), swapOut: i32(c.swapOut), majflt: i32(c.majflt), dirtyKiB: i32(d.dirty >> 10), writebackKiB: i32(d.writeback >> 10),
 		cpuSome: i32(c.cpuSome / 1000), runnable: i32(c.runnable), memAvailKiB: i32(d.memAvail >> 10), swapUsedKiB: i32(d.swapUsed >> 10), graftSliceMemKiB: rowGraftMemKiB(d),
 		btrfsCommitCurMS: c.btrfsCommitCurMS, btrfsCommits: c.btrfsCommits, btrfsCommitLastMS: c.btrfsCommitLastMS})
 	s.cur = secondAcc{}

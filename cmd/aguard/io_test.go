@@ -546,6 +546,67 @@ func TestReportSeparatesUserFreezeFromMachineSummaryAndKindFilter(t *testing.T) 
 	}
 }
 
+func TestUserFreezeReportLegacyAndMissingData(t *testing.T) {
+	const legacy = `{"start":"2026-12-12T19:56:08+01:00","end":"2026-12-12T19:56:08+01:00","user_freeze":{"machine":[{"at":"2026-12-12T19:56:08+01:00","swapin":12231}],"snapshot_complete":true}}`
+	var c iowatch.Case
+	if err := json.Unmarshal([]byte(legacy), &c); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want []string, absent ...string) {
+		t.Helper()
+		var out bytes.Buffer
+		writeUserFreezeCase(&out, &c)
+		for _, text := range []string{out.String(), (&ioService{}).freezeLetterText("", &c)} {
+			for _, part := range want {
+				if !strings.Contains(text, part) {
+					t.Errorf("missing %q: %s", part, text)
+				}
+			}
+			for _, part := range append(absent, "своп in/out", "01.01 00:00:00") {
+				if strings.Contains(text, part) {
+					t.Errorf("unexpected %q: %s", part, text)
+				}
+			}
+		}
+	}
+	check([]string{"Детальные данные окна не сохранены", "своп in 12231 стр"}, "нет кандидатов")
+	uf := c.UserFreeze
+	uf.Evidence = &iowatch.UserFreezeEvidence{From: c.Start, To: c.End}
+	check([]string{"жертвы swap-in по cgroup: нет данных", "majflt процессов: нет данных", "swap-out по cgroup: нет данных", "нет кандидатов за 24 ч"}, "не сохранены")
+	uf.EvictorLoadError = "повреждение файла"
+	check([]string{"Ошибка загрузки сводки вытеснений: повреждение файла"}, "нет кандидатов")
+	uf.EvictorLoadError = ""
+	uf.EvictorTimesMissing = true
+	check([]string{"время вкладов не сохранялось"}, "нет кандидатов")
+	uf.EvictorTimesMissing = false
+	// 0cab8eb5 recorded the hour range, without a timestamp for each candidate.
+	if err := json.Unmarshal([]byte(`[{"cgroup":"/old","matched_swap":2097152,"from":"2026-12-12T18:00:00+01:00","to":"2026-12-12T19:00:00+01:00"}]`), &uf.Evictors); err != nil {
+		t.Fatal(err)
+	}
+	check([]string{"/old: совпало 2.0 МиБ, время последнего вклада не сохранялось"}, "18:00:00", "нет кандидатов")
+}
+
+func TestUserFreezeReportLeadExcerptLeavesRouteTextIntact(t *testing.T) {
+	at := time.Date(2026, 12, 12, 19, 56, 8, 0, time.Local)
+	uf := &iowatch.UserFreeze{SnapshotComplete: true, Evidence: &iowatch.UserFreezeEvidence{From: at, To: at}}
+	for _, name := range []string{"one", "two", "three", "four"} {
+		uf.Evictors = append(uf.Evictors, iowatch.UserFreezeEvictor{Cgroup: "/" + name, At: at, Matched: 1 << 20})
+		uf.Evidence.CgroupSwapIn = append(uf.Evidence.CgroupSwapIn, iowatch.Ranked{Name: name, Value: 2})
+	}
+	s := ioService{cases: []iowatch.Case{{Start: at.Add(-time.Second), End: at, UserFreeze: uf}}}
+	rc := []ioroute.Case{{Start: at, UserFreeze: true, Text: "freeze"}, {Start: at, Text: "machine"}, {Start: at.Add(time.Hour), UserFreeze: true, Text: "other"}}
+	got := s.leadLetterCases(rc)
+	if rc[0].Text != "freeze" || !strings.HasPrefix(got[0].Text, "freeze\n") || !strings.Contains(got[0].Text, "/three:") || strings.Contains(got[0].Text, "four") ||
+		got[1].Text != "machine" || got[2].Text != "other" {
+		t.Fatalf("lead letter = %+v, source = %+v", got, rc)
+	}
+	var report bytes.Buffer
+	writeUserFreezeCase(&report, &s.cases[0])
+	if !strings.Contains(report.String(), "four: 2 стр") || !strings.Contains(report.String(), "/four:") {
+		t.Fatalf("report truncated by letter limit: %s", report.String())
+	}
+}
+
 // Старые снимки событий — через тот же Recorder в сводки; в файл службы — только при остановленной
 // службе (в тесте её нет), с -remove снимки удаляются, ручные остаются. Не файл службы — службу не спрашивают:
 // systemctl в PATH подменён и оставляет метку.

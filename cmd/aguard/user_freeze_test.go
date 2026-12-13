@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/evictors"
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"golang.org/x/sys/unix"
 )
@@ -400,7 +401,9 @@ func TestUserFreezePSIWindowDoesNotTreatShortHistoryAsReady(t *testing.T) {
 
 func TestUserFreezeSnapshotWaitsUntilEpisodeEndPlusTwentySeconds(t *testing.T) {
 	base := time.Now().Truncate(time.Second)
-	s := &ioService{series: iowatch.NewSeries(time.Second)}
+	rec := iowatch.NewRecorder(iowatch.Default())
+	rec.Detail(iowatch.Step{At: base, Cgroups: []iowatch.Cgroup{{Path: "/user.slice/chrome.service", SwapIn: 7}}})
+	s := &ioService{series: iowatch.NewSeries(time.Second), rec: rec}
 	s.cases = []iowatch.Case{{Start: base, End: base.Add(40 * time.Second), UserFreeze: &iowatch.UserFreeze{}}}
 	s.refreshUserFreezeSnapshots(base.Add(25 * time.Second))
 	if s.cases[0].UserFreeze.SnapshotComplete {
@@ -409,6 +412,123 @@ func TestUserFreezeSnapshotWaitsUntilEpisodeEndPlusTwentySeconds(t *testing.T) {
 	s.refreshUserFreezeSnapshots(base.Add(61 * time.Second))
 	if !s.cases[0].UserFreeze.SnapshotComplete {
 		t.Fatal("snapshot did not complete after the end of the episode plus 20 seconds")
+	}
+	if got := s.cases[0].UserFreeze.Evidence; got == nil || len(got.CgroupSwapIn) != 1 || got.CgroupSwapIn[0].Value != 7 {
+		t.Fatalf("snapshot completed without capturing swap-in evidence: %+v", got)
+	}
+}
+
+func TestUserFreezeCapturesSwapAndMajfltDetailsWithHourlyEvictor(t *testing.T) {
+	base := time.Now().Truncate(time.Second)
+	rec := iowatch.NewRecorder(iowatch.Default())
+	rec.Detail(iowatch.Step{At: base, Cgroups: []iowatch.Cgroup{{Path: "/user.slice/chrome.service", SwapIn: 7, SwapOut: 3}},
+		Processes: []iowatch.Process{{PID: 42, Start: 1, Comm: "chrome", Majflt: 11}}})
+	agg := evictors.NewAggregate()
+	agg.Add(&evictors.Interval{At: base.Add(-time.Hour), Changes: []evictors.Change{{Path: "/user.slice/agent-owner-9.scope",
+		Session: true, Process: "agent", Anon: 2 << 20, OtherSwap: 5 << 20, Candidate: true}}})
+	s := &ioService{rec: rec, evictors: agg}
+	c := iowatch.Case{Start: base.Add(time.Second), End: base.Add(2 * time.Second), UserFreeze: &iowatch.UserFreeze{}}
+	s.captureUserFreezeEvidence(&c)
+	if got := c.UserFreeze.Evidence; got == nil || len(got.CgroupSwapIn) != 1 || got.CgroupSwapIn[0].Value != 7 ||
+		len(got.CgroupSwapOut) != 1 || got.CgroupSwapOut[0].Value != 3 || len(got.ProcessMajflt) != 1 || got.ProcessMajflt[0].Value != 11 {
+		t.Fatalf("freeze detail evidence = %+v", got)
+	}
+	if len(c.UserFreeze.Evictors) != 1 || c.UserFreeze.Evictors[0].Process != "agent" {
+		t.Fatalf("hourly evictor evidence = %+v", c.UserFreeze.Evictors)
+	}
+}
+
+func TestUserFreezeSwapReportAndLeadLetter(t *testing.T) {
+	a, _ := testIOApp(t)
+	var logged bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logged, nil))
+	s := testIOService(t, a)
+	cfg := iowatch.Default()
+	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+	s.cfg = cfg
+	s.setRoute(cfg)
+	s.rec = iowatch.NewRecorder(cfg)
+	s.rec.Attach(s.series, nil, nil)
+	at := time.Date(2026, 12, 12, 19, 56, 8, 0, time.Local)
+	age := int64(5500)
+	s.cases = []iowatch.Case{{Start: at, End: at, UserFreeze: &iowatch.UserFreeze{
+		InputAgeMS: &age, Sources: []iowatch.UserFreezeSource{{Kind: "kwin", At: at}},
+	}}}
+	// Рост свопа виден у другой сессии. Chrome виден отдельно в дельтах swap-in.
+	tr := evictors.NewTracker(0, 0)
+	groups := []evictors.Group{{Path: "/agents.slice/other.scope", Session: true},
+		{Path: "/agents.slice/agent-job.scope", Session: true}, {Path: "/system.slice/db.service"}}
+	tr.Sample(at.Add(-2*time.Hour), groups)
+	groups[0].Swap, groups[1].Anon = 8<<20, 8<<20
+	s.evictors.Add(tr.Sample(at.Add(-time.Hour), groups))
+	groups[0].Swap, groups[2].Anon = 12<<20, 4<<20
+	s.evictors.Add(tr.Sample(at.Add(-time.Minute), groups))
+	groups[0].Swap, groups[2].Anon = 50<<20, 42<<20
+	s.evictors.Add(tr.Sample(at.Add(10*time.Second), groups))
+	s.rec.Step(iowatch.Step{At: at, SwapIn: 120, SwapOut: 2})
+	s.rec.Step(iowatch.Step{At: at.Add(500 * time.Millisecond), SwapIn: 180, SwapOut: 5})
+	s.rec.Detail(iowatch.Step{At: at, Cgroups: []iowatch.Cgroup{{Path: "/app.slice/chrome.service", SwapIn: 300, SwapOut: 7}},
+		Processes: []iowatch.Process{{PID: 42, Start: 1, Comm: "chrome", Majflt: 11}}})
+	s.rec.Step(iowatch.Step{At: at.Add(time.Second)})
+	s.rec.Step(iowatch.Step{At: at.Add(2 * time.Second)})
+
+	check := func(text string) {
+		t.Helper()
+		for _, want := range []string{"жертвы swap-in по cgroup", "chrome.service: 300 стр", "swap-out по cgroup", "chrome.service: 7 стр",
+			"majflt процессов", "chrome(42): 11", "своп in/out 300/7 стр", "своп in/out 0/0 стр",
+			"Кандидаты: рост anon при росте свопа", "связь с жертвами не доказана",
+			"/agents.slice/agent-job.scope: совпало 8.0 МиБ, время последнего вклада 12.12 18:56:08",
+			"/system.slice/db.service: совпало 4.0 МиБ, время последнего вклада 12.12 19:55:08"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("missing %q in %s", want, text)
+			}
+		}
+		if strings.Index(text, "agent-job.scope") >= strings.Index(text, "db.service") || strings.Contains(text, "не сохранены") {
+			t.Errorf("wrong order or missing evidence: %s", text)
+		}
+	}
+
+	// Fast loop at +20 s before the first snapshot tick.
+	s.routeReadyUserFreezes(at.Add(20 * time.Second))
+	s.letters.Wait()
+	if !strings.Contains(logged.String(), "to=lead") || s.cases[0].UserFreeze.SnapshotComplete {
+		t.Fatalf("early letter: %s", logged.String())
+	}
+	check(logged.String())
+	s.refreshUserFreezeSnapshots(at.Add(21 * time.Second))
+	if err := iowatch.SaveCases(s.path, s.cases); err != nil {
+		t.Fatal(err)
+	}
+	cases, err := iowatch.LoadCases(s.path)
+	if err != nil || len(cases) != 1 {
+		t.Fatalf("reloaded %v: %v", cases, err)
+	}
+	var report bytes.Buffer
+	writeUserFreezeCase(&report, &cases[0])
+	check(report.String())
+	check((&ioService{}).freezeLetterText("", &cases[0]))
+}
+
+func TestUserFreezeSwapWindowAndNoDetails(t *testing.T) {
+	at := time.Date(2026, 12, 12, 19, 56, 8, 0, time.Local)
+	s := ioService{rec: iowatch.NewRecorder(iowatch.Default()), evictors: evictors.NewAggregate()}
+	c := iowatch.Case{Start: at, End: at.Add(time.Second), UserFreeze: &iowatch.UserFreeze{}}
+	add := func(when time.Time, n int64) {
+		s.rec.Detail(iowatch.Step{At: when, Cgroups: []iowatch.Cgroup{{Path: "/victim", SwapIn: n}},
+			Processes: []iowatch.Process{{PID: 1, Comm: "app", Majflt: n}}})
+	}
+	add(c.Start.Add(-20*time.Second), 1000)
+	s.captureUserFreezeEvidence(&c)
+	if c.UserFreeze.Evidence != nil {
+		t.Fatal("empty window reported as measured")
+	}
+	add(c.Start.Add(-19*time.Second), 10)
+	add(c.End.Add(20*time.Second), 20)
+	add(c.End.Add(20*time.Second+time.Nanosecond), 1000)
+	s.captureUserFreezeEvidence(&c)
+	e := c.UserFreeze.Evidence
+	if e == nil || len(e.CgroupSwapIn) != 1 || e.CgroupSwapIn[0].Value != 30 || len(e.ProcessMajflt) != 1 || e.ProcessMajflt[0].Value != 30 {
+		t.Fatalf("wrong window: %+v", e)
 	}
 }
 
@@ -672,8 +792,15 @@ func TestCloneCasesDetachesUserFreezeEvidenceForAsyncReaders(t *testing.T) {
 	original := []iowatch.Case{{UserFreeze: &iowatch.UserFreeze{
 		Sources: []iowatch.UserFreezeSource{{Kind: "kwin"}}, Machine: []iowatch.MachineSecond{{ReadB: 1}},
 		Overlaps: []time.Time{time.Now()}, InputAgeMS: &age,
+		Evictors: []iowatch.UserFreezeEvictor{{Cgroup: "/agent.slice"}},
+		Evidence: &iowatch.UserFreezeEvidence{CgroupSwapIn: []iowatch.Ranked{{Value: 9}}},
 	}}}
 	copy := iowatch.CloneCases(original)
+	original[0].UserFreeze.Evictors[0].Cgroup = "/changed.slice"
+	original[0].UserFreeze.Evidence.CgroupSwapIn[0].Value = 99
+	if copy[0].UserFreeze.Evictors[0].Cgroup != "/agent.slice" || copy[0].UserFreeze.Evidence.CgroupSwapIn[0].Value != 9 {
+		t.Fatalf("evictor evidence is not detached: %+v", copy[0].UserFreeze.Evictors)
+	}
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {

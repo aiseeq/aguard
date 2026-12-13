@@ -11,6 +11,33 @@ import (
 	"time"
 )
 
+func TestSeriesRetainsPerSecondSwapOut(t *testing.T) {
+	at := time.Date(2026, 12, 12, 19, 56, 8, 0, time.UTC)
+	series := NewSeries(time.Minute)
+	series.Add(MachineSecond{At: at.Add(-time.Second), SwapIn: 12231}) // legacy
+	series.step(&Step{At: at, SwapIn: 3, SwapOut: 4}, 0, time.Second)
+	series.step(&Step{At: at.Add(time.Millisecond), SwapIn: 4, SwapOut: 7}, 0, time.Millisecond)
+	series.step(&Step{At: at.Add(time.Second)}, 0, time.Second)
+	series.step(&Step{At: at.Add(2 * time.Second)}, 0, time.Second)
+	path := filepath.Join(t.TempDir(), "series.jsonl")
+	if err := SaveSeries(path, series.Rows(time.Time{}).Seconds()); err != nil {
+		t.Fatal(err)
+	}
+	seconds, err := LoadSeries(path, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded := NewSeries(time.Minute)
+	for _, second := range seconds {
+		reloaded.Add(second)
+	}
+	rows := reloaded.Rows(time.Time{}).Seconds()
+	if len(rows) != 3 || rows[0].SwapOut != nil || rows[1].SwapIn != 7 || rows[1].SwapOut == nil || *rows[1].SwapOut != 11 ||
+		rows[2].SwapOut == nil || *rows[2].SwapOut != 0 {
+		t.Fatalf("per-second swap in/out = %+v", rows)
+	}
+}
+
 func BenchmarkSeriesResponse93600(b *testing.B) {
 	const count = 93_600
 	series := NewSeries(26 * time.Hour)

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/guiwatch"
+	"github.com/aiseeq/aguard/internal/ioroute"
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/noatime"
 )
@@ -630,11 +631,104 @@ func writeUserFreezeCase(w io.Writer, c *iowatch.Case) {
 		fmt.Fprintf(w, "; пересекает случаи: %s", strings.Join(timeLabels(uf.Overlaps), ", "))
 	}
 	fmt.Fprintln(w)
+	writeFreezeDetails(w, uf, 15)
 	for i := range uf.Machine {
 		row := &uf.Machine[i]
-		fmt.Fprintf(w, "  %s: диск R/W %.0f/%.0f МБ; своп in %d стр; PSI CPU %d мс; память доступна %.0f МБ, своп занят %.0f МБ; коммит btrfs %d мс\n",
-			row.At.Format("15:04:05"), megabytes(row.ReadB), megabytes(row.WriteB), row.SwapIn, row.CPUSomeMS,
+		fmt.Fprintf(w, "  %s: диск R/W %.0f/%.0f МБ; %s; PSI CPU %d мс; память доступна %.0f МБ, своп занят %.0f МБ; коммит btrfs %d мс\n",
+			row.At.Format("15:04:05"), megabytes(row.ReadB), megabytes(row.WriteB), freezeSwap(row), row.CPUSomeMS,
 			megabytes(row.MemAvail), megabytes(row.SwapUsed), max(row.BtrfsCommitCurMS, row.BtrfsCommitLastMS))
+	}
+}
+
+func freezeSwap(row *iowatch.MachineSecond) string {
+	if row.SwapOut == nil {
+		return fmt.Sprintf("своп in %d стр", row.SwapIn)
+	}
+	return fmt.Sprintf("своп in/out %d/%d стр", row.SwapIn, *row.SwapOut)
+}
+
+// Только текст для лида. В очереди маршрута и в тикетах остаются исходные строки.
+func (s *ioService) leadLetterCases(cases []ioroute.Case) []ioroute.Case {
+	out := slices.Clone(cases)
+	for i := range out {
+		if !out[i].UserFreeze {
+			continue
+		}
+		for j := len(s.cases) - 1; j >= 0; j-- {
+			c := &s.cases[j]
+			if c.UserFreeze == nil || out[i].Start.Before(c.Start) || out[i].Start.After(c.End) {
+				continue
+			}
+			out[i].Text = s.freezeLetterText(out[i].Text, c)
+			break
+		}
+	}
+	return out
+}
+
+func (s *ioService) freezeLetterText(header string, c *iowatch.Case) string {
+	// Быстрый шаг может опередить секундный таймер снимка. Для письма берём
+	// уже доступные замеры, не закрывая снимок и не задерживая отправку.
+	uf := *c.UserFreeze
+	if !uf.SnapshotComplete {
+		snapshot := *c
+		snapshot.UserFreeze = &uf
+		s.captureUserFreezeEvidence(&snapshot)
+		if s.series != nil {
+			uf.Machine = userFreezeMachineRange(s.series, c.Start, c.End)
+		}
+	}
+	var b strings.Builder
+	b.WriteString(header)
+	b.WriteByte('\n')
+	writeFreezeDetails(&b, &uf, 3)
+	for i := range uf.Machine {
+		row := &uf.Machine[i]
+		fmt.Fprintf(&b, "  %s: %s\n", row.At.Format("15:04:05"), freezeSwap(row))
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func writeFreezeDetails(w io.Writer, uf *iowatch.UserFreeze, limit int) {
+	if e := uf.Evidence; e == nil {
+		fmt.Fprintln(w, "  Детальные данные окна не сохранены. Жертвы swap-in и вытесняющий неизвестны.")
+	} else {
+		fmt.Fprintf(w, "  Детали окна %s–%s:\n", e.From.Format("15:04:05"), e.To.Format("15:04:05"))
+		writeUserFreezeRanks(w, "жертвы swap-in по cgroup", e.CgroupSwapIn, " стр", limit)
+		writeUserFreezeRanks(w, "swap-out по cgroup", e.CgroupSwapOut, " стр", limit)
+		writeUserFreezeRanks(w, "majflt процессов", e.ProcessMajflt, "", limit)
+	}
+	if uf.EvictorLoadError != "" {
+		fmt.Fprintf(w, "  Ошибка загрузки сводки вытеснений: %s\n", uf.EvictorLoadError)
+	}
+	if uf.EvictorTimesMissing {
+		fmt.Fprintln(w, "  В старой сводке время вкладов не сохранялось. Эти вклады пропущены.")
+	}
+	if len(uf.Evictors) == 0 {
+		if uf.Evidence != nil && uf.EvictorLoadError == "" && !uf.EvictorTimesMissing {
+			fmt.Fprintln(w, "  В сводке нет кандидатов за 24 ч до конца фриза.")
+		}
+		return
+	}
+	fmt.Fprintln(w, "  Кандидаты: рост anon при росте свопа других сессий за 24 ч до конца фриза, связь с жертвами не доказана.")
+	for _, row := range uf.Evictors[:min(limit, len(uf.Evictors))] {
+		when := "не сохранялось"
+		if !row.At.IsZero() {
+			when = row.At.Format("02.01 15:04:05")
+		}
+		fmt.Fprintf(w, "    %s: совпало %.1f МиБ, время последнего вклада %s\n",
+			strings.TrimSpace(row.Process+" "+row.Cgroup), megabytes(row.Matched), when)
+	}
+}
+
+func writeUserFreezeRanks(w io.Writer, label string, rows []iowatch.Ranked, unit string, limit int) {
+	if len(rows) == 0 {
+		fmt.Fprintf(w, "    %s: нет данных\n", label)
+		return
+	}
+	fmt.Fprintf(w, "    %s:\n", label)
+	for _, row := range rows[:min(limit, len(rows))] {
+		fmt.Fprintf(w, "      %s: %d%s\n", row.Name, row.Value, unit)
 	}
 }
 

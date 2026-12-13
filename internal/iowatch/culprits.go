@@ -23,11 +23,11 @@ import (
 // файлов — 8,7–12,6 МиБ write_bytes при нулевых данных (проба aguard-master 30.10). Поэтому главный виновник — по
 // записи процессов cgroup (CgroupDirty), а не по io.stat.
 type Culprits struct {
-	ProcWrite, ProcRead, ProcMajflt                   map[string]int64 // байты, majflt
-	CgroupWrite, CgroupRead, CgroupSwapIn, CgroupIdle map[string]int64 // байты, страницы, мс PSI full io
-	CgroupWriteOps                                    map[string]int64
-	CgroupDirty                                       map[string]int64 // write_bytes процессов топа cgroup: данные и метаданные
-	ProcessDetails                                    map[string]ProcessDetails
+	ProcWrite, ProcRead, ProcMajflt                                  map[string]int64 // байты, majflt
+	CgroupWrite, CgroupRead, CgroupSwapIn, CgroupSwapOut, CgroupIdle map[string]int64 // байты, страницы, мс PSI full io
+	CgroupWriteOps                                                   map[string]int64
+	CgroupDirty                                                      map[string]int64 // write_bytes процессов топа cgroup: данные и метаданные
+	ProcessDetails                                                   map[string]ProcessDetails
 	// Readable — cgroup своего user-<uid>.slice (user@<uid>.service и вход session-N.scope): /proc/<pid>/io её процессов
 	// aguard читает, своя запись известна.
 	// У системных служб (postgres, journald) процессы чужого uid, их write_bytes не видны — ноль там не значит «не писал».
@@ -53,7 +53,7 @@ type procID struct {
 // за окно пришёл I/O ушедших детей, — «+дети».
 func SumCulprits(details []Step) Culprits {
 	c := Culprits{ProcWrite: map[string]int64{}, ProcRead: map[string]int64{}, ProcMajflt: map[string]int64{},
-		CgroupWrite: map[string]int64{}, CgroupRead: map[string]int64{}, CgroupSwapIn: map[string]int64{},
+		CgroupWrite: map[string]int64{}, CgroupRead: map[string]int64{}, CgroupSwapIn: map[string]int64{}, CgroupSwapOut: map[string]int64{},
 		CgroupIdle: map[string]int64{}, CgroupWriteOps: map[string]int64{}, CgroupDirty: map[string]int64{}, Readable: map[string]bool{},
 		cgroupWrite: map[string]int64{}, cgroupIOWrite: map[string]int64{}, cgroupRead: map[string]int64{}, cgroupTotal: map[string]int64{}, cgroupPaths: map[string]string{}, cgroupIdle: map[string]int64{}, foreignIO: map[string]int64{}, procCgroup: map[string]string{}, procIO: map[string]int64{}}
 	userTree := "/user-" + strconv.Itoa(os.Getuid()) + ".slice/"
@@ -92,6 +92,7 @@ func SumCulprits(details []Step) Culprits {
 			c.cgroupIOWrite[g.Path] += g.WriteBytes
 			c.CgroupRead[name] += g.ReadBytes
 			c.CgroupSwapIn[name] += g.SwapIn
+			c.CgroupSwapOut[name] += g.SwapOut
 			c.CgroupIdle[name] += g.IOFullUS / 1000
 			c.cgroupIdle[g.Path] += g.IOFullUS / 1000
 			c.CgroupWriteOps[name] += g.WriteOps

@@ -335,6 +335,79 @@ func TestLoadPrunesHoursOlderThanRetention(t *testing.T) {
 	}
 }
 
+func TestTimedRowsCutBothBoundaryHoursAndRankAcrossHours(t *testing.T) {
+	end := time.Date(2026, 12, 12, 19, 56, 8, 0, time.UTC)
+	start := end.Add(-24 * time.Hour)
+	a := NewAggregate()
+	add := func(at time.Time, path, process string, mib int64) {
+		a.Add(&Interval{At: at, Changes: []Change{{Path: path, Process: process, Anon: mib << 20, OtherSwap: 50 << 20, Candidate: true}}})
+	}
+	add(start.Add(-time.Nanosecond), "/old", "old", 50)
+	add(start, "/old", "edge", 2)
+	add(end.Add(-time.Hour), "/z", "first", 30)
+	add(end.Add(-2*time.Minute), "/b", "b", 45)
+	add(end.Add(-time.Minute), "/a", "a", 45)
+	add(end, "/z", "last", 30)
+	add(end.Add(time.Nanosecond), "/z", "future", 50)
+	add(end.Add(time.Second), "/future", "future", 50)
+
+	snapshot, _ := a.Snapshot()
+	a.Hours[0].Rows[0].Matches[1].Bytes = 0
+	path := filepath.Join(t.TempDir(), "evictors.json")
+	if err := Save(path, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path, end.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 32 {
+		rows, missing := loaded.TimedRows(start, end, 15)
+		if missing || len(rows) != 4 || rows[0].Cgroup != "/z" || rows[0].Matched != 60<<20 || rows[0].Process != "last" || !rows[0].At.Equal(end) ||
+			rows[1].Cgroup != "/a" || !rows[1].At.Equal(end.Add(-time.Minute)) || rows[2].Cgroup != "/b" ||
+			rows[3].Cgroup != "/old" || rows[3].Matched != 2<<20 || !rows[3].At.Equal(start) {
+			t.Fatalf("window rows = %+v, missing %t", rows, missing)
+		}
+	}
+	if top, _ := loaded.TimedRows(start, end, 1); len(top) != 1 || top[0].Cgroup != "/z" {
+		t.Fatalf("top = %+v", top)
+	}
+	loaded.Prune(end.Add(27 * time.Hour))
+	if rows, missing := loaded.TimedRows(start, end, 15); !missing || len(rows) != 0 || len(loaded.Report(start, 15).Rows) != 5 {
+		t.Fatalf("expected only hourly totals after pruning, got %+v, missing %t", rows, missing)
+	}
+}
+
+func TestTimedRowsTrackerTiesAndUntimedHistory(t *testing.T) {
+	end := time.Date(2026, 12, 12, 19, 56, 8, 0, time.UTC)
+	tr := NewTracker(0, 0)
+	groups := []Group{{Path: "/s1", Session: true}, {Path: "/s2", Session: true}, {Path: "/b"}, {Path: "/a"}}
+	tr.Sample(end.Add(-time.Second), groups)
+	groups[0].Swap, groups[1].Swap = 2<<20, 6<<20
+	groups[2].Anon, groups[3].Anon = 10<<20, 8<<20
+	a := NewAggregate()
+	a.Hours = []Hour{{At: end.Truncate(time.Hour), Rows: []Row{{Cgroup: "/a", Intervals: 1, Matched: 20 << 20}}}}
+	a.Add(tr.Sample(end, groups))
+	for range 32 {
+		rows, missing := a.TimedRows(end.Add(-time.Hour), end, 2)
+		if !missing || len(rows) != 2 || rows[0].Cgroup != "/a" || rows[1].Cgroup != "/b" || rows[0].Matched != 8<<20 || rows[1].Matched != 8<<20 {
+			t.Fatalf("ties and legacy rows = %+v, missing %t", rows, missing)
+		}
+	}
+}
+
+func TestTimedRowsBreakPathTieBySession(t *testing.T) {
+	at := time.Date(2026, 12, 12, 19, 56, 8, 0, time.UTC)
+	a := NewAggregate()
+	for _, session := range []bool{true, false} {
+		a.Add(&Interval{At: at, Changes: []Change{{Path: "/same", Session: session, Anon: 2 << 20, OtherSwap: 2 << 20, Candidate: true}}})
+	}
+	rows, _ := a.TimedRows(at, at, 2)
+	if len(rows) != 2 || rows[0].Session || !rows[1].Session {
+		t.Fatalf("same path: %+v", rows)
+	}
+}
+
 func BenchmarkAggregateAddFullHistory(b *testing.B) {
 	const historyHours, rowsPerHour, changes = 1439, 20, 180
 	base := time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC)

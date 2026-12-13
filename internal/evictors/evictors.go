@@ -116,16 +116,25 @@ func (t *Tracker) Sample(at time.Time, groups []Group) *Interval {
 	return out
 }
 
+// A match keeps only the contribution needed to cut a freeze window inside an hour.
+// The hourly totals alone cannot separate two contributions on opposite sides of a freeze.
+type match struct {
+	At      int64  `json:"at"` // Unix nanoseconds
+	Bytes   int64  `json:"bytes"`
+	Process string `json:"process,omitempty"`
+}
+
 // Row is an hourly aggregate for one cgroup/session; Process is the latest nonempty source name.
 type Row struct {
-	Cgroup    string `json:"cgroup"`
-	Process   string `json:"process,omitempty"`
-	Session   bool   `json:"session,omitempty"`
-	Anon      int64  `json:"anon"`
-	Swap      int64  `json:"swap"`
-	Matched   int64  `json:"matched_swap"`
-	Intervals int    `json:"intervals"`
-	Sessions  int    `json:"sessions"` // count in the last qualifying interval
+	Cgroup    string  `json:"cgroup"`
+	Process   string  `json:"process,omitempty"`
+	Session   bool    `json:"session,omitempty"`
+	Anon      int64   `json:"anon"`
+	Swap      int64   `json:"swap"`
+	Matched   int64   `json:"matched_swap"`
+	Intervals int     `json:"intervals"`
+	Sessions  int     `json:"sessions"` // count in the last qualifying interval
+	Matches   []match `json:"matches,omitempty"`
 }
 
 type Hour struct {
@@ -133,7 +142,7 @@ type Hour struct {
 	Rows []Row     `json:"rows"`
 }
 
-// Aggregate retains compact hour × candidate summaries, not per-tick records.
+// Aggregate retains hourly totals and the timing of recent matches.
 type Aggregate struct {
 	Hours    []Hour `json:"hours"`
 	known    map[candidateKey]struct{}
@@ -149,16 +158,20 @@ type candidateKey struct {
 func NewAggregate() *Aggregate { return &Aggregate{known: make(map[candidateKey]struct{})} }
 
 func rowKey(a, b Row) int {
-	if n := cmp.Compare(a.Cgroup, b.Cgroup); n != 0 {
+	return compareCandidates(candidateKey{a.Cgroup, a.Session}, candidateKey{b.Cgroup, b.Session})
+}
+
+func compareCandidates(a, b candidateKey) int {
+	if n := cmp.Compare(a.cgroup, b.cgroup); n != 0 {
 		return n
 	}
-	if a.Session != b.Session {
-		if a.Session {
-			return 1
-		}
-		return -1
+	if a.session == b.session {
+		return 0
 	}
-	return 0
+	if a.session {
+		return 1
+	}
+	return -1
 }
 
 // Add folds one eligible interval into its hour. Negative anon deltas adjust an existing row's net.
@@ -205,7 +218,9 @@ func (a *Aggregate) Add(in *Interval) {
 		}
 		if change.Candidate {
 			x.Swap += change.OtherSwap
-			x.Matched += min(change.Anon, change.OtherSwap)
+			matched := min(change.Anon, change.OtherSwap)
+			x.Matched += matched
+			x.Matches = append(x.Matches, match{At: in.At.UnixNano(), Bytes: matched, Process: change.Process})
 			x.Intervals++
 			x.Sessions = change.Sessions
 		}
@@ -259,6 +274,9 @@ func (a *Aggregate) Snapshot() (*Aggregate, uint64) {
 	copy.Hours = make([]Hour, len(a.Hours))
 	for i, hour := range a.Hours {
 		copy.Hours[i] = Hour{At: hour.At, Rows: slices.Clone(hour.Rows)}
+		for j := range hour.Rows {
+			copy.Hours[i].Rows[j].Matches = slices.Clone(hour.Rows[j].Matches)
+		}
 	}
 	return copy, a.revision
 }
@@ -275,6 +293,19 @@ func (a *Aggregate) MarkSaved(revision uint64) {
 func (a *Aggregate) Prune(now time.Time) {
 	if a.prune(now.Add(-Keep)) {
 		a.revision++
+	}
+	// Keep one spare hour for snapshot collection after the end of the 24 h window.
+	since := now.Add(-25 * time.Hour).Truncate(time.Hour)
+	for _, h := range a.Hours {
+		if !h.At.Before(since) {
+			break
+		}
+		for i := range h.Rows {
+			if h.Rows[i].Matches != nil {
+				h.Rows[i].Matches = nil
+				a.revision++
+			}
+		}
 	}
 }
 
@@ -350,14 +381,63 @@ func Load(path string, now time.Time) (*Aggregate, error) {
 		return nil, fmt.Errorf("разобрать сводку вытеснений: %w", err)
 	}
 	slices.SortFunc(a.Hours, func(x, y Hour) int { return x.At.Compare(y.At) })
-	if a.prune(now.Add(-Keep)) {
-		a.revision++
-	}
+	a.Prune(now)
 	for i := range a.Hours {
 		slices.SortFunc(a.Hours[i].Rows, rowKey)
 	}
 	a.rebuildKnown()
 	return a, nil
+}
+
+// TimedRow represents one candidate across the window, with its latest qualifying sample.
+type TimedRow struct {
+	Cgroup, Process string
+	Session         bool
+	Matched         int64
+	At              time.Time
+}
+
+// TimedRows ranks matches in [since, until]. The flag marks skipped
+// contributions from overlapping hours with no individual timestamps.
+func (a *Aggregate) TimedRows(since, until time.Time, top int) ([]TimedRow, bool) {
+	byKey := make(map[candidateKey]TimedRow)
+	missing := false
+	for _, h := range a.Hours {
+		if h.At.After(until) || !h.At.Add(time.Hour).After(since) {
+			continue
+		}
+		for _, r := range h.Rows {
+			missing = missing || r.Intervals > len(r.Matches)
+			key := candidateKey{r.Cgroup, r.Session}
+			for _, m := range r.Matches {
+				at := time.Unix(0, m.At)
+				if at.Before(since) || at.After(until) {
+					continue
+				}
+				x := byKey[key]
+				x.Cgroup, x.Session = r.Cgroup, r.Session
+				x.Matched += m.Bytes
+				if at.After(x.At) {
+					x.At, x.Process = at, m.Process
+				}
+				byKey[key] = x
+			}
+		}
+	}
+	rows := make([]TimedRow, 0, len(byKey))
+	for _, row := range byKey {
+		rows = append(rows, row)
+	}
+	slices.SortFunc(rows, func(a, b TimedRow) int {
+		if n := cmp.Compare(b.Matched, a.Matched); n != 0 {
+			return n
+		}
+		return compareCandidates(candidateKey{a.Cgroup, a.Session}, candidateKey{b.Cgroup, b.Session})
+	})
+	if top >= 0 && len(rows) > top {
+		rows = rows[:top]
+	}
+	return rows, missing
 }
 
 // Report ranks candidates by the part of other-session swap coincident with anon growth.
@@ -382,6 +462,7 @@ func (a *Aggregate) Report(since time.Time, top int) Report {
 			r := byKey[key]
 			if r == nil {
 				copy := x
+				copy.Matches = nil
 				r = &copy
 				byKey[key] = r
 			} else {

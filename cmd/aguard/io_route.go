@@ -1280,7 +1280,11 @@ func (s *ioService) act(acts []ioroute.Action) {
 		if act.Why == ioroute.WhyCross {
 			owners = s.route.Owners(act.Class)
 		}
-		msg := ioRouteLetter(act, s.fullCases(act.Cases), cfg.AlertMin.D(), owners)
+		letter := act
+		if act.To == cfg.Lead {
+			letter.Cases = s.leadLetterCases(act.Cases)
+		}
+		msg := ioRouteLetter(letter, s.fullCases(act.Cases), cfg.AlertMin.D(), owners)
 		var dur int64
 		var at time.Time
 		for _, c := range act.Cases {

@@ -69,15 +69,36 @@ type Case struct {
 // UserFreeze is an observed user-visible freeze. It is deliberately independent of
 // the machine-wide PSI case counters and carries only the evidence needed by reports.
 type UserFreeze struct {
-	Sources          []UserFreezeSource `json:"sources"`
-	InputAgeMS       *int64             `json:"input_age_ms,omitempty"`
-	InputUnknown     bool               `json:"input_unknown,omitempty"`
-	Machine          []MachineSecond    `json:"machine,omitempty"`
-	Overlaps         []time.Time        `json:"overlaps,omitempty"`
-	RoutedWith       []time.Time        `json:"routed_with,omitempty"` // начала машинных случаев, ушедших в письме о фризе
-	SnapshotComplete bool               `json:"snapshot_complete,omitempty"`
-	Routed           bool               `json:"routed,omitempty"`
-	Unsent           bool               `json:"unsent,omitempty"` // Routed без письма: давний
+	Sources             []UserFreezeSource  `json:"sources"`
+	InputAgeMS          *int64              `json:"input_age_ms,omitempty"`
+	InputUnknown        bool                `json:"input_unknown,omitempty"`
+	Machine             []MachineSecond     `json:"machine,omitempty"`
+	Evidence            *UserFreezeEvidence `json:"evidence,omitempty"`
+	Evictors            []UserFreezeEvictor `json:"evictors,omitempty"`
+	EvictorLoadError    string              `json:"evictor_load_error,omitempty"`
+	EvictorTimesMissing bool                `json:"evictor_times_missing,omitempty"`
+	Overlaps            []time.Time         `json:"overlaps,omitempty"`
+	RoutedWith          []time.Time         `json:"routed_with,omitempty"` // начала машинных случаев, ушедших в письме о фризе
+	SnapshotComplete    bool                `json:"snapshot_complete,omitempty"`
+	Routed              bool                `json:"routed,omitempty"`
+	Unsent              bool                `json:"unsent,omitempty"` // Routed без письма: давний
+}
+
+// UserFreezeEvidence summarizes detailed cgroup and process deltas in the freeze window.
+type UserFreezeEvidence struct {
+	From          time.Time `json:"from"`
+	To            time.Time `json:"to"`
+	CgroupSwapIn  []Ranked  `json:"cgroup_swapin,omitempty"`
+	CgroupSwapOut []Ranked  `json:"cgroup_swapout,omitempty"`
+	ProcessMajflt []Ranked  `json:"process_majflt,omitempty"`
+}
+
+// UserFreezeEvictor records a candidate's total and last match in the freeze lookback.
+type UserFreezeEvictor struct {
+	Cgroup  string    `json:"cgroup"`
+	Process string    `json:"process,omitempty"`
+	Matched int64     `json:"matched_swap"`
+	At      time.Time `json:"at,omitzero"`
 }
 
 type UserFreezeSource struct {
@@ -98,6 +119,14 @@ func CloneCases(cases []Case) []Case {
 		uf := *cases[i].UserFreeze
 		uf.Sources = slices.Clone(uf.Sources)
 		uf.Machine = slices.Clone(uf.Machine)
+		if uf.Evidence != nil {
+			evidence := *uf.Evidence
+			evidence.CgroupSwapIn = slices.Clone(evidence.CgroupSwapIn)
+			evidence.CgroupSwapOut = slices.Clone(evidence.CgroupSwapOut)
+			evidence.ProcessMajflt = slices.Clone(evidence.ProcessMajflt)
+			uf.Evidence = &evidence
+		}
+		uf.Evictors = slices.Clone(uf.Evictors)
 		uf.Overlaps = slices.Clone(uf.Overlaps)
 		uf.RoutedWith = slices.Clone(uf.RoutedWith)
 		if uf.InputAgeMS != nil {
@@ -411,6 +440,18 @@ func (r *Recorder) Attach(series *Series, profiles *Profiles, live *Live) {
 
 // Pressure reports whether a fast step currently belongs to an open case.
 func (r *Recorder) Pressure() bool { return r.open != nil }
+
+// FreezeEvidence sums the same detail deltas as a machine case, without picking a culprit.
+// An empty ring (for example after restart) is distinct from a measured quiet window.
+func (r *Recorder) FreezeEvidence(from, to time.Time) *UserFreezeEvidence {
+	details := r.ring.Details(from, to)
+	if len(details) == 0 {
+		return nil
+	}
+	sum := SumCulprits(details)
+	return &UserFreezeEvidence{From: from, To: to, CgroupSwapIn: Rank(sum.CgroupSwapIn, 15),
+		CgroupSwapOut: Rank(sum.CgroupSwapOut, 15), ProcessMajflt: Rank(sum.ProcMajflt, 15)}
+}
 
 // PendingCaseOverlap reports whether an open or detail-queued machine case may
 // overlap the supplied interval. Such cases have not yet been returned by Step.

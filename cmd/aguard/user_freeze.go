@@ -914,7 +914,28 @@ func (s *ioService) refreshUserFreezeSnapshots(now time.Time) {
 			continue
 		}
 		c.UserFreeze.Machine = userFreezeMachineRange(s.series, c.Start, c.End)
+		s.captureUserFreezeEvidence(c)
 		c.UserFreeze.SnapshotComplete = true
+	}
+}
+
+// Срезы по группам и процессам берём за то же окно, что и посекундный ряд.
+// Рост anon после конца фриза в кандидаты не включаем, даже в том же часу.
+func (s *ioService) captureUserFreezeEvidence(c *iowatch.Case) {
+	uf := c.UserFreeze
+	if s.rec != nil {
+		uf.Evidence = s.rec.FreezeEvidence(c.Start.Add(-userFreezeOverlapWindow), c.End.Add(userFreezeOverlapWindow))
+	}
+	uf.EvictorLoadError = s.evictorLoadError
+	if s.evictors == nil {
+		return
+	}
+	rows, missing := s.evictors.TimedRows(c.End.Add(-24*time.Hour), c.End, 15)
+	uf.EvictorTimesMissing = missing
+	uf.Evictors = nil
+	for _, row := range rows {
+		uf.Evictors = append(uf.Evictors, iowatch.UserFreezeEvictor{
+			Cgroup: row.Cgroup, Process: row.Process, Matched: row.Matched, At: row.At})
 	}
 }
 
