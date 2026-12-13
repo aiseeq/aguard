@@ -78,6 +78,12 @@ func (q *collectorRig) sample(sec int, wantSkip bool) {
 	q.s.detail(res.step)
 }
 
+func (q *collectorRig) freeze() *iowatch.Case {
+	q.s.cases = []iowatch.Case{{Start: q.at.Add(-time.Second), End: q.at, DurMS: 1000, UserFreeze: &iowatch.UserFreeze{}}}
+	q.s.refreshUserFreezeSnapshots(q.at.Add(time.Minute))
+	return &q.s.cases[0]
+}
+
 func TestCheckLife(t *testing.T) {
 	for _, sc := range []string{"stable", "idle", "inner", "empty-bad-stat", "empty-no-stat", "missing", "missing-restart", "missing-swap", "bad-psi", "old-swapin"} {
 		t.Run(sc, func(t *testing.T) {
@@ -150,9 +156,7 @@ func TestCheckLife(t *testing.T) {
 				q.write(app, 1, 7, 512)
 			}
 			q.sample(0, false)
-			s.cases = []iowatch.Case{{Start: q.at.Add(-time.Second), End: q.at, DurMS: 1000, UserFreeze: &iowatch.UserFreeze{}}}
-			s.refreshUserFreezeSnapshots(q.at.Add(time.Minute))
-			c := &s.cases[0]
+			c := q.freeze()
 			var b bytes.Buffer
 			writeUserFreezeCase(&b, c)
 			linked := strings.Contains(b.String(), "Возможная жертва со swap-in")
@@ -167,6 +171,96 @@ func TestCheckLife(t *testing.T) {
 			}
 			if sc == "old-swapin" && uf.Evictors[0].Matched != 14<<20 {
 				t.Fatalf("new match missing: %+v", uf.Evictors)
+			}
+		})
+	}
+}
+
+func TestReviewAnonRecovery(t *testing.T) {
+	for _, sc := range []string{"stable", "psi", "badmem", "no-mem-file", "swap", "new"} {
+		t.Run(sc, func(t *testing.T) {
+			q := setupCollector(t)
+			a, v := "agents.slice/worker-job-J.service", "app.slice/app-chrome-1.scope"
+			if sc != "new" {
+				q.write(a, 128, 0, 0)
+				if sc == "no-mem-file" {
+					if err := os.Remove(q.dir(a) + "/memory.stat"); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			q.write(v, 1, 3, 0)
+			q.sample(-30, false)
+			switch sc {
+			case "psi":
+				writeIOFile(t, q.dir(a)+"/io.pressure", "oops\n")
+			case "badmem":
+				writeIOFile(t, q.dir(a)+"/memory.stat", "anon x\n")
+			case "swap":
+				writeIOFile(t, q.dir(a)+"/memory.swap.current", "invalid\n")
+			}
+			q.sample(-15, sc == "psi" || sc == "badmem" || sc == "swap")
+			q.write(a, 128, 0, 0)
+			q.write(v, 1, 11, 0)
+			q.sample(-5, false)
+			q.write(v, 1, 9, 512)
+			q.sample(0, false)
+			c := q.freeze()
+			var b bytes.Buffer
+			writeUserFreezeCase(&b, c)
+			if c.UserFreeze.Evidence.SwapInPaths[q.u+v] != 512 || len(c.UserFreeze.Evictors) != 0 ||
+				strings.Contains(b.String(), q.u+a) {
+				t.Fatalf("128 MiB baseline counted as growth:\n%s", b.String())
+			}
+
+			// The missing reading must not suppress later real growth.
+			q.write(a, 131, 0, 0)
+			q.write(v, 1, 13, 512)
+			q.sample(5, false)
+			rows, _ := q.s.evictors.TimedRows(q.at, q.at.Add(5*time.Second), -1)
+			if len(rows) != 1 || rows[0].Cgroup != q.u+a || rows[0].Matched != 3<<20 {
+				t.Fatalf("growth after recovery: %+v", rows)
+			}
+		})
+	}
+}
+
+func TestReviewUnlinkedGapRestart(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
+			q := setupCollector(t)
+			s := q.s
+			a, v := "agents.slice/worker-job-J.service", "app.slice/app-chrome-1.scope"
+			q.write(a, 1, 0, 0)
+			q.write(v, 1, 3, 0)
+			q.sample(-30, false)
+			if err := os.RemoveAll(q.dir(v)); err != nil {
+				t.Fatal(err)
+			}
+			q.sample(-17, false)
+			if restart {
+				if err := s.saveEvictorsStop(q.at.Add(-17 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				ag, err := evictors.Load(s.evictorPath, q.at)
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.evictors = ag
+				q.restart()
+				s.rec = iowatch.NewRecorder(iowatch.Default())
+			}
+			q.write(v, 1, 1, 0)
+			q.sample(-6, false)
+			q.write(a, 9, 0, 0)
+			q.write(v, 1, 9, 0)
+			q.sample(-3, false)
+			q.write(v, 1, 7, 512)
+			q.sample(0, false)
+			uf := q.freeze().UserFreeze
+			if uf.Evidence.SwapInPaths[q.u+v] != 512 || len(uf.Evictors) != 1 ||
+				uf.Evictors[0].Matched != 8<<20 || len(uf.Evictors[0].Victims) != 0 {
+				t.Fatalf("gap inside freeze window: %+v", uf)
 			}
 		})
 	}

@@ -100,9 +100,7 @@ func TestDetailReaderEvictorsFlowThroughAggregateStorage(t *testing.T) {
 		writeFile(t, filepath.Join(base, "memory.stat"), "anon "+strconv.FormatInt(g.anon, 10)+"\npswpin 0\npswpout 0\npgmajfault 0\n")
 		writeFile(t, filepath.Join(base, "cpu.stat"), "usage_usec 0\n")
 		writeFile(t, filepath.Join(base, "io.stat"), "259:0 rbytes=0 wbytes=0 rios=0 wios=0\n")
-		if g.session {
-			writeFile(t, filepath.Join(base, "memory.swap.current"), strconv.FormatInt(g.swap, 10)+"\n")
-		}
+		writeFile(t, filepath.Join(base, "memory.swap.current"), strconv.FormatInt(g.swap, 10)+"\n")
 	}
 	for _, g := range groups {
 		writeGroup(g)

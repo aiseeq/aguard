@@ -237,8 +237,8 @@ func TestCollectorReconcilesPersistedVictimsOnSeed(t *testing.T) {
 	_, rev := a.Snapshot()
 	a.MarkSaved(rev)
 	a.Add(tr.Sample(end.Add(time.Second), g[1:3]))
-	if a.Dirty() {
-		t.Fatal("disappearing non-victim dirtied aggregate")
+	if !a.Dirty() || a.gaps["/agent"] != end.Add(time.Second).UnixNano() {
+		t.Fatal("disappearance must be saved even before the first match")
 	}
 }
 
@@ -319,5 +319,64 @@ func TestCollectorDiscardedAbsence(t *testing.T) {
 	rows, _ := a.TimedRows(at, at.Add(time.Minute), -1)
 	if len(rows) != 1 || len(rows[0].Victims) != 1 || len(a.gaps) != 0 {
 		t.Fatalf("a discarded pass erased a link: %+v", rows)
+	}
+}
+
+func TestCollectorGroupReadingGap(t *testing.T) {
+	for _, omitted := range []bool{false, true} {
+		tr := NewTracker(0, 0)
+		at := time.Unix(1800000000, 0)
+		g := []Group{{Path: "/other"}, {Path: "/stable"}, {Path: "/worker", Anon: 128 << 20}}
+		tr.Sample(at, g)
+		for tick := 1; tick <= 3; tick++ {
+			g[0].Swap += 8 << 20
+			g[1].Anon += 2 << 20
+			g[2].Anon += 3 << 20
+			g[2].Swap += 4 << 20
+			g[2].SwapMissing = tick == 1
+			sample := g
+			if omitted && tick == 1 {
+				sample = g[:2]
+			}
+			in := tr.Sample(at.Add(time.Duration(tick)*time.Second), sample)
+			if tick < 3 {
+				if len(in.Changes) != 1 || in.Changes[0].Path != "/stable" || in.Changes[0].OtherSwap != 8<<20 ||
+					len(in.Swaps) != 1 || in.Swaps[0].path != "/other" {
+					t.Fatalf("omitted=%t tick=%d: invalid group affected the interval: %+v", omitted, tick, in)
+				}
+			} else if len(in.Changes) != 2 || in.Changes[1].Path != "/worker" || in.Changes[1].Anon != 3<<20 ||
+				in.Changes[0].OtherSwap != 12<<20 || in.Changes[1].OtherSwap != 8<<20 {
+				t.Fatalf("omitted=%t: expected both deltas after recovery: %+v", omitted, in)
+			}
+		}
+	}
+}
+
+func TestCollectorGapOnlyHour(t *testing.T) {
+	at := time.Unix(1800000000, 0).Truncate(time.Hour)
+	a := NewAggregate()
+	tr := NewTracker(0, 0)
+	g := []Group{{Path: "/browser"}, {Path: "/other"}}
+	a.Add(tr.Sample(at.Add(-time.Second), g))
+	if a.Dirty() || len(a.Hours) != 0 {
+		t.Fatal("seed without a disappearance must not create an hour")
+	}
+	a.Add(tr.Sample(at, g[:1]))
+	snap, rev := a.Snapshot()
+	a.MarkSaved(rev)
+	a.Add(tr.Sample(at.Add(time.Second), nil))
+	if !a.Dirty() || len(a.Hours) != 1 || len(a.Hours[0].SwapGaps) != 2 ||
+		len(snap.Hours) != 1 || len(snap.Hours[0].SwapGaps) != 1 || len(a.Report(at, 15).Rows) != 0 {
+		t.Fatalf("gap-only hour: %+v, snapshot: %+v", a.Hours, snap.Hours)
+	}
+	_, rev = a.Snapshot()
+	a.MarkSaved(rev)
+	a.Prune(at.Add(25 * time.Hour))
+	if a.Dirty() || len(a.Hours) != 1 || len(a.gaps) != 2 {
+		t.Fatal("lost gaps in the spare hour")
+	}
+	a.Prune(at.Add(26 * time.Hour))
+	if !a.Dirty() || len(a.gaps) != 0 || len(a.Hours) != 0 {
+		t.Fatalf("gap-only hour not pruned: %+v", a.Hours)
 	}
 }

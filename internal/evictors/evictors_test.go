@@ -44,17 +44,15 @@ func TestTrackerInclusiveThresholdsAndNewSessionBaseline(t *testing.T) {
 	tr.Sample(at, []Group{{Path: "/agents.slice/old-1.scope", Session: true}, {Path: "/agents.slice/stable-3.scope", Session: true, Swap: 5 << 20}, {Path: "/app.slice/existing.service", Anon: 8 << 20}})
 	// Both thresholds are inclusive; equal swap on another session does not count as a session.
 	got := tr.Sample(at.Add(time.Second), []Group{{Path: "/agents.slice/old-1.scope", Session: true, Swap: 1 << 20}, {Path: "/agents.slice/stable-3.scope", Session: true, Swap: 5 << 20}, {Path: "/agents.slice/new-2.scope", Session: true, Swap: 90 << 20, Anon: 8 << 20}, {Path: "/app.slice/existing.service", Anon: 9 << 20}})
-	if got == nil {
-		t.Fatal("swap и anon ровно на пороге должны засчитываться")
+	if len(got.Changes) != 1 || got.Changes[0].Path != "/app.slice/existing.service" {
+		t.Fatalf("должна учитываться только уже известная служба: %+v", got)
 	}
-	for _, c := range got.Changes {
-		if c.Path == "/app.slice/existing.service" && (!c.Candidate || c.OtherSwap != 1<<20 || c.Sessions != 1) {
-			t.Errorf("порог или число изменивших swap сессий: %+v", c)
-		}
+	if c := got.Changes[0]; !c.Candidate || c.OtherSwap != 1<<20 || c.Sessions != 1 {
+		t.Errorf("порог или число изменивших swap сессий: %+v", c)
 	}
 }
 
-func TestTrackerNewCgroupStartsAtZeroAndNoSwapAdvancesBaseline(t *testing.T) {
+func TestTrackerNewCgroupSeedsAndNoSwapAdvancesBaseline(t *testing.T) {
 	at := time.Date(2026, 11, 15, 1, 0, 0, 0, time.UTC)
 	tr := NewTracker(1<<20, 1<<20)
 	tr.Sample(at, []Group{{Path: "/agents.slice/agent-1.scope", Session: true}, {Path: "/app.slice/chrome.service", Anon: 3 << 20}})
@@ -62,8 +60,8 @@ func TestTrackerNewCgroupStartsAtZeroAndNoSwapAdvancesBaseline(t *testing.T) {
 		t.Fatalf("без прироста swap кандидат создан: %+v", got)
 	}
 	got := tr.Sample(at.Add(2*time.Second), []Group{{Path: "/agents.slice/agent-1.scope", Session: true, Swap: 2 << 20}, {Path: "/app.slice/chrome.service", Anon: 5 << 20}, {Path: "/app.slice/new.service", Anon: 1 << 20}})
-	if got == nil || len(got.Changes) != 1 || got.Changes[0].Path != "/app.slice/new.service" || got.Changes[0].Anon != 1<<20 {
-		t.Fatalf("новая cgroup должна считаться от нуля, старая база — от предыдущего тика: %+v", got)
+	if len(got.Changes) != 0 {
+		t.Fatalf("новая cgroup должна только засеять базу, старая не выросла: %+v", got)
 	}
 }
 

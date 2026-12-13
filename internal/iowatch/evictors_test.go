@@ -9,16 +9,14 @@ import (
 	"github.com/aiseeq/aguard/internal/evictors"
 )
 
-func TestPriceRetry(t *testing.T) {
-	root := t.TempDir()
+func retryTree(t *testing.T, root string) (Roots, string, func(string, int, int)) {
+	t.Helper()
 	roots := Roots{Proc: root + "/proc", Cgroup: root + "/cg", Block: root + "/block"}
 	writeFile(t, roots.Proc+"/meminfo", "MemAvailable: 100000 kB\nDirty: 0 kB\nWriteback: 0 kB\nSwapTotal: 100000 kB\nSwapFree: 90000 kB\n")
 	writeFile(t, roots.Block+"/nvme0n1/dev", "259:0\n")
 	if e := os.MkdirAll(roots.Block+"/nvme0n1/holders", 0700); e != nil {
 		t.Fatal(e)
 	}
-	a := evictors.NewAggregate()
-	at := time.Unix(1800000000, 0)
 	prefix := fmt.Sprintf("/user.slice/user-%d.slice/", os.Getuid())
 	write := func(p string, an, sw int) {
 		d := roots.Cgroup + prefix + p + "/"
@@ -31,6 +29,14 @@ func TestPriceRetry(t *testing.T) {
 			writeFile(t, d+k, v)
 		}
 	}
+	return roots, prefix, write
+}
+
+func TestPriceRetry(t *testing.T) {
+	root := t.TempDir()
+	roots, prefix, write := retryTree(t, root)
+	a := evictors.NewAggregate()
+	at := time.Unix(1800000000, 0)
 	r, e := NewDetailReader(roots, "nvme0n1")
 	if e != nil {
 		t.Fatal(e)
@@ -99,5 +105,55 @@ func TestPriceRetry(t *testing.T) {
 	rows, _ = a.FreezeRows(at, at.Add(time.Minute), ev.SwapInPaths)
 	if ev.SwapInPaths[prefix+"v"] != 300 || len(rows) != 1 || len(rows[0].Victims) != 0 {
 		t.Fatalf("returned: swap-in=%v, rows=%+v", ev.SwapInPaths, rows)
+	}
+}
+
+func TestReviewFirstSuccess(t *testing.T) {
+	for _, warm := range []bool{false, true} {
+		t.Run(fmt.Sprintf("warm=%t", warm), func(t *testing.T) {
+			roots, _, write := retryTree(t, t.TempDir())
+			r, err := NewDetailReader(roots, "nvme0n1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			at := time.Unix(1800000000, 0)
+			a := evictors.NewAggregate()
+			pass := func(i int, fail bool) {
+				t.Helper()
+				st, skip, err := r.ReadWithEvictors(at.Add(time.Duration(i) * time.Second))
+				if (err != nil) != fail || skip != nil {
+					t.Fatalf("pass %d: %v, %v", i, err, skip)
+				}
+				if err == nil {
+					a.Add(st.TakeEvictorInterval())
+				}
+			}
+			write("a", 1, 0)
+			write("v", 1, 0)
+			if warm {
+				pass(0, false)
+				r.processes.dir.Close()
+			}
+			r.processes.dir, err = os.Open(roots.Proc + "/meminfo")
+			if err != nil {
+				t.Fatal(err)
+			}
+			pass(2, true)
+			r.processes.dir.Close()
+			r.processes.dir = nil
+			write("a", 9, 0)
+			write("v", 1, 8)
+			pass(3, false)
+			if rows, _ := a.TimedRows(at, at.Add(time.Minute), -1); len(rows) != 0 {
+				t.Fatalf("first successful result already has matches: %+v", rows)
+			}
+			write("a", 11, 0)
+			write("v", 1, 11)
+			pass(4, false)
+			if rows, _ := a.TimedRows(at, at.Add(time.Minute), -1); len(rows) != 1 || rows[0].Matched != 2<<20 {
+				t.Fatalf("lost next interval: %+v", rows)
+			}
+		})
 	}
 }
