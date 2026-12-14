@@ -16,13 +16,7 @@ func (r *DetailReader) ReadWithEvictors(now time.Time) (Step, error, error) {
 			r.evictors.Reset()
 		}
 	}()
-	// Active leaves without memory.stat still enter the shared I/O sample
-	// with zero anon. Empty leaves enter only after a successful memory read.
 	cg := r.cgroups
-	r.evictors.HasAnon = func(path string) bool {
-		entry := cg.groups[strings.TrimPrefix(path, "/")]
-		return entry == nil || entry.memStat.f != nil
-	}
 	s, skipped, err := r.Read(now)
 	if err != nil {
 		return s, skipped, err

@@ -581,6 +581,9 @@ func TestUserFreezeLateKwinExtendsClosedSnapshotWithoutRerouting(t *testing.T) {
 		t.Fatalf("extended window: %+v, candidates: %+v, seconds: %d", uf.Evidence, uf.Evictors, len(uf.Machine))
 	}
 	accept(-5*time.Second, 30*time.Second)
+	if !uf.Evidence.From.Equal(at.Add(-25*time.Second)) || len(uf.Evidence.CgroupSwapIn) != 3 {
+		t.Fatalf("earlier start not reflected immediately: %+v", uf.Evidence)
+	}
 	s.refreshUserFreezeSnapshots(at.Add(31 * time.Second))
 	if len(uf.Machine) != 4 || len(uf.Evidence.CgroupSwapIn) != 3 || !uf.Evidence.From.Equal(at.Add(-25*time.Second)) {
 		t.Fatalf("earlier start: %+v", uf.Evidence)
@@ -920,12 +923,25 @@ func TestCloneCasesDetachesUserFreezeEvidenceForAsyncReaders(t *testing.T) {
 	const initialAge = int64(1200)
 	age := initialAge
 	original := []iowatch.Case{{UserFreeze: &iowatch.UserFreeze{
-		Sources: []iowatch.UserFreezeSource{{Kind: "kwin"}}, Machine: []iowatch.MachineSecond{{ReadB: 1}},
+		Sources: []iowatch.UserFreezeSource{{Kind: "kwin"}}, Machine: []iowatch.MachineSecond{{ReadB: 1, SwapOut: new(int64(7)), VRateMin: new(0.1), VRateLast: new(0.5)}, {}},
 		Overlaps: []time.Time{time.Now()}, InputAgeMS: &age,
 		Evictors: []iowatch.UserFreezeEvictor{{Cgroup: "/agent.slice"}},
-		Evidence: &iowatch.UserFreezeEvidence{CgroupSwapIn: []iowatch.Ranked{{Value: 9}}, ProcessMajflt: []iowatch.Ranked{{Name: "chrome(42)", Value: 11}}},
+		Evidence: &iowatch.UserFreezeEvidence{CgroupSwapIn: []iowatch.Ranked{{Value: 9}}, CgroupSwapOut: []iowatch.Ranked{{Value: 7}}, ProcessMajflt: []iowatch.Ranked{{Name: "chrome(42)", Value: 11}}},
 	}}}
 	copy := iowatch.CloneCases(original)
+	*original[0].UserFreeze.Machine[0].VRateMin = 0.2
+	*original[0].UserFreeze.Machine[0].VRateLast = 0.6
+	if *copy[0].UserFreeze.Machine[0].VRateMin != 0.1 || *copy[0].UserFreeze.Machine[0].VRateLast != 0.5 {
+		t.Error("machine vrate shared")
+	}
+	*original[0].UserFreeze.Machine[0].SwapOut = 77
+	original[0].UserFreeze.Evidence.CgroupSwapOut[0].Value = 77
+	if *copy[0].UserFreeze.Machine[0].SwapOut != 7 || copy[0].UserFreeze.Machine[1].SwapOut != nil {
+		t.Error("machine swap-out shared or missing value turned into zero")
+	}
+	if copy[0].UserFreeze.Evidence.CgroupSwapOut[0].Value != 7 {
+		t.Error("cgroup swap-out ranking shared")
+	}
 	original[0].UserFreeze.Evictors[0].Cgroup = "/changed.slice"
 	original[0].UserFreeze.Evidence.CgroupSwapIn[0].Value = 99
 	original[0].UserFreeze.Evidence.ProcessMajflt[0].Value = 88
@@ -1584,7 +1600,7 @@ func TestUserFreezeCollectorChromeAndWorker(t *testing.T) {
 		s.detail(step)
 	}
 	read(end.Add(-time.Minute))
-	if s.evictors.Dirty() {
+	if len(s.evictors.Hours) != 0 {
 		t.Fatal("seed produced a match")
 	}
 	write(agent, 9, 10, 0)

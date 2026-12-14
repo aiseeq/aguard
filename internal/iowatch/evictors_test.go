@@ -157,3 +157,19 @@ func TestReviewFirstSuccess(t *testing.T) {
 		})
 	}
 }
+
+func TestUserFreezeLegacySnapshotAddsOnlyNewSeconds(t *testing.T) {
+	at := time.Unix(1800000000, 0)
+	saved := &UserFreezeEvidence{From: at.Add(-20 * time.Second), To: at.Add(20 * time.Second),
+		CgroupSwapIn: []Ranked{{Name: "chrome", Value: 300}}}
+	rec := NewRecorder(Default())
+	for _, sec := range []int{20, 21} {
+		rec.Detail(Step{At: at.Add(time.Duration(sec) * time.Second), Cgroups: []Cgroup{{Path: "/chrome", SwapIn: 22}}})
+	}
+	for range 2 {
+		saved = rec.ExtendFreezeEvidence(saved.From, at.Add(25*time.Second), saved)
+		if !saved.Partial || len(saved.CgroupSwapIn) != 1 || saved.CgroupSwapIn[0].Value != 322 || saved.SwapInPaths["/chrome"] != 22 {
+			t.Fatalf("legacy ranking and known path evidence: %+v", saved)
+		}
+	}
+}

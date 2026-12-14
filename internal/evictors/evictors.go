@@ -33,6 +33,7 @@ type Group struct {
 	Path        string
 	Anon        int64
 	Swap        int64
+	AnonMissing bool // memory.stat did not contain an anon counter
 	SwapMissing bool // no comparable reading, even if the next value is positive
 	Session     bool
 }
@@ -70,9 +71,6 @@ type swapGrowth struct {
 
 // Tracker compares consecutive snapshots. Its first sample only seeds state.
 type Tracker struct {
-	// HasAnon distinguishes an unavailable memory.stat reported as zero by
-	// the detail reader from a successful reading of zero.
-	HasAnon  func(path string) bool
 	previous map[string]Group
 	swapMin  int64
 	anonMin  int64
@@ -101,7 +99,7 @@ func (t *Tracker) Sample(at time.Time, groups []Group) *Interval {
 	var total int64
 	for _, g := range groups {
 		out.present[g.Path] = true
-		if g.SwapMissing || t.HasAnon != nil && !t.HasAnon(g.Path) {
+		if g.SwapMissing || g.AnonMissing {
 			continue // the directory exists, but neither counter is a baseline
 		}
 		t.previous[g.Path] = g
@@ -178,6 +176,8 @@ type Hour struct {
 	Swaps     [][][2]int64 `json:"swaps,omitempty"`
 	// Last disappearance per path in this hour, even before the first match.
 	SwapGaps map[string]int64 `json:"swap_gaps,omitempty"`
+	// Only on disk, once in the last hour of the file.
+	Present []string `json:"present,omitempty"`
 }
 
 func (h *Hour) addSwaps(growth []swapGrowth) int {
@@ -196,12 +196,13 @@ func (h *Hour) addSwaps(growth []swapGrowth) int {
 
 // Aggregate retains hourly totals and the timing of recent matches.
 type Aggregate struct {
-	Hours    []Hour `json:"hours"`
-	known    map[candidateKey]struct{}
-	present  map[string]bool // last successful pass
-	gaps     map[string]int64
-	revision uint64
-	saved    atomic.Uint64
+	Hours     []Hour `json:"hours"`
+	known     map[candidateKey]struct{}
+	present   map[string]bool // last successful pass
+	presentAt time.Time
+	gaps      map[string]int64
+	revision  uint64
+	saved     atomic.Uint64
 }
 
 type candidateKey struct {
@@ -306,7 +307,11 @@ func (a *Aggregate) Add(in *Interval) {
 // paths also need checking because the previous walk is no longer available.
 func (a *Aggregate) reconcile(at time.Time, present map[string]bool) {
 	previous := a.present
-	a.present = present
+	a.present, a.presentAt = present, at
+	// An addition alone also matters if the service stops before a gap.
+	if len(previous) < len(present) {
+		a.revision++
+	}
 	missing := make(map[string]int64)
 	for path := range previous {
 		if !present[path] {
@@ -378,6 +383,7 @@ func (a *Aggregate) Snapshot() (*Aggregate, uint64) {
 	copy := NewAggregate()
 	copy.revision = a.revision
 	copy.gaps = maps.Clone(a.gaps)
+	copy.present, copy.presentAt = maps.Clone(a.present), a.presentAt
 	for key := range a.known {
 		copy.known[key] = struct{}{}
 	}
@@ -445,7 +451,17 @@ func Save(path string, a *Aggregate) error {
 	tmp := f.Name()
 	w := bufio.NewWriterSize(f, 64<<10)
 	sw := jsonstream.New(w)
-	werr := jsonstream.List(sw, a.Hours)
+	// Keep the array format readable by older versions. Prune removes
+	// the metadata-only hour on load when there were no matches or gaps.
+	hours := a.Hours
+	if len(a.present) > 0 {
+		hours = slices.Clone(hours)
+		if len(hours) == 0 {
+			hours = []Hour{{At: a.presentAt.Truncate(time.Hour)}}
+		}
+		hours[len(hours)-1].Present = slices.Sorted(maps.Keys(a.present))
+	}
+	werr := jsonstream.List(sw, hours)
 	if werr == nil {
 		werr = sw.Err()
 	}
@@ -503,6 +519,17 @@ func Load(path string, now time.Time) (*Aggregate, error) {
 	}
 	slices.SortFunc(a.Hours, func(x, y Hour) int { return x.At.Compare(y.At) })
 	a.gaps = make(map[string]int64)
+	if len(a.Hours) > 0 {
+		last := &a.Hours[len(a.Hours)-1]
+		if len(last.Present) > 0 {
+			a.presentAt = last.At
+			a.present = make(map[string]bool, len(last.Present))
+			for _, path := range last.Present {
+				a.present[path] = true
+			}
+			last.Present = nil
+		}
+	}
 	for _, h := range a.Hours {
 		for path, at := range h.SwapGaps {
 			a.gaps[path] = max(a.gaps[path], at)
@@ -526,17 +553,18 @@ type Victim struct {
 
 // TimedRow represents one candidate across the window, with its latest qualifying sample.
 type TimedRow struct {
-	Cgroup, Process string
-	Session         bool
-	Matched         int64
-	At              time.Time
-	Victims         []Victim
+	Cgroup  string    `json:"cgroup"`
+	Process string    `json:"process,omitempty"`
+	Session bool      `json:"session,omitempty"`
+	Victims []Victim  `json:"victims,omitempty"`
+	Matched int64     `json:"matched_swap"`
+	At      time.Time `json:"at,omitzero"`
 }
 
 // TimedRows ranks matches in [since, until]. The flag marks skipped
 // contributions from overlapping hours with no individual timestamps.
 func (a *Aggregate) TimedRows(since, until time.Time, top int) ([]TimedRow, bool) {
-	return a.timedRows(since, until, top, nil)
+	return a.timedRows(since, until, top, nil, nil)
 }
 
 // ContinuousSwapIn excludes paths that disappeared in the recorder's (from, to]
@@ -553,14 +581,15 @@ func (a *Aggregate) ContinuousSwapIn(from, to time.Time, swapIn map[string]int64
 
 // FreezeRows keeps all candidates until the caller has selected the ones
 // linked to swap-in in this freeze. Display names can merge unrelated scopes.
-func (a *Aggregate) FreezeRows(since, until time.Time, swapIn map[string]int64) ([]TimedRow, bool) {
+// saved must be from the same [since, until] window.
+func (a *Aggregate) FreezeRows(since, until time.Time, swapIn map[string]int64, saved ...TimedRow) ([]TimedRow, bool) {
 	if swapIn == nil {
 		swapIn = map[string]int64{}
 	}
-	return a.timedRows(since, until, -1, swapIn)
+	return a.timedRows(since, until, -1, swapIn, saved)
 }
 
-func (a *Aggregate) timedRows(since, until time.Time, top int, swapIn map[string]int64) ([]TimedRow, bool) {
+func (a *Aggregate) timedRows(since, until time.Time, top int, swapIn map[string]int64, saved []TimedRow) ([]TimedRow, bool) {
 	byKey := make(map[candidateKey]TimedRow)
 	pairs := make(map[candidateKey]map[string]Victim)
 	missing := false
@@ -608,6 +637,29 @@ func (a *Aggregate) timedRows(since, until time.Time, top int, swapIn map[string
 				}
 			}
 		}
+	}
+	// Cases and the aggregate are written independently. A missing or
+	// smaller total can come from an older file after a failed save.
+	// Keep the better reading rather than summing overlapping intervals.
+	for _, old := range saved {
+		if old.At.IsZero() {
+			missing = true
+			continue
+		}
+		key := candidateKey{old.Cgroup, old.Session}
+		if current, ok := byKey[key]; ok && current.Matched >= old.Matched && !current.At.Before(old.At) {
+			continue
+		}
+		for _, v := range old.Victims {
+			if swapIn[v.Cgroup] > 0 {
+				if pairs[key] == nil {
+					pairs[key] = make(map[string]Victim)
+				}
+				pairs[key][v.Cgroup] = v
+			}
+		}
+		old.Victims = nil
+		byKey[key] = old
 	}
 	rows := make([]TimedRow, 0, len(byKey))
 	for key, row := range byKey {

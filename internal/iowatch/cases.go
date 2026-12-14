@@ -89,6 +89,10 @@ type UserFreeze struct {
 
 // UserFreezeEvidence summarizes detailed cgroup and process deltas in the freeze window.
 type UserFreezeEvidence struct {
+	// Bounds of the actual detail samples, distinct from the requested window.
+	FirstDetail   time.Time        `json:"first_detail,omitzero"`
+	LastDetail    time.Time        `json:"last_detail,omitzero"`
+	Partial       bool             `json:"partial,omitempty"`
 	From          time.Time        `json:"from"`
 	To            time.Time        `json:"to"`
 	CgroupSwapIn  []Ranked         `json:"cgroup_swapin,omitempty"`
@@ -98,14 +102,7 @@ type UserFreezeEvidence struct {
 }
 
 // UserFreezeEvictor records a candidate's total and last match in the freeze lookback.
-type UserFreezeEvictor struct {
-	Cgroup  string            `json:"cgroup"`
-	Process string            `json:"process,omitempty"`
-	Session bool              `json:"session,omitempty"`
-	Victims []evictors.Victim `json:"victims,omitempty"`
-	Matched int64             `json:"matched_swap"`
-	At      time.Time         `json:"at,omitzero"`
-}
+type UserFreezeEvictor = evictors.TimedRow
 
 type UserFreezeSource struct {
 	Kind     string    `json:"kind"` // kwin or psi
@@ -125,6 +122,18 @@ func CloneCases(cases []Case) []Case {
 		uf := *cases[i].UserFreeze
 		uf.Sources = slices.Clone(uf.Sources)
 		uf.Machine = slices.Clone(uf.Machine)
+		for j := range uf.Machine {
+			row := &uf.Machine[j]
+			if row.VRateMin != nil {
+				row.VRateMin = new(*row.VRateMin)
+			}
+			if row.VRateLast != nil {
+				row.VRateLast = new(*row.VRateLast)
+			}
+			if row.SwapOut != nil {
+				row.SwapOut = new(*row.SwapOut)
+			}
+		}
 		if uf.Evidence != nil {
 			evidence := *uf.Evidence
 			evidence.CgroupSwapIn = slices.Clone(evidence.CgroupSwapIn)
@@ -454,21 +463,59 @@ func (r *Recorder) Pressure() bool { return r.open != nil }
 // FreezeEvidence sums the same detail deltas as a machine case, without picking a culprit.
 // An empty ring (for example after restart) is distinct from a measured quiet window.
 func (r *Recorder) FreezeEvidence(from, to time.Time) *UserFreezeEvidence {
+	return r.ExtendFreezeEvidence(from, to, nil)
+}
+
+// ExtendFreezeEvidence recomputes an expanding window while the original
+// samples are available. After a restart or ring eviction, only add deltas
+// outside the saved sample range. The saved rankings may already be capped.
+func (r *Recorder) ExtendFreezeEvidence(from, to time.Time, saved *UserFreezeEvidence) *UserFreezeEvidence {
 	details := r.ring.Details(from, to)
-	if len(details) == 0 {
+	if len(details) == 0 && saved == nil {
 		return nil
 	}
+	e := &UserFreezeEvidence{From: from, To: to, SwapInPaths: make(map[string]int64)}
+	if saved != nil && (saved.Partial || !slices.ContainsFunc(details, func(s Step) bool { return s.At.Equal(saved.FirstDetail) })) {
+		e.Partial = true
+		e.FirstDetail, e.LastDetail = saved.FirstDetail, saved.LastDetail
+		if e.LastDetail.IsZero() {
+			// Legacy snapshots only tell us which window was requested.
+			e.LastDetail = saved.To
+		}
+		details = slices.DeleteFunc(details, func(s Step) bool {
+			return s.At.After(saved.From) && !s.At.After(e.LastDetail)
+		})
+		maps.Copy(e.SwapInPaths, saved.SwapInPaths)
+	}
 	sum := SumCulprits(details)
-	paths := make(map[string]int64)
+	if e.Partial {
+		addSavedRanks(sum.CgroupSwapIn, saved.CgroupSwapIn)
+		addSavedRanks(sum.CgroupSwapOut, saved.CgroupSwapOut)
+		addSavedRanks(sum.ProcMajflt, saved.ProcessMajflt)
+	}
 	for _, step := range details {
+		if e.FirstDetail.IsZero() || step.At.Before(e.FirstDetail) {
+			e.FirstDetail = step.At
+		}
+		if step.At.After(e.LastDetail) {
+			e.LastDetail = step.At
+		}
 		for _, g := range step.Cgroups {
 			if g.SwapIn > 0 {
-				paths[g.Path] += g.SwapIn
+				e.SwapInPaths[g.Path] += g.SwapIn
 			}
 		}
 	}
-	return &UserFreezeEvidence{From: from, To: to, SwapInPaths: paths, CgroupSwapIn: Rank(sum.CgroupSwapIn, 15),
-		CgroupSwapOut: Rank(sum.CgroupSwapOut, 15), ProcessMajflt: Rank(sum.ProcMajflt, 15)}
+	e.CgroupSwapIn = Rank(sum.CgroupSwapIn, 15)
+	e.CgroupSwapOut = Rank(sum.CgroupSwapOut, 15)
+	e.ProcessMajflt = Rank(sum.ProcMajflt, 15)
+	return e
+}
+
+func addSavedRanks(sum map[string]int64, saved []Ranked) {
+	for _, row := range saved {
+		sum[row.Name] += row.Value
+	}
 }
 
 // PendingCaseOverlap reports whether an open or detail-queued machine case may

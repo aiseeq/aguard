@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -915,6 +916,9 @@ func (s *ioService) refreshUserFreezeSnapshots(now time.Time) {
 		}
 		s.captureUserFreezeEvidence(c)
 		c.UserFreeze.SnapshotComplete = true
+		if to := c.End.Add(userFreezeOverlapWindow); to.After(s.freezeClosedThrough) {
+			s.freezeClosedThrough = to
+		}
 	}
 }
 
@@ -925,14 +929,13 @@ func (s *ioService) captureUserFreezeEvidence(c *iowatch.Case) {
 	// После перезапуска ряд и кольцо могут быть пусты. Не затираем
 	// уже записанную со случаем часть снимка из раннего письма.
 	if s.series != nil {
-		if rows := userFreezeMachineRange(s.series, c.Start, c.End); len(rows) >= len(uf.Machine) {
-			uf.Machine = rows
-		}
+		rows := userFreezeMachineRange(s.series, c.Start, c.End)
+		all := append(rows, uf.Machine...)
+		slices.SortStableFunc(all, func(a, b iowatch.MachineSecond) int { return a.At.Compare(b.At) })
+		uf.Machine = slices.CompactFunc(all, func(a, b iowatch.MachineSecond) bool { return a.At.Equal(b.At) })
 	}
 	if s.rec != nil {
-		if evidence := s.rec.FreezeEvidence(c.Start.Add(-userFreezeOverlapWindow), c.End.Add(userFreezeOverlapWindow)); evidence != nil {
-			uf.Evidence = evidence
-		}
+		uf.Evidence = s.rec.ExtendFreezeEvidence(c.Start.Add(-userFreezeOverlapWindow), c.End.Add(userFreezeOverlapWindow), uf.Evidence)
 	}
 	if uf.EvictorLoadError == "" {
 		uf.EvictorLoadError = s.evictorLoadError
@@ -944,11 +947,8 @@ func (s *ioService) captureUserFreezeEvidence(c *iowatch.Case) {
 	if uf.Evidence != nil {
 		swapIn = s.evictors.ContinuousSwapIn(uf.Evidence.From, uf.Evidence.To, uf.Evidence.SwapInPaths)
 	}
-	rows, missing := s.evictors.FreezeRows(c.End.Add(-24*time.Hour), c.End, swapIn)
-	if len(rows) == 0 && !missing {
-		return
-	}
-	uf.EvictorTimesMissing = missing
+	rows, missing := s.evictors.FreezeRows(c.End.Add(-24*time.Hour), c.End, swapIn, uf.Evictors...)
+	uf.EvictorTimesMissing = uf.EvictorTimesMissing || missing
 	uf.Evictors = nil
 	// Keep the general ranking for letters and every linked candidate for
 	// later analysis, even if it falls below the report's display limit.
@@ -956,9 +956,7 @@ func (s *ioService) captureUserFreezeEvidence(c *iowatch.Case) {
 		if i >= 15 && len(row.Victims) == 0 {
 			continue
 		}
-		uf.Evictors = append(uf.Evictors, iowatch.UserFreezeEvictor{
-			Cgroup: row.Cgroup, Process: row.Process, Matched: row.Matched, At: row.At,
-			Session: row.Session, Victims: row.Victims})
+		uf.Evictors = append(uf.Evictors, row)
 	}
 }
 

@@ -334,15 +334,16 @@ type ioService struct {
 	saveMu   sync.Mutex
 	saveSeq  atomic.Uint64
 	// kwinCursor — место в журнале kwin, дочитанное после фриза, чей случай ещё не на диске; пусто — в файле последнее.
-	kwinCursor string
-	restart    context.CancelFunc
-	restarted  bool
-	gen        int // номер цикла замера: итог фоновой работы прошлого цикла не применяется
-	warnings   ioWarningLimiter
-	passAt     time.Time // следующая отметка прохода в учёте срабатываний
-	cases      []iowatch.Case
-	cover      *iowatch.Coverer // учёт покрытия замера: шаги продлевают интервал, перезапуск цикла — новый
-	offSaveAt  time.Time        // mode=off: следующая копия учёта (housekeep не идёт)
+	kwinCursor          string
+	restart             context.CancelFunc
+	restarted           bool
+	gen                 int // номер цикла замера: итог фоновой работы прошлого цикла не применяется
+	warnings            ioWarningLimiter
+	passAt              time.Time // следующая отметка прохода в учёте срабатываний
+	cases               []iowatch.Case
+	freezeClosedThrough time.Time        // latest upper bound closed by the snapshot timer
+	cover               *iowatch.Coverer // учёт покрытия замера: шаги продлевают интервал, перезапуск цикла — новый
+	offSaveAt           time.Time        // mode=off: следующая копия учёта (housekeep не идёт)
 	// Маршрут случаев от alert_min (тикет alert-async): письма хозяину или лиду, тикеты — горутиной tickets.
 	route               *ioroute.Router
 	owners              *ioOwnerFinder
@@ -935,6 +936,17 @@ func (s *ioService) detail(st iowatch.Step) {
 	s.rec.Detail(st)
 	s.a.saveCPUDetail(st)
 	s.evictors.Add(ev)
+	// The sample was timestamped before the asynchronous read. The timer
+	// may have closed its window while this result was still in flight.
+	if !st.At.After(s.freezeClosedThrough) {
+		for i := range s.cases {
+			c := &s.cases[i]
+			if c.UserFreeze != nil && c.UserFreeze.SnapshotComplete &&
+				st.At.After(c.Start.Add(-userFreezeOverlapWindow)) && !st.At.After(c.End.Add(userFreezeOverlapWindow)) {
+				s.captureUserFreezeEvidence(c)
+			}
+		}
+	}
 }
 
 func (s *ioService) saveEvictors(now time.Time) error {

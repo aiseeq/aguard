@@ -358,8 +358,8 @@ func TestCollectorGapOnlyHour(t *testing.T) {
 	tr := NewTracker(0, 0)
 	g := []Group{{Path: "/browser"}, {Path: "/other"}}
 	a.Add(tr.Sample(at.Add(-time.Second), g))
-	if a.Dirty() || len(a.Hours) != 0 {
-		t.Fatal("seed without a disappearance must not create an hour")
+	if !a.Dirty() || len(a.Hours) != 0 {
+		t.Fatal("seed must persist paths without creating an hour")
 	}
 	a.Add(tr.Sample(at, g[:1]))
 	snap, rev := a.Snapshot()
@@ -378,5 +378,73 @@ func TestCollectorGapOnlyHour(t *testing.T) {
 	a.Prune(at.Add(26 * time.Hour))
 	if !a.Dirty() || len(a.gaps) != 0 || len(a.Hours) != 0 {
 		t.Fatalf("gap-only hour not pruned: %+v", a.Hours)
+	}
+}
+
+func TestCollectorPersistsNewPathsBeforeFirstMatch(t *testing.T) {
+	at := time.Unix(1800000000, 0)
+	a := NewAggregate()
+	tr := NewTracker(0, 0)
+	groups := []Group{{Path: "/agent"}, {Path: "/browser"}}
+	a.Add(tr.Sample(at, groups[:1]))
+	path := filepath.Join(t.TempDir(), "evictors.json")
+	if err := Save(path, a); err != nil {
+		t.Fatal(err)
+	}
+	a.Add(tr.Sample(at.Add(time.Second), groups[:1]))
+	if a.Dirty() {
+		t.Fatal("unchanged paths triggered a save")
+	}
+	a.Add(tr.Sample(at.Add(2*time.Second), groups))
+	if !a.Dirty() {
+		t.Fatal("new path did not trigger a save")
+	}
+	snap, rev := a.Snapshot()
+	a.Add(tr.Sample(at.Add(3*time.Second), groups[:1]))
+	if err := Save(path, snap); err != nil {
+		t.Fatal(err)
+	}
+	a.MarkSaved(rev)
+	if !a.Dirty() {
+		t.Fatal("in-flight save acknowledged a later disappearance")
+	}
+	loaded, err := Load(path, at.Add(4*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Hours) != 0 || loaded.Dirty() || len(loaded.present) != 2 {
+		t.Fatalf("metadata-only snapshot: %+v", loaded)
+	}
+	loaded.Add(tr.Sample(at.Add(5*time.Second), groups[:1]))
+	if loaded.gaps["/browser"] != at.Add(5*time.Second).UnixNano() || len(loaded.gaps) != 1 {
+		t.Fatalf("first pass after restart: %+v", loaded.gaps)
+	}
+}
+
+func TestFreezeRowsRecoverSavedTotalWithoutRevivingGap(t *testing.T) {
+	at := time.Unix(1800000000, 0)
+	tr := NewTracker(0, 0)
+	a := NewAggregate()
+	groups := []Group{{Path: "/worker"}, {Path: "/browser"}, {Path: "/other"}}
+	a.Add(tr.Sample(at, groups))
+	groups[0].Anon, groups[1].Swap = 8<<20, 8<<20
+	a.Add(tr.Sample(at.Add(time.Second), groups))
+	stale, _ := a.Snapshot()
+	groups[0].Anon, groups[1].Swap = 16<<20, 16<<20
+	a.Add(tr.Sample(at.Add(2*time.Second), groups))
+	end := at.Add(3 * time.Second)
+	swapIn := map[string]int64{"/browser": 512}
+	saved, _ := a.FreezeRows(at, end, swapIn)
+	if len(saved) != 1 || len(saved[0].Victims) != 1 {
+		t.Fatalf("saved: %+v", saved)
+	}
+	for _, visible := range []bool{true, false} {
+		if !visible {
+			stale.Add(tr.Sample(end, groups[:1]))
+		}
+		rows, _ := stale.FreezeRows(at, end, stale.ContinuousSwapIn(at, end, swapIn), saved...)
+		if len(rows) != 1 || rows[0].Matched != 16<<20 || !rows[0].At.Equal(at.Add(2*time.Second)) || (len(rows[0].Victims) > 0) != visible || visible && rows[0].Victims[0].Matched != 16<<20 {
+			t.Fatalf("visible=%t, recovered: %+v", visible, rows)
+		}
 	}
 }

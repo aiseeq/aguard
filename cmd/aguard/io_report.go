@@ -741,8 +741,12 @@ func shortFreezeText(header string, c *iowatch.Case, budget int) string {
 	for end > 0 && rows[end].At.Unix() > c.End.Unix() {
 		end--
 	}
-	if left < 0 || end >= 0 && left < jsonTextSize(freezeSecondLine(&rows[end])) {
-		details = compactFreezeText(header, uf, budget)
+	endSize := 0
+	if end >= 0 {
+		endSize = jsonTextSize(freezeSecondLine(&rows[end]))
+	}
+	if left < endSize {
+		details = compactFreezeText(header, uf, min(budget, max(80, budget-endSize)))
 		left = budget - jsonTextSize(details)
 	}
 	if end < 0 {
@@ -775,6 +779,26 @@ func compactFreezeText(header string, uf *iowatch.UserFreeze, budget int) string
 	const nameBytes = 48 // место на имя жертвы или процесса в коротком письме
 	var b strings.Builder
 	b.WriteString(truncateJSON(header, 80))
+	if uf.EvictorLoadError != "" {
+		b.WriteString("\n  Ошибка загрузки сводки.")
+	}
+	if uf.EvictorTimesMissing || slices.ContainsFunc(uf.Evictors, func(row iowatch.UserFreezeEvictor) bool { return row.At.IsZero() }) {
+		b.WriteString("\n  Вклады без времени пропущены.")
+	}
+	if uf.Evidence != nil && uf.Evidence.Partial {
+		b.WriteString("\n  Детали: неполное окно.")
+	}
+	for _, row := range uf.Evictors {
+		if !row.At.IsZero() {
+			name := row.Cgroup
+			if jsonTextSize(name) > 64 {
+				name = "…/" + truncateJSON(filepath.Base(name), 60)
+			}
+			fmt.Fprintf(&b, "\n  Кандидат (рост anon и свопа, связь не доказана): %s %.1f МиБ, %s",
+				name, megabytes(row.Matched), row.At.Format("02.01 15:04:05"))
+			break
+		}
+	}
 	if e := uf.Evidence; e != nil {
 		if len(e.CgroupSwapIn) > 0 {
 			fmt.Fprintf(&b, "\n  swap-in %s %d стр", truncateJSON(e.CgroupSwapIn[0].Name, nameBytes), e.CgroupSwapIn[0].Value)
@@ -785,13 +809,6 @@ func compactFreezeText(header string, uf *iowatch.UserFreeze, budget int) string
 	} else {
 		b.WriteString("\n  Детальные данные окна не сохранены.")
 	}
-	for _, row := range uf.Evictors {
-		if !row.At.IsZero() {
-			fmt.Fprintf(&b, "\n  Кандидат (рост anon и свопа, связь не доказана): %s %.1f МиБ, %s",
-				truncateJSON(row.Cgroup, 64), megabytes(row.Matched), row.At.Format("02.01 15:04:05"))
-			break
-		}
-	}
 	return truncateJSON(b.String(), budget)
 }
 
@@ -799,6 +816,9 @@ func writeFreezeDetails(w io.Writer, uf *iowatch.UserFreeze, limit int, showVict
 	if e := uf.Evidence; e == nil {
 		fmt.Fprintln(w, "  Детальные данные окна не сохранены. Жертвы swap-in и вытесняющий неизвестны.")
 	} else {
+		if e.Partial {
+			fmt.Fprintln(w, "  Доступно неполное окно детальных замеров.")
+		}
 		fmt.Fprintf(w, "  Детали окна %s–%s:\n", e.From.Format("15:04:05"), e.To.Format("15:04:05"))
 		writeUserFreezeRanks(w, "жертвы swap-in по cgroup", e.CgroupSwapIn, " стр", limit)
 		writeUserFreezeRanks(w, "swap-out по cgroup", e.CgroupSwapOut, " стр", limit)

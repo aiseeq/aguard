@@ -56,6 +56,7 @@ type cgroupEntry struct {
 	swapIn, swapOut, majflt                 int64
 	swapCurrent                             cachedFile
 	ioFull, memFull, cpuUS                  int64
+	anonKnown                               bool
 	primed                                  bool // false — первое чтение только запоминает; новый лист — с нулей
 }
 
@@ -192,6 +193,7 @@ func (r *cgroupReader) readEmptyPages(s *Step, totals *CgroupPageTotals) (comple
 			continue
 		}
 		if strings.HasPrefix(rel, r.userSlice) {
+			f.anonKnown = m.anonKnown
 			if e := r.addMemoryGroup(s, rel, f, m.anon); e != nil {
 				if failed++; first == nil {
 					first = e
@@ -224,7 +226,7 @@ func cgroupActive(g Cgroup) bool {
 // Anon remains a candidate machine-wide. A missing swap reading breaks the
 // pair of samples, so returning counters cannot look like growth from zero.
 func (r *cgroupReader) addMemoryGroup(s *Step, rel string, entry *cgroupEntry, anon int64) error {
-	group := evictors.Group{Path: "/" + rel, Anon: anon}
+	group := evictors.Group{Path: "/" + rel, Anon: anon, AnonMissing: !entry.anonKnown}
 	var err error
 	if strings.HasPrefix(rel, r.userSlice) {
 		group.Session = isAgentScope(rel)
@@ -484,6 +486,7 @@ func (r *cgroupReader) readGroup(rel string, g *cgroupEntry) (Cgroup, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return item, fmt.Errorf("cpu.stat %s: %w", rel, err)
 	}
+	g.anonKnown = mem.anonKnown
 	item.AnonB = mem.anon
 	item.FileDirty, item.FileWriteback = mem.fileDirty, mem.fileWriteback
 	if g.primed {
@@ -587,7 +590,7 @@ func maxDelta(cur, prev [][ioFields]int64, field int) int64 {
 // memStat — нужное из memory.stat листа: счётчики свопа и majflt, моментальный anon (байт).
 type memStat struct {
 	swapIn, swapOut, majflt, anon, fileDirty, fileWriteback int64
-	fileDirtyKnown, fileWritebackKnown                      bool
+	anonKnown, fileDirtyKnown, fileWritebackKnown           bool
 }
 
 // parseMemStat — pswpin, pswpout, pgmajfault и anon из memory.stat.
@@ -606,7 +609,7 @@ func parseMemStat(data []byte) (memStat, error) {
 		case bytes.Equal(key, []byte("file_writeback")):
 			m.fileWriteback, m.fileWritebackKnown = value, true
 		case bytes.Equal(key, []byte("anon")):
-			m.anon = value
+			m.anon, m.anonKnown = value, true
 		}
 	})
 	return m, err

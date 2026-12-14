@@ -177,7 +177,7 @@ func TestCheckLife(t *testing.T) {
 }
 
 func TestReviewAnonRecovery(t *testing.T) {
-	for _, sc := range []string{"stable", "psi", "badmem", "no-mem-file", "swap", "new"} {
+	for _, sc := range []string{"stable", "psi", "badmem", "no-anon", "empty-stat", "no-mem-file", "swap", "new"} {
 		t.Run(sc, func(t *testing.T) {
 			q := setupCollector(t)
 			a, v := "agents.slice/worker-job-J.service", "app.slice/app-chrome-1.scope"
@@ -194,6 +194,10 @@ func TestReviewAnonRecovery(t *testing.T) {
 			switch sc {
 			case "psi":
 				writeIOFile(t, q.dir(a)+"/io.pressure", "oops\n")
+			case "no-anon":
+				writeIOFile(t, q.dir(a)+"/memory.stat", "file_dirty 0\nfile_writeback 0\n")
+			case "empty-stat":
+				writeIOFile(t, q.dir(a)+"/memory.stat", "")
 			case "badmem":
 				writeIOFile(t, q.dir(a)+"/memory.stat", "anon x\n")
 			case "swap":
@@ -226,8 +230,8 @@ func TestReviewAnonRecovery(t *testing.T) {
 }
 
 func TestReviewUnlinkedGapRestart(t *testing.T) {
-	for _, restart := range []bool{false, true} {
-		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
+	for _, restart := range []int{0, -30, -17} {
+		t.Run(fmt.Sprintf("restart=%d", restart), func(t *testing.T) {
 			q := setupCollector(t)
 			s := q.s
 			a, v := "agents.slice/worker-job-J.service", "app.slice/app-chrome-1.scope"
@@ -237,9 +241,8 @@ func TestReviewUnlinkedGapRestart(t *testing.T) {
 			if err := os.RemoveAll(q.dir(v)); err != nil {
 				t.Fatal(err)
 			}
-			q.sample(-17, false)
-			if restart {
-				if err := s.saveEvictorsStop(q.at.Add(-17 * time.Second)); err != nil {
+			reload := func() {
+				if err := s.saveEvictorsStop(q.at.Add(time.Duration(restart) * time.Second)); err != nil {
 					t.Fatal(err)
 				}
 				ag, err := evictors.Load(s.evictorPath, q.at)
@@ -249,6 +252,13 @@ func TestReviewUnlinkedGapRestart(t *testing.T) {
 				s.evictors = ag
 				q.restart()
 				s.rec = iowatch.NewRecorder(iowatch.Default())
+			}
+			if restart == -30 {
+				reload()
+			}
+			q.sample(-17, false)
+			if restart == -17 {
+				reload()
 			}
 			q.write(v, 1, 1, 0)
 			q.sample(-6, false)
