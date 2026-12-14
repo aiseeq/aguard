@@ -307,6 +307,10 @@ var kindUnknownWhat = map[string]string{
 // errIORestart — изменились параметры замера (mode, step, detail, ring, device): цикл строится заново.
 var errIORestart = errors.New("io: параметры замера изменились")
 
+// observerStopWait — сколько run ждёт выхода наблюдателя фриза пользователя: шаг его цикла — секунда, обход cgroup
+// и чтение ввода короче; дольше — остановка не ждёт, открытый эпизод калибровки может не попасть в журнал.
+const observerStopWait = 2 * time.Second
+
 // ioService — наблюдатель io в демоне: сводки случаев фриза в памяти, их копия в файл, письма о
 // длинных случаях, ручной снимок буфера. Всё состояние — у горутины ioLoop; конфиг, чистка, запись
 // файлов и письма идут в своих горутинах и возвращаются через extra: быстрый цикл не ждёт ни диска,
@@ -784,11 +788,7 @@ func (s *ioService) run(cfg iowatch.Config) (err error) {
 		s.rec = nil
 	}()
 	ctx, cancel := context.WithCancel(s.ctx)
-	observerDone := make(chan struct{})
-	defer func() {
-		cancel()
-		<-observerDone
-	}()
+	defer cancel()
 	s.gen++
 	s.cfg, s.restart, s.restarted = cfg, cancel, false
 	s.setRoute(cfg)
@@ -796,9 +796,20 @@ func (s *ioService) run(cfg iowatch.Config) (err error) {
 	s.resizeSeries(cfg)
 	s.rec.Attach(s.series, s.profiles, s.live)
 	go s.housekeep(ctx, s.gen, cfg.Keep.D())
+	// Наблюдатель на выходе пишет открытые эпизоды калибровки; run ждёт его не дольше observerStopWait, чтобы
+	// строка успела в журнал, но остановка не зависла на чтении ввода или обходе cgroup (ревью 1214-1618).
+	// Курсор KWin читается здесь, до горутины: его сбрасывает сохранение случаев.
+	observerDone, cursor := make(chan struct{}), s.kwinCursor
 	go func() {
 		defer close(observerDone)
-		s.runUserFreezeObservation(ctx, cfg, s.kwinCursor)
+		s.runUserFreezeObservation(ctx, cfg, cursor)
+	}()
+	defer func() {
+		cancel()
+		select {
+		case <-observerDone:
+		case <-time.After(observerStopWait):
+		}
 	}()
 	err = runIOSampling(ctx, cfg, iowatch.SystemRoots(), s, s.extra)
 	if s.restarted {

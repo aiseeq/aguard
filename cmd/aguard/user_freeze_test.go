@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -882,8 +883,14 @@ func TestUserFreezeCalibrationObserverLogsEpisodePeakOnDrop(t *testing.T) {
 	s.observeSessionPSI(context.Background(), iowatch.Default(), time.Now(), []string{path}, states, inputs, sources)
 	line := log.String()
 	if strings.Count(line, "aguard io: user-freeze psi calibration") != 1 || !strings.Contains(line, "peak_full_ms=1500") ||
-		!strings.Contains(line, "input_age_ms=4000") || !strings.Contains(line, "interrupted=false") {
+		!strings.Contains(line, "interrupted=false") {
 		t.Fatalf("observer did not log one peak calibration episode: %s", line)
+	}
+	// Наблюдатель читает время сам: возраст ввода — 4 с плюс время прогона, не ровно 4000 (ревью 1214-1618, LOW).
+	_, ageText, _ := strings.Cut(line, "input_age_ms=")
+	ageText, _, _ = strings.Cut(ageText, " ")
+	if age, err := strconv.ParseInt(ageText, 10, 64); err != nil || age < 4000 || age > 5000 {
+		t.Fatalf("input_age_ms=%q вне 4000–5000: %s", ageText, line)
 	}
 }
 
