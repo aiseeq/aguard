@@ -599,9 +599,12 @@ func TestFreeTold(t *testing.T) {
 		// один замер выше запаса запускает окно, но не снимает отметку
 		{33 * time.Hour, 155 << 30, false, false},
 		{34 * time.Hour, 149 << 30, false, false},
-		// после нового непрерывного подъёма отметка снимается лишь по истечении двух часов
+		// после нового непрерывного подъёма (замеры не реже freeRearmGap) отметка снимается лишь по истечении двух часов
 		{35 * time.Hour, 155 << 30, false, false},
-		{36*time.Hour - time.Minute, 155 << 30, false, false},
+		{35*time.Hour + 25*time.Minute, 155 << 30, false, false},
+		{35*time.Hour + 50*time.Minute, 155 << 30, false, false},
+		{36*time.Hour + 15*time.Minute, 155 << 30, false, false},
+		{36*time.Hour + 40*time.Minute, 155 << 30, false, false},
 		{37 * time.Hour, 155 << 30, false, false},
 		{38 * time.Hour, 149 << 30, true, true},
 	}
@@ -636,7 +639,7 @@ func TestFreeToldFlapNeedsSustainedRecovery(t *testing.T) {
 	}
 	told.Mark(base, true)
 
-	// +10 ГиБ только на один минутный замер: после отката письмо не повторяется в пределах суток.
+	// +20 ГиБ (140 → 160) только на один минутный замер: после отката письмо не повторяется в пределах суток.
 	if told.Due(&c, base.Add(time.Minute), 160<<30) {
 		t.Fatal("высокий разовый замер не должен отправлять письмо")
 	}
@@ -663,6 +666,12 @@ func TestFreeToldFlapNeedsSustainedRecovery(t *testing.T) {
 	}
 	if got := told[freeRearmSinceKey]; !got.Equal(start) {
 		t.Fatalf("отсчёт не пережил перезапуск: %v, ждали %v", got, start)
+	}
+	// Замеры подъёма — каждые 10 минут, как у живого демона (промежуток меньше freeRearmGap).
+	for at := start.Add(10 * time.Minute); at.Before(start.Add(freeRearmWindow - time.Minute)); at = at.Add(10 * time.Minute) {
+		if told.Due(&c, at, 160<<30) {
+			t.Fatalf("письмо на подъёме в %v", at)
+		}
 	}
 	if told.Due(&c, start.Add(freeRearmWindow-time.Minute), 160<<30) {
 		t.Fatal("отметка снята раньше окна")
@@ -1015,5 +1024,57 @@ func TestEntriesHeldBoundary(t *testing.T) {
 	want := []string{filepath.Join(cache, "a-b"), filepath.Join(cache, "a/b/x/s1"), filepath.Join(cache, "ab")}
 	if !slices.Equal(got, want) {
 		t.Errorf("Entries = %v, want %v", got, want)
+	}
+}
+
+// Промежуток без замеров дольше freeRearmGap (простой демона) не засчитывается в подъём: отсчёт заново (ревью 1214-1337).
+func TestFreeToldRearmGapRestartsCount(t *testing.T) {
+	c := Default()
+	c.FreeMin = 150 << 30
+	base := time.Date(2026, 12, 13, 19, 7, 0, 0, time.UTC)
+	told := FreeTold{}
+	told.Mark(base, true)
+	told.Due(&c, base.Add(time.Minute), 160<<30)
+	after := base.Add(time.Minute + 3*time.Hour)
+	if told.Due(&c, after, 160<<30) {
+		t.Fatal("подъём не отправляет письмо")
+	}
+	if _, marked := told[lowFreeToldKey]; !marked {
+		t.Fatal("два высоких замера через 3 ч простоя сняли отметку")
+	}
+	if !told[freeRearmSinceKey].Equal(after) {
+		t.Fatalf("отсчёт не начат заново после простоя: %v", told[freeRearmSinceKey])
+	}
+	if told.Due(&c, after.Add(time.Minute), 140<<30) {
+		t.Fatal("после простоя и падения — второе письмо до суток")
+	}
+}
+
+// Отсчёт подъёма без отметки письма — устаревший: нормализация и Due его убирают, всплеск после нового письма отметку
+// не снимает (ревью 1214-1337).
+func TestFreeToldStaleRearmWithoutMarkDropped(t *testing.T) {
+	c := Default()
+	c.FreeMin = 150 << 30
+	base := time.Date(2026, 12, 13, 19, 7, 0, 0, time.UTC)
+	path := filepath.Join(t.TempDir(), "free.json")
+	stale := `{"` + freeRearmSinceKey + `":"` + base.Add(-5*time.Hour).Format(time.RFC3339) + `","` + freeRearmLastKey + `":"` +
+		base.Add(-time.Minute).Format(time.RFC3339) + `"}`
+	if err := os.WriteFile(path, []byte(stale), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	told, err := LoadFreeTold(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(told) != 0 {
+		t.Fatalf("устаревший отсчёт без отметки пережил чтение: %v", told)
+	}
+	if !told.Due(&c, base, 140<<30) {
+		t.Fatal("первое письмо")
+	}
+	told.Mark(base, true)
+	told.Due(&c, base.Add(time.Minute), 160<<30)
+	if told.Due(&c, base.Add(2*time.Minute), 140<<30) {
+		t.Fatal("всплеск после письма снял отметку: два письма за две минуты")
 	}
 }

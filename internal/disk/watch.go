@@ -94,7 +94,10 @@ const freeRetry = time.Hour
 type FreeTold map[string]time.Time
 
 const lowFreeToldKey = "low_free"
-const freeRearmSinceKey = "rearm_above_since"
+const (
+	freeRearmSinceKey = "rearm_above_since" // начало подъёма выше free_min + запас
+	freeRearmLastKey  = "rearm_above_last"  // последний замер этого подъёма
+)
 
 // LoadFreeTold — отметки сигнала; файла нет — пусто.
 func LoadFreeTold(path string) (FreeTold, error) {
@@ -112,39 +115,24 @@ func LoadFreeTold(path string) (FreeTold, error) {
 	return normalizeFreeTold(t), nil
 }
 
-// normalizeFreeTold сводит старые отметки сигнала к одной самой поздней, сохраняя отсчёт устойчивого подъёма.
+// normalizeFreeTold сводит старые отметки сигнала к одной самой поздней; отсчёт подъёма живёт только при отметке.
 func normalizeFreeTold(t FreeTold) FreeTold {
-	if _, ok := t[lowFreeToldKey]; ok {
-		if len(t) == 1 || len(t) == 2 && hasFreeRearmSince(t) {
-			return t
-		}
-	}
 	var latest time.Time
 	for key, next := range t {
-		// Новое поле — не отметка письма; оно должно переживать нормализацию старых ключей.
-		if key == freeRearmSinceKey {
-			continue
-		}
-		if next.After(latest) {
+		if key != freeRearmSinceKey && key != freeRearmLastKey && next.After(latest) {
 			latest = next
 		}
 	}
 	if latest.IsZero() {
-		if since, ok := t[freeRearmSinceKey]; ok && !since.IsZero() {
-			return FreeTold{freeRearmSinceKey: since}
-		}
 		return FreeTold{}
 	}
 	clean := FreeTold{lowFreeToldKey: latest}
-	if since, ok := t[freeRearmSinceKey]; ok && !since.IsZero() {
-		clean[freeRearmSinceKey] = since
+	for _, key := range []string{freeRearmSinceKey, freeRearmLastKey} {
+		if v := t[key]; !v.IsZero() {
+			clean[key] = v
+		}
 	}
 	return clean
-}
-
-func hasFreeRearmSince(t FreeTold) bool {
-	_, ok := t[freeRearmSinceKey]
-	return ok
 }
 
 // Save пишет отметки атомарно.
@@ -169,25 +157,31 @@ const freeRearm = 5 << 30
 // отметку; тикет 13.12 фиксирует размах ~10 ГиБ за десятки минут.
 const freeRearmWindow = 2 * time.Hour
 
+// freeRearmGap — наибольший промежуток между замерами одного подъёма. Замер места — каждый проход наблюдателя
+// (около минуты, долгий обход задерживает его на минуты); дольше — демон не смотрел, и место могло падать: отсчёт
+// начинается заново (ревью 1214-1337: простой в 3 ч засчитывался как подъём).
+const freeRearmGap = 30 * time.Minute
+
 // Due — пора ли одно письмо: ниже free_min — сразу, дальше раз в сутки; отметка снимается, только если место
 // непрерывно freeRearmWindow держится выше free_min с запасом freeRearm. Любой замер ниже уровня сбрасывает отсчёт.
 func (t FreeTold) Due(c *Config, now time.Time, free int64) bool {
 	threshold := int64(c.FreeMin) + c.freeRearm()
-	if _, marked := t[lowFreeToldKey]; marked {
-		if free >= threshold {
-			since, started := t[freeRearmSinceKey]
-			if !started {
-				t[freeRearmSinceKey] = now
-				return false
-			}
-			if now.Sub(since) >= freeRearmWindow {
-				delete(t, lowFreeToldKey)
-				delete(t, freeRearmSinceKey)
-			}
+	_, marked := t[lowFreeToldKey]
+	if marked && free >= threshold {
+		since, started := t[freeRearmSinceKey]
+		last, seen := t[freeRearmLastKey]
+		if !started || !seen || now.Sub(last) > freeRearmGap {
+			since = now
+		}
+		if now.Sub(since) >= freeRearmWindow {
+			clear(t)
 			return false
 		}
-		delete(t, freeRearmSinceKey)
+		t[freeRearmSinceKey], t[freeRearmLastKey] = since, now
+		return false
 	}
+	delete(t, freeRearmSinceKey)
+	delete(t, freeRearmLastKey)
 	if free >= threshold {
 		return false
 	}
