@@ -356,7 +356,7 @@ func usage() {
   aguard night tick [-dry-run]
   aguard liveness tick [-dry-run]
   aguard codex tick [-dry-run] | approve --account work|personal --said '<реплика>'
-  aguard quiet [on --until время --why текст --by имя | off]
+  aguard quiet [on --until время [--why текст] [--by имя] | off]
   aguard queue tick [-dry-run] | report [-since 168h] [-json]
   aguard report [-json] [-at время RFC3339]
   aguard limit-reset-check --account почта --since время RFC3339 [--history путь]   сброс лимита: расход в % недели $100 учётки Claude; код 0 есть, 1 нет, 2 ошибка входа`)

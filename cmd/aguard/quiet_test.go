@@ -1107,6 +1107,13 @@ func TestQuietOnWithoutWhyByAndLongTermPrintsFindings(t *testing.T) {
 			if !strings.Contains(out.String(), "находка — "+tc.finding) {
 				t.Fatalf("нет находки %q в выводе: %q", tc.finding, out.String())
 			}
+			// Записанное состояние читается: тишина до срока, после срока — нет, без ошибки «неполное состояние».
+			if _, on, err := a.readQuietAt(time.Now()); err != nil || !on {
+				t.Fatalf("до срока: тишина %t, ошибка %v", on, err)
+			}
+			if _, on, err := a.readQuietAt(time.Now().Add(term + time.Minute)); err != nil || on {
+				t.Fatalf("после срока: тишина %t, ошибка %v", on, err)
+			}
 		})
 	}
 }

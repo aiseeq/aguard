@@ -59,10 +59,12 @@ func (a *app) readQuietAt(now time.Time) (quietState, bool, error) {
 			return quietState{}, false, fmt.Errorf("чтение %s: %w", path, err)
 		}
 	}
-	if len(b) > 0 && (state.Until.IsZero() || strings.TrimSpace(state.Why) == "") {
+	// Причина (Why) необязательна: quiet on без --why — находка, не отказ (walls-no-word-1213); без срока состояние
+	// неполное.
+	if len(b) > 0 && state.Until.IsZero() {
 		return quietState{}, false, fmt.Errorf("чтение %s: неполное состояние", path)
 	}
-	explicit := !state.Until.IsZero() && strings.TrimSpace(state.Why) != "" && now.Before(state.Until)
+	explicit := !state.Until.IsZero() && now.Before(state.Until)
 	if a.quietWindow() <= 0 {
 		return state, explicit, nil
 	}
