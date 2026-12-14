@@ -233,9 +233,14 @@ func (s *ioService) warnInputPoll(ctx context.Context, now time.Time, err error)
 	s.postUserFreezeWarnEvery(ctx, now, "user-freeze-input-read", "устройства ввода", err)
 }
 
+// maxInputReads — предел чтений одного устройства за проход: 256 × 64 события — больше, чем evdev даёт за секунду
+// шага наблюдателя; остаток дочитывается следующим проходом. Без предела источник, который не отдаёт EAGAIN, держал
+// наблюдатель и мьютекс ввода бесконечно — остановка демона не дожидалась записи калибровки (ревью 1214-1618).
+const maxInputReads = 256
+
 func readInputEvents(fd int, now time.Time, monoNS int64, last time.Time) (time.Time, error) {
 	var buf [24 * 64]byte
-	for {
+	for range maxInputReads {
 		n, err := unix.Read(fd, buf[:])
 		if n >= 24 { // event codes and values never leave this stack buffer
 			last = consumeInputEvents(buf[:n], now, monoNS, last)
@@ -250,6 +255,7 @@ func readInputEvents(fd int, now time.Time, monoNS int64, last time.Time) (time.
 			return last, fmt.Errorf("read evdev event bytes: %w", err)
 		}
 	}
+	return last, nil
 }
 
 func consumeInputEvents(buf []byte, now time.Time, monoNS int64, last time.Time) time.Time {

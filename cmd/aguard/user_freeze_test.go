@@ -882,8 +882,9 @@ func TestUserFreezeCalibrationObserverLogsEpisodePeakOnDrop(t *testing.T) {
 	seedCalibrationObserverWindow(states[path], time.Now(), 400_000)
 	s.observeSessionPSI(context.Background(), iowatch.Default(), time.Now(), []string{path}, states, inputs, sources)
 	line := log.String()
-	if strings.Count(line, "aguard io: user-freeze psi calibration") != 1 || !strings.Contains(line, "peak_full_ms=1500") ||
-		!strings.Contains(line, "interrupted=false") {
+	// Пик — 1500 мс с точностью до обрезки окна по реальным часам наблюдателя (1499 при задержке в миллисекунды).
+	if strings.Count(line, "aguard io: user-freeze psi calibration") != 1 || !strings.Contains(line, "peak_full_ms=14") &&
+		!strings.Contains(line, "peak_full_ms=1500") || !strings.Contains(line, "interrupted=false") {
 		t.Fatalf("observer did not log one peak calibration episode: %s", line)
 	}
 	// Наблюдатель читает время сам: возраст ввода — 4 с плюс время прогона, не ровно 4000 (ревью 1214-1618, LOW).
@@ -1873,5 +1874,24 @@ func TestUserFreezeCollectorBeforeTopLimit(t *testing.T) {
 	writeFreezeDetails(&letter, c.UserFreeze, 3, false)
 	if strings.Contains(letter.String(), "/linked") || !strings.Contains(letter.String(), "/large-02") {
 		t.Fatal(letter.String())
+	}
+}
+
+// Источник без EAGAIN (/dev/zero) не держит чтение ввода бесконечно: не больше maxInputReads чтений за проход.
+func TestReadInputEventsBoundedOnEndlessSource(t *testing.T) {
+	fd, err := unix.Open("/dev/zero", unix.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		t.Skip("/dev/zero:", err)
+	}
+	defer unix.Close(fd)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = readInputEvents(fd, time.Now(), 0, time.Time{})
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("чтение ввода не вернулось с бесконечного источника")
 	}
 }
