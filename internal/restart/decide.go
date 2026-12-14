@@ -99,10 +99,11 @@ const (
 	restart action = iota
 	// typedCompact — /compact набором под pty: процесс тот же, фоновые задачи, суб-агенты и дети живут дальше.
 	typedCompact
-	// typedClear — /clear набором под pty: фоновая команда живёт, и уведомление о её конце приходит в новую беседу
-	// (пользователь 26.10 16:25 CET в chooks-master: /clear при живой задаче bq4yr5j4i, уведомление в новой беседе
-	// 0369ecf0 в 16:53 CET). Суб-агенты держат сброс: «запущены субагенты, они реально работают, я бы такое разрешил
-	// только компактить» (пользователь 26.10 16:33 CET там же).
+	// typedClear — /clear набором под pty: живые фоновые задачи, таймеры и суб-агенты держат сброс. Правило
+	// rec-cl-idle-reset-compact-restart — вариант 1 «с прежними запретами (работа идёт, есть таймеры)» (пользователь
+	// 26.10, tl 8d06de04:6251); суб-агенты — «я бы такое разрешил только компактить» (26.10 16:33 CET в chooks-master).
+	// Прежде фон под pty сброс не держал (уведомление о конце задачи 26.10 пришло в новую беседу); расхождение с
+	// правилом — cl-clear-timers-rule-diverge.
 	typedClear
 )
 
@@ -273,7 +274,7 @@ func accountDialogScreen(lines []string) bool {
 }
 
 // workChecks — ничего не идёт, что действие a убило бы: дети процесса, инструменты, фоновые задачи и суб-агенты.
-// Набор под pty процесс не трогает: дети и фоновые задачи живут, против — только суб-агенты у /clear.
+// Набор под pty процесс не трогает: дети живут, но сброс всё равно держат фоновые задачи и суб-агенты.
 func workChecks(f facts, a action, against againstFunc) {
 	if len(f.Children) > 0 && a == restart {
 		against("children", "процессы-потомки: %s", childNames(f.Children))
@@ -281,10 +282,10 @@ func workChecks(f facts, a action, against againstFunc) {
 	if len(f.Transcript.Pending) > 0 {
 		against("pending", "инструмент без результата: %s", strings.Join(f.Transcript.Pending, ", "))
 	}
-	switch {
-	case len(f.Transcript.Tasks) > 0 && a == restart:
+	if len(f.Transcript.Tasks) > 0 && (a == restart || a == typedClear) {
 		against("tasks", "фоновые задачи и суб-агенты: %s", strings.Join(f.Transcript.Tasks, ", "))
-	case len(f.Transcript.Agents) > 0 && a == typedClear:
+	}
+	if len(f.Transcript.Agents) > 0 && a == typedClear {
 		against("agents", "суб-агенты работают: %s", strings.Join(f.Transcript.Agents, ", "))
 	}
 }
@@ -306,10 +307,10 @@ func hookChecks(f facts, a action, against againstFunc) {
 			against("hook", "chooks: нет записи")
 		}
 	case "paused":
-		switch {
-		case f.HookTasks && a == restart:
+		if f.HookTasks && (a == restart || a == typedClear) {
 			against("hook-tasks", "chooks: на последнем Stop были фоновые задачи")
-		case f.HookAgents && a == typedClear:
+		}
+		if f.HookAgents && a == typedClear {
 			against("hook-agents", "chooks: на последнем Stop работали суб-агенты")
 		}
 		if !f.HookTasks && !f.HookWaits && len(f.Transcript.Crons) == 0 {

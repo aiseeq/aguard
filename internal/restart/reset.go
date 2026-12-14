@@ -30,8 +30,8 @@ type ResetVerdict struct {
 func decideReset(f facts, c *CompactConfig, p allowance, now time.Time) ResetVerdict {
 	var v ResetVerdict
 	v.Against, v.Candidate = idleChecks(f, c, p, idleWindow{c.ResetMinTokens, c.After.D(), 0, "сброс", true}, now)
-	if len(f.Transcript.Crons) > 0 && !p.typed {
-		v.Against = append(v.Against, Reason{Code: "crons", Text: "таймеры пропали бы: " + cronList(f.Transcript.Crons)})
+	if len(f.Transcript.Crons) > 0 {
+		v.Against = append(v.Against, Reason{Code: "crons", Text: "таймеры CronCreate держат сброс: " + cronList(f.Transcript.Crons)})
 	}
 	v.Reset = len(v.Against) == 0
 	return v

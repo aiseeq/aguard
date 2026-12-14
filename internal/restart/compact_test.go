@@ -135,10 +135,10 @@ func TestDecideReset(t *testing.T) {
 	}
 	f = resetFacts()
 	f.Transcript.Crons = []cronJob{{ID: "j1", Prompt: "Сон (скилл sleep)"}}
-	if v := decideReset(f, &c, allowance{typed: true}, now); !v.Reset {
-		t.Errorf("crons под pty: /clear набором таймеры не теряет: %+v", v)
+	if v := decideReset(f, &c, allowance{typed: true}, now); v.Reset || !slices.Contains(codes(Verdict{Against: v.Against}), "crons") {
+		t.Errorf("crons под pty держат сброс: %+v", v)
 	}
-	// Под pty процесс не перезапускают: фоновая команда и дети живут и после /clear, суб-агенты держат только сброс.
+	// Под pty процесс не перезапускают, но и фоновые задачи держат /clear.
 	busy := func(agent bool) facts {
 		f := resetFacts()
 		f.Children = []string{"bash 42"}
@@ -150,15 +150,16 @@ func TestDecideReset(t *testing.T) {
 		}
 		return f
 	}
-	if v := decideReset(busy(false), &c, allowance{typed: true}, now); !v.Reset {
-		t.Errorf("фоновая команда под pty: /clear её не убивает: %+v", v)
+	if v := decideReset(busy(false), &c, allowance{typed: true}, now); v.Reset || !slices.Contains(codes(Verdict{Against: v.Against}), "tasks") {
+		t.Errorf("фоновая команда под pty держит сброс: %+v", v)
 	}
 	if v := decideReset(busy(false), &c, allowance{}, now); v.Reset || !slices.Contains(codes(Verdict{Against: v.Against}), "children") ||
 		!slices.Contains(codes(Verdict{Against: v.Against}), "tasks") || !slices.Contains(codes(Verdict{Against: v.Against}), "hook-tasks") {
 		t.Errorf("без pty сброс — перезапуск, задачи умерли бы: %+v", v)
 	}
 	agents := decideReset(busy(true), &c, allowance{typed: true}, now)
-	if got := codes(Verdict{Against: agents.Against}); agents.Reset || !slices.Equal(got, []string{"hook-agents", "agents"}) {
+	if got := codes(Verdict{Against: agents.Against}); agents.Reset || !slices.Contains(got, "hook-agents") ||
+		!slices.Contains(got, "hook-tasks") || !slices.Contains(got, "tasks") || !slices.Contains(got, "agents") {
 		t.Errorf("суб-агенты под pty держат сброс: %v", got)
 	}
 	if against, in := idleChecks(busy(true), &c, allowance{typed: true}, idleWindow{c.MinTokens, c.After.D(), 0, "окно", false}, now); len(against) != 0 || !in {
