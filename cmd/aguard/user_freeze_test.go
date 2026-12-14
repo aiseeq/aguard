@@ -882,10 +882,14 @@ func TestUserFreezeCalibrationObserverLogsEpisodePeakOnDrop(t *testing.T) {
 	seedCalibrationObserverWindow(states[path], time.Now(), 400_000)
 	s.observeSessionPSI(context.Background(), iowatch.Default(), time.Now(), []string{path}, states, inputs, sources)
 	line := log.String()
-	// Пик — 1500 мс с точностью до обрезки окна по реальным часам наблюдателя (1499 при задержке в миллисекунды).
-	if strings.Count(line, "aguard io: user-freeze psi calibration") != 1 || !strings.Contains(line, "peak_full_ms=14") &&
-		!strings.Contains(line, "peak_full_ms=1500") || !strings.Contains(line, "interrupted=false") {
+	if strings.Count(line, "aguard io: user-freeze psi calibration") != 1 || !strings.Contains(line, "interrupted=false") {
 		t.Fatalf("observer did not log one peak calibration episode: %s", line)
+	}
+	// Пик — 1500 мс с точностью до обрезки окна по реальным часам наблюдателя (1499 при задержке в миллисекунды).
+	_, peakText, _ := strings.Cut(line, "peak_full_ms=")
+	peakText, _, _ = strings.Cut(peakText, " ")
+	if peak, err := strconv.ParseInt(peakText, 10, 64); err != nil || peak < 1400 || peak > 1500 {
+		t.Fatalf("peak_full_ms=%q вне 1400–1500: %s", peakText, line)
 	}
 	// Наблюдатель читает время сам: возраст ввода — 4 с плюс время прогона, не ровно 4000 (ревью 1214-1618, LOW).
 	_, ageText, _ := strings.Cut(line, "input_age_ms=")
