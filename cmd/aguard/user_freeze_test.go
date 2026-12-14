@@ -795,12 +795,52 @@ func TestUserFreezePSIHistoryReset(t *testing.T) {
 			at := time.Now()
 			st := &sessionPSIState{totals: psiTotals{at: at.Add(-time.Second), io: io, ioValid: !tc.ioNeverThere, mem: mem, memValid: true,
 				cpu: cpu, cpuKind: "cpu-full", cpuValid: true},
-				history: []psiPoint{{from: at.Add(-5 * time.Second), to: at.Add(-time.Second), io: 2_400_000}}, fired: true, calibrated: true}
+				history: []psiPoint{{from: at.Add(-5 * time.Second), to: at.Add(-time.Second), io: 2_400_000}}, fired: true,
+				calibration: &userFreezeCalibrationEpisode{start: at.Add(-5 * time.Second)}}
 			advanceSessionPSI(st, at, tc.ioTotal, tc.ioOK, tc.memTotal, tc.memOK, tc.cpuTotal, tc.cpuKind, tc.cpuOK)
-			if got := len(st.history) == 0 && !st.fired && !st.calibrated; got != tc.reset {
+			if got := len(st.history) == 0 && !st.fired && st.calibration == nil; got != tc.reset {
 				t.Fatalf("reset=%t want %t: %+v", got, tc.reset, st)
 			}
 		})
+	}
+}
+
+func TestUserFreezeCalibrationLogsEpisodePeakAndInputAgeOnce(t *testing.T) {
+	var log bytes.Buffer
+	s := &ioService{a: &app{log: slog.New(slog.NewTextHandler(&log, nil))}}
+	inputs := newInputObserver()
+	inputs.devices["test"] = -1
+	base := time.Now()
+	inputs.last = base.Add(-3 * time.Second)
+	st := &sessionPSIState{}
+	for i, ms := range []int64{600, 1500, 900} {
+		s.logUserFreezeCalibrationWindow("/session.slice/app.scope", base.Add(time.Duration(i)*time.Second), "io", ms*1000, st, inputs)
+	}
+	if log.Len() != 0 {
+		t.Fatalf("calibration logged before episode ended: %s", log.String())
+	}
+	s.logUserFreezeCalibrationWindow("/session.slice/app.scope", base.Add(3*time.Second), "io", 400_000, st, inputs)
+	line := log.String()
+	if strings.Count(line, "aguard io: user-freeze psi calibration") != 1 || !strings.Contains(line, "peak_full_ms=1500") ||
+		!strings.Contains(line, "input_age_ms=4000") || !strings.Contains(line, "interrupted=false") || !strings.Contains(line, "user_freeze_fired=false") {
+		t.Fatalf("wrong completed calibration line: %s", line)
+	}
+}
+
+func TestUserFreezeCalibrationLogsInterruptedEpisode(t *testing.T) {
+	var log bytes.Buffer
+	s := &ioService{a: &app{log: slog.New(slog.NewTextHandler(&log, nil))}}
+	st := &sessionPSIState{calibration: &userFreezeCalibrationEpisode{
+		start: time.Now().Add(-time.Second), peakAt: time.Now(), peakResource: "memory", peakFullUS: 700_000, inputAgeUnknown: true,
+	}}
+	s.finishUserFreezeCalibration("/session.slice/app.scope", time.Now(), st, "history_reset")
+	line := log.String()
+	if strings.Count(line, "aguard io: user-freeze psi calibration") != 1 || !strings.Contains(line, "peak_full_ms=700") ||
+		!strings.Contains(line, "input_age_ms=неизвестен") || !strings.Contains(line, "interrupted=true") || !strings.Contains(line, "end_reason=history_reset") {
+		t.Fatalf("wrong interrupted calibration line: %s", line)
+	}
+	if st.calibration != nil {
+		t.Fatalf("finished episode retained: %+v", st.calibration)
 	}
 }
 

@@ -536,10 +536,20 @@ type psiTotals struct {
 	memValid     bool
 	cpuValid     bool
 }
+type userFreezeCalibrationEpisode struct {
+	start           time.Time
+	peakAt          time.Time
+	peakResource    string
+	peakFullUS      int64
+	inputAgeMS      *int64
+	inputAgeUnknown bool
+	fired           bool
+}
 type sessionPSIState struct {
-	totals            psiTotals
-	history           []psiPoint
-	fired, calibrated bool
+	totals      psiTotals
+	history     []psiPoint
+	fired       bool
+	calibration *userFreezeCalibrationEpisode
 }
 
 func userFreezeThreshold(cfg iowatch.Config) int64 {
@@ -776,6 +786,7 @@ func (s *ioService) observeSessionPSI(ctx context.Context, cfg iowatch.Config, n
 	}
 	for path := range states {
 		if !live[path] {
+			s.finishUserFreezeCalibration(path, now, states[path], "cgroup_missing")
 			delete(states, path)
 		}
 	}
@@ -801,12 +812,16 @@ func (s *ioService) observeSessionCgroup(ctx context.Context, cfg iowatch.Config
 	}
 	ioOK, memOK, cpuOK := ioErr == nil, memErr == nil, cpuErr == nil
 	readAt := time.Now()
-	advanceSessionPSI(st, readAt, ioTotal, ioOK, memTotal, memOK, cpuTotal, cpuKind, cpuOK)
+	interruptedEpisode := st.calibration
+	reset := advanceSessionPSI(st, readAt, ioTotal, ioOK, memTotal, memOK, cpuTotal, cpuKind, cpuOK)
+	if reset && interruptedEpisode != nil {
+		s.logUserFreezeCalibration(path, readAt, interruptedEpisode, "history_reset")
+	}
 	trimPSIHistory(st, readAt)
 	s.considerSessionPSI(ctx, cfg, readAt, path, st, inputs, sources)
 }
 
-func advanceSessionPSI(st *sessionPSIState, readAt time.Time, ioTotal int64, ioOK bool, memTotal int64, memOK bool, cpuTotal int64, cpuKind string, cpuOK bool) {
+func advanceSessionPSI(st *sessionPSIState, readAt time.Time, ioTotal int64, ioOK bool, memTotal int64, memOK bool, cpuTotal int64, cpuKind string, cpuOK bool) bool {
 	lost := func(valid, ok bool, total, previous int64) bool { return valid && (!ok || total < previous) }
 	reset := !st.totals.at.IsZero() && readAt.Sub(st.totals.at) > 1500*time.Millisecond ||
 		lost(st.totals.ioValid, ioOK, ioTotal, st.totals.io) ||
@@ -818,7 +833,7 @@ func advanceSessionPSI(st *sessionPSIState, readAt time.Time, ioTotal int64, ioO
 		// time distribution is unknowable, so attributing any part to the 5 s window
 		// could invent a user freeze. A counter that vanished, went back or changed
 		// its kind means another cgroup instance. Start over and wait for a full window.
-		st.history, st.fired, st.calibrated = nil, false, false
+		st.history, st.fired, st.calibration = nil, false, nil
 	}
 	ioDelta, _ := psiCounterDelta(ioTotal, st.totals.io, ioOK, st.totals.ioValid)
 	memDelta, _ := psiCounterDelta(memTotal, st.totals.mem, memOK, st.totals.memValid)
@@ -846,6 +861,7 @@ func advanceSessionPSI(st *sessionPSIState, readAt time.Time, ioTotal int64, ioO
 	} else {
 		st.totals.cpuValid = false
 	}
+	return reset
 }
 
 func psiCounterDelta(current, previous int64, currentOK, previousOK bool) (int64, bool) {
@@ -867,7 +883,7 @@ func (s *ioService) considerSessionPSI(ctx context.Context, cfg iowatch.Config, 
 	if !ready {
 		return
 	}
-	s.logUserFreezeCalibration(path, resource, value, st)
+	s.logUserFreezeCalibrationWindow(path, now, resource, value, st, inputs)
 	if !candidate {
 		st.fired = false
 	}
@@ -879,6 +895,9 @@ func (s *ioService) considerSessionPSI(ctx context.Context, cfg iowatch.Config, 
 		return
 	}
 	st.fired = true
+	if st.calibration != nil {
+		st.calibration.fired = true
+	}
 	source := iowatch.UserFreezeSource{Kind: "psi", At: now, Cgroup: strings.TrimPrefix(path, s.cgroupRoot), Resource: resource, FullMS: value / 1000}
 	select {
 	case sources <- source:
@@ -891,20 +910,49 @@ func (s *ioService) considerSessionPSI(ctx context.Context, cfg iowatch.Config, 
 
 func (s *ioService) evaluateUserFreezeWindow(cfg iowatch.Config, now time.Time, path string, st *sessionPSIState) (string, int64, bool, bool) {
 	resource, value, ready, candidate := userFreezePSIWindow(st.history, now, userFreezeThreshold(cfg))
-	if ready {
-		s.logUserFreezeCalibration(path, resource, value, st)
-	}
 	return resource, value, ready, candidate
 }
 
-func (s *ioService) logUserFreezeCalibration(path, resource string, value int64, st *sessionPSIState) {
-	if value >= 500_000 && !st.calibrated {
-		st.calibrated = true
-		s.a.log.Info("aguard io: user-freeze psi calibration", "cgroup", path, "resource", resource, "full_ms", value/1000)
-	}
+func (s *ioService) logUserFreezeCalibrationWindow(path string, now time.Time, resource string, value int64, st *sessionPSIState, inputs *inputObserver) {
 	if value < 500_000 {
-		st.calibrated = false
+		s.finishUserFreezeCalibration(path, now, st, "below_threshold")
+		return
 	}
+	if st.calibration == nil {
+		st.calibration = &userFreezeCalibrationEpisode{start: now}
+	}
+	episode := st.calibration
+	if value > episode.peakFullUS {
+		episode.peakAt, episode.peakResource, episode.peakFullUS = now, resource, value
+		episode.inputAgeMS, _ = inputs.age(now, now)
+		episode.inputAgeUnknown = episode.inputAgeMS == nil
+	}
+}
+
+func (s *ioService) finishUserFreezeCalibration(path string, now time.Time, st *sessionPSIState, reason string) {
+	if st == nil || st.calibration == nil {
+		return
+	}
+	s.logUserFreezeCalibration(path, now, st.calibration, reason)
+	st.calibration = nil
+}
+
+func (s *ioService) logUserFreezeCalibration(path string, end time.Time, episode *userFreezeCalibrationEpisode, reason string) {
+	inputAge := any("неизвестен")
+	if !episode.inputAgeUnknown && episode.inputAgeMS != nil {
+		inputAge = *episode.inputAgeMS
+	}
+	s.a.log.Info("aguard io: user-freeze psi calibration",
+		"cgroup", path,
+		"resource", episode.peakResource,
+		"peak_full_ms", episode.peakFullUS/1000,
+		"start", episode.start,
+		"end", end,
+		"peak_at", episode.peakAt,
+		"input_age_ms", inputAge,
+		"user_freeze_fired", episode.fired,
+		"interrupted", reason != "below_threshold",
+		"end_reason", reason)
 }
 
 func (s *ioService) refreshUserFreezeSnapshots(now time.Time) {
