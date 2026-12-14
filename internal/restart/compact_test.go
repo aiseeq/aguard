@@ -209,11 +209,13 @@ func TestDecideResetBlocksChookTaskWithoutTranscriptTask(t *testing.T) {
 	now := time.Date(2026, 10, 25, 19, 0, 0, 0, time.UTC)
 	c := DefaultCompact()
 	for _, state := range []string{"done", "idle"} {
-		f := resetCandidate(now)
-		f.HookState, f.HookTasks = state, true
-		v := decideReset(f, &c, allowance{typed: true}, now)
-		if v.Reset || !slices.Contains(codes(Verdict{Against: v.Against}), "hook-tasks") {
-			t.Errorf(".tasks chooks при %s без задачи в транскрипте держит /clear: %+v", state, v)
+		for _, typed := range []bool{false, true} {
+			f := resetCandidate(now)
+			f.HookState, f.HookTasks = state, true
+			v := decideReset(f, &c, allowance{typed: typed}, now)
+			if v.Reset || !slices.Contains(codes(Verdict{Against: v.Against}), "hook-tasks") {
+				t.Errorf(".tasks chooks при %s без задачи в транскрипте держит /clear (typed=%t): %+v", state, typed, v)
+			}
 		}
 	}
 }
