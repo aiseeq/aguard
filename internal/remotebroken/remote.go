@@ -126,7 +126,25 @@ func LoadState(path string) (State, error) {
 	if err := json.Unmarshal(b, &s); err != nil {
 		return s, fmt.Errorf("состояние remote %s: %w", path, err)
 	}
+	s.dropExpected()
 	return s, nil
+}
+
+// dropExpected снимает из отметок события, которые прежняя версия считала поломкой, а нынешняя — штатными
+// (код queue_timeout до 718d34e2): иначе окно повтора глушит письмо о настоящей поломке того же проекта, а сводка
+// лиду собирает владельцев и причины штатной очереди. Сводку с такой причиной снимаем целиком: владельцев по
+// причинам она не делит. Смещение журнала не трогаем — старые события заново не читаются (ревью 1214-2048).
+func (s *State) dropExpected() {
+	for key, v := range s.Sent {
+		if Expected(v.Event) {
+			delete(s.Sent, key)
+		}
+	}
+	for host, x := range s.Summaries {
+		if slices.ContainsFunc(x.Reasons, func(r string) bool { return Expected(Event{Reason: r}) }) {
+			delete(s.Summaries, host)
+		}
+	}
 }
 
 func (s *State) Save(path string) error {

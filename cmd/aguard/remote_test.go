@@ -37,6 +37,7 @@ func TestRemoteRoundExpectedFallbacksNotBroken(t *testing.T) {
 {"at":"2026-11-02T03:25:00+01:00","project":"/home/u/git/graft","task":"exec","host":"pc","reason":"ssh: connect to host fedora-pc.local port 1: No route to host"}
 {"at":"2026-11-02T03:25:05+01:00","project":"/home/u/git/fourth","task":"exec","host":"pc","reason":"queue_timeout"}
 {"at":"2026-11-02T03:25:10+01:00","project":"/home/u/git/fifth","task":"exec","host":"pc","reason":"connect"}
+{"at":"2026-11-02T03:25:15+01:00","project":"/home/u/git/sixth","task":"exec","host":"pc","reason":"transfer"}
 `
 	if err := os.WriteFile(file, []byte(lines), 0o600); err != nil {
 		t.Fatal(err)
@@ -49,7 +50,7 @@ func TestRemoteRoundExpectedFallbacksNotBroken(t *testing.T) {
 	if strings.Count(out, "очередь PC, не поломка") != 2 || !strings.Contains(out, "написал бы") ||
 		strings.Contains(out, "other на pc не дошла") || strings.Contains(out, "third на pc не дошла") ||
 		strings.Contains(out, "sc2demu на pc не дошла") || strings.Contains(out, "fourth на pc не дошла") ||
-		!strings.Contains(out, "fifth на pc не дошла") {
+		!strings.Contains(out, "fifth на pc не дошла") || !strings.Contains(out, "sixth на pc не дошла") {
 		t.Fatalf("журнал прохода:\n%s", out)
 	}
 	st, err := remotebroken.LoadState(filepath.Join(a.dir("remote"), "state.json"))

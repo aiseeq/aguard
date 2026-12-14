@@ -395,3 +395,37 @@ func TestSummaryReasonListIsBounded(t *testing.T) {
 	}
 	t.Fatalf("нет сводки лиду: %+v", got)
 }
+
+// Состояние прежней версии, где queue_timeout считался поломкой: после загрузки его отметки не глушат письмо о
+// настоящей поломке и не попадают в сводку лиду; смещение журнала сохраняется (ревью 1214-2048).
+func TestLoadStateDropsOldQueueTimeoutMarks(t *testing.T) {
+	at := time.Date(2026, 12, 14, 20, 40, 0, 0, time.Local)
+	path := filepath.Join(t.TempDir(), "state.json")
+	old := `{"offset":123,"seeded":true,` +
+		`"sent":{"/p/one\u0000pc":{"at":"` + at.Format(time.RFC3339) + `","event":{"at":"` + at.Format(time.RFC3339) + `","project":"/p/one","host":"pc","reason":"queue_timeout"}}},` +
+		`"summaries":{"pc":{"at":"0001-01-01T00:00:00Z","last":"` + at.Format(time.RFC3339) + `","owners":{"master-a":true,"master-b":true},"first":"` + at.Format(time.RFC3339) + `","reasons":["queue_timeout"]}}}`
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := LoadState(path)
+	if err != nil || s.Offset != 123 || !s.Seeded {
+		t.Fatalf("состояние: %+v, %v", s, err)
+	}
+	now := at.Add(5 * time.Minute)
+	one := Event{At: now, Project: "/p/one", Task: "exec", Host: "pc", Reason: "connect"}
+	three := Event{At: now, Project: "/p/three", Task: "exec", Host: "pc", Reason: "connect"}
+	notices := s.Apply([]Event{one}, []string{"master-a"}, "lead", now, time.Hour)
+	notices = append(notices, s.Apply([]Event{three}, []string{"master-c"}, "lead", now, time.Hour)...)
+	toA := false
+	for _, n := range notices {
+		if n.To == "master-a" && strings.Contains(n.Message, "/p/one") {
+			toA = true
+		}
+		if strings.Contains(n.Message, "queue_timeout") {
+			t.Fatalf("штатная очередь в письме: %+v", n)
+		}
+	}
+	if !toA {
+		t.Fatalf("настоящая поломка заглушена старой отметкой очереди: %+v", notices)
+	}
+}
