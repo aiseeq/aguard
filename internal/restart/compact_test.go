@@ -179,6 +179,56 @@ func TestDecideReset(t *testing.T) {
 	}
 }
 
+func resetCandidate(now time.Time) facts {
+	f := idleFacts()
+	f.Transcript.Context = contextFacts{Request: now.Add(-3 * time.Hour), Tokens: 235_000}
+	return f
+}
+
+func TestDecideResetAllowsTypedClearWithoutBlockers(t *testing.T) {
+	now := time.Date(2026, 10, 25, 19, 0, 0, 0, time.UTC)
+	c := DefaultCompact()
+	v := decideReset(resetCandidate(now), &c, allowance{typed: true}, now)
+	if !v.Reset || len(v.Against) != 0 {
+		t.Fatalf("/clear под pty без препятствий разрешён: %+v", v)
+	}
+}
+
+func TestDecideResetBlocksTranscriptTaskWithoutChooksTask(t *testing.T) {
+	now := time.Date(2026, 10, 25, 19, 0, 0, 0, time.UTC)
+	c := DefaultCompact()
+	f := resetCandidate(now)
+	f.Transcript.Tasks = []string{"Bash «долгая команда» b1"}
+	v := decideReset(f, &c, allowance{typed: true}, now)
+	if v.Reset || !slices.Contains(codes(Verdict{Against: v.Against}), "tasks") {
+		t.Fatalf("фоновая задача только из транскрипта держит /clear: %+v", v)
+	}
+}
+
+func TestDecideResetBlocksChookTaskWithoutTranscriptTask(t *testing.T) {
+	now := time.Date(2026, 10, 25, 19, 0, 0, 0, time.UTC)
+	c := DefaultCompact()
+	for _, state := range []string{"done", "idle"} {
+		f := resetCandidate(now)
+		f.HookState, f.HookTasks = state, true
+		v := decideReset(f, &c, allowance{typed: true}, now)
+		if v.Reset || !slices.Contains(codes(Verdict{Against: v.Against}), "hook-tasks") {
+			t.Errorf(".tasks chooks при %s без задачи в транскрипте держит /clear: %+v", state, v)
+		}
+	}
+}
+
+func TestDecideResetBlocksChookTimerWithoutTranscriptCron(t *testing.T) {
+	now := time.Date(2026, 10, 25, 19, 0, 0, 0, time.UTC)
+	c := DefaultCompact()
+	f := resetCandidate(now)
+	f.HookState, f.HookTimers, f.HookWaits = "done", true, true
+	v := decideReset(f, &c, allowance{typed: true}, now)
+	if v.Reset || !slices.Contains(codes(Verdict{Against: v.Against}), "hook-timers") {
+		t.Fatalf("таймер только из chooks держит /clear: %+v", v)
+	}
+}
+
 // Можно сбросить — не сжимать; нельзя — сжатие как было.
 func TestPreferReset(t *testing.T) {
 	v := CompactVerdict{Compact: true, InWindow: true}

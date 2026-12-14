@@ -300,6 +300,12 @@ func workChecks(f facts, a action, against againstFunc) {
 // перезапуск) убил бы. Набор под pty (a) их не трогает, кроме суб-агентов у /clear. Записи нет, а запросов в беседе
 // не было (после /clear хода не было — и Stop тоже): ждать нечего, простой видно по статусу реестра.
 func hookChecks(f facts, a action, against againstFunc) {
+	// Последний снимок chooks может содержать долгоживущую команду даже после done/idle. /clear сбросит связь
+	// транскрипта с ней, поэтому для typedClear этот сигнал действует независимо от HookState. Перезапуск сохраняет
+	// прежнюю проверку только для paused.
+	if f.HookTasks && a == typedClear {
+		against("hook-tasks", "chooks: в .tasks есть фоновые задачи")
+	}
 	switch f.HookState {
 	case "done", "idle":
 	case "":
@@ -307,13 +313,13 @@ func hookChecks(f facts, a action, against againstFunc) {
 			against("hook", "chooks: нет записи")
 		}
 	case "paused":
-		if f.HookTasks && (a == restart || a == typedClear) {
+		if f.HookTasks && a == restart {
 			against("hook-tasks", "chooks: на последнем Stop были фоновые задачи")
 		}
 		if f.HookAgents && a == typedClear {
 			against("hook-agents", "chooks: на последнем Stop работали суб-агенты")
 		}
-		if !f.HookTasks && !f.HookWaits && len(f.Transcript.Crons) == 0 {
+		if !f.HookTasks && !f.HookWaits && !f.HookTimers && len(f.Transcript.Crons) == 0 {
 			against("hook-paused", "chooks: paused, а таймеров в транскрипте нет — непонятно, чего ждёт")
 		}
 	default:

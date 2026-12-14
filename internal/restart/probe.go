@@ -32,6 +32,9 @@ type facts struct {
 	// артефакта: его Claude Code ставит сам при публикации Artifact, срока у него нет, он только ловит комментарии на
 	// странице, и после подъёма его можно поставить заново (лид 27.10: держал довод против перезапуска лида с 05:01).
 	HookTasks bool
+	// HookTimers — в .tasks chooks есть CronCreate или расписание. Это самостоятельный довод против сброса: таймеры
+	// из предыдущего процесса не всегда остаются в транскрипте после --resume.
+	HookTimers bool
 	// HookWaits — paused объяснён без задач: таймеры и расписания по chooks или монитор артефакта.
 	HookWaits bool
 	// HookAgents — среди задач HookTasks суб-агенты или workflow (типы agentTypes в chooks internal/core/background.go).
@@ -184,7 +187,7 @@ func state(p paths, cache *scanCache, pid int, now time.Time, f *facts, children
 	if err != nil {
 		fail(err)
 	}
-	f.HookState, f.HookTasks, f.HookWaits, f.HookAgents = hook.state, hook.tasks, hook.waits, hook.agents
+	f.HookState, f.HookTasks, f.HookTimers, f.HookWaits, f.HookAgents = hook.state, hook.tasks, hook.timers, hook.waits, hook.agents
 	latest = later(latest, hook.written)
 	transcript, info, err := cache.transcriptFile(p, s.SessionID)
 	if err != nil {
@@ -231,6 +234,7 @@ func (f *facts) cleanField(clean bool) {
 type hookRecord struct {
 	state   string    // done, idle, waiting, paused, working, error; пусто — записи нет
 	tasks   bool      // в <сессия>.tasks есть фоновые задачи, кроме мониторов артефактов
+	timers  bool      // в <сессия>.tasks есть CronCreate или расписание
 	agents  bool      // среди них суб-агенты или workflow
 	waits   bool      // в <сессия>.tasks таймеры, расписания или мониторы артефактов
 	written time.Time // время записи состояния
@@ -279,7 +283,8 @@ func readHookState(p paths, sessionID string) (hookRecord, error) {
 		rec.tasks = true // не прочиталось — сомнение в пользу задач
 		return rec, fmt.Errorf("задачи chooks %s: %w", file+".tasks", err)
 	}
-	rec.waits = bg.Crons+bg.Schedules > 0
+	rec.timers = bg.Crons+bg.Schedules > 0
+	rec.waits = rec.timers
 	for _, t := range bg.Tasks {
 		if artifactMonitor(t.Type, t.Description) {
 			rec.waits = true

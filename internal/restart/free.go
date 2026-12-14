@@ -59,7 +59,7 @@ func (j *Judge) Free(cfg *Config, pid int, after time.Duration, now time.Time) (
 	if err != nil {
 		f.Errors = append(f.Errors, err.Error())
 	}
-	f.HookState, f.HookTasks, f.HookWaits, f.HookAgents = h.state, h.tasks, h.waits, h.agents
+	f.HookState, f.HookTasks, f.HookTimers, f.HookWaits, f.HookAgents = h.state, h.tasks, h.timers, h.waits, h.agents
 	file, info, err := c.scan.transcriptFile(p, s.SessionID)
 	if errors.Is(err, os.ErrNotExist) {
 		f.TurnQuiet = now.Sub(time.UnixMilli(s.StartedAt))
