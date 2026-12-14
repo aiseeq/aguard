@@ -790,12 +790,21 @@ func compactFreezeText(header string, uf *iowatch.UserFreeze, budget int) string
 	}
 	for _, row := range uf.Evictors {
 		if !row.At.IsZero() {
-			name := row.Cgroup
-			if jsonTextSize(name) > 64 {
-				name = "…/" + truncateJSON(filepath.Base(name), 60)
+			label := "\n  Кандидат (рост anon и свопа, связь не доказана): "
+			match := fmt.Sprintf(" %.1f МиБ, %s", megabytes(row.Matched), row.At.Format("02.01 15:04:05"))
+			left := budget - jsonTextSize(b.String())
+			name := compactCandidateName(row.Cgroup, 64)
+			if jsonTextSize(label+name+match) > left {
+				label = "\n  Кандидат (связь не доказана): "
+				name = compactCandidateName(row.Cgroup, left-jsonTextSize(label))
 			}
-			fmt.Fprintf(&b, "\n  Кандидат (рост anon и свопа, связь не доказана): %s %.1f МиБ, %s",
-				name, megabytes(row.Matched), row.At.Format("02.01 15:04:05"))
+			b.WriteString(label)
+			b.WriteString(name)
+			// Многоточие при обрезке следующей строки не должно съесть конец имени.
+			if jsonTextSize(match) > budget-jsonTextSize(b.String()) {
+				return truncateJSON(b.String(), budget)
+			}
+			b.WriteString(match)
 			break
 		}
 	}
@@ -810,6 +819,29 @@ func compactFreezeText(header string, uf *iowatch.UserFreeze, budget int) string
 		b.WriteString("\n  Детальные данные окна не сохранены.")
 	}
 	return truncateJSON(b.String(), budget)
+}
+
+// Общий префикс пути у сессий один. При тесном лимите оставляем конец
+// имени с номером экземпляра, учитывая экранирование при отправке.
+func compactCandidateName(path string, budget int) string {
+	if jsonTextSize(path) <= budget {
+		return path
+	}
+	name := filepath.Base(path)
+	size := jsonTextSize(name)
+	if size+len("…/") <= budget {
+		return "…/" + name
+	}
+	if size <= budget {
+		return name
+	}
+	for i, r := range name {
+		if size+len("…") <= budget {
+			return "…" + name[i:]
+		}
+		size -= jsonRuneSize(r)
+	}
+	return ""
 }
 
 func writeFreezeDetails(w io.Writer, uf *iowatch.UserFreeze, limit int, showVictims bool) {

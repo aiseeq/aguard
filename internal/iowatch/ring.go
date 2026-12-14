@@ -5,9 +5,10 @@ import "time"
 // Ring — кольцевой буфер записей за последние window. Ёмкость считается от шагов, так что при
 // штатном темпе вытеснение идёт по времени; при переполнении уходит самая старая запись.
 type Ring struct {
-	records     []Record
-	head, count int
-	window      time.Duration
+	records      []Record
+	head, count  int
+	window       time.Duration
+	retainedFrom time.Time // левая граница с учётом вытеснений по времени и по ёмкости
 }
 
 // NewRing — буфер на cfg.Ring: быстрые шаги и детальные записи с запасом на неровный тикер.
@@ -20,12 +21,19 @@ func NewRing(cfg Config) *Ring {
 // Add кладёт запись и вытесняет записи старше window от неё.
 func (r *Ring) Add(rec Record) {
 	if r.count == len(r.records) {
+		if lost := r.records[r.head].At; !lost.Before(r.retainedFrom) {
+			r.retainedFrom = lost.Add(time.Nanosecond)
+		}
 		r.head = (r.head + 1) % len(r.records)
 		r.count--
 	}
 	r.records[(r.head+r.count)%len(r.records)] = rec
 	r.count++
 	cutoff := rec.At.Add(-r.window)
+	// Запоздалый детальный замер не возвращает уже вытесненные секунды.
+	if cutoff.After(r.retainedFrom) {
+		r.retainedFrom = cutoff
+	}
 	for r.count > 0 && r.records[r.head].At.Before(cutoff) {
 		r.records[r.head] = Record{} // не держать срезы процессов вытесненной записи
 		r.head = (r.head + 1) % len(r.records)

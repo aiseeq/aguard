@@ -77,6 +77,7 @@ type UserFreeze struct {
 	InputUnknown        bool                `json:"input_unknown,omitempty"`
 	Machine             []MachineSecond     `json:"machine,omitempty"`
 	Evidence            *UserFreezeEvidence `json:"evidence,omitempty"`
+	SwapInGaps          map[string]bool     `json:"swapin_gaps,omitempty"` // paths lost within this freeze's expanding window
 	Evictors            []UserFreezeEvictor `json:"evictors,omitempty"`
 	EvictorLoadError    string              `json:"evictor_load_error,omitempty"`
 	EvictorTimesMissing bool                `json:"evictor_times_missing,omitempty"`
@@ -120,6 +121,7 @@ func CloneCases(cases []Case) []Case {
 			continue
 		}
 		uf := *cases[i].UserFreeze
+		uf.SwapInGaps = maps.Clone(uf.SwapInGaps)
 		uf.Sources = slices.Clone(uf.Sources)
 		uf.Machine = slices.Clone(uf.Machine)
 		for j := range uf.Machine {
@@ -489,7 +491,19 @@ func (r *Recorder) ExtendFreezeEvidence(from, to time.Time, saved *UserFreezeEvi
 	}
 	sum := SumCulprits(details)
 	if e.Partial {
-		addSavedRanks(sum.CgroupSwapIn, saved.CgroupSwapIn)
+		// Group all saved paths before taking the top 15. A former runner-up
+		// can move to the top when the window grows.
+		previous := make(map[string]int64)
+		for path, pages := range saved.SwapInPaths {
+			previous[CgroupName(path)] += pages
+		}
+		// Older snapshots may include ranked pages without path information.
+		for _, row := range saved.CgroupSwapIn {
+			previous[row.Name] = max(previous[row.Name], row.Value)
+		}
+		for name, pages := range previous {
+			sum.CgroupSwapIn[name] += pages
+		}
 		addSavedRanks(sum.CgroupSwapOut, saved.CgroupSwapOut)
 		addSavedRanks(sum.ProcMajflt, saved.ProcessMajflt)
 	}
@@ -506,6 +520,8 @@ func (r *Recorder) ExtendFreezeEvidence(from, to time.Time, saved *UserFreezeEvi
 			}
 		}
 	}
+	// A newly requested prefix can be lost even with every old sample still present.
+	e.Partial = e.Partial || from.Before(r.ring.retainedFrom)
 	e.CgroupSwapIn = Rank(sum.CgroupSwapIn, 15)
 	e.CgroupSwapOut = Rank(sum.CgroupSwapOut, 15)
 	e.ProcessMajflt = Rank(sum.ProcMajflt, 15)

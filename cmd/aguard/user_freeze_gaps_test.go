@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aiseeq/aguard/internal/evictors"
 	"github.com/aiseeq/aguard/internal/ioroute"
@@ -157,6 +158,28 @@ func TestUserFreezeMovedEndDropsExpiredCandidate(t *testing.T) {
 }
 
 func TestUserFreezeCompactAfterPause(t *testing.T) {
+	checkCompactAfterPause(t, 15, "agent-project")
+}
+
+func TestProbeCompact(t *testing.T) {
+	checkCompactAfterPause(t, 20, "agent-aguard-freeze-report-gaps-1214")
+}
+
+func TestCompactCandidateNameSuffix(t *testing.T) {
+	const suffix = "группа-42.scope"
+	path := "/agents.slice/" + strings.Repeat("длинное-имя", 10) + `\x2d` + suffix
+	uf := &iowatch.UserFreeze{Evictors: []iowatch.UserFreezeEvictor{{Cgroup: path, At: time.Now()}}}
+	for _, budget := range []int{len("…") + len(suffix), 32, 64} {
+		limit := jsonTextSize("freeze\n  Кандидат (связь не доказана): ") + budget
+		got := compactFreezeText("freeze", uf, limit)
+		if !strings.HasSuffix(got, suffix) || !utf8.ValidString(got) || jsonTextSize(got) > limit {
+			t.Fatalf("text %q does not fit %d bytes with its identifying suffix", got, limit)
+		}
+	}
+}
+
+func checkCompactAfterPause(t *testing.T, count int, prefix string) {
+	t.Helper()
 	at := time.Date(2026, 12, 12, 19, 56, 8, 0, time.Local)
 	s, _ := freezeReportService(t, at)
 	s.cases = nil
@@ -166,16 +189,16 @@ func TestUserFreezeCompactAfterPause(t *testing.T) {
 		return s.route.Route(userFreezeCase(&c, "", nil, -1), nil)
 	}
 	route(at, &iowatch.UserFreeze{})
-	for i := range 15 {
-		when := at.Add(time.Duration(45+i) * time.Minute)
-		path := fmt.Sprintf("/user.slice/user-1000.slice/user@1000.service/agents.slice/agent-project-%02d.scope", i)
+	for i := range count {
+		when := at.Add(time.Duration(60-count+i) * time.Minute)
+		path := fmt.Sprintf("/user.slice/user-1000.slice/user@1000.service/agents.slice/%s-%02d.scope", prefix, i)
 		uf := &iowatch.UserFreeze{SnapshotComplete: true, Evictors: []iowatch.UserFreezeEvictor{{Cgroup: path, At: at, Matched: 8 << 20}},
 			Evidence: &iowatch.UserFreezeEvidence{From: when.Add(-20 * time.Second), To: when.Add(20 * time.Second), CgroupSwapIn: []iowatch.Ranked{{Name: "chrome", Value: 300}}, ProcessMajflt: []iowatch.Ranked{{Name: "chrome(42)", Value: 11}}},
 			Machine:  []iowatch.MachineSecond{{At: when, SwapIn: 300, SwapOut: new(int64(7))}}}
-		if i == 0 {
+		if i == 2 {
 			uf.EvictorLoadError = "failed to read evictors"
 		}
-		if i == 1 {
+		if i < 2 {
 			uf.EvictorTimesMissing = true
 		}
 		if len(route(when, uf)) != 0 {
@@ -192,9 +215,144 @@ func TestUserFreezeCompactAfterPause(t *testing.T) {
 			t.Errorf("missing %q", part)
 		}
 	}
-	for i := range 15 {
-		if !strings.Contains(msg, fmt.Sprintf("agent-project-%02d.scope", i)) || strings.Count(msg, "своп in/out 300/7 стр") != 15 || jsonTextSize(msg) > ioLetterMax {
-			t.Fatalf("incomplete compact letter (%d): %s", jsonTextSize(msg), msg)
+	if strings.Count(msg, "своп in/out 300/7 стр") != count || jsonTextSize(msg) > ioLetterMax {
+		t.Fatalf("incomplete compact letter (%d): %s", jsonTextSize(msg), msg)
+	}
+	for i := range count {
+		if name := fmt.Sprintf("%s-%02d.scope", prefix, i); !strings.Contains(msg, name) {
+			t.Fatalf("missing %q in compact letter: %s", name, msg)
 		}
+	}
+}
+
+// KWin moves the start back by 8 s. The old first sample at -19 s is
+// still in the ring at +279 s, but the added spike at -27 s is gone.
+func TestProbeEarlier(t *testing.T) {
+	for _, tc := range []struct {
+		delay   int
+		pages   int64
+		partial bool
+	}{{27, 348, false}, {272, 348, false}, {279, 42, true}, {285, 40, true}} {
+		t.Run(fmt.Sprint(tc.delay), func(t *testing.T) {
+			at := time.Now().Truncate(time.Second)
+			s, _ := freezeReportService(t, at)
+			for sec := -28; sec <= 20; sec++ {
+				when := at.Add(time.Duration(sec) * time.Second)
+				n := int64(1)
+				if sec == -28 {
+					n = 0 // the detail interval excludes its left boundary
+				}
+				if sec == -27 {
+					n += 300
+				}
+				s.rec.Detail(iowatch.Step{At: when, Cgroups: []iowatch.Cgroup{{Path: "/chrome", SwapIn: n}}})
+				s.series.Add(iowatch.MachineSecond{At: when, SwapIn: n})
+			}
+			s.refreshUserFreezeSnapshots(at.Add(21 * time.Second))
+			observed := at.Add(time.Duration(tc.delay) * time.Second)
+			s.rec.Step(iowatch.Step{At: observed})
+			if !s.acceptUserFreezeAt(iowatch.UserFreezeSource{Kind: "kwin", At: at.Add(-8 * time.Second)}, newInputObserver(), observed) {
+				t.Fatal("KWin rejected")
+			}
+			s.refreshUserFreezeSnapshots(observed.Add(time.Second))
+			c := &s.cases[0]
+			var report bytes.Buffer
+			writeUserFreezeCase(&report, c)
+			var total int64
+			for _, row := range c.UserFreeze.Machine {
+				total += row.SwapIn
+			}
+			e := c.UserFreeze.Evidence
+			if total != 348 || e.SwapInPaths["/chrome"] != tc.pages || e.Partial != tc.partial ||
+				strings.Contains(report.String(), "неполное окно") != tc.partial {
+				t.Fatalf("machine=%d, details=%d, partial=%t, want %d/%t", total, e.SwapInPaths["/chrome"], e.Partial, tc.pages, tc.partial)
+			}
+		})
+	}
+}
+
+func TestProbeRank(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
+			at := time.Now().Truncate(time.Second)
+			s, _ := freezeReportService(t, at)
+			groups := []iowatch.Cgroup{{Path: "/chrome", SwapIn: 99}}
+			for i := range 15 {
+				groups = append(groups, iowatch.Cgroup{Path: fmt.Sprintf("/cg%d", i), SwapIn: 100})
+			}
+			s.rec.Detail(iowatch.Step{At: at, Cgroups: groups})
+			s.refreshUserFreezeSnapshots(at.Add(21 * time.Second))
+			e := s.cases[0].UserFreeze.Evidence
+			if len(e.CgroupSwapIn) != 15 || e.CgroupSwapIn[14].Value != 100 || e.SwapInPaths["/chrome"] != 99 {
+				t.Fatalf("initial ranking: %+v", e)
+			}
+			if restart {
+				if err := iowatch.SaveCases(s.path, s.cases); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				s.cases, err = iowatch.LoadCases(s.path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.rec = iowatch.NewRecorder(s.cfg)
+			}
+			s.rec.Detail(iowatch.Step{At: at.Add(26 * time.Second), Cgroups: []iowatch.Cgroup{{Path: "/chrome", SwapIn: 50}}})
+			c := &s.cases[0]
+			s.extendUserFreeze(c, at.Add(8*time.Second))
+			s.refreshUserFreezeSnapshots(at.Add(29 * time.Second))
+			var report bytes.Buffer
+			writeUserFreezeCase(&report, c)
+			e = c.UserFreeze.Evidence
+			if e.SwapInPaths["/chrome"] != 149 || len(e.CgroupSwapIn) != 15 ||
+				e.CgroupSwapIn[0] != (iowatch.Ranked{Name: "chrome", Value: 149}) || !strings.Contains(report.String(), "chrome: 149 стр") {
+				t.Fatalf("paths=%v ranking=%v", e.SwapInPaths, e.CgroupSwapIn)
+			}
+		})
+	}
+}
+
+func TestProbeStaleGap(t *testing.T) {
+	for _, failWrite := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failWrite=%t", failWrite), func(t *testing.T) {
+			at := time.Now().Truncate(time.Second).Add(-22 * time.Second)
+			s, log := freezeReportService(t, at)
+			tr := evictors.NewTracker(0, 0)
+			groups := []evictors.Group{{Path: "/worker"}, {Path: "/kept"}, {Path: "/chrome"}}
+			s.evictors.Add(tr.Sample(at.Add(-2*time.Minute), groups))
+			groups[0].Anon, groups[1].Swap, groups[2].Swap = 8<<20, 8<<20, 8<<20
+			s.evictors.Add(tr.Sample(at.Add(-time.Minute), groups))
+			if err := s.saveEvictorsStop(at.Add(-time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			s.evictors.Add(tr.Sample(at.Add(-15*time.Second), groups[:2]))
+			s.evictors.Add(tr.Sample(at.Add(-5*time.Second), groups))
+			s.rec.Detail(iowatch.Step{At: at, Cgroups: []iowatch.Cgroup{{Path: "/chrome", SwapIn: 512}, {Path: "/kept", SwapIn: 10}}})
+			s.routeReadyUserFreezes(at.Add(20 * time.Second))
+			s.letters.Wait()
+			check := func(stage string, c *iowatch.Case) {
+				t.Helper()
+				uf := c.UserFreeze
+				if uf.Evidence.SwapInPaths["/chrome"] != 512 || len(uf.Evictors) != 1 || uf.Evictors[0].Matched != 8<<20 ||
+					len(uf.Evictors[0].Victims) != 1 || uf.Evictors[0].Victims[0].Cgroup != "/kept" {
+					t.Fatalf("%s: paths=%v candidates=%+v", stage, uf.Evidence.SwapInPaths, uf.Evictors)
+				}
+			}
+			check("early", &s.cases[0])
+			if failWrite {
+				s.evictorWriter = func(string, *evictors.Aggregate) error { return errors.New("failed gap write") }
+			}
+			s.saveStop(at.Add(20 * time.Second))
+			if strings.Contains(log.String(), "failed gap write") != failWrite {
+				t.Fatal(log.String())
+			}
+			r := testIOService(t, s.a)
+			r.load()
+			r.rec = iowatch.NewRecorder(s.cfg)
+			r.refreshUserFreezeSnapshots(at.Add(21 * time.Second))
+			check("after restart", &r.cases[0])
+			r.extendUserFreeze(&r.cases[0], at.Add(8*time.Second))
+			check("extended", &r.cases[0])
+		})
 	}
 }

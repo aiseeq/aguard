@@ -946,6 +946,18 @@ func (s *ioService) captureUserFreezeEvidence(c *iowatch.Case) {
 	var swapIn map[string]int64
 	if uf.Evidence != nil {
 		swapIn = s.evictors.ContinuousSwapIn(uf.Evidence.From, uf.Evidence.To, uf.Evidence.SwapInPaths)
+		// Окно фриза только расширяется. Исчезновение остаётся в нём,
+		// даже если после сбоя записи загрузилась более старая сводка.
+		for path := range uf.Evidence.SwapInPaths {
+			if uf.SwapInGaps[path] {
+				delete(swapIn, path)
+			} else if _, continuous := swapIn[path]; !continuous {
+				if uf.SwapInGaps == nil {
+					uf.SwapInGaps = make(map[string]bool)
+				}
+				uf.SwapInGaps[path] = true
+			}
+		}
 	}
 	rows, missing := s.evictors.FreezeRows(c.End.Add(-24*time.Hour), c.End, swapIn, uf.Evictors...)
 	uf.EvictorTimesMissing = uf.EvictorTimesMissing || missing

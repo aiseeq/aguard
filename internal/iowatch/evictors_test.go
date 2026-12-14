@@ -173,3 +173,29 @@ func TestUserFreezeLegacySnapshotAddsOnlyNewSeconds(t *testing.T) {
 		}
 	}
 }
+
+func TestFreezeWindowCapacityEviction(t *testing.T) {
+	at := time.Unix(1800000000, 0)
+	rec := NewRecorder(Default())
+	rec.ring = &Ring{records: make([]Record, 2), window: time.Hour}
+	rec.Step(Step{At: at})
+	rec.Detail(Step{At: at.Add(time.Second)})
+	to := at.Add(2 * time.Second)
+	if rec.FreezeEvidence(at, to).Partial {
+		t.Fatal("full ring still contains the requested start")
+	}
+	rec.Detail(Step{At: to})
+	whole, tail := rec.FreezeEvidence(at, to), rec.FreezeEvidence(at.Add(time.Second), to)
+	if whole == nil || !whole.Partial || tail == nil || tail.Partial {
+		t.Fatal("capacity eviction should only affect the window containing the evicted second")
+	}
+}
+
+func TestUserFreezeGapClone(t *testing.T) {
+	cases := []Case{{UserFreeze: &UserFreeze{SwapInGaps: map[string]bool{"/chrome": true}}}}
+	cloned := CloneCases(cases)
+	delete(cases[0].UserFreeze.SwapInGaps, "/chrome")
+	if !cloned[0].UserFreeze.SwapInGaps["/chrome"] {
+		t.Fatal("saved exclusion shared between snapshots")
+	}
+}
