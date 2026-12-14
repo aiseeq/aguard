@@ -77,8 +77,17 @@ func (a *app) quietOn(args []string) error {
 	if err := fl.Parse(args); err != nil {
 		return fmt.Errorf("aguard quiet on: %w", err)
 	}
-	if *untilArg == "" || strings.TrimSpace(*why) == "" || strings.TrimSpace(*by) == "" || fl.NArg() != 0 {
-		return errors.New("aguard quiet on: нужны --until, --why и --by")
+	if *untilArg == "" || fl.NArg() != 0 {
+		return errors.New("aguard quiet on: нужен --until")
+	}
+	// --why, --by и предел в 7 суток — находки, не отказ: их ввёл агент, слова пользователя на них нет
+	// (сам режим — пользователь 06.11, tl 2a7ed31d:1285; снятие отказов — walls-no-word-1213, пользователь 13.12
+	// «Любые ограничения - только по моему прямому слову», tl 34ec935c:128226).
+	if strings.TrimSpace(*why) == "" {
+		fmt.Fprintln(a.out, "aguard quiet on: находка — нет --why, причина режима не записана")
+	}
+	if strings.TrimSpace(*by) == "" {
+		fmt.Fprintln(a.out, "aguard quiet on: находка — нет --by, не видно, кто включил режим")
 	}
 	until, err := parseQuietUntil(*untilArg)
 	if err != nil {
@@ -89,7 +98,7 @@ func (a *app) quietOn(args []string) error {
 		return errors.New("aguard quiet on: срок должен быть в будущем")
 	}
 	if until.After(now.Add(7 * 24 * time.Hour)) {
-		return errors.New("aguard quiet on: срок не может быть дальше 7 суток")
+		fmt.Fprintln(a.out, "aguard quiet on: находка — срок дальше 7 суток")
 	}
 	state := quietState{Until: until, Why: *why, By: *by, At: now}
 	b, err := json.Marshal(state)

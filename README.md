@@ -28,7 +28,7 @@ The project’s [graft install task](.graft.yaml) also builds the tools and inst
 Run `aguard` without arguments to print the full usage, flags, and subcommands.
 
 - `aguard run` starts the daemon; systemd normally runs this command.
-- `aguard quiet`, `aguard quiet on --until <time> --why <text> --by <name>`, and `aguard quiet off` inspect, enable, or disable quiet mode.
+- `aguard quiet`, `aguard quiet on --until <time> [--why <text>] [--by <name>]` (missing `--why`/`--by` or a term beyond 7 days print a finding, not an error), and `aguard quiet off` inspect, enable, or disable quiet mode.
 - `aguard orphans tick` checks for processes left by ended Claude Code sessions. Run with `-dry-run` to inspect a pass.
 - `aguard tmp tick`, `report`, and `send-test` check `/tmp`, summarize recorded usage, or verify message delivery.
 - `aguard memory tick` samples session memory; `report` reviews the recorded peaks; `evictors [-since 24h] [-top 15] [-json]` ranks anon-growth candidates during intervals when other cgroups in the user's slice gained swap.

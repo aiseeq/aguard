@@ -241,9 +241,7 @@ func TestQuietCommandValidationAndAtomicState(t *testing.T) {
 		by    string
 	}{
 		{name: "без срока", why: "причина", by: "alice"},
-		{name: "без автора", until: time.Now().Add(time.Hour).Format(time.RFC3339), why: "причина"},
 		{name: "прошлое", until: time.Now().Add(-time.Minute).Format(time.RFC3339), why: "причина", by: "alice"},
-		{name: "дальше недели", until: time.Now().Add(8 * 24 * time.Hour).Format(time.RFC3339), why: "причина", by: "alice"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := quietTestApp(t)
@@ -1078,5 +1076,37 @@ func TestQuietLogLineHasWholeFirstLine(t *testing.T) {
 	out := log.String()
 	if !strings.Contains(out, strings.TrimSpace(first)) || strings.Contains(out, "тело письма") || !strings.Contains(out, "to=lead") {
 		t.Fatalf("строка «тихо»: нужна первая строка целиком, без тела: %s", out)
+	}
+}
+
+// Без --why и --by и со сроком дальше 7 суток режим включается, находки печатаются (walls-no-word-1213).
+func TestQuietOnWithoutWhyByAndLongTermPrintsFindings(t *testing.T) {
+	for _, tc := range []struct {
+		name, finding string
+		args          []string
+	}{
+		{"без причины", "нет --why", []string{"--by", "alice"}},
+		{"без автора", "нет --by", []string{"--why", "причина"}},
+		{"дальше недели", "срок дальше 7 суток", []string{"--why", "причина", "--by", "alice"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := quietTestApp(t)
+			var out strings.Builder
+			a.out = &out
+			term := time.Hour
+			if tc.name == "дальше недели" {
+				term = 8 * 24 * time.Hour
+			}
+			args := append([]string{"on", "--until", time.Now().Add(term).Format(time.RFC3339)}, tc.args...)
+			if err := a.quietCmd(args); err != nil {
+				t.Fatalf("режим не включился: %v", err)
+			}
+			if _, err := os.Stat(a.quietPath()); err != nil {
+				t.Fatalf("состояние не записано: %v", err)
+			}
+			if !strings.Contains(out.String(), "находка — "+tc.finding) {
+				t.Fatalf("нет находки %q в выводе: %q", tc.finding, out.String())
+			}
+		})
 	}
 }
