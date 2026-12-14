@@ -844,6 +844,116 @@ func TestUserFreezeCalibrationLogsInterruptedEpisode(t *testing.T) {
 	}
 }
 
+func newCalibrationObserverFixture(t *testing.T) (*ioService, string, *inputObserver, chan iowatch.UserFreezeSource, *bytes.Buffer) {
+	t.Helper()
+	root := t.TempDir()
+	path := filepath.Join(root, "user.slice", "user-1000.slice", "user@1000.service", "session.slice", "app.scope")
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{"io.pressure", "memory.pressure", "cpu.pressure"} {
+		if err := os.WriteFile(filepath.Join(path, file), []byte("some avg10=0 total=0\nfull avg10=0 total=0\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var log bytes.Buffer
+	s := &ioService{a: &app{log: slog.New(slog.NewTextHandler(&log, nil))}, cgroupRoot: root, extra: make(chan func(), 4)}
+	inputs := newInputObserver()
+	inputs.devices["test"] = -1
+	inputs.last = time.Now().Add(-4 * time.Second)
+	return s, path, inputs, make(chan iowatch.UserFreezeSource, 1), &log
+}
+
+// Seed one synthetic prior interval, then exercise the same observer path used by the worker.
+func seedCalibrationObserverWindow(st *sessionPSIState, now time.Time, fullUS int64) {
+	old := now.Add(-time.Second)
+	st.totals = psiTotals{at: old, ioValid: true, memValid: true, cpuValid: true, cpuKind: "cpu-full"}
+	st.history = []psiPoint{{from: old.Add(-4 * time.Second), to: old, io: fullUS + 1_000}}
+}
+
+func TestUserFreezeCalibrationObserverLogsEpisodePeakOnDrop(t *testing.T) {
+	s, path, inputs, sources, log := newCalibrationObserverFixture(t)
+	states := map[string]*sessionPSIState{path: {}}
+	for _, ms := range []int64{600, 1500, 900} {
+		seedCalibrationObserverWindow(states[path], time.Now(), ms*1000)
+		s.observeSessionPSI(context.Background(), iowatch.Default(), time.Now(), []string{path}, states, inputs, sources)
+	}
+	seedCalibrationObserverWindow(states[path], time.Now(), 400_000)
+	s.observeSessionPSI(context.Background(), iowatch.Default(), time.Now(), []string{path}, states, inputs, sources)
+	line := log.String()
+	if strings.Count(line, "aguard io: user-freeze psi calibration") != 1 || !strings.Contains(line, "peak_full_ms=1500") ||
+		!strings.Contains(line, "input_age_ms=4000") || !strings.Contains(line, "interrupted=false") {
+		t.Fatalf("observer did not log one peak calibration episode: %s", line)
+	}
+}
+
+func TestUserFreezeCalibrationObserverLogsResetAndMissingCgroup(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		observe func(*ioService, string, map[string]*sessionPSIState, chan<- iowatch.UserFreezeSource)
+		reason  string
+	}{
+		{"history reset", func(s *ioService, path string, states map[string]*sessionPSIState, sources chan<- iowatch.UserFreezeSource) {
+			seedCalibrationObserverWindow(states[path], time.Now(), 700_000)
+			states[path].totals.at = time.Now().Add(-2 * time.Second)
+			s.observeSessionPSI(context.Background(), iowatch.Default(), time.Now(), []string{path}, states, newInputObserver(), sources)
+		}, "history_reset"},
+		{"cgroup missing", func(s *ioService, _ string, states map[string]*sessionPSIState, sources chan<- iowatch.UserFreezeSource) {
+			s.observeSessionPSI(context.Background(), iowatch.Default(), time.Now(), nil, states, newInputObserver(), sources)
+		}, "cgroup_missing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, path, _, sources, log := newCalibrationObserverFixture(t)
+			states := map[string]*sessionPSIState{path: {calibration: &userFreezeCalibrationEpisode{
+				start: time.Now().Add(-time.Second), peakAt: time.Now(), peakResource: "io", peakFullUS: 700_000, inputAgeUnknown: true,
+			}}}
+			tc.observe(s, path, states, sources)
+			line := log.String()
+			if strings.Count(line, "aguard io: user-freeze psi calibration") != 1 || !strings.Contains(line, "end_reason="+tc.reason) ||
+				!strings.Contains(line, "interrupted=true") {
+				t.Fatalf("observer did not log interrupted episode: %s", line)
+			}
+		})
+	}
+}
+
+func TestUserFreezeCalibrationObserverLogsStoppedEpisode(t *testing.T) {
+	var log bytes.Buffer
+	s := &ioService{a: &app{log: slog.New(slog.NewTextHandler(&log, nil))}}
+	states := map[string]*sessionPSIState{"/session.slice/app.scope": {calibration: &userFreezeCalibrationEpisode{
+		start: time.Now().Add(-time.Second), peakAt: time.Now(), peakResource: "io", peakFullUS: 600_000, inputAgeUnknown: true,
+	}}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.runUserFreezeObservationLoop(ctx, states, make(chan iowatch.UserFreezeSource), make(chan time.Time), func(iowatch.UserFreezeSource) {}, func(time.Time) {})
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("observer did not stop")
+	}
+	if line := log.String(); strings.Count(line, "aguard io: user-freeze psi calibration") != 1 ||
+		!strings.Contains(line, "end_reason=stopped") || !strings.Contains(line, "interrupted=true") {
+		t.Fatalf("observer did not flush stopped episode: %s", line)
+	}
+}
+
+func TestUserFreezeCalibrationNotFiredWhenSourceQueueIsFull(t *testing.T) {
+	s, path, inputs, _, _ := newCalibrationObserverFixture(t)
+	st := &sessionPSIState{}
+	seedCalibrationObserverWindow(st, time.Now(), 2_500_000)
+	inputs.last = time.Now()
+	sources := make(chan iowatch.UserFreezeSource, 1)
+	sources <- iowatch.UserFreezeSource{}
+	s.considerSessionPSI(context.Background(), iowatch.Default(), time.Now(), path, st, inputs, sources)
+	if !st.fired || st.calibration == nil || st.calibration.fired {
+		t.Fatalf("dropped source marked calibration fired: fired=%t calibration=%+v", st.fired, st.calibration)
+	}
+}
+
 func TestUserFreezePSIStartupSeedsExistingTotalsWithoutBackdatedFreeze(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "user.slice", "user-1000.slice", "user@1000.service", "session.slice", "plasma.service")

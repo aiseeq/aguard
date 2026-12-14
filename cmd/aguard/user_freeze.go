@@ -729,20 +729,32 @@ func (s *ioService) runUserFreezeObservation(ctx context.Context, cfg iowatch.Co
 	states := map[string]*sessionPSIState{}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	s.runUserFreezeObservationLoop(ctx, states, sources, ticker.C, func(source iowatch.UserFreezeSource) {
+		s.post(ctx, func() { s.acceptUserFreeze(source, inputs) })
+	}, func(now time.Time) {
+		s.post(ctx, func() { s.refreshUserFreezeSnapshots(now) })
+		procDevices = s.refreshInputDevices(ctx, now, inputs, procDevices)
+		if _, err := inputs.poll(now, procDevices, true); err != nil {
+			s.warnInputPoll(ctx, now, err)
+		}
+		paths, lastScan = s.refreshSessionCgroups(ctx, now, paths, lastScan)
+		s.observeSessionPSI(ctx, cfg, now, paths, states, inputs, sources)
+	})
+}
+
+func (s *ioService) runUserFreezeObservationLoop(ctx context.Context, states map[string]*sessionPSIState, sources <-chan iowatch.UserFreezeSource, ticks <-chan time.Time, onSource func(iowatch.UserFreezeSource), onTick func(time.Time)) {
 	for {
 		select {
 		case <-ctx.Done():
+			now := time.Now()
+			for path, st := range states {
+				s.finishUserFreezeCalibration(path, now, st, "stopped")
+			}
 			return
 		case source := <-sources:
-			s.post(ctx, func() { s.acceptUserFreeze(source, inputs) })
-		case now := <-ticker.C:
-			s.post(ctx, func() { s.refreshUserFreezeSnapshots(now) })
-			procDevices = s.refreshInputDevices(ctx, now, inputs, procDevices)
-			if _, err := inputs.poll(now, procDevices, true); err != nil {
-				s.warnInputPoll(ctx, now, err)
-			}
-			paths, lastScan = s.refreshSessionCgroups(ctx, now, paths, lastScan)
-			s.observeSessionPSI(ctx, cfg, now, paths, states, inputs, sources)
+			onSource(source)
+		case now := <-ticks:
+			onTick(now)
 		}
 	}
 }
@@ -895,12 +907,12 @@ func (s *ioService) considerSessionPSI(ctx context.Context, cfg iowatch.Config, 
 		return
 	}
 	st.fired = true
-	if st.calibration != nil {
-		st.calibration.fired = true
-	}
 	source := iowatch.UserFreezeSource{Kind: "psi", At: now, Cgroup: strings.TrimPrefix(path, s.cgroupRoot), Resource: resource, FullMS: value / 1000}
 	select {
 	case sources <- source:
+		if st.calibration != nil {
+			st.calibration.fired = true
+		}
 	default:
 		s.post(ctx, func() {
 			s.warn(now, "user-freeze-events", "очередь событий", errors.New("очередь заполнена"))

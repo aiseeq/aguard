@@ -784,7 +784,11 @@ func (s *ioService) run(cfg iowatch.Config) (err error) {
 		s.rec = nil
 	}()
 	ctx, cancel := context.WithCancel(s.ctx)
-	defer cancel()
+	observerDone := make(chan struct{})
+	defer func() {
+		cancel()
+		<-observerDone
+	}()
 	s.gen++
 	s.cfg, s.restart, s.restarted = cfg, cancel, false
 	s.setRoute(cfg)
@@ -792,7 +796,10 @@ func (s *ioService) run(cfg iowatch.Config) (err error) {
 	s.resizeSeries(cfg)
 	s.rec.Attach(s.series, s.profiles, s.live)
 	go s.housekeep(ctx, s.gen, cfg.Keep.D())
-	go s.runUserFreezeObservation(ctx, cfg, s.kwinCursor)
+	go func() {
+		defer close(observerDone)
+		s.runUserFreezeObservation(ctx, cfg, s.kwinCursor)
+	}()
 	err = runIOSampling(ctx, cfg, iowatch.SystemRoots(), s, s.extra)
 	if s.restarted {
 		return errIORestart
