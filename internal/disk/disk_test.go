@@ -627,7 +627,7 @@ func TestFreeTold(t *testing.T) {
 	}
 }
 
-// TestFreeToldFlapNeedsSustainedRecovery — разовый всплеск на 10 ГиБ не снимает отметку; устойчивый подъём снимает.
+// TestFreeToldFlapNeedsSustainedRecovery — разовый всплеск на 20 ГиБ не снимает отметку; устойчивый подъём снимает.
 func TestFreeToldFlapNeedsSustainedRecovery(t *testing.T) {
 	c := Default()
 	c.FreeMin = 150 << 30
@@ -667,7 +667,7 @@ func TestFreeToldFlapNeedsSustainedRecovery(t *testing.T) {
 	if got := told[freeRearmSinceKey]; !got.Equal(start) {
 		t.Fatalf("отсчёт не пережил перезапуск: %v, ждали %v", got, start)
 	}
-	// Замеры подъёма — каждые 10 минут, как у живого демона (промежуток меньше freeRearmGap).
+	// Замеры подъёма — каждые 10 минут (промежуток меньше freeRearmGap; у живого демона — около минуты).
 	for at := start.Add(10 * time.Minute); at.Before(start.Add(freeRearmWindow - time.Minute)); at = at.Add(10 * time.Minute) {
 		if told.Due(&c, at, 160<<30) {
 			t.Fatalf("письмо на подъёме в %v", at)
