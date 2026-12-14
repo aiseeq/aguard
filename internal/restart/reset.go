@@ -31,8 +31,9 @@ func decideReset(f facts, c *CompactConfig, p allowance, now time.Time) ResetVer
 	var v ResetVerdict
 	v.Against, v.Candidate = idleChecks(f, c, p, idleWindow{c.ResetMinTokens, c.After.D(), 0, "сброс", true}, now)
 	// Без набора /clear сброс выполняется перезапуском процесса. HookTasks всё равно держит его: новая беседа
-	// не возобновит фоновую задачу из последнего снимка chooks. Для typedClear это уже проверено в hookChecks.
-	if f.HookTasks && !p.typed {
+	// не возобновит фоновую задачу из последнего снимка chooks. Для typedClear и для paused (любой набор) это уже
+	// проверено в hookChecks — без второй причины, иначе ResetKey и счёт отказов в отчёте сжатия двоятся.
+	if f.HookTasks && !p.typed && f.HookState != "paused" {
 		v.Against = append(v.Against, Reason{Code: "hook-tasks", Text: "chooks: в .tasks есть фоновые задачи"})
 	}
 	if len(f.Transcript.Crons) > 0 {

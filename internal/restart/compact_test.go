@@ -208,13 +208,14 @@ func TestDecideResetBlocksTranscriptTaskWithoutChooksTask(t *testing.T) {
 func TestDecideResetBlocksChookTaskWithoutTranscriptTask(t *testing.T) {
 	now := time.Date(2026, 10, 25, 19, 0, 0, 0, time.UTC)
 	c := DefaultCompact()
-	for _, state := range []string{"done", "idle"} {
+	for _, state := range []string{"done", "idle", "paused"} {
 		for _, typed := range []bool{false, true} {
 			f := resetCandidate(now)
 			f.HookState, f.HookTasks = state, true
 			v := decideReset(f, &c, allowance{typed: typed}, now)
-			if v.Reset || !slices.Contains(codes(Verdict{Against: v.Against}), "hook-tasks") {
-				t.Errorf(".tasks chooks при %s без задачи в транскрипте держит /clear (typed=%t): %+v", state, typed, v)
+			// Ровно одна причина hook-tasks: вторая двоила бы ResetKey и reset_against в отчёте сжатия.
+			if n := countCode(v.Against, "hook-tasks"); v.Reset || n != 1 {
+				t.Errorf(".tasks chooks при %s без задачи в транскрипте держит /clear одной причиной (typed=%t, hook-tasks=%d): %+v", state, typed, n, v)
 			}
 		}
 	}
@@ -241,4 +242,15 @@ func TestPreferReset(t *testing.T) {
 	if preferReset(&v, ResetVerdict{Against: []Reason{{Code: "crons"}}}); !v.Compact {
 		t.Errorf("сброс нельзя — сжатие: %+v", v)
 	}
+}
+
+// countCode — сколько причин с кодом code.
+func countCode(rs []Reason, code string) int {
+	n := 0
+	for i := range rs {
+		if rs[i].Code == code {
+			n++
+		}
+	}
+	return n
 }
