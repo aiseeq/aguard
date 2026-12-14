@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -931,8 +930,17 @@ func (s *ioService) captureUserFreezeEvidence(c *iowatch.Case) {
 	if s.series != nil {
 		rows := userFreezeMachineRange(s.series, c.Start, c.End)
 		all := append(rows, uf.Machine...)
-		slices.SortStableFunc(all, func(a, b iowatch.MachineSecond) int { return a.At.Compare(b.At) })
-		uf.Machine = slices.CompactFunc(all, func(a, b iowatch.MachineSecond) bool { return a.At.Equal(b.At) })
+		sort.SliceStable(all, func(i, j int) bool { return all[i].At.Before(all[j].At) })
+		kept := 0
+		for i := range all {
+			if kept > 0 && all[kept-1].At.Equal(all[i].At) {
+				continue
+			}
+			all[kept] = all[i]
+			kept++
+		}
+		clear(all[kept:])
+		uf.Machine = all[:kept]
 	}
 	if s.rec != nil {
 		uf.Evidence = s.rec.ExtendFreezeEvidence(c.Start.Add(-userFreezeOverlapWindow), c.End.Add(userFreezeOverlapWindow), uf.Evidence)
@@ -964,11 +972,11 @@ func (s *ioService) captureUserFreezeEvidence(c *iowatch.Case) {
 	uf.Evictors = nil
 	// Keep the general ranking for letters and every linked candidate for
 	// later analysis, even if it falls below the report's display limit.
-	for i, row := range rows {
-		if i >= 15 && len(row.Victims) == 0 {
+	for i := range rows {
+		if i >= 15 && len(rows[i].Victims) == 0 {
 			continue
 		}
-		uf.Evictors = append(uf.Evictors, row)
+		uf.Evictors = append(uf.Evictors, rows[i])
 	}
 }
 

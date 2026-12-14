@@ -593,50 +593,13 @@ func (a *Aggregate) timedRows(since, until time.Time, top int, swapIn map[string
 	byKey := make(map[candidateKey]TimedRow)
 	pairs := make(map[candidateKey]map[string]Victim)
 	missing := false
-	for _, h := range a.Hours {
+	for hi := range a.Hours {
+		h := &a.Hours[hi]
 		if h.At.After(until) || !h.At.Add(time.Hour).After(since) {
 			continue
 		}
-		for _, r := range h.Rows {
-			missing = missing || r.Intervals > len(r.Matches)
-			key := candidateKey{r.Cgroup, r.Session}
-			for _, m := range r.Matches {
-				at := time.Unix(0, m.At)
-				if at.Before(since) || at.After(until) {
-					continue
-				}
-				x := byKey[key]
-				x.Cgroup, x.Session = r.Cgroup, r.Session
-				x.Matched += m.Bytes
-				if at.After(x.At) {
-					x.At, x.Process = at, m.Process
-				}
-				byKey[key] = x
-				if m.Sample <= 0 || m.Sample > len(h.Swaps) {
-					continue // pre-collector contribution
-				}
-				if pairs[key] == nil {
-					pairs[key] = make(map[string]Victim)
-				}
-				for _, d := range h.Swaps[m.Sample-1] {
-					if d[0] < 0 || d[0] >= int64(len(h.SwapPaths)) {
-						continue
-					}
-					path := h.SwapPaths[d[0]]
-					if path == "" || path == r.Cgroup || swapIn != nil && swapIn[path] == 0 {
-						continue
-					}
-					v := pairs[key][path]
-					v.Cgroup = path
-					// m.Bytes already caps anon by the sum of other positive deltas.
-					v.Matched += min(m.Bytes, d[1])
-					if at.After(v.At) {
-						v.At = at
-					}
-					pairs[key][path] = v
-				}
-			}
-		}
+		hourMissing := addFreezeHour(h, since, until, swapIn, byKey, pairs)
+		missing = missing || hourMissing
 	}
 	// Cases and the aggregate are written independently. A missing or
 	// smaller total can come from an older file after a failed save.
@@ -684,6 +647,61 @@ func (a *Aggregate) timedRows(since, until time.Time, top int, swapIn map[string
 		rows = rows[:top]
 	}
 	return rows, missing
+}
+
+func addFreezeHour(h *Hour, since, until time.Time, swapIn map[string]int64, byKey map[candidateKey]TimedRow, pairs map[candidateKey]map[string]Victim) bool {
+	missing := false
+	for ri := range h.Rows {
+		r := &h.Rows[ri]
+		missing = missing || r.Intervals > len(r.Matches)
+		key := candidateKey{r.Cgroup, r.Session}
+		for mi := range r.Matches {
+			addFreezeMatch(h, r, &r.Matches[mi], key, since, until, swapIn, byKey, pairs)
+		}
+	}
+	return missing
+}
+
+func addFreezeMatch(h *Hour, row *Row, match *match, key candidateKey, since, until time.Time, swapIn map[string]int64, byKey map[candidateKey]TimedRow, pairs map[candidateKey]map[string]Victim) {
+	at := time.Unix(0, match.At)
+	if at.Before(since) || at.After(until) {
+		return
+	}
+	current := byKey[key]
+	current.Cgroup, current.Session = row.Cgroup, row.Session
+	current.Matched += match.Bytes
+	if at.After(current.At) {
+		current.At, current.Process = at, match.Process
+	}
+	byKey[key] = current
+	if match.Sample <= 0 || match.Sample > len(h.Swaps) {
+		return // pre-collector contribution
+	}
+	addFreezeVictims(h, row, match, key, at, swapIn, pairs)
+}
+
+func addFreezeVictims(h *Hour, row *Row, match *match, key candidateKey, at time.Time, swapIn map[string]int64, pairs map[candidateKey]map[string]Victim) {
+	if pairs[key] == nil {
+		pairs[key] = make(map[string]Victim)
+	}
+	for di := range h.Swaps[match.Sample-1] {
+		delta := h.Swaps[match.Sample-1][di]
+		if delta[0] < 0 || delta[0] >= int64(len(h.SwapPaths)) {
+			continue
+		}
+		path := h.SwapPaths[delta[0]]
+		if path == "" || path == row.Cgroup || swapIn != nil && swapIn[path] == 0 {
+			continue
+		}
+		victim := pairs[key][path]
+		victim.Cgroup = path
+		// match.Bytes already caps anon by the sum of other positive deltas.
+		victim.Matched += min(match.Bytes, delta[1])
+		if at.After(victim.At) {
+			victim.At = at
+		}
+		pairs[key][path] = victim
+	}
 }
 
 // Report ranks candidates by the part of other cgroups' swap coincident with anon growth.

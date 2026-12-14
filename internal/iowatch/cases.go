@@ -477,16 +477,14 @@ func (r *Recorder) ExtendFreezeEvidence(from, to time.Time, saved *UserFreezeEvi
 		return nil
 	}
 	e := &UserFreezeEvidence{From: from, To: to, SwapInPaths: make(map[string]int64)}
-	if saved != nil && (saved.Partial || !slices.ContainsFunc(details, func(s Step) bool { return s.At.Equal(saved.FirstDetail) })) {
+	if saved != nil && (saved.Partial || !containsDetailAt(details, saved.FirstDetail)) {
 		e.Partial = true
 		e.FirstDetail, e.LastDetail = saved.FirstDetail, saved.LastDetail
 		if e.LastDetail.IsZero() {
-			// Legacy snapshots only tell us which window was requested.
+			// Older snapshots only tell us which window was requested.
 			e.LastDetail = saved.To
 		}
-		details = slices.DeleteFunc(details, func(s Step) bool {
-			return s.At.After(saved.From) && !s.At.After(e.LastDetail)
-		})
+		details = withoutSavedDetails(details, saved.From, e.LastDetail)
 		maps.Copy(e.SwapInPaths, saved.SwapInPaths)
 	}
 	sum := SumCulprits(details)
@@ -498,7 +496,8 @@ func (r *Recorder) ExtendFreezeEvidence(from, to time.Time, saved *UserFreezeEvi
 			previous[CgroupName(path)] += pages
 		}
 		// Older snapshots may include ranked pages without path information.
-		for _, row := range saved.CgroupSwapIn {
+		for i := range saved.CgroupSwapIn {
+			row := &saved.CgroupSwapIn[i]
 			previous[row.Name] = max(previous[row.Name], row.Value)
 		}
 		for name, pages := range previous {
@@ -507,14 +506,16 @@ func (r *Recorder) ExtendFreezeEvidence(from, to time.Time, saved *UserFreezeEvi
 		addSavedRanks(sum.CgroupSwapOut, saved.CgroupSwapOut)
 		addSavedRanks(sum.ProcMajflt, saved.ProcessMajflt)
 	}
-	for _, step := range details {
+	for i := range details {
+		step := &details[i]
 		if e.FirstDetail.IsZero() || step.At.Before(e.FirstDetail) {
 			e.FirstDetail = step.At
 		}
 		if step.At.After(e.LastDetail) {
 			e.LastDetail = step.At
 		}
-		for _, g := range step.Cgroups {
+		for j := range step.Cgroups {
+			g := &step.Cgroups[j]
 			if g.SwapIn > 0 {
 				e.SwapInPaths[g.Path] += g.SwapIn
 			}
@@ -526,6 +527,27 @@ func (r *Recorder) ExtendFreezeEvidence(from, to time.Time, saved *UserFreezeEvi
 	e.CgroupSwapOut = Rank(sum.CgroupSwapOut, 15)
 	e.ProcessMajflt = Rank(sum.ProcMajflt, 15)
 	return e
+}
+
+func containsDetailAt(details []Step, at time.Time) bool {
+	for i := range details {
+		if details[i].At.Equal(at) {
+			return true
+		}
+	}
+	return false
+}
+
+func withoutSavedDetails(details []Step, savedFrom, lastDetail time.Time) []Step {
+	kept := details[:0]
+	for i := range details {
+		step := &details[i]
+		if step.At.After(savedFrom) && !step.At.After(lastDetail) {
+			continue
+		}
+		kept = append(kept, *step)
+	}
+	return kept
 }
 
 func addSavedRanks(sum map[string]int64, saved []Ranked) {
