@@ -135,8 +135,8 @@ func LoadState(path string) (State, error) {
 // лиду собирает владельцев и причины штатной очереди. Сводку с такой причиной снимаем целиком: владельцев по
 // причинам она не делит. Смещение журнала не трогаем — старые события заново не читаются (ревью 1214-2048).
 func (s *State) dropExpected() {
-	for key, v := range s.Sent {
-		if Expected(v.Event) {
+	for key := range s.Sent {
+		if Expected(s.Sent[key].Event) {
 			delete(s.Sent, key)
 		}
 	}
