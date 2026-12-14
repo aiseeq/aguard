@@ -897,7 +897,7 @@ func (s *ioService) postUserFreezeWarnEvery(ctx context.Context, now time.Time, 
 }
 
 func (s *ioService) considerSessionPSI(ctx context.Context, cfg iowatch.Config, now time.Time, path string, st *sessionPSIState, inputs *inputObserver, sources chan<- iowatch.UserFreezeSource) {
-	resource, value, ready, candidate := s.evaluateUserFreezeWindow(cfg, now, path, st)
+	resource, value, ready, candidate := userFreezePSIWindow(st.history, now, userFreezeThreshold(cfg))
 	if !ready {
 		return
 	}
@@ -924,11 +924,6 @@ func (s *ioService) considerSessionPSI(ctx context.Context, cfg iowatch.Config, 
 			s.warn(now, "user-freeze-events", "очередь событий", errors.New("очередь заполнена"))
 		})
 	}
-}
-
-func (s *ioService) evaluateUserFreezeWindow(cfg iowatch.Config, now time.Time, path string, st *sessionPSIState) (string, int64, bool, bool) {
-	resource, value, ready, candidate := userFreezePSIWindow(st.history, now, userFreezeThreshold(cfg))
-	return resource, value, ready, candidate
 }
 
 func (s *ioService) logUserFreezeCalibrationWindow(path string, now time.Time, resource string, value int64, st *sessionPSIState, inputs *inputObserver) {

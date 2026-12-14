@@ -1885,7 +1885,7 @@ func TestUserFreezeCollectorBeforeTopLimit(t *testing.T) {
 func TestReadInputEventsBoundedOnEndlessSource(t *testing.T) {
 	fd, err := unix.Open("/dev/zero", unix.O_RDONLY|unix.O_NONBLOCK, 0)
 	if err != nil {
-		t.Skip("/dev/zero:", err)
+		t.Fatalf("/dev/zero: %v", err)
 	}
 	defer unix.Close(fd)
 	done := make(chan struct{})
