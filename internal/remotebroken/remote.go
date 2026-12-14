@@ -132,18 +132,33 @@ func LoadState(path string) (State, error) {
 
 // dropExpected снимает из отметок события, которые прежняя версия считала поломкой, а нынешняя — штатными
 // (код queue_timeout до 718d34e2): иначе окно повтора глушит письмо о настоящей поломке того же проекта, а сводка
-// лиду собирает владельцев и причины штатной очереди. Сводку с такой причиной снимаем целиком: владельцев по
-// причинам она не делит. Смещение журнала не трогаем — старые события заново не читаются (ревью 1214-2048).
+// лиду собирает причины штатной очереди. Из сводки снимаем только штатные причины (и из старого одиночного поля
+// Reason); сводку из одних штатных причин — целиком. Смешанная сводка сохраняет окно настоящей поломки (At, Last,
+// владельцев): владельцев по причинам она не делит, и мастер одной лишь очереди остаётся в ней до конца окна —
+// это дешевле лишнего письма first и повтора или пропуска сводки (ревью 1214-2048, раунд 2). Смещение журнала не
+// трогаем — старые события заново не читаются.
 func (s *State) dropExpected() {
 	for key := range s.Sent {
 		if Expected(s.Sent[key].Event) {
 			delete(s.Sent, key)
 		}
 	}
-	for host, x := range s.Summaries {
-		if slices.ContainsFunc(x.Reasons, func(r string) bool { return Expected(Event{Reason: r}) }) {
-			delete(s.Summaries, host)
+	expected := func(r string) bool { return Expected(Event{Reason: r}) }
+	for host := range s.Summaries {
+		x := s.Summaries[host]
+		if x.Reason != "" && len(x.Reasons) == 0 { // формат до списка причин
+			x.Reasons = []string{x.Reason}
 		}
+		x.Reason = ""
+		if !slices.ContainsFunc(x.Reasons, expected) {
+			continue
+		}
+		x.Reasons = slices.DeleteFunc(x.Reasons, expected)
+		if len(x.Reasons) == 0 {
+			delete(s.Summaries, host)
+			continue
+		}
+		s.Summaries[host] = x
 	}
 }
 

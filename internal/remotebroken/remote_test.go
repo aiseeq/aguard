@@ -429,3 +429,35 @@ func TestLoadStateDropsOldQueueTimeoutMarks(t *testing.T) {
 		t.Fatalf("настоящая поломка заглушена старой отметкой очереди: %+v", notices)
 	}
 }
+
+// Смешанная сводка прежней версии (очередь и настоящая поломка) сохраняет окно: сводка уже ушла — повтора нет,
+// письма first лиду внутри окна нет; штатная причина снята. Старое одиночное поле Reason с очередью — сводка снята.
+func TestLoadStateKeepsMixedSummaryWindow(t *testing.T) {
+	at := time.Date(2026, 12, 14, 20, 40, 0, 0, time.Local)
+	ts := at.Format(time.RFC3339)
+	path := filepath.Join(t.TempDir(), "state.json")
+	old := `{"offset":7,"seeded":true,"summaries":{` +
+		`"pc":{"at":"` + ts + `","last":"` + ts + `","owners":{"master-a":true,"master-b":true},"first":"` + ts + `","reasons":["queue_timeout","connect"]},` +
+		`"nb":{"at":"0001-01-01T00:00:00Z","last":"` + ts + `","owners":{"master-a":true,"master-b":true},"first":"` + ts + `","reason":"queue_timeout"}}}`
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc, ok := s.Summaries["pc"]
+	if !ok || !pc.At.Equal(at) || !pc.Last.Equal(at) || len(pc.Owners) != 2 || len(pc.Reasons) != 1 || pc.Reasons[0] != "connect" {
+		t.Fatalf("смешанная сводка: %+v, %v", pc, ok)
+	}
+	if _, ok := s.Summaries["nb"]; ok {
+		t.Fatalf("сводка старого формата из одной очереди осталась: %+v", s.Summaries["nb"])
+	}
+	now := at.Add(5 * time.Minute)
+	notices := s.Apply([]Event{{At: now, Project: "/p/c", Task: "exec", Host: "pc", Reason: "connect"}}, []string{"master-c"}, "lead", now, time.Hour)
+	for _, n := range notices {
+		if n.To == "lead" {
+			t.Fatalf("внутри окна настоящей поломки лиду ушло лишнее письмо: %+v", n)
+		}
+	}
+}
