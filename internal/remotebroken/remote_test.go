@@ -298,11 +298,17 @@ func TestSplitExpectedKeepsOnlyBroken(t *testing.T) {
 		ev("run exited 125: worker: очередь PC дольше 1ms"),
 		ev("run exited 125: worker: отправка дерева на PC: exit status 24"),
 		ev("run exited 125: worker: уборка не подтверждена: PC в карантине (текст: очередь PC дольше 1ms)"),
+		ev("queue_timeout"),
+		ev("connect"),
+		ev("transfer"),
+		ev("tree"),
 	}
 	broken, expected := SplitExpected(events)
-	if len(broken) != 5 || len(expected) != 4 || !strings.HasPrefix(broken[0].Reason, "ssh:") ||
+	if len(broken) != 8 || len(expected) != 5 || !strings.HasPrefix(broken[0].Reason, "ssh:") ||
 		!strings.Contains(broken[1].Reason, "another failure") || !strings.Contains(broken[2].Reason, "неожиданная ошибка") ||
-		!strings.Contains(broken[3].Reason, "отправка дерева") || !strings.Contains(broken[4].Reason, "карантине") {
+		!strings.Contains(broken[3].Reason, "отправка дерева") || !strings.Contains(broken[4].Reason, "карантине") ||
+		broken[5].Reason != "connect" || broken[6].Reason != "transfer" || broken[7].Reason != "tree" ||
+		expected[4].Reason != "queue_timeout" || !Queued(expected[4]) || Queued(ev("connect")) {
 		t.Fatalf("broken %v, expected %v", broken, expected)
 	}
 	state := State{}

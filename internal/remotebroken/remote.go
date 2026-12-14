@@ -232,10 +232,19 @@ var expectedReasons = []string{
 
 var queueReasons = expectedReasons[:2]
 
+// queueTimeoutCode — код статуса worker (llmark cmd/worker/pc.go, pcStatusFromResponse), который graft с {status}
+// пишет в журнал вместо текста: очередь PC не впустила задачу за срок. Прочие коды: ok — не отказ; cleanup, usage,
+// worker, transfer, connect — поломка; tree смешивает замок дерева и go.work вне дерева (штатно) с ошибкой пути
+// и брокером без WORKER_PC_TREES (поломка) — без текста не различить, считаем поломкой (remote-queue-timeout-code).
+const queueTimeoutCode = "queue_timeout"
+
 const treeLockPrefix = "run exited 125: pc: замок дерева "
 
 // Expected — штатный отказ переноса на PC, а не поломка удалённого пути.
 func Expected(e Event) bool {
+	if e.Reason == queueTimeoutCode {
+		return true
+	}
 	for _, r := range expectedReasons {
 		if strings.HasPrefix(e.Reason, r) {
 			return true
@@ -253,6 +262,9 @@ func Expected(e Event) bool {
 
 // Queued — событие о занятой очереди PC.
 func Queued(e Event) bool {
+	if e.Reason == queueTimeoutCode {
+		return true
+	}
 	for _, r := range queueReasons {
 		if strings.HasPrefix(e.Reason, r) {
 			return true
