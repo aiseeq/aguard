@@ -94,6 +94,7 @@ const freeRetry = time.Hour
 type FreeTold map[string]time.Time
 
 const lowFreeToldKey = "low_free"
+const freeRearmSinceKey = "rearm_above_since"
 
 // LoadFreeTold — отметки сигнала; файла нет — пусто.
 func LoadFreeTold(path string) (FreeTold, error) {
@@ -111,23 +112,39 @@ func LoadFreeTold(path string) (FreeTold, error) {
 	return normalizeFreeTold(t), nil
 }
 
-// normalizeFreeTold сводит старые отметки сигнала к одной самой поздней.
+// normalizeFreeTold сводит старые отметки сигнала к одной самой поздней, сохраняя отсчёт устойчивого подъёма.
 func normalizeFreeTold(t FreeTold) FreeTold {
-	if len(t) == 1 {
-		if _, ok := t[lowFreeToldKey]; ok {
+	if _, ok := t[lowFreeToldKey]; ok {
+		if len(t) == 1 || len(t) == 2 && hasFreeRearmSince(t) {
 			return t
 		}
 	}
 	var latest time.Time
-	for _, next := range t {
+	for key, next := range t {
+		// Новое поле — не отметка письма; оно должно переживать нормализацию старых ключей.
+		if key == freeRearmSinceKey {
+			continue
+		}
 		if next.After(latest) {
 			latest = next
 		}
 	}
 	if latest.IsZero() {
+		if since, ok := t[freeRearmSinceKey]; ok && !since.IsZero() {
+			return FreeTold{freeRearmSinceKey: since}
+		}
 		return FreeTold{}
 	}
-	return FreeTold{lowFreeToldKey: latest}
+	clean := FreeTold{lowFreeToldKey: latest}
+	if since, ok := t[freeRearmSinceKey]; ok && !since.IsZero() {
+		clean[freeRearmSinceKey] = since
+	}
+	return clean
+}
+
+func hasFreeRearmSince(t FreeTold) bool {
+	_, ok := t[freeRearmSinceKey]
+	return ok
 }
 
 // Save пишет отметки атомарно.
@@ -142,17 +159,36 @@ func (t FreeTold) Save(path string) error {
 	return nil
 }
 
-// freeRearm — запас над free_min, выше которого отметки о письме снимаются. Место у порога колеблется на единицы ГБ:
+// freeRearm — запас над free_min. Место у порога колеблется на единицы ГБ:
 // 01.12 письмо в 16:12 (149 ГБ), удаление 4,6 ГБ подняло место выше порога, к 17:05 оно снова ниже — и без запаса
 // второе письмо ушло через 53 минуты вместо суток (тикет disk-free-flap). 5 ГиБ — больше такого колебания и ~3 %
 // порога по умолчанию; у малого порога запас — десятая его часть.
 const freeRearm = 5 << 30
 
-// Due — пора ли одно письмо: ниже free_min — сразу, дальше раз в сутки; место поднялось выше порога с запасом
-// freeRearm — отметки снимаются, следующее падение — снова сразу. Между порогом и запасом — писем нет, отметки целы.
+// freeRearmWindow — подъём должен продержаться дольше наблюдавшихся колебаний места, чтобы один всплеск не снимал
+// отметку; тикет 13.12 фиксирует размах ~10 ГиБ за десятки минут.
+const freeRearmWindow = 2 * time.Hour
+
+// Due — пора ли одно письмо: ниже free_min — сразу, дальше раз в сутки; отметка снимается, только если место
+// непрерывно freeRearmWindow держится выше free_min с запасом freeRearm. Любой замер ниже уровня сбрасывает отсчёт.
 func (t FreeTold) Due(c *Config, now time.Time, free int64) bool {
-	if free >= int64(c.FreeMin)+c.freeRearm() {
-		clear(t)
+	threshold := int64(c.FreeMin) + c.freeRearm()
+	if _, marked := t[lowFreeToldKey]; marked {
+		if free >= threshold {
+			since, started := t[freeRearmSinceKey]
+			if !started {
+				t[freeRearmSinceKey] = now
+				return false
+			}
+			if now.Sub(since) >= freeRearmWindow {
+				delete(t, lowFreeToldKey)
+				delete(t, freeRearmSinceKey)
+			}
+			return false
+		}
+		delete(t, freeRearmSinceKey)
+	}
+	if free >= threshold {
 		return false
 	}
 	if free >= int64(c.FreeMin) {
@@ -213,7 +249,8 @@ func (s *State) LowFreeMessage(c *Config, free int64, home string) string {
 	}
 	freeText, minText := freePair(free, int64(c.FreeMin))
 	return fmt.Sprintf("aguard disk: на /home свободно %s — меньше порога %s (free_min); %s. Повтор — раз в сутки, пока "+
-		"место не поднимется выше порога с запасом %s.", freeText, minText, biggest, policy.HumanBytes(c.freeRearm()))
+		"место не продержится выше порога с запасом %s непрерывно %.0f ч.", freeText, minText, biggest,
+		policy.HumanBytes(c.freeRearm()), freeRearmWindow.Hours())
 }
 
 // freeRearm — запас над порогом для этого конфига: freeRearm, у малого порога — десятая его часть.

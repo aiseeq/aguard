@@ -596,9 +596,14 @@ func TestFreeTold(t *testing.T) {
 		{30 * time.Hour, 149 << 30, false, false},
 		{31 * time.Hour, 154 << 30, false, false},
 		{32 * time.Hour, 149 << 30, false, false},
-		// выше порога с запасом — отметки сняты, следующее падение — сразу
+		// один замер выше запаса запускает окно, но не снимает отметку
 		{33 * time.Hour, 155 << 30, false, false},
-		{34 * time.Hour, 149 << 30, true, true},
+		{34 * time.Hour, 149 << 30, false, false},
+		// после нового непрерывного подъёма отметка снимается лишь по истечении двух часов
+		{35 * time.Hour, 155 << 30, false, false},
+		{36*time.Hour - time.Minute, 155 << 30, false, false},
+		{37 * time.Hour, 155 << 30, false, false},
+		{38 * time.Hour, 149 << 30, true, true},
 	}
 	for _, st := range steps {
 		told, err := LoadFreeTold(path)
@@ -616,6 +621,75 @@ func TestFreeTold(t *testing.T) {
 		if err := told.Save(path); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// TestFreeToldFlapNeedsSustainedRecovery — разовый всплеск на 10 ГиБ не снимает отметку; устойчивый подъём снимает.
+func TestFreeToldFlapNeedsSustainedRecovery(t *testing.T) {
+	c := Default()
+	c.FreeMin = 150 << 30
+	base := time.Date(2026, 12, 13, 19, 7, 0, 0, time.UTC)
+	path := filepath.Join(t.TempDir(), "free.json")
+	told := FreeTold{}
+	if !told.Due(&c, base, 140<<30) {
+		t.Fatal("первое падение ниже free_min должно отправить письмо")
+	}
+	told.Mark(base, true)
+
+	// +10 ГиБ только на один минутный замер: после отката письмо не повторяется в пределах суток.
+	if told.Due(&c, base.Add(time.Minute), 160<<30) {
+		t.Fatal("высокий разовый замер не должен отправлять письмо")
+	}
+	if told[freeRearmSinceKey].IsZero() {
+		t.Fatal("не сохранено начало отсчёта подъёма")
+	}
+	if told.Due(&c, base.Add(2*time.Minute), 140<<30) {
+		t.Fatal("разовый подъём снял отметку: второе письмо до суток")
+	}
+	if !told[freeRearmSinceKey].IsZero() {
+		t.Fatal("низкий замер не сбросил начало отсчёта")
+	}
+
+	start := base.Add(time.Hour)
+	if told.Due(&c, start, 160<<30) {
+		t.Fatal("начало устойчивого подъёма не должно отправлять письмо")
+	}
+	if err := told.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	told, err := LoadFreeTold(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := told[freeRearmSinceKey]; !got.Equal(start) {
+		t.Fatalf("отсчёт не пережил перезапуск: %v, ждали %v", got, start)
+	}
+	if told.Due(&c, start.Add(freeRearmWindow-time.Minute), 160<<30) {
+		t.Fatal("отметка снята раньше окна")
+	}
+	if _, marked := told[lowFreeToldKey]; !marked {
+		t.Fatal("отметка снята до полного окна устойчивого подъёма")
+	}
+	if told.Due(&c, start.Add(freeRearmWindow), 160<<30) {
+		t.Fatal("после полного устойчивого подъёма отметка не снялась")
+	}
+	if !told.Due(&c, start.Add(freeRearmWindow+time.Minute), 140<<30) {
+		t.Fatal("после устойчивого подъёма новое падение не разрешило письмо сразу")
+	}
+}
+
+// TestFreeToldSingleSpikeDoesNotRearm captures the regression without depending on the recovery-window internals.
+func TestFreeToldSingleSpikeDoesNotRearm(t *testing.T) {
+	c := Default()
+	c.FreeMin = 150 << 30
+	now := time.Date(2026, 12, 13, 19, 7, 0, 0, time.UTC)
+	told := FreeTold{}
+	told.Mark(now, true)
+	if told.Due(&c, now.Add(time.Minute), 160<<30) {
+		t.Fatal("подъём не отправляет письмо")
+	}
+	if told.Due(&c, now.Add(2*time.Minute), 140<<30) {
+		t.Fatal("один высокий замер снял отметку: повторное письмо раньше суток")
 	}
 }
 
@@ -641,6 +715,24 @@ func TestFreeToldLegacyMarksUseLatest(t *testing.T) {
 	b, err := os.ReadFile(path)
 	if err != nil || json.Unmarshal(b, &saved) != nil || len(saved) != 1 || !saved[lowFreeToldKey].Equal(late) {
 		t.Fatalf("сохранённые отметки: %s; %v", b, err)
+	}
+}
+
+func TestFreeToldLegacyFileKeepsRecoveryStart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "free.json")
+	mark := time.Date(2026, 10, 31, 12, 0, 0, 0, time.UTC)
+	since := mark.Add(2 * time.Hour)
+	data := fmt.Sprintf(`{"lead":%q,"git-admin":%q,%q:%q}`, mark.Format(time.RFC3339Nano),
+		mark.Add(time.Hour).Format(time.RFC3339Nano), freeRearmSinceKey, since.Format(time.RFC3339Nano))
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	told, err := LoadFreeTold(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !told[lowFreeToldKey].Equal(mark.Add(time.Hour)) || !told[freeRearmSinceKey].Equal(since) {
+		t.Fatalf("normalize потерял старую отметку или новый отсчёт: %v", told)
 	}
 }
 
@@ -702,7 +794,7 @@ func TestLowFreeMessageNearMin(t *testing.T) {
 	}
 	for _, tc := range cases {
 		if msg := s.LowFreeMessage(&c, tc.free, home); !strings.Contains(msg, tc.want) || !strings.Contains(msg, "по обходу 01.12 15:40: ~/big 79 ГБ") ||
-			!strings.Contains(msg, "выше порога с запасом 5.0 ГБ") {
+			!strings.Contains(msg, "выше порога с запасом 5.0 ГБ непрерывно 2 ч") {
 			t.Errorf("свободно %d Б: ждал %q, время обхода и запас: %s", tc.free, tc.want, msg)
 		}
 	}
