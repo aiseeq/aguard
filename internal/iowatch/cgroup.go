@@ -194,9 +194,9 @@ func (r *cgroupReader) readEmptyPages(s *Step, totals *CgroupPageTotals) (comple
 		}
 		if strings.HasPrefix(rel, r.userSlice) {
 			f.anonKnown = m.anonKnown
-			if e := r.addMemoryGroup(s, rel, f, m.anon); e != nil {
+			if addErr := r.addMemoryGroup(s, rel, f, m.anon); addErr != nil {
 				if failed++; first == nil {
-					first = e
+					first = addErr
 				}
 			}
 		}
