@@ -296,6 +296,11 @@ type Notice struct {
 
 const highWait = 4 * time.Hour
 
+// wakeRearmAfter — через час свободный мастер снова получает работу, если прошлое письмо уже кончилось сигналом «встал».
+const wakeRearmAfter = time.Hour
+
+const wakeLine = "есть работа: tk next. Первый тикет не взять: ждёт внешнего (срок, человек, чужой тикет) — tk wait <X> --until <когда и чего>; ждёт своего тикета ID — tk set <ID> --blocks <X>, X — первый; просто не сейчас — оставь открытым, но админу уйдёт «встал»"
+
 // StatusTransferred — состояние строки .transferred.jsonl: тикет ушёл во внешний трекер, у него только заказчик и ключ.
 const StatusTransferred = "перенесён"
 
@@ -1453,7 +1458,9 @@ func confirmWakeNotice(s *State, n Notice, v View, mode string) {
 	case KindWakeAdmin:
 		s.ProjectWakes[n.Dir] = ProjectWake{Ticket: n.Key, At: v.Now, Mode: mode}
 	case KindWake:
-		s.Wakes[n.To] = Wake{Ticket: n.Key, At: v.Now, Mode: mode, Session: n.Session}
+		w := s.Wakes[n.To]
+		stuck := w.Ticket == n.Key && w.Session == n.Session && w.Stuck
+		s.Wakes[n.To] = Wake{Ticket: n.Key, At: v.Now, Mode: mode, Session: n.Session, Stuck: stuck}
 	case KindWakeStuck:
 		w := s.Wakes[n.Master]
 		if w.Ticket == n.Key && w.Session == n.Session {
