@@ -44,9 +44,11 @@ func TestOriginLazyStopsAndUsesResolved(t *testing.T) {
 
 func TestOriginUsesAlreadyIndexedPairWithoutScanning(t *testing.T) {
 	root, file, task, cache := reviewFixture(t)
-	use2 := strings.ReplaceAll(reviewUse, "u1", "u2")
+	use1 := strings.Replace(reviewUse, `"type":"tool_use"`, `"type":"tool_use","name":"Bash"`, 1)
+	use1 = strings.Replace(use1, `"input":{`, `"input":{"run_in_background":true,`, 1)
+	use2 := strings.ReplaceAll(use1, "u1", "u2")
 	result2 := strings.ReplaceAll(strings.ReplaceAll(reviewResult, "u1", "u2"), "b1", "b2")
-	data := use2 + result2 + reviewUse + reviewResult + strings.Repeat("{}\n", 100000)
+	data := use2 + result2 + use1 + reviewResult + strings.Repeat("{}\n", 100000)
 	if err := os.WriteFile(file, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -64,8 +66,10 @@ func TestOriginUsesAlreadyIndexedPairWithoutScanning(t *testing.T) {
 
 func TestOriginPartialUseOffsetAndMissingFile(t *testing.T) {
 	root, file, task, cache := reviewFixture(t)
-	split := len(reviewUse) / 2
-	if err := os.WriteFile(file, []byte("{}\n"+reviewUse[:split]), 0600); err != nil {
+	use := strings.Replace(reviewUse, `"type":"tool_use"`, `"type":"tool_use","name":"Bash"`, 1)
+	use = strings.Replace(use, `"input":{`, `"input":{"run_in_background":true,`, 1)
+	split := len(use) / 2
+	if err := os.WriteFile(file, []byte("{}\n"+use[:split]), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := FindOrigin(root, task, cache); err != nil {
@@ -75,7 +79,7 @@ func TestOriginPartialUseOffsetAndMissingFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.WriteString(reviewUse[split:] + reviewResult); err != nil {
+	if _, err = f.WriteString(use[split:] + reviewResult); err != nil {
 		t.Fatal(err)
 	}
 	if err = f.Close(); err != nil {

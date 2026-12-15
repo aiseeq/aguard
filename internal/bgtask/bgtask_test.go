@@ -193,8 +193,8 @@ func TestFindOriginIncrementalRead(t *testing.T) {
 	if err != nil || !o.Found || o.Command != "echo later" {
 		t.Fatalf("дописанный вызов: %+v %v", o, err)
 	}
-	if got := cache.indexes[file].offset; got != int64(len(changedPrefix+added+result+use)) {
-		t.Errorf("индекс не дочитал файл: %d", got)
+	if got := cache.indexes[file].offset; got != int64(len(changedPrefix+added+result)) {
+		t.Errorf("индекс не остановился у результата: %d", got)
 	}
 	o2, err := FindOrigin(projects, task, cache)
 	if err != nil || !o2.Found || o2.Command != o.Command || o2.Description != o.Description {

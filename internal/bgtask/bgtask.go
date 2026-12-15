@@ -192,7 +192,7 @@ func (c *OriginCache) RetainTasks(tasks []Task) {
 		if idx := c.indexes[file]; idx != nil {
 			for id := range idx.resolved {
 				if !activeTasks[id] {
-					delete(idx.resolved, id)
+					idx.forgetOrigin(id)
 				}
 			}
 		}
@@ -238,6 +238,7 @@ func FindOrigin(projects string, t *Task, cache *OriginCache) (Origin, error) {
 	var files []string
 	fileSessions := make(map[string]string)
 	var paths []string
+	var listErr error
 	for _, sid := range sessions {
 		main := filepath.Join(projects, project, sid+".jsonl")
 		files = append(files, main)
@@ -247,7 +248,7 @@ func FindOrigin(projects string, t *Task, cache *OriginCache) (Origin, error) {
 		subPattern := filepath.Join(subDir, "*.jsonl")
 		subs, err := listOriginSubagents(subDir, cache)
 		if err != nil {
-			return Origin{}, err
+			listErr = errors.Join(listErr, err)
 		}
 		if len(subs) == 0 {
 			paths = append(paths, subPattern)
@@ -279,7 +280,7 @@ func FindOrigin(projects string, t *Task, cache *OriginCache) (Origin, error) {
 			return o, nil
 		}
 	}
-	return Origin{Paths: paths}, nil
+	return Origin{Paths: paths}, listErr
 }
 
 // event — нужное из строки транскрипта: блоки вызова и результата, результат вызова.
@@ -309,6 +310,14 @@ func findOriginInFile(file, id string, cache *OriginCache) (Origin, error) {
 	if origin, ok := idx.resolved[id]; ok {
 		return origin, nil
 	}
+	if idx.missingResults[id] {
+		var missing Origin
+		return missing, nil
+	}
+	if idx.overflow {
+		idx = newOriginIndex(idx.info)
+		cache.indexes[file] = idx
+	}
 	partialUses, partialResults, err := idx.readUntil(file, id)
 	if err != nil {
 		return Origin{}, err
@@ -317,17 +326,35 @@ func findOriginInFile(file, id string, cache *OriginCache) (Origin, error) {
 	if !completeResult {
 		var ok bool
 		result, ok = partialResults[id]
+		if !ok && idx.overflow && len(id) <= maxOriginIDBytes {
+			makeOriginRoom(idx.missingResults)
+			idx.missingResults[id] = true
+		}
 		if !ok {
 			var missing Origin
 			return missing, nil
 		}
 	}
 	origin := Origin{Found: true, Auto: result.auto}
+	if result.longUse {
+		result.useID, err = idx.resultUseID(file, result)
+		if err != nil {
+			return Origin{}, err
+		}
+	}
 	pos, completeUse := idx.uses[result.useID]
 	if !completeUse {
 		var ok bool
 		pos, ok = partialUses[result.useID]
 		if !ok {
+			use, found, err := idx.findUnindexedUse(file, result.useID, result.at)
+			if err != nil {
+				return Origin{}, err
+			}
+			if found {
+				origin.Command, origin.Description = use.Input.Command, use.Input.Description
+				idx.rememberOrigin(id, origin, !completeResult)
+			}
 			return origin, nil
 		}
 	}
@@ -336,8 +363,8 @@ func findOriginInFile(file, id string, cache *OriginCache) (Origin, error) {
 		return Origin{}, err
 	}
 	origin.Command, origin.Description = use.Input.Command, use.Input.Description
-	if completeResult && completeUse {
-		idx.resolved[id] = origin
+	if completeUse {
+		idx.rememberOrigin(id, origin, !completeResult)
 	}
 	return origin, nil
 }
