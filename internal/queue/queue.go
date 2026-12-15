@@ -342,12 +342,13 @@ type ticketState struct {
 	Notes           []string  `json:"notes,omitempty"`
 }
 type Wake struct {
-	Ticket  string    `json:"ticket"`
-	At      time.Time `json:"at"`
-	Mode    string    `json:"mode"`
-	Session string    `json:"session"`
-	Stuck   bool      `json:"stuck,omitempty"`
-	NoOne   bool      `json:"no_one,omitempty"` // строка «некому сообщить» уже в журнале; сигнал ждёт живого получателя
+	Ticket       string    `json:"ticket"`
+	At           time.Time `json:"at"`
+	Mode         string    `json:"mode"`
+	Session      string    `json:"session"`
+	Stuck        bool      `json:"stuck,omitempty"`
+	StuckOutcome string    `json:"stuck_outcome,omitempty"` // sent или logged; отличает доставку от записи ConfirmUnsent
+	NoOne        bool      `json:"no_one,omitempty"`        // строка «некому сообщить» уже в журнале; сигнал ждёт живого получателя
 }
 
 type ProjectWake struct {
@@ -1418,7 +1419,7 @@ func (s *State) confirm(n Notice, v View, sent bool) {
 			}
 		}
 	}
-	confirmWakeNotice(s, n, v, mode)
+	confirmWakeNotice(s, n, v, mode, sent)
 }
 
 func deliveredKind(kind string) bool {
@@ -1453,18 +1454,37 @@ func confirmTicketNotice(st *ticketState, n Notice, v View, m mark) {
 	}
 }
 
-func confirmWakeNotice(s *State, n Notice, v View, mode string) {
+func confirmWakeNotice(s *State, n Notice, v View, mode string, sent bool) {
 	switch n.Kind {
 	case KindWakeAdmin:
 		s.ProjectWakes[n.Dir] = ProjectWake{Ticket: n.Key, At: v.Now, Mode: mode}
 	case KindWake:
 		w := s.Wakes[n.To]
-		stuck := w.Ticket == n.Key && w.Session == n.Session && w.Stuck
-		s.Wakes[n.To] = Wake{Ticket: n.Key, At: v.Now, Mode: mode, Session: n.Session, Stuck: stuck}
+		same := w.Ticket == n.Key && w.Session == n.Session
+		next := Wake{Ticket: n.Key, At: v.Now, Mode: mode, Session: n.Session}
+		if same {
+			next.Stuck, next.StuckOutcome, next.NoOne = w.Stuck, w.StuckOutcome, w.NoOne
+			if w.Stuck && next.StuckOutcome == "" {
+				if wakeStuckSent(w) {
+					next.StuckOutcome = "sent"
+				} else {
+					next.StuckOutcome = "logged"
+				}
+			}
+		}
+		if !sent && n.Serious && same {
+			return // неуспешный перевзвод не сдвигает срок: следующая попытка остаётся due
+		}
+		s.Wakes[n.To] = next
 	case KindWakeStuck:
 		w := s.Wakes[n.Master]
 		if w.Ticket == n.Key && w.Session == n.Session {
 			w.Stuck = true
+			if sent {
+				w.StuckOutcome = "sent"
+			} else {
+				w.StuckOutcome = "logged"
+			}
 			s.Wakes[n.Master] = w
 		}
 	}

@@ -40,6 +40,11 @@ func (w *wakeWorld) confirm(ns []Notice) {
 		w.state.Confirm(n, w.view)
 	}
 }
+func (w *wakeWorld) confirmUnsent(ns []Notice) {
+	for _, n := range ns {
+		w.state.ConfirmUnsent(n, w.view)
+	}
+}
 func TestWakeFreeMasterWithWork(t *testing.T) {
 	w := newWakeWorld()
 	ns := w.step()
@@ -152,6 +157,114 @@ func TestWakeStuckRearmsScenarioOwnWorkingTicket(t *testing.T) {
 	w.view.Now = time.Date(2026, 12, 14, 10, 7, 0, 0, time.Local)
 	if ns := w.step(); len(ns) != 0 {
 		t.Fatal("второго «встал» админу по тому же тикету/сессии нет", ns)
+	}
+}
+
+func TestWakeFailedRearmDeliveryDoesNotMoveDeadline(t *testing.T) {
+	w := newWakeWorld()
+	w.confirm(w.step())
+	w.turn = true
+	stuck := w.step()
+	w.confirm(stuck)
+	initial := w.state.Wakes["master"].At
+	w.view.Now = initial.Add(wakeRearmAfter)
+	rearm := w.step()
+	if len(rearm) != 1 || !has(rearm, KindWake, "master") {
+		t.Fatal("пора перевзводить", rearm)
+	}
+	w.confirmUnsent(rearm)
+	if got := w.state.Wakes["master"].At; !got.Equal(initial) {
+		t.Fatalf("неудачная доставка сдвинула срок: %s, исходный %s", got, initial)
+	}
+	if again := w.step(); len(again) != 1 || !has(again, KindWake, "master") {
+		t.Fatal("после отказа доставки перевзвод надо повторить", again)
+	}
+}
+
+func TestWakeRearmsEachHourButStuckIsDeliveredOnce(t *testing.T) {
+	w := newWakeWorld()
+	w.confirm(w.step())
+	w.turn = true
+	w.confirm(w.step())
+	for i := 0; i < 2; i++ {
+		w.view.Now = w.state.Wakes["master"].At.Add(wakeRearmAfter)
+		rearm := w.step()
+		if len(rearm) != 1 || !has(rearm, KindWake, "master") {
+			t.Fatalf("перевзвод %d: %+v", i+1, rearm)
+		}
+		w.confirm(rearm)
+		if ns := w.step(); len(ns) != 0 {
+			t.Fatalf("повторное «встал» %d: %+v", i+1, ns)
+		}
+	}
+}
+
+func TestWakeLogStuckCanDeliverAfterModeTurnsOn(t *testing.T) {
+	w := newWakeWorld()
+	w.view.Serious = func(string) bool { return false }
+	logWake := w.step()
+	w.confirmUnsent(logWake)
+	w.turn = true
+	logStuck := w.step()
+	if len(logStuck) != 1 || !has(logStuck, KindWakeStuck, "admin") {
+		t.Fatal("в log записывается «встал»", logStuck)
+	}
+	w.confirmUnsent(logStuck)
+	if got := w.state.Wakes["master"].StuckOutcome; got != "logged" {
+		t.Fatalf("исход log не сохранён: %q", got)
+	}
+	w.view.Serious = func(string) bool { return true }
+	modeWake := w.step()
+	if len(modeWake) != 1 || !has(modeWake, KindWake, "master") {
+		t.Fatal("переход log → on перевзводит письмо", modeWake)
+	}
+	w.confirm(modeWake)
+	admin := w.step()
+	if len(admin) != 1 || !has(admin, KindWakeStuck, "admin") {
+		t.Fatal("после реальной доставки «встал» можно отправить админу", admin)
+	}
+	w.confirm(admin)
+	w.view.Serious = func(string) bool { return false }
+	w.view.Now = w.state.Wakes["master"].At.Add(wakeRearmAfter)
+	logRearm := w.step()
+	if len(logRearm) != 1 || !has(logRearm, KindWake, "master") {
+		t.Fatal("в log тот же тикет перевзводится по сроку", logRearm)
+	}
+	w.confirmUnsent(logRearm)
+	w.view.Serious = func(string) bool { return true }
+	onRearm := w.step()
+	if len(onRearm) != 1 || !has(onRearm, KindWake, "master") {
+		t.Fatal("возврат log → on доставляет письмо мастеру", onRearm)
+	}
+	w.confirm(onRearm)
+	if ns := w.step(); len(ns) != 0 {
+		t.Fatal("переход log → on не доставляет второй раз", ns)
+	}
+}
+
+func TestWakeNoRecipientWaitsWithoutRepeatingUnreachable(t *testing.T) {
+	w := newWakeWorld()
+	w.view.Alive = func(name string) bool { return name == "master" }
+	w.confirm(w.step())
+	w.turn = true
+	if ns := w.step(); len(ns) != 1 || !has(ns, KindUnreachable, "") {
+		t.Fatal("без адресата одна запись недоступности", ns)
+	}
+	if ns := w.step(); len(ns) != 0 {
+		t.Fatal("не повторять запись при каждом проходе", ns)
+	}
+	w.view.Now = w.state.Wakes["master"].At.Add(wakeRearmAfter)
+	rearm := w.step()
+	if len(rearm) != 1 || !has(rearm, KindWake, "master") {
+		t.Fatal("долгое отсутствие адресата не отменяет часовой перевзвод мастера", rearm)
+	}
+	w.confirm(rearm)
+	if ns := w.step(); len(ns) != 0 { // после письма всё ещё некому передать «встал»
+		t.Fatal("NoOne не повторяется после перевзвода без адресата", ns)
+	}
+	w.view.Alive = func(string) bool { return true }
+	if ns := w.step(); len(ns) != 1 || !has(ns, KindWakeStuck, "admin") {
+		t.Fatal("при возвращении адресата сигнал становится доступен", ns)
 	}
 }
 

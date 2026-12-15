@@ -166,11 +166,11 @@ func (s *State) wakeDecide(master, session string, first, project Ticket, v View
 	if !exists || w.Ticket != first.Key || w.Session != session || serious && w.Mode == ModeLog {
 		return Notice{To: master, Kind: KindWake, Key: first.Key, Session: session, Serious: serious, Line: wakeLine}, true
 	}
-	if w.Stuck {
-		if v.Now.Sub(w.At) < wakeRearmAfter {
-			return Notice{}, false
-		}
+	if (w.Stuck || w.NoOne) && v.Now.Sub(w.At) >= wakeRearmAfter {
 		return Notice{To: master, Kind: KindWake, Key: first.Key, Session: session, Serious: serious, Line: wakeLine}, true
+	}
+	if wakeStuckSent(w) || w.Stuck && !serious {
+		return Notice{}, false
 	}
 	if v.TurnAfter == nil || !v.TurnAfter(master, w.At) {
 		return Notice{}, false
@@ -186,6 +186,15 @@ func (s *State) wakeDecide(master, session string, first, project Ticket, v View
 		return Notice{Kind: KindUnreachable, Key: first.Key, Serious: serious, Line: "некому сообщить: " + line}, true
 	}
 	return Notice{To: to, Kind: KindWakeStuck, Master: master, Session: session, Key: first.Key, Serious: serious, Line: line}, true
+}
+
+// Старый stuck в боевом режиме означал доставку, в log — запись в журнале. После первого нового подтверждения
+// исход записан явно и не теряется при перевзводе, который меняет Mode.
+func wakeStuckSent(w Wake) bool {
+	if w.StuckOutcome != "" {
+		return w.StuckOutcome == "sent"
+	}
+	return w.Stuck && w.Mode == ModeOn
 }
 
 // WakeTicket создаёт сведения о проекте или первом тикете для будильника.
