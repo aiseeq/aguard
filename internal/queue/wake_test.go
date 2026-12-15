@@ -117,12 +117,14 @@ func TestWakeSameFirstEscalatesOnce(t *testing.T) {
 	}
 	w.view.Now = w.view.Now.Add(wakeRearmAfter)
 	ns = w.step()
-	if len(ns) != 1 || !has(ns, KindWake, "master") {
+	if len(ns) != 1 || !has(ns, KindWakeRearm, "master") {
 		t.Fatal("после срока мастер должен получить новое письмо", ns)
 	}
+	prior := w.state.Wakes["master"]
 	w.confirm(ns)
-	if !w.state.Wakes["master"].Stuck {
-		t.Fatal("отметка отправленного админу сигнала потерялась", w.state.Wakes)
+	updated := w.state.Wakes["master"]
+	if !updated.Stuck || !updated.At.Equal(prior.At) || updated.Mode != prior.Mode || updated.RearmAt.IsZero() {
+		t.Fatal("подтверждение перевзвода меняет только RearmAt", prior, updated)
 	}
 	if ns = w.step(); len(ns) != 0 {
 		t.Fatal("админу повторно не отправлять по той же паре тикет/сессия", ns)
@@ -150,7 +152,7 @@ func TestWakeStuckRearmsScenarioOwnWorkingTicket(t *testing.T) {
 	}
 	w.view.Now = time.Date(2026, 12, 14, 10, 4, 0, 0, time.Local)
 	rearm := w.step()
-	if len(rearm) != 1 || !has(rearm, KindWake, "master") {
+	if len(rearm) != 1 || !has(rearm, KindWakeRearm, "master") {
 		t.Fatal("через час свободному мастеру снова уходит работа", rearm)
 	}
 	w.confirm(rearm)
@@ -169,14 +171,17 @@ func TestWakeFailedRearmDeliveryDoesNotMoveDeadline(t *testing.T) {
 	initial := w.state.Wakes["master"].At
 	w.view.Now = initial.Add(wakeRearmAfter)
 	rearm := w.step()
-	if len(rearm) != 1 || !has(rearm, KindWake, "master") {
+	if len(rearm) != 1 || !has(rearm, KindWakeRearm, "master") {
 		t.Fatal("пора перевзводить", rearm)
 	}
 	w.confirmUnsent(rearm)
 	if got := w.state.Wakes["master"].At; !got.Equal(initial) {
 		t.Fatalf("неудачная доставка сдвинула срок: %s, исходный %s", got, initial)
 	}
-	if again := w.step(); len(again) != 1 || !has(again, KindWake, "master") {
+	if !w.state.Wakes["master"].RearmAt.IsZero() {
+		t.Fatalf("неудачная доставка записала RearmAt: %s", w.state.Wakes["master"].RearmAt)
+	}
+	if again := w.step(); len(again) != 1 || !has(again, KindWakeRearm, "master") {
 		t.Fatal("после отказа доставки перевзвод надо повторить", again)
 	}
 }
@@ -187,12 +192,15 @@ func TestWakeRearmsEachHourButStuckIsDeliveredOnce(t *testing.T) {
 	w.turn = true
 	w.confirm(w.step())
 	for i := 0; i < 2; i++ {
-		w.view.Now = w.state.Wakes["master"].At.Add(wakeRearmAfter)
+		w.view.Now = maxTime(w.state.Wakes["master"].At, w.state.Wakes["master"].RearmAt).Add(wakeRearmAfter)
 		rearm := w.step()
-		if len(rearm) != 1 || !has(rearm, KindWake, "master") {
+		if len(rearm) != 1 || !has(rearm, KindWakeRearm, "master") {
 			t.Fatalf("перевзвод %d: %+v", i+1, rearm)
 		}
 		w.confirm(rearm)
+		if ns := w.step(); len(ns) != 0 {
+			t.Fatalf("после перевзвода %d час не прошёл", i+1)
+		}
 		if ns := w.step(); len(ns) != 0 {
 			t.Fatalf("повторное «встал» %d: %+v", i+1, ns)
 		}
@@ -210,8 +218,11 @@ func TestWakeLogStuckCanDeliverAfterModeTurnsOn(t *testing.T) {
 		t.Fatal("в log записывается «встал»", logStuck)
 	}
 	w.confirmUnsent(logStuck)
-	if got := w.state.Wakes["master"].StuckOutcome; got != "logged" {
-		t.Fatalf("исход log не сохранён: %q", got)
+	if !w.state.Wakes["master"].Stuck || w.state.Wakes["master"].Mode != ModeLog {
+		t.Fatalf("логовый исход записан в формате main: %+v", w.state.Wakes["master"])
+	}
+	if ns := w.step(); len(ns) != 0 {
+		t.Fatal("записанный в log «встал» не повторяется", ns)
 	}
 	w.view.Serious = func(string) bool { return true }
 	modeWake := w.step()
@@ -224,21 +235,16 @@ func TestWakeLogStuckCanDeliverAfterModeTurnsOn(t *testing.T) {
 		t.Fatal("после реальной доставки «встал» можно отправить админу", admin)
 	}
 	w.confirm(admin)
-	w.view.Serious = func(string) bool { return false }
-	w.view.Now = w.state.Wakes["master"].At.Add(wakeRearmAfter)
-	logRearm := w.step()
-	if len(logRearm) != 1 || !has(logRearm, KindWake, "master") {
-		t.Fatal("в log тот же тикет перевзводится по сроку", logRearm)
-	}
-	w.confirmUnsent(logRearm)
-	w.view.Serious = func(string) bool { return true }
-	onRearm := w.step()
-	if len(onRearm) != 1 || !has(onRearm, KindWake, "master") {
-		t.Fatal("возврат log → on доставляет письмо мастеру", onRearm)
-	}
-	w.confirm(onRearm)
-	if ns := w.step(); len(ns) != 0 {
-		t.Fatal("переход log → on не доставляет второй раз", ns)
+	for i := 0; i < 3; i++ {
+		w.view.Now = maxTime(w.state.Wakes["master"].At, w.state.Wakes["master"].RearmAt).Add(wakeRearmAfter)
+		rearm := w.step()
+		if len(rearm) != 1 || !has(rearm, KindWakeRearm, "master") {
+			t.Fatalf("после log → on перевзвод %d: %+v", i+1, rearm)
+		}
+		w.confirm(rearm)
+		if ns := w.step(); len(ns) != 0 {
+			t.Fatalf("после перевзвода %d админу не повторять сигнал", i+1)
+		}
 	}
 }
 
@@ -253,14 +259,9 @@ func TestWakeNoRecipientWaitsWithoutRepeatingUnreachable(t *testing.T) {
 	if ns := w.step(); len(ns) != 0 {
 		t.Fatal("не повторять запись при каждом проходе", ns)
 	}
-	w.view.Now = w.state.Wakes["master"].At.Add(wakeRearmAfter)
-	rearm := w.step()
-	if len(rearm) != 1 || !has(rearm, KindWake, "master") {
-		t.Fatal("долгое отсутствие адресата не отменяет часовой перевзвод мастера", rearm)
-	}
-	w.confirm(rearm)
-	if ns := w.step(); len(ns) != 0 { // после письма всё ещё некому передать «встал»
-		t.Fatal("NoOne не повторяется после перевзвода без адресата", ns)
+	w.view.Now = w.state.Wakes["master"].At.Add(3 * wakeRearmAfter)
+	if ns := w.step(); len(ns) != 0 {
+		t.Fatal("ожидающий сигнал не заменяется перевзводом мастера", ns)
 	}
 	w.view.Alive = func(string) bool { return true }
 	if ns := w.step(); len(ns) != 1 || !has(ns, KindWakeStuck, "admin") {
@@ -281,7 +282,7 @@ func TestWakeOldStuckStateRearmsAfterDeadline(t *testing.T) {
 	w := newWakeWorld()
 	w.state = s
 	w.view.Now = time.Date(2026, 12, 14, 10, 4, 0, 0, time.UTC)
-	if ns := w.step(); len(ns) != 1 || !has(ns, KindWake, "master") {
+	if ns := w.step(); len(ns) != 1 || !has(ns, KindWakeRearm, "master") {
 		t.Fatal("старый stuck:true после срока перевзводится", ns)
 	}
 }
@@ -305,6 +306,9 @@ func TestWakeNewFirstLettersAgain(t *testing.T) {
 	w.confirm(ns)
 	if w.state.Wakes["master"].Stuck {
 		t.Fatal("смена первого тикета снимает отметку старого сигнала", w.state.Wakes)
+	}
+	if !w.state.Wakes["master"].RearmAt.IsZero() {
+		t.Fatal("смена первого тикета снимает срок перевзвода", w.state.Wakes)
 	}
 }
 func TestWakeNewSessionLettersAgain(t *testing.T) {
@@ -513,7 +517,7 @@ func TestWakeStatePersists(t *testing.T) {
 	}
 	w.view.Now = w.view.Now.Add(wakeRearmAfter)
 	ns := w.step()
-	if !has(ns, KindWake, "master") {
+	if !has(ns, KindWakeRearm, "master") {
 		t.Fatal("после загрузки stuck запись перевзводится", ns)
 	}
 	w.confirm(ns)
@@ -552,7 +556,7 @@ func TestWakeAsksProjectOfMasterCwd(t *testing.T) {
 }
 
 func TestWakeBusyKinds(t *testing.T) {
-	for _, kind := range []string{KindCrit, KindCritCopy, KindHigh, KindHighAdmin, KindWake, KindWakeStuck} {
+	for _, kind := range []string{KindCrit, KindCritCopy, KindHigh, KindHighAdmin, KindWake, KindWakeRearm, KindWakeStuck} {
 		if !wakeBusy([]Notice{{To: "m", Kind: kind}})["m"] {
 			t.Errorf("%s не будит", kind)
 		}
