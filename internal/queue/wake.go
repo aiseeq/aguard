@@ -164,19 +164,14 @@ func (s *State) wakeDecide(master, session string, first, project Ticket, v View
 	}
 	serious := v.Serious != nil && v.Serious(first.Project)
 	w, exists := s.Wakes[master]
-	if !exists || w.Ticket != first.Key || w.Session != session || serious && w.Mode == ModeLog && !w.Stuck {
+	if !exists || w.Ticket != first.Key || w.Session != session || serious && w.Mode == ModeLog {
 		return Notice{To: master, Kind: KindWake, Key: first.Key, Session: session, Serious: serious, Line: wakeLine}, true
 	}
 	if w.Stuck {
-		if !serious {
-			return Notice{}, false
+		if serious && w.Mode == ModeOn && w.StuckDelivered && v.Now.Sub(maxTime(w.At, w.RearmAt)) >= wakeRearmAfter {
+			return Notice{To: master, Kind: KindWakeRearm, Key: first.Key, Session: session, Serious: serious, Line: wakeLine}, true
 		}
-		if w.Mode == ModeOn {
-			if v.Now.Sub(maxTime(w.At, w.RearmAt)) >= wakeRearmAfter {
-				return Notice{To: master, Kind: KindWakeRearm, Key: first.Key, Session: session, Serious: serious, Line: wakeLine}, true
-			}
-			return Notice{}, false
-		}
+		return Notice{}, false
 	}
 	if v.TurnAfter == nil || !v.TurnAfter(master, w.At) {
 		return Notice{}, false

@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
@@ -162,6 +163,27 @@ func TestWakeStuckRearmsScenarioOwnWorkingTicket(t *testing.T) {
 	}
 }
 
+func TestWakeRearmDeadlineStartsAtWakeNotAdminSignal(t *testing.T) {
+	w := newWakeWorld()
+	w.confirm(w.step())
+	started := w.state.Wakes["master"].At
+	w.turn = true
+	w.view.Now = started.Add(20 * time.Minute)
+	stuck := w.step()
+	if len(stuck) != 1 || !has(stuck, KindWakeStuck, "admin") {
+		t.Fatal("после хода сигнал админу", stuck)
+	}
+	w.confirm(stuck)
+	w.view.Now = started.Add(wakeRearmAfter - time.Nanosecond)
+	if ns := w.step(); len(ns) != 0 {
+		t.Fatal("час отсчитывается от письма мастеру, не от сигнала админу", ns)
+	}
+	w.view.Now = started.Add(wakeRearmAfter)
+	if ns := w.step(); len(ns) != 1 || !has(ns, KindWakeRearm, "master") {
+		t.Fatal("перевзвод ровно через час от письма мастеру", ns)
+	}
+}
+
 func TestWakeFailedRearmDeliveryDoesNotMoveDeadline(t *testing.T) {
 	w := newWakeWorld()
 	w.confirm(w.step())
@@ -198,9 +220,16 @@ func TestWakeRearmsEachHourButStuckIsDeliveredOnce(t *testing.T) {
 			t.Fatalf("перевзвод %d: %+v", i+1, rearm)
 		}
 		w.confirm(rearm)
+		w.view.Now = w.state.Wakes["master"].RearmAt.Add(wakeRearmAfter - time.Nanosecond)
 		if ns := w.step(); len(ns) != 0 {
-			t.Fatalf("после перевзвода %d час не прошёл", i+1)
+			t.Fatalf("после перевзвода %d полный час ещё не прошёл", i+1)
 		}
+		w.view.Now = w.state.Wakes["master"].RearmAt.Add(wakeRearmAfter)
+		ns := w.step()
+		if len(ns) != 1 || !has(ns, KindWakeRearm, "master") {
+			t.Fatalf("перевзвод %d по сроку от RearmAt: %+v", i+1, ns)
+		}
+		w.confirm(ns)
 		if ns := w.step(); len(ns) != 0 {
 			t.Fatalf("повторное «встал» %d: %+v", i+1, ns)
 		}
@@ -225,9 +254,14 @@ func TestWakeLogStuckCanDeliverAfterModeTurnsOn(t *testing.T) {
 		t.Fatal("записанный в log «встал» не повторяется", ns)
 	}
 	w.view.Serious = func(string) bool { return true }
+	modeWake := w.step()
+	if len(modeWake) != 1 || !has(modeWake, KindWake, "master") {
+		t.Fatal("переход log → on перевзводит письмо", modeWake)
+	}
+	w.confirm(modeWake)
 	admin := w.step()
 	if len(admin) != 1 || !has(admin, KindWakeStuck, "admin") {
-		t.Fatal("при возврате log → on ожидающий «встал» уходит админу", admin)
+		t.Fatal("после реальной доставки «встал» можно отправить админу", admin)
 	}
 	w.confirm(admin)
 	for i := 0; i < 3; i++ {
@@ -243,66 +277,65 @@ func TestWakeLogStuckCanDeliverAfterModeTurnsOn(t *testing.T) {
 	}
 }
 
-func TestWakeOnThenLogStuckCanDeliverAdminAfterModeTurnsOn(t *testing.T) {
+func TestWakeOnLogStuckDoesNotRearmWithoutDeliveredAdminSignal(t *testing.T) {
 	w := newWakeWorld()
-	w.confirm(w.step()) // письмо мастеру доставлено в on
+	w.confirm(w.step()) // начальное письмо мастеру реально доставлено в on
 	w.turn = true
 	w.view.Serious = func(string) bool { return false }
-	loggedStuck := w.step()
-	if len(loggedStuck) != 1 || !has(loggedStuck, KindWakeStuck, "admin") || loggedStuck[0].Serious {
-		t.Fatal("в log «встал» только журналируется", loggedStuck)
+	loggedAdmin := w.step()
+	if len(loggedAdmin) != 1 || !has(loggedAdmin, KindWakeStuck, "admin") || loggedAdmin[0].Serious {
+		t.Fatal("в log сигнал админу только записывается", loggedAdmin)
 	}
-	w.confirmUnsent(loggedStuck)
-	if got := w.state.Wakes["master"]; !got.Stuck || got.Mode != ModeLog {
-		t.Fatalf("режим записи «встал» должен стать log: %+v", got)
+	w.confirmUnsent(loggedAdmin)
+	got := w.state.Wakes["master"]
+	if !got.Stuck || got.StuckDelivered || got.Mode != ModeOn {
+		t.Fatalf("ConfirmUnsent сохраняет семантику main и не отмечает доставку; wake-stuck-log-consumed отдельно: %+v", got)
 	}
-
 	w.view.Serious = func(string) bool { return true }
-	admin := w.step()
-	if len(admin) != 1 || !has(admin, KindWakeStuck, "admin") || !admin[0].Serious {
-		t.Fatal("после log → on сигнал админу идёт обычным путём", admin)
-	}
-	w.confirm(admin)
-	if got := w.state.Wakes["master"]; got.Mode != ModeOn || !got.Stuck {
-		t.Fatalf("доставленный сигнал отмечен как on: %+v", got)
-	}
+	w.view.Now = got.At.Add(3 * wakeRearmAfter)
 	if ns := w.step(); len(ns) != 0 {
-		t.Fatal("сигнал админу по тикету/сессии только один", ns)
+		t.Fatalf("main считает Stuck потреблённым, отдельный тикет wake-stuck-log-consumed; перевзвода быть не должно: %+v", ns)
+	}
+	// Поведение сигнала админу намеренно остаётся как в main; разбор этого пути — wake-stuck-log-consumed.
+	if ns := w.step(); len(ns) != 0 {
+		t.Fatalf("не создавать повторный сигнал админу для уже Stuck: %+v", ns)
 	}
 }
 
-func TestWakeUnsentStuckRecordsLogModeEvenWhenNoticeWasSerious(t *testing.T) {
-	w := newWakeWorld()
-	w.confirm(w.step())
-	w.turn = true
-	ns := w.step()
-	if len(ns) != 1 || !has(ns, KindWakeStuck, "admin") {
-		t.Fatal("сначала вычисляется сигнал админу", ns)
-	}
-	// queue.mode=log подавляет доставку, даже если проект сам по себе serious.
-	ns[0].Serious = true
-	w.confirmUnsent(ns)
-	if got := w.state.Wakes["master"]; !got.Stuck || got.Mode != ModeLog {
-		t.Fatalf("не доставленный сигнал должен фиксировать фактический режим log: %+v", got)
-	}
-}
-
-func TestWakeOverdueRearmIsSilentInLogMode(t *testing.T) {
+func TestWakeGlobalLogOverdueRearmHasNoNotice(t *testing.T) {
 	w := newWakeWorld()
 	w.confirm(w.step())
 	w.turn = true
 	w.confirm(w.step())
-	w.view.Now = maxTime(w.state.Wakes["master"].At, w.state.Wakes["master"].RearmAt).Add(wakeRearmAfter)
-	w.view.Serious = func(string) bool { return false }
+	w.view.Now = w.state.Wakes["master"].At.Add(2 * wakeRearmAfter)
+	w.view.Serious = func(string) bool { return false } // queue.mode=log: перевзвод не создаёт ни письма, ни записи
 	for i := 0; i < 3; i++ {
 		if ns := w.step(); len(ns) != 0 {
-			t.Fatalf("перевзвод в log не создаёт письмо или запись, проход %d: %+v", i+1, ns)
+			t.Fatalf("глобальный log, проход %d должен быть тихим: %+v", i+1, ns)
 		}
 	}
-	w.view.Serious = func(string) bool { return true }
+}
+
+func TestWakeRearmConfirmationPreservesNoOne(t *testing.T) {
+	w := newWakeWorld()
+	w.state.Wakes = map[string]Wake{"master": {Ticket: w.first.Key, At: w.view.Now.Add(-2 * time.Hour), Mode: ModeOn, Session: w.session, Stuck: true, StuckDelivered: true, NoOne: true}}
 	ns := w.step()
-	if len(ns) != 1 || ns[0].Kind != KindWakeRearm || !ns[0].Serious {
-		t.Fatal("в on просроченный перевзвод доставляется и помечен serious", ns)
+	if len(ns) != 1 || !has(ns, KindWakeRearm, "master") || !ns[0].Serious {
+		t.Fatal("боевой перевзвод", ns)
+	}
+	w.confirm(ns)
+	got := w.state.Wakes["master"]
+	if !got.NoOne || !got.StuckDelivered || got.RearmAt.IsZero() {
+		t.Fatalf("перевзвод не теряет ожидание NoOne: %+v", got)
+	}
+}
+
+func TestWakeRearmConfirmationRequiresDeliveredStuck(t *testing.T) {
+	w := newWakeWorld()
+	w.state.Wakes = map[string]Wake{"master": {Ticket: w.first.Key, At: w.view.Now.Add(-2 * time.Hour), Mode: ModeOn, Session: w.session, Stuck: true}}
+	w.state.Confirm(Notice{To: "master", Kind: KindWakeRearm, Key: w.first.Key, Session: w.session, Serious: true}, w.view)
+	if got := w.state.Wakes["master"].RearmAt; !got.IsZero() {
+		t.Fatalf("подтверждение перевзвода требует доставленный сигнал админу: %s", got)
 	}
 }
 
@@ -327,7 +360,7 @@ func TestWakeNoRecipientWaitsWithoutRepeatingUnreachable(t *testing.T) {
 	}
 }
 
-func TestWakeOldStuckStateRearmsAfterDeadline(t *testing.T) {
+func TestWakeOldStuckStateMigratesAndRearmsAfterDeadline(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	data := `{"wakes":{"master":{"ticket":"p/first","at":"2026-12-14T09:04:00Z","mode":"on","session":"session-1","stuck":true}}}`
 	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
@@ -337,11 +370,60 @@ func TestWakeOldStuckStateRearmsAfterDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if s.WakeFormat != wakeFormatCurrent || !s.Wakes["master"].StuckDelivered {
+		t.Fatalf("legacy stuck/on запись мигрирует в формат %d: %+v", wakeFormatCurrent, s)
+	}
+	var persisted struct {
+		WakeFormat int `json:"wake_format"`
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(b, &persisted) != nil || persisted.WakeFormat != wakeFormatCurrent {
+		t.Fatalf("результат миграции сохранён с форматом %d: %s, err=%v", wakeFormatCurrent, b, err)
+	}
 	w := newWakeWorld()
 	w.state = s
 	w.view.Now = time.Date(2026, 12, 14, 10, 4, 0, 0, time.UTC)
 	if ns := w.step(); len(ns) != 1 || !has(ns, KindWakeRearm, "master") {
-		t.Fatal("старый stuck:true после срока перевзводится", ns)
+		t.Fatal("мигрированная старая запись перевзводится после срока", ns)
+	}
+	if got := w.state.Wakes["master"]; !got.Stuck || !got.StuckDelivered {
+		t.Fatalf("миграция помечает доставленный legacy stuck: %+v", got)
+	}
+}
+
+func TestWakeCurrentFormatDoesNotInferStuckDelivery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	data := `{"wake_format":1,"wakes":{"master":{"ticket":"p/first","at":"2026-12-14T09:04:00Z","mode":"on","session":"session-1","stuck":true}}}`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.WakeFormat != wakeFormatCurrent || s.Wakes["master"].StuckDelivered {
+		t.Fatalf("формат 1 не выводит факт доставки из stuck/on: %+v", s)
+	}
+	w := newWakeWorld()
+	w.state = s
+	w.view.Now = time.Date(2026, 12, 14, 10, 4, 0, 0, time.UTC)
+	if ns := w.step(); len(ns) != 0 {
+		t.Fatal("новая запись без StuckDelivered не перевзводится", ns)
+	}
+}
+
+func TestWakeFormatSurvivesSaveAndLoad(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	s := State{WakeFormat: wakeFormatCurrent, Wakes: map[string]Wake{"master": {Ticket: "p/first", Mode: ModeOn, Stuck: true}}}
+	if err := s.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.WakeFormat != wakeFormatCurrent || loaded.Wakes["master"].StuckDelivered {
+		t.Fatalf("сохранение/загрузка сохраняют формат и значение доставки: %+v", loaded)
 	}
 }
 func TestWakeNoTurnNoEscalation(t *testing.T) {
@@ -362,8 +444,8 @@ func TestWakeNewFirstLettersAgain(t *testing.T) {
 		t.Fatal(ns)
 	}
 	w.confirm(ns)
-	if w.state.Wakes["master"].Stuck {
-		t.Fatal("смена первого тикета снимает отметку старого сигнала", w.state.Wakes)
+	if w.state.Wakes["master"].Stuck || w.state.Wakes["master"].StuckDelivered {
+		t.Fatal("смена первого тикета снимает отметки старого сигнала", w.state.Wakes)
 	}
 	if !w.state.Wakes["master"].RearmAt.IsZero() {
 		t.Fatal("смена первого тикета снимает срок перевзвода", w.state.Wakes)
@@ -380,8 +462,18 @@ func TestWakeNewSessionLettersAgain(t *testing.T) {
 		t.Fatal(ns)
 	}
 	w.confirm(ns)
-	if w.state.Wakes["master"].Stuck {
-		t.Fatal("смена сессии снимает отметку старого сигнала", w.state.Wakes)
+	if w.state.Wakes["master"].Stuck || w.state.Wakes["master"].StuckDelivered {
+		t.Fatal("смена сессии снимает отметки старого сигнала", w.state.Wakes)
+	}
+}
+
+func TestWakeStaleSessionStuckConfirmationIsIgnored(t *testing.T) {
+	w := newWakeWorld()
+	w.state.Wakes = map[string]Wake{"master": {Ticket: w.first.Key, At: w.view.Now, Mode: ModeOn, Session: "session-2"}}
+	w.state.Confirm(Notice{Kind: KindWakeStuck, Master: "master", Key: w.first.Key, Session: "session-1", Serious: true}, w.view)
+	got := w.state.Wakes["master"]
+	if got.Stuck || got.StuckDelivered {
+		t.Fatalf("устаревший сигнал другой сессии не меняет запись: %+v", got)
 	}
 }
 
