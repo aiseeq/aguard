@@ -220,7 +220,11 @@ func TestWakeRearmsEachHourButStuckIsDeliveredOnce(t *testing.T) {
 		if len(rearm) != 1 || !has(rearm, KindWakeRearm, "master") {
 			t.Fatalf("перевзвод %d: %+v", i+1, rearm)
 		}
+		wantRearmAt := w.view.Now
 		w.confirm(rearm)
+		if got := w.state.Wakes["master"].RearmAt; !got.Equal(wantRearmAt) {
+			t.Fatalf("перевзвод %d сохраняет абсолютное время подтверждения: %s, ожидалось %s", i+1, got, wantRearmAt)
+		}
 		w.view.Now = w.state.Wakes["master"].RearmAt.Add(time.Hour - 5*time.Minute)
 		if ns := w.step(); len(ns) != 0 {
 			t.Fatalf("после перевзвода %d прошло лишь 55 минут", i+1)
@@ -402,6 +406,25 @@ func TestWakeOldStuckStateMigratesAndRearmsAfterDeadline(t *testing.T) {
 	}
 }
 
+func TestWakeOldLogStuckMigrationDoesNotInferDelivery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	data := `{"wakes":{"master":{"ticket":"p/first","at":"2026-12-14T09:04:00Z","mode":"log","session":"session-1","stuck":true}}}`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := s.Wakes["master"]
+	if s.WakeFormat != wakeFormatCurrent || !s.WakeMigrated() || !got.Stuck || got.Mode != ModeLog {
+		t.Fatalf("legacy stuck/log запись мигрирует без изменения режима: %+v", s)
+	}
+	if got.StuckDelivered {
+		t.Fatalf("режим log не подтверждает доставку сигнала: %+v", got)
+	}
+}
+
 func TestWakeCurrentFormatDoesNotInferStuckDelivery(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	data := `{"wake_format":1,"wakes":{"master":{"ticket":"p/first","at":"2026-12-14T09:04:00Z","mode":"on","session":"session-1","stuck":true}}}`
@@ -495,6 +518,15 @@ func TestWakeStaleSessionRearmConfirmationIsIgnored(t *testing.T) {
 	got := w.state.Wakes["master"]
 	if !got.RearmAt.IsZero() {
 		t.Fatalf("устаревшая сессия не подтверждает перевзвод: %+v", got)
+	}
+}
+
+func TestWakeRearmConfirmationRequiresMatchingTicket(t *testing.T) {
+	w := newWakeWorld()
+	w.state.Wakes = map[string]Wake{"master": {Ticket: w.first.Key, At: w.view.Now.Add(-2 * time.Hour), Mode: ModeOn, Session: w.session, Stuck: true, StuckDelivered: true}}
+	w.state.Confirm(Notice{To: "master", Kind: KindWakeRearm, Key: "p/other", Session: w.session, Serious: true}, w.view)
+	if got := w.state.Wakes["master"].RearmAt; !got.IsZero() {
+		t.Fatalf("чужой тикет не подтверждает перевзвод: %+v", w.state.Wakes["master"])
 	}
 }
 

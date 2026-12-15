@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -343,6 +344,32 @@ func TestQueueDryRunLegacyWakeMigrationLeavesStateUntouched(t *testing.T) {
 	after, err := os.ReadFile(b.statePath())
 	if err != nil || string(after) != legacy {
 		t.Fatalf("dry-run changed legacy state: %q, err=%v", after, err)
+	}
+}
+
+func TestQueuePassPersistsWakeMigrationWithoutOtherChanges(t *testing.T) {
+	b := newQueueBench(t, "[]", "[]")
+	const legacy = `{"seeded":true,"wakes":{"master":{"ticket":"p/old","at":"2026-12-14T09:04:00Z","mode":"on","session":"old","stuck":true}}}`
+	if err := os.WriteFile(b.statePath(), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.a.queueRound(context.Background(), b.c, restart.NewJudge(b.dir), false); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(b.statePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		WakeFormat int                   `json:"wake_format"`
+		Wakes      map[string]queue.Wake `json:"wakes"`
+	}
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	wake := got.Wakes["master"]
+	if got.WakeFormat != 1 || wake.Ticket != "p/old" || !wake.StuckDelivered {
+		t.Fatalf("проход сохранил мигрированную запись без прочих изменений: %s", data)
 	}
 }
 
