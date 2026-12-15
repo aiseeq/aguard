@@ -372,7 +372,8 @@ type delivery struct {
 }
 
 type State struct {
-	WakeFormat   int                       `json:"wake_format,omitempty"`
+	WakeFormat   int `json:"wake_format,omitempty"`
+	wakeMigrated bool
 	Seeded       bool                      `json:"seeded"`
 	Tickets      map[string]*ticketState   `json:"tickets,omitempty"`
 	Delivered    map[string]delivery       `json:"delivered,omitempty"`
@@ -383,6 +384,9 @@ type State struct {
 	// снятые при первом появлении строки переноса; живут transferKeep.
 	Transferred map[string]TransferMarks `json:"transferred,omitempty"`
 }
+
+// WakeMigrated reports whether LoadState migrated wake fields and the caller should persist them.
+func (s State) WakeMigrated() bool { return s.wakeMigrated }
 
 func (s *State) init() {
 	if s.Tickets == nil {
@@ -1534,7 +1538,11 @@ func (s *State) Save(path string) error {
 	if e != nil {
 		return e
 	}
-	return record.WriteFileAtomic(path, append(b, '\n'), 0o600)
+	if e = record.WriteFileAtomic(path, append(b, '\n'), 0o600); e != nil {
+		return e
+	}
+	s.wakeMigrated = false
+	return nil
 }
 func LoadState(path string) (State, error) {
 	b, e := os.ReadFile(path)
@@ -1557,9 +1565,7 @@ func LoadState(path string) (State, error) {
 			}
 		}
 		s.WakeFormat = wakeFormatCurrent
-		if e = s.Save(path); e != nil {
-			return s, e
-		}
+		s.wakeMigrated = true
 	}
 	return s, nil
 }

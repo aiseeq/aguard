@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -214,17 +215,17 @@ func TestWakeRearmsEachHourButStuckIsDeliveredOnce(t *testing.T) {
 	w.turn = true
 	w.confirm(w.step())
 	for i := 0; i < 2; i++ {
-		w.view.Now = maxTime(w.state.Wakes["master"].At, w.state.Wakes["master"].RearmAt).Add(wakeRearmAfter)
+		w.view.Now = maxTime(w.state.Wakes["master"].At, w.state.Wakes["master"].RearmAt).Add(time.Hour)
 		rearm := w.step()
 		if len(rearm) != 1 || !has(rearm, KindWakeRearm, "master") {
 			t.Fatalf("перевзвод %d: %+v", i+1, rearm)
 		}
 		w.confirm(rearm)
-		w.view.Now = w.state.Wakes["master"].RearmAt.Add(wakeRearmAfter - time.Nanosecond)
+		w.view.Now = w.state.Wakes["master"].RearmAt.Add(time.Hour - 5*time.Minute)
 		if ns := w.step(); len(ns) != 0 {
-			t.Fatalf("после перевзвода %d полный час ещё не прошёл", i+1)
+			t.Fatalf("после перевзвода %d прошло лишь 55 минут", i+1)
 		}
-		w.view.Now = w.state.Wakes["master"].RearmAt.Add(wakeRearmAfter)
+		w.view.Now = w.state.Wakes["master"].RearmAt.Add(time.Hour)
 		ns := w.step()
 		if len(ns) != 1 || !has(ns, KindWakeRearm, "master") {
 			t.Fatalf("перевзвод %d по сроку от RearmAt: %+v", i+1, ns)
@@ -373,6 +374,16 @@ func TestWakeOldStuckStateMigratesAndRearmsAfterDeadline(t *testing.T) {
 	if s.WakeFormat != wakeFormatCurrent || !s.Wakes["master"].StuckDelivered {
 		t.Fatalf("legacy stuck/on запись мигрирует в формат %d: %+v", wakeFormatCurrent, s)
 	}
+	afterLoad, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal([]byte(data), afterLoad) {
+		t.Fatalf("LoadState не должен менять файл: %q, err=%v", afterLoad, err)
+	}
+	if !s.WakeMigrated() {
+		t.Fatal("загрузчик сообщает обычному сохранению о миграции")
+	}
+	if err := s.Save(path); err != nil {
+		t.Fatal(err)
+	}
 	var persisted struct {
 		WakeFormat int `json:"wake_format"`
 	}
@@ -474,6 +485,16 @@ func TestWakeStaleSessionStuckConfirmationIsIgnored(t *testing.T) {
 	got := w.state.Wakes["master"]
 	if got.Stuck || got.StuckDelivered {
 		t.Fatalf("устаревший сигнал другой сессии не меняет запись: %+v", got)
+	}
+}
+
+func TestWakeStaleSessionRearmConfirmationIsIgnored(t *testing.T) {
+	w := newWakeWorld()
+	w.state.Wakes = map[string]Wake{"master": {Ticket: w.first.Key, At: w.view.Now.Add(-2 * time.Hour), Mode: ModeOn, Session: "session-2", Stuck: true, StuckDelivered: true}}
+	w.state.Confirm(Notice{To: "master", Kind: KindWakeRearm, Key: w.first.Key, Session: "session-1", Serious: true}, w.view)
+	got := w.state.Wakes["master"]
+	if !got.RearmAt.IsZero() {
+		t.Fatalf("устаревшая сессия не подтверждает перевзвод: %+v", got)
 	}
 }
 

@@ -321,7 +321,11 @@ func (a *app) queueNotices(ctx context.Context, c *config.Config, judge *restart
 		return fmt.Errorf("кодирование состояния очереди: %w", err)
 	}
 	if !slices.Equal(oldBytes, newBytes) {
-		if err := before.Save(statePath); err != nil {
+		save := a.queueStateSave
+		if save == nil {
+			save = func(s *queue.State, path string) error { return s.Save(path) }
+		}
+		if err := save(&before, statePath); err != nil {
 			a.queueUnsaved = &before
 			return err
 		}
@@ -404,6 +408,10 @@ func loadQueueState(path string) (queue.State, []byte, error) {
 	state, err := queue.LoadState(path)
 	if err != nil {
 		return queue.State{}, nil, err
+	}
+	if state.WakeMigrated() {
+		// Force the normal end-of-pass save; LoadState itself never writes (dry runs stay read-only).
+		return state, nil, nil
 	}
 	b, err := json.Marshal(state)
 	if err != nil {
