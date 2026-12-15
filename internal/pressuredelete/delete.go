@@ -132,13 +132,16 @@ func (p *Pacer) Tick(ctx context.Context) error {
 	return ctx.Err()
 }
 
-var errPressureRead = errors.New("pressure source unavailable")
+var ErrPressureRead = errors.New("pressure source unavailable")
+
+var errPressureRead = ErrPressureRead
 
 func waitPressure(ctx context.Context, c Config) (time.Duration, bool, int64, error) {
 	start := c.Now()
 	deadline := start.Add(c.WaitMax)
 	var waited time.Duration
 	readErrors := int64(0)
+	unavailable := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return waited, false, readErrors, err
@@ -147,12 +150,16 @@ func waitPressure(ctx context.Context, c Config) (time.Duration, bool, int64, er
 		psi, e2 := c.ReadPSI()
 		if e1 != nil || e2 != nil {
 			readErrors++
-		} else if dirty < c.DirtyBytes && psi < c.PSIFullAvg10 {
-			return waited, false, readErrors, nil
+			unavailable = true
+		} else {
+			unavailable = false
+			if dirty < c.DirtyBytes && psi < c.PSIFullAvg10 {
+				return waited, false, readErrors, nil
+			}
 		}
 		remaining := deadline.Sub(c.Now())
 		if c.WaitMax == 0 || remaining <= 0 {
-			if readErrors > 0 {
+			if unavailable {
 				return waited, true, readErrors, errPressureRead
 			}
 			return waited, true, readErrors, nil
@@ -203,12 +210,15 @@ func parseDirtyWriteback(text string) (int64, error) {
 	s := bufio.NewScanner(strings.NewReader(text))
 	for s.Scan() {
 		f := strings.Fields(s.Text())
-		if len(f) < 2 {
+		if len(f) == 0 {
 			continue
 		}
 		key := strings.TrimSuffix(f[0], ":")
 		if key != "Dirty" && key != "Writeback" {
 			continue
+		}
+		if len(f) != 3 || f[2] != "kB" {
+			return 0, fmt.Errorf("invalid %s unit", key)
 		}
 		n, e := strconv.ParseInt(f[1], 10, 64)
 		if e != nil || n < 0 {

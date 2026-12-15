@@ -961,7 +961,13 @@ func cleanOldWithPacer(ctx context.Context, root string, cutoff time.Time, uid i
 	if walkErr != nil {
 		c.fail(walkErr)
 	}
-	removeOldDirs(ctx, dirs, uid, &c)
+	if err := ctx.Err(); err != nil {
+		if walkErr == nil {
+			c.fail(err)
+		}
+	} else {
+		removeOldDirs(ctx, dirs, uid, &c)
+	}
 	after := pacer.Stats()
 	c.files = int(after.Files - before.Files)
 	c.batches = after.Batches - before.Batches
@@ -999,9 +1005,7 @@ func cleanOldEntry(ctx context.Context, root string, cutoff time.Time, uid int, 
 		}
 		return nil
 	}
-	mtime := time.Unix(current.Mtim.Sec, current.Mtim.Nsec)
-	atime := time.Unix(current.Atim.Sec, current.Atim.Nsec)
-	if int(current.Uid) != uid || mtime.After(cutoff) || atime.After(cutoff) || current.Mode&unix.S_IFMT == unix.S_IFDIR {
+	if !eligibleForCleanOld(&current, uid, cutoff) {
 		return nil
 	}
 	if err := unix.Unlinkat(dirfd, string(name), 0); err != nil {
@@ -1015,10 +1019,15 @@ func cleanOldEntry(ctx context.Context, root string, cutoff time.Time, uid int, 
 	pacer.AddBytes(blocks)
 	c.freed += blocks
 	if err := pacer.Tick(ctx); err != nil {
-		c.fail(err)
 		return err
 	}
 	return nil
+}
+
+func eligibleForCleanOld(current *unix.Stat_t, uid int, cutoff time.Time) bool {
+	mtime := time.Unix(current.Mtim.Sec, current.Mtim.Nsec)
+	atime := time.Unix(current.Atim.Sec, current.Atim.Nsec)
+	return int(current.Uid) == uid && !mtime.After(cutoff) && !atime.After(cutoff) && current.Mode&unix.S_IFMT != unix.S_IFDIR
 }
 
 func removeOldDirs(ctx context.Context, dirs []string, uid int, c *cleaned) {

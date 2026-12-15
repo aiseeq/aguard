@@ -49,6 +49,7 @@ func TestPacerRequiresBothPressureSignalsBelowThreshold(t *testing.T) {
 		psi   float64
 	}{
 		{name: "dirty", dirty: 65, psi: 0},
+		{name: "dirty equal threshold", dirty: 64, psi: 0},
 		{name: "psi", dirty: 0, psi: 1.1},
 		{name: "equal thresholds", dirty: 64, psi: 1},
 	} {
@@ -149,15 +150,14 @@ func TestPacerCountsRecoveredProcReadErrors(t *testing.T) {
 		if reads == 1 {
 			return 0, errors.New("transient meminfo failure")
 		}
-		dirty, psi = 0, 0
-		return dirty, nil
+		return dirty, nil // readable again, but pressure remains above threshold
 	}
 	p.Done(2)
 	if err := p.Tick(context.Background()); err != nil {
-		t.Fatal(err)
+		t.Fatalf("recovered source should end at the wait limit, got %v", err)
 	}
-	if got := p.Stats().PressureReadErrors; got != 1 {
-		t.Fatalf("PressureReadErrors=%d, want 1", got)
+	if s := p.Stats(); s.PressureReadErrors != 1 || s.WaitLimit != 1 {
+		t.Fatalf("stats=%+v", s)
 	}
 }
 
@@ -168,5 +168,8 @@ func TestParseDirtyWritebackRequiresBoth(t *testing.T) {
 	n, err := parseDirtyWriteback("Dirty: 2 kB\nWriteback: 3 kB\n")
 	if err != nil || n != 5*1024 {
 		t.Fatalf("n=%d err=%v", n, err)
+	}
+	if _, err := parseDirtyWriteback("Dirty: 5 MB\nWriteback: 3 kB\n"); err == nil {
+		t.Fatal("malformed Dirty unit accepted")
 	}
 }

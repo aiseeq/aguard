@@ -63,6 +63,52 @@ func TestRemoveOwnedTreeParentSwapToSymlinkStaysInOpenedPath(t *testing.T) {
 	}
 }
 
+func TestRemoveOwnedAtRejectsChildSwappedToSymlink(t *testing.T) {
+	root := t.TempDir()
+	child := filepath.Join(root, "child")
+	neighbor := t.TempDir()
+	if err := os.Mkdir(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(neighbor, "victim")
+	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		t.Fatal(err)
+	}
+	mount, err := mountIDAt(fd, "", unix.AT_EMPTY_PATH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	swapped := false
+	err = removeOwnedAtWithOpen(context.Background(), fd, "child", st.Dev, mount, os.Getuid(), nil,
+		func(dirfd int, name string, flags int, mode uint32) (int, error) {
+			if !swapped {
+				swapped = true
+				if err := os.Rename(child, filepath.Join(root, "opened-child")); err != nil {
+					return -1, err
+				}
+				if err := os.Symlink(neighbor, child); err != nil {
+					return -1, err
+				}
+			}
+			return unix.Openat(dirfd, name, flags, mode)
+		})
+	if err == nil {
+		t.Fatal("opened child after it was replaced by a symlink")
+	}
+	if b, err := os.ReadFile(victim); err != nil || string(b) != "keep" {
+		t.Fatalf("neighbor tree changed: %q, %v", b, err)
+	}
+}
+
 func TestOpenAbsoluteDirNoFollowRejectsSymlinkParent(t *testing.T) {
 	root := t.TempDir()
 	neighbor := t.TempDir()
@@ -114,8 +160,9 @@ func TestRemoveSessionPacesAfterTwoThousandUnlinks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = removeDirAtPaced(fd, "session", st.Dev, mount, func(context.Context) error { return nil }, context.Background(), func() error {
+	err = removeDirAtPaced(fd, "session", st.Dev, mount, func(context.Context) error { return nil }, context.Background(), func(bytes int64) error {
 		pacer.Done(1)
+		pacer.AddBytes(bytes)
 		return pacer.Tick(context.Background())
 	})
 	if err != nil {
@@ -2451,6 +2498,81 @@ func TestScratchpadOwnerTurnsLiveBeforeRemoval(t *testing.T) {
 	}
 	if !exists(t, scratch) {
 		t.Fatalf("scratchpad of a session that became live was removed: %+v", r.Items)
+	}
+}
+
+func TestSessionStopsAfterPressureWaitWhenItBecomesLive(t *testing.T) {
+	root := t.TempDir()
+	const session = "12345678-1234-4234-8234-123456789abc"
+	sessionDir := filepath.Join(root, "-project", session)
+	if err := os.MkdirAll(sessionDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2001 {
+		if err := os.WriteFile(filepath.Join(sessionDir, fmt.Sprintf("%04d", i)), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Unix(1, 0)
+	dirty, psi := int64(2), 2.0
+	liveCalls := 1 // initial pre-delete liveness snapshot; the next call follows the pressure pause.
+	item := &Candidate{ID: session}
+	pass := scanPass{ctx: context.Background(), hooks: Hooks{Live: func(context.Context) (map[string]bool, error) {
+		liveCalls++
+		return map[string]bool{session: liveCalls > 1}, nil
+	}}}
+	pass.pacer = pressuredelete.New(pressuredelete.Config{
+		BatchFiles: 2000, DirtyBytes: 1, PSIFullAvg10: 1, WaitMax: time.Second, PollInterval: time.Second,
+		Now:         func() time.Time { return now },
+		ReadMemInfo: func() (int64, error) { return dirty, nil },
+		ReadPSI:     func() (float64, error) { return psi, nil },
+		Sleep: func(_ context.Context, d time.Duration) error {
+			now = now.Add(d)
+			dirty, psi = 0, 0
+			return nil
+		},
+	})
+	err := removeSessionPaced(root, "-project", session, func(context.Context) error { return nil }, context.Background(), nil, pass.afterUnlinkFor(item, session))
+	if !errors.Is(err, ErrLiveSession) {
+		t.Fatalf("removeSessionPaced error %v", err)
+	}
+	entries, err := os.ReadDir(sessionDir)
+	if err != nil {
+		t.Fatalf("session directory removed: %v", err)
+	}
+	if len(entries) != 1 || item.Reason != "живая сессия" || pass.pacer.Stats().Files != 2000 {
+		t.Fatalf("remaining=%d reason=%q stats=%+v", len(entries), item.Reason, pass.pacer.Stats())
+	}
+}
+
+func TestPrunePressureAndCancellationErrorsReachReport(t *testing.T) {
+	for _, mode := range []string{"psi unavailable", "cancelled"} {
+		t.Run(mode, func(t *testing.T) {
+			c, now := world(t)
+			future := now.Add(10 * 24 * time.Hour)
+			c.Mode, c.Window = ModeAct, windowAround(future)
+			c.Remove.BatchFiles, c.Remove.DirtyBytes, c.Remove.PSIFullAvg10 = 1, 1, 1
+			c.Remove.WaitMax, c.Remove.PollInterval = time.Second, time.Second
+			c.Remove.Now = func() time.Time { return now }
+			c.Remove.ReadMemInfo = func() (int64, error) { return 2, nil }
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if mode == "psi unavailable" {
+				c.Remove.ReadPSI = func() (float64, error) { return 0, errors.New("no PSI") }
+				c.Remove.Sleep = func(_ context.Context, d time.Duration) error { now = now.Add(d); return nil }
+			} else {
+				c.Remove.ReadPSI = func() (float64, error) { return 2, nil }
+				c.Remove.Sleep = func(context.Context, time.Duration) error { cancel(); return context.Canceled }
+			}
+			h := dryRunHooks(c, emptyProcRoot(t), future)
+			r := Run(ctx, c, h)
+			if mode == "psi unavailable" && !errors.Is(r.Err, pressuredelete.ErrPressureRead) {
+				t.Fatalf("Report.Err=%v", r.Err)
+			}
+			if mode == "cancelled" && !errors.Is(r.Err, context.Canceled) {
+				t.Fatalf("Report.Err=%v", r.Err)
+			}
+		})
 	}
 }
 

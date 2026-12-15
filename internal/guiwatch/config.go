@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/policy"
-	"github.com/aiseeq/aguard/internal/pressuredelete"
 )
 
 const (
@@ -15,18 +14,17 @@ const (
 )
 
 type Config struct {
-	Mode          string                `toml:"mode"`
-	Interval      policy.Duration       `toml:"interval"`
-	RendererEvery policy.Duration       `toml:"renderer_every"`
-	Rediscover    policy.Duration       `toml:"rediscover"`
-	MinStall      policy.Duration       `toml:"min_stall"`
-	Gap           policy.Duration       `toml:"gap"`
-	Context       policy.Duration       `toml:"context"`
-	Ring          policy.Duration       `toml:"ring"`
-	Keep          policy.Duration       `toml:"keep"`
-	MaxPerHour    int                   `toml:"max_per_hour"`
-	MaxBytes      int64                 `toml:"max_bytes"`
-	Remove        pressuredelete.Config `toml:"-"`
+	Mode          string          `toml:"mode"`
+	Interval      policy.Duration `toml:"interval"`
+	RendererEvery policy.Duration `toml:"renderer_every"`
+	Rediscover    policy.Duration `toml:"rediscover"`
+	MinStall      policy.Duration `toml:"min_stall"`
+	Gap           policy.Duration `toml:"gap"`
+	Context       policy.Duration `toml:"context"`
+	Ring          policy.Duration `toml:"ring"`
+	Keep          policy.Duration `toml:"keep"`
+	MaxPerHour    int             `toml:"max_per_hour"`
+	MaxBytes      int64           `toml:"max_bytes"`
 }
 
 func Default() Config {

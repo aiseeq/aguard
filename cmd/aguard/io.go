@@ -97,7 +97,7 @@ func (a *app) ioCmd(ctx context.Context, args []string) error {
 		remove := fl.Bool("remove", false, "удалить снимки событий после записи случаев")
 		out := fl.String("out", cases, "файл сводок")
 		parse(fl, rest)
-		return a.ioImport(ctx, *dir, *out, *out == cases, *remove)
+		return a.ioImport(*dir, *out, *out == cases, *remove)
 	case "now":
 		fl := flag.NewFlagSet("io now", flag.ContinueOnError)
 		asJSON := fl.Bool("json", false, "ответ службы JSON как есть")

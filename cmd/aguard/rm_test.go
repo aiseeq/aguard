@@ -3,12 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/aiseeq/aguard/internal/prune"
 )
 
 func TestValidateRMPathRestrictions(t *testing.T) {
@@ -96,22 +99,37 @@ func TestValidateRMPathResolvesSymlinkBeforeDotDot(t *testing.T) {
 	}
 }
 
+func TestValidateRMPathRejectsKernelENOTDIRPaths(t *testing.T) {
+	home := t.TempDir()
+	regular := filepath.Join(home, "regular")
+	if err := os.WriteFile(regular, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	x := filepath.Join(home, "x")
+	if err := os.WriteFile(x, []byte("also keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{regular + string(filepath.Separator) + ".." + string(filepath.Separator) + "x", x + string(filepath.Separator)} {
+		if _, err := validateRMPath(path, home); err == nil {
+			t.Errorf("validateRMPath(%q) succeeded", path)
+		}
+	}
+	for _, path := range []string{regular, x} {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("path was removed or changed: %s: %v", path, err)
+		}
+	}
+}
+
 func TestRemoveOwnedTreeRejectsForeignUID(t *testing.T) {
 	root := t.TempDir()
 	file := filepath.Join(root, "foreign")
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if os.Getuid() != 0 {
-		t.Skip("creating a foreign-owned fixture requires root")
-	}
-	if err := os.Chown(file, os.Getuid()+1, -1); err != nil {
-		t.Fatalf("create foreign-owned fixture: %v", err)
-	}
-	var out bytes.Buffer
-	a := &app{home: t.TempDir(), uid: os.Getuid(), cfgPath: filepath.Join(t.TempDir(), "missing.toml"), out: &out}
-	if err := a.rmCmd(context.Background(), []string{root}); err == nil {
-		t.Fatal("foreign-owned tree removed")
+	err := prune.RemoveOwnedTree(context.Background(), file, os.Getuid()+1, nil)
+	if !errors.Is(err, prune.ErrCandidateProtected) {
+		t.Fatalf("foreign uid error = %v", err)
 	}
 	if _, err := os.Stat(file); err != nil {
 		t.Fatalf("foreign file changed: %v", err)

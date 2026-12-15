@@ -109,17 +109,13 @@ func (a *app) guiLoop(ctx context.Context) {
 			waitContext(ctx, 5*time.Second)
 			continue
 		}
-		guiCfg := cfg.GUI
-		guiCfg.Remove = cfg.Remove.Engine()
-		w := guiwatch.New(procRoot, dir, guiCfg, nil)
+		w := guiwatch.New(procRoot, dir, cfg.GUI, nil)
 		w.ReloadConfig = func() (guiwatch.Config, error) {
 			current, e := a.config()
 			if e != nil {
 				return guiwatch.Config{}, e
 			}
-			guiCfg := current.GUI
-			guiCfg.Remove = current.Remove.Engine()
-			return guiCfg, nil
+			return current.GUI, nil
 		}
 		w.OnTargets = func(line string, missing []string) {
 			fmt.Fprintln(os.Stderr, line)

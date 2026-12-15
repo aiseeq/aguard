@@ -291,7 +291,6 @@ func (c *Config) finish(home string, uid int) error {
 	c.Orphans.Lead, c.Orphans.SendAuth, c.Orphans.Admins = c.Lead, c.SendAuth, maps.Clone(admins)
 	c.Tmp.Lead, c.Tmp.SendAuth, c.Tmp.Escalation.Admins = c.Lead, c.SendAuth, maps.Clone(admins)
 	c.Tmp.Remove = c.Remove.Engine()
-	c.AgentData.Remove = c.Remove.Engine()
 	c.Bgtask.SendAuth = c.SendAuth
 	c.Cpu.Lead, c.Cpu.SendAuth = c.Lead, c.SendAuth
 	c.Disk.Lead, c.Disk.SendAuth = c.Lead, c.SendAuth

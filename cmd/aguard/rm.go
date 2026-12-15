@@ -83,9 +83,17 @@ func validateRMPath(path, home string) (string, error) {
 	if strings.TrimSpace(path) == "" {
 		return "", errors.New("пустой путь запрещён")
 	}
-	canonical, err := evalRMPath(path)
+	canonical, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return "", fmt.Errorf("разрешить %s: %w", path, err)
+	}
+	// Preserve kernel path-walk semantics when EvalSymlinks cleans `..` or a
+	// trailing slash: these raw path forms still fail after a regular file.
+	if _, err := os.Lstat(path); err != nil {
+		return "", fmt.Errorf("проверить %s: %w", path, err)
+	}
+	if _, err := os.Lstat(canonical); err != nil {
+		return "", fmt.Errorf("проверить %s: %w", canonical, err)
 	}
 	canonical, err = filepath.Abs(canonical)
 	if err != nil {
@@ -109,55 +117,6 @@ func validateRMPath(path, home string) (string, error) {
 		return "", fmt.Errorf("путь вне домашней папки, /var/tmp и /tmp: %s", canonical)
 	}
 	return canonical, nil
-}
-
-// filepath.EvalSymlinks cleans `..` before resolving symlinks. Resolve
-// components in order so a `..` after a symlink uses the symlink target's
-// parent, as filesystem path resolution does.
-func evalRMPath(path string) (string, error) {
-	if !filepath.IsAbs(path) {
-		cwd, err := os.Getwd()
-		if err != nil {
-			return "", fmt.Errorf("получить текущий каталог: %w", err)
-		}
-		path = cwd + string(filepath.Separator) + path
-	}
-	current := string(filepath.Separator)
-	parts := strings.Split(strings.TrimPrefix(path, current), current)
-	links := 0
-	for len(parts) > 0 {
-		part := parts[0]
-		parts = parts[1:]
-		switch part {
-		case "", ".":
-			continue
-		case "..":
-			current = filepath.Dir(current)
-			continue
-		}
-		candidate := filepath.Join(current, part)
-		info, err := os.Lstat(candidate)
-		if err != nil {
-			return "", fmt.Errorf("проверить компонент %s: %w", candidate, err)
-		}
-		if info.Mode()&os.ModeSymlink == 0 {
-			current = candidate
-			continue
-		}
-		links++
-		if links > 40 {
-			return "", errors.New("слишком много символьных ссылок")
-		}
-		target, err := os.Readlink(candidate)
-		if err != nil {
-			return "", fmt.Errorf("прочитать ссылку %s: %w", candidate, err)
-		}
-		if filepath.IsAbs(target) {
-			current = string(filepath.Separator)
-		}
-		parts = append(strings.Split(target, string(filepath.Separator)), parts...)
-	}
-	return current, nil
 }
 
 func inside(path, root string) bool {
