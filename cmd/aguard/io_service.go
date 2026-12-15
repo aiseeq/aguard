@@ -345,6 +345,7 @@ type ioService struct {
 	warnings            ioWarningLimiter
 	passAt              time.Time // следующая отметка прохода в учёте срабатываний
 	cases               []iowatch.Case
+	routeCandidates     routeCaseCandidates
 	freezeClosedThrough time.Time        // latest upper bound closed by the snapshot timer
 	cover               *iowatch.Coverer // учёт покрытия замера: шаги продлевают интервал, перезапуск цикла — новый
 	offSaveAt           time.Time        // mode=off: следующая копия учёта (housekeep не идёт)
@@ -586,6 +587,7 @@ func (s *ioService) load() {
 	now := time.Now()
 	s.cases = loadIOFile(s, s.path, "сводки случаев", iowatch.LoadCases)
 	markLoadedIORoutes(s.cases, now)
+	s.routeCandidates.sync(s)
 	seconds := loadIOFile(s, s.seriesPath, "ряд машины", func(path string) ([]iowatch.MachineSecond, error) {
 		return iowatch.LoadSeries(path, now.Add(-max(cfg.SeriesKeep.D(), ioSeriesMinKeep)))
 	})
@@ -691,6 +693,7 @@ func (s *ioService) keepCfg() iowatch.Config {
 // kept — сводки в сроке cases_keep.
 func (s *ioService) kept(now time.Time) []iowatch.Case {
 	s.cases = iowatch.MergeCases(s.cases, nil, now.Add(-s.keepCfg().CasesKeep.D()))
+	s.routeCandidates.sync(s)
 	return s.cases
 }
 
@@ -1183,6 +1186,7 @@ func (s *ioService) closed(c iowatch.Case) {
 		c.BootID = s.bootID
 	}
 	s.cases = append(s.cases, c)
+	s.routeCandidates.sync(s)
 	if c.UserFreeze == nil {
 		s.refreshUserFreezeOverlapsNear(c)
 	}
@@ -1237,13 +1241,20 @@ func (s *ioService) finishClosedCase(value iowatch.Case) {
 
 // routeReadyMachineCases waits for the same overlap window as user freezes, then assigns a shared event once.
 func (s *ioService) routeReadyMachineCases(now time.Time) {
-	for i := range s.cases {
+	candidates := s.routeCandidates.machinesForPass(s)
+	pending := candidates[:0]
+	for _, i := range candidates {
 		c := &s.cases[i]
-		if c.UserFreeze != nil || c.AlertRouted || !s.dayAlertable(c, s.cfg) || now.Before(c.End.Add(userFreezeOverlapWindow)) {
+		if c.AlertRouted || c.UserFreeze != nil || !s.dayAlertable(c, s.cfg) {
+			continue
+		}
+		if now.Before(c.End.Add(userFreezeOverlapWindow)) {
+			pending = append(pending, i)
 			continue
 		}
 		wait, covered := s.machineCaseFreezeRoute(c)
 		if wait && !covered {
+			pending = append(pending, i)
 			continue // фриз пользователя уходит не позже userFreezeRouteWait
 		}
 		c.AlertRouted = true
@@ -1252,6 +1263,7 @@ func (s *ioService) routeReadyMachineCases(now time.Time) {
 		}
 		s.routeOne(c)
 	}
+	s.routeCandidates.machines = pending
 }
 
 // dump — ручной снимок буфера по SIGUSR2; файл пишет своя горутина.

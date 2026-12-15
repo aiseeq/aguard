@@ -1097,6 +1097,7 @@ func (s *ioService) acceptUserFreezeAt(source iowatch.UserFreezeSource, inputs *
 	start := source.At
 	uf.Machine = userFreezeMachineWindow(s.series, start)
 	s.cases = append(s.cases, iowatch.Case{Start: start, End: start, DurMS: 0, UserFreeze: uf, BootID: s.bootID})
+	s.routeCandidates.sync(s)
 	s.refreshUserFreezeOverlapsFor(&s.cases[len(s.cases)-1])
 	s.a.log.Info("aguard io: фриз пользователя", "source", source.Kind, "cgroup", source.Cgroup, "input_unknown", unknown)
 	return true
@@ -1167,24 +1168,35 @@ func (s *ioService) refreshUserFreezeOverlapsFor(ufCase *iowatch.Case) {
 	}
 }
 
+func (s *ioService) markUserFreezeStale(c *iowatch.Case, now time.Time) {
+	c.UserFreeze.Routed, c.UserFreeze.Unsent = true, true
+	if s.a != nil {
+		s.a.note("io", "фриз пользователя давний, без письма", c.Start.Format(time.RFC3339), "", int64(now.Sub(c.End)/time.Second), "s")
+	}
+}
+
 // routeReadyUserFreezes waits for the complete +/-20s machine window before choosing an owner.
 func (s *ioService) routeReadyUserFreezes(now time.Time) {
-	for i := range s.cases {
+	candidates := s.routeCandidates.usersForPass(s)
+	pending := candidates[:0]
+	for _, i := range candidates {
 		c := &s.cases[i]
-		if c.UserFreeze == nil || c.UserFreeze.Routed || now.Before(c.End.Add(userFreezeOverlapWindow)) {
+		if c.UserFreeze == nil || c.UserFreeze.Routed {
+			continue
+		}
+		if now.Before(c.End.Add(userFreezeOverlapWindow)) {
+			pending = append(pending, i)
 			continue
 		}
 		if !now.Before(c.End.Add(userFreezeRouteWait + userFreezeStale)) {
-			c.UserFreeze.Routed, c.UserFreeze.Unsent = true, true
-			if s.a != nil {
-				s.a.note("io", "фриз пользователя давний, без письма", c.Start.Format(time.RFC3339), "", int64(now.Sub(c.End)/time.Second), "s")
-			}
+			s.markUserFreezeStale(c, now)
 			continue
 		}
 		pendingText := ""
 		if s.rec != nil {
 			open, queued := s.rec.PendingCaseOverlap(c.Start.Add(-userFreezeOverlapWindow), c.End.Add(userFreezeOverlapWindow))
 			if (open || queued) && now.Before(c.End.Add(userFreezeRouteWait)) {
+				pending = append(pending, i)
 				continue
 			}
 			if open {
@@ -1196,4 +1208,5 @@ func (s *ioService) routeReadyUserFreezes(now time.Time) {
 		s.routeUserFreezePending(c, pendingText)
 		c.UserFreeze.Routed = true
 	}
+	s.routeCandidates.users = pending
 }
