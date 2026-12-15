@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/codexwatch"
+	"github.com/aiseeq/akit/codexlimit"
 	"github.com/aiseeq/akit/transcript"
 	"github.com/aiseeq/akit/transcriptdb"
 )
@@ -142,8 +144,8 @@ func TestApprovedCodexChecked(t *testing.T) {
 	}
 }
 
-// approve без ссылки на реплику пользователя и с репликой агента — отказ, файл не пишется.
-func TestCodexApproveRejectsWithoutUserRef(t *testing.T) {
+// approve без ссылки на реплику пользователя и с репликой агента — находка в выводе, строка записана (walls-indirect-1214).
+func TestCodexApproveWarnsWithoutUserRef(t *testing.T) {
 	now := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
 	for name, c := range map[string]struct {
 		said string
@@ -158,11 +160,18 @@ func TestCodexApproveRejectsWithoutUserRef(t *testing.T) {
 			ev.Role = c.role
 			return ev, err
 		}
-		if err := a.codexApprove(context.Background(), cfg, []string{"--account", "work", "--said", c.said}); !errors.Is(err, resetRefused) {
-			t.Fatalf("%s: код %v, ждали отказ", name, err)
+		if err := a.codexApprove(context.Background(), cfg, []string{"--account", "work", "--said", c.said}); err != nil {
+			t.Fatalf("%s: код %v, ждали успех с предупреждением", name, err)
 		}
-		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("%s: файл одобрений записан: %v", name, err)
+		if got := a.out.(*bytes.Buffer).String(); !strings.Contains(got, "aguard codex approve: предупреждение: ") {
+			t.Fatalf("%s: нет предупреждения в выводе: %s", name, got)
+		}
+		approvals, err := codexlimit.ReadApproved(path)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if source, ok := approvals.For(now.Add(48 * time.Hour)); !ok || source != c.said {
+			t.Fatalf("%s: строка одобрения = %q, %v", name, source, ok)
 		}
 	}
 }
