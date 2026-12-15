@@ -273,6 +273,8 @@ const queueTimeoutCode = "queue_timeout"
 
 // queueCancelledCode — тот же статус worker при {control} в remote_heavy (graft remote-heavy-requeue): задача
 // ждала в очередях ноута и PC сразу, ноут впустил раньше, и graft отменил попытку на PC. Штатная гонка очередей.
+// Тот же код worker пока пишет и при сбое канала управления (EOF, READY не отправлен или без ответа) — такой сбой
+// здесь не виден, пока worker не даст ему свой код (llmark worker-cancelled-vs-control); штатных отмен — десятки в день.
 const queueCancelledCode = "cancelled"
 
 // queueCode — код статуса worker о занятой очереди PC.
