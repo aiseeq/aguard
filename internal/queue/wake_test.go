@@ -214,7 +214,7 @@ func TestWakeRearmsEachHourButStuckIsDeliveredOnce(t *testing.T) {
 	w.confirm(w.step())
 	w.turn = true
 	w.confirm(w.step())
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		w.view.Now = maxTime(w.state.Wakes["master"].At, w.state.Wakes["master"].RearmAt).Add(time.Hour)
 		rearm := w.step()
 		if len(rearm) != 1 || !has(rearm, KindWakeRearm, "master") {
@@ -265,7 +265,7 @@ func TestWakeLogStuckCanDeliverAfterModeTurnsOn(t *testing.T) {
 		t.Fatal("после реальной доставки «встал» можно отправить админу", admin)
 	}
 	w.confirm(admin)
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		w.view.Now = maxTime(w.state.Wakes["master"].At, w.state.Wakes["master"].RearmAt).Add(wakeRearmAfter)
 		rearm := w.step()
 		if len(rearm) != 1 || !has(rearm, KindWakeRearm, "master") {
@@ -310,7 +310,7 @@ func TestWakeGlobalLogOverdueRearmHasNoNotice(t *testing.T) {
 	w.confirm(w.step())
 	w.view.Now = w.state.Wakes["master"].At.Add(2 * wakeRearmAfter)
 	w.view.Serious = func(string) bool { return false } // queue.mode=log: перевзвод не создаёт ни письма, ни записи
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if ns := w.step(); len(ns) != 0 {
 			t.Fatalf("глобальный log, проход %d должен быть тихим: %+v", i+1, ns)
 		}
