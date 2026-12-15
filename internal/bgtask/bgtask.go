@@ -12,12 +12,9 @@
 package bgtask
 
 import (
-	"bufio"
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -159,56 +156,45 @@ type Origin struct {
 	Agent       string // id суб-агента, если задачу запустил он; пусто — сама сессия
 }
 
-// OriginCache keeps per-task transcript positions for the lifetime of the daemon.
-// It is intentionally in-memory: a daemon restart searches from the beginning.
+// OriginCache stores one incremental index for each active transcript.
+// Like the former per-task offsets, the indexes live only until daemon restart.
 type OriginCache struct {
-	files map[string]map[string]originPosition
+	indexes  map[string]*originIndex
+	sessions map[string]string
 }
 
-type originPosition struct {
-	info   os.FileInfo
-	offset int64
-}
-
-// RetainTasks drops positions belonging to tasks that are no longer running.
+// RetainTasks discards transcripts unrelated to any still-running task.
 func (c *OriginCache) RetainTasks(tasks []Task) {
 	if c == nil {
 		return
 	}
-	active := make(map[string]struct{}, len(tasks))
+	active := make(map[string]bool)
+	activeTasks := make(map[string]bool)
 	for _, t := range tasks {
-		active[t.ID] = struct{}{}
-	}
-	for id := range c.files {
-		if _, ok := active[id]; !ok {
-			delete(c.files, id)
+		activeTasks[t.ID] = true
+		dir := filepath.Dir(filepath.Dir(t.Output))
+		project, session := filepath.Base(filepath.Dir(dir)), filepath.Base(dir)
+		active[filepath.Join(project, session)] = true
+		for sid := range t.SessionIDs {
+			if sid != "" {
+				active[filepath.Join(project, sid)] = true
+			}
 		}
 	}
-}
-
-func (c *OriginCache) position(taskID, file string) (int64, os.FileInfo, error) {
-	info, err := os.Stat(file)
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil, nil
+	for file, session := range c.sessions {
+		if !active[session] {
+			delete(c.sessions, file)
+			delete(c.indexes, file)
+			continue
+		}
+		if idx := c.indexes[file]; idx != nil {
+			for id := range idx.resolved {
+				if !activeTasks[id] {
+					delete(idx.resolved, id)
+				}
+			}
+		}
 	}
-	if err != nil {
-		return 0, nil, fmt.Errorf("транскрипт %s: %w", file, err)
-	}
-	pos, ok := c.files[taskID][file]
-	if !ok || !os.SameFile(pos.info, info) || info.Size() < pos.offset {
-		return 0, info, nil
-	}
-	return pos.offset, info, nil
-}
-
-func (c *OriginCache) savePosition(taskID, file string, info os.FileInfo, offset int64) {
-	if c.files == nil {
-		c.files = make(map[string]map[string]originPosition)
-	}
-	if c.files[taskID] == nil {
-		c.files[taskID] = make(map[string]originPosition)
-	}
-	c.files[taskID][file] = originPosition{info: info, offset: offset}
 }
 
 // FindOrigin ищет вызов в беседе из пути вывода и в беседах из снимка процессов задачи; у каждой проверяет
@@ -223,10 +209,12 @@ func FindOrigin(projects string, t *Task, cache *OriginCache) (Origin, error) {
 		}
 	}
 	var files []string
+	fileSessions := make(map[string]string)
 	var paths []string
 	for _, sid := range sessions {
 		main := filepath.Join(projects, project, sid+".jsonl")
 		files = append(files, main)
+		fileSessions[main] = filepath.Join(project, sid)
 		paths = append(paths, main)
 		subPattern := filepath.Join(projects, project, sid, "subagents", "*.jsonl")
 		subs, err := filepath.Glob(subPattern)
@@ -237,10 +225,20 @@ func FindOrigin(projects string, t *Task, cache *OriginCache) (Origin, error) {
 			paths = append(paths, subPattern)
 		} else {
 			files = append(files, subs...)
+			for _, sub := range subs {
+				fileSessions[sub] = filepath.Join(project, sid)
+			}
 			paths = append(paths, subs...)
 		}
 	}
+	if cache == nil {
+		cache = &OriginCache{}
+	}
+	if cache.sessions == nil {
+		cache.sessions = make(map[string]string)
+	}
 	for _, f := range files {
+		cache.sessions[f] = fileSessions[f]
 		o, err := findOriginInFile(f, t.ID, cache)
 		if err != nil {
 			return Origin{Paths: paths}, err
@@ -274,103 +272,46 @@ type block struct {
 	} `json:"input"`
 }
 
-// findOriginInFile ищет результат задачи id, затем её вызов по tool_use id.
+// findOriginInFile builds and incrementally updates the index shared by all tasks in the file.
 func findOriginInFile(file, id string, cache *OriginCache) (Origin, error) {
-	var o Origin
-	var useID string
-	from := int64(0)
-	var info os.FileInfo
-	if cache != nil {
-		var err error
-		from, info, err = cache.position(id, file)
-		if err != nil {
-			return o, err
-		}
-		if info == nil {
-			return o, nil
-		}
+	idx, err := cache.index(file)
+	if err != nil || idx == nil {
+		return Origin{}, err
 	}
-	next, err := eachLine(file, from, []byte(`"backgroundTaskId":"`+id+`"`), func(line []byte) bool {
-		var ev event
-		if json.Unmarshal(line, &ev) != nil {
-			return true
-		}
-		var res struct {
-			ID       string `json:"backgroundTaskId"`
-			TimedOut int64  `json:"timedOutAfterMs"`
-		}
-		if json.Unmarshal(ev.ToolUseResult, &res) != nil || res.ID != id {
-			return true
-		}
-		var blocks []block
-		if json.Unmarshal(ev.Message.Content, &blocks) != nil {
-			return true
-		}
-		for _, b := range blocks {
-			if b.Type == "tool_result" {
-				o.Found, o.Auto, useID = true, res.TimedOut > 0, b.ToolUseID
-				return false
-			}
-		}
-		return true
-	})
-	if cache != nil && info != nil {
-		cache.savePosition(id, file, info, next)
-	}
-	if err != nil || !o.Found {
-		return o, err
-	}
-	_, err = eachLine(file, 0, []byte(`"id":"`+useID+`"`), func(line []byte) bool {
-		var ev event
-		if json.Unmarshal(line, &ev) != nil {
-			return true
-		}
-		var blocks []block
-		if json.Unmarshal(ev.Message.Content, &blocks) != nil {
-			return true
-		}
-		for _, b := range blocks {
-			if b.Type == "tool_use" && b.ID == useID {
-				o.Description, o.Command = b.Input.Description, b.Input.Command
-				return false
-			}
-		}
-		return true
-	})
-	return o, err
-}
-
-// eachLine читает с from, отдаёт fn строки с want и возвращает смещение после полных строк.
-// Если fn вернул false, смещение остаётся перед этой строкой. Последнюю строку без '\n' тоже проверяет.
-func eachLine(file string, from int64, want []byte, fn func([]byte) bool) (int64, error) {
-	f, err := os.Open(file)
-	if errors.Is(err, os.ErrNotExist) {
-		return from, nil
-	}
+	partialUses, partialResults, err := idx.read(file)
 	if err != nil {
-		return from, fmt.Errorf("транскрипт: %w", err)
+		return Origin{}, err
 	}
-	defer f.Close()
-	if _, err := f.Seek(from, io.SeekStart); err != nil {
-		return from, fmt.Errorf("транскрипт %s: %w", file, err)
+	if origin, ok := idx.resolved[id]; ok {
+		return origin, nil
 	}
-	r := bufio.NewReaderSize(f, 1<<20)
-	for {
-		line, err := r.ReadBytes('\n')
-		complete := len(line) > 0 && line[len(line)-1] == '\n'
-		if bytes.Contains(line, want) && !fn(line) {
-			return from, nil
-		}
-		if complete {
-			from += int64(len(line))
-		}
-		if errors.Is(err, io.EOF) {
-			return from, nil
-		}
-		if err != nil {
-			return from, fmt.Errorf("транскрипт %s: %w", file, err)
+	result, completeResult := idx.results[id]
+	if !completeResult {
+		var ok bool
+		result, ok = partialResults[id]
+		if !ok {
+			var missing Origin
+			return missing, nil
 		}
 	}
+	origin := Origin{Found: true, Auto: result.auto}
+	pos, completeUse := idx.uses[result.useID]
+	if !completeUse {
+		var ok bool
+		pos, ok = partialUses[result.useID]
+		if !ok {
+			return origin, nil
+		}
+	}
+	use, err := idx.readUse(file, result.useID, pos)
+	if err != nil {
+		return Origin{}, err
+	}
+	origin.Command, origin.Description = use.Input.Command, use.Input.Description
+	if completeResult && completeUse {
+		idx.resolved[id] = origin
+	}
+	return origin, nil
 }
 
 // Message — письмо сессии-владельцу об уведённой по таймауту задаче, одной строкой.

@@ -1,6 +1,7 @@
 package bgtask
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -136,7 +137,8 @@ func TestFindOriginIncrementalRead(t *testing.T) {
 	if o, err := FindOrigin(projects, task, cache); err != nil || o.Found {
 		t.Fatalf("первый поиск: %+v %v", o, err)
 	}
-	fileOffset := cache.files[task.ID][file].offset
+	fileOffset := cache.indexes[file].offset
+	initialBytes := cache.indexes[file].readBytes
 	if fileOffset != int64(len(prefix)) {
 		t.Fatalf("смещение после префикса %d, ожидалось %d", fileOffset, len(prefix))
 	}
@@ -175,10 +177,13 @@ func TestFindOriginIncrementalRead(t *testing.T) {
 	if o, err := FindOrigin(projects, task, cache); err != nil || o.Found {
 		t.Fatalf("поиск по дописанной строке без результата: %+v %v", o, err)
 	}
-	if got, want := cache.files[task.ID][file].offset-fileOffset, int64(len(added)); got != want {
+	if got, want := cache.indexes[file].offset-fileOffset, int64(len(added)); got != want {
 		t.Fatalf("второй поиск продвинулся на %d байт, ожидалось %d дописанных байт", got, want)
 	}
-	fileOffset = cache.files[task.ID][file].offset
+	if got := cache.indexes[file].readBytes - initialBytes; got != int64(len(added)) {
+		t.Fatalf("прочитано %d байт, ожидалось %d дописанных байт", got, len(added))
+	}
+	fileOffset = cache.indexes[file].offset
 	result := `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_later"}]},"toolUseResult":{"backgroundTaskId":"blater","timedOutAfterMs":120000}}` + "\n"
 	use := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_later","input":{"command":"echo later","description":"Поздний вызов"}}]}}` + "\n"
 	if err := os.WriteFile(file, []byte(changedPrefix+added+result+use), 0o600); err != nil {
@@ -188,8 +193,8 @@ func TestFindOriginIncrementalRead(t *testing.T) {
 	if err != nil || !o.Found || o.Command != "echo later" {
 		t.Fatalf("дописанный вызов: %+v %v", o, err)
 	}
-	if got := cache.files[task.ID][file].offset; got != fileOffset {
-		t.Errorf("найденный результат передвинул смещение: %d → %d", fileOffset, got)
+	if got := cache.indexes[file].offset; got != int64(len(changedPrefix+added+result+use)) {
+		t.Errorf("индекс не дочитал файл: %d", got)
 	}
 	o2, err := FindOrigin(projects, task, cache)
 	if err != nil || !o2.Found || o2.Command != o.Command || o2.Description != o.Description {
@@ -260,16 +265,22 @@ func TestFindOriginIncrementalUnterminatedResult(t *testing.T) {
 }
 
 func TestOriginCacheRetainTasks(t *testing.T) {
-	cache := &OriginCache{files: map[string]map[string]originPosition{
-		"active": {"a.jsonl": {}},
-		"gone":   {"b.jsonl": {}},
-	}}
-	cache.RetainTasks([]Task{{ID: "active"}})
-	if len(cache.files) != 1 || cache.files["active"] == nil {
-		t.Fatalf("кеш активной задачи потерян: %+v", cache.files)
+	cache := &OriginCache{
+		indexes: map[string]*originIndex{
+			"a.jsonl": {resolved: map[string]Origin{"active": {Found: true}, "gone": {Found: true}}},
+			"b.jsonl": {},
+		},
+		sessions: map[string]string{"a.jsonl": "project/session", "b.jsonl": "project/gone"},
 	}
-	if _, ok := cache.files["gone"]; ok {
-		t.Fatalf("кеш завершённой задачи остался: %+v", cache.files)
+	cache.RetainTasks([]Task{{ID: "active", Output: "/tmp/project/session/tasks/active.output"}})
+	if cache.indexes["a.jsonl"] == nil {
+		t.Fatal("индекс активной беседы потерян")
+	}
+	if _, ok := cache.indexes["a.jsonl"].resolved["gone"]; ok {
+		t.Fatal("результат завершённой задачи остался в активной беседе")
+	}
+	if _, ok := cache.indexes["b.jsonl"]; ok {
+		t.Fatal("индекс завершённой беседы остался")
 	}
 }
 
@@ -287,6 +298,13 @@ func TestFindOriginIncrementalIncompleteLine(t *testing.T) {
 	}
 	if o, err := FindOrigin(projects, task, cache); err != nil || o.Found {
 		t.Fatalf("неполная строка преждевременно найдена: %+v %v", o, err)
+	}
+	read := cache.indexes[file].readBytes
+	if _, err := FindOrigin(projects, task, cache); err != nil {
+		t.Fatal(err)
+	}
+	if got := cache.indexes[file].readBytes; got != read {
+		t.Fatalf("незавершённая строка прочитана повторно: %d → %d", read, got)
 	}
 	use := `{"message":{"content":[{"type":"tool_use","id":"toolu_partial","input":{"command":"echo complete"}}]}}` + "\n"
 	if err := os.WriteFile(file, []byte(partial+"}\n"+use), 0o600); err != nil {
@@ -394,5 +412,41 @@ func TestValidate(t *testing.T) {
 		if c.Validate() == nil {
 			t.Errorf("%s: прошло", name)
 		}
+	}
+}
+
+func TestFindOriginCachedUseAfterReplacement(t *testing.T) {
+	projects := t.TempDir()
+	path := filepath.Join(projects, "project", "session.jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	transcript := func(command string) []byte {
+		return []byte(fmt.Sprintf("{\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"u\",\"input\":{\"command\":%q}}]}}\n{\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"u\"}]},\"toolUseResult\":{\"backgroundTaskId\":\"task\"}}\n", command))
+	}
+	if err := os.WriteFile(path, transcript("first"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cache := &OriginCache{}
+	task := &Task{ID: "task", Output: "/tmp/project/session/tasks/task.output"}
+	first, err := FindOrigin(projects, task, cache)
+	if err != nil || first.Command != "first" {
+		t.Fatalf("first: %+v %v", first, err)
+	}
+	before := cache.indexes[path].readBytes
+	again, err := FindOrigin(projects, task, cache)
+	if err != nil || again.Command != "first" || cache.indexes[path].readBytes != before {
+		t.Fatalf("cached: %+v %v", again, err)
+	}
+	replacement := filepath.Join(filepath.Dir(path), "new.jsonl")
+	if err := os.WriteFile(replacement, transcript("second"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacement, path); err != nil {
+		t.Fatal(err)
+	}
+	got, err := FindOrigin(projects, task, cache)
+	if err != nil || got.Command != "second" {
+		t.Fatalf("replacement: %+v %v", got, err)
 	}
 }
