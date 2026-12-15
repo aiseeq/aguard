@@ -87,10 +87,16 @@ func TestRouteCandidatesMatchLegacyAcrossChangesAndReload(t *testing.T) {
 	fresh := alertCase(at, 12_000)
 	fresh.End = at.Add(15 * time.Second)
 	night := alertCase(at.Add(-12*time.Hour), 12_000)
+	threshold := alertCase(at.Add(20*time.Minute), 3_000)
 	oldFreeze := iowatch.Case{Start: at.Add(-24 * time.Hour), End: at.Add(-24 * time.Hour), UserFreeze: &iowatch.UserFreeze{Routed: true}}
 	freeze := iowatch.Case{Start: at.Add(time.Second), End: at.Add(time.Second), UserFreeze: &iowatch.UserFreeze{}}
-	indexed.cases = []iowatch.Case{fresh, night, oldFreeze, freeze}
-	legacy.cases = []iowatch.Case{fresh, night, oldFreeze, freeze}
+	initial := []iowatch.Case{fresh, night, threshold, oldFreeze, freeze}
+	// Keep spare capacity so appends in later steps retain the backing array. This
+	// exercises incremental indexing instead of the replacement/rebuild path.
+	indexed.cases = make([]iowatch.Case, len(initial), 16)
+	copy(indexed.cases, iowatch.CloneCases(initial))
+	legacy.cases = make([]iowatch.Case, len(initial), 16)
+	copy(legacy.cases, iowatch.CloneCases(initial))
 
 	assertSame := func(step string) {
 		t.Helper()
@@ -102,6 +108,10 @@ func TestRouteCandidatesMatchLegacyAcrossChangesAndReload(t *testing.T) {
 		if indexedLog.String() != legacyLog.String() {
 			t.Fatalf("step %s route log differs\nindexed: %s\nlegacy:  %s", step, indexedLog.String(), legacyLog.String())
 		}
+		indexedJobs, legacyJobs := drainRouteTicketJobs(indexed), drainRouteTicketJobs(legacy)
+		if !reflect.DeepEqual(indexedJobs, legacyJobs) {
+			t.Fatalf("step %s ticket jobs differ\nindexed: %+v\nlegacy:  %+v", step, indexedJobs, legacyJobs)
+		}
 	}
 	step := func(name string, now time.Time) {
 		t.Helper()
@@ -112,14 +122,28 @@ func TestRouteCandidatesMatchLegacyAcrossChangesAndReload(t *testing.T) {
 		assertSame(name)
 	}
 	step("before window", at.Add(10*time.Second))
+	step("still waiting without rebuild", at.Add(15*time.Second))
 
 	// A delayed source extends the freeze in place; newly observed cases arrive out of time order.
 	for _, s := range []*ioService{indexed, legacy} {
-		s.cases[3].End = at.Add(2 * time.Minute)
-		s.cases[3].UserFreeze.Sources = append(s.cases[3].UserFreeze.Sources, iowatch.UserFreezeSource{Kind: "kwin", At: at.Add(2 * time.Minute)})
+		s.cases[4].End = at.Add(2 * time.Minute)
+		s.cases[4].UserFreeze.Sources = append(s.cases[4].UserFreeze.Sources, iowatch.UserFreezeSource{Kind: "kwin", At: at.Add(2 * time.Minute)})
 		s.cases = append(s.cases, alertCase(at.Add(-time.Hour), 8_000))
 	}
 	step("extended and appended", at.Add(40*time.Second))
+	step("appended candidate still waiting", at.Add(-30*time.Minute))
+	step("waiting windows elapsed before rebuild", at.Add(3*time.Minute))
+
+	// Configuration changes must rebuild eligibility while preserving the same array.
+	indexedBase, legacyBase := &indexed.cases[0], &legacy.cases[0]
+	for _, s := range []*ioService{indexed, legacy} {
+		s.cfg.DayStartHour, s.cfg.DayEndHour = 0, 24
+		s.cfg.DayAlertMin = s.cfg.CaseMin
+	}
+	step("day configuration changed", at.Add(4*time.Hour))
+	if &indexed.cases[0] != indexedBase || &legacy.cases[0] != legacyBase {
+		t.Fatal("configuration step unexpectedly replaced cases backing array")
+	}
 
 	// Simulate the real merge path: it sorts and replaces the cases slice.
 	for _, s := range []*ioService{indexed, legacy} {
@@ -140,6 +164,51 @@ func TestRouteCandidatesMatchLegacyAcrossChangesAndReload(t *testing.T) {
 		s.cases = loaded
 	}
 	step("after reload", at.Add(5*time.Hour))
+}
+
+// drainRouteTicketJobs snapshots and clears queued jobs so each step can compare
+// the externally visible route effects as well as flags and logs.
+func drainRouteTicketJobs(s *ioService) []ioTicketJob {
+	var jobs []ioTicketJob
+	for len(s.tickets.queue) > 0 {
+		jobs = append(jobs, <-s.tickets.queue)
+	}
+	return jobs
+}
+
+func TestRouteCandidatesUpdatedAtAppendSites(t *testing.T) {
+	at := time.Date(2026, 12, 9, 12, 0, 0, 0, time.Local)
+	t.Run("closed machine case", func(t *testing.T) {
+		a, _ := testIOApp(t)
+		s := testIOService(t, a)
+		cfg := iowatch.Default()
+		cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+		cfg.CaseMin = cfg.AlertMin * 1000
+		s.cfg = cfg
+		s.setRoute(cfg)
+		s.routeCandidates.sync(s)
+
+		s.closed(alertCase(at, 12_000))
+		if s.routeCandidates.indexed != len(s.cases) || !reflect.DeepEqual(s.routeCandidates.machines, []int{0}) {
+			t.Fatalf("closed did not immediately index appended machine case: indexed=%d candidates=%v", s.routeCandidates.indexed, s.routeCandidates.machines)
+		}
+	})
+	t.Run("new user freeze", func(t *testing.T) {
+		a, _ := testIOApp(t)
+		s := testIOService(t, a)
+		cfg := iowatch.Default()
+		cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
+		s.cfg = cfg
+		s.setRoute(cfg)
+		s.routeCandidates.sync(s)
+
+		if !s.acceptUserFreezeAt(iowatch.UserFreezeSource{Kind: "kwin", At: at}, newInputObserver(), at.Add(time.Second)) {
+			t.Fatal("acceptUserFreezeAt rejected test freeze")
+		}
+		if s.routeCandidates.indexed != len(s.cases) || !reflect.DeepEqual(s.routeCandidates.users, []int{0}) {
+			t.Fatalf("acceptUserFreezeAt did not immediately index appended user freeze: indexed=%d candidates=%v", s.routeCandidates.indexed, s.routeCandidates.users)
+		}
+	})
 }
 
 func BenchmarkRouteCandidates24000(b *testing.B) {
