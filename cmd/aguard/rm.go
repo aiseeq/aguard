@@ -85,9 +85,38 @@ func validateRMPath(path, home string) (string, error) {
 	}
 	// Preserve kernel path-walk semantics when EvalSymlinks cleans `..` or a
 	// trailing slash: these raw path forms still fail after a regular file.
-	if _, err := os.Lstat(path); err != nil {
-		return "", fmt.Errorf("проверить %s: %w", path, err)
+	if err := validateRMRawPath(path); err != nil {
+		return "", err
 	}
+	canonical, err := resolveRMArgument(path)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(canonical)
+	if err != nil {
+		return "", fmt.Errorf("проверить %s: %w", canonical, err)
+	}
+	homeCanonical, err := resolveRMHome(home)
+	if err != nil {
+		return "", err
+	}
+	if err := validateRMResolvedPath(canonical, homeCanonical); err != nil {
+		return "", err
+	}
+	if err := validateRMDirectoryLinkTarget(canonical, info, homeCanonical); err != nil {
+		return "", err
+	}
+	return canonical, nil
+}
+
+func validateRMRawPath(path string) error {
+	if _, err := os.Lstat(path); err != nil {
+		return fmt.Errorf("проверить %s: %w", path, err)
+	}
+	return nil
+}
+
+func resolveRMArgument(path string) (string, error) {
 	trimmed := strings.TrimRight(path, string(filepath.Separator))
 	if trimmed == "" {
 		trimmed = string(filepath.Separator)
@@ -118,11 +147,10 @@ func validateRMPath(path, home string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("сделать путь абсолютным: %w", err)
 	}
-	canonical = filepath.Clean(canonical)
-	info, err := os.Lstat(canonical)
-	if err != nil {
-		return "", fmt.Errorf("проверить %s: %w", canonical, err)
-	}
+	return filepath.Clean(canonical), nil
+}
+
+func resolveRMHome(home string) (string, error) {
 	homeCanonical, err := filepath.EvalSymlinks(home)
 	if err != nil {
 		return "", fmt.Errorf("разрешить HOME: %w", err)
@@ -131,30 +159,30 @@ func validateRMPath(path, home string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("сделать HOME абсолютным: %w", err)
 	}
-	homeCanonical = filepath.Clean(homeCanonical)
-	if err := validateRMResolvedPath(canonical, homeCanonical); err != nil {
-		return "", err
-	}
+	return filepath.Clean(homeCanonical), nil
+}
+
+func validateRMDirectoryLinkTarget(canonical string, info os.FileInfo, home string) error {
 	// The link itself is removed, but do not accept a directory link whose
 	// target escapes the same safety boundary (or names a protected path).
 	if info.Mode()&os.ModeSymlink != 0 {
 		if targetInfo, statErr := os.Stat(canonical); statErr == nil && targetInfo.IsDir() {
 			target, resolveErr := filepath.EvalSymlinks(canonical)
 			if resolveErr != nil {
-				return "", fmt.Errorf("разрешить цель ссылки %s: %w", canonical, resolveErr)
+				return fmt.Errorf("разрешить цель ссылки %s: %w", canonical, resolveErr)
 			}
 			target, resolveErr = filepath.Abs(target)
 			if resolveErr != nil {
-				return "", fmt.Errorf("сделать цель ссылки абсолютной: %w", resolveErr)
+				return fmt.Errorf("сделать цель ссылки абсолютной: %w", resolveErr)
 			}
-			if err := validateRMResolvedPath(filepath.Clean(target), homeCanonical); err != nil {
-				return "", fmt.Errorf("цель ссылки: %w", err)
+			if err := validateRMResolvedPath(filepath.Clean(target), home); err != nil {
+				return fmt.Errorf("цель ссылки: %w", err)
 			}
 		} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-			return "", fmt.Errorf("проверить цель ссылки %s: %w", canonical, statErr)
+			return fmt.Errorf("проверить цель ссылки %s: %w", canonical, statErr)
 		}
 	}
-	return canonical, nil
+	return nil
 }
 
 func validateRMResolvedPath(path, home string) error {

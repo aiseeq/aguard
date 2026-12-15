@@ -259,9 +259,9 @@ func TestRemoveSessionDoesNotFollowSwappedSessionSymlink(t *testing.T) {
 	var yields int
 	err := removeSessionPaced(root, project, id, func(context.Context) error {
 		yields++
-		// Calls 1–3 cover the initial yield, preflight open and its child.
-		// Replace the session name immediately before removeDirAtPaced opens it.
-		if yields == 4 {
+		// Calls 1–2 cover the preflight directory and its child. Replace the
+		// session name at call 3, immediately before removeDirAtPaced opens it.
+		if yields == 3 {
 			if err := os.Rename(session, session+".moved"); err != nil {
 				return err
 			}

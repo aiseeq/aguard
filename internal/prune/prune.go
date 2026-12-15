@@ -1488,7 +1488,7 @@ func eachDirectoryEntry(dir *os.File, visit func(os.DirEntry) error) error {
 			return nil
 		}
 		if err != nil {
-			return err
+			return fmt.Errorf("read directory entries: %w", err)
 		}
 	}
 }
