@@ -147,15 +147,7 @@ func wakeProject(projects []Ticket, cwd string) Ticket {
 
 // wakeDecide решает по первому тикету свободного мастера: письмо, сигнал админу или ничего.
 func (s *State) wakeDecide(master, session string, first, project Ticket, v View) (Notice, bool) {
-	if first.Project == "" {
-		first.Project = project.Project
-	}
-	if first.Dir == "" {
-		first.Dir = project.Dir
-	}
-	if first.Admin == "" {
-		first.Admin = project.Admin
-	}
+	first = first.withProject(project)
 	if first.Status == "в работе" && !strings.EqualFold(first.Executor, master) {
 		return Notice{}, false
 	}
@@ -168,7 +160,7 @@ func (s *State) wakeDecide(master, session string, first, project Ticket, v View
 		return Notice{To: master, Kind: KindWake, Key: first.Key, Session: session, Serious: serious, Line: wakeLine}, true
 	}
 	if w.Stuck {
-		if serious && w.Mode == ModeOn && w.StuckDelivered && v.Now.Sub(maxTime(w.At, w.RearmAt)) >= wakeRearmAfter {
+		if rearmDue(w, serious, v.Now) {
 			return Notice{To: master, Kind: KindWakeRearm, Key: first.Key, Session: session, Serious: serious, Line: wakeLine}, true
 		}
 		return Notice{}, false
@@ -187,6 +179,25 @@ func (s *State) wakeDecide(master, session string, first, project Ticket, v View
 		return Notice{Kind: KindUnreachable, Key: first.Key, Serious: serious, Line: "некому сообщить: " + line}, true
 	}
 	return Notice{To: to, Kind: KindWakeStuck, Master: master, Session: session, Key: first.Key, Serious: serious, Line: line}, true
+}
+
+// withProject — тикет с проектом, папкой и админом проекта там, где у тикета их нет.
+func (t Ticket) withProject(project Ticket) Ticket {
+	if t.Project == "" {
+		t.Project = project.Project
+	}
+	if t.Dir == "" {
+		t.Dir = project.Dir
+	}
+	if t.Admin == "" {
+		t.Admin = project.Admin
+	}
+	return t
+}
+
+// rearmDue — пора перевзвести будильник после доставленного «встал»: только в боевом режиме, раз в wakeRearmAfter.
+func rearmDue(w Wake, serious bool, now time.Time) bool {
+	return serious && w.Mode == ModeOn && w.StuckDelivered && now.Sub(maxTime(w.At, w.RearmAt)) >= wakeRearmAfter
 }
 
 func maxTime(a, b time.Time) time.Time {
