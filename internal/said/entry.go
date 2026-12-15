@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -157,6 +158,80 @@ func Append(path string, entries []Entry) error {
 	return nil
 }
 
+// Supersede помечает ошибочную запись, не меняя историю. Поиск и запись под той же блокировкой, что Append.
+// Служебная запись ссылается на исходную реплику, но не выдаётся модели как высказывание пользователя.
+func Supersede(path, ref, why string) (Entry, error) {
+	if strings.TrimSpace(ref) == "" || strings.TrimSpace(why) == "" {
+		return Entry{}, errors.New("нужны ref и причина")
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0)
+	if err != nil {
+		return Entry{}, fmt.Errorf("указатель сказанного: %w", err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return Entry{}, fmt.Errorf("указатель сказанного: блокировка: %w", err)
+	}
+	entries, bad, err := Read(path)
+	if err != nil {
+		return Entry{}, err
+	}
+	if bad != 0 {
+		return Entry{}, fmt.Errorf("указатель сказанного: повреждённых строк: %d", bad)
+	}
+	var original Entry
+	found, used := false, map[string]bool{}
+	for _, e := range entries {
+		used[e.Ref] = true
+		if e.Ref == ref {
+			if found {
+				return Entry{}, fmt.Errorf("ref %s неоднозначен", ref)
+			}
+			original, found = e, true
+		}
+		if e.Supersedes == ref {
+			return Entry{}, fmt.Errorf("ref %s уже заменён записью %s", ref, e.Ref)
+		}
+	}
+	if !found {
+		return Entry{}, fmt.Errorf("ref %s не найден", ref)
+	}
+	base, _, _ := strings.Cut(ref, "#")
+	var next string
+	for n := 2; ; n++ {
+		next = base + "#" + strconv.Itoa(n)
+		if !used[next] {
+			break
+		}
+	}
+	marker := Entry{Time: time.Now(), Session: original.Session, Name: "said-supersede", Project: original.Project,
+		Scope: original.Scope, Kind: KindDecision, Words: "исправление указателя сказанного",
+		Quote: "Служебная пометка: запись ошибочна. " + strings.TrimSpace(why), Ref: next, Supersedes: ref}
+	info, err := f.Stat()
+	if err != nil {
+		return Entry{}, err
+	}
+	if info.Mode().Perm() != 0o600 {
+		if err := chmodFile(f, 0o600); err != nil {
+			return Entry{}, fmt.Errorf("указатель сказанного: права 600: %w", err)
+		}
+	}
+	line := marker.Line()
+	if info.Size() > 0 {
+		var last [1]byte
+		if _, err := f.ReadAt(last[:], info.Size()-1); err != nil {
+			return Entry{}, fmt.Errorf("указатель сказанного: %w", err)
+		}
+		if last[0] != '\n' {
+			line = "\n" + line
+		}
+	}
+	if _, err := f.WriteString(line); err != nil {
+		return Entry{}, fmt.Errorf("указатель сказанного: %w", err)
+	}
+	return marker, nil
+}
+
 // sessionReserve — сколько мест кандидатов всегда оставлено под самые поздние записи той же сессии: уточнение
 // следующей репликой («только саге и до 7 утра») часто не имеет общих слов с исходной записью.
 const sessionReserve = 3
@@ -219,7 +294,7 @@ func scoreCandidates(entries []Entry, scope, text, session string) (matched []sc
 	for i := range entries {
 		e := &entries[i]
 		same := session != "" && e.Session == session
-		if gone[e.Ref] || (e.Scope != scope && e.Scope != "global" && scope != "global" && !same) {
+		if e.Name == "said-supersede" || gone[e.Ref] || (e.Scope != scope && e.Scope != "global" && scope != "global" && !same) {
 			continue
 		}
 		if n := commonWords(words, e.Words+" "+e.Quote); n >= 2 {

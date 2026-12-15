@@ -72,6 +72,17 @@ func (a *app) saidCmd(ctx context.Context, args []string) error {
 		return err
 	}
 	switch cmd {
+	case "supersede":
+		fl := flag.NewFlagSet("said supersede", flag.ContinueOnError)
+		ref := fl.String("ref", "", "ref ошибочной записи")
+		why := fl.String("why", "", "причина пометки")
+		parse(fl, rest)
+		entry, err := said.Supersede(cfg.Said.File, *ref, *why)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(a.out, "%s заменена записью %s\n", *ref, entry.Ref)
+		return err
 	case "tick":
 		fl := flag.NewFlagSet("said tick", flag.ContinueOnError)
 		dry := fl.Bool("dry-run", false, "напечатать реплики в очереди, модель не звать и ничего не писать")
