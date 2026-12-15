@@ -387,7 +387,7 @@ func fullFacts(r Reading, idle time.Duration) string {
 func approvalTail(r Reading) string {
 	if r.ArmRejected != "" {
 		return fmt.Sprintf(" Строка «да» на это окно (плановый сброс %s) в файле одобрений %s есть, но aguard её не "+
-			"принял: %s. Перепишите строку через `aguard codex approve` по реплике пользователя (coordinator, «Лимиты и темп»).",
+			"принял: %s. Удалите эту строку из файла и запишите заново через `aguard codex approve` по реплике пользователя (coordinator, «Лимиты и темп»): пока она есть, approve на это окно отвечает «уже есть».",
 			r.ResetsAt.Local().Format("02.01 15:04"), r.Account.Approvals, r.ArmRejected)
 	}
 	return fmt.Sprintf(" Строки «да» на это окно (плановый сброс %s) в файле одобрений %s нет.",

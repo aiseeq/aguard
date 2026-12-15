@@ -759,7 +759,7 @@ func TestReviewCodexWarnAndFullLetters(t *testing.T) {
 	// строка «да» есть, но не принята: письмо называет её и причину, а не «строки нет»
 	full.ArmRejected = "нет цитаты"
 	got := fullText(full, planned.Sub(at))
-	for _, want := range []string{"в файле одобрений " + acct.Approvals + " есть, но aguard её не принял: нет цитаты.", "aguard codex approve"} {
+	for _, want := range []string{"в файле одобрений " + acct.Approvals + " есть, но aguard её не принял: нет цитаты.", "Удалите эту строку из файла", "approve на это окно отвечает «уже есть»"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("письмо 100%% с отказом строки:\n%s\nнет %q", got, want)
 		}
