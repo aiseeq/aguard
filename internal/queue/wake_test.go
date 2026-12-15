@@ -225,14 +225,9 @@ func TestWakeLogStuckCanDeliverAfterModeTurnsOn(t *testing.T) {
 		t.Fatal("записанный в log «встал» не повторяется", ns)
 	}
 	w.view.Serious = func(string) bool { return true }
-	modeWake := w.step()
-	if len(modeWake) != 1 || !has(modeWake, KindWake, "master") {
-		t.Fatal("переход log → on перевзводит письмо", modeWake)
-	}
-	w.confirm(modeWake)
 	admin := w.step()
 	if len(admin) != 1 || !has(admin, KindWakeStuck, "admin") {
-		t.Fatal("после реальной доставки «встал» можно отправить админу", admin)
+		t.Fatal("при возврате log → on ожидающий «встал» уходит админу", admin)
 	}
 	w.confirm(admin)
 	for i := 0; i < 3; i++ {
@@ -245,6 +240,69 @@ func TestWakeLogStuckCanDeliverAfterModeTurnsOn(t *testing.T) {
 		if ns := w.step(); len(ns) != 0 {
 			t.Fatalf("после перевзвода %d админу не повторять сигнал", i+1)
 		}
+	}
+}
+
+func TestWakeOnThenLogStuckCanDeliverAdminAfterModeTurnsOn(t *testing.T) {
+	w := newWakeWorld()
+	w.confirm(w.step()) // письмо мастеру доставлено в on
+	w.turn = true
+	w.view.Serious = func(string) bool { return false }
+	loggedStuck := w.step()
+	if len(loggedStuck) != 1 || !has(loggedStuck, KindWakeStuck, "admin") || loggedStuck[0].Serious {
+		t.Fatal("в log «встал» только журналируется", loggedStuck)
+	}
+	w.confirmUnsent(loggedStuck)
+	if got := w.state.Wakes["master"]; !got.Stuck || got.Mode != ModeLog {
+		t.Fatalf("режим записи «встал» должен стать log: %+v", got)
+	}
+
+	w.view.Serious = func(string) bool { return true }
+	admin := w.step()
+	if len(admin) != 1 || !has(admin, KindWakeStuck, "admin") || !admin[0].Serious {
+		t.Fatal("после log → on сигнал админу идёт обычным путём", admin)
+	}
+	w.confirm(admin)
+	if got := w.state.Wakes["master"]; got.Mode != ModeOn || !got.Stuck {
+		t.Fatalf("доставленный сигнал отмечен как on: %+v", got)
+	}
+	if ns := w.step(); len(ns) != 0 {
+		t.Fatal("сигнал админу по тикету/сессии только один", ns)
+	}
+}
+
+func TestWakeUnsentStuckRecordsLogModeEvenWhenNoticeWasSerious(t *testing.T) {
+	w := newWakeWorld()
+	w.confirm(w.step())
+	w.turn = true
+	ns := w.step()
+	if len(ns) != 1 || !has(ns, KindWakeStuck, "admin") {
+		t.Fatal("сначала вычисляется сигнал админу", ns)
+	}
+	// queue.mode=log подавляет доставку, даже если проект сам по себе serious.
+	ns[0].Serious = true
+	w.confirmUnsent(ns)
+	if got := w.state.Wakes["master"]; !got.Stuck || got.Mode != ModeLog {
+		t.Fatalf("не доставленный сигнал должен фиксировать фактический режим log: %+v", got)
+	}
+}
+
+func TestWakeOverdueRearmIsSilentInLogMode(t *testing.T) {
+	w := newWakeWorld()
+	w.confirm(w.step())
+	w.turn = true
+	w.confirm(w.step())
+	w.view.Now = maxTime(w.state.Wakes["master"].At, w.state.Wakes["master"].RearmAt).Add(wakeRearmAfter)
+	w.view.Serious = func(string) bool { return false }
+	for i := 0; i < 3; i++ {
+		if ns := w.step(); len(ns) != 0 {
+			t.Fatalf("перевзвод в log не создаёт письмо или запись, проход %d: %+v", i+1, ns)
+		}
+	}
+	w.view.Serious = func(string) bool { return true }
+	ns := w.step()
+	if len(ns) != 1 || ns[0].Kind != KindWakeRearm || !ns[0].Serious {
+		t.Fatal("в on просроченный перевзвод доставляется и помечен serious", ns)
 	}
 }
 

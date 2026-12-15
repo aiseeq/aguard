@@ -1420,6 +1420,9 @@ func (s *State) confirm(n Notice, v View, sent bool) {
 			}
 		}
 	}
+	if !sent && n.Kind == KindWakeStuck {
+		mode = ModeLog
+	}
 	confirmWakeNotice(s, n, v, mode)
 	confirmWakeRearm(s, n, v, sent)
 }
@@ -1466,6 +1469,7 @@ func confirmWakeNotice(s *State, n Notice, v View, mode string) {
 		w := s.Wakes[n.Master]
 		if w.Ticket == n.Key && w.Session == n.Session {
 			w.Stuck = true
+			w.Mode = mode
 			s.Wakes[n.Master] = w
 		}
 	}
