@@ -159,10 +159,11 @@ type Origin struct {
 	Agent       string // id суб-агента, если задачу запустил он; пусто — сама сессия
 }
 
-// OriginCache keeps per-task transcript positions for the lifetime of the daemon.
+// OriginCache keeps per-task transcript positions and found origins in memory.
 // It is intentionally in-memory: a daemon restart searches from the beginning.
 type OriginCache struct {
-	files map[string]map[string]originPosition
+	files   map[string]map[string]originPosition
+	origins map[string]Origin
 }
 
 type originPosition struct {
@@ -170,7 +171,7 @@ type originPosition struct {
 	offset int64
 }
 
-// RetainTasks drops positions belonging to tasks that are no longer running.
+// RetainTasks drops cached data belonging to tasks that are no longer running.
 func (c *OriginCache) RetainTasks(tasks []Task) {
 	if c == nil {
 		return
@@ -182,6 +183,11 @@ func (c *OriginCache) RetainTasks(tasks []Task) {
 	for id := range c.files {
 		if _, ok := active[id]; !ok {
 			delete(c.files, id)
+		}
+	}
+	for id := range c.origins {
+		if _, ok := active[id]; !ok {
+			delete(c.origins, id)
 		}
 	}
 }
@@ -214,6 +220,12 @@ func (c *OriginCache) savePosition(taskID, file string, info os.FileInfo, offset
 // FindOrigin ищет вызов в беседе из пути вывода и в беседах из снимка процессов задачи; у каждой проверяет
 // транскрипт и суб-агентов.
 func FindOrigin(projects string, t *Task, cache *OriginCache) (Origin, error) {
+	if cache != nil {
+		if o, ok := cache.origins[t.ID]; ok {
+			o.Paths = slices.Clone(o.Paths)
+			return o, nil
+		}
+	}
 	sessionDir := filepath.Dir(filepath.Dir(t.Output))
 	project, session := filepath.Base(filepath.Dir(sessionDir)), filepath.Base(sessionDir)
 	sessions := []string{session}
@@ -249,6 +261,14 @@ func FindOrigin(projects string, t *Task, cache *OriginCache) (Origin, error) {
 			o.Paths = paths
 			if strings.Contains(f, string(filepath.Separator)+"subagents"+string(filepath.Separator)) {
 				o.Agent = strings.TrimPrefix(strings.TrimSuffix(filepath.Base(f), ".jsonl"), "agent-")
+			}
+			if cache != nil {
+				if cache.origins == nil {
+					cache.origins = make(map[string]Origin)
+				}
+				stored := o
+				stored.Paths = slices.Clone(o.Paths)
+				cache.origins[t.ID] = stored
 			}
 			return o, nil
 		}

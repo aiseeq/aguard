@@ -263,13 +263,16 @@ func TestOriginCacheRetainTasks(t *testing.T) {
 	cache := &OriginCache{files: map[string]map[string]originPosition{
 		"active": {"a.jsonl": {}},
 		"gone":   {"b.jsonl": {}},
-	}}
+	}, origins: map[string]Origin{"active": {Found: true}, "gone": {Found: true}}}
 	cache.RetainTasks([]Task{{ID: "active"}})
 	if len(cache.files) != 1 || cache.files["active"] == nil {
 		t.Fatalf("кеш активной задачи потерян: %+v", cache.files)
 	}
 	if _, ok := cache.files["gone"]; ok {
 		t.Fatalf("кеш завершённой задачи остался: %+v", cache.files)
+	}
+	if len(cache.origins) != 1 || !cache.origins["active"].Found {
+		t.Fatalf("неверный кеш происхождения: %+v", cache.origins)
 	}
 }
 
