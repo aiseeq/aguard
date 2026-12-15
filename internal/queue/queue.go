@@ -300,6 +300,8 @@ const highWait = 4 * time.Hour
 // wakeRearmAfter — через час свободный мастер снова получает работу, если прошлое письмо уже кончилось сигналом «встал».
 const wakeRearmAfter = time.Hour
 
+const wakeFormatCurrent = 1
+
 const wakeLine = "есть работа: tk next. Первый тикет не взять: ждёт внешнего (срок, человек, чужой тикет) — tk wait <X> --until <когда и чего>; ждёт своего тикета ID — tk set <ID> --blocks <X>, X — первый; просто не сейчас — оставь открытым, но админу уйдёт «встал»"
 
 // StatusTransferred — состояние строки .transferred.jsonl: тикет ушёл во внешний трекер, у него только заказчик и ключ.
@@ -343,13 +345,14 @@ type ticketState struct {
 	Notes           []string  `json:"notes,omitempty"`
 }
 type Wake struct {
-	Ticket  string    `json:"ticket"`
-	At      time.Time `json:"at"`
-	RearmAt time.Time `json:"rearm_at,omitzero"`
-	Mode    string    `json:"mode"`
-	Session string    `json:"session"`
-	Stuck   bool      `json:"stuck,omitempty"`
-	NoOne   bool      `json:"no_one,omitempty"` // строка «некому сообщить» уже в журнале; сигнал ждёт живого получателя
+	Ticket         string    `json:"ticket"`
+	At             time.Time `json:"at"`
+	RearmAt        time.Time `json:"rearm_at,omitzero"`
+	Mode           string    `json:"mode"`
+	Session        string    `json:"session"`
+	Stuck          bool      `json:"stuck,omitempty"`
+	StuckDelivered bool      `json:"stuck_delivered,omitempty"`
+	NoOne          bool      `json:"no_one,omitempty"` // строка «некому сообщить» уже в журнале; сигнал ждёт живого получателя
 }
 
 type ProjectWake struct {
@@ -369,6 +372,7 @@ type delivery struct {
 }
 
 type State struct {
+	WakeFormat   int                       `json:"wake_format,omitempty"`
 	Seeded       bool                      `json:"seeded"`
 	Tickets      map[string]*ticketState   `json:"tickets,omitempty"`
 	Delivered    map[string]delivery       `json:"delivered,omitempty"`
@@ -1420,10 +1424,7 @@ func (s *State) confirm(n Notice, v View, sent bool) {
 			}
 		}
 	}
-	if !sent && n.Kind == KindWakeStuck {
-		mode = ModeLog
-	}
-	confirmWakeNotice(s, n, v, mode)
+	confirmWakeNotice(s, n, v, mode, sent)
 	confirmWakeRearm(s, n, v, sent)
 }
 
@@ -1459,7 +1460,7 @@ func confirmTicketNotice(st *ticketState, n Notice, v View, m mark) {
 	}
 }
 
-func confirmWakeNotice(s *State, n Notice, v View, mode string) {
+func confirmWakeNotice(s *State, n Notice, v View, mode string, sent bool) {
 	switch n.Kind {
 	case KindWakeAdmin:
 		s.ProjectWakes[n.Dir] = ProjectWake{Ticket: n.Key, At: v.Now, Mode: mode}
@@ -1469,7 +1470,9 @@ func confirmWakeNotice(s *State, n Notice, v View, mode string) {
 		w := s.Wakes[n.Master]
 		if w.Ticket == n.Key && w.Session == n.Session {
 			w.Stuck = true
-			w.Mode = mode
+			if sent {
+				w.StuckDelivered = true
+			}
 			s.Wakes[n.Master] = w
 		}
 	}
@@ -1480,7 +1483,7 @@ func confirmWakeRearm(s *State, n Notice, v View, sent bool) {
 		return
 	}
 	w := s.Wakes[n.To]
-	if w.Ticket == n.Key && w.Session == n.Session && w.Stuck && w.Mode == ModeOn {
+	if w.Ticket == n.Key && w.Session == n.Session && w.Stuck && w.StuckDelivered && w.Mode == ModeOn {
 		w.RearmAt = v.Now
 		s.Wakes[n.To] = w
 	}
@@ -1524,6 +1527,9 @@ func (s *State) ConfirmNote(key, line string) {
 	}
 }
 func (s *State) Save(path string) error {
+	if s.WakeFormat < wakeFormatCurrent {
+		s.WakeFormat = wakeFormatCurrent
+	}
 	b, e := json.MarshalIndent(s, "", "  ")
 	if e != nil {
 		return e
@@ -1533,7 +1539,7 @@ func (s *State) Save(path string) error {
 func LoadState(path string) (State, error) {
 	b, e := os.ReadFile(path)
 	if errors.Is(e, os.ErrNotExist) {
-		return State{}, nil
+		return State{WakeFormat: wakeFormatCurrent}, nil
 	}
 	if e != nil {
 		return State{}, e
@@ -1541,6 +1547,19 @@ func LoadState(path string) (State, error) {
 	var s State
 	if e = json.Unmarshal(b, &s); e != nil {
 		return s, e
+	}
+	if s.WakeFormat < wakeFormatCurrent {
+		for master, w := range s.Wakes {
+			if w.Stuck && w.Mode == ModeOn {
+				// Миграция может дать лишнее письмо мастеру раз в час, но не ложный сигнал админу.
+				w.StuckDelivered = true
+				s.Wakes[master] = w
+			}
+		}
+		s.WakeFormat = wakeFormatCurrent
+		if e = s.Save(path); e != nil {
+			return s, e
+		}
 	}
 	return s, nil
 }
