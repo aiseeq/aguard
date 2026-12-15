@@ -30,6 +30,7 @@ import (
 	"github.com/aiseeq/aguard/internal/night"
 	"github.com/aiseeq/aguard/internal/orphans"
 	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/aguard/internal/pressuredelete"
 	"github.com/aiseeq/aguard/internal/prune"
 	"github.com/aiseeq/aguard/internal/queue"
 	"github.com/aiseeq/aguard/internal/record"
@@ -48,6 +49,7 @@ type Config struct {
 
 	Orphans     orphans.Config    `toml:"orphans"`      // процессы умерших сессий (бывший procguard)
 	Tmp         policy.Config     `toml:"tmp"`          // записи в /tmp (бывший tmpguard)
+	Remove      RemoveConfig      `toml:"remove"`       // общее пакетное удаление с ожиданием давления
 	AgentWrites AgentWritesConfig `toml:"agent_writes"` // дневная сводка новых записей агентов вне структуры
 	Memory      memwatch.Config   `toml:"memory"`       // пики памяти сессий
 	Restart     restart.Config    `toml:"restart"`      // можно ли cl перезапустить сессию
@@ -74,6 +76,25 @@ type Config struct {
 	Ceiling   ceilingwatch.Config   `toml:"ceiling"`
 	Quiet     QuietConfig           `toml:"quiet"`
 	Forkguard ForkguardConfig       `toml:"forkguard"`
+}
+
+// RemoveConfig задаёт общие параметры пакетных удалений.
+type RemoveConfig struct {
+	BatchFiles   int             `toml:"batch_files"`
+	DirtyBytes   policy.Size     `toml:"dirty_writeback"`
+	PSIFullAvg10 float64         `toml:"psi_io_full_avg10"`
+	WaitMax      policy.Duration `toml:"wait_max"`
+}
+
+func (c RemoveConfig) Validate() error {
+	if c.BatchFiles <= 0 || c.DirtyBytes < 0 || c.PSIFullAvg10 < 0 || c.WaitMax.D() < 0 {
+		return errors.New("remove: batch_files > 0, dirty_writeback, psi_io_full_avg10 и wait_max не меньше нуля")
+	}
+	return nil
+}
+
+func (c RemoveConfig) Engine() pressuredelete.Config {
+	return pressuredelete.Config{BatchFiles: c.BatchFiles, DirtyBytes: int64(c.DirtyBytes), PSIFullAvg10: c.PSIFullAvg10, WaitMax: c.WaitMax.D()}
 }
 
 // AgentWritesConfig управляет локальным журналом новых агентских записей.
@@ -189,6 +210,7 @@ func Default(home string) Config {
 		},
 		Orphans:     orphans.Default(home),
 		Tmp:         policy.Default(home),
+		Remove:      RemoveConfig{BatchFiles: 2000, DirtyBytes: 64 << 20, PSIFullAvg10: 1, WaitMax: policy.Duration(30 * time.Second)},
 		AgentWrites: AgentWritesConfig{Mode: "log", Interval: policy.Duration(5 * time.Minute), MinAge: policy.Duration(30 * time.Minute)},
 		Memory:      memwatch.Default(),
 		Restart:     restart.Default(home, record.RuntimeDir()),
@@ -257,6 +279,9 @@ func Load(path, home string, uid int) (Config, error) {
 
 // finish раздаёт общие поля разделам и проверяет их.
 func (c *Config) finish(home string, uid int) error {
+	if err := c.Remove.Validate(); err != nil {
+		return err
+	}
 	admins := make(map[string]string, len(c.Admins))
 	for k, v := range c.Admins {
 		admins[policy.ExpandHome(k, home)] = v
@@ -264,6 +289,8 @@ func (c *Config) finish(home string, uid int) error {
 	c.Admins = admins
 	c.Orphans.Lead, c.Orphans.SendAuth, c.Orphans.Admins = c.Lead, c.SendAuth, maps.Clone(admins)
 	c.Tmp.Lead, c.Tmp.SendAuth, c.Tmp.Escalation.Admins = c.Lead, c.SendAuth, maps.Clone(admins)
+	c.Tmp.Remove = c.Remove.Engine()
+	c.AgentData.Remove = c.Remove.Engine()
 	c.Bgtask.SendAuth = c.SendAuth
 	c.Cpu.Lead, c.Cpu.SendAuth = c.Lead, c.SendAuth
 	c.Disk.Lead, c.Disk.SendAuth = c.Lead, c.SendAuth

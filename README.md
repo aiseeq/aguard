@@ -31,6 +31,7 @@ Run `aguard` without arguments to print the full usage, flags, and subcommands.
 - `aguard quiet`, `aguard quiet on --until <time> [--why <text>] [--by <name>]` (missing `--why`/`--by` or a term beyond 7 days print a finding, not an error), and `aguard quiet off` inspect, enable, or disable quiet mode.
 - `aguard orphans tick` checks for processes left by ended Claude Code sessions. Run with `-dry-run` to inspect a pass.
 - `aguard tmp tick`, `report`, and `send-test` check `/tmp`, summarize recorded usage, or verify message delivery.
+- `aguard rm [flags] PATH...` removes only the named paths in batches and waits for IO pressure; it refuses `/`, `$HOME`, paths outside `$HOME`, `/tmp`, and `/var/tmp`, and requires each target to belong to the current uid.
 - `aguard memory tick` samples session memory; `report` reviews the recorded peaks; `evictors [-since 24h] [-top 15] [-json]` ranks anon-growth candidates during intervals when other cgroups in the user's slice gained swap.
 - `aguard restart ask -pid N` asks whether `cl` may restart a session; useful for inspecting one decision.
 - `aguard waits tick` processes transcript wait and failure events; `report` summarizes them.
@@ -68,6 +69,7 @@ The daemon reads `~/.config/aguard/config.toml` and reloads it on each observer 
 - `[bgtask]`: detection thresholds for forgotten background commands; alerts are enabled by default.
 - `[cpu]`: CPU pressure sampling and alert routing; alerts are enabled by default.
 - `[io]`: I/O and memory pressure stall sampling; freezes are routed to the culprit's owner (letter when harm is ongoing, otherwise a `tk` ticket in its project); `aguard io route` replays the routing over saved cases.
+- `[remove]`: shared batch size and Dirty+Writeback, PSI io full avg10, and wait limits used by automated and manual bulk deletion.
 - `[gui]`: KDE Plasma and Chrome responsiveness sampling; defaults to logging.
 - `[remote]`: detection of remote graft failures; alerts are enabled by default.
 - `[codex]`: Codex weekly limit forecast; notices the lead before an early 100% and at 100%; alerts are enabled by default.

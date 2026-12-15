@@ -17,6 +17,7 @@ import (
 	"github.com/aiseeq/aguard/internal/ioroute"
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/noatime"
+	"github.com/aiseeq/aguard/internal/pressuredelete"
 )
 
 // Сводки случаев фриза: строка и разбор случая, итог за период (`aguard io report`) и перевод
@@ -1099,7 +1100,7 @@ func ioRankedCases(list []iowatch.RankedCases, unit int) string {
 // ioImport — снимки событий прежнего наблюдателя (до сводок случаев) через тот же Recorder, случаи —
 // к сводкам в path. В файл службы (live) — только пока она стоит: при остановке она перепишет его
 // своей памятью.
-func (a *app) ioImport(dir, path string, live, remove bool) error {
+func (a *app) ioImport(ctx context.Context, dir, path string, live, remove bool) error {
 	if live {
 		if err := ioSignal(0); !errors.Is(err, errIONotRunning) {
 			if err == nil {
@@ -1148,10 +1149,15 @@ func (a *app) ioImport(dir, path string, live, remove bool) error {
 	if !remove {
 		return nil
 	}
-	for _, file := range files {
-		if err := os.Remove(file); err != nil {
-			return fmt.Errorf("удалить снимок: %w", err)
-		}
+	appCfg, err := a.config()
+	if err != nil {
+		return err
+	}
+	stats := pressuredelete.Delete(ctx, files, appCfg.Remove.Engine(), func(s pressuredelete.Stats) {
+		fmt.Fprintf(a.out, "Удалено снимков: %d, байт: %d, порций: %d, ожиданий: %d, предел: %d, ошибок: %d\n", s.Files, s.Bytes, s.Batches, s.Waits, s.WaitLimit, len(s.Errors))
+	})
+	if err := errors.Join(stats.Errors...); err != nil {
+		return fmt.Errorf("удалить снимки: %w", err)
 	}
 	return nil
 }

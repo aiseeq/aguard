@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/pressuredelete"
 	"github.com/aiseeq/aguard/internal/record"
 )
 
@@ -88,10 +89,11 @@ type Config struct {
 	Ignore         []string `toml:"ignore"`           // шаблоны путей, которые не учитываются
 	SendAuth       bool     `toml:"-"`                // слать токен peerToken первой строкой
 
-	Policy     LimitsConfig     `toml:"policy"`
-	Pressure   PressureConfig   `toml:"pressure"`
-	Escalation EscalationConfig `toml:"escalation"`
-	Cache      CacheConfig      `toml:"cache"`
+	Policy     LimitsConfig          `toml:"policy"`
+	Pressure   PressureConfig        `toml:"pressure"`
+	Escalation EscalationConfig      `toml:"escalation"`
+	Cache      CacheConfig           `toml:"cache"`
+	Remove     pressuredelete.Config `toml:"-"`
 }
 
 // LimitsConfig — пороги учёта.

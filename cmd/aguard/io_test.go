@@ -706,7 +706,7 @@ func TestImportEventSnapshotsToCases(t *testing.T) {
 		}
 	}
 	path := filepath.Join(t.TempDir(), "cases.jsonl")
-	if err := a.ioImport(dir, path, false, true); err != nil {
+	if err := a.ioImport(context.Background(), dir, path, false, true); err != nil {
 		t.Fatal(err)
 	}
 	got, err := iowatch.LoadCases(path)

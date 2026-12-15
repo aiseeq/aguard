@@ -25,6 +25,7 @@ import (
 	"github.com/aiseeq/aguard/internal/guide"
 	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/aguard/internal/pressuredelete"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/report"
 	"github.com/aiseeq/aguard/internal/track"
@@ -533,7 +534,7 @@ func (a *app) tmpRoundContext(ctx context.Context, cfg *policy.Config, dry bool)
 		cfg.Mode, policy.OverText(items, allGroups, factor), len(sums), policy.Count(sums), policy.Count(deferred), tmpLitterLogText(litter)))
 	if dry {
 		a.printDry(cfg, allGroups, sums, deferred, now)
-		a.caches(cfg, tmpItems, true)
+		a.caches(ctx, cfg, tmpItems, true)
 		return nil
 	}
 	var texts []byte
@@ -580,7 +581,7 @@ func (a *app) tmpRoundContext(ctx context.Context, cfg *policy.Config, dry bool)
 			a.warn("tmp", "последние сводки", "err", err)
 		}
 	}
-	a.caches(cfg, tmpItems, false)
+	a.caches(ctx, cfg, tmpItems, false)
 	return a.saveUserState(st)
 }
 
@@ -887,7 +888,7 @@ func restoreTmpAlerts(st *policy.UserState, lines []policy.Line, prev map[string
 
 // caches — общие кеши: при превышении размера чистим старое содержимое
 // (только в alert и только своё; в observe и dry-run — запись в журнал).
-func (a *app) caches(cfg *policy.Config, items []policy.Item, dry bool) {
+func (a *app) caches(ctx context.Context, cfg *policy.Config, items []policy.Item, dry bool) {
 	for i := range items {
 		it := &items[i]
 		if it.Class != policy.ClassCache || it.Entry.Bytes <= int64(cfg.Cache.Max) {
@@ -901,8 +902,8 @@ func (a *app) caches(cfg *policy.Config, items []policy.Item, dry bool) {
 			}
 			continue
 		}
-		c := cleanOld(it.Entry.Path, time.Now().Add(-cfg.Cache.CleanOlder.D()), a.uid)
-		a.log.Info("aguard tmp: кеш почищен", "path", it.Entry.Path, "files", c.files, "bytes", policy.HumanBytes(c.freed))
+		c := cleanOldWithConfig(ctx, it.Entry.Path, time.Now().Add(-cfg.Cache.CleanOlder.D()), a.uid, cfg.Remove)
+		a.log.Info("aguard tmp: кеш почищен", "path", it.Entry.Path, "files", c.files, "bytes", policy.HumanBytes(c.freed), "batches", c.batches, "waits", c.waits, "wait_limit", c.waitLimit)
 		a.note("tmp", "cleaned", it.Entry.Path, "", c.freed, "bytes")
 		if c.failed > 0 {
 			a.warn("tmp", "часть кеша не почищена", "path", it.Entry.Path, "failed", c.failed, "first", c.first)
@@ -912,10 +913,13 @@ func (a *app) caches(cfg *policy.Config, items []policy.Item, dry bool) {
 
 // cleaned — итог чистки кеша: сколько файлов снято и места освободилось, сколько не вышло и первая ошибка.
 type cleaned struct {
-	files  int
-	freed  int64
-	failed int
-	first  error
+	files     int
+	freed     int64
+	batches   int64
+	waits     int64
+	waitLimit int64
+	failed    int
+	first     error
 }
 
 func (c *cleaned) fail(err error) {
@@ -929,9 +933,42 @@ func (c *cleaned) fail(err error) {
 // с cutoff, затем опустевшие папки (кроме самой папки кеша). Файлы, ушедшие
 // во время обхода, ошибкой не считаются: кеш живёт своей жизнью.
 func cleanOld(root string, cutoff time.Time, uid int) cleaned {
+	return cleanOldWithConfig(context.Background(), root, cutoff, uid, pressuredelete.Defaults())
+}
+
+func cleanOldWithConfig(ctx context.Context, root string, cutoff time.Time, uid int, rmConfig pressuredelete.Config) cleaned {
 	var c cleaned
-	var dirs []string
+	dirs, files := oldCandidates(ctx, root, cutoff, uid, &c)
+	removed := pressuredelete.Delete(ctx, files, rmConfig, nil)
+	c.files = int(removed.Files)
+	c.freed = removed.Bytes
+	c.batches = removed.Batches
+	c.waits = removed.Waits
+	c.waitLimit = removed.WaitLimit
+	for _, err := range removed.Errors {
+		if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, context.Canceled) {
+			c.fail(err)
+		}
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if ctx.Err() != nil {
+			break
+		}
+		// удаляется только пустая папка; непустая или уже ушедшая — не ошибка
+		err := os.Remove(dirs[i])
+		if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, syscall.EEXIST) {
+			c.fail(err)
+		}
+	}
+	return c
+}
+
+func oldCandidates(ctx context.Context, root string, cutoff time.Time, uid int, c *cleaned) ([]string, []string) {
+	var dirs, files []string
 	walkErr := noatime.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
 				c.fail(err)
@@ -955,27 +992,13 @@ func cleanOld(root string, cutoff time.Time, uid int) cleaned {
 		if !ok || at.uid != uid || at.mtime.After(cutoff) || at.atime.After(cutoff) {
 			return nil
 		}
-		if err := os.Remove(p); err != nil {
-			if !errors.Is(err, fs.ErrNotExist) {
-				c.fail(err)
-			}
-			return nil
-		}
-		c.files++
-		c.freed += at.blocks * 512
+		files = append(files, p)
 		return nil
 	})
-	if walkErr != nil {
+	if walkErr != nil && !errors.Is(walkErr, context.Canceled) {
 		c.fail(walkErr)
 	}
-	for i := len(dirs) - 1; i >= 0; i-- {
-		// удаляется только пустая папка; непустая или уже ушедшая — не ошибка
-		err := os.Remove(dirs[i])
-		if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, syscall.EEXIST) {
-			c.fail(err)
-		}
-	}
-	return c
+	return dirs, files
 }
 
 func (a *app) tmpReport(cfg *policy.Config, since time.Duration) error {

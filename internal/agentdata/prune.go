@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/aguard/internal/pressuredelete"
 	cleanupprune "github.com/aiseeq/aguard/internal/prune"
 	"golang.org/x/sys/unix"
 )
@@ -35,6 +36,7 @@ type Config struct {
 	// TicketRoots overrides the project map when supplied; roots may include
 	// archive folders or docs/tasks-archive directly.
 	TicketRoots map[string][]string
+	Remove      pressuredelete.Config
 }
 
 type Hooks struct {
@@ -408,7 +410,7 @@ func pruneTrash(ctx context.Context, c Config, now time.Time, yield func(context
 		}
 		path := filepath.Join(root, date.Name())
 		if c.Mode == ModeAct {
-			if err := pruneTrashDate(ctx, path, yield, report); err != nil {
+			if err := pruneTrashDate(ctx, path, yield, report, c.Remove); err != nil {
 				if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, fs.ErrNotExist) {
 					continue
 				}
@@ -421,19 +423,21 @@ func pruneTrash(ctx context.Context, c Config, now time.Time, yield func(context
 	return nil
 }
 
-func pruneTrashDate(ctx context.Context, path string, yield func(context.Context) error, report *Report) error {
+func pruneTrashDate(ctx context.Context, path string, yield func(context.Context) error, report *Report, removeConfig pressuredelete.Config) error {
 	children, err := os.ReadDir(path)
 	if err != nil {
 		return fmt.Errorf("read trash date directory %s: %w", path, err)
 	}
+	var paths []string
 	for _, child := range children {
 		if err := cleanupprune.Yield(ctx, yield); err != nil {
 			return err
 		}
-		childPath := filepath.Join(path, child.Name())
-		if err := os.RemoveAll(childPath); err != nil {
-			report.EntryErrors = append(report.EntryErrors, EntryError{childPath, err.Error()})
-		}
+		paths = append(paths, filepath.Join(path, child.Name()))
+	}
+	removed := pressuredelete.Delete(ctx, paths, removeConfig, nil)
+	for _, removeErr := range removed.Errors {
+		report.EntryErrors = append(report.EntryErrors, EntryError{path, removeErr.Error()})
 	}
 	return os.Remove(path)
 }

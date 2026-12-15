@@ -308,6 +308,8 @@ func (a *app) dispatch(ctx context.Context, cmd string, args []string) error {
 
 func (a *app) dispatchLate(ctx context.Context, cmd string, args []string) error {
 	switch cmd {
+	case "rm":
+		return a.rmCmd(ctx, args)
 	case "queue":
 		return a.queueCmd(ctx, args)
 	case "forkguard":
@@ -329,6 +331,7 @@ func (a *app) dispatchLate(ctx context.Context, cmd string, args []string) error
 func usage() {
 	fmt.Fprintln(os.Stderr, `использование:
   aguard run
+  aguard rm [флаги] PATH...                         пакетное удаление с ожиданием давления; только ваш HOME, /tmp, /var/tmp
   aguard forkguard run [-for duration] | tick
   aguard guide [вид|наблюдатель]
   aguard orphans tick [-dry-run] [-min-dead 0s]
