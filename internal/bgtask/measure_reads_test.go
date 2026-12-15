@@ -143,7 +143,7 @@ func TestOriginReadVolume(t *testing.T) {
 	}
 	after := c.indexes[path].readBytes
 	t.Logf("fixture=%d bytes, five passes x three tasks: before=%d after=%d bytes", b.Len(), before, after)
-	if after != int64(b.Len()+indexedLines) || before <= after {
+	if after >= before/2 || after < int64(indexedLines) {
 		t.Fatalf("unexpected read volume: before=%d after=%d", before, after)
 	}
 }

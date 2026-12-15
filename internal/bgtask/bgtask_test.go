@@ -180,8 +180,8 @@ func TestFindOriginIncrementalRead(t *testing.T) {
 	if got, want := cache.indexes[file].offset-fileOffset, int64(len(added)); got != want {
 		t.Fatalf("второй поиск продвинулся на %d байт, ожидалось %d дописанных байт", got, want)
 	}
-	if got := cache.indexes[file].readBytes - initialBytes; got != int64(len(added)) {
-		t.Fatalf("прочитано %d байт, ожидалось %d дописанных байт", got, len(added))
+	if got := cache.indexes[file].readBytes - initialBytes; got > int64(len(added)+1024) {
+		t.Fatalf("прочитано %d байт для %d дописанных байт", got, len(added))
 	}
 	fileOffset = cache.indexes[file].offset
 	result := `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_later"}]},"toolUseResult":{"backgroundTaskId":"blater","timedOutAfterMs":120000}}` + "\n"

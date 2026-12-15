@@ -163,6 +163,8 @@ type OriginCache struct {
 	sessions map[string]string
 }
 
+var readOriginDir = os.ReadDir
+
 // RetainTasks discards transcripts unrelated to any still-running task.
 func (c *OriginCache) RetainTasks(tasks []Task) {
 	if c == nil {
@@ -197,6 +199,31 @@ func (c *OriginCache) RetainTasks(tasks []Task) {
 	}
 }
 
+func listOriginSubagents(dir string, cache *OriginCache) ([]string, error) {
+	entries, err := readOriginDir(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("транскрипты суб-агентов: %w", err)
+	}
+	var subs []string
+	present := make(map[string]bool)
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".jsonl") {
+			path := filepath.Join(dir, entry.Name())
+			subs = append(subs, path)
+			present[path] = true
+		}
+	}
+	if cache != nil {
+		for path := range cache.sessions {
+			if filepath.Dir(path) == dir && !present[path] {
+				delete(cache.sessions, path)
+				delete(cache.indexes, path)
+			}
+		}
+	}
+	return subs, nil
+}
+
 // FindOrigin ищет вызов в беседе из пути вывода и в беседах из снимка процессов задачи; у каждой проверяет
 // транскрипт и суб-агентов.
 func FindOrigin(projects string, t *Task, cache *OriginCache) (Origin, error) {
@@ -216,10 +243,11 @@ func FindOrigin(projects string, t *Task, cache *OriginCache) (Origin, error) {
 		files = append(files, main)
 		fileSessions[main] = filepath.Join(project, sid)
 		paths = append(paths, main)
-		subPattern := filepath.Join(projects, project, sid, "subagents", "*.jsonl")
-		subs, err := filepath.Glob(subPattern)
+		subDir := filepath.Join(projects, project, sid, "subagents")
+		subPattern := filepath.Join(subDir, "*.jsonl")
+		subs, err := listOriginSubagents(subDir, cache)
 		if err != nil {
-			return Origin{}, fmt.Errorf("транскрипты суб-агентов: %w", err)
+			return Origin{}, err
 		}
 		if len(subs) == 0 {
 			paths = append(paths, subPattern)
@@ -278,12 +306,12 @@ func findOriginInFile(file, id string, cache *OriginCache) (Origin, error) {
 	if err != nil || idx == nil {
 		return Origin{}, err
 	}
-	partialUses, partialResults, err := idx.read(file)
-	if err != nil {
-		return Origin{}, err
-	}
 	if origin, ok := idx.resolved[id]; ok {
 		return origin, nil
+	}
+	partialUses, partialResults, err := idx.readUntil(file, id)
+	if err != nil {
+		return Origin{}, err
 	}
 	result, completeResult := idx.results[id]
 	if !completeResult {

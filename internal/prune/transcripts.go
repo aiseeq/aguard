@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/crc64"
 	"io"
 	"io/fs"
 	"os"
@@ -22,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/aguard/internal/transcriptcrc"
 )
 
 var openLiveTranscript = os.Open
@@ -32,9 +32,7 @@ const transcriptIndexVersion = 3
 // scratchpadDirectoryRE: the session start record of a main or subagent transcript naming its claude-1000/s/<N>.
 var scratchpadDirectoryRE = regexp.MustCompile(`"scratchpadDirectory"\s*:\s*"[^"\n]*/` + regexp.QuoteMeta(scratchpadRefPrefix) + `([0-9]{12})(?:/[^"\n]*)?"`)
 
-var crcTable = crc64.MakeTable(crc64.ECMA)
-
-var errTranscriptShort = errors.New("transcript shorter than its indexed offset")
+var errTranscriptShort = transcriptcrc.Short
 
 // transcriptFile is what one transcript has given so far: its identity, how far it was read, and what it names.
 // A file with the same device, inode, size and mtime (nanoseconds) is not read again. A grown one is read from
@@ -277,16 +275,9 @@ func (x *transcriptIndex) seal(in *os.File, file *transcriptFile) error {
 }
 
 func (x *transcriptIndex) crcAt(in *os.File, from, to int64) (uint64, error) {
-	buf := make([]byte, to-from)
-	n, err := in.ReadAt(buf, from)
-	x.bytesRead += int64(n)
-	if n == len(buf) {
-		return crc64.Checksum(buf, crcTable), nil
-	}
-	if err == nil || errors.Is(err, io.EOF) {
-		err = errTranscriptShort
-	}
-	return 0, fmt.Errorf("read tail: %w", err)
+	sum, n, err := transcriptcrc.At(in, from, to)
+	x.bytesRead += n
+	return sum, err
 }
 
 // walkAllTranscripts visits main transcripts <project>/*.jsonl (session: the UUID of the file name) and
