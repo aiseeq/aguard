@@ -90,7 +90,10 @@ func TestRouteCandidatesMatchLegacyAcrossChangesAndReload(t *testing.T) {
 	threshold := alertCase(at.Add(20*time.Minute), 3_000)
 	oldFreeze := iowatch.Case{Start: at.Add(-24 * time.Hour), End: at.Add(-24 * time.Hour), UserFreeze: &iowatch.UserFreeze{Routed: true}}
 	freeze := iowatch.Case{Start: at.Add(time.Second), End: at.Add(time.Second), UserFreeze: &iowatch.UserFreeze{}}
-	initial := []iowatch.Case{fresh, night, threshold, oldFreeze, freeze}
+	mergePendingFreeze := iowatch.Case{Start: at.Add(5 * time.Hour), End: at.Add(5 * time.Hour), UserFreeze: &iowatch.UserFreeze{}}
+	mergeTail := alertCase(at.Add(10*time.Hour), 12_000)
+	mergeTail.AlertRouted = true
+	initial := []iowatch.Case{fresh, night, threshold, oldFreeze, freeze, mergePendingFreeze, mergeTail}
 	// Keep spare capacity so appends in later steps retain the backing array. This
 	// exercises incremental indexing instead of the replacement/rebuild path.
 	indexed.cases = make([]iowatch.Case, len(initial), 16)
@@ -107,6 +110,9 @@ func TestRouteCandidatesMatchLegacyAcrossChangesAndReload(t *testing.T) {
 		}
 		if indexedLog.String() != legacyLog.String() {
 			t.Fatalf("step %s route log differs\nindexed: %s\nlegacy:  %s", step, indexedLog.String(), legacyLog.String())
+		}
+		if indexed.route.Pending() != legacy.route.Pending() {
+			t.Fatalf("step %s deferred letters differ: indexed=%d legacy=%d", step, indexed.route.Pending(), legacy.route.Pending())
 		}
 		indexedJobs, legacyJobs := drainRouteTicketJobs(indexed), drainRouteTicketJobs(legacy)
 		if !reflect.DeepEqual(indexedJobs, legacyJobs) {
@@ -150,6 +156,9 @@ func TestRouteCandidatesMatchLegacyAcrossChangesAndReload(t *testing.T) {
 		s.cases = iowatch.MergeCases(s.cases, []iowatch.Case{alertCase(at.Add(3*time.Hour), 9_000)}, at.Add(-48*time.Hour))
 	}
 	step("after merge", at.Add(4*time.Hour))
+	// The merge inserts a case before mergePendingFreeze and shifts its index.
+	// Route it before reload can independently force a rebuild.
+	step("after merge shifted pending freeze", at.Add(6*time.Hour))
 
 	// Persist and reload the route flags, as on process restart.
 	for _, s := range []*ioService{indexed, legacy} {
@@ -163,7 +172,7 @@ func TestRouteCandidatesMatchLegacyAcrossChangesAndReload(t *testing.T) {
 		}
 		s.cases = loaded
 	}
-	step("after reload", at.Add(5*time.Hour))
+	step("after reload", at.Add(7*time.Hour))
 }
 
 // drainRouteTicketJobs snapshots and clears queued jobs so each step can compare
