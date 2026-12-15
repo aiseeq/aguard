@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 )
 
 // wakeBusy — кому в этом проходе уже идёт письмо, которое и так его разбудит.
@@ -12,7 +13,7 @@ func wakeBusy(notices []Notice) map[string]bool {
 	busy := map[string]bool{}
 	for i := range notices {
 		switch notices[i].Kind {
-		case KindCrit, KindCritCopy, KindHigh, KindHighAdmin, KindWake, KindWakeStuck:
+		case KindCrit, KindCritCopy, KindHigh, KindHighAdmin, KindWake, KindWakeRearm, KindWakeStuck:
 			busy[notices[i].To] = true
 		}
 	}
@@ -166,10 +167,10 @@ func (s *State) wakeDecide(master, session string, first, project Ticket, v View
 	if !exists || w.Ticket != first.Key || w.Session != session || serious && w.Mode == ModeLog {
 		return Notice{To: master, Kind: KindWake, Key: first.Key, Session: session, Serious: serious, Line: wakeLine}, true
 	}
-	if (w.Stuck || w.NoOne) && v.Now.Sub(w.At) >= wakeRearmAfter {
-		return Notice{To: master, Kind: KindWake, Key: first.Key, Session: session, Serious: serious, Line: wakeLine}, true
-	}
-	if wakeStuckSent(w) || w.Stuck && !serious {
+	if w.Stuck {
+		if w.Mode == ModeOn && v.Now.Sub(maxTime(w.At, w.RearmAt)) >= wakeRearmAfter {
+			return Notice{To: master, Kind: KindWakeRearm, Key: first.Key, Session: session, Serious: true, Line: wakeLine}, true
+		}
 		return Notice{}, false
 	}
 	if v.TurnAfter == nil || !v.TurnAfter(master, w.At) {
@@ -188,13 +189,11 @@ func (s *State) wakeDecide(master, session string, first, project Ticket, v View
 	return Notice{To: to, Kind: KindWakeStuck, Master: master, Session: session, Key: first.Key, Serious: serious, Line: line}, true
 }
 
-// Старый stuck в боевом режиме означал доставку, в log — запись в журнале. После первого нового подтверждения
-// исход записан явно и не теряется при перевзводе, который меняет Mode.
-func wakeStuckSent(w Wake) bool {
-	if w.StuckOutcome != "" {
-		return w.StuckOutcome == "sent"
+func maxTime(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
 	}
-	return w.Stuck && w.Mode == ModeOn
+	return a
 }
 
 // WakeTicket создаёт сведения о проекте или первом тикете для будильника.
