@@ -138,6 +138,9 @@ func TestRMRejectsDotAndDotDotFinalComponents(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
+	// «.» и «./» — относительно текущего каталога: без перехода это был бы каталог пакета в исходном
+	// дереве, и сломанная защита удалила бы исходники (ревью раунда 5).
+	t.Chdir(proj)
 	for _, arg := range []string{".", "./", proj + "/..", link + "/."} {
 		t.Run(arg, func(t *testing.T) {
 			a, _ := reviewApp(t, home)
@@ -148,6 +151,9 @@ func TestRMRejectsDotAndDotDotFinalComponents(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(target, "keep")); err != nil {
 		t.Fatalf("link target was changed: %v", err)
+	}
+	if _, err := os.Stat(proj); err != nil {
+		t.Fatalf("current directory was removed: %v", err)
 	}
 }
 
