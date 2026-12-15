@@ -271,11 +271,20 @@ var queueReasons = expectedReasons[:2]
 // и брокером без WORKER_PC_TREES (поломка) — без текста не различить, считаем поломкой (remote-queue-timeout-code).
 const queueTimeoutCode = "queue_timeout"
 
+// queueCancelledCode — тот же статус worker при {control} в remote_heavy (graft remote-heavy-requeue): задача
+// ждала в очередях ноута и PC сразу, ноут впустил раньше, и graft отменил попытку на PC. Штатная гонка очередей.
+const queueCancelledCode = "cancelled"
+
+// queueCode — код статуса worker о занятой очереди PC.
+func queueCode(reason string) bool {
+	return reason == queueTimeoutCode || reason == queueCancelledCode
+}
+
 const treeLockPrefix = "run exited 125: pc: замок дерева "
 
 // Expected — штатный отказ переноса на PC, а не поломка удалённого пути.
 func Expected(e Event) bool {
-	if e.Reason == queueTimeoutCode {
+	if queueCode(e.Reason) {
 		return true
 	}
 	for _, r := range expectedReasons {
@@ -295,7 +304,7 @@ func Expected(e Event) bool {
 
 // Queued — событие о занятой очереди PC.
 func Queued(e Event) bool {
-	if e.Reason == queueTimeoutCode {
+	if queueCode(e.Reason) {
 		return true
 	}
 	for _, r := range queueReasons {
