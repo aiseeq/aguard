@@ -208,3 +208,53 @@ func TestCleanOldRechecksFileAfterPressureWait(t *testing.T) {
 		t.Fatalf("refreshed file removed: %v", err)
 	}
 }
+
+func TestCleanOldStopsOnUnavailablePressureSource(t *testing.T) {
+	root := t.TempDir()
+	old := time.Now().Add(-48 * time.Hour)
+	for _, name := range []string{"a", "b", "c"} {
+		p := filepath.Join(root, name)
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := pressuredelete.Config{BatchFiles: 1, DirtyBytes: 1, PSIFullAvg10: 1, WaitMax: 0,
+		ReadMemInfo: func() (int64, error) { return 0, nil },
+		ReadPSI:     func() (float64, error) { return 0, errors.New("PSI unavailable") },
+	}
+	c := cleanOldWithConfig(context.Background(), root, time.Now().Add(-time.Hour), os.Getuid(), cfg)
+	if c.files != 1 || c.failed == 0 || !errors.Is(c.first, pressuredelete.ErrPressureRead) {
+		t.Fatalf("cleaned=%+v", c)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "a")); !os.IsNotExist(err) {
+		t.Fatalf("completed unlink was not preserved: %v", err)
+	}
+	for _, name := range []string{"b", "c"} {
+		if _, err := os.Lstat(filepath.Join(root, name)); err != nil {
+			t.Fatalf("continued after unavailable pressure source, %s gone: %v", name, err)
+		}
+	}
+}
+
+func TestRemoveOldDirsRespectsSyntheticOwner(t *testing.T) {
+	root := t.TempDir()
+	owned := filepath.Join(root, "owned")
+	if err := os.Mkdir(owned, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var c cleaned
+	calls := 0
+	removeOldDirsWith(context.Background(), []string{owned}, os.Getuid()+1, &c, func(string, int) error {
+		calls++
+		return nil
+	})
+	if calls != 0 {
+		t.Fatal("attempted to remove a directory with a different uid")
+	}
+	if _, err := os.Lstat(owned); err != nil {
+		t.Fatalf("directory with different uid was removed: %v", err)
+	}
+}

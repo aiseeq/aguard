@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -1159,11 +1160,7 @@ func preflightDirAtWithStat(parentFD int, name string, rootDev, rootMountID uint
 	if err := verifyDirectoryMount(fd, name, rootDev, rootMountID); err != nil {
 		return err
 	}
-	entries, err := dir.ReadDir(-1)
-	if err != nil {
-		return fmt.Errorf("read for mount preflight %s: %w", name, err)
-	}
-	for _, entry := range entries {
+	if err := eachDirectoryEntry(dir, func(entry os.DirEntry) error {
 		if err := yield(ctx); err != nil {
 			return err
 		}
@@ -1182,6 +1179,9 @@ func preflightDirAtWithStat(parentFD int, name string, rootDev, rootMountID uint
 				return err
 			}
 		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("read for mount preflight %s: %w", name, err)
 	}
 	return nil
 }
@@ -1209,20 +1209,19 @@ func removeDirAtPaced(parentFD int, name string, rootDev, rootMountID uint64, yi
 	if err := allowDirWrite(fd, name); err != nil {
 		return closeDirectoryAfterError(dir, err)
 	}
-	entries, err := dir.ReadDir(-1)
-	if err != nil {
-		return closeDirectoryAfterError(dir, fmt.Errorf("read session directory %s: %w", name, err))
-	}
-	for _, entry := range entries {
+	if err := eachDirectoryEntry(dir, func(entry os.DirEntry) error {
 		if err := yield(ctx); err != nil {
-			return closeDirectoryAfterError(dir, err)
+			return err
 		}
 		if err := ctx.Err(); err != nil {
-			return closeDirectoryAfterError(dir, err)
+			return err
 		}
 		if err := removeSessionEntryPaced(fd, name, entry.Name(), rootDev, rootMountID, yield, ctx, afterUnlink); err != nil {
-			return closeDirectoryAfterError(dir, err)
+			return err
 		}
+		return nil
+	}); err != nil {
+		return closeDirectoryAfterError(dir, fmt.Errorf("read session directory %s: %w", name, err))
 	}
 	if err := dir.Close(); err != nil {
 		return fmt.Errorf("close session directory %s: %w", name, err)
@@ -1456,16 +1455,14 @@ func removeOwnedDirectoryAt(ctx context.Context, parentFD int, name string, root
 		dir.Close()
 		return err
 	}
-	entries, err := dir.ReadDir(-1)
-	if err != nil {
-		dir.Close()
-		return fmt.Errorf("read owned directory %s: %w", name, err)
-	}
-	for _, entry := range entries {
+	if err := eachDirectoryEntry(dir, func(entry os.DirEntry) error {
 		if err := removeOwnedAt(ctx, fd, entry.Name(), rootDev, rootMount, uid, afterUnlink); err != nil {
-			dir.Close()
 			return err
 		}
+		return nil
+	}); err != nil {
+		dir.Close()
+		return fmt.Errorf("read owned directory %s: %w", name, err)
 	}
 	if err = dir.Close(); err != nil {
 		return fmt.Errorf("close owned directory %s: %w", name, err)
@@ -1473,13 +1470,27 @@ func removeOwnedDirectoryAt(ctx context.Context, parentFD int, name string, root
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if err := requireOwner(actual.Uid, uid); err != nil {
-		return err
-	}
 	if err := nameStillPointsTo(parentFD, name, actual); err != nil {
 		return err
 	}
 	return unix.Unlinkat(parentFD, name, unix.AT_REMOVEDIR)
+}
+
+func eachDirectoryEntry(dir *os.File, visit func(os.DirEntry) error) error {
+	for {
+		entries, err := dir.ReadDir(128)
+		for _, entry := range entries {
+			if visitErr := visit(entry); visitErr != nil {
+				return visitErr
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 func nameStillPointsTo(parentFD int, name string, opened unix.Stat_t) error {

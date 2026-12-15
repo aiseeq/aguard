@@ -914,7 +914,9 @@ func (a *app) caches(ctx context.Context, cfg *policy.Config, items []policy.Ite
 	}
 	pacer.Flush()
 	s := pacer.Stats()
-	a.log.Info("aguard tmp: сводка пакетного удаления кешей", "files", s.Files, "bytes", s.Bytes, "batches", s.Batches, "waits", s.Waits, "waited", s.Waited, "wait_limit", s.WaitLimit, "pressure_read_errors", s.PressureReadErrors)
+	if !dry && (s.Files > 0 || s.Waits > 0) {
+		a.log.Info("aguard tmp: сводка пакетного удаления кешей", "files", s.Files, "bytes", s.Bytes, "batches", s.Batches, "waits", s.Waits, "waited", s.Waited, "wait_limit", s.WaitLimit, "pressure_read_errors", s.PressureReadErrors)
+	}
 }
 
 // cleaned — итог чистки кеша: сколько файлов снято и места освободилось, сколько не вышло и первая ошибка.
@@ -1031,6 +1033,10 @@ func eligibleForCleanOld(current *unix.Stat_t, uid int, cutoff time.Time) bool {
 }
 
 func removeOldDirs(ctx context.Context, dirs []string, uid int, c *cleaned) {
+	removeOldDirsWith(ctx, dirs, uid, c, prune.RemoveEmptyOwnedDir)
+}
+
+func removeOldDirsWith(ctx context.Context, dirs []string, uid int, c *cleaned, removeEmpty func(string, int) error) {
 	for i := len(dirs) - 1; i >= 0; i-- {
 		if ctx.Err() != nil {
 			c.fail(ctx.Err())
@@ -1049,7 +1055,7 @@ func removeOldDirs(ctx context.Context, dirs []string, uid int, c *cleaned) {
 		if !ok || t.uid != uid || !fi.IsDir() || fi.Mode()&fs.ModeSymlink != 0 {
 			continue
 		}
-		err := prune.RemoveEmptyOwnedDir(dirs[i], uid)
+		err := removeEmpty(dirs[i], uid)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, syscall.EEXIST) {
 			c.fail(err)
 		}

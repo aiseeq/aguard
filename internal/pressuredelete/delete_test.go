@@ -74,6 +74,33 @@ func TestPacerRequiresBothPressureSignalsBelowThreshold(t *testing.T) {
 	}
 }
 
+func TestPacerWaitsWhenEitherPressureSignalIsAtOrAboveThreshold(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		dirty int64
+		psi   float64
+	}{
+		{name: "dirty high", dirty: 11, psi: 0},
+		{name: "psi equal", dirty: 0, psi: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(0, 0)
+			p := New(Config{BatchFiles: 1, DirtyBytes: 10, PSIFullAvg10: 1, WaitMax: time.Second, PollInterval: time.Second,
+				Now: func() time.Time { return now }, ReadMemInfo: func() (int64, error) { return tc.dirty, nil },
+				ReadPSI: func() (float64, error) { return tc.psi, nil },
+				Sleep:   func(_ context.Context, d time.Duration) error { now = now.Add(d); return nil },
+			})
+			p.Done(1)
+			if err := p.Tick(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if s := p.Stats(); s.WaitLimit != 1 || s.Waits != 1 {
+				t.Fatalf("stats=%+v", s)
+			}
+		})
+	}
+}
+
 func TestPacerDoesNotCountAWaitWhenPressureIsAlreadyClear(t *testing.T) {
 	now := time.Unix(0, 0)
 	dirty, psi := int64(0), 0.0

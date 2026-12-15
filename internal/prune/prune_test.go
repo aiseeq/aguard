@@ -109,6 +109,176 @@ func TestRemoveOwnedAtRejectsChildSwappedToSymlink(t *testing.T) {
 	}
 }
 
+func TestRemoveOwnedTreePacesTopLevelRegularFile(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "one-file")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var calls int
+	err := RemoveOwnedTree(context.Background(), file, os.Getuid(), func(n int64) error {
+		calls++
+		if n <= 0 {
+			t.Fatalf("invalid bytes=%d", n)
+		}
+		return nil
+	})
+	if err != nil || calls != 1 {
+		t.Fatalf("err=%v afterUnlink calls=%d", err, calls)
+	}
+}
+
+func TestRemoveRootEntryPacesTopLevelRegularFile(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "one-file"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pc := pressuredelete.New(pressuredelete.Config{BatchFiles: 1, DirtyBytes: 10, PSIFullAvg10: 1, WaitMax: time.Second,
+		ReadMemInfo: func() (int64, error) { return 0, nil }, ReadPSI: func() (float64, error) { return 0, nil },
+	})
+	item := &Candidate{ID: "candidate"}
+	pass := scanPass{ctx: context.Background(), hooks: Hooks{Live: func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }}, pacer: pc, owners: map[string]map[string]bool{}}
+	err := removeRootEntryPaced(root, "one-file", func(context.Context) error { return nil }, context.Background(), nil, pass.afterUnlinkFor(item, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := pc.Stats(); s.Files != 1 || s.Batches != 1 {
+		t.Fatalf("top-level file not paced: %+v", s)
+	}
+}
+
+func TestAfterUnlinkOnlyChecksLiveAfterActualWait(t *testing.T) {
+	pc := pressuredelete.New(pressuredelete.Config{BatchFiles: 1, DirtyBytes: 10, PSIFullAvg10: 1, WaitMax: time.Second,
+		ReadMemInfo: func() (int64, error) { return 0, nil }, ReadPSI: func() (float64, error) { return 0, nil },
+	})
+	calls := 0
+	pass := scanPass{ctx: context.Background(), hooks: Hooks{Live: func(context.Context) (map[string]bool, error) {
+		calls++
+		return nil, errors.New("unexpected live check")
+	}}, pacer: pc}
+	if err := pass.afterUnlinkFor(&Candidate{ID: "candidate"}, "")(1); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 {
+		t.Fatalf("Live called without a pressure wait: %d", calls)
+	}
+}
+
+func TestAfterUnlinkMatchesLowercaseLiveOwner(t *testing.T) {
+	now := time.Unix(0, 0)
+	dirty, psi := int64(10), 2.0
+	pc := pressuredelete.New(pressuredelete.Config{BatchFiles: 1, DirtyBytes: 1, PSIFullAvg10: 1, WaitMax: time.Second, PollInterval: time.Second,
+		Now: func() time.Time { return now }, ReadMemInfo: func() (int64, error) { return dirty, nil }, ReadPSI: func() (float64, error) { return psi, nil },
+		Sleep: func(_ context.Context, d time.Duration) error { now = now.Add(d); dirty, psi = 0, 0; return nil },
+	})
+	item := &Candidate{ID: "candidate"}
+	pass := scanPass{ctx: context.Background(), hooks: Hooks{Live: func(context.Context) (map[string]bool, error) {
+		return map[string]bool{"abcd": true}, nil
+	}}, pacer: pc, owners: map[string]map[string]bool{"candidate": {"AbCd": true}}}
+	err := pass.afterUnlinkFor(item, "")(1)
+	if !errors.Is(err, ErrLiveSession) || item.Reason != "живая сессия" {
+		t.Fatalf("err=%v candidate=%+v", err, item)
+	}
+}
+
+func TestRemoveOwnedDirectoryChecksOpenedUID(t *testing.T) {
+	root := t.TempDir()
+	child := filepath.Join(root, "child")
+	if err := os.Mkdir(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		t.Fatal(err)
+	}
+	mount, err := mountIDAt(fd, "", unix.AT_EMPTY_PATH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = removeOwnedDirectoryAt(context.Background(), fd, "child", st.Dev, mount, os.Getuid()+1, nil, unix.Openat)
+	if !errors.Is(err, ErrCandidateProtected) {
+		t.Fatalf("opened directory uid not checked: %v", err)
+	}
+	if _, err := os.Lstat(child); err != nil {
+		t.Fatalf("directory removed: %v", err)
+	}
+}
+
+func TestRemoveSessionProjectDoesNotFollowSymlink(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	target := filepath.Join(base, "target")
+	const project = "project-link"
+	const id = "12345678-1234-4234-8234-123456789abc"
+	if err := os.MkdirAll(filepath.Join(root), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(target, id), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, id, "victim"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(root, project)); err != nil {
+		t.Fatal(err)
+	}
+	err := removeSessionPaced(root, project, id, func(context.Context) error { return nil }, context.Background(), nil, nil)
+	if err == nil {
+		t.Fatal("followed project symlink")
+	}
+	if _, err := os.Lstat(filepath.Join(target, id, "victim")); err != nil {
+		t.Fatalf("symlink target tree changed: %v", err)
+	}
+}
+
+func TestRemoveSessionDoesNotFollowSwappedSessionSymlink(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	target := filepath.Join(base, "target")
+	const project = "project"
+	const id = "12345678-1234-4234-8234-123456789abc"
+	session := filepath.Join(root, project, id)
+	if err := os.MkdirAll(session, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(session, "original"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(target, "victim")
+	if err := os.WriteFile(victim, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var yields int
+	err := removeSessionPaced(root, project, id, func(context.Context) error {
+		yields++
+		// Calls 1–3 cover the initial yield, preflight open and its child.
+		// Replace the session name immediately before removeDirAtPaced opens it.
+		if yields == 4 {
+			if err := os.Rename(session, session+".moved"); err != nil {
+				return err
+			}
+			if err := os.Symlink(target, session); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, context.Background(), nil, nil)
+	if err == nil {
+		t.Fatal("session removal followed swapped symlink")
+	}
+	if _, err := os.Lstat(victim); err != nil {
+		t.Fatalf("symlink target was changed: %v", err)
+	}
+}
+
 func TestOpenAbsoluteDirNoFollowRejectsSymlinkParent(t *testing.T) {
 	root := t.TempDir()
 	neighbor := t.TempDir()
