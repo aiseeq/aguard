@@ -399,3 +399,43 @@ func TestValidate(t *testing.T) {
 		}
 	}
 }
+
+// Сброс запомненного происхождения сверяется с последней проверкой, а не с первым снимком: рост, затем
+// перезапись на месте до размера между исходным и выросшим — запись сброшена, вызов ищется заново.
+func TestOriginMemoResetsAfterGrowthThenRewrite(t *testing.T) {
+	projects := t.TempDir()
+	file := filepath.Join(projects, "-home-alice", "s1.jsonl")
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pair := func(cmd string) string {
+		return `{"message":{"content":[{"type":"tool_result","tool_use_id":"toolu_m"}]},"toolUseResult":{"backgroundTaskId":"bmemo"}}` + "\n" +
+			`{"message":{"content":[{"type":"tool_use","id":"toolu_m","input":{"command":"` + cmd + `"}}]}}` + "\n"
+	}
+	first := pair("first")
+	if err := os.WriteFile(file, []byte(first), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cache := &OriginCache{}
+	task := &Task{ID: "bmemo", Output: "/tmp/-home-alice/s1/tasks/bmemo.output"}
+	if o, err := FindOrigin(projects, task, cache); err != nil || o.Command != "first" {
+		t.Fatalf("первый поиск: %+v %v", o, err)
+	}
+	pad := strings.Repeat(`{"type":"user","message":{"content":[]}}`+"\n", 50)
+	if err := os.WriteFile(file, []byte(first+pad), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if o, err := FindOrigin(projects, task, cache); err != nil || o.Command != "first" {
+		t.Fatalf("после дописки: %+v %v", o, err)
+	}
+	second := pair("second") + pad[:20] + "\n"
+	if len(second) <= len(first) || len(second) >= len(first)+len(pad) {
+		t.Fatalf("размер перезаписи %d вне (%d, %d)", len(second), len(first), len(first)+len(pad))
+	}
+	if err := os.WriteFile(file, []byte(second), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if o, err := FindOrigin(projects, task, cache); err != nil || o.Command != "second" {
+		t.Fatalf("перезапись на месте после роста не сбросила запомненное: %+v %v", o, err)
+	}
+}

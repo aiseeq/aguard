@@ -236,7 +236,12 @@ func (c *OriginCache) origin(key originKey) (Origin, bool, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return Origin{}, false, fmt.Errorf("транскрипт %s: %w", saved.file, err)
 	}
-	if err == nil && os.SameFile(saved.info, info) && info.Size() >= saved.info.Size() {
+	// Транскрипт только дописывается: рост размера — дописка. Уменьшение относительно последней проверки
+	// или смена mtime без роста — перезапись на месте (усечение хвоста), запись сбрасывается.
+	if err == nil && os.SameFile(saved.info, info) && (info.Size() > saved.info.Size() ||
+		info.Size() == saved.info.Size() && info.ModTime().Equal(saved.info.ModTime())) {
+		saved.info = info
+		c.origins[key] = saved
 		o := saved.origin
 		o.Paths = slices.Clone(o.Paths)
 		return o, true, nil
