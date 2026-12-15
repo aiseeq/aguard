@@ -121,6 +121,65 @@ func TestValidateRMPathRejectsKernelENOTDIRPaths(t *testing.T) {
 	}
 }
 
+func TestRMRejectsDotAndDotDotFinalComponents(t *testing.T) {
+	home := t.TempDir()
+	proj := filepath.Join(home, "proj", "sub")
+	if err := os.MkdirAll(proj, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(home, "target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "keep"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(home, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, arg := range []string{".", "./", proj + "/..", link + "/."} {
+		t.Run(arg, func(t *testing.T) {
+			a, _ := reviewApp(t, home)
+			if err := a.rmCmd(context.Background(), []string{arg}); err == nil {
+				t.Fatalf("rm %q succeeded", arg)
+			}
+		})
+	}
+	if _, err := os.Stat(filepath.Join(target, "keep")); err != nil {
+		t.Fatalf("link target was changed: %v", err)
+	}
+}
+
+func TestRMSymlinkOutsideAndLoopRemoveLinkOnly(t *testing.T) {
+	home := t.TempDir()
+	outside := t.TempDir()
+	keep := filepath.Join(outside, "keep")
+	if err := os.WriteFile(keep, []byte("safe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outsideLink := filepath.Join(home, "outside-link")
+	if err := os.Symlink(outside, outsideLink); err != nil {
+		t.Fatal(err)
+	}
+	loop := filepath.Join(home, "loop")
+	if err := os.Symlink(loop, loop); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := reviewApp(t, home)
+	if err := a.rmCmd(context.Background(), []string{outsideLink, loop}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{outsideLink, loop} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Errorf("link remains at %s: %v", path, err)
+		}
+	}
+	if got, err := os.ReadFile(keep); err != nil || string(got) != "safe" {
+		t.Fatalf("outside link target changed: %q, %v", got, err)
+	}
+}
+
 func TestRemoveOwnedTreeRejectsForeignUID(t *testing.T) {
 	root := t.TempDir()
 	file := filepath.Join(root, "foreign")

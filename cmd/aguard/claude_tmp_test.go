@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/config"
+	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/prune"
 )
 
@@ -106,6 +107,18 @@ func TestClaudeTmpPassDryRunLive(t *testing.T) {
 	}
 	t.Logf("glint-probes: would remove %d of %d entries, %.2f GiB; reasons %v", glint.remove, glint.entries, float64(glint.bytes)/(1<<30), glint.reasons)
 	t.Logf("claude-1000/s: would remove %d of %d dirs, %.2f GiB; reasons %v", scratch.remove, scratch.entries, float64(scratch.bytes)/(1<<30), scratch.reasons)
+}
+
+func TestClaudeTmpConfigUsesSharedRemoveSettings(t *testing.T) {
+	cfg := config.Default(t.TempDir())
+	cfg.Remove.BatchFiles = 37
+	cfg.Remove.DirtyBytes = 123456
+	cfg.Remove.PSIFullAvg10 = 0.75
+	cfg.Remove.WaitMax = policy.Duration(17 * time.Second)
+	got := claudeTmpConfig(&cfg).Remove
+	if got.BatchFiles != 37 || got.DirtyBytes != 123456 || got.PSIFullAvg10 != 0.75 || got.WaitMax != 17*time.Second {
+		t.Fatalf("claude-tmp remove config = %+v", got)
+	}
 }
 
 func TestClaudeTmpTranscriptAgeDryRun(t *testing.T) {

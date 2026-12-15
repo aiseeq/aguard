@@ -128,6 +128,22 @@ func TestRemoveOwnedTreePacesTopLevelRegularFile(t *testing.T) {
 	}
 }
 
+func TestRemoveOwnedTreePreservesCallbackError(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "child"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := RemoveOwnedTree(context.Background(), root, os.Getuid(), func(int64) error {
+		return context.Canceled
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error=%v, want context cancellation", err)
+	}
+	if strings.Contains(err.Error(), "read owned directory") {
+		t.Fatalf("callback error was mislabeled as a directory read error: %v", err)
+	}
+}
+
 func TestRemoveRootEntryPacesTopLevelRegularFile(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "one-file"), []byte("x"), 0o600); err != nil {
@@ -2671,6 +2687,50 @@ func TestScratchpadOwnerTurnsLiveBeforeRemoval(t *testing.T) {
 	}
 }
 
+func TestScratchpadCandidateReportsLiveAfterPressureWait(t *testing.T) {
+	c, now := world(t)
+	future := now.Add(10 * 24 * time.Hour)
+	scratch := filepath.Join(c.Root, "s", "555555555555")
+	makeProbe(t, scratch, now.Add(-10*24*time.Hour))
+	ownScratchpads(t, c, deadSession, now.Add(-10*24*time.Hour), "555555555555")
+	if err := os.RemoveAll(filepath.Join(c.Root, "-project")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(c.Root, "-project"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c.Mode, c.OutsideMode, c.Window = ModeAct, ModeLog, windowAround(future)
+	c.Remove.BatchFiles, c.Remove.DirtyBytes, c.Remove.PSIFullAvg10 = 1, 1, 1
+	c.Remove.WaitMax, c.Remove.PollInterval = time.Second, time.Second
+	clock := time.Unix(0, 0)
+	dirty, psi := int64(2), 2.0
+	c.Remove.Now = func() time.Time { return clock }
+	c.Remove.ReadMemInfo = func() (int64, error) { return dirty, nil }
+	c.Remove.ReadPSI = func() (float64, error) { return psi, nil }
+	c.Remove.Sleep = func(_ context.Context, d time.Duration) error { clock = clock.Add(d); dirty, psi = 0, 0; return nil }
+	h := dryRunHooks(c, emptyProcRoot(t), future)
+	liveCalls := 0
+	h.Live = func(context.Context) (map[string]bool, error) {
+		liveCalls++
+		return map[string]bool{deadSession: liveCalls > 2}, nil
+	}
+	r := Run(context.Background(), c, h)
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	var item Candidate
+	ok := false
+	for _, candidate := range r.Items {
+		if candidate.Path == scratch {
+			item, ok = candidate, true
+			break
+		}
+	}
+	if !ok || item.Reason != "живая сессия" || !exists(t, scratch) {
+		t.Fatalf("candidate after pressure wait = %+v present=%v report=%+v", item, exists(t, scratch), r)
+	}
+}
+
 func TestSessionStopsAfterPressureWaitWhenItBecomesLive(t *testing.T) {
 	root := t.TempDir()
 	const session = "12345678-1234-4234-8234-123456789abc"
@@ -2741,6 +2801,9 @@ func TestPrunePressureAndCancellationErrorsReachReport(t *testing.T) {
 			}
 			if mode == "cancelled" && !errors.Is(r.Err, context.Canceled) {
 				t.Fatalf("Report.Err=%v", r.Err)
+			}
+			if r.Err != nil && strings.Contains(r.Err.Error(), "read session directory") {
+				t.Fatalf("operation error mislabeled as a directory read error: %v", r.Err)
 			}
 		})
 	}

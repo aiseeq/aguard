@@ -1221,7 +1221,11 @@ func removeDirAtPaced(parentFD int, name string, rootDev, rootMountID uint64, yi
 		}
 		return nil
 	}); err != nil {
-		return closeDirectoryAfterError(dir, fmt.Errorf("read session directory %s: %w", name, err))
+		var readErr *directoryReadError
+		if errors.As(err, &readErr) {
+			err = fmt.Errorf("read session directory %s: %w", name, err)
+		}
+		return closeDirectoryAfterError(dir, err)
 	}
 	if err := dir.Close(); err != nil {
 		return fmt.Errorf("close session directory %s: %w", name, err)
@@ -1462,7 +1466,11 @@ func removeOwnedDirectoryAt(ctx context.Context, parentFD int, name string, root
 		return nil
 	}); err != nil {
 		dir.Close()
-		return fmt.Errorf("read owned directory %s: %w", name, err)
+		var readErr *directoryReadError
+		if errors.As(err, &readErr) {
+			return fmt.Errorf("read owned directory %s: %w", name, err)
+		}
+		return err
 	}
 	if err = dir.Close(); err != nil {
 		return fmt.Errorf("close owned directory %s: %w", name, err)
@@ -1488,10 +1496,15 @@ func eachDirectoryEntry(dir *os.File, visit func(os.DirEntry) error) error {
 			return nil
 		}
 		if err != nil {
-			return fmt.Errorf("read directory entries: %w", err)
+			return &directoryReadError{err: err}
 		}
 	}
 }
+
+type directoryReadError struct{ err error }
+
+func (e *directoryReadError) Error() string { return "read directory entries: " + e.err.Error() }
+func (e *directoryReadError) Unwrap() error { return e.err }
 
 func nameStillPointsTo(parentFD int, name string, opened unix.Stat_t) error {
 	var named unix.Stat_t

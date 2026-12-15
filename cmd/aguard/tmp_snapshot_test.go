@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -57,6 +58,21 @@ func TestTmpWorkerJobOwnerAndLiveUnit(t *testing.T) {
 	live.jobs = &cpuwatch.Jobs{Dir: root, Units: []string{units}}
 	if jobInfo, ok, err := live.WorkerByUnit("worker-J.service"); err != nil || ok || jobInfo.Master != "" {
 		t.Fatalf("задание без заказчика: %+v, %v, %v", jobInfo, ok, err)
+	}
+}
+
+func TestTmpCacheRemovalSummaryOnlyAfterWork(t *testing.T) {
+	var log bytes.Buffer
+	a := &app{log: slog.New(slog.NewTextHandler(&log, nil))}
+	cfg := policy.Default(t.TempDir())
+	a.caches(context.Background(), &cfg, nil, false)
+	if strings.Contains(log.String(), "сводка пакетного удаления кешей") {
+		t.Fatalf("empty cache pass logged a removal summary: %s", log.String())
+	}
+	log.Reset()
+	a.caches(context.Background(), &cfg, nil, true)
+	if strings.Contains(log.String(), "сводка пакетного удаления кешей") {
+		t.Fatalf("dry cache pass logged a removal summary: %s", log.String())
 	}
 }
 

@@ -23,8 +23,7 @@ import (
 var errClaudeTmpFailureState = errors.New("invalid claude-tmp failure state")
 
 func (a *app) claudeTmpRound(ctx context.Context, cfg *config.Config) error {
-	c := cfg.ClaudeTmp
-	c.Remove = cfg.Remove.Engine()
+	c := claudeTmpConfig(cfg)
 	now := time.Now()
 	if !prune.InWindow(c.Window, now) {
 		return nil
@@ -51,6 +50,12 @@ func (a *app) claudeTmpRound(ctx context.Context, cfg *config.Config) error {
 		return a.failClaudeTmpRound(ctx, cfg, last, failureStatePath, &failureState, r.Err)
 	}
 	return a.completeClaudeTmpRound(state, failureStatePath, last, &failureState)
+}
+
+func claudeTmpConfig(cfg *config.Config) prune.Config {
+	c := cfg.ClaudeTmp
+	c.Remove = cfg.Remove.Engine()
+	return c
 }
 
 func claudeTmpWindowDone(path, last string) (bool, error) {

@@ -99,21 +99,37 @@ func TestReviewRMSymlinkArgumentRemovesTarget(t *testing.T) {
 	}
 }
 
-func TestRMSymlinkDirectoryTargetStillUsesPathGuards(t *testing.T) {
+func TestRMSymlinkDirectoryTargetsAreUnlinkedWithoutFollowing(t *testing.T) {
 	home := t.TempDir()
+	keep := filepath.Join(home, "keep")
+	if err := os.WriteFile(keep, []byte("safe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	link := filepath.Join(home, "home-link")
 	if err := os.Symlink(home, link); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := validateRMPath(link, home); err == nil {
-		t.Fatal("accepted directory link targeting HOME")
+	if _, err := validateRMPath(link, home); err != nil {
+		t.Fatalf("rejected a link that is unlinked without following: %v", err)
 	}
 	outsideLink := filepath.Join(home, "etc-link")
 	if err := os.Symlink("/etc", outsideLink); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := validateRMPath(outsideLink, home); err == nil {
-		t.Fatal("accepted directory link target outside allowed roots")
+	if _, err := validateRMPath(outsideLink, home); err != nil {
+		t.Fatalf("rejected outside-target link that is unlinked without following: %v", err)
+	}
+	a, _ := reviewApp(t, home)
+	if err := a.rmCmd(context.Background(), []string{link, outsideLink}); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{link, outsideLink} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Errorf("link remains at %s: %v", path, err)
+		}
+	}
+	if got, err := os.ReadFile(keep); err != nil || string(got) != "safe" {
+		t.Fatalf("HOME target changed: %q, %v", got, err)
 	}
 }
 

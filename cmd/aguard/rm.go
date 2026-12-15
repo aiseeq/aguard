@@ -92,7 +92,7 @@ func validateRMPath(path, home string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	info, err := os.Lstat(canonical)
+	_, err = os.Lstat(canonical)
 	if err != nil {
 		return "", fmt.Errorf("проверить %s: %w", canonical, err)
 	}
@@ -101,9 +101,6 @@ func validateRMPath(path, home string) (string, error) {
 		return "", err
 	}
 	if err := validateRMResolvedPath(canonical, homeCanonical); err != nil {
-		return "", err
-	}
-	if err := validateRMDirectoryLinkTarget(canonical, info, homeCanonical); err != nil {
 		return "", err
 	}
 	return canonical, nil
@@ -125,24 +122,16 @@ func resolveRMArgument(path string) (string, error) {
 	if parentArg == "" {
 		parentArg = "."
 	}
-	var canonical string
-	var err error
 	if base == "." || base == ".." {
-		// These final components name the directory reached by normal path
-		// resolution; there is no final symlink name to unlink.
-		canonical, err = filepath.EvalSymlinks(path)
-	} else {
-		// Resolve only the parent. Resolving the final component would turn a
-		// symlink argument into its target and make rm delete the target tree.
-		parent, resolveErr := filepath.EvalSymlinks(parentArg)
-		if resolveErr != nil {
-			return "", fmt.Errorf("разрешить родитель %s: %w", path, resolveErr)
-		}
-		canonical = filepath.Join(parent, base)
+		return "", fmt.Errorf("последний компонент пути %q не может быть точкой или двумя точками", path)
 	}
+	// Resolve only the parent. Resolving the final component would turn a
+	// symlink argument into its target and make rm delete the target tree.
+	parent, err := filepath.EvalSymlinks(parentArg)
 	if err != nil {
-		return "", fmt.Errorf("разрешить %s: %w", path, err)
+		return "", fmt.Errorf("разрешить родитель %s: %w", path, err)
 	}
+	canonical := filepath.Join(parent, base)
 	canonical, err = filepath.Abs(canonical)
 	if err != nil {
 		return "", fmt.Errorf("сделать путь абсолютным: %w", err)
@@ -160,29 +149,6 @@ func resolveRMHome(home string) (string, error) {
 		return "", fmt.Errorf("сделать HOME абсолютным: %w", err)
 	}
 	return filepath.Clean(homeCanonical), nil
-}
-
-func validateRMDirectoryLinkTarget(canonical string, info os.FileInfo, home string) error {
-	// The link itself is removed, but do not accept a directory link whose
-	// target escapes the same safety boundary (or names a protected path).
-	if info.Mode()&os.ModeSymlink != 0 {
-		if targetInfo, statErr := os.Stat(canonical); statErr == nil && targetInfo.IsDir() {
-			target, resolveErr := filepath.EvalSymlinks(canonical)
-			if resolveErr != nil {
-				return fmt.Errorf("разрешить цель ссылки %s: %w", canonical, resolveErr)
-			}
-			target, resolveErr = filepath.Abs(target)
-			if resolveErr != nil {
-				return fmt.Errorf("сделать цель ссылки абсолютной: %w", resolveErr)
-			}
-			if err := validateRMResolvedPath(filepath.Clean(target), home); err != nil {
-				return fmt.Errorf("цель ссылки: %w", err)
-			}
-		} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-			return fmt.Errorf("проверить цель ссылки %s: %w", canonical, statErr)
-		}
-	}
-	return nil
 }
 
 func validateRMResolvedPath(path, home string) error {
