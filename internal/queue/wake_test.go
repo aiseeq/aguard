@@ -3,6 +3,7 @@ package queue
 import (
 	"errors"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -109,6 +110,67 @@ func TestWakeSameFirstEscalatesOnce(t *testing.T) {
 	if len(w.step()) != 0 || !w.state.Wakes["master"].Stuck {
 		t.Fatal("сигнал повторился")
 	}
+	w.view.Now = w.view.Now.Add(wakeRearmAfter)
+	ns = w.step()
+	if len(ns) != 1 || !has(ns, KindWake, "master") {
+		t.Fatal("после срока мастер должен получить новое письмо", ns)
+	}
+	w.confirm(ns)
+	if !w.state.Wakes["master"].Stuck {
+		t.Fatal("отметка отправленного админу сигнала потерялась", w.state.Wakes)
+	}
+	if ns = w.step(); len(ns) != 0 {
+		t.Fatal("админу повторно не отправлять по той же паре тикет/сессия", ns)
+	}
+}
+
+func TestWakeStuckRearmsScenarioOwnWorkingTicket(t *testing.T) {
+	w := newWakeWorld()
+	w.view.Now = time.Date(2026, 12, 14, 9, 4, 0, 0, time.Local)
+	w.first.Status, w.first.Executor = "в работе", "master"
+	first := w.step()
+	if len(first) != 1 || !has(first, KindWake, "master") {
+		t.Fatal("свободному мастеру с его тикетом «в работе» уходит письмо", first)
+	}
+	w.confirm(first)
+	w.turn = true
+	stuck := w.step()
+	if len(stuck) != 1 || !has(stuck, KindWakeStuck, "admin") {
+		t.Fatal("после хода админу уходит «встал»", stuck)
+	}
+	w.confirm(stuck)
+	w.view.Now = time.Date(2026, 12, 14, 10, 3, 59, 0, time.Local)
+	if ns := w.step(); len(ns) != 0 {
+		t.Fatal("до часа от письма перевзвода нет", ns)
+	}
+	w.view.Now = time.Date(2026, 12, 14, 10, 4, 0, 0, time.Local)
+	rearm := w.step()
+	if len(rearm) != 1 || !has(rearm, KindWake, "master") {
+		t.Fatal("через час свободному мастеру снова уходит работа", rearm)
+	}
+	w.confirm(rearm)
+	w.view.Now = time.Date(2026, 12, 14, 10, 7, 0, 0, time.Local)
+	if ns := w.step(); len(ns) != 0 {
+		t.Fatal("второго «встал» админу по тому же тикету/сессии нет", ns)
+	}
+}
+
+func TestWakeOldStuckStateRearmsAfterDeadline(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	data := `{"wakes":{"master":{"ticket":"p/first","at":"2026-12-14T09:04:00Z","mode":"on","session":"session-1","stuck":true}}}`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := newWakeWorld()
+	w.state = s
+	w.view.Now = time.Date(2026, 12, 14, 10, 4, 0, 0, time.UTC)
+	if ns := w.step(); len(ns) != 1 || !has(ns, KindWake, "master") {
+		t.Fatal("старый stuck:true после срока перевзводится", ns)
+	}
 }
 func TestWakeNoTurnNoEscalation(t *testing.T) {
 	w := newWakeWorld()
@@ -120,18 +182,31 @@ func TestWakeNoTurnNoEscalation(t *testing.T) {
 func TestWakeNewFirstLettersAgain(t *testing.T) {
 	w := newWakeWorld()
 	w.confirm(w.step())
+	w.turn = true
+	w.confirm(w.step())
 	w.first.Key = "p/second"
-	if ns := w.step(); !has(ns, KindWake, "master") {
+	ns := w.step()
+	if !has(ns, KindWake, "master") {
 		t.Fatal(ns)
+	}
+	w.confirm(ns)
+	if w.state.Wakes["master"].Stuck {
+		t.Fatal("смена первого тикета снимает отметку старого сигнала", w.state.Wakes)
 	}
 }
 func TestWakeNewSessionLettersAgain(t *testing.T) {
 	w := newWakeWorld()
 	w.confirm(w.step())
-	w.session = "session-2"
 	w.turn = true
-	if ns := w.step(); len(ns) != 1 || !has(ns, KindWake, "master") {
+	w.confirm(w.step())
+	w.session = "session-2"
+	ns := w.step()
+	if len(ns) != 1 || !has(ns, KindWake, "master") {
 		t.Fatal(ns)
+	}
+	w.confirm(ns)
+	if w.state.Wakes["master"].Stuck {
+		t.Fatal("смена сессии снимает отметку старого сигнала", w.state.Wakes)
 	}
 }
 
@@ -322,6 +397,25 @@ func TestWakeStatePersists(t *testing.T) {
 	w.state = s
 	if !w.state.Wakes["master"].Stuck || len(w.step()) != 0 {
 		t.Fatal(w.state.Wakes)
+	}
+	w.view.Now = w.view.Now.Add(wakeRearmAfter)
+	ns := w.step()
+	if !has(ns, KindWake, "master") {
+		t.Fatal("после загрузки stuck запись перевзводится", ns)
+	}
+	w.confirm(ns)
+	path = filepath.Join(t.TempDir(), "rearmed.json")
+	if err := w.state.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	s, err = LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.state = s
+	w.view.Now = w.view.Now.Add(3 * time.Minute)
+	if ns := w.step(); len(ns) != 0 || !w.state.Wakes["master"].Stuck {
+		t.Fatal("после перезапуска админ не получает повторный сигнал", ns, w.state.Wakes)
 	}
 }
 
