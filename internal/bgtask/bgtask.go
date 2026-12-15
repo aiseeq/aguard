@@ -162,8 +162,18 @@ type Origin struct {
 // OriginCache keeps per-task transcript positions and found origins in memory.
 // It is intentionally in-memory: a daemon restart searches from the beginning.
 type OriginCache struct {
-	files   map[string]map[string]originPosition
-	origins map[string]Origin
+	files   map[originKey]map[string]originPosition
+	origins map[originKey]cachedOrigin
+}
+
+type originKey struct {
+	id, output string
+}
+
+type cachedOrigin struct {
+	origin Origin
+	file   string
+	info   os.FileInfo
 }
 
 type originPosition struct {
@@ -176,9 +186,9 @@ func (c *OriginCache) RetainTasks(tasks []Task) {
 	if c == nil {
 		return
 	}
-	active := make(map[string]struct{}, len(tasks))
+	active := make(map[originKey]struct{}, len(tasks))
 	for _, t := range tasks {
-		active[t.ID] = struct{}{}
+		active[originKey{t.ID, t.Output}] = struct{}{}
 	}
 	for id := range c.files {
 		if _, ok := active[id]; !ok {
@@ -192,7 +202,7 @@ func (c *OriginCache) RetainTasks(tasks []Task) {
 	}
 }
 
-func (c *OriginCache) position(taskID, file string) (int64, os.FileInfo, error) {
+func (c *OriginCache) position(taskID originKey, file string) (int64, os.FileInfo, error) {
 	info, err := os.Stat(file)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, nil, nil
@@ -207,9 +217,9 @@ func (c *OriginCache) position(taskID, file string) (int64, os.FileInfo, error) 
 	return pos.offset, info, nil
 }
 
-func (c *OriginCache) savePosition(taskID, file string, info os.FileInfo, offset int64) {
+func (c *OriginCache) savePosition(taskID originKey, file string, info os.FileInfo, offset int64) {
 	if c.files == nil {
-		c.files = make(map[string]map[string]originPosition)
+		c.files = make(map[originKey]map[string]originPosition)
 	}
 	if c.files[taskID] == nil {
 		c.files[taskID] = make(map[string]originPosition)
@@ -217,13 +227,33 @@ func (c *OriginCache) savePosition(taskID, file string, info os.FileInfo, offset
 	c.files[taskID][file] = originPosition{info: info, offset: offset}
 }
 
+func (c *OriginCache) origin(key originKey) (Origin, bool, error) {
+	saved, ok := c.origins[key]
+	if !ok {
+		return Origin{}, false, nil
+	}
+	info, err := os.Stat(saved.file)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return Origin{}, false, fmt.Errorf("транскрипт %s: %w", saved.file, err)
+	}
+	if err == nil && os.SameFile(saved.info, info) && info.Size() >= saved.info.Size() {
+		o := saved.origin
+		o.Paths = slices.Clone(o.Paths)
+		return o, true, nil
+	}
+	delete(c.origins, key)
+	delete(c.files[key], saved.file)
+	return Origin{}, false, nil
+}
+
 // FindOrigin ищет вызов в беседе из пути вывода и в беседах из снимка процессов задачи; у каждой проверяет
 // транскрипт и суб-агентов.
 func FindOrigin(projects string, t *Task, cache *OriginCache) (Origin, error) {
+	key := originKey{t.ID, t.Output}
 	if cache != nil {
-		if o, ok := cache.origins[t.ID]; ok {
-			o.Paths = slices.Clone(o.Paths)
-			return o, nil
+		o, ok, err := cache.origin(key)
+		if err != nil || ok {
+			return o, err
 		}
 	}
 	sessionDir := filepath.Dir(filepath.Dir(t.Output))
@@ -253,7 +283,7 @@ func FindOrigin(projects string, t *Task, cache *OriginCache) (Origin, error) {
 		}
 	}
 	for _, f := range files {
-		o, err := findOriginInFile(f, t.ID, cache)
+		o, complete, err := findOriginInFile(f, key, cache)
 		if err != nil {
 			return Origin{Paths: paths}, err
 		}
@@ -262,13 +292,13 @@ func FindOrigin(projects string, t *Task, cache *OriginCache) (Origin, error) {
 			if strings.Contains(f, string(filepath.Separator)+"subagents"+string(filepath.Separator)) {
 				o.Agent = strings.TrimPrefix(strings.TrimSuffix(filepath.Base(f), ".jsonl"), "agent-")
 			}
-			if cache != nil {
+			if cache != nil && complete {
 				if cache.origins == nil {
-					cache.origins = make(map[string]Origin)
+					cache.origins = make(map[originKey]cachedOrigin)
 				}
 				stored := o
 				stored.Paths = slices.Clone(o.Paths)
-				cache.origins[t.ID] = stored
+				cache.origins[key] = cachedOrigin{origin: stored, file: f, info: cache.files[key][f].info}
 			}
 			return o, nil
 		}
@@ -295,19 +325,21 @@ type block struct {
 }
 
 // findOriginInFile ищет результат задачи id, затем её вызов по tool_use id.
-func findOriginInFile(file, id string, cache *OriginCache) (Origin, error) {
+func findOriginInFile(file string, key originKey, cache *OriginCache) (Origin, bool, error) {
+	id := key.id
+	complete := false
 	var o Origin
 	var useID string
 	from := int64(0)
 	var info os.FileInfo
 	if cache != nil {
 		var err error
-		from, info, err = cache.position(id, file)
+		from, info, err = cache.position(key, file)
 		if err != nil {
-			return o, err
+			return o, false, err
 		}
 		if info == nil {
-			return o, nil
+			return o, false, nil
 		}
 	}
 	next, err := eachLine(file, from, []byte(`"backgroundTaskId":"`+id+`"`), func(line []byte) bool {
@@ -335,10 +367,10 @@ func findOriginInFile(file, id string, cache *OriginCache) (Origin, error) {
 		return true
 	})
 	if cache != nil && info != nil {
-		cache.savePosition(id, file, info, next)
+		cache.savePosition(key, file, info, next)
 	}
 	if err != nil || !o.Found {
-		return o, err
+		return o, false, err
 	}
 	_, err = eachLine(file, 0, []byte(`"id":"`+useID+`"`), func(line []byte) bool {
 		var ev event
@@ -352,12 +384,13 @@ func findOriginInFile(file, id string, cache *OriginCache) (Origin, error) {
 		for _, b := range blocks {
 			if b.Type == "tool_use" && b.ID == useID {
 				o.Description, o.Command = b.Input.Description, b.Input.Command
+				complete = true
 				return false
 			}
 		}
 		return true
 	})
-	return o, err
+	return o, complete, err
 }
 
 // eachLine читает с from, отдаёт fn строки с want и возвращает смещение после полных строк.
