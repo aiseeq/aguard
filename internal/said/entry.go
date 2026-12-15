@@ -160,7 +160,7 @@ func Append(path string, entries []Entry) error {
 
 // Supersede помечает ошибочную запись, не меняя историю. Поиск и запись под той же блокировкой, что Append.
 // Служебная запись ссылается на исходную реплику, но не выдаётся модели как высказывание пользователя.
-func Supersede(path, ref, why string) (Entry, error) {
+func Supersede(path, ref, why string) (entry Entry, err error) {
 	if strings.TrimSpace(ref) == "" || strings.TrimSpace(why) == "" {
 		return Entry{}, errors.New("нужны ref и причина")
 	}
@@ -168,7 +168,11 @@ func Supersede(path, ref, why string) (Entry, error) {
 	if err != nil {
 		return Entry{}, fmt.Errorf("указатель сказанного: %w", err)
 	}
-	defer f.Close()
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("указатель сказанного: закрытие: %w", closeErr))
+		}
+	}()
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
 		return Entry{}, fmt.Errorf("указатель сказанного: блокировка: %w", err)
 	}
@@ -179,37 +183,16 @@ func Supersede(path, ref, why string) (Entry, error) {
 	if bad != 0 {
 		return Entry{}, fmt.Errorf("указатель сказанного: повреждённых строк: %d", bad)
 	}
-	var original Entry
-	found, used := false, map[string]bool{}
-	for _, e := range entries {
-		used[e.Ref] = true
-		if e.Ref == ref {
-			if found {
-				return Entry{}, fmt.Errorf("ref %s неоднозначен", ref)
-			}
-			original, found = e, true
-		}
-		if e.Supersedes == ref {
-			return Entry{}, fmt.Errorf("ref %s уже заменён записью %s", ref, e.Ref)
-		}
-	}
-	if !found {
-		return Entry{}, fmt.Errorf("ref %s не найден", ref)
-	}
-	base, _, _ := strings.Cut(ref, "#")
-	var next string
-	for n := 2; ; n++ {
-		next = base + "#" + strconv.Itoa(n)
-		if !used[next] {
-			break
-		}
-	}
-	marker := Entry{Time: time.Now(), Session: original.Session, Name: "said-supersede", Project: original.Project,
-		Scope: original.Scope, Kind: KindDecision, Words: "исправление указателя сказанного",
-		Quote: "Служебная пометка: запись ошибочна. " + strings.TrimSpace(why), Ref: next, Supersedes: ref}
-	info, err := f.Stat()
+	original, next, err := supersedeTarget(entries, ref)
 	if err != nil {
 		return Entry{}, err
+	}
+	marker := Entry{Time: time.Now(), Session: original.Session, Name: "said-supersede", Project: original.Project,
+		Scope: original.Scope, Kind: KindDecision, Words: "said-supersede служебная пометка",
+		Quote: "Служебная пометка: запись " + ref + " ошибочна. " + strings.TrimSpace(why), Ref: next, Supersedes: ref}
+	info, err := f.Stat()
+	if err != nil {
+		return Entry{}, fmt.Errorf("указатель сказанного: состояние: %w", err)
 	}
 	if info.Mode().Perm() != 0o600 {
 		if err := chmodFile(f, 0o600); err != nil {
@@ -230,6 +213,35 @@ func Supersede(path, ref, why string) (Entry, error) {
 		return Entry{}, fmt.Errorf("указатель сказанного: %w", err)
 	}
 	return marker, nil
+}
+
+// supersedeTarget выбирает отдельное пространство имён для служебных ссылок под общей блокировкой.
+func supersedeTarget(entries []Entry, ref string) (Entry, string, error) {
+	var original Entry
+	found, used := false, map[string]bool{}
+	for i := range entries {
+		e := &entries[i]
+		used[e.Ref] = true
+		if e.Ref == ref {
+			if found {
+				return Entry{}, "", fmt.Errorf("ref %s неоднозначен", ref)
+			}
+			original, found = *e, true
+		}
+		if e.Supersedes == ref {
+			return Entry{}, "", fmt.Errorf("ref %s уже заменён записью %s", ref, e.Ref)
+		}
+	}
+	if !found {
+		return Entry{}, "", fmt.Errorf("ref %s не найден", ref)
+	}
+	base, _, _ := strings.Cut(ref, "#")
+	for n := 1; ; n++ {
+		next := base + "#s" + strconv.Itoa(n)
+		if !used[next] {
+			return original, next, nil
+		}
+	}
 }
 
 // sessionReserve — сколько мест кандидатов всегда оставлено под самые поздние записи той же сессии: уточнение
