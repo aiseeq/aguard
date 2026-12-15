@@ -1,5 +1,4 @@
-// Package pressuredelete removes files in bounded batches and waits for IO
-// pressure to subside between batches.
+// Package pressuredelete provides a per-pass pacer for destructive loops.
 package pressuredelete
 
 import (
@@ -7,12 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -21,9 +17,7 @@ const (
 	PressurePath = "/proc/pressure/io"
 )
 
-// Config controls the batch size and pressure thresholds. Zero fields are
-// replaced with defaults by DefaultConfig; explicit zero thresholds are valid
-// after normalization through New.
+// Config controls batch size and pressure thresholds.
 type Config struct {
 	BatchFiles   int
 	DirtyBytes   int64
@@ -32,23 +26,23 @@ type Config struct {
 	PollInterval time.Duration
 	ReadMemInfo  func() (int64, error)
 	ReadPSI      func() (float64, error)
-	RemoveFile   func(string) error
 	Now          func() time.Time
 	Sleep        func(context.Context, time.Duration) error
 }
 
-// Stats summarizes a pass. Errors are per-entry and do not stop later files.
+// Stats summarizes successful file removals and actual waits.
 type Stats struct {
-	Files     int64
-	Bytes     int64
-	Batches   int64
-	Waits     int64
-	WaitLimit int64
-	Errors    []error
+	Files              int64
+	Bytes              int64
+	Batches            int64
+	Waits              int64
+	Waited             time.Duration
+	WaitLimit          int64
+	PressureReadErrors int64
 }
 
-// Defaults returns the measured settings: 2000 files, 64 MiB Dirty+Writeback,
-// PSI io full avg10 under 1%, and at most 30 seconds of waiting.
+// Defaults use the measured settings: batches of 2000 files, Dirty+Writeback
+// below 64 MiB and PSI io full avg10 below 1%, with at most 30 s of waiting.
 func Defaults() Config {
 	return Config{BatchFiles: 2000, DirtyBytes: 64 << 20, PSIFullAvg10: 1, WaitMax: 30 * time.Second, PollInterval: time.Second}
 }
@@ -76,9 +70,6 @@ func normalize(c Config) Config {
 	if c.ReadPSI == nil {
 		c.ReadPSI = readPSIFullAvg10
 	}
-	if c.RemoveFile == nil {
-		c.RemoveFile = os.Remove
-	}
 	if c.Now == nil {
 		c.Now = time.Now
 	}
@@ -88,139 +79,91 @@ func normalize(c Config) Config {
 	return c
 }
 
-// Delete removes the listed paths. Directories are walked without following
-// symlinks; files are unlinked in batches, then empty directories are removed.
-func Delete(ctx context.Context, paths []string, cfg Config, progress func(Stats)) Stats {
-	cfg = normalize(cfg)
-	var s Stats
-	files, dirs := collect(ctx, paths, &s)
-	deleteFiles(ctx, files, cfg, progress, &s)
-	removeDirs(ctx, dirs, &s)
-	if progress != nil {
-		progress(s)
-	}
-	return s
+// Pacer belongs to one deletion pass. Call Done only after a successful unlink,
+// then Tick immediately; no path is retained or re-resolved here.
+type Pacer struct {
+	cfg     Config
+	stats   Stats
+	pending int
 }
 
-func collect(ctx context.Context, paths []string, s *Stats) ([]string, []string) {
-	var files, dirs []string
-	for _, root := range paths {
-		if err := ctx.Err(); err != nil {
-			addError(s, root, err)
-			break
-		}
-		walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			if err != nil {
-				if !errors.Is(err, fs.ErrNotExist) {
-					addError(s, path, err)
-				}
-				return nil
-			}
-			if d.IsDir() {
-				dirs = append(dirs, path)
-				return nil
-			}
-			files = append(files, path)
-			return nil
-		})
-		if walkErr != nil && !errors.Is(walkErr, fs.ErrNotExist) {
-			addError(s, root, walkErr)
-		}
-	}
-	return files, dirs
-}
+func New(c Config) *Pacer { return &Pacer{cfg: normalize(c)} }
 
-func deleteFiles(ctx context.Context, files []string, cfg Config, progress func(Stats), s *Stats) {
-	processed := 0
-	for i, p := range files {
-		if err := ctx.Err(); err != nil {
-			addError(s, p, err)
-			break
-		}
-		fi, statErr := os.Lstat(p)
-		if statErr != nil {
-			if !errors.Is(statErr, fs.ErrNotExist) {
-				addError(s, p, statErr)
-			}
-		} else if err := cfg.RemoveFile(p); err != nil {
-			if !errors.Is(err, fs.ErrNotExist) {
-				addError(s, p, err)
-			}
-		} else {
-			s.Files++
-			if fi.Mode().IsRegular() {
-				s.Bytes += fi.Size()
-			}
-		}
-		processed++
-		if (i+1)%cfg.BatchFiles == 0 {
-			s.Batches++
-			if i+1 < len(files) {
-				s.Waits++
-				_, limit, err := waitPressure(ctx, cfg)
-				if limit {
-					s.WaitLimit++
-				}
-				if err != nil {
-					addError(s, p, err)
-					break
-				}
-			}
-			if progress != nil {
-				progress(*s)
-			}
-		}
+func (p *Pacer) Done(n int) {
+	if n > 0 {
+		p.stats.Files += int64(n)
+		p.pending += n
 	}
-	if processed%cfg.BatchFiles != 0 && processed > 0 {
-		s.Batches++
+}
+func (p *Pacer) AddBytes(n int64) {
+	if n > 0 {
+		p.stats.Bytes += n
 	}
 }
 
-func removeDirs(ctx context.Context, dirs []string, s *Stats) {
-	for i := len(dirs) - 1; i >= 0; i-- {
-		if dirs[i] == "" {
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			addError(s, dirs[i], err)
-			break
-		}
-		err := os.Remove(dirs[i])
-		if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTEMPTY) {
-			addError(s, dirs[i], err)
-		}
+// Flush accounts for the final partial batch at the end of a pass.
+func (p *Pacer) Flush() {
+	if p.pending > 0 {
+		p.stats.Batches++
+		p.pending = 0
 	}
 }
+func (p *Pacer) Stats() Stats { return p.stats }
 
-func addError(s *Stats, path string, err error) {
-	s.Errors = append(s.Errors, fmt.Errorf("%s: %w", path, err))
+// Tick waits at every complete batch boundary. Proc read failures are counted
+// and treated as pressure until the deadline; they never imply a clear system.
+func (p *Pacer) Tick(ctx context.Context) error {
+	for p.pending >= p.cfg.BatchFiles {
+		p.pending -= p.cfg.BatchFiles
+		p.stats.Batches++
+		waited, limited, readErrors, err := waitPressure(ctx, p.cfg)
+		p.stats.Waited += waited
+		p.stats.PressureReadErrors += readErrors
+		if waited > 0 {
+			p.stats.Waits++
+		}
+		if limited {
+			p.stats.WaitLimit++
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
 }
 
-func waitPressure(ctx context.Context, c Config) (bool, bool, error) {
+var errPressureRead = errors.New("pressure source unavailable")
+
+func waitPressure(ctx context.Context, c Config) (time.Duration, bool, int64, error) {
 	start := c.Now()
+	deadline := start.Add(c.WaitMax)
+	var waited time.Duration
+	readErrors := int64(0)
 	for {
 		if err := ctx.Err(); err != nil {
-			return false, false, err
+			return waited, false, readErrors, err
 		}
-		dirty, err := c.ReadMemInfo()
+		dirty, e1 := c.ReadMemInfo()
+		psi, e2 := c.ReadPSI()
+		if e1 != nil || e2 != nil {
+			readErrors++
+		} else if dirty < c.DirtyBytes && psi < c.PSIFullAvg10 {
+			return waited, false, readErrors, nil
+		}
+		remaining := deadline.Sub(c.Now())
+		if c.WaitMax == 0 || remaining <= 0 {
+			if readErrors > 0 {
+				return waited, true, readErrors, errPressureRead
+			}
+			return waited, true, readErrors, nil
+		}
+		d := min(c.PollInterval, remaining)
+		before := c.Now()
+		err := c.Sleep(ctx, d)
+		elapsed := min(max(c.Now().Sub(before), 0), d)
+		waited += elapsed
 		if err != nil {
-			return false, false, err
-		}
-		psi, err := c.ReadPSI()
-		if err != nil {
-			return false, false, err
-		}
-		if dirty < c.DirtyBytes && psi < c.PSIFullAvg10 {
-			return c.Now().After(start), false, nil
-		}
-		if c.WaitMax == 0 || c.Now().Sub(start) >= c.WaitMax {
-			return true, true, nil
-		}
-		if err := c.Sleep(ctx, c.PollInterval); err != nil {
-			return false, false, err
+			return waited, false, readErrors, err
 		}
 	}
 }
@@ -256,25 +199,34 @@ func readDirtyWriteback() (int64, error) {
 
 func parseDirtyWriteback(text string) (int64, error) {
 	var dirty, writeback int64
+	gotDirty, gotWriteback := false, false
 	s := bufio.NewScanner(strings.NewReader(text))
 	for s.Scan() {
-		fields := strings.Fields(s.Text())
-		if len(fields) < 2 {
+		f := strings.Fields(s.Text())
+		if len(f) < 2 {
 			continue
 		}
-		n, e := strconv.ParseInt(fields[1], 10, 64)
-		if e != nil {
+		key := strings.TrimSuffix(f[0], ":")
+		if key != "Dirty" && key != "Writeback" {
 			continue
 		}
-		switch strings.TrimSuffix(fields[0], ":") {
-		case "Dirty":
+		n, e := strconv.ParseInt(f[1], 10, 64)
+		if e != nil || n < 0 {
+			return 0, fmt.Errorf("invalid %s value", key)
+		}
+		if key == "Dirty" {
 			dirty = n * 1024
-		case "Writeback":
+			gotDirty = true
+		} else {
 			writeback = n * 1024
+			gotWriteback = true
 		}
 	}
 	if err := s.Err(); err != nil {
 		return 0, fmt.Errorf("parse meminfo: %w", err)
+	}
+	if !gotDirty || !gotWriteback {
+		return 0, errors.New("meminfo missing Dirty or Writeback")
 	}
 	return dirty + writeback, nil
 }
@@ -286,9 +238,8 @@ func readPSIFullAvg10() (float64, error) {
 	}
 	return parsePSIFullAvg10(string(b))
 }
-
 func parsePSIFullAvg10(text string) (float64, error) {
-	for _, line := range strings.Split(text, "\n") {
+	for line := range strings.SplitSeq(text, "\n") {
 		f := strings.Fields(line)
 		if len(f) == 0 || f[0] != "full" {
 			continue
@@ -296,7 +247,11 @@ func parsePSIFullAvg10(text string) (float64, error) {
 		for _, field := range f[1:] {
 			k, v, ok := strings.Cut(field, "=")
 			if ok && k == "avg10" {
-				return strconv.ParseFloat(v, 64)
+				n, e := strconv.ParseFloat(v, 64)
+				if e != nil || n < 0 {
+					return 0, errors.New("invalid PSI full avg10")
+				}
+				return n, nil
 			}
 		}
 	}

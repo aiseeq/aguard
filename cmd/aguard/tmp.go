@@ -26,16 +26,18 @@ import (
 	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/pressuredelete"
+	"github.com/aiseeq/aguard/internal/prune"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/report"
 	"github.com/aiseeq/aguard/internal/track"
 	"github.com/aiseeq/akit/pressure"
 	"github.com/aiseeq/akit/session"
+	"golang.org/x/sys/unix"
 )
 
 const trackerCopyMtimeSkew = 30 * time.Second
 
-func (a *app) tmpCmd(args []string) error {
+func (a *app) tmpCmd(ctx context.Context, args []string) error {
 	cmd, rest := sub(args)
 	cfg, err := a.config()
 	if err != nil {
@@ -51,7 +53,7 @@ func (a *app) tmpCmd(args []string) error {
 				return fmt.Errorf("папка состояния: %w", err)
 			}
 		}
-		return a.tmpRound(&cfg.Tmp, *dry)
+		return a.tmpRoundContext(ctx, &cfg.Tmp, *dry)
 	case "report":
 		fl := flag.NewFlagSet("tmp report", flag.ContinueOnError)
 		since := fl.Duration("since", 0, "только записи, закрытые за этот срок (0 — весь журнал)")
@@ -889,6 +891,7 @@ func restoreTmpAlerts(st *policy.UserState, lines []policy.Line, prev map[string
 // caches — общие кеши: при превышении размера чистим старое содержимое
 // (только в alert и только своё; в observe и dry-run — запись в журнал).
 func (a *app) caches(ctx context.Context, cfg *policy.Config, items []policy.Item, dry bool) {
+	pacer := pressuredelete.New(cfg.Remove)
 	for i := range items {
 		it := &items[i]
 		if it.Class != policy.ClassCache || it.Entry.Bytes <= int64(cfg.Cache.Max) {
@@ -902,13 +905,16 @@ func (a *app) caches(ctx context.Context, cfg *policy.Config, items []policy.Ite
 			}
 			continue
 		}
-		c := cleanOldWithConfig(ctx, it.Entry.Path, time.Now().Add(-cfg.Cache.CleanOlder.D()), a.uid, cfg.Remove)
+		c := cleanOldWithPacer(ctx, it.Entry.Path, time.Now().Add(-cfg.Cache.CleanOlder.D()), a.uid, pacer)
 		a.log.Info("aguard tmp: кеш почищен", "path", it.Entry.Path, "files", c.files, "bytes", policy.HumanBytes(c.freed), "batches", c.batches, "waits", c.waits, "wait_limit", c.waitLimit)
 		a.note("tmp", "cleaned", it.Entry.Path, "", c.freed, "bytes")
 		if c.failed > 0 {
 			a.warn("tmp", "часть кеша не почищена", "path", it.Entry.Path, "failed", c.failed, "first", c.first)
 		}
 	}
+	pacer.Flush()
+	s := pacer.Stats()
+	a.log.Info("aguard tmp: сводка пакетного удаления кешей", "files", s.Files, "bytes", s.Bytes, "batches", s.Batches, "waits", s.Waits, "waited", s.Waited, "wait_limit", s.WaitLimit, "pressure_read_errors", s.PressureReadErrors)
 }
 
 // cleaned — итог чистки кеша: сколько файлов снято и места освободилось, сколько не вышло и первая ошибка.
@@ -937,68 +943,108 @@ func cleanOld(root string, cutoff time.Time, uid int) cleaned {
 }
 
 func cleanOldWithConfig(ctx context.Context, root string, cutoff time.Time, uid int, rmConfig pressuredelete.Config) cleaned {
+	pacer := pressuredelete.New(rmConfig)
+	c := cleanOldWithPacer(ctx, root, cutoff, uid, pacer)
+	batches := pacer.Stats().Batches
+	pacer.Flush()
+	c.batches += pacer.Stats().Batches - batches
+	return c
+}
+
+func cleanOldWithPacer(ctx context.Context, root string, cutoff time.Time, uid int, pacer *pressuredelete.Pacer) cleaned {
 	var c cleaned
-	dirs, files := oldCandidates(ctx, root, cutoff, uid, &c)
-	removed := pressuredelete.Delete(ctx, files, rmConfig, nil)
-	c.files = int(removed.Files)
-	c.freed = removed.Bytes
-	c.batches = removed.Batches
-	c.waits = removed.Waits
-	c.waitLimit = removed.WaitLimit
-	for _, err := range removed.Errors {
-		if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, context.Canceled) {
+	before := pacer.Stats()
+	var dirs []string
+	walkErr := noatime.WalkDirStat(root, func(dirfd int, parent string, name []byte, typeID uint8, st *unix.Stat_t, err error) error {
+		return cleanOldEntry(ctx, root, cutoff, uid, pacer, &c, &dirs, dirfd, parent, name, typeID, err)
+	})
+	if walkErr != nil {
+		c.fail(walkErr)
+	}
+	removeOldDirs(ctx, dirs, uid, &c)
+	after := pacer.Stats()
+	c.files = int(after.Files - before.Files)
+	c.batches = after.Batches - before.Batches
+	c.waits = after.Waits - before.Waits
+	c.waitLimit = after.WaitLimit - before.WaitLimit
+	return c
+}
+
+func cleanOldEntry(ctx context.Context, root string, cutoff time.Time, uid int, pacer *pressuredelete.Pacer, c *cleaned, dirs *[]string, dirfd int, parent string, name []byte, typeID uint8, walkErr error) error {
+	path := root
+	if parent != "" {
+		path = filepath.Join(parent, string(name))
+	}
+	if walkErr != nil {
+		if !errors.Is(walkErr, fs.ErrNotExist) {
+			c.fail(walkErr)
+		}
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if typeID == unix.DT_DIR {
+		if path != root {
+			*dirs = append(*dirs, path)
+		}
+		return nil
+	}
+	// Re-stat immediately before unlink through the parent directory fd from
+	// the walk. A wait never separates metadata checks and unlink.
+	var current unix.Stat_t
+	if err := unix.Fstatat(dirfd, string(name), &current, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if !errors.Is(err, unix.ENOENT) {
 			c.fail(err)
 		}
+		return nil
 	}
+	mtime := time.Unix(current.Mtim.Sec, current.Mtim.Nsec)
+	atime := time.Unix(current.Atim.Sec, current.Atim.Nsec)
+	if int(current.Uid) != uid || mtime.After(cutoff) || atime.After(cutoff) || current.Mode&unix.S_IFMT == unix.S_IFDIR {
+		return nil
+	}
+	if err := unix.Unlinkat(dirfd, string(name), 0); err != nil {
+		if !errors.Is(err, unix.ENOENT) {
+			c.fail(err)
+		}
+		return nil
+	}
+	blocks := current.Blocks * 512
+	pacer.Done(1)
+	pacer.AddBytes(blocks)
+	c.freed += blocks
+	if err := pacer.Tick(ctx); err != nil {
+		c.fail(err)
+		return err
+	}
+	return nil
+}
+
+func removeOldDirs(ctx context.Context, dirs []string, uid int, c *cleaned) {
 	for i := len(dirs) - 1; i >= 0; i-- {
 		if ctx.Err() != nil {
+			c.fail(ctx.Err())
 			break
 		}
 		// удаляется только пустая папка; непустая или уже ушедшая — не ошибка
-		err := os.Remove(dirs[i])
+		fi, statErr := os.Lstat(dirs[i])
+		if errors.Is(statErr, fs.ErrNotExist) {
+			continue
+		}
+		if statErr != nil {
+			c.fail(statErr)
+			continue
+		}
+		t, ok := statTimes(fi)
+		if !ok || t.uid != uid || !fi.IsDir() || fi.Mode()&fs.ModeSymlink != 0 {
+			continue
+		}
+		err := prune.RemoveEmptyOwnedDir(dirs[i], uid)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, syscall.EEXIST) {
 			c.fail(err)
 		}
 	}
-	return c
-}
-
-func oldCandidates(ctx context.Context, root string, cutoff time.Time, uid int, c *cleaned) ([]string, []string) {
-	var dirs, files []string
-	walkErr := noatime.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		if err != nil {
-			if !errors.Is(err, fs.ErrNotExist) {
-				c.fail(err)
-			}
-			return nil // обход продолжается: одна нечитаемая папка не мешает остальным
-		}
-		if d.IsDir() {
-			if p != root {
-				dirs = append(dirs, p)
-			}
-			return nil
-		}
-		fi, err := d.Info()
-		if err != nil {
-			if !errors.Is(err, fs.ErrNotExist) {
-				c.fail(err)
-			}
-			return nil
-		}
-		at, ok := statTimes(fi)
-		if !ok || at.uid != uid || at.mtime.After(cutoff) || at.atime.After(cutoff) {
-			return nil
-		}
-		files = append(files, p)
-		return nil
-	})
-	if walkErr != nil && !errors.Is(walkErr, context.Canceled) {
-		c.fail(walkErr)
-	}
-	return dirs, files
 }
 
 func (a *app) tmpReport(cfg *policy.Config, since time.Duration) error {

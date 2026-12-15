@@ -31,7 +31,7 @@ Run `aguard` without arguments to print the full usage, flags, and subcommands.
 - `aguard quiet`, `aguard quiet on --until <time> [--why <text>] [--by <name>]` (missing `--why`/`--by` or a term beyond 7 days print a finding, not an error), and `aguard quiet off` inspect, enable, or disable quiet mode.
 - `aguard orphans tick` checks for processes left by ended Claude Code sessions. Run with `-dry-run` to inspect a pass.
 - `aguard tmp tick`, `report`, and `send-test` check `/tmp`, summarize recorded usage, or verify message delivery.
-- `aguard rm [flags] PATH...` removes only the named paths in batches and waits for IO pressure; it refuses `/`, `$HOME`, paths outside `$HOME`, `/tmp`, and `/var/tmp`, and requires each target to belong to the current uid.
+- `aguard rm [--batch N] [--dirty BYTES] [--psi PERCENT] [--wait DURATION] PATH...` removes only the named paths in batches and waits for IO pressure; it refuses `/`, `$HOME` and its ancestors, paths outside `$HOME`, `/tmp`, and `/var/tmp`, and requires every entry to belong to the current uid. Defaults come from `[remove]` (2000 files, 64 MiB Dirty+Writeback, PSI io full avg10 below 1%, at most 30 s per wait).
 - `aguard memory tick` samples session memory; `report` reviews the recorded peaks; `evictors [-since 24h] [-top 15] [-json]` ranks anon-growth candidates during intervals when other cgroups in the user's slice gained swap.
 - `aguard restart ask -pid N` asks whether `cl` may restart a session; useful for inspecting one decision.
 - `aguard waits tick` processes transcript wait and failure events; `report` summarizes them.

@@ -17,8 +17,116 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/aguard/internal/pressuredelete"
 	"golang.org/x/sys/unix"
 )
+
+func TestRequireOwner(t *testing.T) {
+	if err := requireOwner(uint32(os.Getuid()), os.Getuid()); err != nil {
+		t.Fatalf("current uid rejected: %v", err)
+	}
+	if err := requireOwner(uint32(os.Getuid()+1), os.Getuid()); !errors.Is(err, ErrCandidateProtected) {
+		t.Fatalf("foreign uid error = %v", err)
+	}
+}
+
+func TestRemoveOwnedTreeParentSwapToSymlinkStaysInOpenedPath(t *testing.T) {
+	root := t.TempDir()
+	parent := filepath.Join(root, "parent")
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(parent, "victim"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	neighbor := filepath.Join(root, "neighbor")
+	if err := os.Mkdir(neighbor, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	neighborVictim := filepath.Join(neighbor, "victim")
+	if err := os.WriteFile(neighborVictim, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(parent, "victim")
+	if err := os.Rename(parent, filepath.Join(root, "original-parent")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(neighbor, parent); err != nil {
+		t.Fatal(err)
+	}
+	err := RemoveOwnedTree(context.Background(), target, os.Getuid(), nil)
+	if err == nil {
+		t.Fatal("removal followed replaced parent symlink")
+	}
+	if _, err := os.Stat(neighborVictim); err != nil {
+		t.Fatalf("neighbor tree changed: %v", err)
+	}
+}
+
+func TestOpenAbsoluteDirNoFollowRejectsSymlinkParent(t *testing.T) {
+	root := t.TempDir()
+	neighbor := t.TempDir()
+	if err := os.Mkdir(filepath.Join(neighbor, "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "parent")
+	if err := os.Symlink(neighbor, link); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := openAbsoluteDirNoFollow(filepath.Join(link, "nested"))
+	if err == nil {
+		_ = unix.Close(fd)
+		t.Fatal("opened a path through a symlink parent")
+	}
+}
+
+func TestRemoveSessionPacesAfterTwoThousandUnlinks(t *testing.T) {
+	root := t.TempDir()
+	session := filepath.Join(root, "session")
+	if err := os.Mkdir(session, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2001 {
+		if err := os.WriteFile(filepath.Join(session, fmt.Sprintf("%04d", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Unix(1, 0)
+	dirty, psi := int64(100), 2.0
+	pacer := pressuredelete.New(pressuredelete.Config{
+		BatchFiles: 2000, DirtyBytes: 1, PSIFullAvg10: 1, WaitMax: time.Second, PollInterval: time.Second,
+		Now:         func() time.Time { return now },
+		ReadMemInfo: func() (int64, error) { return dirty, nil },
+		ReadPSI:     func() (float64, error) { return psi, nil },
+		Sleep:       func(_ context.Context, d time.Duration) error { now = now.Add(d); dirty, psi = 0, 0; return nil },
+	})
+	const flags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
+	fd, err := unix.Open(root, flags, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		t.Fatal(err)
+	}
+	mount, err := mountIDAt(fd, "", unix.AT_EMPTY_PATH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = removeDirAtPaced(fd, "session", st.Dev, mount, func(context.Context) error { return nil }, context.Background(), func() error {
+		pacer.Done(1)
+		return pacer.Tick(context.Background())
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pacer.Flush()
+	stats := pacer.Stats()
+	if stats.Files != 2001 || stats.Batches != 2 || stats.Waits != 1 || stats.Waited != time.Second {
+		t.Fatalf("pacer stats: %+v", stats)
+	}
+}
 
 func TestReportItemTotalsCountBytesForEveryRemoval(t *testing.T) {
 	gotRemoved, gotBytes, gotSkipped := (Report{Items: []Candidate{

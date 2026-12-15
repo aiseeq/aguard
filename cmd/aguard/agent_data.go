@@ -18,6 +18,7 @@ import (
 
 func (a *app) agentDataRound(ctx context.Context, cfg *config.Config) error {
 	c := cfg.AgentData
+	c.Remove = cfg.Remove.Engine()
 	now := time.Now()
 	if !prune.InWindow(c.Window, now) {
 		return nil
@@ -88,7 +89,7 @@ func (a *app) agentDataRound(ctx context.Context, cfg *config.Config) error {
 	if err := record.WriteFileAtomic(state, []byte(day), 0o600); err != nil {
 		return fmt.Errorf("agent-data window state: %w", err)
 	}
-	a.log.Info("aguard agent-data: сводка", "path", filepath.Join(a.dir("agent-data"), day+".txt"), "items", len(r.Items), "mode", c.Mode)
+	a.log.Info("aguard agent-data: сводка", "path", filepath.Join(a.dir("agent-data"), day+".txt"), "items", len(r.Items), "mode", c.Mode, "removed_files", r.Removal.Files, "removed_bytes", r.Removal.Bytes, "batches", r.Removal.Batches, "waits", r.Removal.Waits, "waited", r.Removal.Waited, "wait_limit", r.Removal.WaitLimit, "pressure_read_errors", r.Removal.PressureReadErrors)
 	return nil
 }
 

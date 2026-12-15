@@ -57,6 +57,7 @@ type Report struct {
 	TrashRemoved []string
 	TrashSkipped []TrashSkip
 	Err          error
+	Removal      pressuredelete.Stats
 }
 
 type EntryError struct{ Path, Reason string }
@@ -383,6 +384,8 @@ func parseTicket(body string) (string, time.Time, error) {
 }
 
 func pruneTrash(ctx context.Context, c Config, now time.Time, yield func(context.Context) error, report *Report) error {
+	pacer := pressuredelete.New(c.Remove)
+	defer func() { pacer.Flush(); report.Removal = pacer.Stats() }()
 	root := filepath.Join(c.Root, ".trash")
 	dates, err := os.ReadDir(root)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -410,7 +413,10 @@ func pruneTrash(ctx context.Context, c Config, now time.Time, yield func(context
 		}
 		path := filepath.Join(root, date.Name())
 		if c.Mode == ModeAct {
-			if err := pruneTrashDate(ctx, path, yield, report, c.Remove); err != nil {
+			if err := pruneTrashDate(ctx, path, yield, pacer); err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return err
+				}
 				if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, fs.ErrNotExist) {
 					continue
 				}
@@ -423,21 +429,48 @@ func pruneTrash(ctx context.Context, c Config, now time.Time, yield func(context
 	return nil
 }
 
-func pruneTrashDate(ctx context.Context, path string, yield func(context.Context) error, report *Report, removeConfig pressuredelete.Config) error {
+func pruneTrashDate(ctx context.Context, path string, yield func(context.Context) error, pacer *pressuredelete.Pacer) error {
 	children, err := os.ReadDir(path)
 	if err != nil {
 		return fmt.Errorf("read trash date directory %s: %w", path, err)
 	}
-	var paths []string
 	for _, child := range children {
 		if err := cleanupprune.Yield(ctx, yield); err != nil {
 			return err
 		}
-		paths = append(paths, filepath.Join(path, child.Name()))
-	}
-	removed := pressuredelete.Delete(ctx, paths, removeConfig, nil)
-	for _, removeErr := range removed.Errors {
-		report.EntryErrors = append(report.EntryErrors, EntryError{path, removeErr.Error()})
+		if err := removeTrashEntry(ctx, filepath.Join(path, child.Name()), pacer); err != nil {
+			return err
+		}
 	}
 	return os.Remove(path)
+}
+
+func removeTrashEntry(ctx context.Context, path string, pacer *pressuredelete.Pacer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("stat trash entry %s: %w", path, err)
+	}
+	if info.IsDir() && info.Mode()&fs.ModeSymlink == 0 {
+		entries, err := os.ReadDir(path)
+		if err != nil {
+			return fmt.Errorf("read trash directory %s: %w", path, err)
+		}
+		for _, entry := range entries {
+			if err := removeTrashEntry(ctx, filepath.Join(path, entry.Name()), pacer); err != nil {
+				return err
+			}
+		}
+		return os.Remove(path)
+	}
+	if err := os.Remove(path); err != nil {
+		return fmt.Errorf("remove trash entry %s: %w", path, err)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		pacer.AddBytes(st.Blocks * 512)
+	}
+	pacer.Done(1)
+	return pacer.Tick(ctx)
 }

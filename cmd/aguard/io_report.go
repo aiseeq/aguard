@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/guiwatch"
@@ -1153,13 +1154,54 @@ func (a *app) ioImport(ctx context.Context, dir, path string, live, remove bool)
 	if err != nil {
 		return err
 	}
-	stats := pressuredelete.Delete(ctx, files, appCfg.Remove.Engine(), func(s pressuredelete.Stats) {
-		fmt.Fprintf(a.out, "Удалено снимков: %d, байт: %d, порций: %d, ожиданий: %d, предел: %d, ошибок: %d\n", s.Files, s.Bytes, s.Batches, s.Waits, s.WaitLimit, len(s.Errors))
-	})
-	if err := errors.Join(stats.Errors...); err != nil {
+	pacer := pressuredelete.New(appCfg.Remove.Engine())
+	removeErrs := removeImportedFiles(ctx, files, pacer, nil)
+	stats := pacer.Stats()
+	fmt.Fprintf(a.out, "Удалено снимков: %d, байт: %d, порций: %d, ожиданий: %d (%s), предел: %d, ошибок: %d\n", stats.Files, stats.Bytes, stats.Batches, stats.Waits, stats.Waited, stats.WaitLimit, len(removeErrs))
+	if err := errors.Join(removeErrs...); err != nil {
 		return fmt.Errorf("удалить снимки: %w", err)
 	}
 	return nil
+}
+
+// removeImportedFiles only unlinks the exact regular snapshot files read by the
+// import. The optional hook is a race-test seam between Lstat and unlink.
+func removeImportedFiles(ctx context.Context, files []string, pacer *pressuredelete.Pacer, beforeRemove func(string) error) []error {
+	var errs []error
+	for _, file := range files {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		info, err := os.Lstat(file)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("%s: %w", file, err))
+			}
+			continue
+		}
+		if beforeRemove != nil {
+			if err := beforeRemove(file); err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", file, err))
+				continue
+			}
+		}
+		if err = os.Remove(file); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("%s: %w", file, err))
+			}
+			continue
+		}
+		pacer.Done(1)
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			pacer.AddBytes(st.Blocks * 512)
+		}
+		if err := pacer.Tick(ctx); err != nil {
+			errs = append(errs, err)
+			break
+		}
+	}
+	return errs
 }
 
 // ioReplay — записи снимка в Recorder по порядку; готовые случаи — в found.

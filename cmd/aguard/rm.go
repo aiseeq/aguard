@@ -8,17 +8,17 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/aiseeq/aguard/internal/pressuredelete"
+	"github.com/aiseeq/aguard/internal/prune"
 )
 
 func (a *app) rmCmd(ctx context.Context, args []string) error {
 	fl := flag.NewFlagSet("rm", flag.ContinueOnError)
 	batch := fl.Int("batch", 0, "число файлов в порции (по умолчанию из конфига)")
-	dirty := fl.Int64("dirty", -1, "порог Dirty+Writeback в байтах (по умолчанию из конфига)")
-	psi := fl.Float64("psi", -1, "порог PSI io full avg10 в процентах (по умолчанию из конфига)")
-	wait := fl.Duration("wait", -1, "предел ожидания между порциями (по умолчанию из конфига)")
+	dirty := fl.Int64("dirty", -1, "порог Dirty+Writeback в байтах")
+	psi := fl.Float64("psi", -1, "порог PSI io full avg10 в процентах")
+	wait := fl.Duration("wait", -1, "предел ожидания между порциями")
 	parse(fl, args)
 	paths := fl.Args()
 	if len(paths) == 0 {
@@ -42,59 +42,122 @@ func (a *app) rmCmd(ctx context.Context, args []string) error {
 		opts.WaitMax = *wait
 	}
 	if opts.BatchFiles <= 0 || opts.DirtyBytes < 0 || opts.PSIFullAvg10 < 0 || opts.WaitMax < 0 {
-		return errors.New("aguard rm: batch, dirty, psi и wait должны быть не меньше нуля; batch должен быть больше нуля")
+		return errors.New("aguard rm: batch должен быть больше нуля, остальные параметры — не меньше нуля")
 	}
 	checked := make([]string, 0, len(paths))
-	for _, p := range paths {
-		canonical, err := validateRMPath(p, a.home, a.uid)
-		if err != nil {
-			return fmt.Errorf("aguard rm: %w", err)
+	for _, path := range paths {
+		p, e := validateRMPath(path, a.home)
+		if e != nil {
+			return fmt.Errorf("aguard rm: %w", e)
 		}
-		checked = append(checked, canonical)
+		checked = append(checked, p)
 	}
-	write := func(s pressuredelete.Stats) {
-		fmt.Fprintf(a.out, "Удалено файлов: %d, байт: %d, порций: %d, ожиданий: %d, предел: %d, ошибок: %d\n", s.Files, s.Bytes, s.Batches, s.Waits, s.WaitLimit, len(s.Errors))
+	pacer := pressuredelete.New(opts)
+	var tickErr error
+	after := func(n int64) error {
+		pacer.Done(1)
+		pacer.AddBytes(n)
+		tickErr = pacer.Tick(ctx)
+		s := pacer.Stats()
+		if s.Files > 0 && s.Files%int64(opts.BatchFiles) == 0 {
+			fmt.Fprintf(a.out, "Удалено файлов: %d; ожиданий: %d; предел: %d\n", s.Files, s.Waits, s.WaitLimit)
+		}
+		return tickErr
 	}
-	stats := pressuredelete.Delete(ctx, checked, opts, func(s pressuredelete.Stats) { write(s) })
-	write(stats)
-	return errors.Join(stats.Errors...)
+	var errs []error
+	for _, path := range checked {
+		if err := prune.RemoveOwnedTree(ctx, path, a.uid, after); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", path, err))
+			if ctx.Err() != nil {
+				break
+			}
+		}
+	}
+	pacer.Flush()
+	s := pacer.Stats()
+	fmt.Fprintf(a.out, "Итог: удалено файлов %d, байт %d, порций %d, ожиданий %d (%s), пределов %d, ошибок %d\n", s.Files, s.Bytes, s.Batches, s.Waits, s.Waited, s.WaitLimit, len(errs))
+	return errors.Join(errs...)
 }
 
-func validateRMPath(path, home string, uid int) (string, error) {
+func validateRMPath(path, home string) (string, error) {
 	if strings.TrimSpace(path) == "" {
 		return "", errors.New("пустой путь запрещён")
 	}
-	abs, err := filepath.Abs(path)
+	canonical, err := evalRMPath(path)
 	if err != nil {
-		return "", fmt.Errorf("путь %s: %w", path, err)
+		return "", fmt.Errorf("разрешить %s: %w", path, err)
 	}
-	abs = filepath.Clean(abs)
-	homeAbs, err := filepath.Abs(home)
+	canonical, err = filepath.Abs(canonical)
 	if err != nil {
-		return "", fmt.Errorf("домашняя папка: %w", err)
+		return "", fmt.Errorf("сделать путь абсолютным: %w", err)
 	}
-	parent, err := filepath.EvalSymlinks(filepath.Dir(abs))
+	canonical = filepath.Clean(canonical)
+	homeCanonical, err := filepath.EvalSymlinks(home)
 	if err != nil {
-		return "", fmt.Errorf("родитель %s: %w", abs, err)
+		return "", fmt.Errorf("разрешить HOME: %w", err)
 	}
-	checked := filepath.Join(parent, filepath.Base(abs))
-	homeAbs = filepath.Clean(homeAbs)
-	if checked == string(filepath.Separator) || checked == homeAbs {
-		return "", fmt.Errorf("запрещённый путь %s", checked)
+	homeCanonical, err = filepath.Abs(homeCanonical)
+	if err != nil {
+		return "", fmt.Errorf("сделать HOME абсолютным: %w", err)
 	}
-	allowed := inside(checked, homeAbs) || inside(checked, "/var/tmp") || inside(checked, "/tmp")
+	homeCanonical = filepath.Clean(homeCanonical)
+	if canonical == string(filepath.Separator) || canonical == homeCanonical || inside(homeCanonical, canonical) {
+		return "", fmt.Errorf("запрещённый путь %s", canonical)
+	}
+	allowed := inside(canonical, homeCanonical) || inside(canonical, "/tmp") || inside(canonical, "/var/tmp")
 	if !allowed {
-		return "", fmt.Errorf("путь вне домашней папки, /var/tmp и /tmp: %s", checked)
+		return "", fmt.Errorf("путь вне домашней папки, /var/tmp и /tmp: %s", canonical)
 	}
-	fi, err := os.Lstat(checked)
-	if err != nil {
-		return "", fmt.Errorf("%s: %w", checked, err)
+	return canonical, nil
+}
+
+// filepath.EvalSymlinks cleans `..` before resolving symlinks. Resolve
+// components in order so a `..` after a symlink uses the symlink target's
+// parent, as filesystem path resolution does.
+func evalRMPath(path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("получить текущий каталог: %w", err)
+		}
+		path = cwd + string(filepath.Separator) + path
 	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok || int(st.Uid) != uid {
-		return "", fmt.Errorf("путь %s принадлежит не uid %d", checked, uid)
+	current := string(filepath.Separator)
+	parts := strings.Split(strings.TrimPrefix(path, current), current)
+	links := 0
+	for len(parts) > 0 {
+		part := parts[0]
+		parts = parts[1:]
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			current = filepath.Dir(current)
+			continue
+		}
+		candidate := filepath.Join(current, part)
+		info, err := os.Lstat(candidate)
+		if err != nil {
+			return "", fmt.Errorf("проверить компонент %s: %w", candidate, err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			current = candidate
+			continue
+		}
+		links++
+		if links > 40 {
+			return "", errors.New("слишком много символьных ссылок")
+		}
+		target, err := os.Readlink(candidate)
+		if err != nil {
+			return "", fmt.Errorf("прочитать ссылку %s: %w", candidate, err)
+		}
+		if filepath.IsAbs(target) {
+			current = string(filepath.Separator)
+		}
+		parts = append(strings.Split(target, string(filepath.Separator)), parts...)
 	}
-	return checked, nil
+	return current, nil
 }
 
 func inside(path, root string) bool {

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/aguard/internal/pressuredelete"
 	"golang.org/x/sys/unix"
 )
 
@@ -35,13 +36,14 @@ var claudeNumberRE = regexp.MustCompile(`(?i)^claude-[0-9]+$`)
 var scratchpadDirRE = regexp.MustCompile(`^[0-9]{12}$`)
 
 type Config struct {
-	Mode        string          `toml:"mode"`
-	OutsideMode string          `toml:"outside_mode"`
-	Age         policy.Duration `toml:"age"`
-	Window      string          `toml:"-"`
-	Root        string          `toml:"-"`
-	Projects    string          `toml:"-"`
-	Home        string          `toml:"-"`
+	Mode        string                `toml:"mode"`
+	OutsideMode string                `toml:"outside_mode"`
+	Age         policy.Duration       `toml:"age"`
+	Window      string                `toml:"-"`
+	Root        string                `toml:"-"`
+	Projects    string                `toml:"-"`
+	Home        string                `toml:"-"`
+	Remove      pressuredelete.Config `toml:"-"`
 }
 type Candidate struct {
 	Path, ID, Reason string
@@ -54,6 +56,7 @@ type Report struct {
 	Items, Outside []Candidate
 	Linked         int64
 	Err            error
+	Removal        pressuredelete.Stats
 }
 
 func (r Report) ItemTotals() (deleted, bytes, skipped int64) {
@@ -205,6 +208,8 @@ func run(ctx context.Context, c Config, h Hooks) (report Report) {
 		return report
 	}
 	pass := newScanPass(ctx, c, h, now)
+	pass.pacer = pressuredelete.New(c.Remove)
+	defer func() { pass.pacer.Flush(); report.Removal = pass.pacer.Stats() }()
 	if pass.cfg.OutsideMode == "" {
 		pass.cfg.OutsideMode = ModeLog
 	}
@@ -337,6 +342,7 @@ type scanPass struct {
 	procErr                  error
 	readDir                  func(string) ([]fs.DirEntry, error) // os.ReadDir; tests replace it
 	indexRebuilt             bool                                // the saved transcript index was dropped this pass
+	pacer                    *pressuredelete.Pacer
 }
 
 func (p *scanPass) guardedYield(ctx context.Context) error {
@@ -722,9 +728,9 @@ func (p *scanPass) revalidateOutsideAndAct(item *Candidate, slot outsideSlot) (b
 		return true, nil
 	}
 	protected := ""
-	err = removeRootEntryChecked(slot.parent, slot.name, p.yield, p.ctx, func() error {
+	err = removeRootEntryPaced(slot.parent, slot.name, p.yield, p.ctx, func() error {
 		return p.beforeRemoveOutside(item, slot, &protected)
-	})
+	}, p.afterUnlink)
 	if errors.Is(err, ErrCandidateProtected) {
 		item.Reason = protected
 		return false, nil
@@ -942,7 +948,7 @@ func (p *scanPass) revalidateAndAct(item *Candidate, id, project string) (bool, 
 		item.Reason = "ночное окно закончилось"
 		return true, nil
 	}
-	err = removeSessionChecked(p.cfg.Root, project, id, p.yield, p.ctx, func() error {
+	err = removeSessionPaced(p.cfg.Root, project, id, p.yield, p.ctx, func() error {
 		live, err := p.hooks.Live(p.ctx)
 		if err != nil {
 			return fmt.Errorf("recheck session liveness: %w", err)
@@ -951,7 +957,7 @@ func (p *scanPass) revalidateAndAct(item *Candidate, id, project string) (bool, 
 			return ErrLiveSession
 		}
 		return nil
-	})
+	}, p.afterUnlink)
 	if err != nil {
 		if errors.Is(err, ErrLiveSession) {
 			item.Reason = "живая сессия"
@@ -963,12 +969,18 @@ func (p *scanPass) revalidateAndAct(item *Candidate, id, project string) (bool, 
 	return false, nil
 }
 
+func (p *scanPass) afterUnlink() error { p.pacer.Done(1); return p.pacer.Tick(p.ctx) }
+
 func removeSession(root, project, id string, yield func(context.Context) error, ctx context.Context) (result error) {
 	return removeSessionChecked(root, project, id, yield, ctx, nil)
 }
 
 // removeRootEntryChecked removes one direct child without following its name if it is a symlink.
 func removeRootEntryChecked(root, name string, yield func(context.Context) error, ctx context.Context, beforeRemove func() error) (result error) {
+	return removeRootEntryPaced(root, name, yield, ctx, beforeRemove, nil)
+}
+
+func removeRootEntryPaced(root, name string, yield func(context.Context) error, ctx context.Context, beforeRemove func() error, afterUnlink func() error) (result error) {
 	const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
 	rootFD, err := unix.Open(root, dirFlags, 0)
 	if err != nil {
@@ -1009,7 +1021,7 @@ func removeRootEntryChecked(root, name string, yield func(context.Context) error
 				return err
 			}
 		}
-		return removeDirAt(rootFD, name, rootStat.Dev, rootMountID, yield, ctx)
+		return removeDirAtPaced(rootFD, name, rootStat.Dev, rootMountID, yield, ctx, afterUnlink)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1025,10 +1037,17 @@ func removeRootEntryChecked(root, name string, yield func(context.Context) error
 	if err := unix.Unlinkat(rootFD, name, 0); err != nil {
 		return fmt.Errorf("unlink outside entry %s: %w", name, err)
 	}
+	if afterUnlink != nil {
+		return afterUnlink()
+	}
 	return nil
 }
 
 func removeSessionChecked(root, project, id string, yield func(context.Context) error, ctx context.Context, beforeRemove func() error) (result error) {
+	return removeSessionPaced(root, project, id, yield, ctx, beforeRemove, nil)
+}
+
+func removeSessionPaced(root, project, id string, yield func(context.Context) error, ctx context.Context, beforeRemove func() error, afterUnlink func() error) (result error) {
 	const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
 	rootFD, err := unix.Open(root, dirFlags, 0)
 	if err != nil {
@@ -1078,7 +1097,7 @@ func removeSessionChecked(root, project, id string, yield func(context.Context) 
 			return err
 		}
 	}
-	return removeDirAt(projectFD, id, rootStat.Dev, rootMountID, yield, ctx)
+	return removeDirAtPaced(projectFD, id, rootStat.Dev, rootMountID, yield, ctx, afterUnlink)
 }
 
 func crossesMount(rootDev, entryDev uint64) bool { return rootDev != entryDev }
@@ -1128,7 +1147,7 @@ func preflightDirAtWithStat(parentFD int, name string, rootDev, rootMountID uint
 	return nil
 }
 
-func removeDirAt(parentFD int, name string, rootDev, rootMountID uint64, yield func(context.Context) error, ctx context.Context) error {
+func removeDirAtPaced(parentFD int, name string, rootDev, rootMountID uint64, yield func(context.Context) error, ctx context.Context, afterUnlink func() error) error {
 	if err := yield(ctx); err != nil {
 		return err
 	}
@@ -1158,7 +1177,7 @@ func removeDirAt(parentFD int, name string, rootDev, rootMountID uint64, yield f
 		if err := ctx.Err(); err != nil {
 			return closeDirectoryAfterError(dir, err)
 		}
-		if err := removeSessionEntry(fd, name, entry.Name(), rootDev, rootMountID, yield, ctx); err != nil {
+		if err := removeSessionEntryPaced(fd, name, entry.Name(), rootDev, rootMountID, yield, ctx, afterUnlink); err != nil {
 			return closeDirectoryAfterError(dir, err)
 		}
 	}
@@ -1204,11 +1223,11 @@ func verifyDirectoryMount(fd int, name string, rootDev, rootMountID uint64) erro
 	return verifyMountBoundaryAt(fd, "", unix.AT_EMPTY_PATH, name, rootMountID)
 }
 
-func removeSessionEntry(fd int, parentName, entryName string, rootDev, rootMountID uint64, yield func(context.Context) error, ctx context.Context) error {
-	return removeSessionEntryWithStat(fd, parentName, entryName, rootDev, rootMountID, yield, ctx, unix.Fstatat)
+func removeSessionEntryPaced(fd int, parentName, entryName string, rootDev, rootMountID uint64, yield func(context.Context) error, ctx context.Context, afterUnlink func() error) error {
+	return removeSessionEntryWithStat(fd, parentName, entryName, rootDev, rootMountID, yield, ctx, unix.Fstatat, afterUnlink)
 }
 
-func removeSessionEntryWithStat(fd int, parentName, entryName string, rootDev, rootMountID uint64, yield func(context.Context) error, ctx context.Context, statEntry func(int, string, *unix.Stat_t, int) error) error {
+func removeSessionEntryWithStat(fd int, parentName, entryName string, rootDev, rootMountID uint64, yield func(context.Context) error, ctx context.Context, statEntry func(int, string, *unix.Stat_t, int) error, afterUnlink func() error) error {
 	var stat unix.Stat_t
 	if err := statEntry(fd, entryName, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return fmt.Errorf("stat session entry %s/%s: %w", parentName, entryName, err)
@@ -1220,10 +1239,13 @@ func removeSessionEntryWithStat(fd int, parentName, entryName string, rootDev, r
 		return err
 	}
 	if stat.Mode&unix.S_IFMT == unix.S_IFDIR {
-		return removeDirAt(fd, entryName, rootDev, rootMountID, yield, ctx)
+		return removeDirAtPaced(fd, entryName, rootDev, rootMountID, yield, ctx, afterUnlink)
 	}
 	if err := unix.Unlinkat(fd, entryName, 0); err != nil {
 		return fmt.Errorf("unlink session entry %s/%s: %w", parentName, entryName, err)
+	}
+	if afterUnlink != nil {
+		return afterUnlink()
 	}
 	return nil
 }
@@ -1256,6 +1278,151 @@ func mountIDAt(dirfd int, path string, flags int) (uint64, error) {
 		return 0, errors.New("statx did not provide mount id")
 	}
 	return stat.Mnt_id, nil
+}
+
+// RemoveOwnedTree removes one path using descriptor-relative operations. Every
+// inode must belong to uid and descendants may not cross the root mount.
+func RemoveOwnedTree(ctx context.Context, path string, uid int, afterUnlink func(int64) error) error {
+	parent, name := filepath.Dir(path), filepath.Base(path)
+	pfd, err := openAbsoluteDirNoFollow(parent)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(pfd)
+	var pst unix.Stat_t
+	if err = unix.Fstat(pfd, &pst); err != nil {
+		return fmt.Errorf("stat removal parent: %w", err)
+	}
+	mountID, err := mountIDAt(pfd, "", unix.AT_EMPTY_PATH)
+	if err != nil {
+		return err
+	}
+	return removeOwnedAt(ctx, pfd, name, pst.Dev, mountID, uid, afterUnlink)
+}
+
+// openAbsoluteDirNoFollow walks every component from / with openat. A parent
+// swapped to a symlink after EvalSymlinks cannot redirect removal elsewhere.
+func openAbsoluteDirNoFollow(path string) (int, error) {
+	clean := filepath.Clean(path)
+	if !filepath.IsAbs(clean) {
+		return -1, fmt.Errorf("directory path is not absolute: %s", path)
+	}
+	const flags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
+	fd, err := unix.Open(string(filepath.Separator), flags, 0)
+	if err != nil {
+		return -1, fmt.Errorf("open filesystem root: %w", err)
+	}
+	for component := range strings.SplitSeq(strings.TrimPrefix(clean, string(filepath.Separator)), string(filepath.Separator)) {
+		if component == "" {
+			continue
+		}
+		next, openErr := unix.Openat(fd, component, flags, 0)
+		if openErr != nil {
+			unix.Close(fd)
+			return -1, fmt.Errorf("open parent component %s: %w", component, openErr)
+		}
+		if closeErr := unix.Close(fd); closeErr != nil {
+			unix.Close(next)
+			return -1, fmt.Errorf("close parent component %s: %w", component, closeErr)
+		}
+		fd = next
+	}
+	return fd, nil
+}
+
+// RemoveEmptyOwnedDir removes one currently empty owned directory without
+// resolving its parent path through symlinks. Not-exist and not-empty are
+// returned to the caller so its cleanup policy can decide whether to ignore them.
+func RemoveEmptyOwnedDir(path string, uid int) error {
+	parent, name := filepath.Dir(path), filepath.Base(path)
+	pfd, err := openAbsoluteDirNoFollow(parent)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(pfd)
+	var st unix.Stat_t
+	if err := unix.Fstatat(pfd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return fmt.Errorf("stat directory for removal: %w", err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR || int(st.Uid) != uid {
+		return nil
+	}
+	return unix.Unlinkat(pfd, name, unix.AT_REMOVEDIR)
+}
+
+func removeOwnedAt(ctx context.Context, parentFD int, name string, rootDev, rootMount uint64, uid int, afterUnlink func(int64) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstatat(parentFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return fmt.Errorf("stat owned entry %s: %w", name, err)
+	}
+	if err := requireOwner(st.Uid, uid); err != nil {
+		return err
+	}
+	if crossesMount(rootDev, st.Dev) {
+		return fmt.Errorf("%w: %s", ErrMountBoundary, name)
+	}
+	if err := verifyMountBoundaryAt(parentFD, name, unix.AT_SYMLINK_NOFOLLOW, name, rootMount); err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := unix.Unlinkat(parentFD, name, 0); err != nil {
+			return fmt.Errorf("unlink owned entry %s: %w", name, err)
+		}
+		if afterUnlink != nil {
+			return afterUnlink(st.Blocks * 512)
+		}
+		return nil
+	}
+	const flags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
+	fd, err := unix.Openat(parentFD, name, flags, 0)
+	if err != nil {
+		return fmt.Errorf("open owned directory %s: %w", name, err)
+	}
+	dir := os.NewFile(uintptr(fd), name)
+	var actual unix.Stat_t
+	if err = unix.Fstat(fd, &actual); err != nil {
+		dir.Close()
+		return fmt.Errorf("stat owned directory %s: %w", name, err)
+	}
+	if err := requireOwner(actual.Uid, uid); err != nil {
+		dir.Close()
+		return err
+	}
+	if err = verifyDirectoryMount(fd, name, rootDev, rootMount); err != nil {
+		dir.Close()
+		return err
+	}
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		dir.Close()
+		return fmt.Errorf("read owned directory %s: %w", name, err)
+	}
+	for _, entry := range entries {
+		if err := removeOwnedAt(ctx, fd, entry.Name(), rootDev, rootMount, uid, afterUnlink); err != nil {
+			dir.Close()
+			return err
+		}
+	}
+	if err = dir.Close(); err != nil {
+		return fmt.Errorf("close owned directory %s: %w", name, err)
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	return unix.Unlinkat(parentFD, name, unix.AT_REMOVEDIR)
+}
+
+func requireOwner(got uint32, want int) error {
+	if int(got) != want {
+		return fmt.Errorf("%w: uid %d, want %d", ErrCandidateProtected, got, want)
+	}
+	return nil
 }
 
 func mountRootAt(dirfd int, path string, flags int) (bool, error) {

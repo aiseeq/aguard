@@ -78,7 +78,8 @@ type Config struct {
 	Forkguard ForkguardConfig       `toml:"forkguard"`
 }
 
-// RemoveConfig задаёт общие параметры пакетных удалений.
+// RemoveConfig задаёт общие параметры пакетных удалений. По замеру 15.12:
+// 2000 файлов, Dirty+Writeback < 64 МиБ, PSI io full avg10 < 1%, ожидание до 30 с.
 type RemoveConfig struct {
 	BatchFiles   int             `toml:"batch_files"`
 	DirtyBytes   policy.Size     `toml:"dirty_writeback"`

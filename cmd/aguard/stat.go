@@ -8,7 +8,6 @@ import (
 
 type fileTimes struct {
 	uid   int
-	atime time.Time
 	mtime time.Time
 }
 
@@ -19,7 +18,6 @@ func statTimes(fi fs.FileInfo) (fileTimes, bool) {
 	}
 	return fileTimes{
 		uid:   int(st.Uid),
-		atime: time.Unix(st.Atim.Sec, st.Atim.Nsec),
 		mtime: time.Unix(st.Mtim.Sec, st.Mtim.Nsec),
 	}, true
 }

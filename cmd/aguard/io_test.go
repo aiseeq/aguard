@@ -23,6 +23,7 @@ import (
 	"github.com/aiseeq/aguard/internal/ioroute"
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/aguard/internal/pressuredelete"
 	"github.com/aiseeq/akit/proc"
 	"github.com/aiseeq/akit/session"
 )
@@ -34,6 +35,33 @@ func testIOApp(t *testing.T) (*app, *bytes.Buffer) {
 	out := &bytes.Buffer{}
 	return &app{home: dir, cfgPath: filepath.Join(dir, "нет.toml"), stateDir: filepath.Join(dir, "state"), out: out,
 		act: activity.New(filepath.Join(dir, "activity"), time.Now()), log: slog.New(slog.NewTextHandler(io.Discard, nil))}, out
+}
+
+func TestIOImportRemoveDoesNotRecursivelyDeleteReplacementDirectory(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "snapshot.jsonl")
+	if err := os.WriteFile(file, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pacer := pressuredelete.New(pressuredelete.Config{BatchFiles: 10})
+	errs := removeImportedFiles(context.Background(), []string{file}, pacer, func(path string) error {
+		if err := os.Rename(path, path+".old"); err != nil {
+			return err
+		}
+		if err := os.Mkdir(path, 0o700); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(path, "new"), []byte("keep"), 0o600)
+	})
+	if len(errs) != 1 {
+		t.Fatalf("errs=%v", errs)
+	}
+	if _, err := os.Stat(filepath.Join(file, "new")); err != nil {
+		t.Fatalf("replacement directory content was removed: %v", err)
+	}
+	if s := pacer.Stats(); s.Files != 0 {
+		t.Fatalf("replacement was counted as a removed file: %+v", s)
+	}
 }
 
 // delaySink держит цикл на первом шаге и запоминает время шагов.

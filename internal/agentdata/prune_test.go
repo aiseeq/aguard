@@ -2,6 +2,7 @@ package agentdata
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/aguard/internal/pressuredelete"
 	"github.com/aiseeq/aguard/internal/prune"
 )
 
@@ -160,6 +162,72 @@ func TestParseTicketUsesLastMatchingJournalEvent(t *testing.T) {
 	}
 	if status != "готово" || !closed.Equal(time.Date(2026, 10, 20, 10, 0, 0, 0, time.Local)) {
 		t.Fatalf("parsed %q at %s", status, closed)
+	}
+}
+
+func TestTrashUsesOnePacerAcrossDates(t *testing.T) {
+	root := t.TempDir()
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.Local)
+	for _, date := range []string{"2026-10-01", "2026-10-02"} {
+		path := filepath.Join(root, ".trash", date, "entry")
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "file"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clock := now
+	dirty, psi := int64(100), 2.0
+	sleeps := 0
+	cfg := Config{Root: root, Mode: ModeAct, MonthAge: policy.Duration(time.Hour), TicketAge: policy.Duration(time.Hour), TrashAge: policy.Duration(time.Hour),
+		Remove: pressuredelete.Config{BatchFiles: 2, DirtyBytes: 64, PSIFullAvg10: 1, WaitMax: 5 * time.Second, PollInterval: time.Second,
+			Now: func() time.Time { return clock }, ReadMemInfo: func() (int64, error) { return dirty, nil }, ReadPSI: func() (float64, error) { return psi, nil },
+			Sleep: func(_ context.Context, d time.Duration) error {
+				sleeps++
+				clock = clock.Add(d)
+				dirty, psi = 0, 0
+				return nil
+			}}}
+	r := Run(context.Background(), cfg, Hooks{Now: func() time.Time { return now }})
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	if r.Removal.Files != 2 || r.Removal.Batches != 1 || r.Removal.Waits != 1 || sleeps != 1 {
+		t.Fatalf("removal=%+v sleeps=%d", r.Removal, sleeps)
+	}
+}
+
+func TestTrashCancellationIsPassError(t *testing.T) {
+	root := t.TempDir()
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.Local)
+	for _, date := range []string{"2026-10-01", "2026-10-02"} {
+		path := filepath.Join(root, ".trash", date, "entry")
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "file"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := Config{Root: root, Mode: ModeAct, MonthAge: policy.Duration(time.Hour), TicketAge: policy.Duration(time.Hour), TrashAge: policy.Duration(time.Hour),
+		Remove: pressuredelete.Config{BatchFiles: 1, DirtyBytes: 0, PSIFullAvg10: 0, WaitMax: time.Minute, PollInterval: time.Second,
+			ReadMemInfo: func() (int64, error) { return 1, nil }, ReadPSI: func() (float64, error) { return 1, nil },
+			Sleep: func(context.Context, time.Duration) error { cancel(); return context.Canceled }}}
+	r := Run(ctx, cfg, Hooks{Now: func() time.Time { return now }})
+	if !errors.Is(r.Err, context.Canceled) {
+		t.Fatalf("expected cancellation as pass error, got %+v", r)
+	}
+	left := 0
+	for _, date := range []string{"2026-10-01", "2026-10-02"} {
+		if _, err := os.Stat(filepath.Join(root, ".trash", date, "entry", "file")); err == nil {
+			left++
+		}
+	}
+	if left != 1 {
+		t.Fatalf("expected cancellation after one unlink, remaining files=%d", left)
 	}
 }
 

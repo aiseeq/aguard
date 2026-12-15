@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"slices"
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/iowatch"
+	"github.com/aiseeq/aguard/internal/pressuredelete"
 	"github.com/aiseeq/akit/proc"
 )
 
@@ -192,6 +194,8 @@ type Watcher struct {
 	ProcRoot, Dir, JournalDir string
 	JournalDirError           string
 	Config                    Config
+	removeCtx                 context.Context
+	removePacer               *pressuredelete.Pacer
 	PIDs                      []Target
 	newTicker                 func(time.Duration) watchTick
 	now                       func() time.Time
@@ -252,6 +256,7 @@ func New(root, dir string, c Config, targets []Target) *Watcher {
 }
 
 func (w *Watcher) Watch(ctx context.Context) error {
+	w.removeCtx = ctx
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := os.MkdirAll(w.Dir, DirectoryMode); err != nil {
@@ -292,6 +297,10 @@ func (w *Watcher) Watch(ctx context.Context) error {
 }
 
 func (w *Watcher) step(at time.Time) error {
+	pacer := pressuredelete.New(w.Config.Remove)
+	defer pacer.Flush()
+	w.removePacer = pacer
+	defer func() { w.removePacer = nil }()
 	if err := w.checkClock(at); err != nil {
 		return err
 	}
@@ -336,6 +345,34 @@ func (w *Watcher) step(at time.Time) error {
 	return nil
 }
 
+func (w *Watcher) removeFile(ctx context.Context, path string) error {
+	if w.removePacer == nil {
+		w.removePacer = pressuredelete.New(w.Config.Remove)
+	}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err != nil {
+		return fmt.Errorf("stat gui deletion target %s: %w", path, err)
+	}
+	if err := os.Remove(path); err != nil {
+		return fmt.Errorf("remove gui file %s: %w", path, err)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		w.removePacer.AddBytes(st.Blocks * 512)
+	}
+	w.removePacer.Done(1)
+	return w.removePacer.Tick(ctx)
+}
+
+func (w *Watcher) activeContext() context.Context {
+	if w.removeCtx != nil {
+		return w.removeCtx
+	}
+	return context.Background()
+}
+
 func (w *Watcher) hasEpisode() bool {
 	for _, s := range w.states {
 		if s.episode != nil || len(s.closing) > 0 {
@@ -352,7 +389,7 @@ func (w *Watcher) checkClock(at time.Time) error {
 		if err != nil {
 			return fmt.Errorf("перечитать конфиг gui: %w", err)
 		}
-		if cfg != w.Config {
+		if !reflect.DeepEqual(cfg, w.Config) {
 			return ErrConfigChanged
 		}
 	}
@@ -2295,7 +2332,7 @@ func (w *Watcher) saveSleeps() error {
 		if strings.HasPrefix(n, "sleeps-") && strings.HasSuffix(n, ".json") {
 			d := strings.TrimSuffix(strings.TrimPrefix(n, "sleeps-"), ".json")
 			if d < cut {
-				if err := os.Remove(filepath.Join(w.Dir, n)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				if err := w.removeFile(w.activeContext(), filepath.Join(w.Dir, n)); err != nil && !errors.Is(err, os.ErrNotExist) {
 					return fmt.Errorf("удалить старую статистику сна: %w", err)
 				}
 				w.forgetStoredPath(filepath.Join(w.Dir, n))
@@ -2332,10 +2369,10 @@ func (w *Watcher) pruneByKeep(now time.Time) error {
 	for i := range w.document.Slices {
 		item := &w.document.Slices[i]
 		if !item.End.After(now.Add(-w.Config.Keep.D())) {
-			if err := removeSliceFiles(w.Dir, item.ID); err != nil {
+			if err := w.removeSliceFiles(w.activeContext(), item.ID); err != nil {
 				return err
 			}
-			if err := os.Remove(filepath.Join(w.Dir, "journal-"+item.ID+".json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err := w.removeFile(w.activeContext(), filepath.Join(w.Dir, "journal-"+item.ID+".json")); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("удалить journal среза %s: %w", item.ID, err)
 			}
 			w.forgetStoredPath(slicePath(w.Dir, item.ID))
@@ -2393,7 +2430,7 @@ func (w *Watcher) scanStoredFiles() (int64, map[string]int64, error) {
 			path := filepath.Join(w.Dir, ent.Name())
 			// Журнал пишут после конца среза: старше Keep — среза уже нет, и ротация по срезам журнал не найдёт.
 			if strings.HasPrefix(ent.Name(), "journal-") && info.ModTime().Before(w.now().Add(-w.Config.Keep.D())) {
-				if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				if err := w.removeFile(w.activeContext(), path); err != nil && !errors.Is(err, os.ErrNotExist) {
 					return 0, nil, fmt.Errorf("удалить журнал без среза: %w", err)
 				}
 				continue
@@ -2517,12 +2554,12 @@ func (w *Watcher) removeOldestUntilWithinLimit(size int64, files map[string]int6
 		if info, err := os.Stat(journal); err == nil {
 			size -= info.Size()
 		}
-		if err := removeSliceFiles(w.Dir, item.id); err != nil {
+		if err := w.removeSliceFiles(w.activeContext(), item.id); err != nil {
 			return err
 		}
 		w.forgetStoredPath(slicePath(w.Dir, item.id))
 		delete(w.dirtySlices, item.id)
-		if err := os.Remove(journal); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := w.removeFile(w.activeContext(), journal); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("удалить journal %s: %w", journal, err)
 		}
 		w.forgetStoredPath(journal)
@@ -2592,12 +2629,13 @@ func (w *Watcher) oldestSliceFiles(files map[string]int64) ([]slicePruneCandidat
 	return candidates, nil
 }
 
-func removeSliceFiles(dir, id string) error {
+func (w *Watcher) removeSliceFiles(ctx context.Context, id string) error {
 	if id == "" {
 		return nil
 	}
-	if err := os.Remove(slicePath(dir, id)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("удалить срез %s: %w", slicePath(dir, id), err)
+	path := slicePath(w.Dir, id)
+	if err := w.removeFile(ctx, path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("удалить срез %s: %w", path, err)
 	}
 	return nil
 }

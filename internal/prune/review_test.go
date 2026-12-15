@@ -243,7 +243,7 @@ func TestRemovalRejectsDifferentDeviceEntry(t *testing.T) {
 		out.Dev = stat.Dev + 1
 		return nil
 	}
-	err = removeSessionEntryWithStat(fd, "session", "precious.txt", stat.Dev, mountID, func(context.Context) error { return nil }, t.Context(), statEntry)
+	err = removeSessionEntryWithStat(fd, "session", "precious.txt", stat.Dev, mountID, func(context.Context) error { return nil }, t.Context(), statEntry, nil)
 	if !errors.Is(err, ErrMountBoundary) {
 		t.Fatalf("remove different-device entry err=%v", err)
 	}

@@ -24,6 +24,7 @@ var errClaudeTmpFailureState = errors.New("invalid claude-tmp failure state")
 
 func (a *app) claudeTmpRound(ctx context.Context, cfg *config.Config) error {
 	c := cfg.ClaudeTmp
+	c.Remove = cfg.Remove.Engine()
 	now := time.Now()
 	if !prune.InWindow(c.Window, now) {
 		return nil
@@ -130,7 +131,7 @@ func (a *app) logClaudeTmpReport(r prune.Report) {
 		}
 	}
 	ownerless, ownerlessBytes := r.OwnerlessScratchpads()
-	summary := fmt.Sprintf("aguard claude-tmp: проход удалено %d, освобождено %d байт, пропущено %d, по ссылкам %d; s/ без хозяина %d, %d байт; вне claude-1000 записей %d, удалено %d, пропущено %d, освобождено %d байт", deleted, bytes, skipped, r.Linked, ownerless, ownerlessBytes, outsideCount, outsideDeleted, outsideSkipped, outsideBytes)
+	summary := fmt.Sprintf("aguard claude-tmp: проход удалено %d, освобождено %d байт, пропущено %d, по ссылкам %d; s/ без хозяина %d, %d байт; вне claude-1000 записей %d, удалено %d, пропущено %d, освобождено %d байт; порций %d, ожиданий %d (%s), пределов %d, ошибок чтения давления %d", deleted, bytes, skipped, r.Linked, ownerless, ownerlessBytes, outsideCount, outsideDeleted, outsideSkipped, outsideBytes, r.Removal.Batches, r.Removal.Waits, r.Removal.Waited, r.Removal.WaitLimit, r.Removal.PressureReadErrors)
 	if r.Err != nil {
 		a.log.Error(summary, "err", r.Err)
 	} else {

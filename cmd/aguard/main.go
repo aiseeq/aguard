@@ -268,7 +268,7 @@ func (a *app) dispatch(ctx context.Context, cmd string, args []string) error {
 	case "orphans":
 		return a.orphansCmd(ctx, args)
 	case "tmp":
-		return a.tmpCmd(args)
+		return a.tmpCmd(ctx, args)
 	case "track":
 		return a.trackCmd(args)
 	case "memory":
