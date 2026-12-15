@@ -184,7 +184,8 @@ type app struct {
 	varTmpPendingKeys          []varTmpKey
 	varTmpStat                 func(string) (os.FileInfo, error)
 
-	queueUnsaved       *queue.State    // прошлая запись state.json не удалась: отметки живут здесь, письма не повторяются
+	queueUnsaved       *queue.State // прошлая запись state.json не удалась: отметки живут здесь, письма не повторяются
+	queueStateSave     func(*queue.State, string) error
 	codexStep          time.Duration   // шаг codex, выбранный прошлым проходом; 0 — interval
 	codexRead          codexReader     // замер лимита Codex; подменяется в тестах
 	codexConsume       codexConsumer   // досрочный сброс Codex; подменяется в тестах

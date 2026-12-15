@@ -331,6 +331,44 @@ func TestQueueDryRunBrokenStateUntouched(t *testing.T) {
 	}
 }
 
+func TestQueueDryRunLegacyWakeMigrationLeavesStateUntouched(t *testing.T) {
+	b := newQueueBench(t, queueCritJSON, "[]")
+	const legacy = `{"wakes":{"master":{"ticket":"p/old","at":"2026-12-14T09:04:00Z","mode":"on","session":"old","stuck":true}}}`
+	if err := os.WriteFile(b.statePath(), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.a.queueRound(context.Background(), b.c, restart.NewJudge(b.dir), true); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(b.statePath())
+	if err != nil || string(after) != legacy {
+		t.Fatalf("dry-run changed legacy state: %q, err=%v", after, err)
+	}
+}
+
+func TestQueueFailedStateSaveDoesNotSkipNotificationPass(t *testing.T) {
+	b := newQueueBench(t, queueCritJSON, "[]")
+	const legacy = `{"wakes":{"master":{"ticket":"p/old","at":"2026-12-14T09:04:00Z","mode":"on","session":"old","stuck":true}}}`
+	if err := os.WriteFile(b.statePath(), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sawMigratedPass := false
+	b.a.queueStateSave = func(state *queue.State, _ string) error {
+		sawMigratedPass = state.Seeded && state.WakeFormat == 1 && state.WakeMigrated()
+		return errors.New("injected state write failure")
+	}
+	err := b.a.queueRound(context.Background(), b.c, restart.NewJudge(b.dir), false)
+	if err == nil || !sawMigratedPass {
+		t.Fatalf("end-of-pass save error=%v, migrated pass reached save=%v", err, sawMigratedPass)
+	}
+	if n := b.journal(t, queue.KindUnreachable); n != 1 {
+		t.Fatalf("notification pass did not record its notice before failed save: %d", n)
+	}
+	if b.a.queueUnsaved == nil || !b.a.queueUnsaved.WakeMigrated() {
+		t.Fatal("failed save did not retain the migrated state for the next pass")
+	}
+}
+
 // tk ответил мусором вместо JSON: это тоже сбой списка, письма идут по последнему удачному.
 func TestQueueTkGarbageUsesLastList(t *testing.T) {
 	b := newQueueBench(t, queueCritJSON, "[]")
