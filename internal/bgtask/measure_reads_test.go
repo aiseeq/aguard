@@ -16,7 +16,7 @@ func readChars(t *testing.T) (int64, int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range strings.SplitSeq(string(data), "\n") {
 		if value, ok := strings.CutPrefix(line, "rchar: "); ok {
 			n, err := strconv.ParseInt(value, 10, 64)
 			if err != nil {
@@ -36,10 +36,10 @@ func TestOriginReadVolume(t *testing.T) {
 		t.Fatal(err)
 	}
 	var b strings.Builder
-	for i := 0; i < 128; i++ {
+	for range 128 {
 		b.WriteString(`{"padding":"` + strings.Repeat("x", 1024) + `"}` + "\n")
 	}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		fmt.Fprintf(&b, "{\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"u%d\",\"input\":{\"command\":\"cmd%d\",\"description\":\"desc%d\"}}]}}\n", i, i, i)
 		fmt.Fprintf(&b, "{\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"u%d\"}]},\"toolUseResult\":{\"backgroundTaskId\":\"b%d\",\"timedOutAfterMs\":%d}}\n", i, i, i)
 	}
@@ -50,8 +50,8 @@ func TestOriginReadVolume(t *testing.T) {
 		cache := &OriginCache{}
 		start, overhead := readChars(t)
 		var first int64
-		for pass := 0; pass < 5; pass++ {
-			for i := 0; i < 3; i++ {
+		for pass := range 5 {
+			for i := range 3 {
 				id := fmt.Sprintf("b%d", i)
 				task := &Task{ID: id, Output: fmt.Sprintf("/tmp/project/session/tasks/%s.output", id)}
 				got, err := FindOrigin(root, task, cache)
