@@ -471,8 +471,9 @@ func parseMemInfo(data []byte) (memInfo, error) {
 // cachedFile — открытый файл счётчика: ядро пересчитывает содержимое на каждое чтение с нуля,
 // так что pread без повторного open дешевле в три системных вызова.
 type cachedFile struct {
-	path string
-	f    *os.File
+	path   string
+	f      *os.File
+	readAt func([]byte, int64) (int, error) // replaceable in tests to model virtual-file errors
 }
 
 // read читает файл целиком в buf, при нехватке места буфер растёт; возвращает буфер для повторного
@@ -486,7 +487,13 @@ func (c *cachedFile) read(buf []byte) ([]byte, []byte, error) {
 		c.f = f
 	}
 	for {
-		n, err := c.f.ReadAt(buf, 0)
+		var n int
+		var err error
+		if c.readAt != nil {
+			n, err = c.readAt(buf, 0)
+		} else {
+			n, err = c.f.ReadAt(buf, 0)
+		}
 		if err != nil && !errors.Is(err, io.EOF) {
 			return buf, nil, fmt.Errorf("прочитать %s: %w", c.path, err)
 		}
