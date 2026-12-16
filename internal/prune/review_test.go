@@ -349,7 +349,7 @@ func TestOldTranscriptDoesNotProtectSession(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte("claude-tmp/claude-1000/-project/"+oldID+"/scratchpad"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(transcriptMessage("user", "claude-tmp/claude-1000/-project/"+oldID+"/scratchpad")), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	old := now.Add(-8 * 24 * time.Hour)
@@ -404,17 +404,9 @@ func TestTranscriptLineOver16MiBAndUUIDNoise(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	block := strings.Repeat("x", 64*1024)
-	remaining := (16 << 20) - 10 // scratchpad marker straddles the reader's 64 KiB chunk boundary
-	for remaining > 0 {
-		n := min(len(block), remaining)
-		if _, err := f.WriteString(block[:n]); err != nil {
-			t.Fatal(err)
-		}
-		remaining -= n
-	}
+	block := strings.Repeat("x", 16<<20)
 	path := "claude-tmp/claude-1000/-project/" + oldID + "/scratchpad"
-	if _, err := f.WriteString(path + "\nnoise " + otherID + "\nclaude-tmp/claude-1000/-project/" + thirdID + "not-a-directory"); err != nil {
+	if _, err := f.WriteString(transcriptMessage("user", block+path+"\nnoise "+otherID+"\nclaude-tmp/claude-1000/-project/"+thirdID+"not-a-directory")); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.Close(); err != nil {
@@ -438,7 +430,7 @@ func TestReferencesRefreshTranscriptAppendBeforeDeletion(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			return nil, err
 		}
-		if err := os.WriteFile(path, []byte("initial transcript content"), 0o600); err != nil {
+		if err := os.WriteFile(path, []byte(transcriptMessage("user", "initial transcript content")), 0o600); err != nil {
 			return nil, err
 		}
 		old := now.Add(-time.Hour)
@@ -453,7 +445,7 @@ func TestReferencesRefreshTranscriptAppendBeforeDeletion(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		if _, err := f.WriteString(" appended claude-tmp/claude-1000/-project/" + oldID + "/scratchpad"); err != nil {
+		if _, err := f.WriteString(transcriptMessage("user", "appended claude-tmp/claude-1000/-project/"+oldID+"/scratchpad")); err != nil {
 			_ = f.Close()
 			return nil, err
 		}
@@ -536,7 +528,7 @@ func TestScratchpadUUIDAcceptsCommonPathTerminators(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "transcript.jsonl")
 	for _, terminator := range []string{`)`, ".", ":", ";", "]", "|", "&", "*", "?", "`", "<", ">", "!", "#"} {
 		t.Run(terminator, func(t *testing.T) {
-			content := `claude-tmp/claude-1000/-project/` + oldID + terminator + " next\n"
+			content := transcriptMessage("user", "claude-tmp/claude-1000/-project/"+oldID+terminator+" next")
 			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 				t.Fatal(err)
 			}

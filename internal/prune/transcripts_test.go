@@ -77,7 +77,7 @@ func TestTranscriptIndexSecondPassReadsOnlyGrowth(t *testing.T) {
 	if !second.ScratchpadOwners()["claude-1000/s/123456789012"][indexSession] || !second.TranscriptIDs()[indexSession] {
 		t.Fatalf("saved index lost what the file names: owners=%v ids=%v", second.ScratchpadOwners(), second.TranscriptIDs())
 	}
-	grown := `{"message":"claude-tmp/claude-1000/s/210987654321/out and claude-tmp/claude-1000/-p/` + oldID + `/x"}` + "\n"
+	grown := transcriptMessage("user", "claude-tmp/claude-1000/s/210987654321/out and claude-tmp/claude-1000/-p/"+oldID+"/x")
 	appendFile(t, path, grown)
 	third, err := NewReferencesState(t.Context(), home, projects, state, indexSince(t), nil)
 	if err != nil {
@@ -89,6 +89,51 @@ func TestTranscriptIndexSecondPassReadsOnlyGrowth(t *testing.T) {
 	ids := third.TranscriptIDs()
 	if !ids["claude-1000/s/210987654321"] || !ids[oldID] || !third.ScratchpadOwners()["claude-1000/s/123456789012"][indexSession] {
 		t.Fatalf("appended mentions or earlier owner missing: ids=%v owners=%v", ids, third.ScratchpadOwners())
+	}
+}
+
+func TestTranscriptIndexDropsOldMentionRuleVersion(t *testing.T) {
+	const mentioned = "abcdefab-cdef-4abc-8def-abcdefabcdef"
+	home := t.TempDir()
+	projects := filepath.Join(home, "projects")
+	path := filepath.Join(projects, "-p", indexSession+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(home, "index.json")
+	oldRule := `{"type":"user","message":{"content":"claude-tmp/claude-1000/-p/` + mentioned + `/brief.md"}}` + "\n"
+	if err := os.WriteFile(path, []byte(oldRule), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewReferencesState(t.Context(), home, projects, state, indexSince(t), nil); err != nil {
+		t.Fatal(err)
+	}
+	current := `{"type":"user","message":{"content":[{"type":"tool_result","content":"claude-tmp/claude-1000/-p/` + mentioned + `/brief.md"}]}}` + "\n"
+	if err := os.WriteFile(path, []byte(current), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved savedTranscriptIndex
+	if err := json.Unmarshal(body, &saved); err != nil {
+		t.Fatal(err)
+	}
+	saved.Version = 3
+	body, err = json.Marshal(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(state, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refs, err := NewReferencesState(t.Context(), home, projects, state, indexSince(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refs.IndexDropped() == "" || refs.TranscriptIDs()[mentioned] {
+		t.Fatalf("old rule index reused or tool result retained: dropped=%q mentions=%v", refs.IndexDropped(), refs.TranscriptIDs())
 	}
 }
 
@@ -154,7 +199,7 @@ func TestTranscriptIndexReadsSubagentTranscripts(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(sub), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	body := scratchpadAttachment("123456789012") + `{"message":"claude-tmp/claude-1000/-p/` + oldID + `/x"}` + "\n"
+	body := scratchpadAttachment("123456789012") + transcriptMessage("user", "claude-tmp/claude-1000/-p/"+oldID+"/x")
 	if err := os.WriteFile(sub, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}

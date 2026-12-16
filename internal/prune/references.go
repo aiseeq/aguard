@@ -3,6 +3,7 @@ package prune
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -305,18 +306,77 @@ func scanFreshTranscript(ctx context.Context, path string, yield func(context.Co
 // eachScratchpadMention and the session UUIDs of claude-1000 paths, and to scratchpads every claude-1000/s/<N>
 // named as "scratchpadDirectory". The last two need "-1000/" in the text.
 func collectTranscriptRefs(buffer []byte, mentions, scratchpads map[string]bool) {
-	eachScratchpadMention(buffer, func(name []byte) bool {
+	// The stream scanner repeats an overlap around read boundaries. JSONL records are
+	// line-oriented, so decode only candidate records and let duplicate mentions collapse
+	// in the maps. Attachments remain a separate source for scratchpad ownership only.
+	for _, line := range bytes.Split(buffer, []byte{'\n'}) {
+		if !bytes.Contains(line, []byte("claude-tmp")) && !bytes.Contains(line, []byte("claude-1000/")) && !bytes.Contains(line, []byte("s/")) && !bytes.Contains(line, []byte(`"scratchpadDirectory"`)) {
+			continue
+		}
+		var record struct {
+			Type    string          `json:"type"`
+			Message json.RawMessage `json:"message"`
+		}
+		if json.Unmarshal(line, &record) != nil {
+			continue
+		}
+		if record.Type == "attachment" {
+			for _, match := range scratchpadDirectoryRE.FindAllSubmatchIndex(line, -1) {
+				scratchpads[scratchpadRefPrefix+string(line[match[2]:match[3]])] = true
+			}
+			continue
+		}
+		if record.Type != "user" && record.Type != "assistant" {
+			continue
+		}
+		collectTranscriptMessageRefs(record.Message, mentions)
+	}
+}
+
+func collectTranscriptMessageRefs(raw json.RawMessage, mentions map[string]bool) {
+	var message struct {
+		Content json.RawMessage `json:"content"`
+	}
+	if json.Unmarshal(raw, &message) != nil {
+		return
+	}
+	var content string
+	if json.Unmarshal(message.Content, &content) == nil {
+		collectTranscriptTextRefs([]byte(content), mentions)
+		return
+	}
+	var blocks []struct {
+		Type    string          `json:"type"`
+		Text    string          `json:"text"`
+		Input   json.RawMessage `json:"input"`
+		Content json.RawMessage `json:"content"`
+	}
+	if json.Unmarshal(message.Content, &blocks) != nil {
+		return
+	}
+	for _, block := range blocks {
+		switch block.Type {
+		case "text":
+			collectTranscriptTextRefs([]byte(block.Text), mentions)
+		case "tool_use":
+			collectTranscriptTextRefs(block.Input, mentions)
+		}
+	}
+}
+
+func collectTranscriptTextRefs(text []byte, mentions map[string]bool) {
+	// A decoded JSON string has no surrounding quote or JSONL newline. Add a
+	// delimiter so mentions ending at the end of a message are complete.
+	text = append(append([]byte(nil), text...), '\n')
+	eachScratchpadMention(text, func(name []byte) bool {
 		mentions[scratchpadRefPrefix+string(name)] = true
 		return true
 	})
-	if !bytes.Contains(buffer, []byte("-1000/")) {
+	if !bytes.Contains(text, []byte("-1000/")) {
 		return
 	}
-	for _, match := range scratchpadIDRE.FindAllSubmatchIndex(buffer, -1) {
-		mentions[strings.ToLower(string(buffer[match[2]:match[3]]))] = true
-	}
-	for _, match := range scratchpadDirectoryRE.FindAllSubmatchIndex(buffer, -1) {
-		scratchpads[scratchpadRefPrefix+string(buffer[match[2]:match[3]])] = true
+	for _, match := range scratchpadIDRE.FindAllSubmatchIndex(text, -1) {
+		mentions[strings.ToLower(string(text[match[2]:match[3]]))] = true
 	}
 }
 

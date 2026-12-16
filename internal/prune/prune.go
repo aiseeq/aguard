@@ -1551,8 +1551,11 @@ func measureWith(h Hooks, path string, ctx context.Context, yield func(context.C
 
 func eligibleReason(i Candidate, age time.Duration, live, transcripts, links map[string]bool) string {
 	id := strings.ToLower(i.ID)
-	if live[id] || live[i.ID] || transcripts[id] || transcripts[i.ID] {
+	if live[id] || live[i.ID] {
 		return "живая сессия"
+	}
+	if transcripts[id] || transcripts[i.ID] {
+		return "упомянута в транскрипте"
 	}
 	if links[id] || links[i.ID] {
 		return "ссылка из открытого тикета"

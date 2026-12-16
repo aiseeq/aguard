@@ -27,7 +27,7 @@ import (
 var openLiveTranscript = os.Open
 
 // transcriptIndexVersion changes with the reading of transcript text or the index format: another version is dropped.
-const transcriptIndexVersion = 3
+const transcriptIndexVersion = 4
 
 // scratchpadDirectoryRE: the session start record of a main or subagent transcript naming its claude-1000/s/<N>.
 var scratchpadDirectoryRE = regexp.MustCompile(`"scratchpadDirectory"\s*:\s*"[^"\n]*/` + regexp.QuoteMeta(scratchpadRefPrefix) + `([0-9]{12})(?:/[^"\n]*)?"`)
@@ -260,10 +260,39 @@ func (x *transcriptIndex) resume(in *os.File, old *transcriptFile, st fs.FileInf
 			return nil, 0, err
 		}
 		if err == nil && tail == old.Tail {
-			return old, start, nil
+			lineStart, err := transcriptRecordStart(in, old.Offset)
+			if err != nil {
+				return nil, 0, err
+			}
+			return old, lineStart, nil
 		}
 	}
 	return &transcriptFile{Dev: dev, Ino: ino, Mentions: map[string]bool{}, Scratchpads: map[string]bool{}}, 0, nil
+}
+
+// transcriptRecordStart returns the start of the final JSONL record at offset. Re-reading that
+// record lets an append complete a previously partial line without trying to decode its suffix.
+func transcriptRecordStart(in *os.File, offset int64) (int64, error) {
+	if offset == 0 {
+		return 0, nil
+	}
+	const blockSize = 4096
+	buf := make([]byte, blockSize)
+	end := offset
+	for end > 0 {
+		start := max(0, end-blockSize)
+		n, err := in.ReadAt(buf[:end-start], start)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return 0, err
+		}
+		for i := n - 1; i >= 0; i-- {
+			if buf[i] == '\n' {
+				return start + int64(i) + 1, nil
+			}
+		}
+		end = start
+	}
+	return 0, nil
 }
 
 // seal records the CRC of the bytes before the offset reached.
@@ -370,28 +399,23 @@ func visitTranscript(ctx context.Context, path, session string, entry fs.DirEntr
 	return visit(path, session, info)
 }
 
-// scanTranscriptStream reads in by line-sized chunks; visit gets each chunk after the last transcriptOverlap bytes
-// of the previous one, and the count of bytes consumed from in so far.
+// scanTranscriptStream reads complete JSONL records; visit gets each line and the count of bytes consumed so far.
 func scanTranscriptStream(ctx context.Context, path string, in io.Reader, yield func(context.Context) error, visit func([]byte, int64)) error {
 	reader := bufio.NewReaderSize(in, 64*1024)
-	var carry []byte
+	var line []byte
 	var consumed int64
-	buffer := make([]byte, 0, 64*1024+transcriptOverlap+1)
 	for {
 		chunk, readErr := reader.ReadSlice('\n')
 		if len(chunk) != 0 || errors.Is(readErr, io.EOF) {
 			consumed += int64(len(chunk))
-			buffer = buffer[:0]
-			buffer = append(buffer, carry...)
-			buffer = append(buffer, chunk...)
-			if errors.Is(readErr, io.EOF) {
-				buffer = append(buffer, '\n')
-			}
-			visit(buffer, consumed)
-			if len(buffer) > transcriptOverlap {
-				carry = append(carry[:0], buffer[len(buffer)-transcriptOverlap:]...)
-			} else {
-				carry = append(carry[:0], buffer...)
+			line = append(line, chunk...)
+			if len(chunk) != 0 && chunk[len(chunk)-1] == '\n' {
+				visit(line, consumed)
+				line = nil
+			} else if errors.Is(readErr, io.EOF) && len(line) != 0 {
+				line = append(line, '\n')
+				visit(line, consumed)
+				line = nil
 			}
 		}
 		if err := ctx.Err(); err != nil {
@@ -432,10 +456,9 @@ func transcriptNamesScratchpad(ctx context.Context, path string, name []byte, yi
 		if found || !bytes.Contains(buffer, name) {
 			return
 		}
-		eachScratchpadMention(buffer, func(mention []byte) bool {
-			found = bytes.Equal(mention, name)
-			return !found
-		})
+		mentions := map[string]bool{}
+		collectTranscriptRefs(buffer, mentions, map[string]bool{})
+		found = mentions[scratchpadRefPrefix+string(name)]
 		if found {
 			stop()
 		}
