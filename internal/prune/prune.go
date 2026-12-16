@@ -51,7 +51,7 @@ type Candidate struct {
 	Bytes            int64
 	Age              time.Duration
 	Removed          bool
-	Ownerless        bool // a claude-1000/s/<N> no transcript names as its scratchpadDirectory
+	Ownerless        bool // a scratchpad path no transcript names as its scratchpadDirectory
 }
 type Report struct {
 	Items, Outside []Candidate
@@ -72,10 +72,10 @@ func (r Report) ItemTotals() (deleted, bytes, skipped int64) {
 	return deleted, bytes, skipped
 }
 
-// ReasonScratchpadNoOwner keeps an old claude-1000/s/<N> that no transcript names as its scratchpadDirectory.
+// ReasonScratchpadNoOwner keeps an old scratchpad path that no transcript names as its scratchpadDirectory.
 const ReasonScratchpadNoOwner = "хозяин неизвестен: ни один транскрипт не называет этот scratchpad"
 
-// OwnerlessScratchpads counts the claude-1000/s/<N> entries with no owner found, whatever kept them, and their bytes.
+// OwnerlessScratchpads counts scratchpad entries with no owner found, whatever kept them, and their bytes.
 func (r Report) OwnerlessScratchpads() (count, bytes int64) {
 	for _, item := range r.Items {
 		if item.Ownerless {
@@ -473,12 +473,25 @@ func (p *scanPass) inspectCandidate(project string, entry fs.DirEntry) (*Candida
 	}
 	item.Bytes, item.Age = bytes, p.now.Sub(changed)
 	item.Reason = eligibleReason(*item, p.cfg.Age.D(), p.live, p.transcripts, p.links)
+	if item.Reason == "" {
+		item.Reason = p.liveScratchpadOwnerReason(item.ID)
+	}
+	if item.Reason == "" && isScratchpadTarget(item.ID) {
+		reason, err := p.liveTranscriptReason(item.ID)
+		if err != nil {
+			return nil, err
+		}
+		item.Reason = reason
+	}
 	if item.Reason == "" && p.cfg.Mode == ModeLog {
 		item.Reason = "удалил бы"
 	}
 	if item.Reason == "" && p.cfg.Mode == ModeAct {
 		stop, err := p.revalidateAndAct(item, entry.Name(), filepath.Base(project))
 		if err != nil {
+			if errors.Is(err, ErrCandidateProtected) {
+				return item, nil
+			}
 			return nil, err
 		}
 		if stop {
@@ -591,7 +604,7 @@ func (p *scanPass) scanOutsideCandidate(slot outsideSlot) error {
 	path := filepath.Join(slot.parent, slot.name)
 	tree, err := measureOutside(path, p.procTargets, p.yield, p.ctx)
 	item := Candidate{Path: path, ID: slot.id, Bytes: tree.Bytes}
-	scratchpad := strings.HasPrefix(strings.ToLower(slot.id), scratchpadRefPrefix)
+	scratchpad := isScratchpadTarget(slot.id)
 	item.Ownerless = scratchpad && len(p.owners[strings.ToLower(slot.id)]) == 0
 	if err == nil && p.hooks.Measure != nil {
 		if _, _, measureErr := p.hooks.Measure(p.ctx, path); measureErr != nil {
@@ -660,6 +673,9 @@ func (p *scanPass) outsideProtection(id string, age time.Duration) string {
 	if outsideTicketLinked(id, p.links) {
 		return "ссылка из открытого тикета"
 	}
+	if reason := p.liveScratchpadOwnerReason(id); reason != "" {
+		return reason
+	}
 	if !strings.HasPrefix(id, scratchpadRefPrefix) {
 		return ""
 	}
@@ -678,6 +694,15 @@ func (p *scanPass) outsideProtection(id string, age time.Duration) string {
 	}
 	for session := range sessions {
 		if p.live[session] {
+			return "scratchpad живой сессии"
+		}
+	}
+	return ""
+}
+
+func (p *scanPass) liveScratchpadOwnerReason(id string) string {
+	for session := range p.owners[strings.ToLower(id)] {
+		if p.live[strings.ToLower(session)] || p.live[session] {
 			return "scratchpad живой сессии"
 		}
 	}
@@ -774,13 +799,24 @@ func (p *scanPass) beforeRemoveOutside(item *Candidate, slot outsideSlot, protec
 		*protected = "сомнение: ошибка чтения ссылок: " + err.Error()
 		return ErrCandidateProtected
 	}
-	if strings.HasPrefix(strings.ToLower(item.ID), scratchpadRefPrefix) {
+	if isScratchpadTarget(item.ID) {
 		live, err := p.hooks.Live(p.ctx)
 		if err != nil {
 			*protected = "сомнение: живые сессии: " + err.Error()
 			return ErrCandidateProtected
 		}
 		p.live = live
+	} else if len(p.owners[strings.ToLower(item.ID)]) != 0 {
+		live, err := p.hooks.Live(p.ctx)
+		if err != nil {
+			*protected = "сомнение: живые сессии: " + err.Error()
+			return ErrCandidateProtected
+		}
+		p.live = live
+		if reason := p.liveScratchpadOwnerReason(item.ID); reason != "" {
+			*protected = reason
+			return ErrCandidateProtected
+		}
 	}
 	targets, err := collectProcTargets(p.ctx, p.hooks.ProcRoot, filepath.Dir(p.cfg.Root), os.Getuid(), p.yield)
 	if err != nil {
@@ -807,7 +843,7 @@ func (p *scanPass) beforeRemoveOutside(item *Candidate, slot outsideSlot, protec
 		*protected = reason
 		return ErrCandidateProtected
 	}
-	if strings.HasPrefix(strings.ToLower(item.ID), scratchpadRefPrefix) {
+	if isScratchpadTarget(item.ID) {
 		reason, err := p.liveTranscriptReason(item.ID)
 		if err != nil {
 			return err
@@ -823,12 +859,11 @@ func (p *scanPass) beforeRemoveOutside(item *Candidate, slot outsideSlot, protec
 	return nil
 }
 
-// liveTranscriptReason is the check of a claude-1000/s/<N> that does not trust the transcript index: it reads the
-// transcripts of live sessions, main and subagent, directly and keeps the entry if one names s/<N> by the rule of
-// eachScratchpadMention, the same as the index, or if they cannot be read. Only the end of the night window and a
-// yield failure are errors.
+// liveTranscriptReason checks live main and subagent transcripts directly for both mentions and scratchpad owners,
+// without trusting the transcript index. An unreadable transcript keeps the entry. Only the end of the night window
+// and a yield failure are errors.
 func (p *scanPass) liveTranscriptReason(id string) (string, error) {
-	found, err := p.liveTranscriptsName([]byte(strings.TrimPrefix(strings.ToLower(id), scratchpadRefPrefix)))
+	found, err := p.liveTranscriptsName(strings.ToLower(id))
 	if errors.Is(err, ErrWindowEnded) || errors.Is(err, ErrYield) || errors.Is(err, context.Canceled) {
 		return "", err
 	}
@@ -836,12 +871,15 @@ func (p *scanPass) liveTranscriptReason(id string) (string, error) {
 		return "сомнение: прямая проверка транскриптов живых сессий: " + err.Error(), nil
 	}
 	if found {
+		if uuidRE.MatchString(id) {
+			return "упомянута в транскрипте", nil
+		}
 		return "упоминание в транскрипте живой сессии", nil
 	}
 	return "", nil
 }
 
-func (p *scanPass) liveTranscriptsName(name []byte) (bool, error) {
+func (p *scanPass) liveTranscriptsName(name string) (bool, error) {
 	paths, err := p.liveTranscriptPaths()
 	if err != nil {
 		return false, err
@@ -936,6 +974,7 @@ func (p *scanPass) revalidateAndAct(item *Candidate, id, project string) (bool, 
 			return false, fmt.Errorf("refresh reference snapshot: %w", err)
 		}
 		links, transcripts = p.refs.TicketIDs(), p.refs.TranscriptIDs()
+		p.owners = p.refs.ScratchpadOwners()
 	} else {
 		links, err = p.hooks.Tickets(p.ctx)
 		if err != nil {
@@ -949,6 +988,9 @@ func (p *scanPass) revalidateAndAct(item *Candidate, id, project string) (bool, 
 	}
 	item.Bytes, item.Age = bytes, p.now.Sub(changed)
 	item.Reason = eligibleReason(*item, p.cfg.Age.D(), nil, transcripts, links)
+	if item.Reason == "" {
+		item.Reason = p.liveScratchpadOwnerReason(item.ID)
+	}
 	if item.Reason != "" {
 		return false, nil
 	}
@@ -964,6 +1006,21 @@ func (p *scanPass) revalidateAndAct(item *Candidate, id, project string) (bool, 
 		if live[strings.ToLower(id)] || live[id] {
 			return ErrLiveSession
 		}
+		p.live = live
+		if reason := p.liveScratchpadOwnerReason(id); reason != "" {
+			item.Reason = reason
+			return ErrCandidateProtected
+		}
+		if isScratchpadTarget(item.ID) {
+			reason, err := p.liveTranscriptReason(item.ID)
+			if err != nil {
+				return err
+			}
+			if reason != "" {
+				item.Reason = reason
+				return ErrCandidateProtected
+			}
+		}
 		return nil
 	}, p.afterUnlinkFor(item, id))
 	if err != nil {
@@ -971,10 +1028,18 @@ func (p *scanPass) revalidateAndAct(item *Candidate, id, project string) (bool, 
 			item.Reason = "живая сессия"
 			return false, nil
 		}
+		if errors.Is(err, ErrCandidateProtected) && item.Reason != "" {
+			return false, ErrCandidateProtected
+		}
 		return p.handleCandidateError(item, err, "ошибка удаления: ")
 	}
 	item.Removed, item.Reason = true, "удалил"
 	return false, nil
+}
+
+func isScratchpadTarget(id string) bool {
+	id = strings.ToLower(id)
+	return strings.HasPrefix(id, scratchpadRefPrefix) || uuidRE.MatchString(id)
 }
 
 func (p *scanPass) afterUnlink(bytes int64) error {

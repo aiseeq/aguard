@@ -27,10 +27,10 @@ import (
 var openLiveTranscript = os.Open
 
 // transcriptIndexVersion changes with the reading of transcript text or the index format: another version is dropped.
-const transcriptIndexVersion = 4
+const transcriptIndexVersion = 5
 
-// scratchpadDirectoryRE: the session start record of a main or subagent transcript naming its claude-1000/s/<N>.
-var scratchpadDirectoryRE = regexp.MustCompile(`"scratchpadDirectory"\s*:\s*"[^"\n]*/` + regexp.QuoteMeta(scratchpadRefPrefix) + `([0-9]{12})(?:/[^"\n]*)?"`)
+// scratchpadDirectoryRE captures either claude-1000/s/<N> or a UUID scratchpad directory.
+var scratchpadDirectoryRE = regexp.MustCompile(`"scratchpadDirectory"\s*:\s*"[^"\n]*/claude-1000/(?:s/([0-9]{12})|[^/"\n]+/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}))(?:/[^"\n]*)?"`)
 
 var crcTable = crc64.MakeTable(crc64.ECMA)
 
@@ -49,6 +49,7 @@ type transcriptFile struct {
 	Session     string          `json:"session"`
 	Mentions    map[string]bool `json:"mentions"`
 	Scratchpads map[string]bool `json:"scratchpads"`
+	Pending     map[string]bool `json:"pending,omitempty"`
 }
 
 // transcriptIndex covers every main transcript <project>/<UUID>.jsonl and every subagent transcript
@@ -114,6 +115,9 @@ func (x *transcriptIndex) decode(body []byte) string {
 		if file == nil || file.Mentions == nil || file.Scratchpads == nil || file.Ino == 0 || file.MTime.IsZero() || file.Offset < 0 || file.Offset > file.Size {
 			return "неполная запись " + path
 		}
+		if file.Pending == nil {
+			file.Pending = map[string]bool{}
+		}
 	}
 	return ""
 }
@@ -165,6 +169,9 @@ func (x *transcriptIndex) mentions(since time.Time) map[string]bool {
 		for id := range file.Mentions {
 			ids[id] = true
 		}
+		for id := range file.Pending {
+			ids[id] = true
+		}
 		if file.Session != "" {
 			ids[file.Session] = true
 		}
@@ -172,7 +179,7 @@ func (x *transcriptIndex) mentions(since time.Time) map[string]bool {
 	return ids
 }
 
-// owners maps "claude-1000/s/<N>" to the sessions whose transcripts name it as scratchpadDirectory
+// owners maps scratchpad paths (claude-1000/s/<N> or project UUID) to the sessions whose transcripts name them as scratchpadDirectory
 // ("" for a transcript whose session is unknown).
 func (x *transcriptIndex) owners() map[string]map[string]bool {
 	owners := map[string]map[string]bool{}
@@ -228,7 +235,13 @@ func (x *transcriptIndex) visit(ctx context.Context, path, session string, info 
 		return fmt.Errorf("seek transcript %s: %w", path, err)
 	}
 	scanErr := scanTranscriptStream(ctx, path, in, yield, func(buffer []byte, consumed int64) {
-		collectTranscriptRefs(buffer, file.Mentions, file.Scratchpads)
+		if len(buffer) > 0 && buffer[len(buffer)-1] != '\n' {
+			file.Pending = map[string]bool{}
+			collectTranscriptRawRefs(buffer, file.Pending)
+		} else {
+			collectTranscriptRefs(buffer, file.Mentions, file.Scratchpads)
+			file.Pending = map[string]bool{}
+		}
 		file.Offset = start + consumed
 	})
 	x.bytesRead += file.Offset - start
@@ -260,19 +273,19 @@ func (x *transcriptIndex) resume(in *os.File, old *transcriptFile, st fs.FileInf
 			return nil, 0, err
 		}
 		if err == nil && tail == old.Tail {
-			lineStart, err := transcriptRecordStart(in, old.Offset)
+			lineStart, err := x.transcriptRecordStart(in, old.Offset)
 			if err != nil {
 				return nil, 0, err
 			}
 			return old, lineStart, nil
 		}
 	}
-	return &transcriptFile{Dev: dev, Ino: ino, Mentions: map[string]bool{}, Scratchpads: map[string]bool{}}, 0, nil
+	return &transcriptFile{Dev: dev, Ino: ino, Mentions: map[string]bool{}, Scratchpads: map[string]bool{}, Pending: map[string]bool{}}, 0, nil
 }
 
 // transcriptRecordStart returns the start of the final JSONL record at offset. Re-reading that
 // record lets an append complete a previously partial line without trying to decode its suffix.
-func transcriptRecordStart(in *os.File, offset int64) (int64, error) {
+func (x *transcriptIndex) transcriptRecordStart(in *os.File, offset int64) (int64, error) {
 	if offset == 0 {
 		return 0, nil
 	}
@@ -282,6 +295,7 @@ func transcriptRecordStart(in *os.File, offset int64) (int64, error) {
 	for end > 0 {
 		start := max(0, end-blockSize)
 		n, err := in.ReadAt(buf[:end-start], start)
+		x.bytesRead += int64(n)
 		if err != nil && !errors.Is(err, io.EOF) {
 			return 0, err
 		}
@@ -413,7 +427,6 @@ func scanTranscriptStream(ctx context.Context, path string, in io.Reader, yield 
 				visit(line, consumed)
 				line = nil
 			} else if errors.Is(readErr, io.EOF) && len(line) != 0 {
-				line = append(line, '\n')
 				visit(line, consumed)
 				line = nil
 			}
@@ -438,9 +451,9 @@ func scanTranscriptStream(ctx context.Context, path string, in io.Reader, yield 
 	}
 }
 
-// transcriptNamesScratchpad reads a whole transcript and reports whether it names the scratchpad s/<name> by the
-// rule of eachScratchpadMention; the reading stops at the first such mention.
-func transcriptNamesScratchpad(ctx context.Context, path string, name []byte, yield func(context.Context) error) (found bool, retErr error) {
+// transcriptNamesScratchpad reads a whole transcript and reports whether it mentions the target or names it as a
+// scratchpadDirectory; the reading stops at the first match.
+func transcriptNamesScratchpad(ctx context.Context, path, target string, yield func(context.Context) error) (found bool, retErr error) {
 	in, err := openLiveTranscript(path)
 	if err != nil {
 		return false, fmt.Errorf("open transcript %s: %w", path, err)
@@ -452,13 +465,18 @@ func transcriptNamesScratchpad(ctx context.Context, path string, name []byte, yi
 	}()
 	readCtx, stop := context.WithCancel(ctx)
 	defer stop()
+	needle := strings.TrimPrefix(target, scratchpadRefPrefix)
 	err = scanTranscriptStream(readCtx, path, in, yield, func(buffer []byte, _ int64) {
-		if found || !bytes.Contains(buffer, name) {
+		if found || !bytes.Contains(buffer, []byte(needle)) {
 			return
 		}
-		mentions := map[string]bool{}
-		collectTranscriptRefs(buffer, mentions, map[string]bool{})
-		found = mentions[scratchpadRefPrefix+string(name)]
+		mentions, scratchpads := map[string]bool{}, map[string]bool{}
+		if len(buffer) > 0 && buffer[len(buffer)-1] != '\n' {
+			collectTranscriptRawRefs(buffer, mentions)
+		} else {
+			collectTranscriptRefs(buffer, mentions, scratchpads)
+		}
+		found = mentions[target] || scratchpads[target]
 		if found {
 			stop()
 		}
@@ -477,9 +495,8 @@ var scratchpadMentionNeedle = []byte("s/")
 // directory name (12 ASCII digits), left of "s" stands the start of the buffer or any character but a letter, a
 // digit, "_", "-" or "." (a JSON escape such as \n or \u0022 counts as the character it stands for, not as a
 // letter), and right of <N> stands anything but an ASCII letter or digit. It is the one rule for the transcript
-// index and for the direct check before removal; a needless match only keeps an entry. A mention whose right end
-// is the end of the buffer is not decided here: the stream repeats it at the start of the next buffer and adds a
-// newline at EOF. fn returns false to stop.
+// index and for the direct check before removal; a needless match only keeps an entry. Message strings add a
+// delimiter before matching, while incomplete JSONL tails are handled conservatively as raw bytes. fn returns false to stop.
 func eachScratchpadMention(buffer []byte, fn func(name []byte) bool) {
 	for at := 0; ; {
 		i := bytes.Index(buffer[at:], scratchpadMentionNeedle)

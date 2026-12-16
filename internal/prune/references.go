@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const transcriptOverlap = 512 // project component is capped by NAME_MAX; keeps full paths across read chunks.
+const transcriptOverlap = 512 // CRC tail used to detect rewrites before resuming at the last JSONL record.
 
 var scratchpadIDRE = regexp.MustCompile(`(?i)claude-tmp/claude-1000/[^/\\\s"'<>]+/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:/|["'<>!#\\\s,})\x60.:;\]|&*?])`)
 
@@ -309,7 +309,7 @@ func collectTranscriptRefs(buffer []byte, mentions, scratchpads map[string]bool)
 	// The stream scanner repeats an overlap around read boundaries. JSONL records are
 	// line-oriented, so decode only candidate records and let duplicate mentions collapse
 	// in the maps. Attachments remain a separate source for scratchpad ownership only.
-	for _, line := range bytes.Split(buffer, []byte{'\n'}) {
+	for line := range bytes.SplitSeq(buffer, []byte{'\n'}) {
 		if !bytes.Contains(line, []byte("claude-tmp")) && !bytes.Contains(line, []byte("claude-1000/")) && !bytes.Contains(line, []byte("s/")) && !bytes.Contains(line, []byte(`"scratchpadDirectory"`)) {
 			continue
 		}
@@ -321,8 +321,12 @@ func collectTranscriptRefs(buffer []byte, mentions, scratchpads map[string]bool)
 			continue
 		}
 		if record.Type == "attachment" {
-			for _, match := range scratchpadDirectoryRE.FindAllSubmatchIndex(line, -1) {
-				scratchpads[scratchpadRefPrefix+string(line[match[2]:match[3]])] = true
+			for _, match := range scratchpadDirectoryRE.FindAllSubmatch(line, -1) {
+				if len(match) > 1 && len(match[1]) != 0 {
+					scratchpads[scratchpadRefPrefix+string(match[1])] = true
+				} else if len(match) > 2 && len(match[2]) != 0 {
+					scratchpads[strings.ToLower(string(match[2]))] = true
+				}
 			}
 			continue
 		}
@@ -359,9 +363,33 @@ func collectTranscriptMessageRefs(raw json.RawMessage, mentions map[string]bool)
 		case "text":
 			collectTranscriptTextRefs([]byte(block.Text), mentions)
 		case "tool_use":
-			collectTranscriptTextRefs(block.Input, mentions)
+			var input any
+			if json.Unmarshal(block.Input, &input) == nil {
+				collectJSONStrings(input, mentions)
+			}
 		}
 	}
+}
+
+func collectJSONStrings(value any, mentions map[string]bool) {
+	switch value := value.(type) {
+	case string:
+		collectTranscriptTextRefs([]byte(value), mentions)
+	case []any:
+		for _, item := range value {
+			collectJSONStrings(item, mentions)
+		}
+	case map[string]any:
+		for _, item := range value {
+			collectJSONStrings(item, mentions)
+		}
+	}
+}
+
+// A JSONL final line without its newline may change when appended. Keep raw mentions until
+// it is complete, then replace them with the results of typed parsing.
+func collectTranscriptRawRefs(raw []byte, mentions map[string]bool) {
+	collectTranscriptTextRefs(raw, mentions)
 }
 
 func collectTranscriptTextRefs(text []byte, mentions map[string]bool) {

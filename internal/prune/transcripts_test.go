@@ -83,7 +83,7 @@ func TestTranscriptIndexSecondPassReadsOnlyGrowth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if read := third.TranscriptBytesRead(); read > int64(len(grown))+3*transcriptOverlap {
+	if read := third.TranscriptBytesRead(); read > int64(len(grown))+4096+3*transcriptOverlap {
 		t.Fatalf("grown transcript: pass read %d bytes for %d appended", read, len(grown))
 	}
 	ids := third.TranscriptIDs()
@@ -134,6 +134,28 @@ func TestTranscriptIndexDropsOldMentionRuleVersion(t *testing.T) {
 	}
 	if refs.IndexDropped() == "" || refs.TranscriptIDs()[mentioned] {
 		t.Fatalf("old rule index reused or tool result retained: dropped=%q mentions=%v", refs.IndexDropped(), refs.TranscriptIDs())
+	}
+}
+
+func TestTranscriptIndexReplacesIncompleteTailMentionsOnCompletion(t *testing.T) {
+	pathText := "claude-tmp/claude-1000/-p/" + oldID + "/brief.md"
+	line := `{"type":"user","message":{"content":[{"type":"tool_result","content":"` + pathText + `"}]}}`
+	home, projects, transcript := indexWorld(t, strings.TrimSuffix(line, "]}}"))
+	state := filepath.Join(home, "index.json")
+	refs, err := NewReferencesState(t.Context(), home, projects, state, indexSince(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !refs.TranscriptIDs()[oldID] {
+		t.Fatalf("incomplete raw tail did not conservatively protect path: %v", refs.TranscriptIDs())
+	}
+	appendFile(t, transcript, "]}}\n")
+	refs, err = NewReferencesState(t.Context(), home, projects, state, indexSince(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refs.TranscriptIDs()[oldID] {
+		t.Fatalf("completed tool_result kept a raw-tail mention: %v", refs.TranscriptIDs())
 	}
 }
 

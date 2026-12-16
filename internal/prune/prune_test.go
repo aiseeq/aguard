@@ -2148,6 +2148,7 @@ func TestTranscriptPathReferenceClassification(t *testing.T) {
 	}{
 		{name: "tool result", line: `{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"cat ` + path + `"}]}}` + "\n", want: "удалил бы"},
 		{name: "tool input", line: `{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{"command":"cat ` + path + `"}}]}}` + "\n", want: "упомянута в транскрипте"},
+		{name: "escaped slash tool input", line: strings.ReplaceAll(`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{"command":"cat `+path+`"}}]}}`+"\n", "/", `\/`), want: "упомянута в транскрипте"},
 		{name: "message text", line: transcriptMessage("user", "Please read "+path), want: "упомянута в транскрипте"},
 		{name: "live process", line: transcriptMessage("user", "unrelated"), want: "живая сессия", live: true},
 	} {
@@ -2181,6 +2182,10 @@ const deadSession = "44444444-4444-4444-8444-444444444444"
 
 func scratchpadAttachment(n string) string {
 	return `{"type":"attachment","attachment":{"scratchpadDirectory":"/home/u/.cache/claude-tmp/claude-1000/s/` + n + `/scratchpad"}}` + "\n"
+}
+
+func uuidScratchpadAttachment(project, id string) string {
+	return `{"type":"attachment","attachment":{"scratchpadDirectory":"claude-tmp/claude-1000/` + project + `/` + id + `/scratchpad"}}` + "\n"
 }
 
 // ownScratchpads writes the main transcript of session that records each scratchpad as its scratchpadDirectory.
@@ -2484,10 +2489,10 @@ func TestScratchpadOfLiveSessionSurvivesStaleIndex(t *testing.T) {
 		live  string // transcript of the live session before the index is built
 		after func(t *testing.T, c Config, state string, old time.Time)
 	}{
-		{"same length and mtime rewrite", transcriptMessage("user", strings.Repeat("x", len("s/"+n+"/scratchpad"))), func(t *testing.T, c Config, _ string, old time.Time) {
-			writeTranscript(t, c, liveSession, transcriptMessage("user", "s/"+n+"/scratchpad"), old)
+		{"same length and mtime rewrite", strings.Repeat("x", len(scratchpadAttachment(n))), func(t *testing.T, c Config, _ string, old time.Time) {
+			writeTranscript(t, c, liveSession, scratchpadAttachment(n), old)
 		}},
-		{"emptied index entry", transcriptMessage("user", "s/"+n+"/scratchpad"), func(t *testing.T, _ Config, state string, _ time.Time) {
+		{"emptied index entry", scratchpadAttachment(n), func(t *testing.T, _ Config, state string, _ time.Time) {
 			tamperIndex(t, state, false, func(files map[string]map[string]any) {
 				for _, entry := range files {
 					if entry["session"] == liveSession {
@@ -2527,6 +2532,51 @@ func TestScratchpadOfLiveSessionSurvivesStaleIndex(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLiveAttachmentScratchpadDirectoryProtectsOtherSession(t *testing.T) {
+	const liveSession = "99999999-9999-4999-8999-999999999999"
+	c, now := world(t)
+	old, future := now.Add(-10*24*time.Hour), now.Add(10*24*time.Hour)
+	target := filepath.Join(c.Root, "-project", oldID)
+	makeProbe(t, target, old)
+	writeTranscript(t, c, liveSession, uuidScratchpadAttachment("-project", oldID), now)
+	c.Mode, c.OutsideMode, c.Window = ModeLog, ModeLog, windowAround(future)
+	h := dryRunHooks(c, emptyProcRoot(t), future)
+	h.Live = func(context.Context) (map[string]bool, error) { return map[string]bool{liveSession: true}, nil }
+	r := Run(context.Background(), c, h)
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	for _, item := range r.Items {
+		if item.Path == target && item.Reason == "scratchpad живой сессии" {
+			return
+		}
+	}
+	t.Fatalf("live attachment owner did not protect UUID scratchpad %s: %+v", oldID, r.Items)
+}
+
+func TestIncompleteTranscriptTailProtectsVisiblePath(t *testing.T) {
+	const liveSession = "99999999-9999-4999-8999-999999999999"
+	c, now := world(t)
+	old, future := now.Add(-10*24*time.Hour), now.Add(10*24*time.Hour)
+	target := filepath.Join(c.Root, "-project", oldID)
+	makeProbe(t, target, old)
+	line := `{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"cat claude-tmp/claude-1000/-project/` + oldID + `/brief.md"}}]}}`
+	writeTranscript(t, c, liveSession, strings.TrimSuffix(line, "]}}"), now)
+	c.Mode, c.OutsideMode, c.Window = ModeLog, ModeLog, windowAround(future)
+	h := dryRunHooks(c, emptyProcRoot(t), future)
+	h.Live = func(context.Context) (map[string]bool, error) { return map[string]bool{liveSession: true}, nil }
+	r := Run(context.Background(), c, h)
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	for _, item := range r.Items {
+		if item.Path == target && item.Reason == "упомянута в транскрипте" {
+			return
+		}
+	}
+	t.Fatalf("path in unfinished transcript record was not protected: %+v", r.Items)
 }
 
 // TestScratchpadNamedOnlyInOldLiveTranscriptStays: only the direct read sees an old transcript of a live session that
@@ -3480,7 +3530,7 @@ func TestScratchpadNamedRightBeforeRemovalStays(t *testing.T) {
 	h.Live = func(context.Context) (map[string]bool, error) {
 		calls++
 		if calls == 2 {
-			writeTranscript(t, c, liveSession, transcriptMessage("user", "use /tmp/x/claude-tmp/claude-1000/s/"+n), old)
+			writeTranscript(t, c, liveSession, scratchpadAttachment(n), old)
 		}
 		return map[string]bool{liveSession: true, oldID: true, otherID: true}, nil
 	}
