@@ -113,7 +113,12 @@ func (r *cgroupReader) read(s *Step) (skipped, err error) {
 			complete = false
 			g.close() // лист удалён между обходами
 			delete(r.groups, rel)
-			r.gone[rel] = true
+			// ENODEV у файла cgroup: экземпляра, которому принадлежал дескриптор, больше нет. Если путь снова лист, это новый
+			// экземпляр со счётчиками с нуля: учитывается целиком. ENOENT (файла нет у живого экземпляра) базу не сбрасывает
+			// в учёт и внеочередного обхода не просит.
+			if errors.Is(err, syscall.ENODEV) {
+				r.gone[rel] = true
+			}
 			continue
 		}
 		if err != nil {
