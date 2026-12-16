@@ -47,7 +47,11 @@ func TestRemoteGraftHeavySnapshotOwners(t *testing.T) {
 		write(t, filepath.Join(runtimeDir, scope), "sc2go:test:lines\n")
 		write(t, filepath.Join(p, pid, "task", pid, "stat"), pid+" (lines.test) R 1 2 3")
 		write(t, filepath.Join(p, pid, "comm"), "lines.test\n")
-		write(t, filepath.Join(p, pid, "cgroup"), "0::/user.slice/app-graft.slice/"+scope+"\n")
+		cgroup := "0::/user.slice/app-graft.slice/" + scope
+		if i == 0 {
+			cgroup += "/child"
+		}
+		write(t, filepath.Join(p, pid, "cgroup"), cgroup+"\n")
 		write(t, filepath.Join(p, pid, "stat"), pid+" (lines.test) R 1 2 3 4 5 6 7 8 9 10 1200 300 15 16 17 18 19 20 1000\n")
 		write(t, filepath.Join(p, pid, "cmdline"), "lines.test\x00")
 		if err := os.MkdirAll(filepath.Join(p, pid), 0o700); err != nil {
@@ -100,9 +104,112 @@ func TestRemoteGraftHeavySnapshotWithoutKindUsesCwd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	loads := Owners(parsed, (&Resolver{}).RemoteOwner)
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, "git", "sc2go"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	loads := Owners(parsed, (&Resolver{Home: home, MasterForRepo: func(string) (string, error) { return "sc2go-master", nil }}).RemoteOwner)
 	if len(loads) != 1 || loads[0].Owner.Master != "sc2go-master" {
 		t.Fatalf("missing kind fallback: tasks=%+v loads=%+v", parsed, loads)
+	}
+}
+
+func TestRemoteGraftHeavyAiseeKindSnapshotUsesProjectRepo(t *testing.T) {
+	// Exact review snapshot: aisee:exec:env is unresolved locally, but PC reports
+	// the repository found by walking from each slot cwd to its .git directory.
+	var raw strings.Builder
+	raw.WriteString("##stat\ncpu 1\n##loadavg\n36.50 1 1 5/5 1\n##tasks\n")
+	for i, pid := range []int{429523, 510394, 849355, 662829, 612038} {
+		fmt.Fprintf(&raw, "1\t%d\tlines.test\t/…/graft-heavy-%d.scope/child\t\t\t100\t3\t60\t\t\tlines.test\t/home/aisee/sc2/gotest/s%d/sc2go/bot/lines\taisee:exec:env\tsc2go\n", pid, pid, i+2)
+	}
+	raw.WriteString("##end\n")
+	tasks, err := ParseRemote([]byte(raw.String()), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, "git", "sc2go"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	resolver := &Resolver{Home: home, MasterForRepo: func(dir string) (string, error) {
+		if filepath.Base(dir) != "sc2go" {
+			t.Errorf("repo lookup dir = %q", dir)
+		}
+		return "sc2go-master", nil
+	}}
+	loads := Owners(tasks, resolver.RemoteOwner)
+	if len(tasks) != 5 || len(loads) != 1 || loads[0].Owner.Master != "sc2go-master" || loads[0].N != 5 {
+		t.Fatalf("aisee exec snapshot: tasks=%+v loads=%+v", tasks, loads)
+	}
+}
+
+func TestRemoteGraftHeavyRepoUsesNamesTableAndKindStillResolves(t *testing.T) {
+	home := t.TempDir()
+	for _, repo := range []string{"sc2demu", "demu"} {
+		if err := os.MkdirAll(filepath.Join(home, "git", repo), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := &Resolver{Home: home, MasterForRepo: func(dir string) (string, error) {
+		if filepath.Base(dir) == "sc2demu" {
+			return "demu-master", nil
+		}
+		return "", nil
+	}}
+	for _, task := range []Task{
+		{Cgroup: "/app-graft.slice/graft-heavy-12.scope", Cwd: "/home/aisee/git/sc2demu", RemoteRepo: "sc2demu"},
+		{Cgroup: "/app-graft.slice/graft-heavy-13.scope/child", GraftKind: "sc2demu:exec:bash"},
+	} {
+		if got := r.RemoteOwner(&task); got.Master != "demu-master" || !got.GraftHeavy {
+			t.Errorf("RemoteOwner(%+v) = %+v", task, got)
+		}
+	}
+}
+
+func TestRemoteGraftHeavyLFcwdDoesNotBreakNeighbor(t *testing.T) {
+	root := t.TempDir()
+	p := filepath.Join(root, "p")
+	write(t, filepath.Join(p, "stat"), "cpu 1\nprocs_running 2\n")
+	write(t, filepath.Join(p, "loadavg"), "1 1 1 2/2 1\n")
+	write(t, filepath.Join(p, "uptime"), "100 0\n")
+	for _, item := range []struct{ pid, cgroup, cwd string }{
+		{"41", "/app-graft.slice/graft-heavy-41.scope", "/home/aisee/git/bad\nname"},
+		{"42", "/app-graft.slice/graft-heavy-42.scope", "/home/aisee/git/sc2go"},
+	} {
+		write(t, filepath.Join(p, item.pid, "task", item.pid, "stat"), item.pid+" (task) R 1 2 3")
+		write(t, filepath.Join(p, item.pid, "comm"), "task\n")
+		write(t, filepath.Join(p, item.pid, "cgroup"), "0::"+item.cgroup+"\n")
+		write(t, filepath.Join(p, item.pid, "stat"), item.pid+" (task) R 1 2 3 4 5 6 7 8 9 10 1 1 1 1 1 1 1 1 100\n")
+		write(t, filepath.Join(p, item.pid, "cmdline"), "task\x00")
+		if err := os.Symlink(item.cwd, filepath.Join(p, item.pid, "cwd")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tasks, err := ParseRemote(runScript(t, root, "tasks"), t.TempDir())
+	if err != nil || len(tasks) != 2 {
+		t.Fatalf("snapshot with LF cwd: tasks=%+v err=%v", tasks, err)
+	}
+	if tasks[0].Cwd != "/home/aisee/git/bad name" || tasks[1].Pid != 42 {
+		t.Fatalf("sanitized task rows: %+v", tasks)
+	}
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, "git", "sc2go"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	owners := Owners(tasks, (&Resolver{Home: home, MasterForRepo: func(dir string) (string, error) {
+		if filepath.Base(dir) == "sc2go" {
+			return "sc2go-master", nil
+		}
+		return "", nil
+	}}).RemoteOwner)
+	found := false
+	for _, owner := range owners {
+		if owner.Owner.Master == "sc2go-master" && owner.N == 1 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("valid neighbor owner lost after LF cwd: %+v", owners)
 	}
 }
 

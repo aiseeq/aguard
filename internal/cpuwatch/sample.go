@@ -32,15 +32,16 @@ import (
 
 // Task — готовые к работе потоки одного процесса в замере.
 type Task struct {
-	Pid       int
-	N         int    // потоков в состоянии R
-	Comm      string // имя процесса
-	Cgroup    string // путь cgroup v2
-	Cwd       string // рабочий каталог процесса; в удалённом снимке PC
-	GraftKind string // вид задачи из $XDG_RUNTIME_DIR/graft/heavy/<scope> на PC
-	Claude    int    // CLAUDE_PID из окружения: сессия Claude Code, под которой он запущен
-	SSH       string // SSH_CONNECTION из окружения: «адрес порт адрес порт» клиента и сервера
-	Remote    *RemoteStats
+	Pid        int
+	N          int    // потоков в состоянии R
+	Comm       string // имя процесса
+	Cgroup     string // путь cgroup v2
+	Cwd        string // рабочий каталог процесса; в удалённом снимке PC
+	GraftKind  string // вид задачи из $XDG_RUNTIME_DIR/graft/heavy/<scope> на PC
+	RemoteRepo string // имя репозитория, найденного по cwd процесса на PC
+	Claude     int    // CLAUDE_PID из окружения: сессия Claude Code, под которой он запущен
+	SSH        string // SSH_CONNECTION из окружения: «адрес порт адрес порт» клиента и сервера
+	Remote     *RemoteStats
 }
 
 // RemoteStats — лёгкие метрики процесса PC, добавляемые только к уже попавшим в снимок задачам.
@@ -439,25 +440,34 @@ echo '##tasks'
 	cpu=$(awk -v u="$ut" -v s="$sy" -v h="$hz" 'BEGIN {printf "%.3f", (u+s)/h}')
 	r=; w=; io=$(cat /proc/$p/io 2>/dev/null) && { r=$(printf '%s\n' "$io" | sed -n 's/^rchar:[[:space:]]*//p'); w=$(printf '%s\n' "$io" | sed -n 's/^wchar:[[:space:]]*//p'); }
 	cmd=$(head -c 300 /proc/$p/cmdline 2>/dev/null | tr '\000\t\n' '   ')
-	cwd=$(readlink /proc/$p/cwd 2>/dev/null | tr '\t' ' ')
-	kind=; scope=${g##*/}
-	if [ -n "$XDG_RUNTIME_DIR" ] && [ -n "$scope" ]; then kind=$(cat "$XDG_RUNTIME_DIR/graft/heavy/$scope" 2>/dev/null | tr '\t\n' '  '); fi
-	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$p" "$c" "$g" "$cl" "$ss" "$start" "$cpu" "$age" "$r" "$w" "$cmd" "$cwd" "$kind"
+	cwd=; kind=; repo=; scope=
+	oldifs=$IFS; IFS=/; set -- $g; IFS=$oldifs
+	for part do case "$part" in graft-heavy-*.scope) id=${part#graft-heavy-}; id=${id%.scope}; case "$id" in ''|*[!0-9]*) ;; *) scope=$part; break ;; esac ;; esac; done
+	if [ -n "$scope" ]; then
+		cwd=$(readlink -n /proc/$p/cwd 2>/dev/null | tr '\t\n' '  ')
+		if [ -n "$XDG_RUNTIME_DIR" ] && [ -n "$scope" ]; then kind=$(cat "$XDG_RUNTIME_DIR/graft/heavy/$scope" 2>/dev/null | tr '\t\n' '  '); fi
+		if [ -n "$cwd" ]; then
+			case "$cwd" in "$HOME"/.cache/worktrees/*) rest=${cwd#"$HOME"/.cache/worktrees/}; repo=${rest%%/*} ;; *) d=$cwd; while [ "$d" != / ] && [ ! -e "$d/.git" ]; do d=${d%/*}; [ -n "$d" ] || d=/; done; [ -e "$d/.git" ] && repo=${d##*/} ;;
+			esac
+		fi
+	fi
+	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$p" "$c" "$g" "$cl" "$ss" "$start" "$cpu" "$age" "$r" "$w" "$cmd" "$cwd" "$kind" "$repo"
 done
 echo '##end'
 `
 
 // ParseRemote разбирает вывод RemoteScript: файлы кладёт в root (по нему читает ReadLoad), готовые потоки
-// возвращает. Нет строки ##end — вывод оборван: ошибка.
+// возвращает. Нет отдельной строки ##end — вывод оборван: ошибка.
 func ParseRemote(raw []byte, root string) ([]Task, error) {
 	files, rest, ok := bytes.Cut(raw, []byte("##tasks\n"))
 	if !ok {
 		return nil, errors.New("замер: нет раздела ##tasks")
 	}
-	tasks, _, ok := bytes.Cut(rest, []byte("##end\n"))
-	if !ok {
+	end := bytes.Index(rest, []byte("##end\n"))
+	if end < 0 || end > 0 && rest[end-1] != '\n' {
 		return nil, errors.New("замер оборван: нет ##end")
 	}
+	tasks := rest[:end]
 	for i, name := range remoteFiles {
 		head := []byte("##" + name + "\n")
 		if !bytes.HasPrefix(files, head) {
@@ -496,7 +506,7 @@ func ParseRemote(raw []byte, root string) ([]Task, error) {
 
 func parseRemoteTask(line string) (Task, error) {
 	f := strings.Split(line, "\t")
-	if len(f) != 14 {
+	if len(f) != 15 {
 		return Task{}, fmt.Errorf("замер: строка %q", line)
 	}
 	var t Task
@@ -508,7 +518,7 @@ func parseRemoteTask(line string) (Task, error) {
 		return Task{}, fmt.Errorf("замер: %q: %w", line, err)
 	}
 	t.Comm, t.Cgroup, t.SSH = f[2], f[3], f[5]
-	t.Cwd, t.GraftKind = f[12], strings.TrimSpace(f[13])
+	t.Cwd, t.GraftKind, t.RemoteRepo = f[12], strings.TrimSpace(f[13]), strings.TrimSpace(f[14])
 	if t.Claude, err = claudePid(f[4]); err != nil {
 		return Task{}, fmt.Errorf("замер: %q: %w", line, err)
 	}

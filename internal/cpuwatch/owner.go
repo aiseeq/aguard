@@ -776,16 +776,8 @@ func (r *Resolver) graftKindOwner(kind string) (Owner, bool, error) {
 // RemoteOwner — владелец потока t на чужой машине (PC): scope бойца и фермы по имени, сессия ssh — по ssh-клиенту
 // на ноуте, чей локальный порт в SSH_CONNECTION.
 func (r *Resolver) RemoteOwner(t *Task) Owner {
-	if isGraftHeavyScope(filepath.Base(t.Cgroup)) {
-		o, ok, err := r.graftKindOwner(t.GraftKind)
-		r.fail(err)
-		if ok {
-			return o
-		}
-		if o, ok := projectOwner(t.Cwd, t.Comm); ok {
-			return o
-		}
-		return other(t)
+	if graftHeavyComponent(t.Cgroup) != "" {
+		return r.remoteGraftHeavyOwner(t)
 	}
 	u := unitOf(t.Cgroup)
 	if m := pcSpot.FindStringSubmatch(u); m != nil {
@@ -809,29 +801,84 @@ func (r *Resolver) RemoteOwner(t *Task) Owner {
 		}
 		return Owner{Kind: KindWorker, Label: u}
 	}
-	if t.SSH != "" {
-		c, err := r.sshClient(t.SSH)
-		if !r.fail(err) && c != nil {
-			if o := r.Owner(c); o.Master != "" {
+	if o, ok := r.remoteSSHOwner(t.SSH); ok {
+		return o
+	}
+	return other(t)
+}
+
+func (r *Resolver) remoteGraftHeavyOwner(t *Task) Owner {
+	o, ok, err := r.graftKindOwner(t.GraftKind)
+	r.fail(err)
+	if ok {
+		return o
+	}
+	repo := t.RemoteRepo
+	if repo == "" {
+		repo = projectRepo(t.Cwd)
+	}
+	if repo != "" {
+		if o, ok, err := r.graftRepoOwner(repo, t.Comm); ok || err != nil {
+			r.fail(err)
+			if ok {
 				return o
 			}
 		}
 	}
+	// The remote cgroup is not in the laptop's /proc. Its SSH_CONNECTION can
+	// still identify the local ssh client and preserve the previous owner path.
+	if o, ok := r.remoteSSHOwner(t.SSH); ok {
+		return o
+	}
 	return other(t)
+}
+
+func (r *Resolver) remoteSSHOwner(ssh string) (Owner, bool) {
+	if ssh == "" {
+		return Owner{}, false
+	}
+	c, err := r.sshClient(ssh)
+	if r.fail(err) || c == nil {
+		return Owner{}, false
+	}
+	o := r.Owner(c)
+	return o, o.Master != ""
+}
+
+func graftHeavyComponent(cgroup string) string {
+	for part := range strings.SplitSeq(strings.TrimPrefix(cgroup, "/"), "/") {
+		if isGraftHeavyScope(part) {
+			return part
+		}
+	}
+	return ""
+}
+
+func (r *Resolver) graftRepoOwner(repo, label string) (Owner, bool, error) {
+	if r.MasterForRepo == nil {
+		if repo == "" {
+			return Owner{}, false, nil
+		}
+		return Owner{Master: strings.ToLower(repo) + "-master", Kind: KindOther, Label: label, GraftHeavy: true}, true, nil
+	}
+	master, _, err := graftowner.ResolveRepo(repo, label, r.Home, r.MasterForRepo)
+	if err != nil || master == "" {
+		return Owner{}, false, err
+	}
+	return Owner{Master: master, Kind: KindOther, Label: label, GraftHeavy: true}, true, nil
 }
 
 // projectDir — проект в git/work или в worktree cache; мастер проекта — <проект>-master.
 var projectDir = regexp.MustCompile(`^/home/[^/]+/(?:git|work)/([^/]+)|^/home/[^/]+/\.cache/worktrees/([^/]+)(?:/|$)`)
 
-func projectOwner(cwd, comm string) (Owner, bool) {
+func projectRepo(cwd string) string {
 	if m := projectDir.FindStringSubmatch(cwd); m != nil {
-		project := m[1]
-		if project == "" {
-			project = m[2]
+		if m[1] != "" {
+			return m[1]
 		}
-		return Owner{Master: project + "-master", Kind: KindOther, Label: comm}, true
+		return m[2]
 	}
-	return Owner{}, false
+	return ""
 }
 
 // StrayOwner — чей процесс без родителя: владелец по scope и окружению, как у потока; его сессия ssh умерла — боец по
@@ -854,8 +901,13 @@ func (r *Resolver) StrayOwner(remote bool, d *Detail, comm string) Owner {
 	if !r.fail(err) && v != nil {
 		return Owner{Master: v.Master, Kind: KindWorker, Label: v.Task}
 	}
-	if project, found := projectOwner(d.Cwd, comm); found {
-		return project
+	if repo := projectRepo(d.Cwd); repo != "" {
+		if project, found, err := r.graftRepoOwner(repo, comm); found || err != nil {
+			r.fail(err)
+			if found {
+				return project
+			}
+		}
 	}
 	return o
 }
