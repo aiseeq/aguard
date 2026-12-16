@@ -29,7 +29,7 @@ var trustRetryPause = time.Second
 
 const (
 	trustScanMax        = 64 << 10 // Широкие терминалы могут вывести несколько окон до баннера REPL.
-	keyDown             = "\x1b[B" // По умолчанию выбрано «No, exit».
+	keyDown             = "\x1b[B" // По умолчанию выбран отрицательный пункт («No, exit», «No, start without it»).
 	trustCursorGap byte = 1        // курсорный отступ может быть пробелом или переносом строки
 )
 
@@ -307,8 +307,21 @@ func enterEvent(compact, dir []byte) trustSelectionEvent {
 	return 0
 }
 
+// trustNoChoices — отрицательный пункт окон: «No, exit» (окно рабочей папки и add-dir до 2.1.349) и «No, start without it»
+// (add-dir с 2.1.349).
+var trustNoChoices = [][]byte{compactText([]byte("❯No,exit")), compactText([]byte("❯No,start without it"))}
+
+// trustNoFocusAt — где в тексте последний выделенный отрицательный пункт, -1 — нет.
+func trustNoFocusAt(compact []byte) int {
+	focus := -1
+	for _, choice := range trustNoChoices {
+		focus = max(focus, bytes.LastIndex(compact, choice))
+	}
+	return focus
+}
+
 func trustNoFocus(compact []byte) bool {
-	focus := bytes.LastIndex(compact, compactText([]byte("❯No,exit")))
+	focus := trustNoFocusAt(compact)
 	if focus < 0 {
 		return false
 	}
@@ -326,7 +339,7 @@ func trustNoFocus(compact []byte) bool {
 }
 
 func trustNoFocusForDir(compact, dir []byte) bool {
-	focus := bytes.LastIndex(compact, compactText([]byte("❯No,exit")))
+	focus := trustNoFocusAt(compact)
 	if focus < 0 {
 		return false
 	}

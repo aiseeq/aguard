@@ -26,3 +26,17 @@ func TestTrustWindows2_1_349IndentIsNotPath(t *testing.T) {
 		}
 	}
 }
+
+// С 2.1.349 отрицательный пункт add-dir — «No, start without it»: перерисовка с ним после непринятого Enter — фокус
+// на «No», а не успех (ревью 1216-1947, MED).
+func TestTrustNoFocus2_1_349StartWithoutIt(t *testing.T) {
+	dir := compactText([]byte("/var/tmp/cltrust-probe/sr-349"))
+	redraw := compactText([]byte("\x1b[38;2;177;185;249m❯ No, start without it\r\n   Yes, add it\r\n"))
+	if got := enterEvent(redraw, dir); got != trustSelectionFocus {
+		t.Fatalf("enterEvent = %v, ждали trustSelectionFocus", got)
+	}
+	frame := compactText([]byte("Adding a new directory:\r\n /var/tmp/cltrust-probe/sr-349\r\n ❯ No, start without it\r\n   Yes, add it\r\n"))
+	if !trustNoFocusForDir(frame, dir) {
+		t.Fatal("trustNoFocusForDir не видит выделенный «No, start without it» под путём")
+	}
+}
