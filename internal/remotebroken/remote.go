@@ -284,9 +284,14 @@ func queueCode(reason string) bool {
 
 const treeLockPrefix = "run exited 125: pc: замок дерева "
 
+// upDisabledReason — причина graft, когда проверка remote_heavy.up — сама команда `false` (graft remoteUp: «<up>:
+// <ошибка>» без вывода): PC снят из работы конфигом намеренно (перенос, ремонт), это не поломка. Настоящая проверка
+// (ssh … true) даёт другой текст — вывод ssh или «ssh …: exit status 255».
+const upDisabledReason = "false: exit status 1"
+
 // Expected — штатный отказ переноса на PC, а не поломка удалённого пути.
 func Expected(e Event) bool {
-	if queueCode(e.Reason) {
+	if queueCode(e.Reason) || e.Reason == upDisabledReason {
 		return true
 	}
 	for _, r := range expectedReasons {

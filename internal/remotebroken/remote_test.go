@@ -304,9 +304,12 @@ func TestSplitExpectedKeepsOnlyBroken(t *testing.T) {
 		ev("transfer"),
 		ev("tree"),
 		ev("control"),
+		ev("false: exit status 1"), // remote_heavy.up: [false] — PC снят конфигом
+		ev("ssh -o ConnectTimeout=10 pc true: exit status 255"), // настоящая проверка не прошла — поломка
 	}
 	broken, expected := SplitExpected(events)
-	if len(broken) != 9 || len(expected) != 6 || !strings.HasPrefix(broken[0].Reason, "ssh:") ||
+	if len(broken) != 10 || len(expected) != 7 || !strings.HasPrefix(broken[0].Reason, "ssh:") ||
+		!strings.HasPrefix(broken[9].Reason, "ssh -o") || expected[6].Reason != "false: exit status 1" || Queued(expected[6]) ||
 		!strings.Contains(broken[1].Reason, "another failure") || !strings.Contains(broken[2].Reason, "неожиданная ошибка") ||
 		!strings.Contains(broken[3].Reason, "отправка дерева") || !strings.Contains(broken[4].Reason, "карантине") ||
 		broken[5].Reason != "connect" || broken[6].Reason != "transfer" || broken[7].Reason != "tree" ||
