@@ -66,10 +66,14 @@ func resolveRepo(repo, home string, nameFor func(string) (string, error)) (strin
 		return "", nil
 	}
 	for _, dir := range []string{filepath.Join(home, "git", repo), filepath.Join(home, "work", repo)} {
-		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		info, err := os.Stat(dir)
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		} else if err != nil {
 			return "", fmt.Errorf("папка репозитория %s: %w", dir, err)
+		}
+		if !info.IsDir() { // файл с именем проекта — не checkout
+			continue
 		}
 		owner, err := nameFor(dir)
 		if err != nil {

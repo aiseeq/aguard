@@ -32,6 +32,12 @@ func TestResolveAndResolveRepoShareExistingCandidates(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(home, "work", "reports"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Join(home, "git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "git", "reports"), nil, 0o600); err != nil { // файл с именем проекта не перекрывает checkout в ~/work
+		t.Fatal(err)
+	}
 	for _, resolve := range []func(string, string, func(string) (string, error)) (string, string, error){
 		func(kind, home string, nameFor func(string) (string, error)) (string, string, error) {
 			return Resolve("reports:test", home, nameFor)

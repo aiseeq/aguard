@@ -226,7 +226,7 @@ func TestRemoteGraftHeavyScriptToRecipients(t *testing.T) {
 				p := filepath.Join(root, "p")
 				var stat strings.Builder
 				stat.WriteString("cpu 1 2 3\n")
-				for i := 0; i < 32; i++ {
+				for i := range 32 {
 					fmt.Fprintf(&stat, "cpu%d 1 2 3\n", i)
 				}
 				fmt.Fprintf(&stat, "procs_running %d\n", runnable)
