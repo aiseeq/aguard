@@ -120,7 +120,7 @@ func TestTranscriptIndexDropsOldMentionRuleVersion(t *testing.T) {
 	if err := json.Unmarshal(body, &saved); err != nil {
 		t.Fatal(err)
 	}
-	saved.Version = 3
+	saved.Version = 6
 	body, err = json.Marshal(saved)
 	if err != nil {
 		t.Fatal(err)

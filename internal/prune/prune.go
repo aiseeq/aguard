@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -311,6 +313,9 @@ func (p *scanPass) loadBasicReferences() error {
 
 // updateIndex brings the pass's own transcript index (no References hook) up to date.
 func (p *scanPass) updateIndex() error {
+	if p.index == nil {
+		return errors.New("missing transcript index")
+	}
 	if err := p.index.update(p.ctx, p.cfg.Projects, p.yield); err != nil {
 		return err
 	}
@@ -344,6 +349,25 @@ type scanPass struct {
 	readDir                  func(string) ([]fs.DirEntry, error) // os.ReadDir; tests replace it
 	indexRebuilt             bool                                // the saved transcript index was dropped this pass
 	pacer                    *pressuredelete.Pacer
+	liveTranscriptSnapshot   *liveTranscriptSnapshot
+}
+
+type liveTranscriptSignature struct {
+	dev, ino uint64
+	size     int64
+	mtime    time.Time
+}
+
+type liveTranscriptRefs struct {
+	signature   liveTranscriptSignature
+	mentions    map[string]bool
+	scratchpads map[string]bool
+	bytesRead   int64
+}
+
+type liveTranscriptSnapshot struct {
+	live  map[string]bool
+	files map[string]liveTranscriptRefs
 }
 
 func (p *scanPass) guardedYield(ctx context.Context) error {
@@ -757,9 +781,19 @@ func (p *scanPass) revalidateOutsideAndAct(item *Candidate, slot outsideSlot) (b
 		return true, nil
 	}
 	protected := ""
+	var finalCheck func() error
+	if isScratchpadTarget(item.ID) {
+		finalCheck = func() error {
+			err := p.finalLiveTranscriptCheck(item.ID, item)
+			if err != nil && !errors.Is(err, ErrLiveSession) {
+				protected = item.Reason
+			}
+			return err
+		}
+	}
 	err = removeRootEntryPaced(slot.parent, slot.name, p.yield, p.ctx, func() error {
 		return p.beforeRemoveOutside(item, slot, &protected)
-	}, p.afterUnlinkFor(item, ""))
+	}, p.afterUnlinkFor(item, ""), finalCheck)
 	if errors.Is(err, ErrLiveSession) {
 		item.Reason = "живая сессия"
 		return false, nil
@@ -799,14 +833,7 @@ func (p *scanPass) beforeRemoveOutside(item *Candidate, slot outsideSlot, protec
 		*protected = "сомнение: ошибка чтения ссылок: " + err.Error()
 		return ErrCandidateProtected
 	}
-	if isScratchpadTarget(item.ID) {
-		live, err := p.hooks.Live(p.ctx)
-		if err != nil {
-			*protected = "сомнение: живые сессии: " + err.Error()
-			return ErrCandidateProtected
-		}
-		p.live = live
-	} else if len(p.owners[strings.ToLower(item.ID)]) != 0 {
+	if !isScratchpadTarget(item.ID) && len(p.owners[strings.ToLower(item.ID)]) != 0 {
 		live, err := p.hooks.Live(p.ctx)
 		if err != nil {
 			*protected = "сомнение: живые сессии: " + err.Error()
@@ -844,7 +871,7 @@ func (p *scanPass) beforeRemoveOutside(item *Candidate, slot outsideSlot, protec
 		return ErrCandidateProtected
 	}
 	if isScratchpadTarget(item.ID) {
-		reason, err := p.liveTranscriptReason(item.ID)
+		reason, err := p.validateLiveTranscriptSnapshot(item.ID)
 		if err != nil {
 			return err
 		}
@@ -859,49 +886,291 @@ func (p *scanPass) beforeRemoveOutside(item *Candidate, slot outsideSlot, protec
 	return nil
 }
 
-// liveTranscriptReason checks live main and subagent transcripts directly for both mentions and scratchpad owners,
-// without trusting the transcript index. An unreadable transcript keeps the entry. Only the end of the night window
-// and a yield failure are errors.
-func (p *scanPass) liveTranscriptReason(id string) (string, error) {
-	found, err := p.liveTranscriptsName(strings.ToLower(id))
-	if errors.Is(err, ErrWindowEnded) || errors.Is(err, ErrYield) || errors.Is(err, context.Canceled) {
-		return "", err
-	}
+// finalLiveTranscriptCheck repeats only the cheap process check after directory cleanup and immediately before
+// unlinking the candidate directory. Transcript reads happen earlier, before the recursive deletion work.
+func (p *scanPass) finalLiveTranscriptCheck(id string, item *Candidate) error {
+	live, err := p.hooks.Live(p.ctx)
 	if err != nil {
+		item.Reason = "сомнение: живые сессии: " + err.Error()
+		return ErrCandidateProtected
+	}
+	live = normalizedLive(live)
+	p.live = live
+	if live[strings.ToLower(id)] {
+		item.Reason = "живая сессия"
+		return ErrLiveSession
+	}
+	if p.liveOwnerIn(live, id) != "" {
+		item.Reason = "scratchpad живой сессии"
+		return ErrCandidateProtected
+	}
+	if p.liveTranscriptSnapshot != nil && appearedSince(p.liveTranscriptSnapshot.live, live) {
+		item.Reason = "сомнение: новая живая сессия во время проверки"
+		return ErrCandidateProtected
+	}
+	return nil
+}
+
+// liveTranscriptReason consults one direct snapshot shared by all candidates in the pass.
+func (p *scanPass) liveTranscriptReason(id string) (string, error) {
+	if err := p.ensureLiveTranscriptSnapshot(); err != nil {
 		return "сомнение: прямая проверка транскриптов живых сессий: " + err.Error(), nil
 	}
+	found := p.snapshotNames(strings.ToLower(id))
 	if found {
-		if uuidRE.MatchString(id) {
-			return "упомянута в транскрипте", nil
-		}
-		return "упоминание в транскрипте живой сессии", nil
+		return liveTranscriptMatchReason(id), nil
 	}
 	return "", nil
 }
 
-func (p *scanPass) liveTranscriptsName(name string) (bool, error) {
-	paths, err := p.liveTranscriptPaths()
-	if err != nil {
-		return false, err
+func liveTranscriptMatchReason(id string) string {
+	if uuidRE.MatchString(id) {
+		return "упомянута в транскрипте"
 	}
-	for _, path := range paths {
-		// A file listed a moment ago that is gone now is an error too: the entry stays.
-		if found, err := transcriptNamesScratchpad(p.ctx, path, name, p.yield); err != nil || found {
-			return found, err
-		}
-	}
-	return false, nil
+	return "упоминание в транскрипте живой сессии"
 }
 
-// liveTranscriptPaths lists the main and subagent transcripts of live sessions; any directory it cannot read is
-// an error (filepath.Glob would hide it).
-func (p *scanPass) liveTranscriptPaths() ([]string, error) {
+func (p *scanPass) snapshotNames(name string) bool {
+	if p.liveTranscriptSnapshot == nil {
+		return false
+	}
+	for _, refs := range p.liveTranscriptSnapshot.files {
+		if refs.mentions[name] || refs.scratchpads[name] {
+			return true
+		}
+	}
+	return false
+}
+
+// validateLiveTranscriptSnapshot refreshes only files that changed since the shared pass,
+// then takes a final process snapshot after any potentially long reads.
+func (p *scanPass) validateLiveTranscriptSnapshot(id string) (string, error) {
+	if err := p.ensureLiveTranscriptSnapshot(); err != nil {
+		return "сомнение: прямая проверка транскриптов живых сессий: " + err.Error(), nil
+	}
+	if p.liveTranscriptSnapshot == nil {
+		return "сомнение: индекс транскриптов живых сессий отсутствует", nil
+	}
+	initial, err := p.hooks.Live(p.ctx)
+	if err != nil {
+		return "сомнение: живые сессии: " + err.Error(), nil
+	}
+	initial = normalizedLive(initial)
+	if initial[strings.ToLower(id)] {
+		p.live = initial
+		return "живая сессия", nil
+	}
+	if owner := p.liveOwnerIn(initial, id); owner != "" {
+		p.live = initial
+		return "scratchpad живой сессии", nil
+	}
+	if appearedSince(p.liveTranscriptSnapshot.live, initial) {
+		return "сомнение: новая живая сессия во время проверки", nil
+	}
+	if reason := p.refreshLiveTranscriptFiles(initial); reason != "" {
+		return reason, nil
+	}
+	if p.snapshotNames(strings.ToLower(id)) {
+		return liveTranscriptMatchReason(id), nil
+	}
+	// Recheck transcript membership and signatures before the last process check. A live session may
+	// have created a new subagent transcript, or appended to one, while another transcript was read.
+	if reason := p.checkLiveTranscriptFiles(initial); reason != "" {
+		return reason, nil
+	}
+	// This fresh process snapshot is the final check immediately before unlink.
+	latest, err := p.hooks.Live(p.ctx)
+	if err != nil {
+		return "сомнение: живые сессии: " + err.Error(), nil
+	}
+	latest = normalizedLive(latest)
+	p.live = latest
+	if latest[strings.ToLower(id)] {
+		return "живая сессия", nil
+	}
+	if p.liveOwnerIn(latest, id) != "" {
+		return "scratchpad живой сессии", nil
+	}
+	if appearedSince(p.liveTranscriptSnapshot.live, latest) || appearedSince(initial, latest) {
+		return "сомнение: новая живая сессия во время проверки", nil
+	}
+	return "", nil
+}
+
+func (p *scanPass) refreshLiveTranscriptFiles(live map[string]bool) string {
+	paths, err := p.liveTranscriptPathsFor(live)
+	if err != nil {
+		return "сомнение: прямая проверка транскриптов живых сессий: " + err.Error()
+	}
+	current := make(map[string]bool, len(paths))
+	for _, path := range paths {
+		current[path] = true
+		info, statErr := os.Stat(path)
+		if statErr != nil {
+			return "сомнение: прямая проверка транскрипта: " + statErr.Error()
+		}
+		old, ok := p.liveTranscriptSnapshot.files[path]
+		if ok && old.signature == liveTranscriptSignatureOf(info) {
+			continue
+		}
+		refs, readErr := readLiveTranscriptRefs(p.ctx, path, p.yield)
+		if readErr != nil {
+			return "сомнение: прямая проверка транскрипта: " + readErr.Error()
+		}
+		p.liveTranscriptSnapshot.files[path] = refs
+		p.addLiveTranscriptBytes(refs.bytesRead)
+	}
+	for path := range p.liveTranscriptSnapshot.files {
+		if !current[path] {
+			delete(p.liveTranscriptSnapshot.files, path)
+		}
+	}
+	return ""
+}
+
+func (p *scanPass) checkLiveTranscriptFiles(live map[string]bool) string {
+	paths, err := p.liveTranscriptPathsFor(live)
+	if err != nil {
+		return "сомнение: прямая проверка транскриптов живых сессий: " + err.Error()
+	}
+	if !sameLiveTranscriptPaths(paths, p.liveTranscriptSnapshot.files) {
+		return "сомнение: транскрипт живой сессии изменился во время проверки"
+	}
+	for _, path := range paths {
+		info, statErr := os.Stat(path)
+		if statErr != nil {
+			return "сомнение: прямая проверка транскрипта: " + statErr.Error()
+		}
+		if p.liveTranscriptSnapshot.files[path].signature != liveTranscriptSignatureOf(info) {
+			return "сомнение: транскрипт живой сессии изменился во время проверки"
+		}
+	}
+	return ""
+}
+
+func sameLiveTranscriptPaths(paths []string, files map[string]liveTranscriptRefs) bool {
+	if len(paths) != len(files) {
+		return false
+	}
+	for _, path := range paths {
+		if _, ok := files[path]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizedLive(live map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(live))
+	for id, alive := range live {
+		if alive {
+			out[strings.ToLower(id)] = true
+		}
+	}
+	return out
+}
+
+func appearedSince(before, after map[string]bool) bool {
+	for id, alive := range after {
+		if alive && !before[strings.ToLower(id)] {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *scanPass) liveOwnerIn(live map[string]bool, id string) string {
+	owners := p.owners[strings.ToLower(id)]
+	for _, session := range slices.Sorted(maps.Keys(owners)) {
+		if live[strings.ToLower(session)] {
+			return session
+		}
+	}
+	return ""
+}
+
+func (p *scanPass) ensureLiveTranscriptSnapshot() error {
+	if p.liveTranscriptSnapshot != nil {
+		return nil
+	}
+	snapshot := &liveTranscriptSnapshot{live: map[string]bool{}, files: map[string]liveTranscriptRefs{}}
+	for session, alive := range p.live {
+		if session = strings.ToLower(session); alive && uuidRE.MatchString(session) {
+			snapshot.live[session] = true
+		}
+	}
+	snapshot.live = normalizedLive(snapshot.live)
+	paths, err := p.liveTranscriptPathsFor(snapshot.live)
+	if errors.Is(err, ErrWindowEnded) || errors.Is(err, ErrYield) || errors.Is(err, context.Canceled) {
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	for _, path := range paths {
+		refs, err := readLiveTranscriptRefs(p.ctx, path, p.yield)
+		if err != nil {
+			return err
+		}
+		snapshot.files[path] = refs
+		p.addLiveTranscriptBytes(refs.bytesRead)
+	}
+	p.liveTranscriptSnapshot = snapshot
+	return nil
+}
+
+func (p *scanPass) addLiveTranscriptBytes(n int64) {
+	if p.refs != nil && p.refs.index != nil {
+		p.refs.index.bytesRead += n
+	} else if p.index != nil {
+		p.index.bytesRead += n
+	}
+}
+
+func readLiveTranscriptRefs(ctx context.Context, path string, yield func(context.Context) error) (liveTranscriptRefs, error) {
+	in, err := openLiveTranscript(path)
+	if err != nil {
+		return liveTranscriptRefs{}, fmt.Errorf("open transcript %s: %w", path, err)
+	}
+	defer in.Close()
+	before, err := in.Stat()
+	if err != nil {
+		return liveTranscriptRefs{}, fmt.Errorf("stat transcript %s: %w", path, err)
+	}
+	refs := liveTranscriptRefs{signature: liveTranscriptSignatureOf(before), mentions: map[string]bool{}, scratchpads: map[string]bool{}}
+	err = scanTranscriptStream(ctx, path, in, yield, func(buffer []byte, _ int64) {
+		collectTranscriptRefs(buffer, refs.mentions, refs.scratchpads)
+	})
+	if err != nil {
+		return liveTranscriptRefs{}, err
+	}
+	after, err := in.Stat()
+	if err != nil {
+		return liveTranscriptRefs{}, fmt.Errorf("restat transcript %s: %w", path, err)
+	}
+	if !sameLiveTranscriptSignature(liveTranscriptSignatureOf(before), liveTranscriptSignatureOf(after)) {
+		return liveTranscriptRefs{}, fmt.Errorf("transcript changed while reading: %s", path)
+	}
+	refs.bytesRead = after.Size()
+	return refs, nil
+}
+
+func liveTranscriptSignatureOf(info fs.FileInfo) liveTranscriptSignature {
+	dev, ino := fileIdentity(info)
+	return liveTranscriptSignature{dev: dev, ino: ino, size: info.Size(), mtime: info.ModTime()}
+}
+
+func sameLiveTranscriptSignature(a, b liveTranscriptSignature) bool {
+	return a == b
+}
+
+func (p *scanPass) liveTranscriptPathsFor(sessions map[string]bool) ([]string, error) {
 	readDir := p.readDir
 	if readDir == nil {
 		readDir = os.ReadDir
 	}
 	live := map[string]bool{}
-	for session, alive := range p.live {
+	for session, alive := range sessions {
 		if session = strings.ToLower(session); alive && uuidRE.MatchString(session) {
 			live[session] = true
 		}
@@ -998,31 +1267,13 @@ func (p *scanPass) revalidateAndAct(item *Candidate, id, project string) (bool, 
 		item.Reason = "ночное окно закончилось"
 		return true, nil
 	}
+	var finalCheck func() error
+	if isScratchpadTarget(item.ID) {
+		finalCheck = func() error { return p.finalLiveTranscriptCheck(item.ID, item) }
+	}
 	err = removeSessionPaced(p.cfg.Root, project, id, p.yield, p.ctx, func() error {
-		live, err := p.hooks.Live(p.ctx)
-		if err != nil {
-			return fmt.Errorf("recheck session liveness: %w", err)
-		}
-		if live[strings.ToLower(id)] || live[id] {
-			return ErrLiveSession
-		}
-		p.live = live
-		if reason := p.liveScratchpadOwnerReason(id); reason != "" {
-			item.Reason = reason
-			return ErrCandidateProtected
-		}
-		if isScratchpadTarget(item.ID) {
-			reason, err := p.liveTranscriptReason(item.ID)
-			if err != nil {
-				return err
-			}
-			if reason != "" {
-				item.Reason = reason
-				return ErrCandidateProtected
-			}
-		}
-		return nil
-	}, p.afterUnlinkFor(item, id))
+		return p.revalidateCandidateProtection(item, id)
+	}, p.afterUnlinkFor(item, id), finalCheck)
 	if err != nil {
 		if errors.Is(err, ErrLiveSession) {
 			item.Reason = "живая сессия"
@@ -1035,6 +1286,36 @@ func (p *scanPass) revalidateAndAct(item *Candidate, id, project string) (bool, 
 	}
 	item.Removed, item.Reason = true, "удалил"
 	return false, nil
+}
+
+func (p *scanPass) revalidateCandidateProtection(item *Candidate, id string) error {
+	if isScratchpadTarget(item.ID) {
+		reason, err := p.validateLiveTranscriptSnapshot(item.ID)
+		if err != nil {
+			return err
+		}
+		if reason == "" {
+			return nil
+		}
+		item.Reason = reason
+		if reason == "живая сессия" {
+			return ErrLiveSession
+		}
+		return ErrCandidateProtected
+	}
+	live, err := p.hooks.Live(p.ctx)
+	if err != nil {
+		return fmt.Errorf("recheck session liveness: %w", err)
+	}
+	if live[strings.ToLower(id)] || live[id] {
+		return ErrLiveSession
+	}
+	p.live = live
+	if reason := p.liveScratchpadOwnerReason(id); reason != "" {
+		item.Reason = reason
+		return ErrCandidateProtected
+	}
+	return nil
 }
 
 func isScratchpadTarget(id string) bool {
@@ -1082,10 +1363,10 @@ func removeSession(root, project, id string, yield func(context.Context) error, 
 
 // removeRootEntryChecked removes one direct child without following its name if it is a symlink.
 func removeRootEntryChecked(root, name string, yield func(context.Context) error, ctx context.Context, beforeRemove func() error) (result error) {
-	return removeRootEntryPaced(root, name, yield, ctx, beforeRemove, nil)
+	return removeRootEntryPaced(root, name, yield, ctx, beforeRemove, nil, nil)
 }
 
-func removeRootEntryPaced(root, name string, yield func(context.Context) error, ctx context.Context, beforeRemove func() error, afterUnlink func(int64) error) (result error) {
+func removeRootEntryPaced(root, name string, yield func(context.Context) error, ctx context.Context, beforeRemove func() error, afterUnlink func(int64) error, finalCheck func() error) (result error) {
 	const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
 	rootFD, err := unix.Open(root, dirFlags, 0)
 	if err != nil {
@@ -1126,7 +1407,7 @@ func removeRootEntryPaced(root, name string, yield func(context.Context) error, 
 				return err
 			}
 		}
-		return removeDirAtPaced(rootFD, name, rootStat.Dev, rootMountID, yield, ctx, afterUnlink)
+		return removeDirAtPaced(rootFD, name, rootStat.Dev, rootMountID, yield, ctx, afterUnlink, finalCheck)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1149,10 +1430,10 @@ func removeRootEntryPaced(root, name string, yield func(context.Context) error, 
 }
 
 func removeSessionChecked(root, project, id string, yield func(context.Context) error, ctx context.Context, beforeRemove func() error) (result error) {
-	return removeSessionPaced(root, project, id, yield, ctx, beforeRemove, nil)
+	return removeSessionPaced(root, project, id, yield, ctx, beforeRemove, nil, nil)
 }
 
-func removeSessionPaced(root, project, id string, yield func(context.Context) error, ctx context.Context, beforeRemove func() error, afterUnlink func(int64) error) (result error) {
+func removeSessionPaced(root, project, id string, yield func(context.Context) error, ctx context.Context, beforeRemove func() error, afterUnlink func(int64) error, finalCheck func() error) (result error) {
 	const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
 	rootFD, err := unix.Open(root, dirFlags, 0)
 	if err != nil {
@@ -1202,7 +1483,7 @@ func removeSessionPaced(root, project, id string, yield func(context.Context) er
 			return err
 		}
 	}
-	return removeDirAtPaced(projectFD, id, rootStat.Dev, rootMountID, yield, ctx, afterUnlink)
+	return removeDirAtPaced(projectFD, id, rootStat.Dev, rootMountID, yield, ctx, afterUnlink, finalCheck)
 }
 
 func crossesMount(rootDev, entryDev uint64) bool { return rootDev != entryDev }
@@ -1251,7 +1532,7 @@ func preflightDirAtWithStat(parentFD int, name string, rootDev, rootMountID uint
 	return nil
 }
 
-func removeDirAtPaced(parentFD int, name string, rootDev, rootMountID uint64, yield func(context.Context) error, ctx context.Context, afterUnlink func(int64) error) error {
+func removeDirAtPaced(parentFD int, name string, rootDev, rootMountID uint64, yield func(context.Context) error, ctx context.Context, afterUnlink func(int64) error, beforeUnlink func() error) error {
 	if err := yield(ctx); err != nil {
 		return err
 	}
@@ -1304,6 +1585,11 @@ func removeDirAtPaced(parentFD int, name string, rootDev, rootMountID uint64, yi
 	if err := nameStillPointsTo(parentFD, name, opened); err != nil {
 		return err
 	}
+	if beforeUnlink != nil {
+		if err := beforeUnlink(); err != nil {
+			return err
+		}
+	}
 	if err := unix.Unlinkat(parentFD, name, unix.AT_REMOVEDIR); err != nil {
 		return fmt.Errorf("remove session directory %s: %w", name, err)
 	}
@@ -1353,7 +1639,7 @@ func removeSessionEntryWithStat(fd int, parentName, entryName string, rootDev, r
 		return err
 	}
 	if stat.Mode&unix.S_IFMT == unix.S_IFDIR {
-		return removeDirAtPaced(fd, entryName, rootDev, rootMountID, yield, ctx, afterUnlink)
+		return removeDirAtPaced(fd, entryName, rootDev, rootMountID, yield, ctx, afterUnlink, nil)
 	}
 	if err := unix.Unlinkat(fd, entryName, 0); err != nil {
 		return fmt.Errorf("unlink session entry %s/%s: %w", parentName, entryName, err)

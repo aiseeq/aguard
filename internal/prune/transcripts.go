@@ -27,29 +27,34 @@ import (
 var openLiveTranscript = os.Open
 
 // transcriptIndexVersion changes with the reading of transcript text or the index format: another version is dropped.
-const transcriptIndexVersion = 5
+const transcriptIndexVersion = 7
 
-// scratchpadDirectoryRE captures either claude-1000/s/<N> or a UUID scratchpad directory.
-var scratchpadDirectoryRE = regexp.MustCompile(`"scratchpadDirectory"\s*:\s*"[^"\n]*/claude-1000/(?:s/([0-9]{12})|[^/"\n]+/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}))(?:/[^"\n]*)?"`)
+// scratchpadDirectoryRE matches a decoded scratchpad path, including either supported owner layout.
+var scratchpadDirectoryRE = regexp.MustCompile(`(?:^|/)claude-tmp/claude-1000/(?:s/([0-9]{12})|[^/]+/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}))(?:/|$)`)
 
 var crcTable = crc64.MakeTable(crc64.ECMA)
 
 var errTranscriptShort = errors.New("transcript shorter than its indexed offset")
 
+func transcriptMayMention(line []byte, needle string) bool {
+	return bytes.Contains(bytes.ToLower(line), []byte(strings.ToLower(needle)))
+}
+
 // transcriptFile is what one transcript has given so far: its identity, how far it was read, and what it names.
-// A file with the same device, inode, size and mtime (nanoseconds) is not read again. A grown one is read from
-// transcriptOverlap bytes before Offset after its Tail (CRC of those bytes) matches; otherwise it is read from the start.
+// A file with the same device, inode, size and mtime (nanoseconds) is not read again. A grown one checks the
+// transcriptOverlap-byte CRC window immediately before Offset; when it matches, reading resumes at Offset.
 type transcriptFile struct {
-	Dev         uint64          `json:"dev"`
-	Ino         uint64          `json:"ino"`
-	Size        int64           `json:"size"`
-	Offset      int64           `json:"offset"`
-	Tail        uint64          `json:"tail"`
-	MTime       time.Time       `json:"mtime"`
-	Session     string          `json:"session"`
-	Mentions    map[string]bool `json:"mentions"`
-	Scratchpads map[string]bool `json:"scratchpads"`
-	Pending     map[string]bool `json:"pending,omitempty"`
+	Dev                uint64          `json:"dev"`
+	Ino                uint64          `json:"ino"`
+	Size               int64           `json:"size"`
+	Offset             int64           `json:"offset"`
+	Tail               uint64          `json:"tail"`
+	MTime              time.Time       `json:"mtime"`
+	Session            string          `json:"session"`
+	Mentions           map[string]bool `json:"mentions"`
+	Scratchpads        map[string]bool `json:"scratchpads"`
+	Pending            map[string]bool `json:"pending,omitempty"`
+	PendingScratchpads map[string]bool `json:"pendingScratchpads,omitempty"`
 }
 
 // transcriptIndex covers every main transcript <project>/<UUID>.jsonl and every subagent transcript
@@ -117,6 +122,9 @@ func (x *transcriptIndex) decode(body []byte) string {
 		}
 		if file.Pending == nil {
 			file.Pending = map[string]bool{}
+		}
+		if file.PendingScratchpads == nil {
+			file.PendingScratchpads = map[string]bool{}
 		}
 	}
 	return ""
@@ -190,6 +198,12 @@ func (x *transcriptIndex) owners() map[string]map[string]bool {
 			}
 			owners[id][file.Session] = true
 		}
+		for id := range file.PendingScratchpads {
+			if owners[id] == nil {
+				owners[id] = map[string]bool{}
+			}
+			owners[id][file.Session] = true
+		}
 	}
 	return owners
 }
@@ -236,11 +250,11 @@ func (x *transcriptIndex) visit(ctx context.Context, path, session string, info 
 	}
 	scanErr := scanTranscriptStream(ctx, path, in, yield, func(buffer []byte, consumed int64) {
 		if len(buffer) > 0 && buffer[len(buffer)-1] != '\n' {
-			file.Pending = map[string]bool{}
-			collectTranscriptRawRefs(buffer, file.Pending)
+			file.Pending, file.PendingScratchpads = map[string]bool{}, map[string]bool{}
+			collectTranscriptRefs(buffer, file.Pending, file.PendingScratchpads)
 		} else {
 			collectTranscriptRefs(buffer, file.Mentions, file.Scratchpads)
-			file.Pending = map[string]bool{}
+			file.Pending, file.PendingScratchpads = map[string]bool{}, map[string]bool{}
 		}
 		file.Offset = start + consumed
 	})
@@ -467,12 +481,12 @@ func transcriptNamesScratchpad(ctx context.Context, path, target string, yield f
 	defer stop()
 	needle := strings.TrimPrefix(target, scratchpadRefPrefix)
 	err = scanTranscriptStream(readCtx, path, in, yield, func(buffer []byte, _ int64) {
-		if found || !bytes.Contains(buffer, []byte(needle)) {
+		if found || !transcriptMayMention(buffer, needle) {
 			return
 		}
 		mentions, scratchpads := map[string]bool{}, map[string]bool{}
 		if len(buffer) > 0 && buffer[len(buffer)-1] != '\n' {
-			collectTranscriptRawRefs(buffer, mentions)
+			collectTranscriptRefs(buffer, mentions, scratchpads)
 		} else {
 			collectTranscriptRefs(buffer, mentions, scratchpads)
 		}
@@ -491,12 +505,12 @@ func transcriptNamesScratchpad(ctx context.Context, path, target string, yield f
 // claude-tmp/claude-1000/, claude-1000/ and none at all are the same mention (decision of the master, return 7).
 var scratchpadMentionNeedle = []byte("s/")
 
-// eachScratchpadMention calls fn with <N> of every "s/<N>" in buffer, where <N> has the form of a claude-1000/s
+// eachScratchpadMention calls fn with <N> of every "s/<N>" in decoded text, where <N> has the form of a claude-1000/s
 // directory name (12 ASCII digits), left of "s" stands the start of the buffer or any character but a letter, a
 // digit, "_", "-" or "." (a JSON escape such as \n or \u0022 counts as the character it stands for, not as a
 // letter), and right of <N> stands anything but an ASCII letter or digit. It is the one rule for the transcript
 // index and for the direct check before removal; a needless match only keeps an entry. Message strings add a
-// delimiter before matching, while incomplete JSONL tails are handled conservatively as raw bytes. fn returns false to stop.
+// delimiter before matching. Invalid or unknown JSONL records use a conservative raw-byte fallback. fn returns false to stop.
 func eachScratchpadMention(buffer []byte, fn func(name []byte) bool) {
 	for at := 0; ; {
 		i := bytes.Index(buffer[at:], scratchpadMentionNeedle)

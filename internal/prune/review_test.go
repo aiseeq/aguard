@@ -310,8 +310,8 @@ func TestLiveCheckIsLastCandidateRevalidation(t *testing.T) {
 			t.Fatalf("revalidation calls=%v, want prefix %v", calls, want)
 		}
 	}
-	if exists(t, filepath.Join(c.Root, "-project", otherID)) || !exists(t, filepath.Join(c.Root, "-project", oldID)) {
-		t.Fatalf("candidate was not preserved by final liveness check: %+v", r.Items)
+	if !exists(t, filepath.Join(c.Root, "-project", otherID)) || !exists(t, filepath.Join(c.Root, "-project", oldID)) {
+		t.Fatalf("candidates were not preserved after a new live session appeared: %+v", r.Items)
 	}
 }
 

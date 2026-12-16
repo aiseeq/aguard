@@ -66,7 +66,7 @@ func TestReviewSessionRmdirChecksOpenedInode(t *testing.T) {
 			}
 		}
 		return nil
-	})
+	}, nil)
 	if _, statErr := os.Lstat(dir); statErr != nil {
 		t.Fatalf("new same-name directory removed: err=%v", err)
 	}

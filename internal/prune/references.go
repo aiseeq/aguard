@@ -302,52 +302,58 @@ func scanFreshTranscript(ctx context.Context, path string, yield func(context.Co
 	})
 }
 
-// collectTranscriptRefs adds to mentions every claude-1000/s/<N> scratchpad the text names by the rule of
-// eachScratchpadMention and the session UUIDs of claude-1000 paths, and to scratchpads every claude-1000/s/<N>
-// named as "scratchpadDirectory". The last two need "-1000/" in the text.
+// collectTranscriptRefs adds references from one complete or incomplete JSONL record. Fully parsed user/assistant
+// records contribute message text and tool inputs; tool results do not. Attachments contribute scratchpad owners.
+// Invalid or unknown records use a conservative raw-byte fallback.
 func collectTranscriptRefs(buffer []byte, mentions, scratchpads map[string]bool) {
-	// The stream scanner repeats an overlap around read boundaries. JSONL records are
-	// line-oriented, so decode only candidate records and let duplicate mentions collapse
-	// in the maps. Attachments remain a separate source for scratchpad ownership only.
+	// JSONL records are line-oriented, so decode only candidate records and let duplicate mentions collapse in maps.
 	for line := range bytes.SplitSeq(buffer, []byte{'\n'}) {
-		if !bytes.Contains(line, []byte("claude-tmp")) && !bytes.Contains(line, []byte("claude-1000/")) && !bytes.Contains(line, []byte("s/")) && !bytes.Contains(line, []byte(`"scratchpadDirectory"`)) {
+		if !bytes.Contains(line, []byte("claude-tmp")) && !bytes.Contains(line, []byte("claude-1000")) && !bytes.Contains(line, []byte("s/")) && !bytes.Contains(line, []byte(`s\/`)) && !bytes.Contains(line, []byte(`s\u002f`)) && !bytes.Contains(line, []byte(`s\u002F`)) && !bytes.Contains(line, []byte(`"scratchpadDirectory"`)) {
 			continue
 		}
 		var record struct {
 			Type    string          `json:"type"`
 			Message json.RawMessage `json:"message"`
+			Attach  json.RawMessage `json:"attachment"`
 		}
 		if json.Unmarshal(line, &record) != nil {
+			collectTranscriptRawRefs(line, mentions)
 			continue
 		}
-		if record.Type == "attachment" {
-			for _, match := range scratchpadDirectoryRE.FindAllSubmatch(line, -1) {
-				if len(match) > 1 && len(match[1]) != 0 {
-					scratchpads[scratchpadRefPrefix+string(match[1])] = true
-				} else if len(match) > 2 && len(match[2]) != 0 {
-					scratchpads[strings.ToLower(string(match[2]))] = true
-				}
+		switch record.Type {
+		case "attachment":
+			var attachment struct {
+				ScratchpadDirectory string `json:"scratchpadDirectory"`
 			}
-			continue
+			if len(record.Attach) == 0 || json.Unmarshal(record.Attach, &attachment) != nil {
+				collectTranscriptRawRefs(line, mentions)
+				continue
+			}
+			collectScratchpadDirectory(attachment.ScratchpadDirectory, scratchpads)
+		case "user", "assistant":
+			if !collectTranscriptMessageRefs(record.Message, mentions) {
+				collectTranscriptRawRefs(line, mentions)
+			}
+		case "tool_result":
+			// A fully parsed tool result is output, so it does not create references.
+		default:
+			// Unknown record types may carry user supplied text. Keep the target on uncertainty.
+			collectTranscriptRawRefs(line, mentions)
 		}
-		if record.Type != "user" && record.Type != "assistant" {
-			continue
-		}
-		collectTranscriptMessageRefs(record.Message, mentions)
 	}
 }
 
-func collectTranscriptMessageRefs(raw json.RawMessage, mentions map[string]bool) {
+func collectTranscriptMessageRefs(raw json.RawMessage, mentions map[string]bool) bool {
 	var message struct {
 		Content json.RawMessage `json:"content"`
 	}
-	if json.Unmarshal(raw, &message) != nil {
-		return
+	if len(raw) == 0 || json.Unmarshal(raw, &message) != nil || len(message.Content) == 0 {
+		return false
 	}
 	var content string
 	if json.Unmarshal(message.Content, &content) == nil {
 		collectTranscriptTextRefs([]byte(content), mentions)
-		return
+		return true
 	}
 	var blocks []struct {
 		Type    string          `json:"type"`
@@ -356,7 +362,7 @@ func collectTranscriptMessageRefs(raw json.RawMessage, mentions map[string]bool)
 		Content json.RawMessage `json:"content"`
 	}
 	if json.Unmarshal(message.Content, &blocks) != nil {
-		return
+		return false
 	}
 	for _, block := range blocks {
 		switch block.Type {
@@ -364,11 +370,19 @@ func collectTranscriptMessageRefs(raw json.RawMessage, mentions map[string]bool)
 			collectTranscriptTextRefs([]byte(block.Text), mentions)
 		case "tool_use":
 			var input any
-			if json.Unmarshal(block.Input, &input) == nil {
-				collectJSONStrings(input, mentions)
+			decoder := json.NewDecoder(bytes.NewReader(block.Input))
+			decoder.UseNumber()
+			if len(block.Input) == 0 || decoder.Decode(&input) != nil {
+				return false
 			}
+			collectJSONStrings(input, mentions)
+		case "tool_result":
+			// Tool output is deliberately ignored.
+		default:
+			return false
 		}
 	}
+	return true
 }
 
 func collectJSONStrings(value any, mentions map[string]bool) {
@@ -386,10 +400,28 @@ func collectJSONStrings(value any, mentions map[string]bool) {
 	}
 }
 
-// A JSONL final line without its newline may change when appended. Keep raw mentions until
-// it is complete, then replace them with the results of typed parsing.
+// Raw fallback is conservative for malformed or unknown records. A complete valid final record is parsed by type,
+// even before its newline arrives; the index keeps its references pending until the record is terminated.
 func collectTranscriptRawRefs(raw []byte, mentions map[string]bool) {
 	collectTranscriptTextRefs(raw, mentions)
+	// Malformed JSON cannot be decoded safely, but common JSON slash escapes can still hide a
+	// path boundary. Normalizing them in the conservative fallback can only keep extra folders.
+	decodedSlashes := bytes.ReplaceAll(raw, []byte(`\/`), []byte(`/`))
+	decodedSlashes = bytes.ReplaceAll(decodedSlashes, []byte(`\u002f`), []byte(`/`))
+	decodedSlashes = bytes.ReplaceAll(decodedSlashes, []byte(`\u002F`), []byte(`/`))
+	if !bytes.Equal(decodedSlashes, raw) {
+		collectTranscriptTextRefs(decodedSlashes, mentions)
+	}
+}
+
+func collectScratchpadDirectory(path string, scratchpads map[string]bool) {
+	for _, match := range scratchpadDirectoryRE.FindAllStringSubmatch(path, -1) {
+		if len(match) > 1 && match[1] != "" {
+			scratchpads[scratchpadRefPrefix+match[1]] = true
+		} else if len(match) > 2 && match[2] != "" {
+			scratchpads[strings.ToLower(match[2])] = true
+		}
+	}
 }
 
 func collectTranscriptTextRefs(text []byte, mentions map[string]bool) {

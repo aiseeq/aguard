@@ -155,7 +155,7 @@ func TestRemoveRootEntryPacesTopLevelRegularFile(t *testing.T) {
 	})
 	item := &Candidate{ID: "candidate"}
 	pass := scanPass{ctx: context.Background(), hooks: Hooks{Live: func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }}, pacer: pc, owners: map[string]map[string]bool{}}
-	err := removeRootEntryPaced(root, "one-file", func(context.Context) error { return nil }, context.Background(), nil, pass.afterUnlinkFor(item, ""))
+	err := removeRootEntryPaced(root, "one-file", func(context.Context) error { return nil }, context.Background(), nil, pass.afterUnlinkFor(item, ""), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +244,7 @@ func TestRemoveSessionProjectDoesNotFollowSymlink(t *testing.T) {
 	if err := os.Symlink(target, filepath.Join(root, project)); err != nil {
 		t.Fatal(err)
 	}
-	err := removeSessionPaced(root, project, id, func(context.Context) error { return nil }, context.Background(), nil, nil)
+	err := removeSessionPaced(root, project, id, func(context.Context) error { return nil }, context.Background(), nil, nil, nil)
 	if err == nil {
 		t.Fatal("followed project symlink")
 	}
@@ -287,7 +287,7 @@ func TestRemoveSessionDoesNotFollowSwappedSessionSymlink(t *testing.T) {
 			}
 		}
 		return nil
-	}, context.Background(), nil, nil)
+	}, context.Background(), nil, nil, nil)
 	if err == nil {
 		t.Fatal("session removal followed swapped symlink")
 	}
@@ -351,7 +351,7 @@ func TestRemoveSessionPacesAfterTwoThousandUnlinks(t *testing.T) {
 		pacer.Done(1)
 		pacer.AddBytes(bytes)
 		return pacer.Tick(context.Background())
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2820,7 +2820,7 @@ func TestScratchpadCandidateReportsLiveAfterPressureWait(t *testing.T) {
 			break
 		}
 	}
-	if !ok || item.Reason != "живая сессия" || !exists(t, scratch) {
+	if !ok || item.Reason != "scratchpad живой сессии" || !exists(t, scratch) {
 		t.Fatalf("candidate after pressure wait = %+v present=%v report=%+v", item, exists(t, scratch), r)
 	}
 }
@@ -2856,7 +2856,7 @@ func TestSessionStopsAfterPressureWaitWhenItBecomesLive(t *testing.T) {
 			return nil
 		},
 	})
-	err := removeSessionPaced(root, "-project", session, func(context.Context) error { return nil }, context.Background(), nil, pass.afterUnlinkFor(item, session))
+	err := removeSessionPaced(root, "-project", session, func(context.Context) error { return nil }, context.Background(), nil, pass.afterUnlinkFor(item, session), nil)
 	if !errors.Is(err, ErrLiveSession) {
 		t.Fatalf("removeSessionPaced error %v", err)
 	}
