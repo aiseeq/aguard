@@ -267,14 +267,14 @@ var queueReasons = expectedReasons[:2]
 
 // queueTimeoutCode — код статуса worker (llmark cmd/worker/pc.go, pcStatusFromResponse), который graft с {status}
 // пишет в журнал вместо текста: очередь PC не впустила задачу за срок. Прочие коды: ok — не отказ; cleanup, usage,
-// worker, transfer, connect — поломка; tree смешивает замок дерева и go.work вне дерева (штатно) с ошибкой пути
+// worker, transfer, connect, control — поломка; tree смешивает замок дерева и go.work вне дерева (штатно) с ошибкой пути
 // и брокером без WORKER_PC_TREES (поломка) — без текста не различить, считаем поломкой (remote-queue-timeout-code).
 const queueTimeoutCode = "queue_timeout"
 
 // queueCancelledCode — тот же статус worker при {control} в remote_heavy (graft remote-heavy-requeue): задача
 // ждала в очередях ноута и PC сразу, ноут впустил раньше, и graft отменил попытку на PC. Штатная гонка очередей.
-// Тот же код worker пока пишет и при сбое канала управления (EOF, READY не отправлен или без ответа) — такой сбой
-// здесь не виден, пока worker не даст ему свой код (llmark worker-cancelled-vs-control); штатных отмен — десятки в день.
+// Сбой канала управления (EOF, READY не отправлен, плохой ответ, таймаут READY) worker с 5c5c09c (16.12) пишет
+// кодом control — он не в queueCode и считается поломкой; cancelled — только намеренный CANCEL.
 const queueCancelledCode = "cancelled"
 
 // queueCode — код статуса worker о занятой очереди PC.

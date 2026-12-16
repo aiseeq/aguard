@@ -303,12 +303,14 @@ func TestSplitExpectedKeepsOnlyBroken(t *testing.T) {
 		ev("connect"),
 		ev("transfer"),
 		ev("tree"),
+		ev("control"),
 	}
 	broken, expected := SplitExpected(events)
-	if len(broken) != 8 || len(expected) != 6 || !strings.HasPrefix(broken[0].Reason, "ssh:") ||
+	if len(broken) != 9 || len(expected) != 6 || !strings.HasPrefix(broken[0].Reason, "ssh:") ||
 		!strings.Contains(broken[1].Reason, "another failure") || !strings.Contains(broken[2].Reason, "неожиданная ошибка") ||
 		!strings.Contains(broken[3].Reason, "отправка дерева") || !strings.Contains(broken[4].Reason, "карантине") ||
 		broken[5].Reason != "connect" || broken[6].Reason != "transfer" || broken[7].Reason != "tree" ||
+		broken[8].Reason != "control" || Queued(broken[8]) ||
 		expected[4].Reason != "queue_timeout" || !Queued(expected[4]) || Queued(ev("connect")) ||
 		expected[5].Reason != "cancelled" || !Queued(expected[5]) || Queued(ev("cancelled: other")) {
 		t.Fatalf("broken %v, expected %v", broken, expected)
