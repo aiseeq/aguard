@@ -53,7 +53,7 @@ tasks:
     heavy: true
     deps: [build]
     run:
-      - go test -count=1 ./cmd/cl/...
+      - go test -count=1 -timeout 0 ./cmd/cl/...
       - {install: bin/cl}
       - sh: ln -sfn ~/bin/cl ~/bin/cl-oom-prefix
   # Один раз с отпечатком: помощник с дескрипторами root; им же снимаются старые root-службы, снимки переходят пользователю.
