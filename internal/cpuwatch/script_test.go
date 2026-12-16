@@ -1,9 +1,12 @@
 package cpuwatch
 
 import (
+	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -14,12 +17,93 @@ func runScript(t *testing.T, root, arg string) []byte {
 	t.Helper()
 	cmd := exec.Command("sh", "-s", arg)
 	cmd.Dir = root
+	runtimeDir := filepath.Join(root, "runtime")
+	if err := os.MkdirAll(filepath.Join(runtimeDir, "graft", "heavy"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Env = append(os.Environ(), "XDG_RUNTIME_DIR="+runtimeDir)
 	cmd.Stdin = strings.NewReader(strings.ReplaceAll(RemoteScript, "/proc/", "./p/"))
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("sh: %v", err)
 	}
 	return out
+}
+
+func TestRemoteGraftHeavySnapshotOwners(t *testing.T) {
+	root := t.TempDir()
+	runtimeDir := filepath.Join(root, "runtime", "graft", "heavy")
+	p := filepath.Join(root, "p")
+	write(t, filepath.Join(p, "stat"), "cpu  1 2 3\ncpu0 1 2 3\nprocs_running 5\n")
+	write(t, filepath.Join(p, "loadavg"), "2.50 2.25 0.75 5/700 4242\n")
+	write(t, filepath.Join(p, "uptime"), "7200.00 100.00\n")
+	const scopes = "429523 510394 849355 662829 612038"
+	wantCwd := map[int]string{}
+	for i, pid := range strings.Fields(scopes) {
+		scope := "graft-heavy-" + pid + ".scope"
+		cwd := fmt.Sprintf("/home/aisee/sc2/gotest/s%d/sc2go/bot/lines", i+2)
+		pidNum, _ := strconv.Atoi(pid)
+		wantCwd[pidNum] = cwd
+		write(t, filepath.Join(runtimeDir, scope), "sc2go:test:lines\n")
+		write(t, filepath.Join(p, pid, "task", pid, "stat"), pid+" (lines.test) R 1 2 3")
+		write(t, filepath.Join(p, pid, "comm"), "lines.test\n")
+		write(t, filepath.Join(p, pid, "cgroup"), "0::/user.slice/app-graft.slice/"+scope+"\n")
+		write(t, filepath.Join(p, pid, "stat"), pid+" (lines.test) R 1 2 3 4 5 6 7 8 9 10 1200 300 15 16 17 18 19 20 1000\n")
+		write(t, filepath.Join(p, pid, "cmdline"), "lines.test\x00")
+		if err := os.MkdirAll(filepath.Join(p, pid), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(cwd, filepath.Join(p, pid, "cwd")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A real project directory lets graftowner.Resolve exercise the same repo lookup as production.
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, "git", "sc2go"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := ParseRemote(runScript(t, root, "tasks"), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver := &Resolver{Home: home, MasterForRepo: func(string) (string, error) { return "sc2go-master", nil }}
+	loads := Owners(parsed, resolver.RemoteOwner)
+	if len(parsed) != 5 || len(loads) != 1 || loads[0].Owner.Master != "sc2go-master" || loads[0].Owner.Label != "sc2go:test:lines" || loads[0].N != 5 {
+		t.Fatalf("snapshot owners: tasks=%+v loads=%+v", parsed, loads)
+	}
+	for _, task := range parsed {
+		if task.GraftKind != "sc2go:test:lines" || task.Cwd != wantCwd[task.Pid] {
+			t.Errorf("task %d metadata: kind=%q cwd=%q", task.Pid, task.GraftKind, task.Cwd)
+		}
+	}
+}
+
+func TestRemoteGraftHeavySnapshotWithoutKindUsesCwd(t *testing.T) {
+	root := t.TempDir()
+	p := filepath.Join(root, "p")
+	write(t, filepath.Join(p, "stat"), "cpu  1 2 3\nprocs_running 1\n")
+	write(t, filepath.Join(p, "loadavg"), "1.00 1.00 1.00 1/1 1\n")
+	write(t, filepath.Join(p, "uptime"), "7200.00 100.00\n")
+	pid, scope, cwd := "429523", "graft-heavy-429523.scope", "/home/aisee/git/sc2go/bot/lines"
+	write(t, filepath.Join(p, pid, "task", pid, "stat"), pid+" (lines.test) R 1 2 3")
+	write(t, filepath.Join(p, pid, "comm"), "lines.test\n")
+	write(t, filepath.Join(p, pid, "cgroup"), "0::/user.slice/app-graft.slice/"+scope+"\n")
+	write(t, filepath.Join(p, pid, "stat"), pid+" (lines.test) R 1 2 3 4 5 6 7 8 9 10 1200 300 15 16 17 18 19 20 1000\n")
+	write(t, filepath.Join(p, pid, "cmdline"), "lines.test\x00")
+	if err := os.MkdirAll(filepath.Join(p, pid), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(cwd, filepath.Join(p, pid, "cwd")); err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := ParseRemote(runScript(t, root, "tasks"), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	loads := Owners(parsed, (&Resolver{}).RemoteOwner)
+	if len(loads) != 1 || loads[0].Owner.Master != "sc2go-master" {
+		t.Fatalf("missing kind fallback: tasks=%+v loads=%+v", parsed, loads)
+	}
 }
 
 // Скрипт замера PC: без tasks потоки не обходит; cgroup — только строка v2, имя процесса с табуляцией не рвёт строку.

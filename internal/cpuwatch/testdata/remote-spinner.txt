@@ -41,8 +41,8 @@ softirq 1436681909 73101 42334901 63323120 133192105 2977610 0 346915 480587013 
 ##loadavg
 2.50 3.82 4.41 16/1749 3329900
 ##tasks
-1	3329590	go	/user.slice/user-1000.slice/user@1000.service/app.slice/farm-test.0123456789abcdef.scope	0		72000	600	720	100	200	go --mode=work
-1	3329637	young-worker	/user.slice/user-1000.slice/user@1000.service/app.slice/farm-test.0123456789abcdef.scope	0		72000	120	120	100	200	young-worker
-1	3329638	io-worker	/user.slice/user-1000.slice/user@1000.service/app.slice/farm-test.0123456789abcdef.scope	0		72000	600	720	1048576	0	io-worker --copy
-1	3329639	unreadable-io	/user.slice/user-1000.slice/user@1000.service/app.slice/farm-test.0123456789abcdef.scope	0		72000	600	720			unreadable-io
+1	3329590	go	/user.slice/user-1000.slice/user@1000.service/app.slice/farm-test.0123456789abcdef.scope	0		72000	600	720	100	200	go --mode=work	-	-
+1	3329637	young-worker	/user.slice/user-1000.slice/user@1000.service/app.slice/farm-test.0123456789abcdef.scope	0		72000	120	120	100	200	young-worker	-	-
+1	3329638	io-worker	/user.slice/user-1000.slice/user@1000.service/app.slice/farm-test.0123456789abcdef.scope	0		72000	600	720	1048576	0	io-worker --copy	-	-
+1	3329639	unreadable-io	/user.slice/user-1000.slice/user@1000.service/app.slice/farm-test.0123456789abcdef.scope	0		72000	600	720			unreadable-io	-	-
 ##end

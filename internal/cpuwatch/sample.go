@@ -32,13 +32,15 @@ import (
 
 // Task — готовые к работе потоки одного процесса в замере.
 type Task struct {
-	Pid    int
-	N      int    // потоков в состоянии R
-	Comm   string // имя процесса
-	Cgroup string // путь cgroup v2
-	Claude int    // CLAUDE_PID из окружения: сессия Claude Code, под которой он запущен
-	SSH    string // SSH_CONNECTION из окружения: «адрес порт адрес порт» клиента и сервера
-	Remote *RemoteStats
+	Pid       int
+	N         int    // потоков в состоянии R
+	Comm      string // имя процесса
+	Cgroup    string // путь cgroup v2
+	Cwd       string // рабочий каталог процесса; в удалённом снимке PC
+	GraftKind string // вид задачи из $XDG_RUNTIME_DIR/graft/heavy/<scope> на PC
+	Claude    int    // CLAUDE_PID из окружения: сессия Claude Code, под которой он запущен
+	SSH       string // SSH_CONNECTION из окружения: «адрес порт адрес порт» клиента и сервера
+	Remote    *RemoteStats
 }
 
 // RemoteStats — лёгкие метрики процесса PC, добавляемые только к уже попавшим в снимок задачам.
@@ -437,7 +439,10 @@ echo '##tasks'
 	cpu=$(awk -v u="$ut" -v s="$sy" -v h="$hz" 'BEGIN {printf "%.3f", (u+s)/h}')
 	r=; w=; io=$(cat /proc/$p/io 2>/dev/null) && { r=$(printf '%s\n' "$io" | sed -n 's/^rchar:[[:space:]]*//p'); w=$(printf '%s\n' "$io" | sed -n 's/^wchar:[[:space:]]*//p'); }
 	cmd=$(head -c 300 /proc/$p/cmdline 2>/dev/null | tr '\000\t\n' '   ')
-	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$p" "$c" "$g" "$cl" "$ss" "$start" "$cpu" "$age" "$r" "$w" "$cmd"
+	cwd=$(readlink /proc/$p/cwd 2>/dev/null | tr '\t' ' ')
+	kind=; scope=${g##*/}
+	if [ -n "$XDG_RUNTIME_DIR" ] && [ -n "$scope" ]; then kind=$(cat "$XDG_RUNTIME_DIR/graft/heavy/$scope" 2>/dev/null | tr '\t\n' '  '); fi
+	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$p" "$c" "$g" "$cl" "$ss" "$start" "$cpu" "$age" "$r" "$w" "$cmd" "$cwd" "$kind"
 done
 echo '##end'
 `
@@ -491,7 +496,7 @@ func ParseRemote(raw []byte, root string) ([]Task, error) {
 
 func parseRemoteTask(line string) (Task, error) {
 	f := strings.Split(line, "\t")
-	if len(f) != 12 {
+	if len(f) != 14 {
 		return Task{}, fmt.Errorf("замер: строка %q", line)
 	}
 	var t Task
@@ -503,6 +508,7 @@ func parseRemoteTask(line string) (Task, error) {
 		return Task{}, fmt.Errorf("замер: %q: %w", line, err)
 	}
 	t.Comm, t.Cgroup, t.SSH = f[2], f[3], f[5]
+	t.Cwd, t.GraftKind = f[12], strings.TrimSpace(f[13])
 	if t.Claude, err = claudePid(f[4]); err != nil {
 		return Task{}, fmt.Errorf("замер: %q: %w", line, err)
 	}
