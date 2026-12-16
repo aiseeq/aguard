@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/testutil"
 )
 
@@ -325,6 +326,25 @@ func TestJobsByPathAndStrayOwner(t *testing.T) {
 	}
 	if v, err := (&Jobs{Dir: filepath.Join(dir, "нет")}).ByPath("/x"); v != nil || err != nil {
 		t.Fatalf("нет папки: %v %v", v, err)
+	}
+}
+
+func TestStrayProjectOwnerIsNotGraftHeavy(t *testing.T) {
+	home := t.TempDir()
+	project := filepath.Join(home, "git", "sc2demu")
+	if err := os.MkdirAll(project, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := &Resolver{
+		Home: home,
+		Jobs: &Jobs{Dir: t.TempDir()},
+		MasterForRepo: func(dir string) (string, error) {
+			return names.For(dir, home, nil), nil
+		},
+	}
+	got := r.StrayOwner(true, &Detail{Pid: 44, Cwd: "/home/aisee/git/sc2demu/tool", Cgroup: sessionCg}, "bash")
+	if got.Master != "sc2demu-master" || got.GraftHeavy || got.Kind != KindOther {
+		t.Fatalf("ordinary stray project owner = %+v", got)
 	}
 }
 

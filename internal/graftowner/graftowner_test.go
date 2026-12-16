@@ -3,6 +3,7 @@ package graftowner
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -23,5 +24,34 @@ func TestResolveRepoAndTask(t *testing.T) {
 	master, task, err = Resolve("shop:", home, func(string) (string, error) { return "shop-master", nil })
 	if err != nil || master != "shop-master" || task != "" {
 		t.Fatalf("empty task repo owner = %q %q %v", master, task, err)
+	}
+}
+
+func TestResolveAndResolveRepoShareExistingCandidates(t *testing.T) {
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, "work", "reports"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, resolve := range []func(string, string, func(string) (string, error)) (string, string, error){
+		func(kind, home string, nameFor func(string) (string, error)) (string, string, error) {
+			return Resolve("reports:test", home, nameFor)
+		},
+		func(kind, home string, nameFor func(string) (string, error)) (string, string, error) {
+			return ResolveRepo(kind, "test", home, nameFor)
+		},
+	} {
+		var dirs []string
+		master, task, err := resolve("reports", home, func(dir string) (string, error) {
+			dirs = append(dirs, dir)
+			return "office-master", nil
+		})
+		if err != nil || master != "office-master" || task != "test" || !slices.Equal(dirs, []string{filepath.Join(home, "work", "reports")}) {
+			t.Fatalf("resolve existing work checkout = %q %q %v, dirs=%v", master, task, err, dirs)
+		}
+	}
+	called := false
+	master, task, err := ResolveRepo("missing", "test", home, func(string) (string, error) { called = true; return "wrong", nil })
+	if err != nil || master != "" || task != "test" || called {
+		t.Fatalf("missing checkout = %q %q %v, nameFor called=%v", master, task, err, called)
 	}
 }

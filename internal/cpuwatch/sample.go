@@ -440,18 +440,25 @@ echo '##tasks'
 	cpu=$(awk -v u="$ut" -v s="$sy" -v h="$hz" 'BEGIN {printf "%.3f", (u+s)/h}')
 	r=; w=; io=$(cat /proc/$p/io 2>/dev/null) && { r=$(printf '%s\n' "$io" | sed -n 's/^rchar:[[:space:]]*//p'); w=$(printf '%s\n' "$io" | sed -n 's/^wchar:[[:space:]]*//p'); }
 	cmd=$(head -c 300 /proc/$p/cmdline 2>/dev/null | tr '\000\t\n' '   ')
-	cwd=; kind=; repo=; scope=
-	oldifs=$IFS; IFS=/; set -- $g; IFS=$oldifs
-	for part do case "$part" in graft-heavy-*.scope) id=${part#graft-heavy-}; id=${id%.scope}; case "$id" in ''|*[!0-9]*) ;; *) scope=$part; break ;; esac ;; esac; done
+	cwd=; cwdout=; kind=; repo=; repoout=; scope=
+	rest=${g#/}
+	while [ -n "$rest" ]; do
+		part=${rest%%/*}
+		case "$part" in graft-heavy-*.scope) id=${part#graft-heavy-}; id=${id%.scope}; case "$id" in ''|*[!0-9]*) ;; *[1-9]*) scope=$part; break ;; esac ;; esac
+		[ "$rest" = "$part" ] && break
+		rest=${rest#*/}
+	done
 	if [ -n "$scope" ]; then
-		cwd=$(readlink -n /proc/$p/cwd 2>/dev/null | tr '\t\n' '  ')
+		cwd=$(readlink -n /proc/$p/cwd 2>/dev/null)
 		if [ -n "$XDG_RUNTIME_DIR" ] && [ -n "$scope" ]; then kind=$(cat "$XDG_RUNTIME_DIR/graft/heavy/$scope" 2>/dev/null | tr '\t\n' '  '); fi
 		if [ -n "$cwd" ]; then
 			case "$cwd" in "$HOME"/.cache/worktrees/*) rest=${cwd#"$HOME"/.cache/worktrees/}; repo=${rest%%/*} ;; *) d=$cwd; while [ "$d" != / ] && [ ! -e "$d/.git" ]; do d=${d%/*}; [ -n "$d" ] || d=/; done; [ -e "$d/.git" ] && repo=${d##*/} ;;
 			esac
 		fi
+		cwdout=$(printf '%s' "$cwd" | tr '\t\n' '  ')
+		repoout=$(printf '%s' "$repo" | tr '\t\n' '  ')
 	fi
-	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$p" "$c" "$g" "$cl" "$ss" "$start" "$cpu" "$age" "$r" "$w" "$cmd" "$cwd" "$kind" "$repo"
+	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$p" "$c" "$g" "$cl" "$ss" "$start" "$cpu" "$age" "$r" "$w" "$cmd" "$cwdout" "$kind" "$repoout"
 done
 echo '##end'
 `
@@ -463,8 +470,14 @@ func ParseRemote(raw []byte, root string) ([]Task, error) {
 	if !ok {
 		return nil, errors.New("замер: нет раздела ##tasks")
 	}
-	end := bytes.Index(rest, []byte("##end\n"))
-	if end < 0 || end > 0 && rest[end-1] != '\n' {
+	marker := []byte("\n##end\n")
+	end := -1
+	if bytes.Equal(rest, []byte("##end\n")) {
+		end = 0
+	} else if bytes.HasSuffix(rest, marker) {
+		end = len(rest) - len(marker) + 1
+	}
+	if end < 0 {
 		return nil, errors.New("замер оборван: нет ##end")
 	}
 	tasks := rest[:end]

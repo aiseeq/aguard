@@ -51,53 +51,35 @@ func Resolve(kind, home string, nameFor func(string) (string, error)) (string, s
 	if !ok || repo == "" || repo == "/" {
 		return "", "", nil
 	}
-	if nameFor == nil {
-		return "", task, nil
-	}
-	for _, dir := range []string{filepath.Join(home, "git", repo), filepath.Join(home, "work", repo)} {
-		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
-			continue
-		} else if err != nil {
-			return "", task, fmt.Errorf("папка репозитория %s: %w", dir, err)
-		}
-		owner, err := resolveDir(dir, nameFor)
-		if err != nil {
-			return "", task, err
-		}
-		if owner != "" {
-			return owner, task, nil
-		}
-	}
-	return "", task, nil
+	owner, err := resolveRepo(repo, home, nameFor)
+	return owner, task, err
 }
 
 // ResolveRepo maps a repository discovered on a remote host to the matching local
 // checkout, then applies the same names table used for graft task kinds.
 func ResolveRepo(repo, task, home string, nameFor func(string) (string, error)) (string, string, error) {
-	if repo == "" || repo == "/" {
-		return "", task, nil
-	}
-	if nameFor == nil {
-		return "", task, nil
+	owner, err := resolveRepo(repo, home, nameFor)
+	return owner, task, err
+}
+func resolveRepo(repo, home string, nameFor func(string) (string, error)) (string, error) {
+	if repo == "" || repo == "/" || nameFor == nil {
+		return "", nil
 	}
 	for _, dir := range []string{filepath.Join(home, "git", repo), filepath.Join(home, "work", repo)} {
-		owner, err := resolveDir(dir, nameFor)
+		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return "", fmt.Errorf("папка репозитория %s: %w", dir, err)
+		}
+		owner, err := nameFor(dir)
 		if err != nil {
-			return "", task, err
+			return "", err
 		}
 		if owner != "" {
-			return owner, task, nil
+			return owner, nil
 		}
 	}
-	return "", task, nil
-}
-
-func resolveDir(dir string, nameFor func(string) (string, error)) (string, error) {
-	owner, err := nameFor(dir)
-	if err != nil {
-		return "", err
-	}
-	return owner, nil
+	return "", nil
 }
 
 // ScopePID returns the PID encoded in a graft heavy scope name.

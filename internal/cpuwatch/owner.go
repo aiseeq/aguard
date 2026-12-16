@@ -716,7 +716,8 @@ func (r *Resolver) Owner(t *Task) Owner {
 }
 
 func isGraftHeavyScope(scope string) bool {
-	return strings.HasPrefix(scope, "graft-heavy-") && strings.HasSuffix(scope, ".scope")
+	_, ok := graftowner.ScopePID(scope)
+	return ok
 }
 
 func (r *Resolver) graftHeavyOwner(t *Task, scope string) Owner {
@@ -818,7 +819,7 @@ func (r *Resolver) remoteGraftHeavyOwner(t *Task) Owner {
 		repo = projectRepo(t.Cwd)
 	}
 	if repo != "" {
-		if o, ok, err := r.graftRepoOwner(repo, t.Comm); ok || err != nil {
+		if o, ok, err := r.remoteGraftRepoOwner(repo, t.Comm); ok || err != nil {
 			r.fail(err)
 			if ok {
 				return o
@@ -861,6 +862,14 @@ func (r *Resolver) graftRepoOwner(repo, label string) (Owner, bool, error) {
 		}
 		return Owner{Master: strings.ToLower(repo) + "-master", Kind: KindOther, Label: label, GraftHeavy: true}, true, nil
 	}
+	return r.resolveGraftRepoOwner(repo, label)
+}
+
+func (r *Resolver) remoteGraftRepoOwner(repo, label string) (Owner, bool, error) {
+	return r.resolveGraftRepoOwner(repo, label)
+}
+
+func (r *Resolver) resolveGraftRepoOwner(repo, label string) (Owner, bool, error) {
 	master, _, err := graftowner.ResolveRepo(repo, label, r.Home, r.MasterForRepo)
 	if err != nil || master == "" {
 		return Owner{}, false, err
@@ -905,8 +914,15 @@ func (r *Resolver) StrayOwner(remote bool, d *Detail, comm string) Owner {
 		if project, found, err := r.graftRepoOwner(repo, comm); found || err != nil {
 			r.fail(err)
 			if found {
+				project.GraftHeavy = graftHeavyComponent(d.Cgroup) != ""
 				return project
 			}
+		}
+		// Stray processes outside graft-heavy keep the historical cwd fallback:
+		// ResolveRepo now requires a checkout to exist, while this path also
+		// attributes sessions whose project checkout is absent on the laptop.
+		if graftHeavyComponent(d.Cgroup) == "" {
+			return Owner{Master: strings.ToLower(repo) + "-master", Kind: KindOther, Label: comm}
 		}
 	}
 	return o

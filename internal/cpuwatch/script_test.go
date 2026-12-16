@@ -1,6 +1,7 @@
 package cpuwatch
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,6 +11,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aiseeq/aguard/internal/graftowner"
+	"github.com/aiseeq/aguard/internal/names"
 )
 
 // runScript — RemoteScript через sh по поддельному /proc в root/p; arg — аргумент скрипта (load или tasks).
@@ -210,6 +214,241 @@ func TestRemoteGraftHeavyLFcwdDoesNotBreakNeighbor(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("valid neighbor owner lost after LF cwd: %+v", owners)
+	}
+}
+
+func TestRemoteGraftHeavyScriptToRecipients(t *testing.T) {
+	for _, withKind := range []bool{true, false} {
+		for _, runnable := range []int{8, 7} {
+			name := fmt.Sprintf("kind=%v/runnable=%d", withKind, runnable)
+			t.Run(name, func(t *testing.T) {
+				root := t.TempDir()
+				p := filepath.Join(root, "p")
+				var stat strings.Builder
+				stat.WriteString("cpu 1 2 3\n")
+				for i := 0; i < 32; i++ {
+					fmt.Fprintf(&stat, "cpu%d 1 2 3\n", i)
+				}
+				fmt.Fprintf(&stat, "procs_running %d\n", runnable)
+				write(t, filepath.Join(p, "stat"), stat.String())
+				write(t, filepath.Join(p, "loadavg"), fmt.Sprintf("36.50 1 1 %d/32 1\n", runnable))
+				write(t, filepath.Join(p, "uptime"), "7200.00 100.00\n")
+				runtimeDir := filepath.Join(root, "runtime", "graft", "heavy")
+				counts := []int{2, 2, 2, 1, 1}
+				if runnable == 7 {
+					counts = []int{2, 2, 1, 1, 1}
+				}
+				for i, pid := range []int{429523, 510394, 849355, 662829, 612038} {
+					scope := fmt.Sprintf("graft-heavy-%d.scope", pid)
+					cwd := filepath.Join(root, fmt.Sprintf("slot-%d", i+2), "sc2go", "bot", "lines")
+					if err := os.MkdirAll(cwd, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					git := filepath.Join(root, fmt.Sprintf("slot-%d", i+2), "sc2go", ".git")
+					if i%2 == 0 {
+						if err := os.Mkdir(git, 0o700); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						write(t, git, "gitdir: ../.git/worktrees/slot\n")
+					}
+					if withKind {
+						write(t, filepath.Join(runtimeDir, scope), "aisee:exec:env\n")
+					}
+					cgroup := "/user.slice/app-graft.slice/" + scope
+					for tid := 0; tid < counts[i]; tid++ {
+						write(t, filepath.Join(p, fmt.Sprint(pid), "task", fmt.Sprint(pid+tid), "stat"), fmt.Sprintf("%d (lines.test) R 1 2 3\n", pid+tid))
+					}
+					write(t, filepath.Join(p, fmt.Sprint(pid), "comm"), "lines.test\n")
+					write(t, filepath.Join(p, fmt.Sprint(pid), "cgroup"), "0::"+cgroup+"\n")
+					write(t, filepath.Join(p, fmt.Sprint(pid), "stat"), fmt.Sprintf("%d (lines.test) R 1 2 3 4 5 6 7 8 9 10 1200 300 15 16 17 18 19 20 1000\n", pid))
+					write(t, filepath.Join(p, fmt.Sprint(pid), "cmdline"), "lines.test\x00")
+					if err := os.Symlink(cwd, filepath.Join(p, fmt.Sprint(pid), "cwd")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for pid := 1; pid <= 24; pid++ {
+					base := filepath.Join(p, fmt.Sprint(700000+pid))
+					write(t, filepath.Join(base, "task", fmt.Sprint(700000+pid), "stat"), fmt.Sprintf("%d (idle) R 1 2 3\n", 700000+pid))
+					write(t, filepath.Join(base, "comm"), "idle\n")
+					write(t, filepath.Join(base, "cgroup"), "0::/system.slice/unowned.service\n")
+					write(t, filepath.Join(base, "stat"), fmt.Sprintf("%d (idle) R 1 2 3 4 5 6 7 8 9 10 1200 300 15 16 17 18 19 20 1000\n", 700000+pid))
+					write(t, filepath.Join(base, "cmdline"), "idle\x00")
+				}
+				sampleRoot := t.TempDir()
+				tasks, err := ParseRemote(runScript(t, root, "tasks"), sampleRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(tasks) != 29 {
+					t.Fatalf("parsed %d task rows, want 29", len(tasks))
+				}
+				for _, task := range tasks {
+					if task.Comm == "lines.test" {
+						if task.RemoteRepo != "sc2go" {
+							t.Errorf("15th field repo for pid %d = %q", task.Pid, task.RemoteRepo)
+						}
+						wantKind := ""
+						if withKind {
+							wantKind = "aisee:exec:env"
+						}
+						if task.GraftKind != wantKind {
+							t.Errorf("kind field for pid %d = %q, want %q", task.Pid, task.GraftKind, wantKind)
+						}
+					}
+				}
+				home := t.TempDir()
+				if err := os.MkdirAll(filepath.Join(home, "work", "sc2go"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				table := map[string]string{filepath.Join(home, "work", "sc2go"): "sc2go-master"}
+				resolver := &Resolver{Home: home, MasterForRepo: func(dir string) (string, error) { return names.For(dir, home, table), nil }}
+				var sampleData Sample
+				if err := sampleData.ReadLoad(sampleRoot); err != nil {
+					t.Fatal(err)
+				}
+				sampleData.Tasks = tasks
+				verdict := (&Host{}).Judge(&sampleData, resolver.RemoteOwner)
+				recipients := verdict.Recipients(0.25)
+				if runnable == 8 {
+					if len(recipients) != 1 || recipients[0].Name != "sc2go-master" || recipients[0].N != 8 {
+						t.Fatalf("8/32 recipients = %+v, loads=%+v", recipients, verdict.Loads)
+					}
+				} else if len(recipients) != 0 {
+					t.Fatalf("7/32 recipients = %+v, loads=%+v", recipients, verdict.Loads)
+				}
+			})
+		}
+	}
+}
+
+func TestRemoteGraftHeavyRepoFromWorkAndUnknownFallsThroughToSSH(t *testing.T) {
+	home := t.TempDir()
+	workRepo := filepath.Join(home, "work", "reports")
+	if err := os.MkdirAll(workRepo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	table := map[string]string{workRepo: "office-master"}
+	r := &Resolver{Home: home, MasterForRepo: func(dir string) (string, error) { return names.For(dir, home, table), nil }}
+	known := Task{Cgroup: "/app-graft.slice/graft-heavy-12.scope", GraftKind: "reports:test"}
+	if got := r.RemoteOwner(&known); got.Master != "office-master" || !got.GraftHeavy {
+		t.Fatalf("work checkout owner = %+v", got)
+	}
+
+	// Reuse the real SSH socket fixture shape: the remote heavy task's local port
+	// still identifies the laptop session when its repo does not exist locally.
+	laptop := t.TempDir()
+	write(t, filepath.Join(laptop, "net", "tcp"), "  sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n"+
+		"   0: 0100000A:9C40 0200000A:0016 01 00000000:00000000 00:00000000 00000000 1000 0 4242 1\n")
+	write(t, filepath.Join(laptop, "500", "comm"), "ssh\n")
+	write(t, filepath.Join(laptop, "500", "cgroup"), "0::"+userSlice+"/agents.slice/agent-shop-master-123.scope\n")
+	if err := os.MkdirAll(filepath.Join(laptop, "500", "fd"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("socket:[4242]", filepath.Join(laptop, "500", "fd", "3")); err != nil {
+		t.Fatal(err)
+	}
+	r.ProcRoot = laptop
+	unknown := Task{Cgroup: "/app-graft.slice/graft-heavy-42.scope", GraftKind: "unknown:exec:env", RemoteRepo: "unknown", SSH: "10.0.0.1 40000 10.0.0.2 22"}
+	if got := r.RemoteOwner(&unknown); got.Master != "shop-master" || got.Kind != KindSession {
+		t.Fatalf("unknown repo SSH fallback = %+v", got)
+	}
+}
+
+func TestRemoteGraftHeavyScopePIDUsesDigitsAndNestedComponent(t *testing.T) {
+	if component := graftHeavyComponent("/app-graft.slice/sub/graft-heavy-42.scope/child"); component != "graft-heavy-42.scope" {
+		t.Fatalf("nested scope component = %q", component)
+	}
+	for _, scope := range []struct {
+		path string
+		pid  int
+		ok   bool
+	}{
+		{"/app-graft.slice/sub/graft-heavy-42.scope", 42, true},
+		{"graft-heavy-0.scope", 0, false},
+		{"graft-heavy-42x.scope", 0, false},
+		{"graft-heavy-[42].scope", 0, false},
+	} {
+		pid, ok := graftowner.ScopePID(scope.path)
+		if pid != scope.pid || ok != scope.ok {
+			t.Errorf("ScopePID(%q) = %d, %v", scope.path, pid, ok)
+		}
+	}
+}
+
+func TestParseRemoteEndMarkerIsStandaloneAtEnd(t *testing.T) {
+	row := "1\t7\tname##end\t/app-graft.slice/graft-heavy-7.scope\t\t\t1\t0\t1\t\t\tcmd\t\t\tname##end\n"
+	full := []byte("##stat\ncpu 1\n##loadavg\n1 1 1 1/1 1\n##tasks\n" + row + "##end\n")
+	tasks, err := ParseRemote(full, t.TempDir())
+	if err != nil || len(tasks) != 1 || tasks[0].RemoteRepo != "name##end" {
+		t.Fatalf("embedded marker row = %+v, %v", tasks, err)
+	}
+	if _, err := ParseRemote(bytes.TrimSuffix(full, []byte("##end\n")), t.TempDir()); err == nil {
+		t.Fatal("truncated snapshot without standalone final marker was accepted")
+	}
+}
+
+func TestRemoteScriptFindsGitRootBeforeSanitizingTab(t *testing.T) {
+	root := t.TempDir()
+	p := filepath.Join(root, "p")
+	cwd := filepath.Join(root, "tab\tparent", "sc2go", "bot")
+	if err := os.MkdirAll(filepath.Join(cwd, "..", ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pid, scope := 41, "graft-heavy-41.scope"
+	write(t, filepath.Join(p, "stat"), "cpu 1\ncpu0 1\nprocs_running 1\n")
+	write(t, filepath.Join(p, "loadavg"), "1 1 1 1/1 1\n")
+	write(t, filepath.Join(p, "uptime"), "100 0\n")
+	write(t, filepath.Join(p, fmt.Sprint(pid), "task", fmt.Sprint(pid), "stat"), "41 (task) R 1 2 3\n")
+	write(t, filepath.Join(p, fmt.Sprint(pid), "comm"), "task\n")
+	write(t, filepath.Join(p, fmt.Sprint(pid), "cgroup"), "0::/app-graft.slice/"+scope+"\n")
+	write(t, filepath.Join(p, fmt.Sprint(pid), "stat"), "41 (task) R 1 2 3 4 5 6 7 8 9 10 1 1 1 1 1 1 1 1 100\n")
+	write(t, filepath.Join(p, fmt.Sprint(pid), "cmdline"), "task\x00")
+	if err := os.Symlink(cwd, filepath.Join(p, fmt.Sprint(pid), "cwd")); err != nil {
+		t.Fatal(err)
+	}
+	tasks, err := ParseRemote(runScript(t, root, "tasks"), t.TempDir())
+	if err != nil || len(tasks) != 1 || tasks[0].RemoteRepo != "sc2go" || !strings.Contains(tasks[0].Cwd, "tab parent") {
+		t.Fatalf("TAB cwd metadata = %+v, %v", tasks, err)
+	}
+}
+
+func TestRemoteScriptCgroupScopeMatchDoesNotExpandGlobs(t *testing.T) {
+	root := t.TempDir()
+	p := filepath.Join(root, "p")
+	// If the shell splits the cgroup and expands pathname patterns, this invalid
+	// scope would turn into the valid-looking directory below.
+	if err := os.Mkdir(filepath.Join(root, "graft-heavy-4.scope"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cwd := filepath.Join(root, "project", "sub")
+	if err := os.MkdirAll(filepath.Join(root, "project", ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pid := 42
+	write(t, filepath.Join(p, "stat"), "cpu 1\ncpu0 1\nprocs_running 1\n")
+	write(t, filepath.Join(p, "loadavg"), "1 1 1 1/1 1\n")
+	write(t, filepath.Join(p, "uptime"), "100 0\n")
+	write(t, filepath.Join(p, fmt.Sprint(pid), "task", fmt.Sprint(pid), "stat"), "42 (task) R 1 2 3\n")
+	write(t, filepath.Join(p, fmt.Sprint(pid), "comm"), "task\n")
+	write(t, filepath.Join(p, fmt.Sprint(pid), "cgroup"), "0::/app-graft.slice/graft-heavy-[42].scope\n")
+	write(t, filepath.Join(p, fmt.Sprint(pid), "stat"), "42 (task) R 1 2 3 4 5 6 7 8 9 10 1 1 1 1 1 1 1 1 100\n")
+	write(t, filepath.Join(p, fmt.Sprint(pid), "cmdline"), "task\x00")
+	if err := os.Symlink(cwd, filepath.Join(p, fmt.Sprint(pid), "cwd")); err != nil {
+		t.Fatal(err)
+	}
+	tasks, err := ParseRemote(runScript(t, root, "tasks"), t.TempDir())
+	if err != nil || len(tasks) != 1 {
+		t.Fatalf("snapshot = %+v, %v", tasks, err)
+	}
+	if tasks[0].RemoteRepo != "" {
+		t.Fatalf("invalid scope caused graft-only repo search: task=%+v", tasks[0])
+	}
+	if _, ok := graftowner.ScopePID(tasks[0].Cgroup); ok {
+		t.Fatalf("invalid nested scope recognized: %q", tasks[0].Cgroup)
 	}
 }
 
