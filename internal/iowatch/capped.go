@@ -111,6 +111,10 @@ func (r *cgroupReader) readIOMax(rel string) (Cap, error) {
 	var data []byte
 	var err error
 	r.buf, data, err = f.read(r.buf)
+	if errors.Is(err, syscall.ENODEV) {
+		f.close()
+		r.buf, data, err = f.read(r.buf) // an ancestor may have been replaced; reopen once by path
+	}
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENODEV) {
 		f.close()
 		return Cap{}, nil

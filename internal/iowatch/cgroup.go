@@ -32,38 +32,46 @@ const filePagesMin = 1 << 20
 // Лист, созданный после прошлого обхода, получает счётчики целиком: они начинаются с нуля, а
 // короткий scope иначе не попал бы в итог совсем.
 type cgroupReader struct {
-	root        string
-	userSlice   string
-	devices     []string // major:minor: диск и dm поверх него, см. blockDevices
-	leaves      []string
-	graftLeaves []string // graft-heavy scopes; refreshed with leaves, not scanned on each detail pass
-	leavesAt    time.Time
-	inner       map[string]time.Time // внутренние папки (и корень) → время изменения при обходе
-	emptyLeaves []string
-	emptyStats  map[string]*cgroupEntry
-	newEmpty    map[string]bool // новые пустые листья прошлого обхода: процессы в них вот-вот перенесут
-	gone        map[string]bool // активные листья, у которых чтение потеряло старый экземпляр
-	groups      map[string]*cgroupEntry
-	buf         []byte
-	ioScr       [][ioFields]int64
-	capFiles    map[string]*cachedFile       // io.max листьев и предков по пути от root
-	capPass     map[string]Cap               // потолок папки в текущем проходе
-	readStatus  func(string) ([]byte, error) // replaceable in tests
+	root          string
+	userSlice     string
+	devices       []string // major:minor: диск и dm поверх него, см. blockDevices
+	leaves        []string
+	graftLeaves   []string // graft-heavy scopes; refreshed with leaves, not scanned on each detail pass
+	leavesAt      time.Time
+	inner         map[string]time.Time // внутренние папки (и корень) → время изменения при обходе
+	emptyLeaves   []string
+	emptyStats    map[string]*cgroupEntry
+	newEmpty      map[string]bool // новые пустые листья прошлого обхода: процессы в них вот-вот перенесут
+	refreshNeeded bool
+	leafInodes    map[string]cgroupInode
+	freshInode    map[string]bool
+	groups        map[string]*cgroupEntry
+	buf           []byte
+	ioScr         [][ioFields]int64
+	capFiles      map[string]*cachedFile           // io.max листьев и предков по пути от root
+	capPass       map[string]Cap                   // потолок папки в текущем проходе
+	readStatus    func(string) ([]byte, error)     // replaceable in tests
+	walkTree      func(string) (cgroupTree, error) // replaceable in tests
 }
+
+type cgroupInode struct{ dev, ino uint64 }
 
 type cgroupEntry struct {
 	ioStat, memStat, ioPSI, memPSI, cpuStat cachedFile
 	io                                      [][ioFields]int64 // накопительные по устройствам
 	swapIn, swapOut, majflt                 int64
 	swapCurrent                             cachedFile
+	inode                                   cgroupInode
 	ioFull, memFull, cpuUS                  int64
 	anonKnown                               bool
 	primed                                  bool // false — первое чтение только запоминает; новый лист — с нулей
 }
 
 func newCgroupReader(root string, devices []string) *cgroupReader {
-	return &cgroupReader{root: root, devices: devices, groups: map[string]*cgroupEntry{}, emptyStats: map[string]*cgroupEntry{}, userSlice: fmt.Sprintf("user.slice/user-%d.slice/", os.Getuid()), inner: map[string]time.Time{},
-		buf: make([]byte, 8192), ioScr: make([][ioFields]int64, len(devices)), capFiles: map[string]*cachedFile{}, capPass: map[string]Cap{}, gone: map[string]bool{}}
+	r := &cgroupReader{root: root, devices: devices, groups: map[string]*cgroupEntry{}, emptyStats: map[string]*cgroupEntry{}, userSlice: fmt.Sprintf("user.slice/user-%d.slice/", os.Getuid()), inner: map[string]time.Time{},
+		buf: make([]byte, 8192), ioScr: make([][ioFields]int64, len(devices)), capFiles: map[string]*cachedFile{}, capPass: map[string]Cap{}, leafInodes: map[string]cgroupInode{}, freshInode: map[string]bool{}}
+	r.walkTree = walkCgroups
+	return r
 }
 
 func (r *cgroupReader) close() {
@@ -85,7 +93,7 @@ func (g *cgroupEntry) close() {
 
 // refreshIfNeeded обновляет листья при изменении дерева или истечении интервала.
 func (r *cgroupReader) refreshIfNeeded(at time.Time) error {
-	if r.leavesAt.IsZero() || len(r.newEmpty) > 0 || len(r.gone) > 0 || at.Sub(r.leavesAt) >= cgroupLeavesEvery || r.treeChanged() {
+	if r.leavesAt.IsZero() || len(r.newEmpty) > 0 || r.refreshNeeded || at.Sub(r.leavesAt) >= cgroupLeavesEvery || r.treeChanged() {
 		return r.refresh(at)
 	}
 	return nil
@@ -111,9 +119,11 @@ func (r *cgroupReader) read(s *Step) (skipped, err error) {
 		item, err := r.readGroup(rel, g)
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENODEV) {
 			complete = false
-			g.close() // лист удалён между обходами
-			delete(r.groups, rel)
-			r.gone[rel] = true
+			if statErr := r.handleGroupReadError(rel, g); statErr != nil {
+				if failed++; first == nil {
+					first = statErr
+				}
+			}
 			continue
 		}
 		if err != nil {
@@ -133,13 +143,7 @@ func (r *cgroupReader) read(s *Step) (skipped, err error) {
 		totals.Writeback += item.FileWriteback
 		// AnonB — моментальное, лист в проход не выводит: иначе каждый спящий лист с памятью.
 		if cgroupActive(item) || item.FileDirty+item.FileWriteback >= filePagesMin {
-			// Потолок не прочитан — лист идёт без него (вне потолка): его простой остаётся простоем машины.
-			if item.Cap, err = r.capOf(rel); err != nil {
-				if failed++; first == nil {
-					first = fmt.Errorf("потолок %s (лист учтён без него): %w", rel, err)
-				}
-			}
-			s.Cgroups = append(s.Cgroups, item)
+			r.appendActiveCgroup(s, rel, item, &failed, &first)
 		}
 		err = r.addMemoryGroup(s, rel, g, item.AnonB)
 		if err != nil {
@@ -162,6 +166,37 @@ func (r *cgroupReader) read(s *Step) (skipped, err error) {
 	return nil, nil
 }
 
+func (r *cgroupReader) appendActiveCgroup(s *Step, rel string, item Cgroup, failed *int, first *error) {
+	// Потолок не прочитан — лист идёт без него (вне потолка): его простой остаётся простоем машины.
+	cap, err := r.capOf(rel)
+	if err != nil {
+		if (*failed)++; *first == nil {
+			*first = fmt.Errorf("потолок %s (лист учтён без него): %w", rel, err)
+		}
+	} else {
+		item.Cap = cap
+	}
+	s.Cgroups = append(s.Cgroups, item)
+}
+
+func (r *cgroupReader) handleGroupReadError(rel string, g *cgroupEntry) error {
+	inode, err := r.statCgroup(filepath.Join(r.root, rel))
+	if errors.Is(err, os.ErrNotExist) {
+		g.close()
+		delete(r.groups, rel)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("stat cgroup %s: %w", rel, err)
+	}
+	if inode != g.inode {
+		r.refreshNeeded = true // inode verification in refresh replaces the entry
+		return nil
+	}
+	g.close() // keep counters, reopen files on the next pass
+	return nil
+}
+
 // readEmptyPages учитывает страницы листьев, покинутых процессами.
 func (r *cgroupReader) readEmptyPages(s *Step, totals *CgroupPageTotals) (complete bool, failed int, first error) {
 	complete = true
@@ -169,7 +204,15 @@ func (r *cgroupReader) readEmptyPages(s *Step, totals *CgroupPageTotals) (comple
 	for _, rel := range r.emptyLeaves {
 		f := r.emptyStats[rel]
 		if f == nil {
-			f = &cgroupEntry{memStat: cachedFile{path: filepath.Join(r.root, rel, "memory.stat")},
+			inode, err := r.statCgroup(filepath.Join(r.root, rel))
+			if err != nil {
+				complete = false
+				if failed++; first == nil {
+					first = fmt.Errorf("stat cgroup %s: %w", rel, err)
+				}
+				continue
+			}
+			f = &cgroupEntry{inode: inode, memStat: cachedFile{path: filepath.Join(r.root, rel, "memory.stat")},
 				swapCurrent: cachedFile{path: filepath.Join(r.root, rel, "memory.swap.current")}}
 			r.emptyStats[rel] = f
 		}
@@ -354,26 +397,17 @@ func (r *cgroupReader) treeChanged() bool {
 // созданный после прошлого обхода, начинает с нулевых счётчиков.
 func (r *cgroupReader) refresh(now time.Time) error {
 	prev := r.leavesAt
-	tree, err := walkCgroups(r.root)
+	tree, err := r.walkTree(r.root)
 	if err != nil {
 		return fmt.Errorf("обойти cgroup %s: %w", r.root, err)
 	}
-	live := make(map[string]bool, len(tree.leaves))
-	graftLeaves := make([]string, 0)
-	graftSeen := make(map[string]bool)
-	for _, rel := range tree.leaves {
-		live[rel] = true
-		if path := graftScopePath("/" + strings.TrimPrefix(rel, "/")); path != "" && !graftSeen[path] {
-			graftSeen[path] = true
-			graftLeaves = append(graftLeaves, path)
-		}
-		if r.groups[rel] == nil {
-			g, err := r.newCgroupEntry(rel, prev)
-			if err != nil {
-				return err
-			}
-			r.groups[rel] = g
-		}
+	currentInodes, newEmpty, err := r.snapshotLeafInodes(tree, !prev.IsZero())
+	if err != nil {
+		return err
+	}
+	live, graftLeaves, err := r.refreshActiveGroups(tree.leaves, currentInodes)
+	if err != nil {
+		return err
 	}
 	for rel, g := range r.groups {
 		if !live[rel] {
@@ -381,13 +415,13 @@ func (r *cgroupReader) refresh(now time.Time) error {
 			delete(r.groups, rel)
 		}
 	}
-	newEmpty := map[string]bool{}
 	for _, rel := range tree.empty {
-		created, err := createdAfter(filepath.Join(r.root, rel), prev)
-		if err != nil {
-			return err
-		}
-		if created {
+		inode := currentInodes[rel]
+		if f := r.emptyStats[rel]; f != nil && f.inode != inode {
+			f.close()
+			delete(r.emptyStats, rel)
+			r.dropCapPath(rel)
+			r.freshInode[rel] = true
 			newEmpty[rel] = true
 		}
 	}
@@ -402,6 +436,12 @@ func (r *cgroupReader) refresh(now time.Time) error {
 			delete(r.emptyStats, rel)
 		}
 	}
+	for rel := range r.freshInode {
+		if _, live := currentInodes[rel]; !live {
+			delete(r.freshInode, rel)
+		}
+	}
+	r.leafInodes = currentInodes
 	r.emptyLeaves = tree.empty
 	r.leaves, r.graftLeaves, r.leavesAt, r.inner = tree.leaves, graftLeaves, now, tree.inner
 	keep := make(map[string]bool, len(tree.leaves)+len(tree.empty)+len(tree.inner))
@@ -419,47 +459,88 @@ func (r *cgroupReader) refresh(now time.Time) error {
 		keep[rel] = true
 	}
 	r.dropCapFiles(keep)
-	r.dropGoneCapFiles()
-	r.gone = map[string]bool{}
+	r.refreshNeeded = false
 	return nil
 }
 
-func (r *cgroupReader) newCgroupEntry(rel string, prev time.Time) (*cgroupEntry, error) {
-	base := filepath.Join(r.root, rel)
-	created, err := createdAfter(base, prev)
-	if err != nil {
-		return nil, err
-	}
-	file := func(name string) cachedFile { return cachedFile{path: filepath.Join(base, name)} }
-	return &cgroupEntry{ioStat: file("io.stat"), memStat: file("memory.stat"), ioPSI: file("io.pressure"),
-		memPSI: file("memory.pressure"), cpuStat: file("cpu.stat"), swapCurrent: file("memory.swap.current"), io: make([][ioFields]int64, len(r.devices)),
-		primed: r.newEmpty[rel] || r.gone[rel] || created}, nil
-}
-
-func (r *cgroupReader) dropGoneCapFiles() {
-	for rel := range r.gone {
-		if f := r.capFiles[rel]; f != nil {
-			f.close()
-			delete(r.capFiles, rel)
+func (r *cgroupReader) refreshActiveGroups(leaves []string, inodes map[string]cgroupInode) (map[string]bool, []string, error) {
+	live := make(map[string]bool, len(leaves))
+	graftLeaves := make([]string, 0)
+	graftSeen := make(map[string]bool)
+	for _, rel := range leaves {
+		live[rel] = true
+		if path := graftScopePath("/" + strings.TrimPrefix(rel, "/")); path != "" && !graftSeen[path] {
+			graftSeen[path] = true
+			graftLeaves = append(graftLeaves, path)
+		}
+		inode := inodes[rel]
+		if g := r.groups[rel]; g != nil && g.inode != inode {
+			g.close()
+			delete(r.groups, rel)
+			r.dropCapPath(rel)
+			r.freshInode[rel] = true
+		}
+		if r.groups[rel] == nil {
+			g, err := r.newCgroupEntry(rel, inode, r.freshInode[rel])
+			if err != nil {
+				return nil, nil, err
+			}
+			r.groups[rel] = g
+			delete(r.freshInode, rel)
 		}
 	}
+	return live, graftLeaves, nil
 }
 
-// createdAfter — папка cgroup создана после t (время папки — её создание; первый обход — нет).
-// Пропавшая папка — не новая: следующий обход её уберёт.
-func createdAfter(dir string, t time.Time) (bool, error) {
-	if t.IsZero() {
-		return false, nil
+func (r *cgroupReader) snapshotLeafInodes(tree cgroupTree, hadSnapshot bool) (map[string]cgroupInode, map[string]bool, error) {
+	current := make(map[string]cgroupInode, len(tree.leaves)+len(tree.empty))
+	newEmpty := map[string]bool{}
+	empty := make(map[string]bool, len(tree.empty))
+	for _, rel := range tree.empty {
+		empty[rel] = true
 	}
+	paths := append(append([]string(nil), tree.leaves...), tree.empty...)
+	for _, rel := range paths {
+		inode, err := r.statCgroup(filepath.Join(r.root, rel))
+		if err != nil {
+			return nil, nil, fmt.Errorf("stat cgroup %s: %w", rel, err)
+		}
+		current[rel] = inode
+		previous, existed := r.leafInodes[rel]
+		changed := existed && previous != inode || !existed && hadSnapshot
+		if !changed {
+			continue
+		}
+		r.freshInode[rel] = true
+		r.dropCapPath(rel)
+		if empty[rel] {
+			newEmpty[rel] = true
+		}
+	}
+	return current, newEmpty, nil
+}
+
+func (r *cgroupReader) newCgroupEntry(rel string, inode cgroupInode, primed bool) (*cgroupEntry, error) {
+	base := filepath.Join(r.root, rel)
+	file := func(name string) cachedFile { return cachedFile{path: filepath.Join(base, name)} }
+	return &cgroupEntry{inode: inode, ioStat: file("io.stat"), memStat: file("memory.stat"), ioPSI: file("io.pressure"),
+		memPSI: file("memory.pressure"), cpuStat: file("cpu.stat"), swapCurrent: file("memory.swap.current"), io: make([][ioFields]int64, len(r.devices)),
+		primed: primed}, nil
+}
+
+func (r *cgroupReader) dropCapPath(rel string) {
+	if f := r.capFiles[rel]; f != nil {
+		f.close()
+		delete(r.capFiles, rel)
+	}
+}
+
+func (r *cgroupReader) statCgroup(dir string) (cgroupInode, error) {
 	var st syscall.Stat_t
-	err := syscall.Stat(dir, &st)
-	if errors.Is(err, syscall.ENOENT) {
-		return false, nil
+	if err := syscall.Stat(dir, &st); err != nil {
+		return cgroupInode{}, fmt.Errorf("stat cgroup directory %s: %w", dir, err)
 	}
-	if err != nil {
-		return false, fmt.Errorf("время создания %s: %w", dir, err)
-	}
-	return time.Unix(st.Ctim.Unix()).After(t), nil
+	return cgroupInode{dev: uint64(st.Dev), ino: st.Ino}, nil
 }
 
 // readGroup читает пять файлов листа и считает дельты. Нет io.stat, memory.stat или cpu.stat
