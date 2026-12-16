@@ -494,6 +494,12 @@ func (b *trustScreenBuilder) newLine(char byte) {
 
 func (b *trustScreenBuilder) appendRune(raw []byte, start int) int {
 	r, size := utf8.DecodeRune(raw[start:])
+	if r == ' ' && !b.lineHasText {
+		// Отступ в начале строки — разметка, как сдвиг ESC[nG: с 2.1.349 Claude Code отступает пробелами, и отступ
+		// строки под путём иначе становится хвостом пути.
+		b.column++
+		return start + size
+	}
 	b.text = append(b.text, raw[start:start+size]...)
 	b.lineHasText = b.lineHasText || !unicode.IsSpace(r)
 	if r > 0x7f {

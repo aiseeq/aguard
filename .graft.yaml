@@ -50,6 +50,14 @@ tasks:
       - sh: 'if ssh -o BatchMode=yes -o ConnectTimeout=10 pc ''mkdir -p ~/.config/systemd/user && cat > ~/.config/systemd/user/aguard-forkguard.service'' < deploy/aguard-forkguard.service && ssh -o BatchMode=yes -o ConnectTimeout=10 pc ''cat > ~/.config/systemd/user/agents.slice'' < cmd/cl/agents.slice && ssh -o BatchMode=yes -o ConnectTimeout=10 pc ''systemctl --user daemon-reload && systemctl --user enable aguard-forkguard.service && systemctl --user restart aguard-forkguard.service''; then :; else rc=$?; echo "warning: aguard-forkguard на PC не обновлён (ssh: код $rc)" >&2; fi'
   # Один раз с отпечатком: помощник с дескрипторами root; им же снимаются старые root-службы, снимки переходят пользователю.
   # Проверка «aguard track check» идёт до снятия: не прошла — старые службы работают как работали. Дальше — обычный graft install.
+  install-cl:
+    desc: только cl в ~/bin, без перезапуска демона aguard (замеры демона идут без перерыва); живые консоли подхватят его в точке перезапуска (cmd/cl/upgrade.go)
+    heavy: true
+    deps: [build]
+    run:
+      - go test -count=1 ./cmd/cl/...
+      - {install: bin/cl}
+      - sh: ln -sfn ~/bin/cl ~/bin/cl-oom-prefix
   install-helper:
     desc: aguard-track-helper в /usr/local/sbin и его system-служба (один раз, sudo)
     deps: [build]

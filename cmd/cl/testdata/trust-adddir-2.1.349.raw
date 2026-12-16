@@ -1,0 +1,18 @@
+7[r8[?25h[?25l[?2004h[?2031h[?1004h
+[38;2;255;193;7m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ [1mAdding a new directory:
+
+ [39m/var/tmp/cltrust-probe/sr-349
+
+ [mThis session hasn't worked here before. Is this a directory you created or one you trust?
+ Claude Code'll be able to read, edit, and execute files here. Its skills, commands, and agents load and can run commands, and so can the git settings of its repository. Your answer holds for this
+ session. Starting Claude Code in this directory and trusting it there lasts, and covers its whole repository or everything below it.
+
+ ]8;id=zaxmda;https://code.claude.com/docs/en/security[38;2;168;168;168mSecurity guide: https://code.claude.com/docs/en/security]8;;
+
+   No, start without it
+   Yes, add it
+
+ enter to confirm · esc to exit
+[m[>0q[?u]7501;?[c[4A [38;2;177;185;249m❯ No, start without it
+   [mYes, add it[2G[A

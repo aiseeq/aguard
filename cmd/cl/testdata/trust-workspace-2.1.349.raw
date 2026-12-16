@@ -1,0 +1,18 @@
+7[r8[?25h[?25l[?2004h[?2031h[?1004h
+[38;2;255;193;7m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ [1mAccessing workspace:
+
+ [39m/var/tmp/cltrust-probe/home-349
+
+ [mQuick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team). If not, take a moment to review what's in this
+ folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Files here can run code and change settings without asking. ]8;id=zaxmda;https://code.claude.com/docs/en/security[38;2;168;168;168mSecurity guide: https://code.claude.com/docs/en/security]8;;
+
+ [38;2;177;185;249m❯ No, exit
+   [mYes, I trust this folder
+
+ [38;2;168;168;168menter to confirm · esc to cancel
+[m[2G[4A[>0q[?u]7501;?[c
