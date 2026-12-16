@@ -311,36 +311,102 @@ func collectTranscriptRefs(buffer []byte, mentions, scratchpads map[string]bool)
 		if !bytes.Contains(line, []byte("claude-tmp")) && !bytes.Contains(line, []byte("claude-1000")) && !bytes.Contains(line, []byte("s/")) && !bytes.Contains(line, []byte(`s\/`)) && !bytes.Contains(line, []byte(`s\u002f`)) && !bytes.Contains(line, []byte(`s\u002F`)) && !bytes.Contains(line, []byte(`"scratchpadDirectory"`)) {
 			continue
 		}
-		var record struct {
-			Type    string          `json:"type"`
-			Message json.RawMessage `json:"message"`
-			Attach  json.RawMessage `json:"attachment"`
-		}
-		if json.Unmarshal(line, &record) != nil {
+		filtered, recordType, err := withoutToolResultContent(line)
+		//nolint:silent-error-handling Uncertain JSON falls back to scanning the original bytes.
+		if err != nil {
 			collectTranscriptRawRefs(line, mentions)
 			continue
 		}
-		switch record.Type {
-		case "attachment":
-			var attachment struct {
-				ScratchpadDirectory string `json:"scratchpadDirectory"`
-			}
-			if len(record.Attach) == 0 || json.Unmarshal(record.Attach, &attachment) != nil {
-				collectTranscriptRawRefs(line, mentions)
-				continue
-			}
-			collectScratchpadDirectory(attachment.ScratchpadDirectory, scratchpads)
-		case "user", "assistant":
-			if !collectTranscriptMessageRefs(record.Message, mentions) {
-				collectTranscriptRawRefs(line, mentions)
-			}
-		case "tool_result":
-			// A fully parsed tool result is output, so it does not create references.
-		default:
-			// Unknown record types may carry user supplied text. Keep the target on uncertainty.
+		if filtered == nil {
 			collectTranscriptRawRefs(line, mentions)
+			continue
+		}
+		collectTranscriptRawRefs(filtered, mentions)
+		if recordType == "attachment" {
+			var record struct {
+				Attachment struct {
+					ScratchpadDirectory string `json:"scratchpadDirectory"`
+				} `json:"attachment"`
+			}
+			if json.Unmarshal(line, &record) == nil {
+				collectScratchpadDirectory(record.Attachment.ScratchpadDirectory, scratchpads)
+			}
+		} else if recordType == "user" || recordType == "assistant" {
+			var record struct {
+				Message json.RawMessage `json:"message"`
+			}
+			if json.Unmarshal(filtered, &record) == nil {
+				collectTranscriptMessageRefs(record.Message, mentions)
+			}
 		}
 	}
+}
+
+// withoutToolResultContent returns the record with just result payloads removed. Unknown fields retain their raw
+// JSON bytes and therefore still conservatively protect referenced paths. Filtering is allowed only when the
+// record and its content blocks have a fully recognized JSON shape; nil output means raw-scan the original line.
+func withoutToolResultContent(line []byte) ([]byte, string, error) {
+	var record map[string]json.RawMessage
+	if err := json.Unmarshal(line, &record); err != nil {
+		return nil, "", fmt.Errorf("parse transcript record: %w", err)
+	}
+	if len(record) == 0 {
+		return nil, "", nil
+	}
+	var typ string
+	if err := json.Unmarshal(record["type"], &typ); err != nil {
+		return nil, "", fmt.Errorf("parse transcript record type: %w", err)
+	}
+	if typ != "user" && typ != "assistant" && typ != "attachment" {
+		return nil, "", nil
+	}
+	if typ == "attachment" {
+		return line, typ, nil
+	}
+	var message map[string]json.RawMessage
+	if err := json.Unmarshal(record["message"], &message); err != nil {
+		return nil, "", fmt.Errorf("parse transcript message: %w", err)
+	}
+	var content []json.RawMessage
+	if json.Unmarshal(message["content"], &content) != nil {
+		return line, typ, nil // scalar message text has no tool-result block to filter.
+	}
+	filtered := make([]json.RawMessage, 0, len(content))
+	for _, rawBlock := range content {
+		var block map[string]json.RawMessage
+		if err := json.Unmarshal(rawBlock, &block); err != nil {
+			return nil, "", fmt.Errorf("parse transcript content block: %w", err)
+		}
+		var blockType string
+		if err := json.Unmarshal(block["type"], &blockType); err != nil {
+			return nil, "", fmt.Errorf("parse transcript content block type: %w", err)
+		}
+		if blockType == "tool_result" {
+			delete(block, "content")
+			encoded, err := json.Marshal(block)
+			if err != nil {
+				return nil, "", fmt.Errorf("encode tool_result block: %w", err)
+			}
+			filtered = append(filtered, encoded)
+		} else {
+			filtered = append(filtered, rawBlock)
+		}
+	}
+	encodedContent, err := json.Marshal(filtered)
+	if err != nil {
+		return nil, "", fmt.Errorf("encode filtered transcript content: %w", err)
+	}
+	message["content"] = encodedContent
+	encodedMessage, err := json.Marshal(message)
+	if err != nil {
+		return nil, "", fmt.Errorf("encode filtered transcript message: %w", err)
+	}
+	record["message"] = encodedMessage
+	encodedRecord, err := json.Marshal(record)
+	if err != nil {
+		return nil, "", fmt.Errorf("encode filtered transcript record: %w", err)
+	}
+	return encodedRecord, typ, nil
 }
 
 func collectTranscriptMessageRefs(raw json.RawMessage, mentions map[string]bool) bool {

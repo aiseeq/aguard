@@ -914,6 +914,9 @@ func (p *scanPass) finalLiveTranscriptCheck(id string, item *Candidate) error {
 // liveTranscriptReason consults one direct snapshot shared by all candidates in the pass.
 func (p *scanPass) liveTranscriptReason(id string) (string, error) {
 	if err := p.ensureLiveTranscriptSnapshot(); err != nil {
+		if strings.HasPrefix(strings.ToLower(id), scratchpadRefPrefix) && errors.Is(err, ErrYield) {
+			return "", err
+		}
 		return "сомнение: прямая проверка транскриптов живых сессий: " + err.Error(), nil
 	}
 	found := p.snapshotNames(strings.ToLower(id))
@@ -946,6 +949,9 @@ func (p *scanPass) snapshotNames(name string) bool {
 // then takes a final process snapshot after any potentially long reads.
 func (p *scanPass) validateLiveTranscriptSnapshot(id string) (string, error) {
 	if err := p.ensureLiveTranscriptSnapshot(); err != nil {
+		if strings.HasPrefix(strings.ToLower(id), scratchpadRefPrefix) && errors.Is(err, ErrYield) {
+			return "", err
+		}
 		return "сомнение: прямая проверка транскриптов живых сессий: " + err.Error(), nil
 	}
 	if p.liveTranscriptSnapshot == nil {
@@ -963,6 +969,11 @@ func (p *scanPass) validateLiveTranscriptSnapshot(id string) (string, error) {
 	if owner := p.liveOwnerIn(initial, id); owner != "" {
 		p.live = initial
 		return "scratchpad живой сессии", nil
+	}
+	if reason, readErr := p.liveScratchpadTranscriptReason(id, initial); readErr != nil {
+		return "", readErr
+	} else if reason != "" {
+		return reason, nil
 	}
 	if appearedSince(p.liveTranscriptSnapshot.live, initial) {
 		return "сомнение: новая живая сессия во время проверки", nil
@@ -995,6 +1006,43 @@ func (p *scanPass) validateLiveTranscriptSnapshot(id string) (string, error) {
 		return "сомнение: новая живая сессия во время проверки", nil
 	}
 	return "", nil
+}
+
+func (p *scanPass) liveScratchpadTranscriptReason(id string, live map[string]bool) (string, error) {
+	if !strings.HasPrefix(strings.ToLower(id), scratchpadRefPrefix) {
+		return "", nil
+	}
+	// s/<N> has no session UUID of its own. Keep the historical direct reread for each
+	// candidate instead of trusting a snapshot signature that can miss same-signature rewrites.
+	p.live = live
+	found, err := p.liveTranscriptsName(strings.ToLower(id), live)
+	if errors.Is(err, ErrWindowEnded) || errors.Is(err, ErrYield) || errors.Is(err, context.Canceled) {
+		return "", err
+	}
+	if err != nil {
+		return "сомнение: прямая проверка транскриптов живых сессий: " + err.Error(), nil
+	}
+	if found {
+		return "упоминание в транскрипте живой сессии", nil
+	}
+	return "", nil
+}
+
+func (p *scanPass) liveTranscriptsName(target string, live map[string]bool) (bool, error) {
+	paths, err := p.liveTranscriptPathsFor(live)
+	if err != nil {
+		return false, err
+	}
+	for _, path := range paths {
+		refs, err := readLiveTranscriptRefs(p.ctx, path, p.yield)
+		if err != nil {
+			return false, err
+		}
+		if refs.mentions[target] || refs.scratchpads[target] {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (p *scanPass) refreshLiveTranscriptFiles(live map[string]bool) string {
