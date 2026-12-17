@@ -306,164 +306,254 @@ func scanFreshTranscript(ctx context.Context, path string, yield func(context.Co
 // records contribute message text and tool inputs; tool results do not. Attachments contribute scratchpad owners.
 // Invalid or unknown records use a conservative raw-byte fallback.
 func collectTranscriptRefs(buffer []byte, mentions, scratchpads map[string]bool) {
-	// JSONL records are line-oriented, so decode only candidate records and let duplicate mentions collapse in maps.
 	for line := range bytes.SplitSeq(buffer, []byte{'\n'}) {
-		if !bytes.Contains(line, []byte("claude-tmp")) && !bytes.Contains(line, []byte("claude-1000")) && !bytes.Contains(line, []byte("s/")) && !bytes.Contains(line, []byte(`s\/`)) && !bytes.Contains(line, []byte(`s\u002f`)) && !bytes.Contains(line, []byte(`s\u002F`)) && !bytes.Contains(line, []byte(`"scratchpadDirectory"`)) {
+		if !transcriptLineMayMention(line) {
 			continue
 		}
-		filtered, recordType, err := withoutToolResultContent(line)
-		//nolint:silent-error-handling Uncertain JSON falls back to scanning the original bytes.
-		if err != nil {
-			collectTranscriptRawRefs(line, mentions)
-			continue
-		}
-		if filtered == nil {
-			collectTranscriptRawRefs(line, mentions)
-			continue
-		}
-		collectTranscriptRawRefs(filtered, mentions)
-		if recordType == "attachment" {
-			var record struct {
-				Attachment struct {
-					ScratchpadDirectory string `json:"scratchpadDirectory"`
-				} `json:"attachment"`
-			}
-			if json.Unmarshal(line, &record) == nil {
-				collectScratchpadDirectory(record.Attachment.ScratchpadDirectory, scratchpads)
-			}
-		} else if recordType == "user" || recordType == "assistant" {
-			var record struct {
-				Message json.RawMessage `json:"message"`
-			}
-			if json.Unmarshal(filtered, &record) == nil {
-				collectTranscriptMessageRefs(record.Message, mentions)
-			}
+		masked := maskToolResultContent(line)
+		collectMainRawTranscriptRefs(masked, mentions)
+		// Keep the decoded-slash safety net added for JSON-escaped path separators.
+		collectTranscriptRawRefs(masked, mentions)
+		if typ, path, ok, err := transcriptAttachment(line); err == nil && ok && typ == "attachment" {
+			collectScratchpadDirectory(path, scratchpads)
 		}
 	}
 }
 
-// withoutToolResultContent returns the record with just result payloads removed. Unknown fields retain their raw
-// JSON bytes and therefore still conservatively protect referenced paths. Filtering is allowed only when the
-// record and its content blocks have a fully recognized JSON shape; nil output means raw-scan the original line.
-func withoutToolResultContent(line []byte) ([]byte, string, error) {
-	var record map[string]json.RawMessage
-	if err := json.Unmarshal(line, &record); err != nil {
-		return nil, "", fmt.Errorf("parse transcript record: %w", err)
+func transcriptLineMayMention(line []byte) bool {
+	lower := bytes.ToLower(line)
+	return bytes.Contains(lower, []byte("claude-tmp")) || bytes.Contains(line, []byte("s/")) ||
+		bytes.Contains(lower, []byte(`s\/`)) || bytes.Contains(lower, []byte(`s\u002f`))
+}
+
+func collectMainRawTranscriptRefs(buffer []byte, mentions map[string]bool) {
+	eachScratchpadMention(buffer, func(name []byte) bool {
+		mentions[scratchpadRefPrefix+string(name)] = true
+		return true
+	})
+	if !bytes.Contains(buffer, []byte("-1000/")) {
+		return
 	}
-	if len(record) == 0 {
-		return nil, "", nil
+	for _, match := range scratchpadIDRE.FindAllSubmatchIndex(buffer, -1) {
+		mentions[strings.ToLower(string(buffer[match[2]:match[3]]))] = true
 	}
-	var typ string
-	if err := json.Unmarshal(record["type"], &typ); err != nil {
-		return nil, "", fmt.Errorf("parse transcript record type: %w", err)
+}
+
+func transcriptAttachment(line []byte) (string, string, bool, error) {
+	root, err := parseTranscriptJSON(line)
+	if err != nil {
+		return "", "", false, err
 	}
-	if typ != "user" && typ != "assistant" && typ != "attachment" {
-		return nil, "", nil
+	if root.kind != '{' || root.dup {
+		return "", "", false, nil
 	}
-	if typ == "attachment" {
-		return line, typ, nil
+	typ, ok := root.fields["type"]
+	if !ok || typ.kind != 's' {
+		return "", "", false, nil
 	}
-	var message map[string]json.RawMessage
-	if err := json.Unmarshal(record["message"], &message); err != nil {
-		return nil, "", fmt.Errorf("parse transcript message: %w", err)
+	attachment, ok := root.fields["attachment"]
+	if !ok || attachment.kind != '{' || attachment.dup {
+		return "", "", false, nil
 	}
-	var content []json.RawMessage
-	if json.Unmarshal(message["content"], &content) != nil {
-		return line, typ, nil // scalar message text has no tool-result block to filter.
+	path, ok := attachment.fields["scratchpadDirectory"]
+	if !ok || path.kind != 's' {
+		return "", "", false, nil
 	}
-	filtered := make([]json.RawMessage, 0, len(content))
-	for _, rawBlock := range content {
-		var block map[string]json.RawMessage
-		if err := json.Unmarshal(rawBlock, &block); err != nil {
-			return nil, "", fmt.Errorf("parse transcript content block: %w", err)
-		}
-		var blockType string
-		if err := json.Unmarshal(block["type"], &blockType); err != nil {
-			return nil, "", fmt.Errorf("parse transcript content block type: %w", err)
+	return typ.text, path.text, true, nil
+}
+
+type transcriptJSONNode struct {
+	kind       byte
+	text       string
+	start, end int
+	fields     map[string]*transcriptJSONNode
+	items      []*transcriptJSONNode
+	dup        bool
+}
+
+// maskToolResultContent masks source-byte ranges only when the whole record has an unambiguous known shape.
+func maskToolResultContent(line []byte) []byte {
+	root, err := parseTranscriptJSON(line)
+	if err != nil { //nolint:silent-error-handling // Uncertain JSON must use main's conservative raw-byte search.
+		return line
+	}
+	ranges, ok := toolResultContentRanges(root)
+	if !ok {
+		return line
+	}
+	if len(ranges) == 0 {
+		return line
+	}
+	return maskSourceRanges(line, ranges)
+}
+
+func toolResultContentRanges(root *transcriptJSONNode) ([][2]int, bool) {
+	if root.kind != '{' || root.dup {
+		return nil, false
+	}
+	typ, ok := root.fields["type"]
+	if !ok || typ.kind != 's' || (typ.text != "user" && typ.text != "assistant") {
+		return nil, false
+	}
+	message, ok := root.fields["message"]
+	if !ok || message.kind != '{' || message.dup {
+		return nil, false
+	}
+	content, ok := message.fields["content"]
+	if !ok || content.kind != '[' {
+		return nil, false
+	}
+	var ranges [][2]int
+	for _, block := range content.items {
+		blockType, ok := recognizedTranscriptBlock(block)
+		if !ok {
+			return nil, false
 		}
 		if blockType == "tool_result" {
-			delete(block, "content")
-			encoded, err := json.Marshal(block)
-			if err != nil {
-				return nil, "", fmt.Errorf("encode tool_result block: %w", err)
+			if body, exists := block.fields["content"]; exists {
+				ranges = append(ranges, [2]int{body.start, body.end})
 			}
-			filtered = append(filtered, encoded)
-		} else {
-			filtered = append(filtered, rawBlock)
 		}
 	}
-	encodedContent, err := json.Marshal(filtered)
-	if err != nil {
-		return nil, "", fmt.Errorf("encode filtered transcript content: %w", err)
-	}
-	message["content"] = encodedContent
-	encodedMessage, err := json.Marshal(message)
-	if err != nil {
-		return nil, "", fmt.Errorf("encode filtered transcript message: %w", err)
-	}
-	record["message"] = encodedMessage
-	encodedRecord, err := json.Marshal(record)
-	if err != nil {
-		return nil, "", fmt.Errorf("encode filtered transcript record: %w", err)
-	}
-	return encodedRecord, typ, nil
+	return ranges, true
 }
 
-func collectTranscriptMessageRefs(raw json.RawMessage, mentions map[string]bool) bool {
-	var message struct {
-		Content json.RawMessage `json:"content"`
+func recognizedTranscriptBlock(block *transcriptJSONNode) (string, bool) {
+	if block.kind != '{' || block.dup {
+		return "", false
 	}
-	if len(raw) == 0 || json.Unmarshal(raw, &message) != nil || len(message.Content) == 0 {
-		return false
+	blockType, ok := block.fields["type"]
+	if !ok || blockType.kind != 's' {
+		return "", false
 	}
-	var content string
-	if json.Unmarshal(message.Content, &content) == nil {
-		collectTranscriptTextRefs([]byte(content), mentions)
-		return true
+	switch blockType.text {
+	case "text", "tool_use", "tool_result":
+		return blockType.text, true
+	default:
+		return "", false
 	}
-	var blocks []struct {
-		Type    string          `json:"type"`
-		Text    string          `json:"text"`
-		Input   json.RawMessage `json:"input"`
-		Content json.RawMessage `json:"content"`
+}
+
+func maskSourceRanges(line []byte, ranges [][2]int) []byte {
+	masked := append([]byte(nil), line...)
+	for _, r := range ranges {
+		for i := r[0]; i < r[1]; i++ {
+			masked[i] = ' '
+		}
 	}
-	if json.Unmarshal(message.Content, &blocks) != nil {
-		return false
+	return masked
+}
+
+type transcriptJSONParser struct {
+	decoder *json.Decoder
+	line    []byte
+	pos     int
+}
+
+func parseTranscriptJSON(line []byte) (*transcriptJSONNode, error) {
+	d := json.NewDecoder(bytes.NewReader(line))
+	d.UseNumber()
+	p := transcriptJSONParser{decoder: d, line: line}
+	root, err := p.parseValue()
+	if err != nil {
+		return nil, err
 	}
-	for _, block := range blocks {
-		switch block.Type {
-		case "text":
-			collectTranscriptTextRefs([]byte(block.Text), mentions)
-		case "tool_use":
-			var input any
-			decoder := json.NewDecoder(bytes.NewReader(block.Input))
-			decoder.UseNumber()
-			if len(block.Input) == 0 || decoder.Decode(&input) != nil {
-				return false
-			}
-			collectJSONStrings(input, mentions)
-		case "tool_result":
-			// Tool output is deliberately ignored.
+	for p.pos < len(line) && (line[p.pos] == ' ' || line[p.pos] == '\t' || line[p.pos] == '\r' || line[p.pos] == '\n') {
+		p.pos++
+	}
+	if p.pos != len(line) {
+		return nil, fmt.Errorf("trailing JSON bytes")
+	}
+	return root, nil
+}
+
+func (p *transcriptJSONParser) parseValue() (*transcriptJSONNode, error) {
+	start := p.valueStart()
+	tok, err := p.decoder.Token()
+	if err != nil {
+		return nil, fmt.Errorf("read transcript JSON value: %w", err)
+	}
+	p.pos = int(p.decoder.InputOffset())
+	n := &transcriptJSONNode{start: start}
+	switch v := tok.(type) {
+	case json.Delim:
+		n.kind = byte(v)
+		switch v {
+		case '{':
+			return p.parseObject(n)
+		case '[':
+			return p.parseArray(n)
 		default:
-			return false
+			return nil, fmt.Errorf("unexpected closing delimiter")
 		}
+	case string:
+		n.kind, n.text = 's', v
+	case json.Number:
+		n.kind = 'n'
+	case bool:
+		n.kind = 'b'
+	case nil:
+		n.kind = '0'
+	default:
+		return nil, fmt.Errorf("unknown JSON token")
 	}
-	return true
+	n.end = int(p.decoder.InputOffset())
+	p.pos = n.end
+	return n, nil
 }
 
-func collectJSONStrings(value any, mentions map[string]bool) {
-	switch value := value.(type) {
-	case string:
-		collectTranscriptTextRefs([]byte(value), mentions)
-	case []any:
-		for _, item := range value {
-			collectJSONStrings(item, mentions)
+func (p *transcriptJSONParser) parseObject(n *transcriptJSONNode) (*transcriptJSONNode, error) {
+	n.fields = map[string]*transcriptJSONNode{}
+	for p.decoder.More() {
+		keyTok, err := p.decoder.Token()
+		if err != nil {
+			return nil, fmt.Errorf("read transcript JSON object key: %w", err)
 		}
-	case map[string]any:
-		for _, item := range value {
-			collectJSONStrings(item, mentions)
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, fmt.Errorf("non-string object key")
 		}
+		p.pos = int(p.decoder.InputOffset())
+		child, err := p.parseValue()
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := n.fields[key]; exists {
+			n.dup = true
+		}
+		n.fields[key] = child
 	}
+	if _, err := p.decoder.Token(); err != nil {
+		return nil, fmt.Errorf("close transcript JSON object: %w", err)
+	}
+	n.end = int(p.decoder.InputOffset())
+	p.pos = n.end
+	return n, nil
+}
+
+func (p *transcriptJSONParser) parseArray(n *transcriptJSONNode) (*transcriptJSONNode, error) {
+	n.items = []*transcriptJSONNode{}
+	for p.decoder.More() {
+		child, err := p.parseValue()
+		if err != nil {
+			return nil, err
+		}
+		n.items = append(n.items, child)
+	}
+	if _, err := p.decoder.Token(); err != nil {
+		return nil, fmt.Errorf("close transcript JSON array: %w", err)
+	}
+	n.end = int(p.decoder.InputOffset())
+	p.pos = n.end
+	return n, nil
+}
+
+func (p *transcriptJSONParser) valueStart() int {
+	start := p.pos
+	for start < len(p.line) && (p.line[start] == ' ' || p.line[start] == '\t' || p.line[start] == '\r' || p.line[start] == '\n' || p.line[start] == ':' || p.line[start] == ',') {
+		start++
+	}
+	return start
 }
 
 // Raw fallback is conservative for malformed or unknown records. A complete valid final record is parsed by type,

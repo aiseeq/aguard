@@ -1,0 +1,2 @@
+go test fuzz v1
+string("0\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":\"ClAude-tmp/ClAude-1000/0/00000000-0000-0000-0000-000000000000 \"}]}}")

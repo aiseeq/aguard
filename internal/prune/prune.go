@@ -830,12 +830,18 @@ func (p *scanPass) refreshOutsideLinks() error {
 
 func (p *scanPass) beforeRemoveOutside(item *Candidate, slot outsideSlot, protected *string) error {
 	if err := p.refreshOutsideLinks(); err != nil {
+		if errors.Is(err, ErrYield) {
+			return err
+		}
 		*protected = "сомнение: ошибка чтения ссылок: " + err.Error()
 		return ErrCandidateProtected
 	}
 	if !isScratchpadTarget(item.ID) && len(p.owners[strings.ToLower(item.ID)]) != 0 {
 		live, err := p.hooks.Live(p.ctx)
 		if err != nil {
+			if errors.Is(err, ErrYield) {
+				return err
+			}
 			*protected = "сомнение: живые сессии: " + err.Error()
 			return ErrCandidateProtected
 		}
@@ -891,6 +897,9 @@ func (p *scanPass) beforeRemoveOutside(item *Candidate, slot outsideSlot, protec
 func (p *scanPass) finalLiveTranscriptCheck(id string, item *Candidate) error {
 	live, err := p.hooks.Live(p.ctx)
 	if err != nil {
+		if errors.Is(err, ErrYield) {
+			return err
+		}
 		item.Reason = "сомнение: живые сессии: " + err.Error()
 		return ErrCandidateProtected
 	}
@@ -914,7 +923,7 @@ func (p *scanPass) finalLiveTranscriptCheck(id string, item *Candidate) error {
 // liveTranscriptReason consults one direct snapshot shared by all candidates in the pass.
 func (p *scanPass) liveTranscriptReason(id string) (string, error) {
 	if err := p.ensureLiveTranscriptSnapshot(); err != nil {
-		if strings.HasPrefix(strings.ToLower(id), scratchpadRefPrefix) && errors.Is(err, ErrYield) {
+		if errors.Is(err, ErrYield) {
 			return "", err
 		}
 		return "сомнение: прямая проверка транскриптов живых сессий: " + err.Error(), nil
@@ -948,37 +957,57 @@ func (p *scanPass) snapshotNames(name string) bool {
 // validateLiveTranscriptSnapshot refreshes only files that changed since the shared pass,
 // then takes a final process snapshot after any potentially long reads.
 func (p *scanPass) validateLiveTranscriptSnapshot(id string) (string, error) {
+	initial, reason, err := p.initialTranscriptValidationState(id)
+	if err != nil || reason != "" {
+		return reason, err
+	}
+	if reason, err = p.refreshAndCheckLiveTranscripts(id, initial); err != nil || reason != "" {
+		return reason, err
+	}
+	return p.finalTranscriptValidationState(id, initial)
+}
+
+func (p *scanPass) initialTranscriptValidationState(id string) (map[string]bool, string, error) {
 	if err := p.ensureLiveTranscriptSnapshot(); err != nil {
-		if strings.HasPrefix(strings.ToLower(id), scratchpadRefPrefix) && errors.Is(err, ErrYield) {
-			return "", err
+		if errors.Is(err, ErrYield) {
+			return nil, "", err
 		}
-		return "сомнение: прямая проверка транскриптов живых сессий: " + err.Error(), nil
+		return nil, "сомнение: прямая проверка транскриптов живых сессий: " + err.Error(), nil
 	}
 	if p.liveTranscriptSnapshot == nil {
-		return "сомнение: индекс транскриптов живых сессий отсутствует", nil
+		return nil, "сомнение: индекс транскриптов живых сессий отсутствует", nil
 	}
 	initial, err := p.hooks.Live(p.ctx)
 	if err != nil {
-		return "сомнение: живые сессии: " + err.Error(), nil
+		if errors.Is(err, ErrYield) {
+			return nil, "", err
+		}
+		return nil, "сомнение: живые сессии: " + err.Error(), nil
 	}
 	initial = normalizedLive(initial)
 	if initial[strings.ToLower(id)] {
 		p.live = initial
-		return "живая сессия", nil
+		return nil, "живая сессия", nil
 	}
 	if owner := p.liveOwnerIn(initial, id); owner != "" {
 		p.live = initial
-		return "scratchpad живой сессии", nil
+		return nil, "scratchpad живой сессии", nil
 	}
 	if reason, readErr := p.liveScratchpadTranscriptReason(id, initial); readErr != nil {
-		return "", readErr
+		return nil, "", readErr
 	} else if reason != "" {
-		return reason, nil
+		return nil, reason, nil
 	}
 	if appearedSince(p.liveTranscriptSnapshot.live, initial) {
-		return "сомнение: новая живая сессия во время проверки", nil
+		return nil, "сомнение: новая живая сессия во время проверки", nil
 	}
-	if reason := p.refreshLiveTranscriptFiles(initial); reason != "" {
+	return initial, "", nil
+}
+
+func (p *scanPass) refreshAndCheckLiveTranscripts(id string, initial map[string]bool) (string, error) {
+	if reason, refreshErr := p.refreshLiveTranscriptFiles(initial); refreshErr != nil {
+		return "", refreshErr
+	} else if reason != "" {
 		return reason, nil
 	}
 	if p.snapshotNames(strings.ToLower(id)) {
@@ -986,12 +1015,21 @@ func (p *scanPass) validateLiveTranscriptSnapshot(id string) (string, error) {
 	}
 	// Recheck transcript membership and signatures before the last process check. A live session may
 	// have created a new subagent transcript, or appended to one, while another transcript was read.
-	if reason := p.checkLiveTranscriptFiles(initial); reason != "" {
+	if reason, checkErr := p.checkLiveTranscriptFiles(initial); checkErr != nil {
+		return "", checkErr
+	} else if reason != "" {
 		return reason, nil
 	}
+	return "", nil
+}
+
+func (p *scanPass) finalTranscriptValidationState(id string, initial map[string]bool) (string, error) {
 	// This fresh process snapshot is the final check immediately before unlink.
 	latest, err := p.hooks.Live(p.ctx)
 	if err != nil {
+		if errors.Is(err, ErrYield) {
+			return "", err
+		}
 		return "сомнение: живые сессии: " + err.Error(), nil
 	}
 	latest = normalizedLive(latest)
@@ -1045,17 +1083,20 @@ func (p *scanPass) liveTranscriptsName(target string, live map[string]bool) (boo
 	return false, nil
 }
 
-func (p *scanPass) refreshLiveTranscriptFiles(live map[string]bool) string {
+func (p *scanPass) refreshLiveTranscriptFiles(live map[string]bool) (string, error) {
 	paths, err := p.liveTranscriptPathsFor(live)
 	if err != nil {
-		return "сомнение: прямая проверка транскриптов живых сессий: " + err.Error()
+		if errors.Is(err, ErrYield) {
+			return "", err
+		}
+		return "сомнение: прямая проверка транскриптов живых сессий: " + err.Error(), nil
 	}
 	current := make(map[string]bool, len(paths))
 	for _, path := range paths {
 		current[path] = true
 		info, statErr := os.Stat(path)
 		if statErr != nil {
-			return "сомнение: прямая проверка транскрипта: " + statErr.Error()
+			return "сомнение: прямая проверка транскрипта: " + statErr.Error(), nil
 		}
 		old, ok := p.liveTranscriptSnapshot.files[path]
 		if ok && old.signature == liveTranscriptSignatureOf(info) {
@@ -1063,7 +1104,10 @@ func (p *scanPass) refreshLiveTranscriptFiles(live map[string]bool) string {
 		}
 		refs, readErr := readLiveTranscriptRefs(p.ctx, path, p.yield)
 		if readErr != nil {
-			return "сомнение: прямая проверка транскрипта: " + readErr.Error()
+			if errors.Is(readErr, ErrYield) {
+				return "", readErr
+			}
+			return "сомнение: прямая проверка транскрипта: " + readErr.Error(), nil
 		}
 		p.liveTranscriptSnapshot.files[path] = refs
 		p.addLiveTranscriptBytes(refs.bytesRead)
@@ -1073,27 +1117,30 @@ func (p *scanPass) refreshLiveTranscriptFiles(live map[string]bool) string {
 			delete(p.liveTranscriptSnapshot.files, path)
 		}
 	}
-	return ""
+	return "", nil
 }
 
-func (p *scanPass) checkLiveTranscriptFiles(live map[string]bool) string {
+func (p *scanPass) checkLiveTranscriptFiles(live map[string]bool) (string, error) {
 	paths, err := p.liveTranscriptPathsFor(live)
 	if err != nil {
-		return "сомнение: прямая проверка транскриптов живых сессий: " + err.Error()
+		if errors.Is(err, ErrYield) {
+			return "", err
+		}
+		return "сомнение: прямая проверка транскриптов живых сессий: " + err.Error(), nil
 	}
 	if !sameLiveTranscriptPaths(paths, p.liveTranscriptSnapshot.files) {
-		return "сомнение: транскрипт живой сессии изменился во время проверки"
+		return "сомнение: транскрипт живой сессии изменился во время проверки", nil
 	}
 	for _, path := range paths {
 		info, statErr := os.Stat(path)
 		if statErr != nil {
-			return "сомнение: прямая проверка транскрипта: " + statErr.Error()
+			return "сомнение: прямая проверка транскрипта: " + statErr.Error(), nil
 		}
 		if p.liveTranscriptSnapshot.files[path].signature != liveTranscriptSignatureOf(info) {
-			return "сомнение: транскрипт живой сессии изменился во время проверки"
+			return "сомнение: транскрипт живой сессии изменился во время проверки", nil
 		}
 	}
-	return ""
+	return "", nil
 }
 
 func sameLiveTranscriptPaths(paths []string, files map[string]liveTranscriptRefs) bool {
