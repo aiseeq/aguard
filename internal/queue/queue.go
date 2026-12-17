@@ -300,7 +300,7 @@ const highWait = 4 * time.Hour
 // wakeRearmAfter — через час свободный мастер снова получает работу, если прошлое письмо уже кончилось сигналом «встал».
 const wakeRearmAfter = time.Hour
 
-const wakeFormatCurrent = 1
+const wakeFormatCurrent = 2
 
 const wakeLine = "есть работа: tk next. Первый тикет не взять: ждёт внешнего (срок, человек, чужой тикет) — tk wait <X> --until <когда и чего>; ждёт своего тикета ID — tk set <ID> --blocks <X>, X — первый; просто не сейчас — оставь открытым, но админу уйдёт «встал»"
 
@@ -345,14 +345,15 @@ type ticketState struct {
 	Notes           []string  `json:"notes,omitempty"`
 }
 type Wake struct {
-	Ticket         string    `json:"ticket"`
-	At             time.Time `json:"at"`
-	RearmAt        time.Time `json:"rearm_at,omitzero"`
-	Mode           string    `json:"mode"`
-	Session        string    `json:"session"`
-	Stuck          bool      `json:"stuck,omitempty"`
-	StuckDelivered bool      `json:"stuck_delivered,omitempty"`
-	NoOne          bool      `json:"no_one,omitempty"` // строка «некому сообщить» уже в журнале; сигнал ждёт живого получателя
+	Ticket          string    `json:"ticket"`
+	At              time.Time `json:"at"`
+	RearmAt         time.Time `json:"rearm_at,omitzero"`
+	Mode            string    `json:"mode"` // режим при первом письме, читается только при миграции форматов 0 и 1
+	Session         string    `json:"session"`
+	MasterDelivered bool      `json:"master_delivered,omitempty"`
+	Stuck           bool      `json:"stuck,omitempty"` // «встал» уже записан в журнал, в том числе в log
+	StuckDelivered  bool      `json:"stuck_delivered,omitempty"`
+	NoOne           bool      `json:"no_one,omitempty"` // строка «некому сообщить» уже в журнале; сигнал ждёт живого получателя
 }
 
 type ProjectWake struct {
@@ -1469,14 +1470,12 @@ func confirmWakeNotice(s *State, n Notice, v View, mode string, sent bool) {
 	case KindWakeAdmin:
 		s.ProjectWakes[n.Dir] = ProjectWake{Ticket: n.Key, At: v.Now, Mode: mode}
 	case KindWake:
-		s.Wakes[n.To] = Wake{Ticket: n.Key, At: v.Now, Mode: mode, Session: n.Session}
+		s.Wakes[n.To] = Wake{Ticket: n.Key, At: v.Now, Mode: mode, Session: n.Session, MasterDelivered: sent}
 	case KindWakeStuck:
 		w := s.Wakes[n.Master]
 		if w.Ticket == n.Key && w.Session == n.Session {
 			w.Stuck = true
-			if sent {
-				w.StuckDelivered = true
-			}
+			w.StuckDelivered = w.StuckDelivered || sent
 			s.Wakes[n.Master] = w
 		}
 	}
@@ -1487,7 +1486,7 @@ func confirmWakeRearm(s *State, n Notice, v View, sent bool) {
 		return
 	}
 	w := s.Wakes[n.To]
-	if w.Ticket == n.Key && w.Session == n.Session && w.Stuck && w.StuckDelivered && w.Mode == ModeOn {
+	if w.Ticket == n.Key && w.Session == n.Session && w.canRearm() {
 		w.RearmAt = v.Now
 		s.Wakes[n.To] = w
 	}
@@ -1558,11 +1557,14 @@ func LoadState(path string) (State, error) {
 	}
 	if s.WakeFormat < wakeFormatCurrent {
 		for master, w := range s.Wakes {
-			if w.Stuck && w.Mode == ModeOn {
-				// Миграция может дать лишнее письмо мастеру раз в час, но не ложный сигнал админу.
+			// До формата 2 Mode относился к первому письму мастеру. В формате 1
+			// доставка «встал» уже учитывалась отдельно, даже при смене режима.
+			w.MasterDelivered = w.Mode == ModeOn
+			if s.WakeFormat < 1 && w.Stuck && w.MasterDelivered {
+				// До формата 1 исход «встал» неизвестен. Не повторяем старый сигнал.
 				w.StuckDelivered = true
-				s.Wakes[master] = w
 			}
+			s.Wakes[master] = w
 		}
 		s.WakeFormat = wakeFormatCurrent
 		s.wakeMigrated = true

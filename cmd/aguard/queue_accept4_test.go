@@ -368,7 +368,7 @@ func TestQueuePassPersistsWakeMigrationWithoutOtherChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	wake := got.Wakes["master"]
-	if got.WakeFormat != 1 || wake.Ticket != "p/old" || !wake.StuckDelivered {
+	if got.WakeFormat != 2 || wake.Ticket != "p/old" || !wake.MasterDelivered || !wake.StuckDelivered {
 		t.Fatalf("проход сохранил мигрированную запись без прочих изменений: %s", data)
 	}
 }
@@ -381,7 +381,7 @@ func TestQueueFailedStateSaveDoesNotSkipNotificationPass(t *testing.T) {
 	}
 	sawMigratedPass := false
 	b.a.queueStateSave = func(state *queue.State, _ string) error {
-		sawMigratedPass = state.Seeded && state.WakeFormat == 1 && state.WakeMigrated()
+		sawMigratedPass = state.Seeded && state.WakeFormat == 2 && state.WakeMigrated()
 		return errors.New("injected state write failure")
 	}
 	err := b.a.queueRound(context.Background(), b.c, restart.NewJudge(b.dir), false)

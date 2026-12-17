@@ -156,13 +156,17 @@ func (s *State) wakeDecide(master, session string, first, project Ticket, v View
 	}
 	serious := v.Serious != nil && v.Serious(first.Project)
 	w, exists := s.Wakes[master]
-	if !exists || w.Ticket != first.Key || w.Session != session || serious && w.Mode == ModeLog {
+	if !exists || w.Ticket != first.Key || w.Session != session || serious && !w.MasterDelivered {
 		return Notice{To: master, Kind: KindWake, Key: first.Key, Session: session, Serious: serious, Line: wakeLine}, true
 	}
-	if w.Stuck {
-		if rearmDue(w, serious, v.Now) {
+	if w.canRearm() {
+		if serious && v.Now.Sub(maxTime(w.At, w.RearmAt)) >= wakeRearmAfter {
 			return Notice{To: master, Kind: KindWakeRearm, Key: first.Key, Session: session, Serious: serious, Line: wakeLine}, true
 		}
+		return Notice{}, false
+	}
+	// Запись в log гасит только повторы в журнале. В on сигнал ещё ждёт доставки.
+	if w.Stuck && !serious {
 		return Notice{}, false
 	}
 	if v.TurnAfter == nil || !v.TurnAfter(master, w.At) {
@@ -195,9 +199,9 @@ func (t Ticket) withProject(project Ticket) Ticket {
 	return t
 }
 
-// rearmDue — пора перевзвести будильник после доставленного «встал»: только в боевом режиме, раз в wakeRearmAfter.
-func rearmDue(w Wake, serious bool, now time.Time) bool {
-	return serious && w.Mode == ModeOn && w.StuckDelivered && now.Sub(maxTime(w.At, w.RearmAt)) >= wakeRearmAfter
+// Перевзвод возможен только после доставки обоих писем для этой пары тикет/сессия.
+func (w Wake) canRearm() bool {
+	return w.MasterDelivered && w.Stuck && w.StuckDelivered
 }
 
 func maxTime(a, b time.Time) time.Time {
