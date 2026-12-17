@@ -21,6 +21,10 @@ const (
 	pauseWait = time.Hour
 	// pauseGiveUp — сессия кончила ход и столько стоит, а перезапуск всё не разрешён: ей «продолжай».
 	pauseGiveUp = 15 * time.Minute
+	// pauseHold — дольше пауза не держит, даже если сессия всё ещё «работает»: фоновая задача (тяжёлый прогон в очереди
+	// часами) держит статус Claude Code «shell», и срок простоя pauseGiveUp не начинается никогда; так 17.12 мастера
+	// стояли на паузе по 2 ч, CRIT не двигался (тикет cl-pause-blocks-busy-1217).
+	pauseHold = 20 * time.Minute
 	// pauseInput — ввод в терминал не старше этого перезапуск после письма держит: aguard ответил до него.
 	pauseInput = 2 * time.Minute
 
@@ -84,20 +88,14 @@ func (l launcher) pauseTick(cfg config, now time.Time, pid int, a restart.Answer
 			a.Restart = false
 			a.Against = append(a.Against, restart.Reason{Code: "tty", Text: "ввод в терминал после письма-паузы"})
 		case a.Restart:
+		case now.Sub(l.pause.At) >= pauseHold:
+			l.giveUpPause(pid, name, a, say)
 		case working(a.Against):
 			l.pause.idleAt = time.Time{}
 		case l.pause.idleAt.IsZero():
 			l.pause.idleAt = now
 		case now.Sub(l.pause.idleAt) >= pauseGiveUp:
-			if err := l.letter(pid, name, fmt.Sprintf(pauseFailed, reasons(a.Against))); err != nil {
-				if !l.pause.failed {
-					say(fmt.Sprintf("письмо «продолжай» не ушло, повторяю на каждой проверке: %v", err))
-				}
-				l.pause.failed = true
-				break
-			}
-			l.pause.Waiting, l.pause.Over = false, true
-			say("после письма-паузы перезапуск не вышел: " + reasons(a.Against) + "; написал «продолжай»")
+			l.giveUpPause(pid, name, a, say)
 		}
 		return a
 	}
@@ -125,6 +123,20 @@ func (l launcher) pauseTick(cfg config, now time.Time, pid int, a restart.Answer
 	l.pause.Waiting = true
 	say("письмо-пауза отправлено: " + a.Running + " → " + a.Installed)
 	return a
+}
+
+// giveUpPause — перезапуск после письма-паузы не вышел: письмо «продолжай» и конец паузы; сбой письма — повтор на
+// следующей проверке.
+func (l launcher) giveUpPause(pid int, name string, a restart.Answer, say func(string)) {
+	if err := l.letter(pid, name, fmt.Sprintf(pauseFailed, reasons(a.Against))); err != nil {
+		if !l.pause.failed {
+			say(fmt.Sprintf("письмо «продолжай» не ушло, повторяю на каждой проверке: %v", err))
+		}
+		l.pause.failed = true
+		return
+	}
+	l.pause.Waiting, l.pause.Over = false, true
+	say("после письма-паузы перезапуск не вышел: " + reasons(a.Against) + "; написал «продолжай»")
 }
 
 // working — сессия ещё работает: статус, инструмент без результата, свежая запись в транскрипте.

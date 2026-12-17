@@ -64,7 +64,7 @@ func TestPauseLetterOnce(t *testing.T) {
 	now := time.Now()
 	tick := func(a restart.Answer, after time.Duration) { w.l.pauseTick(w.cfg, now.Add(after), 7, a) }
 	for i := range 3 {
-		tick(busyAnswer("status"), time.Duration(i)*time.Hour)
+		tick(busyAnswer("status"), time.Duration(i)*5*time.Minute)
 	}
 	if len(w.letters) != 1 || w.letters[0] != pauseLetter || !w.l.pause.waits("s1") {
 		t.Fatalf("письма %q, %+v", w.letters, w.l.pause)
@@ -140,25 +140,46 @@ func TestPauseLetterRefused(t *testing.T) {
 	}
 }
 
-// Сессия встала, а перезапуск не разрешён — «продолжай» один раз; пока она работает, срок не идёт.
+// Сессия встала, а перезапуск не разрешён — «продолжай» один раз; пока она работает, срок простоя не идёт (но не дольше pauseHold).
 func TestPauseGiveUp(t *testing.T) {
 	w := newPauseWorld(t, modeAct, 2*time.Hour)
 	now := time.Now()
 	w.l.pauseTick(w.cfg, now, 7, busyAnswer("status"))
-	w.l.pauseTick(w.cfg, now.Add(2*time.Hour), 7, busyAnswer("status", "tasks"))
-	w.l.pauseTick(w.cfg, now.Add(2*time.Hour+time.Minute), 7, busyAnswer("tasks"))
-	w.l.pauseTick(w.cfg, now.Add(2*time.Hour+15*time.Minute), 7, busyAnswer("tasks"))
+	w.l.pauseTick(w.cfg, now.Add(2*time.Minute), 7, busyAnswer("status", "tasks"))
+	w.l.pauseTick(w.cfg, now.Add(3*time.Minute), 7, busyAnswer("tasks"))
+	w.l.pauseTick(w.cfg, now.Add(17*time.Minute), 7, busyAnswer("tasks"))
 	if len(w.letters) != 1 {
 		t.Fatalf("«продолжай» раньше срока: %q", w.letters)
 	}
 	for i := range 3 {
-		w.l.pauseTick(w.cfg, now.Add(2*time.Hour+17*time.Minute+time.Duration(i)*time.Hour), 7, busyAnswer("tasks"))
+		w.l.pauseTick(w.cfg, now.Add(18*time.Minute+time.Duration(i)*time.Hour), 7, busyAnswer("tasks"))
 	}
 	if len(w.letters) != 2 || !strings.Contains(w.letters[1], "причина tasks") || !strings.Contains(w.letters[1], "продолжай работу") {
 		t.Fatalf("письма %q", w.letters)
 	}
 	if w.l.pause.waits("s1") {
 		t.Error("пауза кончилась")
+	}
+}
+
+// Сессия «работает» всю паузу (фоновая задача держит статус shell) — «продолжай» по сроку pauseHold, один раз
+// (тикет cl-pause-blocks-busy-1217: 17.12 мастера стояли на паузе по 2 ч).
+func TestPauseHoldWhileWorking(t *testing.T) {
+	w := newPauseWorld(t, modeAct, 2*time.Hour)
+	now := time.Now()
+	for m := time.Duration(0); m < pauseHold-2*time.Minute; m += 5 * time.Minute {
+		w.l.pauseTick(w.cfg, now.Add(m), 7, busyAnswer("status", "tasks"))
+	}
+	// простой начался за минуту до срока: срок паузы не ждёт ещё pauseGiveUp
+	w.l.pauseTick(w.cfg, now.Add(pauseHold-time.Minute), 7, busyAnswer("tasks"))
+	if len(w.letters) != 1 {
+		t.Fatalf("«продолжай» раньше срока паузы: %q", w.letters)
+	}
+	for i := range 3 {
+		w.l.pauseTick(w.cfg, now.Add(pauseHold+time.Duration(i)*time.Hour), 7, busyAnswer("status", "tasks"))
+	}
+	if len(w.letters) != 2 || !strings.Contains(w.letters[1], "продолжай работу") || w.l.pause.waits("s1") {
+		t.Fatalf("письма %q, %+v", w.letters, w.l.pause)
 	}
 }
 
