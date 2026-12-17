@@ -20,6 +20,11 @@ func NewRing(cfg Config) *Ring {
 
 // Add кладёт запись и вытесняет записи старше window от неё.
 func (r *Ring) Add(rec Record) {
+	// Новое кольцо не покрывает время до первого замера, даже если
+	// с перезапуска ещё не прошёл срок хранения.
+	if r.retainedFrom.IsZero() {
+		r.retainedFrom = rec.At
+	}
 	if r.count == len(r.records) {
 		if lost := r.records[r.head].At; !lost.Before(r.retainedFrom) {
 			r.retainedFrom = lost.Add(time.Nanosecond)

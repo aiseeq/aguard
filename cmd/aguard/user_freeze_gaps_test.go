@@ -121,7 +121,7 @@ func TestUserFreezeDeliveredAfterTimer(t *testing.T) {
 func TestUserFreezeCompactDiagnostics(t *testing.T) {
 	at := time.Now()
 	uf := &iowatch.UserFreeze{EvictorLoadError: "bad file", EvictorTimesMissing: true, Evictors: []iowatch.UserFreezeEvictor{{Cgroup: "/untimed"}, {Cgroup: "/timed", At: at}}}
-	text := compactFreezeText("freeze", uf, 380)
+	text := compactFreezeText("freeze", &iowatch.Case{UserFreeze: uf}, 380)
 	for _, want := range []string{"ошибка загрузки", "без времени", "связь не доказана", "/timed", at.Format("02.01 15:04:05")} {
 		if !strings.Contains(strings.ToLower(text), want) || strings.Contains(text, "/untimed") {
 			t.Fatalf("missing %q or untimed candidate: %s", want, text)
@@ -158,11 +158,11 @@ func TestUserFreezeMovedEndDropsExpiredCandidate(t *testing.T) {
 }
 
 func TestUserFreezeCompactAfterPause(t *testing.T) {
-	checkCompactAfterPause(t, 15, "agent-project")
+	checkCompactAfterPause(t, 15, "agent-project", false)
 }
 
 func TestProbeCompact(t *testing.T) {
-	checkCompactAfterPause(t, 20, "agent-aguard-freeze-report-gaps-1214")
+	checkCompactAfterPause(t, 20, "agent-aguard-freeze-report-gaps-1214", false)
 }
 
 func TestCompactCandidateNameSuffix(t *testing.T) {
@@ -171,14 +171,22 @@ func TestCompactCandidateNameSuffix(t *testing.T) {
 	uf := &iowatch.UserFreeze{Evictors: []iowatch.UserFreezeEvictor{{Cgroup: path, At: time.Now()}}}
 	for _, budget := range []int{len("…") + len(suffix), 32, 64} {
 		limit := jsonTextSize("freeze\n  Кандидат (связь не доказана): ") + budget
-		got := compactFreezeText("freeze", uf, limit)
+		got := compactFreezeText("freeze", &iowatch.Case{UserFreeze: uf}, limit)
 		if !strings.HasSuffix(got, suffix) || !utf8.ValidString(got) || jsonTextSize(got) > limit {
 			t.Fatalf("text %q does not fit %d bytes with its identifying suffix", got, limit)
 		}
 	}
 }
 
-func checkCompactAfterPause(t *testing.T, count int, prefix string) {
+func TestFreezeCompactWarnings(t *testing.T) {
+	for _, count := range []int{20, 21} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			checkCompactAfterPause(t, count, "agent-aguard-freeze-report-gaps-1214", true)
+		})
+	}
+}
+
+func checkCompactAfterPause(t *testing.T, count int, prefix string, partial bool) {
 	t.Helper()
 	at := time.Date(2026, 12, 12, 19, 56, 8, 0, time.Local)
 	s, _ := freezeReportService(t, at)
@@ -189,17 +197,28 @@ func checkCompactAfterPause(t *testing.T, count int, prefix string) {
 		return s.route.Route(userFreezeCase(&c, "", nil, -1), nil)
 	}
 	route(at, &iowatch.UserFreeze{})
+	swapOut := int64(7)
+	if partial {
+		swapOut = 512
+	}
+	name := func(i int) string {
+		if partial {
+			return fmt.Sprintf("-%d.scope", (i+1)*10000)
+		}
+		return fmt.Sprintf("-%02d.scope", i)
+	}
 	for i := range count {
 		when := at.Add(time.Duration(60-count+i) * time.Minute)
-		path := fmt.Sprintf("/user.slice/user-1000.slice/user@1000.service/agents.slice/%s-%02d.scope", prefix, i)
+		path := "/user.slice/user-1000.slice/user@1000.service/agents.slice/" + prefix + name(i)
 		uf := &iowatch.UserFreeze{SnapshotComplete: true, Evictors: []iowatch.UserFreezeEvictor{{Cgroup: path, At: at, Matched: 8 << 20}},
 			Evidence: &iowatch.UserFreezeEvidence{From: when.Add(-20 * time.Second), To: when.Add(20 * time.Second), CgroupSwapIn: []iowatch.Ranked{{Name: "chrome", Value: 300}}, ProcessMajflt: []iowatch.Ranked{{Name: "chrome(42)", Value: 11}}},
-			Machine:  []iowatch.MachineSecond{{At: when, SwapIn: 300, SwapOut: new(int64(7))}}}
+			Machine:  []iowatch.MachineSecond{{At: when, SwapIn: 300, SwapOut: new(swapOut)}}}
 		if i == 2 {
 			uf.EvictorLoadError = "failed to read evictors"
 		}
 		if i < 2 {
 			uf.EvictorTimesMissing = true
+			uf.Evidence.Partial = partial
 		}
 		if len(route(when, uf)) != 0 {
 			t.Fatal("letter before pause expired")
@@ -215,12 +234,31 @@ func checkCompactAfterPause(t *testing.T, count int, prefix string) {
 			t.Errorf("missing %q", part)
 		}
 	}
-	if strings.Count(msg, "своп in/out 300/7 стр") != count || jsonTextSize(msg) > ioLetterMax {
+	if strings.Count(msg, fmt.Sprintf("своп in/out 300/%d стр", swapOut)) != count || jsonTextSize(msg) > ioLetterMax {
 		t.Fatalf("incomplete compact letter (%d): %s", jsonTextSize(msg), msg)
 	}
+	found := 0
 	for i := range count {
-		if name := fmt.Sprintf("%s-%02d.scope", prefix, i); !strings.Contains(msg, name) {
-			t.Fatalf("missing %q in compact letter: %s", name, msg)
+		want := name(i)
+		if !partial {
+			want = prefix + want
+		}
+		if strings.Contains(msg, want) {
+			found++
+		}
+	}
+	t.Logf("%d/%d candidates, %d bytes", found, count, jsonTextSize(msg))
+	if found != count {
+		t.Fatalf("missing candidate in compact letter: %s", truncateJSON(msg, 600))
+	}
+	if partial {
+		for part, want := range map[string]int{
+			"неполное окно": 2, "без времени": 2, "связь не доказана": count,
+			"swap-in chrome 300 стр": count, "8.0 МиБ, " + at.Format("02.01 15:04:05"): count,
+		} {
+			if got := strings.Count(msg, part); got != want {
+				t.Errorf("%q appears %d times, want %d", part, got, want)
+			}
 		}
 	}
 }

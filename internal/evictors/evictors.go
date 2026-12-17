@@ -196,13 +196,14 @@ func (h *Hour) addSwaps(growth []swapGrowth) int {
 
 // Aggregate retains hourly totals and the timing of recent matches.
 type Aggregate struct {
-	Hours     []Hour `json:"hours"`
-	known     map[candidateKey]struct{}
-	present   map[string]bool // last successful pass
-	presentAt time.Time
-	gaps      map[string]int64
-	revision  uint64
-	saved     atomic.Uint64
+	Hours       []Hour `json:"hours"`
+	known       map[candidateKey]struct{}
+	present     map[string]bool // last successful pass
+	presentAt   time.Time
+	gaps        map[string]int64
+	gapRevision map[string]uint64 // disappearance not yet acknowledged by a successful save
+	revision    uint64
+	saved       atomic.Uint64
 }
 
 type candidateKey struct {
@@ -350,6 +351,12 @@ func (a *Aggregate) reconcile(at time.Time, present map[string]bool) {
 	}
 	maps.Copy(a.gaps, missing)
 	a.revision++
+	if a.gapRevision == nil {
+		a.gapRevision = make(map[string]uint64)
+	}
+	for path := range missing {
+		a.gapRevision[path] = a.revision
+	}
 }
 
 func (a *Aggregate) prune(since time.Time) bool {
@@ -417,6 +424,8 @@ func (a *Aggregate) Prune(now time.Time) {
 	// Keep one spare hour for snapshot collection after the end of the 24 h window.
 	since := now.Add(-25 * time.Hour).Truncate(time.Hour)
 	maps.DeleteFunc(a.gaps, func(_ string, at int64) bool { return at < since.UnixNano() })
+	saved := a.saved.Load()
+	maps.DeleteFunc(a.gapRevision, func(path string, rev uint64) bool { return rev <= saved || a.gaps[path] == 0 })
 	for j := range a.Hours {
 		h := &a.Hours[j]
 		if !h.At.Before(since) {
@@ -564,7 +573,31 @@ type TimedRow struct {
 // TimedRows ranks matches in [since, until]. The flag marks skipped
 // contributions from overlapping hours with no individual timestamps.
 func (a *Aggregate) TimedRows(since, until time.Time, top int) ([]TimedRow, bool) {
-	return a.timedRows(since, until, top, nil, nil)
+	return a.timedRows(since, until, top, victimFilter{}, nil)
+}
+
+// RememberGaps keeps exclusions even for paths whose first swap-in will
+// arrive later. Before the window only unsaved gaps need a backup: a file
+// acknowledging the gap has already cleared the old path from its samples.
+func (a *Aggregate) RememberGaps(since, from, to time.Time, excluded map[string]bool, after map[string]int64) (map[string]bool, map[string]int64) {
+	saved := a.saved.Load()
+	for path, gap := range a.gaps {
+		if gap > to.UnixNano() || gap < since.UnixNano() {
+			continue
+		}
+		if gap > from.UnixNano() {
+			if excluded == nil {
+				excluded = make(map[string]bool)
+			}
+			excluded[path] = true
+		} else if a.gapRevision[path] > saved {
+			if after == nil {
+				after = make(map[string]int64)
+			}
+			after[path] = max(after[path], gap)
+		}
+	}
+	return excluded, after
 }
 
 // ContinuousSwapIn excludes paths that disappeared in the recorder's (from, to]
@@ -583,13 +616,32 @@ func (a *Aggregate) ContinuousSwapIn(from, to time.Time, swapIn map[string]int64
 // linked to swap-in in this freeze. Display names can merge unrelated scopes.
 // saved must be from the same [since, until] window.
 func (a *Aggregate) FreezeRows(since, until time.Time, swapIn map[string]int64, saved ...TimedRow) ([]TimedRow, bool) {
+	return a.FreezeRowsAfter(since, until, swapIn, nil, saved...)
+}
+
+// FreezeRowsAfter also rejects individual contributions from an earlier
+// instance of a path when the aggregate on disk predates its disappearance.
+func (a *Aggregate) FreezeRowsAfter(since, until time.Time, swapIn, after map[string]int64, saved ...TimedRow) ([]TimedRow, bool) {
 	if swapIn == nil {
 		swapIn = map[string]int64{}
 	}
-	return a.timedRows(since, until, -1, swapIn, saved)
+	return a.timedRows(since, until, -1, victimFilter{swapIn, after}, saved)
 }
 
-func (a *Aggregate) timedRows(since, until time.Time, top int, swapIn map[string]int64, saved []TimedRow) ([]TimedRow, bool) {
+type victimFilter struct {
+	pages map[string]int64
+	after map[string]int64
+}
+
+func (f victimFilter) allows(path string, at int64) bool {
+	if f.pages == nil {
+		return true // general ranking
+	}
+	gap, lost := f.after[path]
+	return f.pages[path] > 0 && (!lost || at > gap)
+}
+
+func (a *Aggregate) timedRows(since, until time.Time, top int, filter victimFilter, saved []TimedRow) ([]TimedRow, bool) {
 	byKey := make(map[candidateKey]TimedRow)
 	pairs := make(map[candidateKey]map[string]Victim)
 	missing := false
@@ -598,7 +650,7 @@ func (a *Aggregate) timedRows(since, until time.Time, top int, swapIn map[string
 		if h.At.After(until) || !h.At.Add(time.Hour).After(since) {
 			continue
 		}
-		hourMissing := addFreezeHour(h, since, until, swapIn, byKey, pairs)
+		hourMissing := addFreezeHour(h, since, until, filter, byKey, pairs)
 		missing = missing || hourMissing
 	}
 	// Cases and the aggregate are written independently. A missing or
@@ -610,19 +662,14 @@ func (a *Aggregate) timedRows(since, until time.Time, top int, swapIn map[string
 			continue
 		}
 		key := candidateKey{old.Cgroup, old.Session}
-		if current, ok := byKey[key]; ok && current.Matched >= old.Matched && !current.At.Before(old.At) {
-			continue
+		// A disappearance after the freeze can clear a victim from the
+		// aggregate without changing the candidate's total or time.
+		mergeSavedVictims(pairs, key, filter, old.Victims)
+		current, ok := byKey[key]
+		if !ok || current.Matched < old.Matched || current.At.Before(old.At) {
+			old.Victims = nil
+			byKey[key] = old
 		}
-		for _, v := range old.Victims {
-			if swapIn[v.Cgroup] > 0 {
-				if pairs[key] == nil {
-					pairs[key] = make(map[string]Victim)
-				}
-				pairs[key][v.Cgroup] = v
-			}
-		}
-		old.Victims = nil
-		byKey[key] = old
 	}
 	rows := make([]TimedRow, 0, len(byKey))
 	for key, row := range byKey {
@@ -649,20 +696,35 @@ func (a *Aggregate) timedRows(since, until time.Time, top int, swapIn map[string
 	return rows, missing
 }
 
-func addFreezeHour(h *Hour, since, until time.Time, swapIn map[string]int64, byKey map[candidateKey]TimedRow, pairs map[candidateKey]map[string]Victim) bool {
+func mergeSavedVictims(pairs map[candidateKey]map[string]Victim, key candidateKey, filter victimFilter, saved []Victim) {
+	for _, v := range saved {
+		if !filter.allows(v.Cgroup, v.At.UnixNano()) {
+			continue
+		}
+		if pairs[key] == nil {
+			pairs[key] = make(map[string]Victim)
+		}
+		current, ok := pairs[key][v.Cgroup]
+		if !ok || current.Matched < v.Matched || current.At.Before(v.At) {
+			pairs[key][v.Cgroup] = v
+		}
+	}
+}
+
+func addFreezeHour(h *Hour, since, until time.Time, filter victimFilter, byKey map[candidateKey]TimedRow, pairs map[candidateKey]map[string]Victim) bool {
 	missing := false
 	for ri := range h.Rows {
 		r := &h.Rows[ri]
 		missing = missing || r.Intervals > len(r.Matches)
 		key := candidateKey{r.Cgroup, r.Session}
 		for mi := range r.Matches {
-			addFreezeMatch(h, r, &r.Matches[mi], key, since, until, swapIn, byKey, pairs)
+			addFreezeMatch(h, r, &r.Matches[mi], key, since, until, filter, byKey, pairs)
 		}
 	}
 	return missing
 }
 
-func addFreezeMatch(h *Hour, row *Row, match *match, key candidateKey, since, until time.Time, swapIn map[string]int64, byKey map[candidateKey]TimedRow, pairs map[candidateKey]map[string]Victim) {
+func addFreezeMatch(h *Hour, row *Row, match *match, key candidateKey, since, until time.Time, filter victimFilter, byKey map[candidateKey]TimedRow, pairs map[candidateKey]map[string]Victim) {
 	at := time.Unix(0, match.At)
 	if at.Before(since) || at.After(until) {
 		return
@@ -677,10 +739,10 @@ func addFreezeMatch(h *Hour, row *Row, match *match, key candidateKey, since, un
 	if match.Sample <= 0 || match.Sample > len(h.Swaps) {
 		return // pre-collector contribution
 	}
-	addFreezeVictims(h, row, match, key, at, swapIn, pairs)
+	addFreezeVictims(h, row, match, key, at, filter, pairs)
 }
 
-func addFreezeVictims(h *Hour, row *Row, match *match, key candidateKey, at time.Time, swapIn map[string]int64, pairs map[candidateKey]map[string]Victim) {
+func addFreezeVictims(h *Hour, row *Row, match *match, key candidateKey, at time.Time, filter victimFilter, pairs map[candidateKey]map[string]Victim) {
 	if pairs[key] == nil {
 		pairs[key] = make(map[string]Victim)
 	}
@@ -690,7 +752,7 @@ func addFreezeVictims(h *Hour, row *Row, match *match, key candidateKey, at time
 			continue
 		}
 		path := h.SwapPaths[delta[0]]
-		if path == "" || path == row.Cgroup || swapIn != nil && swapIn[path] == 0 {
+		if path == "" || path == row.Cgroup || !filter.allows(path, match.At) {
 			continue
 		}
 		victim := pairs[key][path]

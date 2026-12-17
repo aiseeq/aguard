@@ -1012,23 +1012,20 @@ func (s *ioService) captureUserFreezeEvidence(c *iowatch.Case) {
 	if s.evictors == nil {
 		return
 	}
+	since := c.End.Add(-24 * time.Hour)
+	from, to := c.Start.Add(-userFreezeOverlapWindow), c.End.Add(userFreezeOverlapWindow)
+	uf.SwapInGaps, uf.SwapInAfter = s.evictors.RememberGaps(since, from, to, uf.SwapInGaps, uf.SwapInAfter)
 	var swapIn map[string]int64
 	if uf.Evidence != nil {
-		swapIn = s.evictors.ContinuousSwapIn(uf.Evidence.From, uf.Evidence.To, uf.Evidence.SwapInPaths)
-		// Окно фриза только расширяется. Исчезновение остаётся в нём,
-		// даже если после сбоя записи загрузилась более старая сводка.
-		for path := range uf.Evidence.SwapInPaths {
-			if uf.SwapInGaps[path] {
+		swapIn = s.evictors.ContinuousSwapIn(from, to, uf.Evidence.SwapInPaths)
+		for path := range swapIn {
+			// При сдвиге начала прежний разрыв может оказаться внутри окна.
+			if uf.SwapInGaps[path] || uf.SwapInAfter[path] > from.UnixNano() {
 				delete(swapIn, path)
-			} else if _, continuous := swapIn[path]; !continuous {
-				if uf.SwapInGaps == nil {
-					uf.SwapInGaps = make(map[string]bool)
-				}
-				uf.SwapInGaps[path] = true
 			}
 		}
 	}
-	rows, missing := s.evictors.FreezeRows(c.End.Add(-24*time.Hour), c.End, swapIn, uf.Evictors...)
+	rows, missing := s.evictors.FreezeRowsAfter(since, c.End, swapIn, uf.SwapInAfter, uf.Evictors...)
 	uf.EvictorTimesMissing = uf.EvictorTimesMissing || missing
 	uf.Evictors = nil
 	// Keep the general ranking for letters and every linked candidate for

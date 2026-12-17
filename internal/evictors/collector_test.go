@@ -448,3 +448,36 @@ func TestFreezeRowsRecoverSavedTotalWithoutRevivingGap(t *testing.T) {
 		}
 	}
 }
+
+// A save started before the gap can finish after it. The old file can
+// acquire matches for the returning group after restart, under the same name.
+func TestFreezeRowsBeforeWindowGap(t *testing.T) {
+	at := time.Unix(1800000000, 0)
+	since := at.Add(-time.Minute)
+	tr := NewTracker(0, 0)
+	a := NewAggregate()
+	g := []Group{{Path: "/worker"}, {Path: "/browser"}}
+	a.Add(tr.Sample(since, g))
+	g[0].Anon, g[1].Swap = 8<<20, 8<<20
+	a.Add(tr.Sample(at.Add(-time.Second), g))
+	stale, rev := a.Snapshot()
+	a.Add(tr.Sample(at, g[:1]))
+	a.MarkSaved(rev)
+	end := at.Add(2 * time.Second)
+	excluded, after := a.RememberGaps(since, at, end, nil, nil)
+	if excluded["/browser"] || after["/browser"] != at.UnixNano() {
+		t.Fatalf("gap at excluded left boundary: %v %v", excluded, after)
+	}
+	stale.Add(tr.Sample(at.Add(time.Second), g))
+	g[0].Anon, g[1].Swap = 11<<20, 11<<20
+	stale.Add(tr.Sample(end, g))
+	rows, _ := stale.FreezeRowsAfter(since, end, map[string]int64{"/browser": 512}, after)
+	if len(rows) != 1 || rows[0].Matched != 11<<20 || !slices.Equal(rows[0].Victims, []Victim{{"/browser", 3 << 20, end}}) {
+		t.Fatalf("only the new instance should be linked: %+v", rows)
+	}
+	_, rev = a.Snapshot()
+	a.MarkSaved(rev)
+	if _, saved := a.RememberGaps(since, at, end, nil, nil); len(saved) != 0 {
+		t.Fatalf("already persisted gaps copied into a new freeze: %v", saved)
+	}
+}
