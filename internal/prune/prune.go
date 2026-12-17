@@ -31,6 +31,13 @@ var ErrMountBoundary = errors.New("session directory crosses a mount boundary")
 var ErrLiveSession = errors.New("session became live before deletion")
 var ErrCandidateProtected = errors.New("cleanup candidate is protected")
 
+// ErrForeignOwner — в кандидате есть папка или файл другого пользователя: проход его не трогает. Права родителя
+// позволили бы ядру удалить чужое, поэтому владельца сверяет сам проход.
+var ErrForeignOwner = errors.New("cleanup candidate holds an entry of another user")
+
+// entryOwner — владелец записи по её stat; тест подменяет его, чтобы своя запись выглядела чужой.
+var entryOwner = func(stat *unix.Stat_t) uint32 { return stat.Uid }
+
 var uuidRE = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 var uuidInTextRE = regexp.MustCompile(`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
 var claudeNumberRE = regexp.MustCompile(`(?i)^claude-[0-9]+$`)
@@ -505,6 +512,10 @@ func (p *scanPass) handleCandidateError(item *Candidate, err error, reason strin
 	}
 	if errors.Is(err, ErrMountBoundary) {
 		item.Reason = "точка монтирования: " + err.Error()
+		return false, nil
+	}
+	if errors.Is(err, ErrForeignOwner) {
+		item.Reason = "чужой владелец: " + err.Error()
 		return false, nil
 	}
 	item.Reason = reason + err.Error()
@@ -1049,6 +1060,9 @@ func removeRootEntryPaced(root, name string, yield func(context.Context) error, 
 	if crossesMount(rootStat.Dev, entry.Dev) {
 		return fmt.Errorf("%w: %s", ErrMountBoundary, name)
 	}
+	if err := requireOwnEntry(&entry, name); err != nil {
+		return err
+	}
 	if err := verifyMountBoundaryAt(rootFD, name, unix.AT_SYMLINK_NOFOLLOW, name, rootMountID); err != nil {
 		return err
 	}
@@ -1160,6 +1174,13 @@ func preflightDirAtWithStat(parentFD int, name string, rootDev, rootMountID uint
 	if err := verifyDirectoryMount(fd, name, rootDev, rootMountID); err != nil {
 		return err
 	}
+	var opened unix.Stat_t
+	if err := unix.Fstat(fd, &opened); err != nil {
+		return fmt.Errorf("stat for owner preflight %s: %w", name, err)
+	}
+	if err := requireOwnEntry(&opened, name); err != nil {
+		return err
+	}
 	if err := eachDirectoryEntry(dir, func(entry os.DirEntry) error {
 		if err := yield(ctx); err != nil {
 			return err
@@ -1170,6 +1191,9 @@ func preflightDirAtWithStat(parentFD int, name string, rootDev, rootMountID uint
 		}
 		if crossesMount(rootDev, stat.Dev) {
 			return fmt.Errorf("%w: %s/%s", ErrMountBoundary, name, entry.Name())
+		}
+		if err := requireOwnEntry(&stat, filepath.Join(name, entry.Name())); err != nil {
+			return err
 		}
 		if err := verifyMountBoundaryAt(fd, entry.Name(), unix.AT_SYMLINK_NOFOLLOW, filepath.Join(name, entry.Name()), rootMountID); err != nil {
 			return err
@@ -1205,6 +1229,9 @@ func removeDirAtPaced(parentFD int, name string, rootDev, rootMountID uint64, yi
 	var opened unix.Stat_t
 	if err := unix.Fstat(fd, &opened); err != nil {
 		return closeDirectoryAfterError(dir, fmt.Errorf("stat opened directory %s: %w", name, err))
+	}
+	if err := requireOwnEntry(&opened, name); err != nil {
+		return closeDirectoryAfterError(dir, err)
 	}
 	if err := allowDirWrite(fd, name); err != nil {
 		return closeDirectoryAfterError(dir, err)
@@ -1283,6 +1310,9 @@ func removeSessionEntryWithStat(fd int, parentName, entryName string, rootDev, r
 	}
 	if crossesMount(rootDev, stat.Dev) {
 		return fmt.Errorf("%w: %s/%s", ErrMountBoundary, parentName, entryName)
+	}
+	if err := requireOwnEntry(&stat, filepath.Join(parentName, entryName)); err != nil {
+		return err
 	}
 	if err := verifyMountBoundaryAt(fd, entryName, unix.AT_SYMLINK_NOFOLLOW, filepath.Join(parentName, entryName), rootMountID); err != nil {
 		return err
@@ -1513,6 +1543,14 @@ func nameStillPointsTo(parentFD int, name string, opened unix.Stat_t) error {
 	}
 	if named.Mode&unix.S_IFMT != unix.S_IFDIR || named.Dev != opened.Dev || named.Ino != opened.Ino {
 		return fmt.Errorf("directory name %s no longer names the opened inode", name)
+	}
+	return nil
+}
+
+// requireOwnEntry отказывает, если запись принадлежит не тому, чьё удаляет проход.
+func requireOwnEntry(stat *unix.Stat_t, label string) error {
+	if got, want := entryOwner(stat), os.Getuid(); int(got) != want {
+		return fmt.Errorf("%w: %s: uid %d, want %d", ErrForeignOwner, label, got, want)
 	}
 	return nil
 }
