@@ -70,6 +70,11 @@ func (a *app) ioCmd(ctx context.Context, args []string) error {
 		parse(fl, rest)
 		return a.ioRecord(ctx, *dur, *dir)
 	case "dump":
+		fl := flag.NewFlagSet("io dump", flag.ContinueOnError)
+		parse(fl, rest)
+		if fl.NArg() > 0 {
+			return fmt.Errorf("aguard io dump: лишние аргументы: %v (снимок пишет служба в %s)", fl.Args(), events)
+		}
 		return a.ioDump(events)
 	case "at":
 		fl := flag.NewFlagSet("io at", flag.ContinueOnError)
