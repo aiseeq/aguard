@@ -9,8 +9,10 @@ import (
 	"testing"
 )
 
-// aguard io dump -h — справка без снимка: службе не уходит ни одного вызова systemctl, лишний аргумент — отказ
-// тоже без сигнала. Настоящий systemctl подменён записывающим скриптом, так что живой демон тест не трогает.
+// aguard io dump -h — справка без снимка: код 0, текст справки, ни одного вызова systemctl; лишний аргумент — отказ
+// тоже без вызова; обычный вызов доходит до systemctl. systemctl в дочернем процессе — заглушка стража команд
+// (internal/testutil): она пишет вызов и отвечает ошибкой, так что живой демон тест не трогает. Случаи без вызова
+// наследуют страж пакета — вызов уронил бы пакет; обычному вызову дочерний процесс ставит свой страж.
 func TestIODumpHelpDoesNotSignal(t *testing.T) {
 	if args := os.Getenv("AGUARD_TEST_IO_DUMP_ARGS"); args != "" {
 		os.Args = append([]string{"aguard"}, strings.Split(args, "\x1f")...)
@@ -18,34 +20,44 @@ func TestIODumpHelpDoesNotSignal(t *testing.T) {
 		return
 	}
 	for _, c := range []struct {
-		name string
-		args []string
-		want string
+		name   string
+		args   []string
+		ok     bool
+		want   string
+		signal bool
 	}{
-		{"-h", []string{"io", "dump", "-h"}, "help requested"},
-		{"--help", []string{"io", "dump", "--help"}, "help requested"},
-		{"лишний аргумент", []string{"io", "dump", "хвост"}, "лишние аргументы"},
+		{"-h", []string{"io", "dump", "-h"}, true, "Использование: aguard io dump", false},
+		{"--help", []string{"io", "dump", "--help"}, true, "Использование: aguard io dump", false},
+		{"лишний аргумент", []string{"io", "dump", "хвост"}, false, "лишние аргументы", false},
+		{"без аргументов", []string{"io", "dump"}, false, "systemctl MainPID", true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			home, bin := t.TempDir(), t.TempDir()
-			calls := filepath.Join(bin, "calls")
-			script := "#!/bin/sh\necho \"$@\" >> " + calls + "\nexit 1\n"
-			if err := os.WriteFile(filepath.Join(bin, "systemctl"), []byte(script), 0o700); err != nil {
-				t.Fatal(err)
+			env, tmp := os.Environ(), t.TempDir()
+			if c.signal {
+				env = append(withoutCommandGuardEnv(env), "TMPDIR="+tmp)
 			}
 			cmd := exec.Command(os.Args[0], "-test.run=^TestIODumpHelpDoesNotSignal$")
-			cmd.Env = append(os.Environ(), "HOME="+home, "PATH="+bin, "AGUARD_TEST_IO_DUMP_ARGS="+strings.Join(c.args, "\x1f"))
+			cmd.Env = append(env, "HOME="+t.TempDir(), "AGUARD_TEST_IO_DUMP_ARGS="+strings.Join(c.args, "\x1f"))
 			out, err := cmd.CombinedOutput()
-			if ee, ok := errors.AsType[*exec.ExitError](err); !ok || ee.ExitCode() == 0 {
+			if c.ok && err != nil {
+				t.Fatalf("нужен код 0, получено %v; вывод: %s", err, out)
+			}
+			if ee, isExit := errors.AsType[*exec.ExitError](err); !c.ok && (!isExit || ee.ExitCode() == 0) {
 				t.Fatalf("нужен ненулевой код выхода, получено %v; вывод: %s", err, out)
 			}
 			if !strings.Contains(string(out), c.want) {
 				t.Fatalf("в выводе нет %q: %s", c.want, out)
 			}
-			if got, err := os.ReadFile(calls); err == nil {
-				t.Fatalf("systemctl вызван: %s", got)
-			} else if !errors.Is(err, os.ErrNotExist) {
-				t.Fatal(err)
+			if !c.signal {
+				return // вызов systemctl здесь записал бы страж пакета, и пакет упал бы
+			}
+			logs, err := filepath.Glob(filepath.Join(tmp, "aguard-test-commands-*", "calls.log"))
+			if err != nil || len(logs) != 1 {
+				t.Fatalf("журнал стража дочернего процесса: %v %v", logs, err)
+			}
+			calls, err := os.ReadFile(logs[0])
+			if err != nil || !strings.Contains(string(calls), "systemctl --user show -p MainPID") {
+				t.Fatalf("обычный вызов не дошёл до systemctl: %q %v", calls, err)
 			}
 		})
 	}

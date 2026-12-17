@@ -50,6 +50,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -375,10 +376,15 @@ func sub(args []string) (string, []string) {
 	return args[0], args[1:]
 }
 
-// parse разбирает флаги подкоманды; ошибка — текст ошибки и справка, код 2.
+// parse разбирает флаги подкоманды; -h и --help — справка в stdout, код 0; ошибка — текст ошибки и справка, код 2.
 func parse(fl *flag.FlagSet, args []string) {
 	fl.SetOutput(io.Discard)
 	if err := fl.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fl.SetOutput(os.Stdout)
+			fl.Usage()
+			os.Exit(0)
+		}
 		fmt.Fprintf(os.Stderr, "aguard %s: %v\n", fl.Name(), err)
 		fl.SetOutput(os.Stderr)
 		fl.PrintDefaults()

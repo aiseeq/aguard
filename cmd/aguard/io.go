@@ -71,6 +71,9 @@ func (a *app) ioCmd(ctx context.Context, args []string) error {
 		return a.ioRecord(ctx, *dur, *dir)
 	case "dump":
 		fl := flag.NewFlagSet("io dump", flag.ContinueOnError)
+		fl.Usage = func() {
+			fmt.Fprintf(fl.Output(), "Использование: aguard io dump\n  ручной снимок буфера IO: сигнал SIGUSR2 службе aguard, снимок служба пишет в %s; путь снимка — в выводе\n  флагов и аргументов нет\n", events)
+		}
 		parse(fl, rest)
 		if fl.NArg() > 0 {
 			return fmt.Errorf("aguard io dump: лишние аргументы: %v (снимок пишет служба в %s)", fl.Args(), events)
