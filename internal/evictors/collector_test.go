@@ -195,7 +195,9 @@ func TestCollectorForgetsVictimsAcrossHours(t *testing.T) {
 	if len(rows) != 1 || rows[0].Matched != 20<<20 || !slices.Equal(rows[0].Victims, []Victim{{"/kept", 4 << 20, at}}) {
 		t.Fatalf("old links after reload: %+v", rows)
 	}
-	if kept := a.ContinuousSwapIn(at, at.Add(time.Second), map[string]int64{"/gone": 300, "/kept": 400}); len(kept) != 1 || kept["/kept"] != 400 {
+	var gaps FreezeGaps
+	a.RememberGaps(start, at, at.Add(time.Second), 0, &gaps)
+	if kept := gaps.ContinuousSwapIn(at, at.Add(time.Second), map[string]int64{"/gone": 300, "/kept": 400}); len(kept) != 1 || kept["/kept"] != 400 {
 		t.Fatalf("gap not persisted before path returned: %v", kept)
 	}
 	g[1].SwapMissing = false
@@ -294,7 +296,9 @@ func TestCollectorGapWindow(t *testing.T) {
 			{at, end, 512},
 			{at.Add(-time.Second), at.Add(-time.Nanosecond), 512},
 		} {
-			got := agg.ContinuousSwapIn(tc.from, tc.to, raw)
+			var gaps FreezeGaps
+			agg.RememberGaps(tc.from, tc.from, tc.to, 0, &gaps)
+			got := gaps.ContinuousSwapIn(tc.from, tc.to, raw)
 			if got["/browser"] != tc.want || got["/stable"] != 100 || raw["/browser"] != 512 {
 				t.Fatalf("window (%v, %v]: filtered=%v raw=%v", tc.from, tc.to, got, raw)
 			}
@@ -442,7 +446,9 @@ func TestFreezeRowsRecoverSavedTotalWithoutRevivingGap(t *testing.T) {
 		if !visible {
 			stale.Add(tr.Sample(end, groups[:1]))
 		}
-		rows, _ := stale.FreezeRows(at, end, stale.ContinuousSwapIn(at, end, swapIn), saved...)
+		var gaps FreezeGaps
+		stale.RememberGaps(at, at, end, 0, &gaps)
+		rows, _ := stale.FreezeRows(at, end, gaps.ContinuousSwapIn(at, end, swapIn), saved...)
 		if len(rows) != 1 || rows[0].Matched != 16<<20 || !rows[0].At.Equal(at.Add(2*time.Second)) || (len(rows[0].Victims) > 0) != visible || visible && rows[0].Victims[0].Matched != 16<<20 {
 			t.Fatalf("visible=%t, recovered: %+v", visible, rows)
 		}
@@ -464,7 +470,9 @@ func TestFreezeRowsBeforeWindowGap(t *testing.T) {
 	a.Add(tr.Sample(at, g[:1]))
 	a.MarkSaved(rev)
 	end := at.Add(2 * time.Second)
-	excluded, after := a.RememberGaps(since, at, end, nil, nil)
+	var gaps FreezeGaps
+	a.RememberGaps(since, at, end, 0, &gaps)
+	excluded, after := gaps.SwapInGaps, gaps.SwapInAfter
 	if excluded["/browser"] || after["/browser"] != at.UnixNano() {
 		t.Fatalf("gap at excluded left boundary: %v %v", excluded, after)
 	}
@@ -477,7 +485,9 @@ func TestFreezeRowsBeforeWindowGap(t *testing.T) {
 	}
 	_, rev = a.Snapshot()
 	a.MarkSaved(rev)
-	if _, saved := a.RememberGaps(since, at, end, nil, nil); len(saved) != 0 {
+	var persisted FreezeGaps
+	a.RememberGaps(since, at, end, 0, &persisted)
+	if saved := persisted.SwapInAfter; len(saved) != 0 {
 		t.Fatalf("already persisted gaps copied into a new freeze: %v", saved)
 	}
 }

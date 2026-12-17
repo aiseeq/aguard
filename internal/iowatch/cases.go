@@ -72,13 +72,12 @@ type Case struct {
 // UserFreeze is an observed user-visible freeze. It is deliberately independent of
 // the machine-wide PSI case counters and carries only the evidence needed by reports.
 type UserFreeze struct {
-	Sources             []UserFreezeSource  `json:"sources"`
-	InputAgeMS          *int64              `json:"input_age_ms,omitempty"`
-	InputUnknown        bool                `json:"input_unknown,omitempty"`
-	Machine             []MachineSecond     `json:"machine,omitempty"`
-	Evidence            *UserFreezeEvidence `json:"evidence,omitempty"`
-	SwapInGaps          map[string]bool     `json:"swapin_gaps,omitempty"`  // paths lost within this freeze's expanding window
-	SwapInAfter         map[string]int64    `json:"swapin_after,omitempty"` // last disappearance before the window, Unix ns
+	Sources      []UserFreezeSource  `json:"sources"`
+	InputAgeMS   *int64              `json:"input_age_ms,omitempty"`
+	InputUnknown bool                `json:"input_unknown,omitempty"`
+	Machine      []MachineSecond     `json:"machine,omitempty"`
+	Evidence     *UserFreezeEvidence `json:"evidence,omitempty"`
+	evictors.FreezeGaps
 	Evictors            []UserFreezeEvictor `json:"evictors,omitempty"`
 	EvictorLoadError    string              `json:"evictor_load_error,omitempty"`
 	EvictorTimesMissing bool                `json:"evictor_times_missing,omitempty"`
@@ -124,6 +123,7 @@ func CloneCases(cases []Case) []Case {
 		uf := *cases[i].UserFreeze
 		uf.SwapInGaps = maps.Clone(uf.SwapInGaps)
 		uf.SwapInAfter = maps.Clone(uf.SwapInAfter)
+		uf.SwapInNext = maps.Clone(uf.SwapInNext)
 		uf.Sources = slices.Clone(uf.Sources)
 		uf.Machine = slices.Clone(uf.Machine)
 		for j := range uf.Machine {

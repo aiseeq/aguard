@@ -982,6 +982,13 @@ func (s *ioService) refreshUserFreezeSnapshots(now time.Time) {
 	}
 }
 
+// Со случаем сохраняем и разрывы до первого снимка, и разрывы за его
+// границами, которые могут попасть в окно после запоздалого KWin.
+func (s *ioService) rememberFreezeGaps(c *iowatch.Case) {
+	from, to := c.Start.Add(-userFreezeOverlapWindow), c.End.Add(userFreezeOverlapWindow)
+	s.evictors.RememberGaps(c.End.Add(-24*time.Hour), from, to, userFreezeMerge, &c.UserFreeze.FreezeGaps)
+}
+
 // Срезы по группам и процессам берём за то же окно, что и посекундный ряд.
 // Рост anon после конца фриза в кандидаты не включаем, даже в том же часу.
 func (s *ioService) captureUserFreezeEvidence(c *iowatch.Case) {
@@ -1012,20 +1019,12 @@ func (s *ioService) captureUserFreezeEvidence(c *iowatch.Case) {
 	if s.evictors == nil {
 		return
 	}
-	since := c.End.Add(-24 * time.Hour)
-	from, to := c.Start.Add(-userFreezeOverlapWindow), c.End.Add(userFreezeOverlapWindow)
-	uf.SwapInGaps, uf.SwapInAfter = s.evictors.RememberGaps(since, from, to, uf.SwapInGaps, uf.SwapInAfter)
+	s.rememberFreezeGaps(c)
 	var swapIn map[string]int64
-	if uf.Evidence != nil {
-		swapIn = s.evictors.ContinuousSwapIn(from, to, uf.Evidence.SwapInPaths)
-		for path := range swapIn {
-			// При сдвиге начала прежний разрыв может оказаться внутри окна.
-			if uf.SwapInGaps[path] || uf.SwapInAfter[path] > from.UnixNano() {
-				delete(swapIn, path)
-			}
-		}
+	if e := uf.Evidence; e != nil {
+		swapIn = uf.ContinuousSwapIn(c.Start.Add(-userFreezeOverlapWindow), c.End.Add(userFreezeOverlapWindow), e.SwapInPaths)
 	}
-	rows, missing := s.evictors.FreezeRowsAfter(since, c.End, swapIn, uf.SwapInAfter, uf.Evictors...)
+	rows, missing := s.evictors.FreezeRowsAfter(c.End.Add(-24*time.Hour), c.End, swapIn, uf.SwapInAfter, uf.Evictors...)
 	uf.EvictorTimesMissing = uf.EvictorTimesMissing || missing
 	uf.Evictors = nil
 	// Keep the general ranking for letters and every linked candidate for

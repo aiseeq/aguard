@@ -192,11 +192,17 @@ func TestFreezeWindowCapacityEviction(t *testing.T) {
 }
 
 func TestUserFreezeGapClone(t *testing.T) {
-	cases := []Case{{UserFreeze: &UserFreeze{SwapInGaps: map[string]bool{"/chrome": true}, SwapInAfter: map[string]int64{"/other": 42}}}}
+	uf := &UserFreeze{}
+	uf.SwapInGaps = map[string]bool{"/chrome": true}
+	uf.SwapInAfter = map[string]int64{"/other": 42}
+	uf.SwapInNext = map[string]int64{"/other": 123}
+	cases := []Case{{UserFreeze: uf}}
 	cloned := CloneCases(cases)
 	delete(cases[0].UserFreeze.SwapInGaps, "/chrome")
 	delete(cases[0].UserFreeze.SwapInAfter, "/other")
-	if !cloned[0].UserFreeze.SwapInGaps["/chrome"] || cloned[0].UserFreeze.SwapInAfter["/other"] != 42 {
+	delete(cases[0].UserFreeze.SwapInNext, "/other")
+	got := cloned[0].UserFreeze
+	if !got.SwapInGaps["/chrome"] || got.SwapInAfter["/other"] != 42 || got.SwapInNext["/other"] != 123 {
 		t.Fatal("saved exclusion shared between snapshots")
 	}
 }

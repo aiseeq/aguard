@@ -554,7 +554,7 @@ func (s *ioService) saveStop(now time.Time) {
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
 	s.saveSeq.Add(1) // ждущая замка часовая копия старше этой: не пишется
-	if err := iowatch.SaveCases(s.path, s.kept(now)); err != nil {
+	if err := iowatch.SaveCases(s.path, s.casesForSave(now)); err != nil {
 		s.a.warn("io", "сводки случаев при остановке", "err", err)
 	} else if err := s.saveKwinCursor(s.kwinCursor); err != nil {
 		s.a.warn("io", "курсор журнала kwin при остановке", "err", err)
@@ -697,6 +697,18 @@ func (s *ioService) kept(now time.Time) []iowatch.Case {
 	return s.cases
 }
 
+// Агрегат пишется независимо и может остаться старым. Перед каждой
+// записью случаев обновляем только отметки разрывов, не закрывая окна.
+func (s *ioService) casesForSave(now time.Time) []iowatch.Case {
+	cases := s.kept(now)
+	for i := range cases {
+		if cases[i].UserFreeze != nil {
+			s.rememberFreezeGaps(&cases[i])
+		}
+	}
+	return cases
+}
+
 // keptCover — учёт в сроке cases_keep на now.
 func (s *ioService) keptCover(now time.Time) iowatch.CoverRecord {
 	s.cover.Trim(now.Add(-s.keepCfg().CasesKeep.D()))
@@ -726,7 +738,7 @@ func (s *ioService) keptProfiles(now time.Time) []iowatch.Profile {
 // save — часовая копия сводок, профилей и учёта покрытия в файлы своей горутиной.
 func (s *ioService) save() {
 	now := time.Now()
-	cases, profiles, cover := iowatch.CloneCases(s.kept(now)), slices.Clone(s.keptProfiles(now)), s.keptCover(now)
+	cases, profiles, cover := iowatch.CloneCases(s.casesForSave(now)), slices.Clone(s.keptProfiles(now)), s.keptCover(now)
 	seq, cursor := s.saveSeq.Add(1), s.kwinCursor
 	go func() {
 		s.saveMu.Lock()

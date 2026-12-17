@@ -158,11 +158,11 @@ func TestUserFreezeMovedEndDropsExpiredCandidate(t *testing.T) {
 }
 
 func TestUserFreezeCompactAfterPause(t *testing.T) {
-	checkCompactAfterPause(t, 15, "agent-project", false)
+	checkCompactAfterPause(t, 15, "agent-project", false, "chrome")
 }
 
 func TestProbeCompact(t *testing.T) {
-	checkCompactAfterPause(t, 20, "agent-aguard-freeze-report-gaps-1214", false)
+	checkCompactAfterPause(t, 20, "agent-aguard-freeze-report-gaps-1214", false, "chrome")
 }
 
 func TestCompactCandidateNameSuffix(t *testing.T) {
@@ -179,14 +179,17 @@ func TestCompactCandidateNameSuffix(t *testing.T) {
 }
 
 func TestFreezeCompactWarnings(t *testing.T) {
+	const prefix = "agent-aguard-freeze-report-gaps-1214"
 	for _, count := range []int{20, 21} {
-		t.Run(fmt.Sprint(count), func(t *testing.T) {
-			checkCompactAfterPause(t, count, "agent-aguard-freeze-report-gaps-1214", true)
-		})
+		for _, victim := range []string{"chrome", "plasmashell", "org.kde.plasmashell", "org.chromium.Chromium", prefix, strings.Repeat("я", 24)} {
+			t.Run(fmt.Sprintf("%d/%s", count, victim), func(t *testing.T) {
+				checkCompactAfterPause(t, count, prefix, true, victim)
+			})
+		}
 	}
 }
 
-func checkCompactAfterPause(t *testing.T, count int, prefix string, partial bool) {
+func checkCompactAfterPause(t *testing.T, count int, prefix string, partial bool, victim string) {
 	t.Helper()
 	at := time.Date(2026, 12, 12, 19, 56, 8, 0, time.Local)
 	s, _ := freezeReportService(t, at)
@@ -211,7 +214,7 @@ func checkCompactAfterPause(t *testing.T, count int, prefix string, partial bool
 		when := at.Add(time.Duration(60-count+i) * time.Minute)
 		path := "/user.slice/user-1000.slice/user@1000.service/agents.slice/" + prefix + name(i)
 		uf := &iowatch.UserFreeze{SnapshotComplete: true, Evictors: []iowatch.UserFreezeEvictor{{Cgroup: path, At: at, Matched: 8 << 20}},
-			Evidence: &iowatch.UserFreezeEvidence{From: when.Add(-20 * time.Second), To: when.Add(20 * time.Second), CgroupSwapIn: []iowatch.Ranked{{Name: "chrome", Value: 300}}, ProcessMajflt: []iowatch.Ranked{{Name: "chrome(42)", Value: 11}}},
+			Evidence: &iowatch.UserFreezeEvidence{From: when.Add(-20 * time.Second), To: when.Add(20 * time.Second), CgroupSwapIn: []iowatch.Ranked{{Name: victim, Value: 300}}, ProcessMajflt: []iowatch.Ranked{{Name: "chrome(42)", Value: 11}}},
 			Machine:  []iowatch.MachineSecond{{At: when, SwapIn: 300, SwapOut: new(swapOut)}}}
 		if i == 2 {
 			uf.EvictorLoadError = "failed to read evictors"
@@ -254,7 +257,7 @@ func checkCompactAfterPause(t *testing.T, count int, prefix string, partial bool
 	if partial {
 		for part, want := range map[string]int{
 			"неполное окно": 2, "без времени": 2, "связь не доказана": count,
-			"swap-in chrome 300 стр": count, "8.0 МиБ, " + at.Format("02.01 15:04:05"): count,
+			"swap-in " + victim + " 300 стр": count, "8.0 МиБ, " + at.Format("02.01 15:04:05"): count,
 		} {
 			if got := strings.Count(msg, part); got != want {
 				t.Errorf("%q appears %d times, want %d", part, got, want)

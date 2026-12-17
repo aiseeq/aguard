@@ -576,38 +576,58 @@ func (a *Aggregate) TimedRows(since, until time.Time, top int) ([]TimedRow, bool
 	return a.timedRows(since, until, top, victimFilter{}, nil)
 }
 
-// RememberGaps keeps exclusions even for paths whose first swap-in will
-// arrive later. Before the window only unsaved gaps need a backup: a file
-// acknowledging the gap has already cleared the old path from its samples.
-func (a *Aggregate) RememberGaps(since, from, to time.Time, excluded map[string]bool, after map[string]int64) (map[string]bool, map[string]int64) {
-	saved := a.saved.Load()
-	for path, gap := range a.gaps {
-		if gap > to.UnixNano() || gap < since.UnixNano() {
-			continue
-		}
-		if gap > from.UnixNano() {
-			if excluded == nil {
-				excluded = make(map[string]bool)
-			}
-			excluded[path] = true
-		} else if a.gapRevision[path] > saved {
-			if after == nil {
-				after = make(map[string]int64)
-			}
-			after[path] = max(after[path], gap)
-		}
-	}
-	return excluded, after
+// FreezeGaps follows one expanding freeze window. A disappearance on either
+// side must survive a later disappearance of the same path in the aggregate.
+type FreezeGaps struct {
+	SwapInGaps  map[string]bool  `json:"swapin_gaps,omitempty"`  // inside (from, to]
+	SwapInAfter map[string]int64 `json:"swapin_after,omitempty"` // last at or before from, Unix ns
+	SwapInNext  map[string]int64 `json:"swapin_next,omitempty"`  // first after to, Unix ns
 }
 
-// ContinuousSwapIn excludes paths that disappeared in the recorder's (from, to]
-// window. Keep the raw swap-in evidence intact for reporting and later snapshots.
-func (a *Aggregate) ContinuousSwapIn(from, to time.Time, swapIn map[string]int64) map[string]int64 {
-	paths := maps.Clone(swapIn)
-	for path := range paths {
-		if gap, ok := a.gaps[path]; ok && gap > from.UnixNano() && gap <= to.UnixNano() {
-			delete(paths, path)
+// RememberGaps also keeps gaps within reach of a late extension, even when
+// the path has no swap-in yet. Older gaps only need backing up until the
+// aggregate containing the cleared paths is on disk.
+func (a *Aggregate) RememberGaps(since, from, to time.Time, extension time.Duration, g *FreezeGaps) {
+	if a == nil {
+		return // cases can be saved without a running collector
+	}
+	saved := a.saved.Load()
+	left, right := from.Add(-extension).UnixNano(), to.Add(extension).UnixNano()
+	for path, gap := range a.gaps {
+		switch {
+		case gap > right || gap < since.UnixNano() || g.SwapInGaps[path]:
+			continue
+		case gap > to.UnixNano():
+			if g.SwapInNext == nil {
+				g.SwapInNext = make(map[string]int64)
+			}
+			if next, ok := g.SwapInNext[path]; !ok || gap < next {
+				g.SwapInNext[path] = gap
+			}
+		case gap > from.UnixNano():
+			if g.SwapInGaps == nil {
+				g.SwapInGaps = make(map[string]bool)
+			}
+			g.SwapInGaps[path] = true
+		case gap > left || a.gapRevision[path] > saved:
+			if g.SwapInAfter == nil {
+				g.SwapInAfter = make(map[string]int64)
+			}
+			g.SwapInAfter[path] = max(g.SwapInAfter[path], gap)
 		}
+	}
+}
+
+// ContinuousSwapIn applies all recorded gaps once, against the actual window.
+// Keep the raw pages intact for reporting and subsequent extensions.
+func (g *FreezeGaps) ContinuousSwapIn(from, to time.Time, swapIn map[string]int64) map[string]int64 {
+	paths := make(map[string]int64, len(swapIn))
+	for path, pages := range swapIn {
+		next, hasNext := g.SwapInNext[path]
+		if g.SwapInGaps[path] || g.SwapInAfter[path] > from.UnixNano() || hasNext && next <= to.UnixNano() {
+			continue
+		}
+		paths[path] = pages
 	}
 	return paths
 }

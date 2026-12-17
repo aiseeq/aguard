@@ -701,20 +701,39 @@ func (s *ioService) shortLeadLetter(act ioroute.Action, full []iowatch.Case, own
 	const minLine = len("- 02.01 15:04:05") + 6 // перевод строки в оценке truncateJSON
 	n := min(len(act.Cases), max(1, available/minLine))
 	cases := slices.Clone(act.Cases[len(act.Cases)-n:])
-	share := available/max(n, 1) - jsonTextSize("- \n")
+	available -= n * jsonTextSize("- \n")
+	// Сначала оставляем место под предупреждения и первую жертву каждого фриза.
+	// Только остаток делим поровну, чтобы эти строки не вытесняли номер
+	// кандидата в одном блоке при свободном месте в соседних.
+	const minHeader = 64
+	freezes := make([]*iowatch.Case, n)
+	reserved := make([]int, n)
+	left := available
 	for i := range cases {
-		rc := &cases[i]
-		if share < 64 {
-			rc.Text = rc.Start.Format("02.01 15:04:05")
+		if !cases[i].UserFreeze || available < n*minHeader {
 			continue
 		}
-		if rc.UserFreeze {
-			if c := s.freezeForLetter(rc.Start); c != nil {
-				rc.Text = shortFreezeText(rc.Text, c, share)
-				continue
-			}
+		if c := s.freezeForLetter(cases[i].Start); c != nil {
+			freezes[i] = c
+			reserved[i] = jsonTextSize(tightFreezeWarnings(c.UserFreeze)) + jsonTextSize(compactFreezeVictim(c.UserFreeze))
+			left -= reserved[i]
 		}
-		rc.Text = truncateJSON(rc.Text, share)
+	}
+	if left < n*minHeader {
+		clear(reserved)
+		left = available
+	}
+	share := left / max(n, 1)
+	for i := range cases {
+		rc := &cases[i]
+		switch {
+		case share < minHeader:
+			rc.Text = rc.Start.Format("02.01 15:04:05")
+		case freezes[i] != nil:
+			rc.Text = shortFreezeText(rc.Text, freezes[i], share+reserved[i])
+		default:
+			rc.Text = truncateJSON(rc.Text, share)
+		}
 	}
 	var b strings.Builder
 	b.WriteString(heading)
@@ -775,26 +794,34 @@ func freezeSecondLine(row *iowatch.MachineSecond) string {
 	return fmt.Sprintf("\n  %s: %s", row.At.Format("15:04:05"), freezeSwap(row))
 }
 
+const compactNameBytes = 48 // место на имя жертвы или процесса в коротком письме
+
+func compactFreezeVictim(uf *iowatch.UserFreeze) string {
+	if uf.Evidence == nil || len(uf.Evidence.CgroupSwapIn) == 0 {
+		return ""
+	}
+	top := uf.Evidence.CgroupSwapIn[0]
+	return fmt.Sprintf("swap-in %s %d стр", truncateJSON(top.Name, compactNameBytes), top.Value)
+}
+
+func missingEvictorTimes(uf *iowatch.UserFreeze) bool {
+	return uf.EvictorTimesMissing || slices.ContainsFunc(uf.Evictors, func(row iowatch.UserFreezeEvictor) bool { return row.At.IsZero() })
+}
+
 func compactFreezeText(header string, c *iowatch.Case, budget int) string {
 	uf := c.UserFreeze
-	const nameBytes = 48 // место на имя жертвы или процесса в коротком письме
 	var b strings.Builder
 	b.WriteString(truncateJSON(header, 80))
 	if uf.EvictorLoadError != "" {
 		b.WriteString("\n  Ошибка загрузки сводки.")
 	}
-	missing := uf.EvictorTimesMissing || slices.ContainsFunc(uf.Evictors, func(row iowatch.UserFreezeEvictor) bool { return row.At.IsZero() })
-	if missing {
+	if missingEvictorTimes(uf) {
 		b.WriteString("\n  Вклады без времени пропущены.")
 	}
 	if uf.Evidence != nil && uf.Evidence.Partial {
 		b.WriteString("\n  Детали: неполное окно.")
 	}
-	var victim string
-	if e := uf.Evidence; e != nil && len(e.CgroupSwapIn) > 0 {
-		top := e.CgroupSwapIn[0]
-		victim = fmt.Sprintf("swap-in %s %d стр", truncateJSON(top.Name, nameBytes), top.Value)
-	}
+	victim := compactFreezeVictim(uf)
 	if i := slices.IndexFunc(uf.Evictors, func(row iowatch.UserFreezeEvictor) bool { return !row.At.IsZero() }); i >= 0 {
 		row := &uf.Evictors[i]
 		label := "\n  Кандидат (рост anon и свопа, связь не доказана): "
@@ -802,7 +829,7 @@ func compactFreezeText(header string, c *iowatch.Case, budget int) string {
 		left := budget - jsonTextSize(b.String())
 		name := compactCandidateName(row.Cgroup, 64)
 		if victim != "" && jsonTextSize(label+name+match+"\n  "+victim) > left {
-			if text := tightFreezeText(c, missing, row.Cgroup, match, victim, budget); text != "" {
+			if text := tightFreezeText(c, row.Cgroup, match, victim, budget); text != "" {
 				return text
 			}
 		}
@@ -823,7 +850,7 @@ func compactFreezeText(header string, c *iowatch.Case, budget int) string {
 			b.WriteString("\n  " + victim)
 		}
 		if len(e.ProcessMajflt) > 0 {
-			fmt.Fprintf(&b, ", majflt %s %d", truncateJSON(e.ProcessMajflt[0].Name, nameBytes), e.ProcessMajflt[0].Value)
+			fmt.Fprintf(&b, ", majflt %s %d", truncateJSON(e.ProcessMajflt[0].Name, compactNameBytes), e.ProcessMajflt[0].Value)
 		}
 	} else {
 		b.WriteString("\n  Детальные данные окна не сохранены.")
@@ -831,20 +858,24 @@ func compactFreezeText(header string, c *iowatch.Case, budget int) string {
 	return truncateJSON(b.String(), budget)
 }
 
+func tightFreezeWarnings(uf *iowatch.UserFreeze) string {
+	var warnings string
+	if uf.EvictorLoadError != "" {
+		warnings += ", ошибка загрузки сводки"
+	}
+	if uf.Evidence != nil && uf.Evidence.Partial {
+		warnings += ", неполное окно"
+	}
+	if missingEvictorTimes(uf) {
+		warnings += ", без времени — пропуск"
+	}
+	return warnings
+}
+
 // В тесной сводке сокращаем заголовок и подписи. До обрезки пути
 // резервируем место для суммы, времени вклада и первой жертвы swap-in.
-func tightFreezeText(c *iowatch.Case, missing bool, path, match, victim string, budget int) string {
-	header := "фриз " + c.Start.Format("02.01 15:04:05")
-	uf := c.UserFreeze
-	if uf.EvictorLoadError != "" {
-		header += ", ошибка загрузки сводки"
-	}
-	if uf.Evidence.Partial {
-		header += ", неполное окно"
-	}
-	if missing {
-		header += ", без времени — пропуск"
-	}
+func tightFreezeText(c *iowatch.Case, path, match, victim string, budget int) string {
+	header := "фриз " + c.Start.Format("02.01 15:04:05") + tightFreezeWarnings(c.UserFreeze)
 	header += "\n  Кандидат (связь не доказана): "
 	tail := match + ", " + victim
 	name := compactCandidateName(path, budget-jsonTextSize(header+tail))
