@@ -1551,8 +1551,12 @@ func measureWith(h Hooks, path string, ctx context.Context, yield func(context.C
 
 func eligibleReason(i Candidate, age time.Duration, live, transcripts, links map[string]bool) string {
 	id := strings.ToLower(i.ID)
-	if live[id] || live[i.ID] || transcripts[id] || transcripts[i.ID] {
+	if live[id] || live[i.ID] {
 		return "живая сессия"
+	}
+	// Свежий транскрипт или упоминание пути — не живой процесс: в отчёте прохода это отдельная причина, чтобы старые папки без процесса не числились живыми (тикет claude-tmp-dead-1215).
+	if transcripts[id] || transcripts[i.ID] {
+		return "свежий транскрипт или упоминание"
 	}
 	if links[id] || links[i.ID] {
 		return "ссылка из открытого тикета"

@@ -2935,7 +2935,7 @@ func TestPruneSyntheticTreeSafety(t *testing.T) {
 	if len(r.Items) != 2 || !exists(t, filepath.Join(c.Root, "-project", oldID)) || !exists(t, linked) {
 		t.Fatalf("log changed fixture or missed candidates: %+v", r)
 	}
-	if r.Items[0].Reason != "живая сессия" {
+	if r.Items[0].Reason != "свежий транскрипт или упоминание" {
 		t.Errorf("transcript liveness=%q", r.Items[0].Reason)
 	}
 	c.Mode = ModeAct
@@ -3160,7 +3160,7 @@ func TestPruneTranscriptOldIDAfterClearAndReadOnlyFreshness(t *testing.T) {
 	if r.Err != nil {
 		t.Fatal(r.Err)
 	}
-	if r.Items[0].Reason != "живая сессия" || !exists(t, filepath.Join(c.Root, "-project", oldID)) {
+	if r.Items[0].Reason != "свежий транскрипт или упоминание" || !exists(t, filepath.Join(c.Root, "-project", oldID)) {
 		t.Fatalf("scratchpad old ID not protected: %+v", r)
 	}
 	afterInfo, err := os.Stat(p)
