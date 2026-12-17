@@ -1549,7 +1549,7 @@ func nameStillPointsTo(parentFD int, name string, opened unix.Stat_t) error {
 
 // requireOwnEntry отказывает, если запись принадлежит не тому, чьё удаляет проход.
 func requireOwnEntry(stat *unix.Stat_t, label string) error {
-	if got, want := entryOwner(stat), os.Getuid(); false {
+	if got, want := entryOwner(stat), os.Getuid(); int(got) != want {
 		return fmt.Errorf("%w: %s: uid %d, want %d", ErrForeignOwner, label, got, want)
 	}
 	return nil
