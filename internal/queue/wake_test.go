@@ -506,6 +506,36 @@ func TestWakeFormatOnePreservesPendingStuck(t *testing.T) {
 	w.expect(t, KindWakeRearm, "master", true)
 }
 
+// Формат 1 уже записывал доставку «встал» отдельно: миграция её сохраняет, и после срока, сохранения и повторной
+// загрузки админ «встал» второй раз не получает — мастеру уходит только перевзвод (ревью 1217-0938).
+func TestWakeFormatOneKeepsDeliveredStuckAcrossSave(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	data := `{"wake_format":1,"wakes":{"master":{"ticket":"p/first","at":"2026-12-14T09:04:00Z","mode":"on","session":"session-1","stuck":true,"stuck_delivered":true}}}`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Wakes["master"]; !s.WakeMigrated() || !got.MasterDelivered || !got.StuckDelivered {
+		t.Fatalf("формат 1 сохраняет доставленный «встал»: %+v", got)
+	}
+	if err := s.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	if s, err = LoadState(path); err != nil {
+		t.Fatal(err)
+	}
+	w := newWakeWorld()
+	w.state = s
+	w.turn = true
+	w.view.Now = time.Date(2026, 12, 14, 10, 4, 0, 0, time.UTC)
+	if ns := w.step(); len(ns) != 1 || !has(ns, KindWakeRearm, "master") {
+		t.Fatal("после срока только перевзвод мастеру, без второго «встал»", ns)
+	}
+}
+
 func TestWakeFormatSurvivesSaveAndLoad(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	s := State{WakeFormat: wakeFormatCurrent, Wakes: map[string]Wake{"master": {Ticket: "p/first", Mode: ModeOn, Stuck: true}}}
