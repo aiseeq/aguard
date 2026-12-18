@@ -305,7 +305,7 @@ func TestCollectorGapWindow(t *testing.T) {
 		}
 	}
 	a.Prune(end.Add(28 * time.Hour))
-	if len(a.gaps) != 0 || len(a.Hours[0].SwapGaps) != 0 || len(snap.Hours[0].SwapGaps) != 1 {
+	if len(a.gaps) != 0 || len(a.gapRevision) != 0 || len(a.Hours[0].SwapGaps) != 0 || len(snap.Hours[0].SwapGaps) != 1 {
 		t.Fatal("gap retention or snapshot isolation")
 	}
 }
@@ -489,5 +489,65 @@ func TestFreezeRowsBeforeWindowGap(t *testing.T) {
 	a.RememberGaps(since, at, end, 0, &persisted)
 	if saved := persisted.SwapInAfter; len(saved) != 0 {
 		t.Fatalf("already persisted gaps copied into a new freeze: %v", saved)
+	}
+	a.Prune(end)
+	if len(a.gapRevision) != 0 || a.gaps["/browser"] != at.UnixNano() {
+		t.Fatal("only the pending revision should be cleared after save")
+	}
+}
+
+// After the aggregate clears a path, the absence of a pair no longer shows
+// whether the freeze itself retained the gap for a later extension.
+func TestFreezeGapExtension(t *testing.T) {
+	from := time.Unix(1800000000, 0)
+	to := from.Add(40 * time.Second)
+	const step = 10 * time.Second
+	since := from.Add(-time.Hour)
+	left, right := from.Add(-step), to.Add(step)
+	a := NewAggregate()
+	a.gaps = map[string]int64{
+		"/before":  left.UnixNano(),
+		"/left":    left.Add(time.Nanosecond).UnixNano(),
+		"/end":     to.UnixNano(),
+		"/right":   right.UnixNano(),
+		"/beyond":  right.Add(time.Nanosecond).UnixNano(),
+		"/expired": since.Add(-time.Nanosecond).UnixNano(),
+	}
+	a.gapRevision = map[string]uint64{"/expired": 1}
+	var gaps FreezeGaps
+	a.RememberGaps(since, from, to, step, &gaps)
+	if !gaps.SwapInGaps["/end"] ||
+		len(gaps.SwapInAfter) != 1 || gaps.SwapInAfter["/left"] != a.gaps["/left"] ||
+		len(gaps.SwapInNext) != 1 || gaps.SwapInNext["/right"] != right.UnixNano() {
+		t.Fatalf("extension limits: %+v", gaps)
+	}
+	raw := map[string]int64{"/left": 10, "/right": 20}
+	if got := gaps.ContinuousSwapIn(left.Add(time.Nanosecond), right.Add(-time.Nanosecond), raw); len(got) != 2 {
+		t.Fatalf("excluded before extension reached gap: %v", got)
+	}
+	// A second disappearance cannot postpone the first exclusion.
+	a.gaps["/end"] = right.UnixNano()
+	a.gaps["/right"] = right.Add(time.Second).UnixNano()
+	a.RememberGaps(since, from, to.Add(time.Second), step, &gaps)
+	if _, duplicate := gaps.SwapInNext["/end"]; duplicate {
+		t.Fatal("stored another gap for an already excluded path")
+	}
+	if got := gaps.ContinuousSwapIn(left, right, raw); len(got) != 0 {
+		t.Fatalf("included after extension reached gap: %v", got)
+	}
+}
+
+func TestFreezeSavedVictimGap(t *testing.T) {
+	at := time.Unix(1800000000, 0)
+	end := at.Add(time.Second)
+	old := TimedRow{Cgroup: "/worker", At: end, Matched: 11 << 20, Victims: []Victim{
+		{"/old", 8 << 20, at},
+		{"/new", 3 << 20, end},
+	}}
+	pages := map[string]int64{"/old": 512, "/new": 10}
+	after := map[string]int64{"/old": at.UnixNano(), "/new": at.UnixNano()}
+	rows, _ := NewAggregate().FreezeRowsAfter(at, end, pages, after, old)
+	if len(rows) != 1 || rows[0].Matched != old.Matched || !slices.Equal(rows[0].Victims, old.Victims[1:]) {
+		t.Fatalf("saved total and contributions after the gap: %+v", rows)
 	}
 }

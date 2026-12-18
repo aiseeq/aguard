@@ -144,31 +144,21 @@ func TestFreezeStaleVictim(t *testing.T) {
 	}
 }
 
-func TestFreezeKWinAfterVictimGone(t *testing.T) {
-	at := time.Now().Truncate(time.Second)
-	s, _ := freezeReportService(t, at)
-	sample := freezeVictims(s, at)
-	s.rec.Detail(iowatch.Step{At: at, Cgroups: []iowatch.Cgroup{{Path: "/browser", SwapIn: 512}}})
-	s.refreshUserFreezeSnapshots(at.Add(21 * time.Second))
-	sample(23, false)
-	if !s.acceptUserFreezeAt(iowatch.UserFreezeSource{Kind: "kwin", At: at.Add(-4 * time.Second)}, newInputObserver(), at.Add(24*time.Second)) {
-		t.Fatal("KWin rejected")
-	}
-	s.refreshUserFreezeSnapshots(at.Add(25 * time.Second))
-	c := &s.cases[0]
-	var report bytes.Buffer
-	writeUserFreezeCase(&report, c)
-	rows := c.UserFreeze.Evictors
-	if len(rows) != 1 || len(rows[0].Victims) != 1 || rows[0].Victims[0].Matched != 8<<20 ||
-		!rows[0].Victims[0].At.Equal(at.Add(-time.Minute)) || !strings.Contains(report.String(), "swap-in /browser, совпало 8.0 МиБ") {
-		t.Fatalf("lost historical pair: %+v", rows)
-	}
+func TestRevDoubleGap(t *testing.T) {
+	checkFreezeLeftGaps(t, -29, -25, -10)
 }
 
-func TestRevDoubleGap(t *testing.T) {
+// Two late KWin events move the start past a gap outside the first extension.
+// A matching candidate total must not bring back the old victim.
+func TestReview2RepeatedLeft(t *testing.T) {
+	checkFreezeLeftGaps(t, -37, -35, -9, -18)
+}
+
+func checkFreezeLeftGaps(t *testing.T, pagesAt, gone int, events ...int) {
+	t.Helper()
 	for _, persist := range []bool{true, false} {
 		t.Run(fmt.Sprint(persist), func(t *testing.T) {
-			at := time.Now().Truncate(time.Second).Add(-30 * time.Second)
+			at := time.Now().Truncate(time.Second).Add(-60 * time.Second)
 			s, _ := freezeReportService(t, at)
 			sec := func(i int) time.Time { return at.Add(time.Duration(i) * time.Second) }
 			tr := evictors.NewTracker(0, 0)
@@ -182,9 +172,9 @@ func TestRevDoubleGap(t *testing.T) {
 				}
 				s.rec.Detail(st)
 			}
-			sample(-29, 2, 512)
-			sample(-25, 1, 0)
-			sample(-22, 2, 0)
+			sample(pagesAt, 2, 512)
+			sample(gone, 1, 0)
+			sample(gone+3, 2, 0)
 			g[0].Anon, g[1].Swap = 8<<20, 8<<20
 			sample(-10, 2, 0)
 			sample(0, 2, 10)
@@ -199,14 +189,21 @@ func TestRevDoubleGap(t *testing.T) {
 				t.Fatal("expected new instance")
 			}
 			sample(23, 1, 0)
-			if !s.acceptUserFreezeAt(iowatch.UserFreezeSource{Kind: "kwin", At: sec(-10)}, newInputObserver(), sec(24)) {
-				t.Fatal("kwin rejected")
+			for _, event := range events {
+				if !s.acceptUserFreezeAt(iowatch.UserFreezeSource{Kind: "kwin", At: sec(event)}, newInputObserver(), sec(24)) {
+					t.Fatal("KWin rejected")
+				}
 			}
 			s.refreshUserFreezeSnapshots(sec(25))
-			var b bytes.Buffer
-			writeUserFreezeCase(&b, c)
-			if c.UserFreeze.Evidence.SwapInPaths["/browser"] != 522 || len(c.UserFreeze.Evictors[0].Victims) != 0 {
-				t.Errorf("gap at -25 in (-30,20], 522 mixed pages must have no pair: %s", b.String())
+			if len(s.cases) != 1 || !s.cases[0].Start.Equal(sec(events[len(events)-1])) {
+				t.Fatal("KWin did not extend the freeze")
+			}
+			c = &s.cases[0]
+			rows := c.UserFreeze.Evictors
+			if c.UserFreeze.Evidence.SwapInPaths["/browser"] != 522 || len(rows) != 1 || rows[0].Matched != 8<<20 || len(rows[0].Victims) != 0 {
+				var b bytes.Buffer
+				writeUserFreezeCase(&b, c)
+				t.Errorf("gap at %ds: 522 mixed pages must have no pair: %s", gone, b.String())
 			}
 		})
 	}

@@ -682,14 +682,19 @@ func (a *Aggregate) timedRows(since, until time.Time, top int, filter victimFilt
 			continue
 		}
 		key := candidateKey{old.Cgroup, old.Session}
-		// A disappearance after the freeze can clear a victim from the
-		// aggregate without changing the candidate's total or time.
-		mergeSavedVictims(pairs, key, filter, old.Victims)
-		current, ok := byKey[key]
-		if !ok || current.Matched < old.Matched || current.At.Before(old.At) {
-			old.Victims = nil
-			byKey[key] = old
+		if current, ok := byKey[key]; ok && current.Matched >= old.Matched && !current.At.Before(old.At) {
+			continue
 		}
+		for _, v := range old.Victims {
+			if filter.allows(v.Cgroup, v.At.UnixNano()) {
+				if pairs[key] == nil {
+					pairs[key] = make(map[string]Victim)
+				}
+				pairs[key][v.Cgroup] = v
+			}
+		}
+		old.Victims = nil
+		byKey[key] = old
 	}
 	rows := make([]TimedRow, 0, len(byKey))
 	for key, row := range byKey {
@@ -714,21 +719,6 @@ func (a *Aggregate) timedRows(since, until time.Time, top int, filter victimFilt
 		rows = rows[:top]
 	}
 	return rows, missing
-}
-
-func mergeSavedVictims(pairs map[candidateKey]map[string]Victim, key candidateKey, filter victimFilter, saved []Victim) {
-	for _, v := range saved {
-		if !filter.allows(v.Cgroup, v.At.UnixNano()) {
-			continue
-		}
-		if pairs[key] == nil {
-			pairs[key] = make(map[string]Victim)
-		}
-		current, ok := pairs[key][v.Cgroup]
-		if !ok || current.Matched < v.Matched || current.At.Before(v.At) {
-			pairs[key][v.Cgroup] = v
-		}
-	}
 }
 
 func addFreezeHour(h *Hour, since, until time.Time, filter victimFilter, byKey map[candidateKey]TimedRow, pairs map[candidateKey]map[string]Victim) bool {
