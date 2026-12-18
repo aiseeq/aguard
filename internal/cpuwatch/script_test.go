@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -213,7 +214,7 @@ func TestRemoteGraftHeavyAiseeKindSnapshotUsesProjectRepo(t *testing.T) {
 	var raw strings.Builder
 	raw.WriteString("##stat\ncpu 1\nprocs_running 1\n##loadavg\n36.50 1 1 5/5 1\n##tasks\n")
 	for i, pid := range []int{429523, 510394, 849355, 662829, 612038} {
-		fmt.Fprintf(&raw, "1\t%d\tlines.test\t/…/graft-heavy-%d.scope/child\t\t\t100\t3\t60\t\t\tlines.test\t/home/aisee/sc2/gotest/s%d/sc2go/bot/lines\taisee:exec:env\tsc2go\n", pid, pid, i+2)
+		fmt.Fprintf(&raw, "1\t%d\tlines.test\t/…/graft-heavy-%d.scope/child\t\t\t100\t3\t60\t\t\tlines.test\t/home/aisee/sc2/gotest/s%d/sc2go/bot/lines\taisee:exec:env\tsc2go\t\n", pid, pid, i+2)
 	}
 	raw.WriteString("##end\n")
 	sample, err := ParseRemote([]byte(raw.String()), time.Now())
@@ -444,6 +445,173 @@ func TestRemoteGraftHeavyRepoFromWorkAndUnknownFallsThroughToSSH(t *testing.T) {
 	}
 }
 
+func TestRemoteGraftHeavyInheritsSingleOwnerWithinScope(t *testing.T) {
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, "git", "sc2go"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := &Resolver{Home: home, MasterForRepo: func(string) (string, error) { return "sc2go-master", nil }}
+	tasks := []Task{
+		{Pid: 101, N: 1, Comm: "compile", Cgroup: "/app-graft.slice/graft-heavy-42.scope/child"},
+		{Pid: 102, N: 1, Comm: "lines.test", Cgroup: "/app-graft.slice/graft-heavy-42.scope/child", RemoteRepo: "sc2go"},
+		{Pid: 105, N: 1, Comm: "linker", Cgroup: "/app-graft.slice/graft-heavy-42.scope/child", RemoteRepo: "sc2go"},
+	}
+	loads := Owners(tasks, r.RemoteOwnerFor(tasks))
+	var total int
+	for _, load := range loads {
+		total += load.N
+	}
+	if len(loads) != 2 || total != 3 {
+		t.Fatalf("inherited scope owner: %+v", loads)
+	}
+	if got := r.RemoteOwnerFor(tasks)(&tasks[2]); got.Master != "sc2go-master" || got.Label != "linker" {
+		t.Fatalf("established same-master owner was overwritten: %+v", got)
+	}
+
+	unknown := []Task{
+		{Pid: 103, N: 1, Comm: "compile", Cgroup: "/user.slice/app-graft.slice/graft-heavy-43.scope/child"},
+		{Pid: 104, N: 1, Comm: "unknown", Cgroup: "/user.slice/app-graft.slice/graft-heavy-43.scope/child"},
+	}
+	loads = Owners(unknown, r.RemoteOwnerFor(unknown))
+	if len(loads) != 1 || loads[0].Owner.Master != "" || loads[0].Owner.Kind != KindOther || loads[0].N != 2 {
+		t.Fatalf("unresolved scope acquired an owner: %+v", loads)
+	}
+}
+
+func TestRemoteGraftHeavyDoesNotInheritAcrossDifferentMasters(t *testing.T) {
+	home := t.TempDir()
+	for _, repo := range []string{"sc2go", "sc2demu"} {
+		if err := os.MkdirAll(filepath.Join(home, "git", repo), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := &Resolver{Home: home, MasterForRepo: func(dir string) (string, error) {
+		if filepath.Base(dir) == "sc2go" {
+			return "sc2go-master", nil
+		}
+		return "sc2demu-master", nil
+	}}
+	tasks := []Task{
+		{Pid: 111, N: 1, Comm: "compile", Cgroup: "/user.slice/app-graft.slice/graft-heavy-44.scope/child"},
+		{Pid: 112, N: 1, Comm: "lines.test", Cgroup: "/user.slice/app-graft.slice/graft-heavy-44.scope/child", RemoteRepo: "sc2go"},
+		{Pid: 113, N: 1, Comm: "demu.test", Cgroup: "/user.slice/app-graft.slice/graft-heavy-44.scope/child", RemoteRepo: "sc2demu"},
+	}
+	loads := Owners(tasks, r.RemoteOwnerFor(tasks))
+	if len(loads) != 3 {
+		t.Fatalf("ambiguous scope unexpectedly merged: %+v", loads)
+	}
+	if got := r.RemoteOwnerFor(tasks)(&tasks[0]); got.Master != "" {
+		t.Fatalf("unresolved process inherited in ambiguous scope: %+v", got)
+	}
+}
+
+func TestRemoteWorkerScopesUseLiveJobsByNameOrID(t *testing.T) {
+	root, jobsDir := t.TempDir(), t.TempDir()
+	units := filepath.Join(root, "agents.slice")
+	unit := "worker-job-1218-0721-frontier-tort3"
+	for _, liveUnit := range []string{unit + ".service", "worker-job-1218-0721-other.service", "worker-job-1218-0721-cache.service"} {
+		if err := os.MkdirAll(filepath.Join(units, liveUnit), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, filepath.Join(jobsDir, "1218-0721-frontier-tort3", "job.json"),
+		`{"id":"1218-0721-frontier-tort3","dir":"/home/aisee/run/w-frontier-tort3","task":"w-frontier-tort3","master":"sc2demu-master","unit":"`+unit+`"}`)
+	write(t, filepath.Join(jobsDir, "1218-0721-other", "job.json"),
+		`{"id":"1218-0721-other","dir":"/home/aisee","task":"unrelated-job","master":"sc2demu-master","unit":"worker-job-1218-0721-other"}`)
+	write(t, filepath.Join(jobsDir, "1218-0721-cache", "job.json"),
+		`{"id":"1218-0721-cache","dir":"/home/aisee/.cache/worktrees/sc2demu","task":"cache-task","master":"sc2demu-master","unit":"worker-job-1218-0721-cache"}`)
+	r := &Resolver{Jobs: &Jobs{Dir: jobsDir, Units: []string{units}}}
+	liveJobs, err := r.Jobs.LiveJobs()
+	if err != nil || len(liveJobs) != 3 {
+		t.Fatalf("live worker jobs = %+v, err=%v", liveJobs, err)
+	}
+	for _, task := range []Task{
+		{Cgroup: "/user.slice/worker-w-frontier-tort3.793059c332a544f5-command.scope"},
+		{Cgroup: "/user.slice/worker-ssh-45823bab-a16b-4c00-98c4-c3ab7ef04d1b.scope", RemoteJobID: "1218-0721-frontier-tort3", Cwd: "/home/aisee/sc2/gotest/sN/sc2go"},
+	} {
+		if got := r.RemoteOwner(&task); got.Master != "sc2demu-master" || got.Kind != KindWorker || got.Label != "w-frontier-tort3" {
+			t.Errorf("RemoteOwner(%+v) = %+v", task, got)
+		}
+	}
+	cacheTask := Task{Cgroup: "/user.slice/worker-ssh-6ed8b234-3f6b-4c78-8f3c-8f9d29f0458b.scope", RemoteJobID: "1218-0721-cache", Cwd: "/home/aisee/.cache/worktrees/sc2demu/pkg"}
+	if got := r.RemoteOwner(&cacheTask); got.Master != "sc2demu-master" || got.Label != "cache-task" {
+		t.Fatalf("exact job id did not resolve: %+v", got)
+	}
+	unknownID := Task{Cgroup: "/user.slice/worker-ssh-6ed8b234-3f6b-4c00-98c4-c3ab7ef04d1b.scope", RemoteJobID: "1218-0721-unknown", Cwd: "/home/aisee/run/w-frontier-tort3/sc2demu"}
+	if got := r.RemoteOwner(&unknownID); got.Master != "" {
+		t.Fatalf("unknown worker job id acquired a foreign master: %+v", got)
+	}
+	noID := Task{Cgroup: "/user.slice/worker-ssh-1193f106-1c13-4cf8-9bc5-3c2b5085dc93.scope", Cwd: "/home/aisee/sc2go"}
+	if got := r.RemoteOwner(&noID); got.Master != "" {
+		t.Fatalf("Dir=/home/aisee acquired a foreign worker process: %+v", got)
+	}
+	// Имя дерева совпало с живым чужим заданием, а номер в Description — другой, уже законченный: мастер — по номеру.
+	write(t, filepath.Join(jobsDir, "1217-0900-w-frontier-tort3", "job.json"),
+		`{"id":"1217-0900-w-frontier-tort3","dir":"/home/aisee/old/w-frontier-tort3","task":"old-tort3","master":"old-master","unit":"worker-job-1217-0900-w-frontier-tort3"}`)
+	for _, scope := range []string{"worker-w-frontier-tort3.793059c332a544f5.scope", "worker-w-frontier-tort3.793059c332a544f5-command.scope"} {
+		ended := Task{Cgroup: "/user.slice/" + scope, RemoteJobID: "1217-0900-w-frontier-tort3"}
+		if got := r.RemoteOwner(&ended); got.Master != "old-master" || got.Label != "old-tort3" {
+			t.Fatalf("ended job took the master of a live job with the same tree name: %+v", got)
+		}
+	}
+	wrongTree := Task{Cgroup: "/user.slice/worker-not-a-task.793059c332a544f5.scope", Cwd: "/home/aisee/.cache/worktrees/sc2demu/pkg"}
+	if got := r.RemoteOwner(&wrongTree); got.Master != "" {
+		t.Fatalf("worker tree scope acquired a cwd-derived master: %+v", got)
+	}
+}
+
+func TestRemoteScriptReadsOnlyExactWorkerDescription(t *testing.T) {
+	root := t.TempDir()
+	p := filepath.Join(root, "p")
+	runtimeDir := filepath.Join(root, "runtime")
+	goodScope := "worker-ssh-12345678-1234-1234-1234-123456789abc.scope"
+	badScope := "worker-ssh-abcdefab-1234-1234-1234-123456789abc.scope"
+	wrongDescriptionScope := "worker-ssh-badc0ffe-1234-1234-1234-123456789abc.scope"
+	for i, tc := range []struct{ scope, description string }{
+		{goodScope, "Description=worker job 1215-1623-w-explicit-defense ssh\n"},
+		{badScope, "Description=worker job 1215-1623-w-explicit-defense ssh\nDescription=untrusted junk\n"},
+		{wrongDescriptionScope, "Description=not a worker task\n"},
+		{"worker-w-frontier-tort3.793059c332a544f5.scope", "[Unit]\nDescription=worker job 1215-1548-w-frontier-tort3\n\n[Scope]\n"},
+		{"worker-w-frontier-tort3.793059c332a544f5-command.scope", "Description=worker job 1215-1548-w-frontier-tort3 command\n"},
+		{"worker-aguard.41c8bad4ec6c421a.scope", "Description=worker pc\n"},
+	} {
+		pid := 51 + i
+		write(t, filepath.Join(p, fmt.Sprint(pid), "task", fmt.Sprint(pid), "stat"), fmt.Sprintf("%d (worker) R 1 2 3\n", pid))
+		write(t, filepath.Join(p, fmt.Sprint(pid), "comm"), "worker\n")
+		write(t, filepath.Join(p, fmt.Sprint(pid), "cgroup"), "0::/user.slice/"+tc.scope+"\n")
+		write(t, filepath.Join(p, fmt.Sprint(pid), "stat"), fmt.Sprintf("%d (worker) R 1 2 3 4 5 6 7 8 9 10 1 1 1 1 1 1 1 1 100\n", pid))
+		write(t, filepath.Join(p, fmt.Sprint(pid), "cmdline"), "worker\x00")
+		write(t, filepath.Join(runtimeDir, "systemd", "transient", tc.scope), tc.description)
+	}
+	write(t, filepath.Join(p, "stat"), "cpu 1\ncpu0 1\nprocs_running 2\n")
+	write(t, filepath.Join(p, "loadavg"), "1 1 1 1/1 1\n")
+	write(t, filepath.Join(p, "uptime"), "100 0\n")
+	sample, err := ParseRemote(runScript(t, root, "tasks"), time.Now())
+	if err != nil {
+		t.Fatalf("noisy worker description broke snapshot parsing: %v", err)
+	}
+	var ids []string
+	for _, task := range sample.Tasks {
+		ids = append(ids, task.RemoteJobID)
+	}
+	want := []string{"1215-1623-w-explicit-defense", "", "", "1215-1548-w-frontier-tort3", "1215-1548-w-frontier-tort3", ""}
+	if !slices.Equal(ids, want) {
+		t.Fatalf("worker job ids from transient descriptions: %q, want %q", ids, want)
+	}
+}
+
+func TestRemoteGraftHeavyProjectRepoTrimsTrailingNewlineFromCwd(t *testing.T) {
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, "git", "sc2go"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := &Resolver{Home: home, MasterForRepo: func(string) (string, error) { return "sc2go-master", nil }}
+	task := Task{Cgroup: "/app-graft.slice/graft-heavy-45.scope", Cwd: "/home/aisee/git/sc2go\n"}
+	if got := r.RemoteOwner(&task); got.Master != "sc2go-master" {
+		t.Fatalf("trailing newline in cwd prevented repo attribution: %+v", got)
+	}
+}
+
 func TestRemoteGraftHeavyScopePIDUsesDigitsAndNestedComponent(t *testing.T) {
 	if component := graftHeavyComponent("/app-graft.slice/sub/graft-heavy-42.scope/child"); component != "graft-heavy-42.scope" {
 		t.Fatalf("nested scope component = %q", component)
@@ -466,7 +634,7 @@ func TestRemoteGraftHeavyScopePIDUsesDigitsAndNestedComponent(t *testing.T) {
 }
 
 func TestParseRemoteEndMarkerIsStandaloneAtEnd(t *testing.T) {
-	row := "1\t7\tname##end\t/app-graft.slice/graft-heavy-7.scope\t\t\t1\t0\t1\t\t\tcmd\t\t\tname##end\n"
+	row := "1\t7\tname##end\t/app-graft.slice/graft-heavy-7.scope\t\t\t1\t0\t1\t\t\tcmd\t\t\tname##end\t\n"
 	full := []byte("##stat\ncpu 1\nprocs_running 1\n##loadavg\n1 1 1 1/1 1\n##tasks\n" + row + "##end\n")
 	sample, err := ParseRemote(full, time.Now())
 	if err != nil {

@@ -616,6 +616,7 @@ func TestForkguardPCWorkerTaskIDFromDescription(t *testing.T) {
 		"junk worker job 1205-1827-fix-bug":        "",
 		"worker job 1205-1827-fix-bug\nextra":      "",
 		"worker job 1205-1827-fix-bug unrelated":   "",
+		"worker job 1205-1827-fix-bug ssh":         "",
 		"worker job 1205-1827-fix-bug\ncommand":    "",
 		"worker job 1205-1827-fix-bug command x":   "",
 	} {

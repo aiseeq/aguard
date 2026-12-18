@@ -100,8 +100,8 @@ func TestReadTasks(t *testing.T) {
 
 func TestParseRemote(t *testing.T) {
 	raw := "##stat\ncpu  1\ncpu0 1\ncpu1 1\nprocs_running 9\n##loadavg\n2.50 2.25 0.75 9/700 4242\n##tasks\n" +
-		"4\t200\tcompile\t" + userSlice + "/app.slice/farm-x.0123456789abcdef.scope\t\t\t2000\t3\t600\t10\t20\tcompile -j\t\t\t\n" +
-		"1\t100\tsh\t/user.slice/user-1000.slice/session-9.scope\t\t10.0.0.1 40000 10.0.0.2 22\t1000\t2\t120\t\t\t\t\t\t\n##end\n"
+		"4\t200\tcompile\t" + userSlice + "/app.slice/farm-x.0123456789abcdef.scope\t\t\t2000\t3\t600\t10\t20\tcompile -j\t\t\t\t\n" +
+		"1\t100\tsh\t/user.slice/user-1000.slice/session-9.scope\t\t10.0.0.1 40000 10.0.0.2 22\t1000\t2\t120\t\t\t\t\t\t\t\n##end\n"
 	s, err := ParseRemote([]byte(raw), time.Now())
 	if err != nil {
 		t.Fatal(err)

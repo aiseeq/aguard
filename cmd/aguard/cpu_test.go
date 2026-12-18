@@ -661,3 +661,25 @@ func TestCPUStateGapAfterRestartAndCorruptState(t *testing.T) {
 		t.Fatalf("после битого состояния окно начинается с нуля: %+v", v)
 	}
 }
+
+// Проход демона, а не только проба -dry-run: compile без хозяина считается мастеру своего scope graft-heavy.
+func TestCpuRoundRemoteHeavyScopeInheritsOwner(t *testing.T) {
+	var logs strings.Builder
+	a := cpuApp(t, &logs)
+	if err := os.MkdirAll(filepath.Join(a.home, "git", "sc2go"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := cpuwatch.Default(a.home)
+	cfg.Mode, cfg.Lead, cfg.After, cfg.Notify = cpuwatch.ModeLog, "lead", 0, 0.5
+	const scope = "/app-graft.slice/graft-heavy-42.scope/child"
+	raw := "##stat\ncpu0 1\ncpu1 1\ncpu2 1\ncpu3 1\nprocs_running 6\n##loadavg\n9.00 9.00 9.00 6/9 1\n##tasks\n" +
+		"5\t101\tcompile\t" + scope + "\t\t\t1\t1\t1\t\t\tcompile\t/tmp/go-build1\t\t\t\n" +
+		"1\t102\tlines.test\t" + scope + "\t\t\t1\t1\t1\t\t\tlines.test\t/home/aisee/git/sc2go\t\tsc2go\t\n##end\n"
+	a.cpuRemoteRead = func(context.Context, *cpuHost, bool) ([]byte, error) { return []byte(raw), nil }
+	r := &cpuwatch.Resolver{Home: a.home, MasterForRepo: func(string) (string, error) { return "sc2go-master", nil }}
+	a.cpuRoundHost(t.Context(), &cfg, r, a.cpuHosts(&cfg)[1])
+	// одна lines.test — 1 из 4 потоков, ниже notify: письмо мастеру выходит только вместе с compile
+	if !strings.Contains(logs.String(), "session=sc2go-master") {
+		t.Fatalf("compile не отнесён к мастеру scope:\n%s", logs.String())
+	}
+}

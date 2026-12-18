@@ -32,16 +32,17 @@ import (
 
 // Task — готовые к работе потоки одного процесса в замере.
 type Task struct {
-	Pid        int
-	N          int    // потоков в состоянии R
-	Comm       string // имя процесса
-	Cgroup     string // путь cgroup v2
-	Cwd        string // рабочий каталог процесса; в удалённом снимке PC
-	GraftKind  string // вид задачи из $XDG_RUNTIME_DIR/graft/heavy/<scope> на PC
-	RemoteRepo string // имя репозитория, найденного по cwd процесса на PC
-	Claude     int    // CLAUDE_PID из окружения: сессия Claude Code, под которой он запущен
-	SSH        string // SSH_CONNECTION из окружения: «адрес порт адрес порт» клиента и сервера
-	Remote     *RemoteStats
+	Pid         int
+	N           int    // потоков в состоянии R
+	Comm        string // имя процесса
+	Cgroup      string // путь cgroup v2
+	Cwd         string // рабочий каталог процесса; в удалённом снимке PC
+	GraftKind   string // вид задачи из $XDG_RUNTIME_DIR/graft/heavy/<scope> на PC
+	RemoteRepo  string // имя репозитория, найденного по cwd процесса на PC
+	RemoteJobID string // id задания worker из Description его scope на PC
+	Claude      int    // CLAUDE_PID из окружения: сессия Claude Code, под которой он запущен
+	SSH         string // SSH_CONNECTION из окружения: «адрес порт адрес порт» клиента и сервера
+	Remote      *RemoteStats
 }
 
 // RemoteStats — лёгкие метрики процесса PC, добавляемые только к уже попавшим в снимок задачам.
@@ -475,11 +476,11 @@ printf '\n##tasks\n'
 	cpu=$(awk -v u="$ut" -v s="$sy" -v h="$hz" 'BEGIN {printf "%.3f", (u+s)/h}')
 	r=; w=; io=$(cat /proc/$p/io 2>/dev/null) && { r=$(printf '%s\n' "$io" | sed -n 's/^rchar:[[:space:]]*//p'); w=$(printf '%s\n' "$io" | sed -n 's/^wchar:[[:space:]]*//p'); }
 	cmd=$(head -c 300 /proc/$p/cmdline 2>/dev/null | tr '\000\t\n' '   ')
-	cwd=; cwdout=; kind=; repo=; repoout=; scope=
+	cwd=; cwdout=; kind=; repo=; repoout=; scope=; worker_scope=; worker_desc=
 	rest=${g#/}
 	while [ -n "$rest" ]; do
 		part=${rest%%/*}
-		case "$part" in graft-heavy-*.scope) id=${part#graft-heavy-}; id=${id%.scope}; case "$id" in ''|*[!0-9]*) ;; *[1-9]*) scope=$part; break ;; esac ;; esac
+		case "$part" in graft-heavy-*.scope) id=${part#graft-heavy-}; id=${id%.scope}; case "$id" in ''|*[!0-9]*) ;; *[1-9]*) scope=$part; break ;; esac ;; worker-*.scope) worker_scope=$part ;; esac
 		[ "$rest" = "$part" ] && break
 		rest=${rest#*/}
 	done
@@ -493,7 +494,10 @@ printf '\n##tasks\n'
 		cwdout=$(printf '%s' "$cwd" | tr '\t\n' '  ')
 		repoout=$(printf '%s' "$repo" | tr '\t\n' '  ')
 	fi
-	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$p" "$c" "$g" "$cl" "$ss" "$start" "$cpu" "$age" "$r" "$w" "$cmd" "$cwdout" "$kind" "$repoout"
+	if [ -n "$worker_scope" ]; then
+		worker_desc=$(sed -n 's/^Description=//p' "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systemd/transient/$worker_scope" 2>/dev/null | tr '\t\n' '  ')
+	fi
+	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$p" "$c" "$g" "$cl" "$ss" "$start" "$cpu" "$age" "$r" "$w" "$cmd" "$cwdout" "$kind" "$repoout" "$worker_desc"
 done
 echo '##end'
 `
@@ -552,7 +556,7 @@ func parseRemoteTasks(tasks []byte) ([]Task, error) {
 
 func parseRemoteTask(line string) (Task, error) {
 	f := strings.Split(line, "\t")
-	if len(f) != 15 {
+	if len(f) != 16 {
 		return Task{}, fmt.Errorf("замер: строка %q", line)
 	}
 	var t Task
@@ -565,6 +569,7 @@ func parseRemoteTask(line string) (Task, error) {
 	}
 	t.Comm, t.Cgroup, t.SSH = f[2], f[3], f[5]
 	t.Cwd, t.GraftKind, t.RemoteRepo = f[12], strings.TrimSpace(f[13]), strings.TrimSpace(f[14])
+	t.RemoteJobID, _, _ = WorkerScopeJob(strings.TrimSpace(f[15]))
 	if t.Claude, err = claudePid(f[4]); err != nil {
 		return Task{}, fmt.Errorf("замер: %q: %w", line, err)
 	}

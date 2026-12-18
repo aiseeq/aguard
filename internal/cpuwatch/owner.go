@@ -554,8 +554,8 @@ func liveUnits(dirs []string) (map[string]bool, error) {
 	return live, nil
 }
 
-// pcSpot — scope задания на PC: <префикс>-<имя дерева>.<16 hex>.scope (llmark tool/internal/pcguard.NewSpot).
-var pcSpot = regexp.MustCompile(`^(?:worker|farm)-(.+)\.[0-9a-f]{16}\.scope$`)
+// pcSpot — scope задания на PC: <префикс>-<имя дерева>.<16 hex>[-command].scope (llmark tool/internal/pcguard.NewSpot).
+var pcSpot = regexp.MustCompile(`^(?:worker|farm)-(.+)\.[0-9a-f]{16}(?:-command)?\.scope$`)
 
 // unsafeName — то же, что pcguard.Prefix: имя дерева в имени unit.
 var unsafeName = regexp.MustCompile(`[^A-Za-z0-9_-]`)
@@ -774,13 +774,24 @@ func (r *Resolver) graftKindOwner(kind string) (Owner, bool, error) {
 	return Owner{Master: master, Kind: KindOther, Label: kind, GraftHeavy: true}, true, nil
 }
 
-// RemoteOwner — владелец потока t на чужой машине (PC): scope бойца и фермы по имени, сессия ssh — по ssh-клиенту
+// RemoteOwner — владелец потока t на чужой машине (PC): scope бойца — по номеру задания, а без него, как и
+// scope фермы, — по имени, сессия ssh — по ssh-клиенту
 // на ноуте, чей локальный порт в SSH_CONNECTION.
 func (r *Resolver) RemoteOwner(t *Task) Owner {
 	if graftHeavyComponent(t.Cgroup) != "" {
 		return r.remoteGraftHeavyOwner(t)
 	}
 	u := unitOf(t.Cgroup)
+	if t.RemoteJobID != "" && r.Jobs != nil {
+		// номер задания точен: по имени дерева не гадаем, базы деревьев повторяются. Процесс, переживший
+		// своё задание, — всё ещё его мастера
+		job, err := r.Jobs.ByID(t.RemoteJobID)
+		r.fail(err)
+		if job == nil {
+			return Owner{Kind: KindWorker, Label: u}
+		}
+		return Owner{Master: job.Master, Kind: KindWorker, Label: job.Task}
+	}
 	if m := pcSpot.FindStringSubmatch(u); m != nil {
 		if strings.HasPrefix(u, "farm-") {
 			return Owner{Master: farmMaster, Kind: KindFarm}
@@ -806,6 +817,34 @@ func (r *Resolver) RemoteOwner(t *Task) Owner {
 		return o
 	}
 	return other(t)
+}
+
+// RemoteOwnerFor — владельцы процессов одного снимка PC: scope graft-heavy — одна задача, и процесс без хозяина
+// (compile с cwd вне дерева) берёт хозяина соседей по scope. Мастера в scope разные — не берёт.
+func (r *Resolver) RemoteOwnerFor(tasks []Task) func(*Task) Owner {
+	owners := make(map[int]Owner, len(tasks))
+	scopes := map[string]Owner{} // без мастера — в scope встретились разные
+	for i := range tasks {
+		t := &tasks[i]
+		o := r.RemoteOwner(t)
+		owners[t.Pid] = o
+		scope := graftHeavyComponent(t.Cgroup)
+		if scope == "" || o.Master == "" {
+			continue
+		}
+		if first, ok := scopes[scope]; !ok {
+			scopes[scope] = o
+		} else if first.Master != o.Master {
+			scopes[scope] = Owner{}
+		}
+	}
+	for i := range tasks {
+		t := &tasks[i]
+		if o := scopes[graftHeavyComponent(t.Cgroup)]; o.Master != "" && owners[t.Pid].Master == "" {
+			owners[t.Pid] = o
+		}
+	}
+	return func(t *Task) Owner { return owners[t.Pid] }
 }
 
 func (r *Resolver) remoteGraftHeavyOwner(t *Task) Owner {
@@ -881,6 +920,7 @@ func (r *Resolver) resolveGraftRepoOwner(repo, label string) (Owner, bool, error
 var projectDir = regexp.MustCompile(`^/home/[^/]+/(?:git|work)/([^/]+)|^/home/[^/]+/\.cache/worktrees/([^/]+)(?:/|$)`)
 
 func projectRepo(cwd string) string {
+	cwd = strings.TrimSpace(cwd)
 	if m := projectDir.FindStringSubmatch(cwd); m != nil {
 		if m[1] != "" {
 			return m[1]

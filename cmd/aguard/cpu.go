@@ -410,11 +410,17 @@ func (a *app) cpuSampleFailed(h *cpuHost, err error) {
 	}
 }
 
-func (a *app) cpuRoundHostSample(cfg *cpuwatch.Config, r *cpuwatch.Resolver, h *cpuHost, s *cpuwatch.Sample, now time.Time) {
-	owner := r.Owner
+// owner — владельцы процессов снимка s: один выбор для демона и для пробы cpu tick -dry-run.
+func (h *cpuHost) owner(r *cpuwatch.Resolver, s *cpuwatch.Sample) func(*cpuwatch.Task) cpuwatch.Owner {
 	if h.ssh != "" {
-		owner = r.RemoteOwner
-	} else if h.cgroup != "" {
+		return r.RemoteOwnerFor(s.Tasks)
+	}
+	return r.Owner
+}
+
+func (a *app) cpuRoundHostSample(cfg *cpuwatch.Config, r *cpuwatch.Resolver, h *cpuHost, s *cpuwatch.Sample, now time.Time) {
+	owner := h.owner(r, s)
+	if h.ssh == "" && h.cgroup != "" {
 		a.cpuCgroupLoads(h, s, owner, now)
 	}
 	v := h.win.Judge(s, owner)
@@ -677,10 +683,7 @@ func (a *app) cpuDry(ctx context.Context, cfg *cpuwatch.Config) error {
 			fmt.Fprintf(a.out, "%s: %v\n", h.win.Name, err)
 			continue
 		}
-		owner := r.Owner
-		if h.ssh != "" {
-			owner = r.RemoteOwner
-		}
+		owner := h.owner(r, s)
 		spinners, e := h.findSpinners(now, s, owner, cfg)
 		if e != nil {
 			a.warn("cpu", "часть кандидатов долгой загрузки не прочиталась", "err", e)

@@ -10,12 +10,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
-	"unicode"
 
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/cpuwatch"
@@ -604,7 +602,7 @@ func (a *app) forkguardHandlePCEvent(c *config.ForkguardConfig, event forkguardE
 		a.log.Warn(d.LogLine())
 		return nil
 	}
-	validID := event.TaskID != "" && forkguardValidPCWorkerTaskID(event.TaskID)
+	validID := event.TaskID != "" && cpuwatch.ValidWorkerJobID(event.TaskID)
 	stop := validID && c.Mode == "act" && !event.Disappeared && !stale
 	if validID {
 		d.Would = "worker stop " + event.TaskID + " --other-master"
@@ -630,7 +628,7 @@ func (a *app) forkguardHandlePCEvent(c *config.ForkguardConfig, event forkguardE
 }
 
 func (a *app) forkguardStopPCWorker(d forkguard.Decision, id, lead string) error {
-	if !forkguardValidPCWorkerTaskID(id) {
+	if !cpuwatch.ValidWorkerJobID(id) {
 		return fmt.Errorf("invalid PC worker task id %q", id)
 	}
 	for attempt := 1; attempt <= 2; attempt++ {
@@ -648,30 +646,6 @@ func (a *app) forkguardStopPCWorker(d forkguard.Decision, id, lead string) error
 		}
 	}
 	return nil
-}
-
-// forkguardValidPCWorkerTaskID — id задачи llmark (taskIDBase, tool/cmd/worker/job.go): «MMDD-HHMM-» и слаг из букв,
-// цифр, «.», «_», «-»; без «/», чтобы id из Description или события PC не вёл в чужой каталог
-// задач и не останавливал чужую задачу (ревью 4).
-func forkguardValidPCWorkerTaskID(id string) bool {
-	// слаг может быть пустым: taskIDBase даёт «MMDD-HHMM-», если в имени задачи не осталось допустимых знаков
-	if len(id) < len("0102-1504-") {
-		return false
-	}
-	for i, r := range id {
-		if i < 10 {
-			// «MMDD-HHMM-»: цифры, дефисы на местах 4 и 9; байт i совпадает с руной — тут только ASCII
-			if (i == 4 || i == 9) != (r == '-') || r != '-' && (r < '0' || r > '9') {
-				return false
-			}
-			continue
-		}
-		// \p{N} llmark slugRe — вся категория чисел (Ⅻ, ²), не только десятичные цифры
-		if !unicode.IsLetter(r) && !unicode.IsNumber(r) && r != '.' && r != '_' && r != '-' {
-			return false
-		}
-	}
-	return slices.Contains(cpuwatch.JobIDs("worker-"+id+".service"), id)
 }
 
 func (a *app) forkguardPCWorkerLetter(d forkguard.Decision, id, outcome, lead string) {
@@ -731,18 +705,9 @@ func forkguardPCWorkerTaskID(unit string, descriptions ...string) (string, bool)
 	if forkguard.PCWorkerID(cpuwatch.UnescapeUnit(unit)) == "" || len(descriptions) != 1 {
 		return "", false
 	}
-	// значение уже без «Description=» и пробелов по краям (systemctl show --value, TrimSpace при чтении);
-	// id — только из двух форм llmark побуквенно: «worker job <id>» и «worker job <id> command», разделитель —
-	// один пробел; любой другой хвост, таб, вторая строка или префикс — чужая форма, без id (ревью 2 и 3)
-	rest, ok := strings.CutPrefix(descriptions[0], "worker job ")
-	if !ok {
-		return "", false
-	}
-	id, tail, hasTail := strings.Cut(rest, " ")
-	if hasTail && tail != "command" {
-		return "", false
-	}
-	if id == "" || strings.ContainsAny(id, " \t\r\n") || !forkguardValidPCWorkerTaskID(id) {
+	// значение уже без «Description=» и пробелов по краям (systemctl show --value, TrimSpace при чтении)
+	id, tail, ok := cpuwatch.WorkerScopeJob(descriptions[0])
+	if !ok || tail != "" && tail != "command" {
 		return "", false
 	}
 	return id, true
