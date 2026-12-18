@@ -67,25 +67,17 @@ func pcSnapshot(t *testing.T, scenario string, la int) string {
 		t.Fatalf("local queue=%d, want %d, err=%v", got, want, err)
 	}
 
-	limits := filepath.Join(root, "config/akit/pressure.yaml")
 	quiet := filepath.Join(root, "state/akit/quiet-until")
 	half := filepath.Join(root, "state/akit/half-until")
 	const future = "2027-01-01T00:00:00Z"
 	const expired = "2026-01-01T00:00:00Z"
 	switch scenario {
-	case "default":
-	case "pressure_read_failure", "over_pressure":
-		if err := os.MkdirAll(limits, 0o700); err != nil {
+	case "quiet_read_failure", "over_quiet_dir":
+		if err := os.MkdirAll(quiet, 0o700); err != nil {
 			t.Fatal(err)
 		}
-	case "explicit_zero":
-		cpuWrite(t, limits, "runnable: 0\n")
-	case "over_yaml_comment":
-		cpuWrite(t, limits, "runnable: 12\n##tasks\n")
-	default:
-		cpuWrite(t, limits, "runnable: 12\n")
-	}
-	switch scenario {
+	case "over_marker":
+		cpuWrite(t, quiet, expired+"\n##tasks\n")
 	case "quiet", "no_access_quiet_dir":
 		cpuWrite(t, quiet, future)
 	case "half":
@@ -98,11 +90,8 @@ func pcSnapshot(t *testing.T, scenario string, la int) string {
 	case "empty_half":
 		cpuWrite(t, half, "")
 	}
-	if scenario == "no_access_quiet_dir" || scenario == "no_access_pressure_dir" {
+	if scenario == "no_access_quiet_dir" {
 		blocked := filepath.Dir(quiet)
-		if scenario == "no_access_pressure_dir" {
-			blocked = filepath.Dir(limits)
-		}
 		if err := os.Chmod(blocked, 0); err != nil {
 			t.Fatal(err)
 		}
@@ -114,7 +103,16 @@ func pcSnapshot(t *testing.T, scenario string, la int) string {
 	}
 	cmd := exec.Command("sh", "-s", "load")
 	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "HOME="+root, "XDG_CONFIG_HOME="+root+"/config", "XDG_STATE_HOME="+root+"/state")
+	cmd.Env = append(os.Environ(), "HOME="+root, "XDG_STATE_HOME="+root+"/state")
+	if strings.HasSuffix(scenario, "python_dies") {
+		// Python упал посреди первой записи, не закончив строку.
+		bin := filepath.Join(root, "bin")
+		cpuWrite(t, filepath.Join(bin, "python3"), "#!/bin/sh\nprintf 'core_cpus_list\\tOK\\tMCw'\nexit 1\n")
+		if err := os.Chmod(filepath.Join(bin, "python3"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cmd.Env = append(cmd.Env, "PATH="+bin+":"+os.Getenv("PATH"))
+	}
 	script := strings.NewReplacer("/proc/", "./proc/", "/sys/devices/system/cpu/", "./sys/").Replace(cpuwatch.RemoteScript)
 	cmd.Stdin = strings.NewReader(script)
 	out, err := cmd.Output()
@@ -131,14 +129,14 @@ func TestCPUUnderloadReview(t *testing.T) {
 	}{
 		{"positive", 11, 1, 0}, {"settle-only", 11, 0, 0}, {"mixed", 11, 1, 0},
 		{"empty", 11, 0, 0}, {"dead", 11, 0, 0}, {"quiet", 11, 0, 0}, {"half", 11, 0, 0},
-		{"expired", 11, 1, 0}, {"pressure_read_failure", 13, 0, 0}, {"empty_quiet", 11, 0, 0},
+		{"expired", 11, 1, 0}, {"quiet_read_failure", 13, 0, 0}, {"empty_quiet", 11, 0, 0},
 		{"empty_half", 11, 0, 0}, {"missing_sections", 11, 0, 0}, {"missing_middle", 11, 0, 0},
-		{"ssh_error", 11, 0, 0}, {"restore", 11, 1, 0}, {"explicit_zero", 11, 0, 0},
-		{"default", 13, 1, 0}, {"off", 11, 0, 0}, {"equality", 12, 0, 0}, {"over", 32, 0, 1},
-		{"over_pressure", 32, 0, 1}, {"over_quiet", 32, 0, 1}, {"over_missing", 32, 0, 1},
+		{"ssh_error", 11, 0, 0}, {"restore", 11, 1, 0}, {"python_dies", 11, 0, 0},
+		{"below_cores", 15, 1, 0}, {"off", 11, 0, 0}, {"equality", 16, 0, 0}, {"over", 32, 0, 1},
+		{"over_quiet_dir", 32, 0, 1}, {"over_quiet", 32, 0, 1}, {"over_missing", 32, 0, 1},
 		{"over_middle", 32, 0, 1}, {"interrupted", 11, 0, 0},
-		{"no_access_pressure_dir", 13, 0, 0}, {"no_access_quiet_dir", 11, 0, 0},
-		{"over_store_error", 32, 0, 1}, {"over_yaml_comment", 32, 0, 1},
+		{"over_python_dies", 32, 0, 1}, {"no_access_quiet_dir", 11, 0, 0},
+		{"over_store_error", 32, 0, 1}, {"over_marker", 32, 0, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs strings.Builder
@@ -178,13 +176,13 @@ func TestCPUUnderloadReview(t *testing.T) {
 						_, after, _ := strings.Cut(tickets, "\n")
 						raw = before + after
 					case "interrupted":
-						raw = strings.Replace(raw, "pressure.yaml\tOK", "pressure.yaml\tERROR", 1)
+						raw = strings.Replace(raw, "locks\tOK", "locks\tERROR", 1)
 					}
 				}
 				a.cpuRoundHost(t.Context(), &cfg, &cpuwatch.Resolver{}, h)
 				sshErr = nil
 				if tc.name == "interrupted" {
-					raw = strings.Replace(raw, "pressure.yaml\tERROR", "pressure.yaml\tOK", 1)
+					raw = strings.Replace(raw, "locks\tERROR", "locks\tOK", 1)
 				}
 				now = now.Add(time.Minute)
 			}
@@ -195,6 +193,17 @@ func TestCPUUnderloadReview(t *testing.T) {
 			t.Logf("would_send under=%d over=%d lead=%d", under, over, lead)
 			if under != tc.under || over != tc.over || lead != tc.under+tc.over || h.win.Down {
 				t.Fatalf("want under=%d over=%d, down=%v\n%s", tc.under, tc.over, h.win.Down, log)
+			}
+			failed, recovered := 0, 0
+			switch tc.name {
+			case "quiet_read_failure", "empty_quiet", "empty_half", "python_dies", "no_access_quiet_dir", "missing_sections",
+				"missing_middle", "over_quiet_dir", "over_quiet", "over_missing", "over_middle", "over_python_dies", "over_marker":
+				failed = 1
+			case "interrupted":
+				failed, recovered = 1, 1
+			}
+			if strings.Count(log, "замер недогрузки pc не удался") != failed || strings.Count(log, "замер недогрузки снова идёт") != recovered {
+				t.Fatalf("want %d failure and %d recovery lines\n%s", failed, recovered, log)
 			}
 			if tc.name == "mixed" && !strings.Contains(log, "живых талонов 2") {
 				t.Fatalf("remote queue differs from local\n%s", log)
@@ -227,7 +236,7 @@ func TestCPUUnderloadDryUsesCurrentPCReply(t *testing.T) {
 	if err := a.cpuUnderloadDry(t.Context(), &cfg); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "pc: LA1 11.00, порог 12.00 (физических ядер 16 / runnable 12), живых талонов 1, quiet/half=false, underload=true") {
+	if !strings.Contains(out.String(), "pc: LA1 11.00, физических ядер 16, живых талонов 1, quiet/half=false, underload=true") {
 		t.Fatalf("diagnostics: %s", out.String())
 	}
 	out.Reset()

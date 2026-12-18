@@ -13,10 +13,10 @@ import (
 )
 
 type akitPaths struct {
-	limits, quiet, half string
+	quiet, half string
 }
 
-// LocalUnderload дополняет уже снятые LA1 и число потоков данными этой машины.
+// LocalUnderload дополняет уже снятый LA1 данными этой машины.
 func (s *Sample) LocalUnderload(procRoot, home string) (UnderloadSample, error) {
 	entries, err := filepath.Glob("/sys/devices/system/cpu/cpu[0-9]*/topology/core_cpus_list")
 	if err != nil {
@@ -36,9 +36,6 @@ func (s *Sample) LocalUnderload(procRoot, home string) (UnderloadSample, error) 
 		return UnderloadSample{}, fmt.Errorf("read live graft queue: %w", err)
 	}
 	var paths akitPaths
-	if paths.limits, err = pressure.LimitsPath(); err != nil {
-		return UnderloadSample{}, fmt.Errorf("find akit pressure limits: %w", err)
-	}
 	if paths.quiet, err = pressure.QuietPath(); err != nil {
 		return UnderloadSample{}, fmt.Errorf("find akit quiet state: %w", err)
 	}
@@ -56,14 +53,6 @@ func (s *Sample) underload(cores []byte, queued int, paths akitPaths) (Underload
 	if len(unique) == 0 {
 		return UnderloadSample{}, errors.New("physical core topology is empty")
 	}
-	limits, err := pressure.ReadLimits(paths.limits)
-	if err != nil {
-		return UnderloadSample{}, fmt.Errorf("read akit pressure limits: %w", err)
-	}
-	runnable := limits.Runnable
-	if runnable == 0 {
-		runnable = float64(s.Threads)
-	}
 	quiet, err := pressure.ReadQuiet(paths.quiet)
 	if err != nil {
 		return UnderloadSample{}, fmt.Errorf("read akit quiet state: %w", err)
@@ -72,8 +61,7 @@ func (s *Sample) underload(cores []byte, queued int, paths akitPaths) (Underload
 	if err != nil {
 		return UnderloadSample{}, fmt.Errorf("read akit half state: %w", err)
 	}
-	return UnderloadSample{At: s.At, Avg1: s.Load.Avg1, Physical: len(unique), Runnable: runnable,
-		Threshold: min(float64(len(unique)), runnable), Queued: queued,
+	return UnderloadSample{At: s.At, Avg1: s.Load.Avg1, Physical: len(unique), Queued: queued,
 		Suppressed: s.At.Before(quiet) || s.At.Before(half)}, nil
 }
 
@@ -94,7 +82,7 @@ func (s *Sample) remoteUnderload(body string) (UnderloadSample, error) {
 		return UnderloadSample{}, fmt.Errorf("create temporary akit directory: %w", err)
 	}
 	defer os.RemoveAll(dir)
-	for _, name := range []string{"pressure.yaml", "quiet-until", "half-until"} {
+	for _, name := range []string{"quiet-until", "half-until"} {
 		if data, present := sections[name]; present {
 			if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
 				return UnderloadSample{}, fmt.Errorf("write temporary akit file: %w", err)
@@ -102,7 +90,7 @@ func (s *Sample) remoteUnderload(body string) (UnderloadSample, error) {
 		}
 	}
 	return s.underload(sections["core_cpus_list"], queued, akitPaths{
-		limits: filepath.Join(dir, "pressure.yaml"), quiet: filepath.Join(dir, "quiet-until"), half: filepath.Join(dir, "half-until"),
+		quiet: filepath.Join(dir, "quiet-until"), half: filepath.Join(dir, "half-until"),
 	})
 }
 
@@ -113,7 +101,7 @@ func underloadSections(body string) (map[string][]byte, error) {
 		return nil, errors.New("missing remote underload snapshot")
 	}
 	sections := make(map[string][]byte)
-	for _, name := range []string{"core_cpus_list", "locks", "tickets", "pressure.yaml", "quiet-until", "half-until"} {
+	for _, name := range []string{"core_cpus_list", "locks", "tickets", "quiet-until", "half-until"} {
 		var line string
 		line, body, _ = strings.Cut(body, "\n")
 		fields := strings.Split(line, "\t")
@@ -128,7 +116,7 @@ func underloadSections(body string) (map[string][]byte, error) {
 			}
 			sections[name] = data
 		case "ABSENT":
-			if fields[2] != "" || name != "pressure.yaml" && name != "quiet-until" && name != "half-until" {
+			if fields[2] != "" || name != "quiet-until" && name != "half-until" {
 				return nil, fmt.Errorf("invalid ABSENT for underload section %s", name)
 			}
 		default:

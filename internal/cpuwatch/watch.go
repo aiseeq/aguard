@@ -118,16 +118,14 @@ func (h *Host) Restore(s State) {
 type UnderloadSample struct {
 	At         time.Time
 	Avg1       float64
-	Threshold  float64
 	Physical   int
-	Runnable   float64
 	Queued     int
 	Suppressed bool
 }
 
 // IsUnderload is the shared underload predicate used by the tracker and diagnostics.
 func (s UnderloadSample) IsUnderload() bool {
-	return !s.Suppressed && s.Queued > 0 && s.Threshold > 0 && s.Avg1 < s.Threshold
+	return !s.Suppressed && s.Queued > 0 && s.Avg1 < float64(s.Physical)
 }
 
 type UnderloadVerdict struct {
@@ -143,7 +141,7 @@ func (v UnderloadVerdict) Long(now time.Time, after time.Duration) bool {
 	return v.Under && now.Sub(v.Since) >= after
 }
 
-// JudgeUnderload tracks consecutive samples where LA1 is below the configured runnable threshold,
+// JudgeUnderload tracks consecutive samples where LA1 is below the number of physical cores,
 // the graft queue is nonempty, and akit quiet/half modes are inactive.
 func (h *Host) JudgeUnderload(s UnderloadSample) UnderloadVerdict {
 	v := UnderloadVerdict{Under: s.IsUnderload(), Sample: s}

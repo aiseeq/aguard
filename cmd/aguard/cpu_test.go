@@ -332,7 +332,7 @@ func TestCpuUnderloadActLeadAfterAndRepeat(t *testing.T) {
 	cfg.Mode, cfg.Lead, cfg.After, cfg.Repeat = cpuwatch.ModeLog, "lead", policy.Duration(10*time.Minute), policy.Duration(30*time.Minute)
 	at := time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
 	h := cpuwatch.Host{Name: "pc", Every: 15 * time.Minute}
-	sample := cpuwatch.UnderloadSample{At: at, Avg1: 10.6, Threshold: 16, Physical: 16, Runnable: 16, Queued: 48}
+	sample := cpuwatch.UnderloadSample{At: at, Avg1: 10.6, Physical: 16, Queued: 48}
 	if v := h.JudgeUnderload(sample); !v.Started {
 		t.Fatalf("series did not start: %+v", v)
 	}

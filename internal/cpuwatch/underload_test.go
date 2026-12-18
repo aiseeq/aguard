@@ -19,7 +19,7 @@ func replaceSection(raw, name, status, data string) string {
 	return before + "\n" + name + "\t" + status + "\t" + base64.StdEncoding.EncodeToString([]byte(data)) + "\n" + after
 }
 
-func TestRemoteUnderloadFactsUsePhysicalRunnableQueueAndModes(t *testing.T) {
+func TestRemoteUnderloadFactsUsePhysicalCoresQueueAndModes(t *testing.T) {
 	now := time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
 	future := now.Add(time.Hour).Format(time.RFC3339)
 	past := now.Add(-time.Hour).Format(time.RFC3339)
@@ -29,7 +29,7 @@ func TestRemoteUnderloadFactsUsePhysicalRunnableQueueAndModes(t *testing.T) {
 	}{
 		{future, "", true}, {past, future, true}, {past, past, false},
 	} {
-		raw := strings.Replace(reviewRemoteSnapshotV2("runnable: 12\n"), "32.00", "11.00", 1)
+		raw := strings.Replace(reviewRemoteSnapshotV2(), "32.00", "11.00", 1)
 		raw = replaceSection(raw, "quiet-until", "OK", tc.quiet)
 		if tc.half != "" {
 			raw = replaceSection(raw, "half-until", "OK", tc.half)
@@ -39,15 +39,19 @@ func TestRemoteUnderloadFactsUsePhysicalRunnableQueueAndModes(t *testing.T) {
 			t.Fatalf("snapshot: %+v %v", pc, err)
 		}
 		u := pc.Underload
-		if u.Physical != 16 || u.Runnable != 12 || u.Threshold != 12 || u.Queued != 1 || u.Suppressed != tc.suppressed {
+		if u.Physical != 16 || u.Queued != 1 || u.Suppressed != tc.suppressed {
 			t.Fatalf("unexpected remote facts: %+v", u)
 		}
 		if got := (&Host{}).JudgeUnderload(u); got.Under == tc.suppressed {
 			t.Fatalf("LA 11 with one live ticket: %+v", got)
 		}
-		u.Avg1 = 13
+		u.Avg1 = 15.99
+		if (&Host{}).JudgeUnderload(u).Under == tc.suppressed {
+			t.Fatal("LA 15.99 is below 16 physical cores")
+		}
+		u.Avg1 = 16
 		if (&Host{}).JudgeUnderload(u).Under {
-			t.Fatal("LA 13 should be above laptop runnable threshold 12")
+			t.Fatal("LA 16 equals 16 physical cores")
 		}
 	}
 }
@@ -56,19 +60,19 @@ func TestUnderloadNeedsEveryConditionAndTracksAfterRepeatAndGap(t *testing.T) {
 	at := time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
 	h := &Host{Every: 10 * time.Minute}
 	for _, s := range []UnderloadSample{
-		{At: at, Avg1: 11, Threshold: 12, Queued: 0},
-		{At: at.Add(time.Minute), Avg1: 12, Threshold: 12, Queued: 1},
-		{At: at.Add(2 * time.Minute), Avg1: 11, Threshold: 12, Queued: 1, Suppressed: true},
+		{At: at, Avg1: 11, Physical: 12, Queued: 0},
+		{At: at.Add(time.Minute), Avg1: 12, Physical: 12, Queued: 1},
+		{At: at.Add(2 * time.Minute), Avg1: 11, Physical: 12, Queued: 1, Suppressed: true},
 	} {
 		if got := h.JudgeUnderload(s); got.Under {
 			t.Fatalf("ineligible sample started series: %+v", got)
 		}
 	}
 	start := at.Add(3 * time.Minute)
-	if got := h.JudgeUnderload(UnderloadSample{At: start, Avg1: 11, Threshold: 12, Queued: 1}); !got.Under || !got.Started {
+	if got := h.JudgeUnderload(UnderloadSample{At: start, Avg1: 11, Physical: 12, Queued: 1}); !got.Under || !got.Started {
 		t.Fatalf("series did not start: %+v", got)
 	}
-	long := h.JudgeUnderload(UnderloadSample{At: start.Add(10 * time.Minute), Avg1: 10, Threshold: 12, Queued: 2})
+	long := h.JudgeUnderload(UnderloadSample{At: start.Add(10 * time.Minute), Avg1: 10, Physical: 12, Queued: 2})
 	if !long.Long(start.Add(10*time.Minute), 10*time.Minute) || !h.UnderloadDue(start.Add(10*time.Minute), 30*time.Minute) {
 		t.Fatalf("after not reached: %+v", long)
 	}
@@ -76,27 +80,27 @@ func TestUnderloadNeedsEveryConditionAndTracksAfterRepeatAndGap(t *testing.T) {
 	if h.UnderloadDue(start.Add(11*time.Minute), 30*time.Minute) {
 		t.Fatal("repeat fired too early")
 	}
-	gap := h.JudgeUnderload(UnderloadSample{At: start.Add(31 * time.Minute), Avg1: 10, Threshold: 12, Queued: 1})
+	gap := h.JudgeUnderload(UnderloadSample{At: start.Add(31 * time.Minute), Avg1: 10, Physical: 12, Queued: 1})
 	if !gap.Started || !gap.Since.Equal(start.Add(31*time.Minute)) {
 		t.Fatalf("sample gap did not restart series: %+v", gap)
 	}
 }
 
 func TestRemoteUnderloadErrorsPreserveOver(t *testing.T) {
-	raw := reviewRemoteSnapshotV2("runnable: 12\n")
+	raw := reviewRemoteSnapshotV2()
 	base, _, _ := strings.Cut(raw, "##underload/v2\n")
 	for name, bad := range map[string]string{
-		"empty topology":        replaceSection(raw, "core_cpus_list", "OK", ""),
-		"pressure read failure": replaceSection(raw, "pressure.yaml", "ERROR", ""),
-		"empty quiet":           replaceSection(raw, "quiet-until", "OK", ""),
-		"empty half":            replaceSection(raw, "half-until", "OK", ""),
-		"missing sections":      base + "##tasks\n##end\n",
-		"missing locks":         replaceSection(raw, "locks", "ABSENT", ""),
-		"bad locks":             replaceSection(raw, "locks", "OK", "1: FLOCK ADVISORY WRITE -1 00:00:bad 0 EOF\n"),
-		"bad tickets":           replaceSection(raw, "tickets", "OK", "bad row\n"),
-		"invalid base64":        strings.Replace(raw, "tickets\tOK\t", "tickets\tOK\t!", 1),
-		"duplicate":             strings.Replace(raw, "##tasks\n", "half-until\tABSENT\t\n##tasks\n", 1),
-		"unexpected marker":     strings.Replace(raw, "tickets\tOK", "##tasks\ntickets\tOK", 1),
+		"empty topology":     replaceSection(raw, "core_cpus_list", "OK", ""),
+		"quiet read failure": replaceSection(raw, "quiet-until", "ERROR", ""),
+		"empty quiet":        replaceSection(raw, "quiet-until", "OK", ""),
+		"empty half":         replaceSection(raw, "half-until", "OK", ""),
+		"missing sections":   base + "##tasks\n##end\n",
+		"missing locks":      replaceSection(raw, "locks", "ABSENT", ""),
+		"bad locks":          replaceSection(raw, "locks", "OK", "1: FLOCK ADVISORY WRITE -1 00:00:bad 0 EOF\n"),
+		"bad tickets":        replaceSection(raw, "tickets", "OK", "bad row\n"),
+		"invalid base64":     strings.Replace(raw, "tickets\tOK\t", "tickets\tOK\t!", 1),
+		"duplicate":          strings.Replace(raw, "##tasks\n", "half-until\tABSENT\t\n##tasks\n", 1),
+		"unexpected marker":  strings.Replace(raw, "tickets\tOK", "##tasks\ntickets\tOK", 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			prev, err := ParseRemote([]byte(raw), time.Now())
@@ -114,7 +118,7 @@ func TestRemoteUnderloadErrorsPreserveOver(t *testing.T) {
 func TestRemoteOverloadSurvivesUnderloadStoreFailure(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("TMPDIR", filepath.Join(root, "missing"))
-	s, err := ParseRemote([]byte(reviewRemoteSnapshotV2("runnable: 12\n")), time.Now())
+	s, err := ParseRemote([]byte(reviewRemoteSnapshotV2()), time.Now())
 	if err != nil || !s.Over() || s.UnderloadErr == nil {
 		t.Fatalf("unavailable akit scratch directory: %+v err=%v", s, err)
 	}
@@ -123,17 +127,17 @@ func TestRemoteOverloadSurvivesUnderloadStoreFailure(t *testing.T) {
 func TestRemoteUnderloadContentsCannotForgeSectionMarkers(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("TMPDIR", dir)
-	raw := reviewRemoteSnapshotV2("runnable: 12\n##tasks\nforged\n")
+	raw := replaceSection(reviewRemoteSnapshotV2(), "quiet-until", "OK", "bad\n##tasks\nforged\n")
 	s, err := ParseRemote([]byte(raw), time.Now())
 	if err != nil || len(s.Tasks) != 0 || !s.Over() || s.UnderloadErr == nil {
-		t.Fatalf("malformed YAML broke overload or forged tasks: %+v err=%v", s, err)
+		t.Fatalf("malformed akit file broke overload or forged tasks: %+v err=%v", s, err)
 	}
 	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
 		t.Fatalf("left temporary akit files: %v err=%v", files, err)
 	}
 }
 
-func reviewRemoteSnapshotV2(pressure string) string {
+func reviewRemoteSnapshotV2() string {
 	encode := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
 	var raw strings.Builder
 	raw.WriteString("##stat\n")
@@ -150,7 +154,6 @@ func reviewRemoteSnapshotV2(pressure string) string {
 		{"core_cpus_list", "OK", cores.String()},
 		{"locks", "OK", "1: FLOCK ADVISORY WRITE -1 00:00:4242 0 EOF\n"},
 		{"tickets", "OK", "4242\tload.lock.queue.00000000000000000001.ab12cd34.lticket\n"},
-		{"pressure.yaml", "OK", pressure},
 		{"quiet-until", "ABSENT", ""},
 		{"half-until", "ABSENT", ""},
 	} {

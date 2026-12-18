@@ -461,13 +461,11 @@ try:
     emit('tickets', 'OK', ''.join(tickets).encode())
 except OSError:
     emit('tickets', 'ERROR')
-config = os.environ.get('XDG_CONFIG_HOME') or os.path.join(os.environ['HOME'], '.config')
 state = os.environ.get('XDG_STATE_HOME') or os.path.join(os.environ['HOME'], '.local', 'state')
-read('pressure.yaml', os.path.join(config, 'akit', 'pressure.yaml'), True)
 read('quiet-until', os.path.join(state, 'akit', 'quiet-until'), True)
 read('half-until', os.path.join(state, 'akit', 'half-until'), True)
 PY
-echo '##tasks'
+printf '\n##tasks\n'
 [ "$1" = tasks ] && hz=$(getconf CLK_TCK 2>/dev/null) && [ -n "$hz" ] || hz=100
 [ "$1" = tasks ] && up=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)
 [ "$1" = tasks ] && grep -l ') R ' /proc/[0-9]*/task/[0-9]*/stat 2>/dev/null | cut -d/ -f3 | sort | uniq -c | while read -r n p; do

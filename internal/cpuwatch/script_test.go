@@ -55,11 +55,10 @@ func TestRemoteScriptReportsUnreadableAkitFilesAsErrors(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("permission fixture requires an unprivileged user")
 	}
-	for _, name := range []string{"pressure.yaml", "quiet-until", "half-until"} {
+	for _, name := range []string{"quiet-until", "half-until"} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
 			home := filepath.Join(root, "home")
-			config := filepath.Join(root, "config")
 			state := filepath.Join(root, "state")
 			if err := os.MkdirAll(filepath.Join(home, ".cache", "graft"), 0o700); err != nil {
 				t.Fatal(err)
@@ -67,10 +66,7 @@ func TestRemoteScriptReportsUnreadableAkitFilesAsErrors(t *testing.T) {
 			write(t, filepath.Join(root, "p", "stat"), "cpu 1 0 0 1 0 0 0 0 0 0\nprocs_running 1\nprocs_blocked 0\n")
 			write(t, filepath.Join(root, "p", "loadavg"), "11.00 0 0 1/2 1\n")
 			write(t, filepath.Join(root, "p", "locks"), "")
-			path, blocked := filepath.Join(config, "akit", name), filepath.Join(config, "akit")
-			if name != "pressure.yaml" {
-				path, blocked = filepath.Join(state, "akit", name), filepath.Join(state, "akit")
-			}
+			path, blocked := filepath.Join(state, "akit", name), filepath.Join(state, "akit")
 			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -89,7 +85,7 @@ func TestRemoteScriptReportsUnreadableAkitFilesAsErrors(t *testing.T) {
 					t.Errorf("restore fixture permissions: %v", err)
 				}
 			}()
-			extra := []string{"HOME=" + home, "XDG_CONFIG_HOME=" + config, "XDG_STATE_HOME=" + state}
+			extra := []string{"HOME=" + home, "XDG_STATE_HOME=" + state}
 			raw := runScriptEnv(t, root, "load", extra)
 			sample, err := ParseRemote(raw, time.Now())
 			if err != nil {
@@ -105,14 +101,14 @@ func TestRemoteScriptReportsUnreadableAkitFilesAsErrors(t *testing.T) {
 func TestRemoteScriptFramesAkitContents(t *testing.T) {
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
-	config := filepath.Join(root, "config")
+	state := filepath.Join(root, "state")
 	if err := os.MkdirAll(filepath.Join(home, ".cache", "graft"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(config, "akit"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(state, "akit"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	write(t, filepath.Join(config, "akit", "pressure.yaml"), "runnable: 12\n##tasks\n")
+	write(t, filepath.Join(state, "akit", "quiet-until"), "2026-12-18T00:00:00Z\n##tasks\n")
 	var stat strings.Builder
 	stat.WriteString("cpu 1 0 0 1 0 0 0 0 0 0\n")
 	for i := range 32 {
@@ -122,16 +118,16 @@ func TestRemoteScriptFramesAkitContents(t *testing.T) {
 	write(t, filepath.Join(root, "p", "stat"), stat.String())
 	write(t, filepath.Join(root, "p", "loadavg"), "32.00 0 0 1/2 1\n")
 	write(t, filepath.Join(root, "p", "locks"), "")
-	raw := runScriptEnv(t, root, "load", []string{"HOME=" + home, "XDG_CONFIG_HOME=" + config})
+	raw := runScriptEnv(t, root, "load", []string{"HOME=" + home, "XDG_STATE_HOME=" + state})
 	sample, err := ParseRemote(raw, time.Now())
 	if err != nil {
-		t.Fatalf("marker in YAML broke overload parsing: %v", err)
+		t.Fatalf("marker in akit file broke overload parsing: %v", err)
 	}
 	if len(sample.Tasks) != 0 || !sample.Over() {
 		t.Fatalf("forged tasks or lost Over: %+v", sample)
 	}
-	if sample.UnderloadErr != nil || sample.Underload.Runnable != 12 {
-		t.Fatalf("framed pressure.yaml: %+v", sample)
+	if sample.UnderloadErr == nil || !strings.Contains(sample.UnderloadErr.Error(), "quiet") {
+		t.Fatalf("framed quiet-until: %+v", sample)
 	}
 }
 
