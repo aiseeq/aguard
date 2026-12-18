@@ -94,8 +94,8 @@ func holdsString(t reflect.Type, visited map[reflect.Type]bool) bool {
 	case reflect.Map:
 		return holdsString(t.Key(), visited) || holdsString(t.Elem(), visited)
 	case reflect.Struct:
-		for i := range t.NumField() {
-			if f := t.Field(i); (f.IsExported() || f.Anonymous) && holdsString(f.Type, visited) {
+		for f := range t.Fields() {
+			if (f.IsExported() || f.Anonymous) && holdsString(f.Type, visited) {
 				return true
 			}
 		}
