@@ -47,7 +47,7 @@ func (s *Sample) LocalUnderload(procRoot, home string) (UnderloadSample, error) 
 
 func (s *Sample) underload(cores []byte, queued int, paths akitPaths) (UnderloadSample, error) {
 	unique := map[string]bool{}
-	for _, core := range strings.Fields(string(cores)) {
+	for core := range strings.FieldsSeq(string(cores)) {
 		unique[core] = true
 	}
 	if len(unique) == 0 {

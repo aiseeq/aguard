@@ -31,7 +31,7 @@ func runScriptEnv(t *testing.T, root, arg string, extra []string) []byte {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(path, []byte(fmt.Sprintf("%d\n", i)), 0o600); err != nil {
+		if err := os.WriteFile(path, fmt.Appendf(nil, "%d\n", i), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
