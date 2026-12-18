@@ -349,6 +349,7 @@ func usage() {
   aguard bgtask tick [-dry-run]
   aguard agentwaits tick [-dry-run] | report [-json] [-window week]
   aguard cpu tick [-dry-run]
+  aguard cpu underload                              один замер недогрузки каждой машины: порог, живые талоны graft, решение; ничего не слать
   aguard cpu past-load [-admissions F] [-stats F] [-since T] [-until T]
   aguard io report [-since 24h] [-until время] [-who подстрока] [-min 0] [-json] [-file сводки]   прошлые фризы: случаи, виновники
   aguard io journal-lag -from RFC3339 -to RFC3339 [-json]   задержки строк журнала
