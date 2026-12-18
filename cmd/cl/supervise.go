@@ -636,7 +636,7 @@ func (l *launcher) next(cfg config, now time.Time, pid int, a restart.Answer, as
 		return outcome{}, last
 	}
 	last.verdict = journalOnce(cfg, last.verdict, a.Key, journalLine(cfg.Restart.Mode, name, pid, a))
-	if a.Restart && cfg.Restart.Mode == modeAct && a.SessionID != "" {
+	if restarts(cfg, a) {
 		journal(cfg.Restart.Journal, now, fmt.Sprintf("%s pid=%d: SIGTERM, поднимаю --resume %s на %s", name, pid, a.SessionID, a.Installed))
 		return outcome{restart: true, sessionID: a.SessionID, name: name, version: a.Installed, at: now, lost: a.Lost}, last
 	}

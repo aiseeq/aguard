@@ -140,46 +140,87 @@ func TestPauseLetterRefused(t *testing.T) {
 	}
 }
 
-// Сессия встала, а перезапуск не разрешён — «продолжай» один раз; пока она работает, срок простоя не идёт (но не дольше pauseHold).
+// Сессия встала, а перезапуск не разрешён — «продолжай» ровно через pauseGiveUp простоя, один раз; пока она
+// работает, срок простоя не идёт.
 func TestPauseGiveUp(t *testing.T) {
 	w := newPauseWorld(t, modeAct, 2*time.Hour)
 	now := time.Now()
 	w.l.pauseTick(w.cfg, now, 7, busyAnswer("status"))
 	w.l.pauseTick(w.cfg, now.Add(2*time.Minute), 7, busyAnswer("status", "tasks"))
-	w.l.pauseTick(w.cfg, now.Add(3*time.Minute), 7, busyAnswer("tasks"))
-	w.l.pauseTick(w.cfg, now.Add(17*time.Minute), 7, busyAnswer("tasks"))
+	idle := now.Add(3 * time.Minute)
+	w.l.pauseTick(w.cfg, idle, 7, busyAnswer("tasks"))
+	w.l.pauseTick(w.cfg, idle.Add(pauseGiveUp-time.Second), 7, busyAnswer("tasks"))
 	if len(w.letters) != 1 {
-		t.Fatalf("«продолжай» раньше срока: %q", w.letters)
+		t.Fatalf("«продолжай» раньше срока простоя: %q", w.letters)
+	}
+	w.l.pauseTick(w.cfg, idle.Add(pauseGiveUp), 7, busyAnswer("tasks"))
+	if len(w.letters) != 2 || !strings.Contains(w.letters[1], "причина tasks") || !strings.Contains(w.letters[1], "продолжай работу") {
+		t.Fatalf("на сроке простоя: письма %q", w.letters)
 	}
 	for i := range 3 {
-		w.l.pauseTick(w.cfg, now.Add(18*time.Minute+time.Duration(i)*time.Hour), 7, busyAnswer("tasks"))
+		w.l.pauseTick(w.cfg, now.Add(time.Duration(i+1)*time.Hour), 7, busyAnswer("tasks"))
 	}
-	if len(w.letters) != 2 || !strings.Contains(w.letters[1], "причина tasks") || !strings.Contains(w.letters[1], "продолжай работу") {
-		t.Fatalf("письма %q", w.letters)
-	}
-	if w.l.pause.waits("s1") {
-		t.Error("пауза кончилась")
+	if len(w.letters) != 2 || w.l.pause.waits("s1") {
+		t.Errorf("повтор «продолжай»: %q, %+v", w.letters, w.l.pause)
 	}
 }
 
-// Сессия «работает» всю паузу (фоновая задача держит статус shell) — «продолжай» по сроку pauseHold, один раз
+// Сессия «работает» всю паузу (фоновая задача держит статус shell) — «продолжай» ровно по сроку pauseHold, один раз
 // (тикет cl-pause-blocks-busy-1217: 17.12 мастера стояли на паузе по 2 ч).
 func TestPauseHoldWhileWorking(t *testing.T) {
 	w := newPauseWorld(t, modeAct, 2*time.Hour)
 	now := time.Now()
-	for m := time.Duration(0); m < pauseHold-2*time.Minute; m += 5 * time.Minute {
+	// срок — числом, не константой: приёмка тикета — на паузе не дольше 30 мин с учётом проверки раз в минуту
+	const pauseHold = 20 * time.Minute
+	for m := time.Duration(0); m < pauseHold; m += time.Minute {
 		w.l.pauseTick(w.cfg, now.Add(m), 7, busyAnswer("status", "tasks"))
 	}
-	// простой начался за минуту до срока: срок паузы не ждёт ещё pauseGiveUp
-	w.l.pauseTick(w.cfg, now.Add(pauseHold-time.Minute), 7, busyAnswer("tasks"))
+	w.l.pauseTick(w.cfg, now.Add(pauseHold-time.Second), 7, busyAnswer("status", "tasks"))
 	if len(w.letters) != 1 {
 		t.Fatalf("«продолжай» раньше срока паузы: %q", w.letters)
 	}
-	for i := range 3 {
-		w.l.pauseTick(w.cfg, now.Add(pauseHold+time.Duration(i)*time.Hour), 7, busyAnswer("status", "tasks"))
-	}
+	w.l.pauseTick(w.cfg, now.Add(pauseHold), 7, busyAnswer("status", "tasks"))
 	if len(w.letters) != 2 || !strings.Contains(w.letters[1], "продолжай работу") || w.l.pause.waits("s1") {
-		t.Fatalf("письма %q, %+v", w.letters, w.l.pause)
+		t.Fatalf("на сроке паузы: письма %q, %+v", w.letters, w.l.pause)
+	}
+	for i := range 3 {
+		w.l.pauseTick(w.cfg, now.Add(pauseHold+time.Duration(i+1)*time.Hour), 7, busyAnswer("status", "tasks"))
+	}
+	if len(w.letters) != 2 {
+		t.Errorf("повтор «продолжай»: %q", w.letters)
+	}
+}
+
+// Перезапуск разрешён, но cl его не выполнит — restart.mode=log или свежий ввод в терминал на каждой проверке: пауза
+// всё равно кончается «продолжай» не позже pauseHold, а перезапуск, который cl выполнит, срока не ждёт (ревью 1218-0019).
+func TestPauseHoldRestartNotDone(t *testing.T) {
+	ready := busyAnswer()
+	ready.Restart = true
+	for name, setup := range map[string]func(*pauseWorld){
+		"restart.mode=log": func(w *pauseWorld) { w.cfg.Restart.Mode = modeLog },
+		"ввод в терминал": func(w *pauseWorld) {
+			w.l.console = &console{}
+			w.l.console.typed.Store(time.Now().Add(time.Hour).UnixNano())
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newPauseWorld(t, modeAct, 2*time.Hour)
+			now := time.Now()
+			w.l.pauseTick(w.cfg, now, 7, busyAnswer("status"))
+			setup(w)
+			for m := time.Minute; m <= pauseHold; m += time.Minute {
+				w.l.pauseTick(w.cfg, now.Add(m), 7, ready)
+			}
+			if len(w.letters) != 2 || w.l.pause.waits("s1") {
+				t.Fatalf("письма %q, %+v", w.letters, w.l.pause)
+			}
+		})
+	}
+	w := newPauseWorld(t, modeAct, 2*time.Hour)
+	now := time.Now()
+	w.l.pauseTick(w.cfg, now, 7, busyAnswer("status"))
+	if a := w.l.pauseTick(w.cfg, now.Add(pauseHold+time.Hour), 7, ready); !a.Restart || len(w.letters) != 1 || !w.l.pause.waits("s1") {
+		t.Errorf("перезапуск после срока: %+v, письма %q", a, w.letters)
 	}
 }
 

@@ -83,11 +83,14 @@ func (l launcher) pauseTick(cfg config, now time.Time, pid int, a restart.Answer
 	say := func(line string) { journal(cfg.Restart.Journal, now, fmt.Sprintf("%s pid=%d: %s", name, pid, line)) }
 	if l.pause.waits(a.SessionID) {
 		a.Compact, a.Reset = false, false // сброс потерял бы «продолжай», сжатие перед перезапуском ни к чему
-		switch {
-		case a.Restart && l.console != nil && l.console.idle(time.Now()) < pauseInput:
+		if a.Restart && l.console != nil && l.console.idle(time.Now()) < pauseInput {
 			a.Restart = false
 			a.Against = append(a.Against, restart.Reason{Code: "tty", Text: "ввод в терминал после письма-паузы"})
-		case a.Restart:
+		}
+		// Срок паузы ждёт только перезапуск, который cl выполнит сейчас: разрешённый при restart.mode=log или снятый
+		// вводом в терминал не выполняется, и без срока такая пауза держала бы сессию бесконечно (ревью 1218-0019).
+		switch {
+		case restarts(cfg, a):
 		case now.Sub(l.pause.At) >= pauseHold:
 			l.giveUpPause(pid, name, a, say)
 		case working(a.Against):
@@ -137,6 +140,11 @@ func (l launcher) giveUpPause(pid int, name string, a restart.Answer, say func(s
 	}
 	l.pause.Waiting, l.pause.Over = false, true
 	say("после письма-паузы перезапуск не вышел: " + reasons(a.Against) + "; написал «продолжай»")
+}
+
+// restarts — cl перезапустит сессию по этому ответу aguard.
+func restarts(cfg config, a restart.Answer) bool {
+	return a.Restart && cfg.Restart.Mode == modeAct && a.SessionID != ""
 }
 
 // working — сессия ещё работает: статус, инструмент без результата, свежая запись в транскрипте.
