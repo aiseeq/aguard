@@ -285,10 +285,12 @@ func TestFreezePeriodicGap(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("cases not saved")
 	}
+	// save holds the lock until every file is written.
 	s.saveMu.Lock()
+	reloaded := testIOService(t, s.a)
+	reloaded.load()
 	s.saveMu.Unlock()
-	s = testIOService(t, s.a)
-	s.load()
+	s = reloaded
 	c := &s.cases[0]
 	for _, step := range []struct {
 		offset time.Duration
