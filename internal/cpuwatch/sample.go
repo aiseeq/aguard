@@ -21,7 +21,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -550,7 +550,7 @@ func parseRemoteTasks(tasks []byte) ([]Task, error) {
 		}
 		out = append(out, t)
 	}
-	slices.SortFunc(out, func(a, b Task) int { return a.Pid - b.Pid })
+	sort.Slice(out, func(i, j int) bool { return out[i].Pid < out[j].Pid })
 	return out, nil
 }
 
