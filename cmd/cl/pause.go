@@ -59,7 +59,11 @@ func (p *pauseNote) due(mode string, a restart.Answer, released, now time.Time) 
 	if a.SessionID == "" || a.Running == "" || a.Installed == "" || a.Running == a.Installed || now.Sub(released) < pauseWait {
 		return false
 	}
-	if p.Session != a.SessionID || p.Version != a.Installed || p.Mode != mode {
+	same := p.Session == a.SessionID && p.Version == a.Installed
+	if same && p.Over { // пауза этой беседы на эту версию кончилась — смена режима её не повторяет (ревью 1218-0019)
+		return false
+	}
+	if !same || p.Mode != mode {
 		return true
 	}
 	return mode == modeAct && !p.Waiting && !p.Over && now.Sub(p.At) >= pauseWait

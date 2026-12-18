@@ -224,6 +224,23 @@ func TestPauseHoldRestartNotDone(t *testing.T) {
 	}
 }
 
+// Пауза кончилась «продолжай» — смена режима act → log → act той же беседе на ту же версию второй паузы не шлёт.
+func TestPauseOverSurvivesModeSwitch(t *testing.T) {
+	w := newPauseWorld(t, modeAct, 2*time.Hour)
+	now := time.Now()
+	w.l.pauseTick(w.cfg, now, 7, busyAnswer("status"))
+	w.cfg.Restart.Mode = modeLog
+	w.l.pauseTick(w.cfg, now.Add(20*time.Minute), 7, busyAnswer("status"))
+	w.l.pauseTick(w.cfg, now.Add(21*time.Minute), 7, busyAnswer("status"))
+	w.cfg.Restart.Mode = modeAct
+	for m := 22; m <= 200; m += 20 {
+		w.l.pauseTick(w.cfg, now.Add(time.Duration(m)*time.Minute), 7, busyAnswer("status"))
+	}
+	if len(w.letters) != 2 || w.l.pause.waits("s1") {
+		t.Fatalf("письма %q, %+v", w.letters, w.l.pause)
+	}
+}
+
 // Пока пауза не кончилась, сброса и сжатия нет, а «продолжай» придёт и без записи chooks, и при выключенном режиме.
 func TestPauseFinishes(t *testing.T) {
 	w := newPauseWorld(t, modeAct, 2*time.Hour)
