@@ -312,7 +312,9 @@ func (a *app) cpuRemote(ctx context.Context, h *cpuHost, tasks bool) ([]cpuwatch
 	if err != nil {
 		return nil, err
 	}
-	return cpuwatch.ParseRemote(out, h.root)
+	return cpuwatch.ParseRemoteWithWarning(out, h.root, func(what string, args ...any) {
+		a.warn("cpu", what, args...)
+	})
 }
 
 // cpuSSH shares cpu's ControlPersist master for all remote observers.

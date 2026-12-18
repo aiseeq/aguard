@@ -1,6 +1,7 @@
 package cpuwatch
 
 import (
+	"encoding/base64"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -166,6 +167,66 @@ func TestRemoteEmptyQuietFileMatchesAkitReadQuiet(t *testing.T) {
 	if _, err := ReadUnderloadFacts(root, "", time.Now()); err == nil {
 		t.Fatal("existing empty quiet-until file must have the same parse error as akit ReadQuiet")
 	}
+}
+
+func TestRemoteOverloadSurvivesUnderloadStoreFailure(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "underload"), 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseRemote([]byte(reviewRemoteSnapshotV2("runnable: 12\n")), root); err != nil {
+		t.Fatalf("underload store error must not invalidate overload sample: %v", err)
+	}
+	var load Sample
+	if err := load.ReadLoad(root); err != nil {
+		t.Fatalf("overload sample unavailable: %v", err)
+	}
+	if !load.Over() {
+		t.Fatalf("underload store failure prevented overload verdict: %+v", load)
+	}
+}
+
+func TestRemoteUnderloadContentsCannotForgeSectionMarkers(t *testing.T) {
+	raw := reviewRemoteSnapshotV2("runnable: 12\n##tasks\nforged\n")
+	root := t.TempDir()
+	tasks, err := ParseRemote([]byte(raw), root)
+	if err != nil {
+		t.Fatalf("underload contents broke overload parsing: %v", err)
+	}
+	if len(tasks) != 0 {
+		t.Fatalf("forged tasks escaped from underload content: %+v", tasks)
+	}
+	var load Sample
+	if err := load.ReadLoad(root); err != nil {
+		t.Fatalf("overload sample unavailable: %v", err)
+	}
+}
+
+func reviewRemoteSnapshotV2(pressure string) string {
+	encode := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+	var raw strings.Builder
+	raw.WriteString("##stat\n")
+	for i := range 32 {
+		fmt.Fprintf(&raw, "cpu%d 1 0 0 1 0 0 0 0 0 0\n", i)
+	}
+	raw.WriteString("procs_running 1\nprocs_blocked 0\n")
+	raw.WriteString("##loadavg\n32.00 0 0 1/2 1\n##underload/v2\n")
+	var cores strings.Builder
+	for i := range 16 {
+		fmt.Fprintf(&cores, "%d,%d\n", i, i+16)
+	}
+	for _, record := range [][3]string{
+		{"core_cpus_list", "OK", cores.String()},
+		{"locks", "OK", "1: FLOCK ADVISORY WRITE -1 00:00:4242 0 EOF\n"},
+		{"tickets", "OK", "4242\tload.lock.queue.00000000000000000001.ab12cd34.lticket\n"},
+		{"pressure.yaml", "OK", pressure},
+		{"quiet-until", "ABSENT", ""},
+		{"half-until", "ABSENT", ""},
+	} {
+		fmt.Fprintf(&raw, "%s\t%s\t%s\n", record[0], record[1], encode(record[2]))
+	}
+	raw.WriteString("##tasks\n##end\n")
+	return raw.String()
 }
 
 func reviewRemoteSnapshot() string {

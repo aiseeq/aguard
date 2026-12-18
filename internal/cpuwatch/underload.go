@@ -23,6 +23,11 @@ type UnderloadFacts struct {
 
 // ReadUnderloadFacts reads either the local machine or a remote snapshot stored by ParseRemote.
 func ReadUnderloadFacts(procRoot, home string, now time.Time) (UnderloadFacts, error) {
+	if b, err := os.ReadFile(filepath.Join(procRoot, ".underload-sample-error")); err == nil {
+		return UnderloadFacts{}, fmt.Errorf("remote underload sample: %s", strings.TrimSpace(string(b)))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return UnderloadFacts{}, fmt.Errorf("read remote underload sample status: %w", err)
+	}
 	remoteRoot := filepath.Join(procRoot, "underload")
 	if b, err := os.ReadFile(filepath.Join(remoteRoot, "sample_error")); err == nil {
 		return UnderloadFacts{}, fmt.Errorf("remote underload sample: %s", strings.TrimSpace(string(b)))
@@ -70,19 +75,14 @@ func readRemoteUnderloadFacts(procRoot, root string, now time.Time) (UnderloadFa
 	queuePath := filepath.Join(root, "tickets")
 	locksRoot := filepath.Join(root)
 	paths := underloadPathOverrides{limits: pressurePath, quiet: quietPath, half: halfPath, manifest: queuePath}
-	for _, name := range []string{"locks", "tickets", "pressure.yaml", "quiet-until", "half-until"} {
+	for _, name := range remoteUnderloadV2Names {
 		path := filepath.Join(root, name)
-		b, err := os.ReadFile(path)
+		_, err := os.ReadFile(path)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) && (name == "pressure.yaml" || name == "quiet-until" || name == "half-until") {
 				continue
 			}
 			return UnderloadFacts{}, fmt.Errorf("read remote underload section %s: %w", name, err)
-		}
-		for line := range strings.SplitSeq(string(b), "\n") {
-			if strings.HasPrefix(line, "##ERROR") {
-				return UnderloadFacts{}, fmt.Errorf("remote underload sample %s: %s", name, line)
-			}
 		}
 	}
 	return factsFromData(procRoot, locksRoot, "", now, cores, paths)

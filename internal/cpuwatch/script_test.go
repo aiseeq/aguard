@@ -19,19 +19,122 @@ import (
 // runScript — RemoteScript через sh по поддельному /proc в root/p; arg — аргумент скрипта (load или tasks).
 func runScript(t *testing.T, root, arg string) []byte {
 	t.Helper()
+	return runScriptEnv(t, root, arg, nil)
+}
+
+func runScriptEnv(t *testing.T, root, arg string, extra []string) []byte {
+	t.Helper()
 	cmd := exec.Command("sh", "-s", arg)
 	cmd.Dir = root
+	for i := range 16 {
+		path := filepath.Join(root, "s", fmt.Sprintf("cpu%d", i), "topology", "core_cpus_list")
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(fmt.Sprintf("%d\n", i)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	runtimeDir := filepath.Join(root, "runtime")
 	if err := os.MkdirAll(filepath.Join(runtimeDir, "graft", "heavy"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	cmd.Env = append(os.Environ(), "XDG_RUNTIME_DIR="+runtimeDir)
-	cmd.Stdin = strings.NewReader(strings.ReplaceAll(RemoteScript, "/proc/", "./p/"))
+	cmd.Env = append(cmd.Env, extra...)
+	script := strings.ReplaceAll(RemoteScript, "/proc/", "./p/")
+	script = strings.ReplaceAll(script, "/sys/devices/system/cpu/", "./s/")
+	cmd.Stdin = strings.NewReader(script)
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("sh: %v", err)
 	}
 	return out
+}
+
+func TestRemoteScriptReportsUnreadableAkitFilesAsErrors(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission fixture requires an unprivileged user")
+	}
+	for _, name := range []string{"pressure.yaml", "quiet-until"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			home := filepath.Join(root, "home")
+			config := filepath.Join(root, "config")
+			state := filepath.Join(root, "state")
+			if err := os.MkdirAll(filepath.Join(home, ".cache", "graft"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(root, "p", "stat"), "cpu 1 0 0 1 0 0 0 0 0 0\nprocs_running 1\nprocs_blocked 0\n")
+			write(t, filepath.Join(root, "p", "loadavg"), "11.00 0 0 1/2 1\n")
+			write(t, filepath.Join(root, "p", "locks"), "")
+			path, blocked := filepath.Join(config, "akit", name), filepath.Join(config, "akit")
+			if name == "quiet-until" {
+				path, blocked = filepath.Join(state, "akit", name), filepath.Join(state, "akit")
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("2026-12-18T00:00:00Z\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(blocked, 0); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := os.Chmod(blocked, 0o700); err != nil {
+					t.Errorf("restore fixture permissions: %v", err)
+				}
+			}()
+			extra := []string{"HOME=" + home, "XDG_CONFIG_HOME=" + config, "XDG_STATE_HOME=" + state}
+			raw := runScriptEnv(t, root, "load", extra)
+			parsedRoot := t.TempDir()
+			if _, err := ParseRemote(raw, parsedRoot); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ReadUnderloadFacts(parsedRoot, "", time.Now()); err == nil {
+				t.Fatalf("unreadable %s was treated as an absent file", name)
+			}
+		})
+	}
+}
+
+func TestRemoteScriptFramesAkitContents(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	config := filepath.Join(root, "config")
+	if err := os.MkdirAll(filepath.Join(home, ".cache", "graft"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(config, "akit"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(config, "akit", "pressure.yaml"), "runnable: 12\n##tasks\n")
+	var stat strings.Builder
+	stat.WriteString("cpu 1 0 0 1 0 0 0 0 0 0\n")
+	for i := range 32 {
+		fmt.Fprintf(&stat, "cpu%d 1 0 0 1 0 0 0 0 0 0\n", i)
+	}
+	stat.WriteString("procs_running 1\nprocs_blocked 0\n")
+	write(t, filepath.Join(root, "p", "stat"), stat.String())
+	write(t, filepath.Join(root, "p", "loadavg"), "32.00 0 0 1/2 1\n")
+	write(t, filepath.Join(root, "p", "locks"), "")
+	raw := runScriptEnv(t, root, "load", []string{"HOME=" + home, "XDG_CONFIG_HOME=" + config})
+	parsedRoot := t.TempDir()
+	tasks, err := ParseRemote(raw, parsedRoot)
+	if err != nil {
+		t.Fatalf("marker in YAML broke overload parsing: %v", err)
+	}
+	if len(tasks) != 0 {
+		t.Fatalf("forged task escaped YAML: %+v", tasks)
+	}
+	var load Sample
+	if err := load.ReadLoad(parsedRoot); err != nil || !load.Over() {
+		t.Fatalf("Over verdict: sample=%+v err=%v", load, err)
+	}
+	facts, err := ReadUnderloadFacts(parsedRoot, "", time.Now())
+	if err != nil || facts.Runnable != 12 {
+		t.Fatalf("framed pressure.yaml: facts=%+v err=%v", facts, err)
+	}
 }
 
 func TestRemoteGraftHeavySnapshotOwners(t *testing.T) {

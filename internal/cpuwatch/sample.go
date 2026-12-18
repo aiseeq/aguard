@@ -16,6 +16,7 @@ package cpuwatch
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -424,14 +425,49 @@ var remoteUnderloadFiles = []string{"underload/core_cpus_list", "underload/locks
 // (`sh -s tasks`) — ещё и готовые потоки и метрики процесса построчно. Аргументы ограничены 300 байтами.
 // Разбирает ParseRemote.
 const RemoteScript = `for f in stat loadavg; do echo "##$f"; cat /proc/$f; done
-echo '##underload/core_cpus_list'
-found=0; for f in /sys/devices/system/cpu/cpu[0-9]*/topology/core_cpus_list; do [ -r "$f" ] && { cat "$f" || echo '##ERROR core_cpus_list'; found=1; }; done; [ "$found" = 1 ] || echo '##ERROR core_cpus_list'
-echo '##underload/locks'; cat /proc/locks || echo '##ERROR proc_locks'
-echo '##underload/tickets'
-qdir="${HOME}/.cache/graft"; if [ -d "$qdir" ]; then for f in "$qdir/"load.lock.queue.*.lticket; do [ -f "$f" ] && { inode=$(stat -c %i "$f") || { echo '##ERROR ticket_stat'; continue; }; printf '%s\t%s\n' "$inode" "${f##*/}"; }; done; else echo '##ERROR ticket_dir'; fi
-echo '##underload/pressure.yaml'; p="${XDG_CONFIG_HOME:-$HOME/.config}/akit/pressure.yaml"; if [ -e "$p" ]; then if cat "$p"; then echo; else echo; echo '##ERROR pressure_yaml'; fi; else echo '##ABSENT'; fi
-echo '##underload/quiet-until'; p="${XDG_STATE_HOME:-$HOME/.local/state}/akit/quiet-until"; if [ -e "$p" ]; then if cat "$p"; then echo; else echo; echo '##ERROR quiet_until'; fi; else echo '##ABSENT'; fi
-echo '##underload/half-until'; p="${XDG_STATE_HOME:-$HOME/.local/state}/akit/half-until"; if [ -e "$p" ]; then if cat "$p"; then echo; else echo; echo '##ERROR half_until'; fi; else echo '##ABSENT'; fi
+echo '##underload/v2'
+python3 - <<'PY'
+import base64, glob, os
+
+def emit(name, status, data=b''):
+    print(name + '\t' + status + '\t' + base64.b64encode(data).decode('ascii'))
+
+def read(name, path, optional=False):
+    try:
+        with open(path, 'rb') as f:
+            data = f.read()
+    except FileNotFoundError:
+        emit(name, 'ABSENT' if optional else 'ERROR')
+    except OSError:
+        emit(name, 'ERROR')
+    else:
+        emit(name, 'OK', data)
+
+cores = []
+try:
+    for path in sorted(glob.glob('/sys/devices/system/cpu/cpu[0-9]*/topology/core_cpus_list')):
+        with open(path, 'rb') as f:
+            cores.append(f.read())
+except OSError:
+    cores = None
+emit('core_cpus_list', 'OK' if cores else 'ERROR', b''.join(cores or []))
+read('locks', '/proc/locks')
+try:
+    qdir = os.path.join(os.environ['HOME'], '.cache', 'graft')
+    names = sorted(n for n in os.listdir(qdir) if n.startswith('load.lock.queue.') and n.endswith('.lticket'))
+    tickets = []
+    for name in names:
+        st = os.stat(os.path.join(qdir, name))
+        tickets.append(str(st.st_ino) + '\t' + name + '\n')
+    emit('tickets', 'OK', ''.join(tickets).encode())
+except OSError:
+    emit('tickets', 'ERROR')
+config = os.environ.get('XDG_CONFIG_HOME') or os.path.join(os.environ['HOME'], '.config')
+state = os.environ.get('XDG_STATE_HOME') or os.path.join(os.environ['HOME'], '.local', 'state')
+read('pressure.yaml', os.path.join(config, 'akit', 'pressure.yaml'), True)
+read('quiet-until', os.path.join(state, 'akit', 'quiet-until'), True)
+read('half-until', os.path.join(state, 'akit', 'half-until'), True)
+PY
 echo '##tasks'
 [ "$1" = tasks ] && hz=$(getconf CLK_TCK 2>/dev/null) && [ -n "$hz" ] || hz=100
 [ "$1" = tasks ] && up=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)
@@ -473,9 +509,16 @@ done
 echo '##end'
 `
 
+var remoteUnderloadV2Names = []string{"core_cpus_list", "locks", "tickets", "pressure.yaml", "quiet-until", "half-until"}
+
 // ParseRemote разбирает вывод RemoteScript: файлы кладёт в root (по нему читает ReadLoad), готовые потоки
 // возвращает. Нет отдельной строки ##end — вывод оборван: ошибка.
 func ParseRemote(raw []byte, root string) ([]Task, error) {
+	return ParseRemoteWithWarning(raw, root, nil)
+}
+
+// ParseRemoteWithWarning reports failures to persist the optional underload error state.
+func ParseRemoteWithWarning(raw []byte, root string, warn func(string, ...any)) ([]Task, error) {
 	files, rest, ok := bytes.Cut(raw, []byte("##tasks\n"))
 	if !ok {
 		return nil, errors.New("замер: нет раздела ##tasks")
@@ -491,18 +534,29 @@ func ParseRemote(raw []byte, root string) ([]Task, error) {
 		return nil, errors.New("замер оборван: нет ##end")
 	}
 	tasks := rest[:end]
-	if err := parseRemoteFiles(files, root); err != nil {
-		return nil, err
-	}
-	return parseRemoteTasks(tasks)
-}
-
-func parseRemoteFiles(files []byte, root string) error {
 	remaining, err := parseRemoteBaseFiles(files, root)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return parseRemoteUnderloadFiles(remaining, root)
+	parsedTasks, err := parseRemoteTasks(tasks)
+	if err != nil {
+		return nil, err
+	}
+	// Недогрузка факультативна для Over: ошибки её разделов сохраняем отдельно.
+	if err := parseRemoteUnderloadFiles(remaining, root); err != nil {
+		if writeErr := os.WriteFile(filepath.Join(root, ".underload-sample-error"), []byte(err.Error()+"\n"), 0o600); writeErr != nil {
+			if warn != nil {
+				warn("не удалось сохранить ошибку замера недогрузки", "err", writeErr)
+			}
+		}
+	} else {
+		if removeErr := os.Remove(filepath.Join(root, ".underload-sample-error")); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			if warn != nil {
+				warn("не удалось удалить старую ошибку замера недогрузки", "err", removeErr)
+			}
+		}
+	}
+	return parsedTasks, nil
 }
 
 func parseRemoteBaseFiles(files []byte, root string) ([]byte, error) {
@@ -517,9 +571,13 @@ func parseRemoteBaseFiles(files []byte, root string) ([]byte, error) {
 			if end = bytes.Index(body, []byte("##"+remoteFiles[i+1]+"\n")); end < 0 {
 				return nil, fmt.Errorf("замер: нет раздела ##%s", remoteFiles[i+1])
 			}
-		} else if end = bytes.Index(body, []byte("##"+remoteUnderloadFiles[0]+"\n")); end < 0 {
-			// A sample without optional underload sections ends its file list after loadavg.
-			end = len(body)
+		} else if end = bytes.Index(body, []byte("##underload/v2\n")); end < 0 {
+			if old := bytes.Index(body, []byte("##"+remoteUnderloadFiles[0]+"\n")); old >= 0 {
+				end = old
+			} else {
+				// A sample without optional underload sections ends its file list after loadavg.
+				end = len(body)
+			}
 		}
 		p := filepath.Join(root, name)
 		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
@@ -534,26 +592,19 @@ func parseRemoteBaseFiles(files []byte, root string) ([]byte, error) {
 }
 
 func parseRemoteUnderloadFiles(files []byte, root string) error {
-	underloadRoot := filepath.Join(root, "underload")
+	if bytes.HasPrefix(files, []byte("##underload/v2\n")) {
+		return parseRemoteUnderloadV2(files, root)
+	}
 	for _, name := range append(slices.Clone(remoteUnderloadFiles), "underload/sample_error") {
 		if err := os.Remove(filepath.Join(root, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("замер: удалить старый раздел %s: %w", name, err)
+			return fmt.Errorf("clear old underload section %s: %w", name, err)
 		}
 	}
 	setError := func(reason string) error {
-		if err := os.MkdirAll(underloadRoot, 0o700); err != nil {
-			return fmt.Errorf("замер: %w", err)
-		}
-		if err := os.WriteFile(filepath.Join(underloadRoot, "sample_error"), []byte(reason+"\n"), 0o600); err != nil {
-			return fmt.Errorf("замер: сохранить ошибку недогрузки: %w", err)
-		}
-		return nil
+		return errors.New(reason)
 	}
 	for i, name := range remoteUnderloadFiles {
 		head := []byte("##" + name + "\n")
-		if i == 0 && !bytes.HasPrefix(files, head) {
-			return setError("missing section " + name)
-		}
 		if !bytes.HasPrefix(files, head) {
 			return setError("missing section " + name)
 		}
@@ -571,6 +622,11 @@ func parseRemoteUnderloadFiles(files []byte, root string) error {
 			return fmt.Errorf("замер: %w", err)
 		}
 		content := body[:end]
+		for line := range strings.SplitSeq(string(content), "\n") {
+			if strings.HasPrefix(line, "##ERROR") {
+				return setError(name + ": " + line)
+			}
+		}
 		if bytes.Equal(content, []byte("##ABSENT\n")) && (name == "underload/quiet-until" || name == "underload/half-until" || name == "underload/pressure.yaml") {
 			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("замер: удалить отсутствующий раздел %s: %w", name, err)
@@ -581,6 +637,88 @@ func parseRemoteUnderloadFiles(files []byte, root string) error {
 		files = body[end:]
 	}
 	return nil
+}
+
+func parseRemoteUnderloadV2(files []byte, root string) error {
+	const header = "##underload/v2\n"
+	body := files[len(header):]
+	if err := os.Remove(filepath.Join(root, "underload", "sample_error")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("clear legacy underload status: %w", err)
+	}
+	if end := bytes.Index(body, []byte("##tasks\n")); end >= 0 {
+		body = body[:end]
+	}
+	records, err := parseRemoteUnderloadV2Records(body)
+	if err != nil {
+		return err
+	}
+	for _, name := range remoteUnderloadV2Names {
+		path := filepath.Join(root, "underload", name)
+		record := records[name]
+		switch record.status {
+		case "OK":
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				return fmt.Errorf("store underload section %s: %w", name, err)
+			}
+			if err := os.WriteFile(path, record.data, 0o600); err != nil {
+				return fmt.Errorf("store underload section %s: %w", name, err)
+			}
+		case "ABSENT":
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("clear absent underload section %s: %w", name, err)
+			}
+		}
+	}
+	return nil
+}
+
+type remoteUnderloadV2Record struct {
+	status string
+	data   []byte
+}
+
+func parseRemoteUnderloadV2Records(body []byte) (map[string]remoteUnderloadV2Record, error) {
+	records := make(map[string]remoteUnderloadV2Record, len(remoteUnderloadV2Names))
+	for line := range strings.SplitSeq(strings.TrimSuffix(string(body), "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		if len(fields) != 3 {
+			return nil, fmt.Errorf("invalid underload record %q", line)
+		}
+		name := fields[0]
+		if !slices.Contains(remoteUnderloadV2Names, name) {
+			return nil, fmt.Errorf("unknown underload section %q", name)
+		}
+		if _, exists := records[name]; exists {
+			return nil, fmt.Errorf("duplicate underload section %q", name)
+		}
+		record := remoteUnderloadV2Record{status: fields[1]}
+		switch fields[1] {
+		case "OK":
+			data, err := base64.StdEncoding.DecodeString(fields[2])
+			if err != nil {
+				return nil, fmt.Errorf("decode underload section %s: %w", name, err)
+			}
+			record.data = data
+		case "ABSENT":
+			if name != "pressure.yaml" && name != "quiet-until" && name != "half-until" {
+				return nil, fmt.Errorf("required underload section %s absent", name)
+			}
+		case "ERROR":
+			return nil, fmt.Errorf("remote underload section %s read failed", name)
+		default:
+			return nil, fmt.Errorf("invalid underload status %q", fields[1])
+		}
+		records[name] = record
+	}
+	for _, name := range remoteUnderloadV2Names {
+		if _, ok := records[name]; !ok {
+			return nil, fmt.Errorf("missing underload section %s", name)
+		}
+	}
+	return records, nil
 }
 
 func parseRemoteTasks(tasks []byte) ([]Task, error) {
