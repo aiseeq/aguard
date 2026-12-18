@@ -16,7 +16,7 @@ import (
 	"github.com/aiseeq/aguard/internal/orphans"
 )
 
-// Один настоящий запуск RemoteScript на искусственных /proc, /sys и HOME.
+// Один настоящий запуск RemoteScript на искусственных /proc и HOME.
 // Ответ воспроизводим в каждом тике, включая повторный запрос задач при Over.
 func pcSnapshot(t *testing.T, scenario string, la int) string {
 	t.Helper()
@@ -24,7 +24,6 @@ func pcSnapshot(t *testing.T, scenario string, la int) string {
 	var stat, locks strings.Builder
 	for i := range 32 {
 		fmt.Fprintf(&stat, "cpu%d 1 0 0 1\n", i)
-		cpuWrite(t, filepath.Join(root, "sys", fmt.Sprintf("cpu%d/topology/core_cpus_list", i)), fmt.Sprintf("%d,%d\n", i%16, i%16+16))
 	}
 	cpuWrite(t, filepath.Join(root, "proc/stat"), stat.String()+"procs_running 1\n")
 	cpuWrite(t, filepath.Join(root, "proc/loadavg"), fmt.Sprintf("%d.00 0 0 1/2 1\n", la))
@@ -107,13 +106,13 @@ func pcSnapshot(t *testing.T, scenario string, la int) string {
 	if strings.HasSuffix(scenario, "python_dies") {
 		// Python упал посреди первой записи, не закончив строку.
 		bin := filepath.Join(root, "bin")
-		cpuWrite(t, filepath.Join(bin, "python3"), "#!/bin/sh\nprintf 'core_cpus_list\\tOK\\tMCw'\nexit 1\n")
+		cpuWrite(t, filepath.Join(bin, "python3"), "#!/bin/sh\nprintf 'locks\\tOK\\tMCw'\nexit 1\n")
 		if err := os.Chmod(filepath.Join(bin, "python3"), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		cmd.Env = append(cmd.Env, "PATH="+bin+":"+os.Getenv("PATH"))
 	}
-	script := strings.NewReplacer("/proc/", "./proc/", "/sys/devices/system/cpu/", "./sys/").Replace(cpuwatch.RemoteScript)
+	script := strings.ReplaceAll(cpuwatch.RemoteScript, "/proc/", "./proc/")
 	cmd.Stdin = strings.NewReader(script)
 	out, err := cmd.Output()
 	if err != nil {
@@ -132,7 +131,7 @@ func TestCPUUnderloadReview(t *testing.T) {
 		{"expired", 11, 1, 0}, {"quiet_read_failure", 13, 0, 0}, {"empty_quiet", 11, 0, 0},
 		{"empty_half", 11, 0, 0}, {"missing_sections", 11, 0, 0}, {"missing_middle", 11, 0, 0},
 		{"ssh_error", 11, 0, 0}, {"restore", 11, 1, 0}, {"python_dies", 11, 0, 0},
-		{"below_cores", 15, 1, 0}, {"off", 11, 0, 0}, {"equality", 16, 0, 0}, {"over", 32, 0, 1},
+		{"below_cores_only", 15, 0, 0}, {"off", 11, 0, 0}, {"equality", 12, 0, 0}, {"over", 32, 0, 1},
 		{"over_quiet_dir", 32, 0, 1}, {"over_quiet", 32, 0, 1}, {"over_missing", 32, 0, 1},
 		{"over_middle", 32, 0, 1}, {"interrupted", 11, 0, 0},
 		{"over_python_dies", 32, 0, 1}, {"no_access_quiet_dir", 11, 0, 0},
@@ -212,6 +211,29 @@ func TestCPUUnderloadReview(t *testing.T) {
 	}
 }
 
+// Порог берётся из настройки и один на ноут и PC.
+func TestCPUUnderloadBelowAppliesToEveryHost(t *testing.T) {
+	var logs strings.Builder
+	a := cpuApp(t, &logs)
+	cfg := cpuwatch.Default(a.home)
+	cfg.Mode = cpuwatch.ModeLog
+	at := time.Date(2026, 12, 18, 17, 0, 0, 0, time.UTC)
+	for _, h := range a.cpuHosts(&cfg) {
+		for _, tc := range []struct {
+			below, la float64
+			want      bool
+		}{{12, 13, false}, {10, 11, false}, {12, 11, true}} {
+			logs.Reset()
+			cfg.UnderloadBelow = tc.below
+			s := &cpuwatch.Sample{Underload: cpuwatch.UnderloadSample{At: at, Avg1: tc.la, Queued: 1}}
+			a.cpuRoundUnderload(&cfg, h, s, at)
+			if got := strings.Contains(logs.String(), "below=12"); got != tc.want {
+				t.Errorf("%s: порог %g, LA %g: недогрузка=%v, хотим %v\n%s", h.win.Name, tc.below, tc.la, got, tc.want, logs.String())
+			}
+		}
+	}
+}
+
 // When an overloaded first reply triggers another SSH call, use the complete
 // second sample for diagnostics, including any error in its underload data.
 func TestCPUUnderloadDryUsesCurrentPCReply(t *testing.T) {
@@ -236,7 +258,7 @@ func TestCPUUnderloadDryUsesCurrentPCReply(t *testing.T) {
 	if err := a.cpuUnderloadDry(t.Context(), &cfg); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "pc: LA1 11.00, физических ядер 16, живых талонов 1, quiet/half=false, underload=true") {
+	if !strings.Contains(out.String(), "pc: LA1 11.00, порог 12, живых талонов 1, quiet/half=false, underload=true") {
 		t.Fatalf("diagnostics: %s", out.String())
 	}
 	out.Reset()

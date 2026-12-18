@@ -423,7 +423,7 @@ func claudePid(s string) (int, error) {
 const RemoteScript = `for f in stat loadavg; do echo "##$f"; cat /proc/$f; done
 echo '##underload/v2'
 python3 - <<'PY'
-import base64, glob, os
+import base64, os
 
 def emit(name, status, data=b''):
     print(name + '\t' + status + '\t' + base64.b64encode(data).decode('ascii'))
@@ -439,14 +439,6 @@ def read(name, path, optional=False):
     else:
         emit(name, 'OK', data)
 
-cores = []
-try:
-    for path in sorted(glob.glob('/sys/devices/system/cpu/cpu[0-9]*/topology/core_cpus_list')):
-        with open(path, 'rb') as f:
-            cores.append(f.read())
-except OSError:
-    cores = None
-emit('core_cpus_list', 'OK' if cores else 'ERROR', b''.join(cores or []))
 read('locks', '/proc/locks')
 try:
     qdir = os.path.join(os.environ['HOME'], '.cache', 'graft')

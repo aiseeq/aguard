@@ -26,15 +26,6 @@ func runScriptEnv(t *testing.T, root, arg string, extra []string) []byte {
 	t.Helper()
 	cmd := exec.Command("sh", "-s", arg)
 	cmd.Dir = root
-	for i := range 16 {
-		path := filepath.Join(root, "s", fmt.Sprintf("cpu%d", i), "topology", "core_cpus_list")
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, fmt.Appendf(nil, "%d\n", i), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
 	runtimeDir := filepath.Join(root, "runtime")
 	if err := os.MkdirAll(filepath.Join(runtimeDir, "graft", "heavy"), 0o700); err != nil {
 		t.Fatal(err)
@@ -42,7 +33,6 @@ func runScriptEnv(t *testing.T, root, arg string, extra []string) []byte {
 	cmd.Env = append(os.Environ(), "XDG_RUNTIME_DIR="+runtimeDir)
 	cmd.Env = append(cmd.Env, extra...)
 	script := strings.ReplaceAll(RemoteScript, "/proc/", "./p/")
-	script = strings.ReplaceAll(script, "/sys/devices/system/cpu/", "./s/")
 	cmd.Stdin = strings.NewReader(script)
 	out, err := cmd.Output()
 	if err != nil {

@@ -272,8 +272,26 @@ func TestExample(t *testing.T) {
 		t.Errorf("пороги spinner из примера: after=%s cpu=%v io=%d", c.Cpu.SpinnerAfter.D(), c.Cpu.SpinnerCPU, c.Cpu.SpinnerIO)
 	}
 	defaults := cpuwatch.Default(home)
+	if c.Cpu.UnderloadBelow != defaults.UnderloadBelow {
+		t.Errorf("underload_below примера %v, Default %v", c.Cpu.UnderloadBelow, defaults.UnderloadBelow)
+	}
 	if c.Cpu.SpinnerAfter != defaults.SpinnerAfter || c.Cpu.SpinnerCPU != defaults.SpinnerCPU || c.Cpu.SpinnerIO != defaults.SpinnerIO {
 		t.Errorf("spinner значения примера не совпадают с Default: example=%+v default=%+v", c.Cpu, defaults)
+	}
+}
+
+// Порог недогрузки один на ноут и PC — 12 (пользователь 18.12.2026: «Да, давай 12 везде»).
+func TestCPUUnderloadBelow(t *testing.T) {
+	for body, want := range map[string]float64{"": 12, "[cpu]\nunderload_below = 10.5\n": 10.5} {
+		c, err := Load(write(t, body), home, 1000)
+		if err != nil || c.Cpu.UnderloadBelow != want {
+			t.Errorf("%q: underload_below = %v, want %v, err=%v", body, c.Cpu.UnderloadBelow, want, err)
+		}
+	}
+	for _, bad := range []string{"0", "-1"} {
+		if _, err := Load(write(t, "[cpu]\nunderload_below = "+bad+"\n"), home, 1000); err == nil {
+			t.Errorf("underload_below = %s accepted", bad)
+		}
 	}
 }
 

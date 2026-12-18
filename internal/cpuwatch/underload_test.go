@@ -19,7 +19,7 @@ func replaceSection(raw, name, status, data string) string {
 	return before + "\n" + name + "\t" + status + "\t" + base64.StdEncoding.EncodeToString([]byte(data)) + "\n" + after
 }
 
-func TestRemoteUnderloadFactsUsePhysicalCoresQueueAndModes(t *testing.T) {
+func TestRemoteUnderloadFactsUseThresholdQueueAndModes(t *testing.T) {
 	now := time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
 	future := now.Add(time.Hour).Format(time.RFC3339)
 	past := now.Add(-time.Hour).Format(time.RFC3339)
@@ -39,19 +39,19 @@ func TestRemoteUnderloadFactsUsePhysicalCoresQueueAndModes(t *testing.T) {
 			t.Fatalf("snapshot: %+v %v", pc, err)
 		}
 		u := pc.Underload
-		if u.Physical != 16 || u.Queued != 1 || u.Suppressed != tc.suppressed {
+		if u.Queued != 1 || u.Suppressed != tc.suppressed {
 			t.Fatalf("unexpected remote facts: %+v", u)
 		}
-		if got := (&Host{}).JudgeUnderload(u); got.Under == tc.suppressed {
+		if got := (&Host{}).JudgeUnderload(u, 12); got.Under == tc.suppressed {
 			t.Fatalf("LA 11 with one live ticket: %+v", got)
 		}
-		u.Avg1 = 15.99
-		if (&Host{}).JudgeUnderload(u).Under == tc.suppressed {
-			t.Fatal("LA 15.99 is below 16 physical cores")
+		u.Avg1 = 11.99
+		if (&Host{}).JudgeUnderload(u, 12).Under == tc.suppressed {
+			t.Fatal("LA 11.99 is below the threshold of 12")
 		}
-		u.Avg1 = 16
-		if (&Host{}).JudgeUnderload(u).Under {
-			t.Fatal("LA 16 equals 16 physical cores")
+		u.Avg1 = 12
+		if (&Host{}).JudgeUnderload(u, 12).Under {
+			t.Fatal("LA 12 equals the threshold of 12")
 		}
 	}
 }
@@ -60,19 +60,19 @@ func TestUnderloadNeedsEveryConditionAndTracksAfterRepeatAndGap(t *testing.T) {
 	at := time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
 	h := &Host{Every: 10 * time.Minute}
 	for _, s := range []UnderloadSample{
-		{At: at, Avg1: 11, Physical: 12, Queued: 0},
-		{At: at.Add(time.Minute), Avg1: 12, Physical: 12, Queued: 1},
-		{At: at.Add(2 * time.Minute), Avg1: 11, Physical: 12, Queued: 1, Suppressed: true},
+		{At: at, Avg1: 11, Queued: 0},
+		{At: at.Add(time.Minute), Avg1: 12, Queued: 1},
+		{At: at.Add(2 * time.Minute), Avg1: 11, Queued: 1, Suppressed: true},
 	} {
-		if got := h.JudgeUnderload(s); got.Under {
+		if got := h.JudgeUnderload(s, 12); got.Under {
 			t.Fatalf("ineligible sample started series: %+v", got)
 		}
 	}
 	start := at.Add(3 * time.Minute)
-	if got := h.JudgeUnderload(UnderloadSample{At: start, Avg1: 11, Physical: 12, Queued: 1}); !got.Under || !got.Started {
+	if got := h.JudgeUnderload(UnderloadSample{At: start, Avg1: 11, Queued: 1}, 12); !got.Under || !got.Started {
 		t.Fatalf("series did not start: %+v", got)
 	}
-	long := h.JudgeUnderload(UnderloadSample{At: start.Add(10 * time.Minute), Avg1: 10, Physical: 12, Queued: 2})
+	long := h.JudgeUnderload(UnderloadSample{At: start.Add(10 * time.Minute), Avg1: 10, Queued: 2}, 12)
 	if !long.Long(start.Add(10*time.Minute), 10*time.Minute) || !h.UnderloadDue(start.Add(10*time.Minute), 30*time.Minute) {
 		t.Fatalf("after not reached: %+v", long)
 	}
@@ -80,7 +80,7 @@ func TestUnderloadNeedsEveryConditionAndTracksAfterRepeatAndGap(t *testing.T) {
 	if h.UnderloadDue(start.Add(11*time.Minute), 30*time.Minute) {
 		t.Fatal("repeat fired too early")
 	}
-	gap := h.JudgeUnderload(UnderloadSample{At: start.Add(31 * time.Minute), Avg1: 10, Physical: 12, Queued: 1})
+	gap := h.JudgeUnderload(UnderloadSample{At: start.Add(31 * time.Minute), Avg1: 10, Queued: 1}, 12)
 	if !gap.Started || !gap.Since.Equal(start.Add(31*time.Minute)) {
 		t.Fatalf("sample gap did not restart series: %+v", gap)
 	}
@@ -90,7 +90,6 @@ func TestRemoteUnderloadErrorsPreserveOver(t *testing.T) {
 	raw := reviewRemoteSnapshotV2()
 	base, _, _ := strings.Cut(raw, "##underload/v2\n")
 	for name, bad := range map[string]string{
-		"empty topology":     replaceSection(raw, "core_cpus_list", "OK", ""),
 		"quiet read failure": replaceSection(raw, "quiet-until", "ERROR", ""),
 		"empty quiet":        replaceSection(raw, "quiet-until", "OK", ""),
 		"empty half":         replaceSection(raw, "half-until", "OK", ""),
@@ -146,12 +145,7 @@ func reviewRemoteSnapshotV2() string {
 	}
 	raw.WriteString("procs_running 1\nprocs_blocked 0\n")
 	raw.WriteString("##loadavg\n32.00 0 0 1/2 1\n##underload/v2\n")
-	var cores strings.Builder
-	for i := range 16 {
-		fmt.Fprintf(&cores, "%d,%d\n", i, i+16)
-	}
 	for _, record := range [][3]string{
-		{"core_cpus_list", "OK", cores.String()},
 		{"locks", "OK", "1: FLOCK ADVISORY WRITE -1 00:00:4242 0 EOF\n"},
 		{"tickets", "OK", "4242\tload.lock.queue.00000000000000000001.ab12cd34.lticket\n"},
 		{"quiet-until", "ABSENT", ""},

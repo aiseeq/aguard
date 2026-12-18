@@ -24,20 +24,22 @@ const (
 
 // Config — раздел [cpu] конфига aguard.
 type Config struct {
-	Mode         string          `toml:"mode"`
-	Underload    bool            `toml:"underload"`     // включить тревогу о низкой загрузке при непустой очереди
-	Interval     policy.Duration `toml:"interval"`      // как часто читать load average и, в перегрузку, снимать готовые потоки
-	After        policy.Duration `toml:"after"`         // письма — когда перегрузка держится подряд не меньше
-	Repeat       policy.Duration `toml:"repeat"`        // письма одному адресату о машине — не чаще
-	Notify       float64         `toml:"notify"`        // мастеру — если его готовых задач в снимке не меньше этой доли потоков машины
-	Hosts        []string        `toml:"hosts"`         // машины по ssh сверх своей
-	Workers      string          `toml:"workers"`       // папка заданий worker
-	Strays       StrayConfig     `toml:"strays"`        // процессы без родителя (stray.go)
-	SpinnerAfter policy.Duration `toml:"spinner_after"` // минимальный возраст долгого процесса
-	SpinnerCPU   float64         `toml:"spinner_cpu"`   // доля одного ядра между проходами
-	SpinnerIO    int64           `toml:"spinner_io"`    // максимум rchar+wchar
-	Lead         string          `toml:"-"`
-	SendAuth     bool            `toml:"-"`
+	Mode      string `toml:"mode"`
+	Underload bool   `toml:"underload"` // включить тревогу о низкой загрузке при непустой очереди
+	// UnderloadBelow — недогрузка, когда load average за минуту ниже этого числа; одно на все машины.
+	UnderloadBelow float64         `toml:"underload_below"`
+	Interval       policy.Duration `toml:"interval"`      // как часто читать load average и, в перегрузку, снимать готовые потоки
+	After          policy.Duration `toml:"after"`         // письма — когда перегрузка держится подряд не меньше
+	Repeat         policy.Duration `toml:"repeat"`        // письма одному адресату о машине — не чаще
+	Notify         float64         `toml:"notify"`        // мастеру — если его готовых задач в снимке не меньше этой доли потоков машины
+	Hosts          []string        `toml:"hosts"`         // машины по ssh сверх своей
+	Workers        string          `toml:"workers"`       // папка заданий worker
+	Strays         StrayConfig     `toml:"strays"`        // процессы без родителя (stray.go)
+	SpinnerAfter   policy.Duration `toml:"spinner_after"` // минимальный возраст долгого процесса
+	SpinnerCPU     float64         `toml:"spinner_cpu"`   // доля одного ядра между проходами
+	SpinnerIO      int64           `toml:"spinner_io"`    // максимум rchar+wchar
+	Lead           string          `toml:"-"`
+	SendAuth       bool            `toml:"-"`
 }
 
 // Default — замер раз в минуту (как и load average за минуту), письма — после 10 минут перегрузки подряд, повтор не
@@ -45,8 +47,8 @@ type Config struct {
 func Default(home string) Config {
 	return Config{
 		Mode: ModeAlert, Interval: policy.Duration(time.Minute), After: policy.Duration(10 * time.Minute),
-		Underload: true,
-		Repeat:    policy.Duration(30 * time.Minute), Notify: 0.25, Hosts: DefaultHosts(), Workers: home + "/.local/state/worker",
+		Underload: true, UnderloadBelow: 12,
+		Repeat: policy.Duration(30 * time.Minute), Notify: 0.25, Hosts: DefaultHosts(), Workers: home + "/.local/state/worker",
 		Strays: DefaultStrays(), SpinnerAfter: policy.Duration(10 * time.Minute), SpinnerCPU: 0.8, SpinnerIO: 1 << 20,
 	}
 }
@@ -61,6 +63,9 @@ func (c *Config) Validate(home string) error {
 	}
 	if c.Interval.D() < 10*time.Second || c.Repeat.D() < c.Interval.D() || c.After.D() < 0 {
 		return errors.New("cpu.interval >= 10s, cpu.repeat >= cpu.interval, cpu.after >= 0")
+	}
+	if c.UnderloadBelow <= 0 {
+		return errors.New("cpu.underload_below должен быть положительным; выключить тревогу — cpu.underload = false")
 	}
 	if c.Notify <= 0 || c.Notify > 1 {
 		return errors.New("cpu.notify в (0, 1]")
@@ -114,18 +119,17 @@ func (h *Host) Restore(s State) {
 	h.underSince, h.underLast, h.underSent, h.underBroken = s.UnderSince, s.UnderLast, s.UnderSent, s.UnderBroken
 }
 
-// UnderloadSample contains all three observations that define underload.
+// UnderloadSample contains the observations that define underload.
 type UnderloadSample struct {
 	At         time.Time
 	Avg1       float64
-	Physical   int
 	Queued     int
 	Suppressed bool
 }
 
 // IsUnderload is the shared underload predicate used by the tracker and diagnostics.
-func (s UnderloadSample) IsUnderload() bool {
-	return !s.Suppressed && s.Queued > 0 && s.Avg1 < float64(s.Physical)
+func (s UnderloadSample) IsUnderload(below float64) bool {
+	return !s.Suppressed && s.Queued > 0 && s.Avg1 < below
 }
 
 type UnderloadVerdict struct {
@@ -141,10 +145,10 @@ func (v UnderloadVerdict) Long(now time.Time, after time.Duration) bool {
 	return v.Under && now.Sub(v.Since) >= after
 }
 
-// JudgeUnderload tracks consecutive samples where LA1 is below the number of physical cores,
+// JudgeUnderload tracks consecutive samples where LA1 is below the configured threshold,
 // the graft queue is nonempty, and akit quiet/half modes are inactive.
-func (h *Host) JudgeUnderload(s UnderloadSample) UnderloadVerdict {
-	v := UnderloadVerdict{Under: s.IsUnderload(), Sample: s}
+func (h *Host) JudgeUnderload(s UnderloadSample, below float64) UnderloadVerdict {
+	v := UnderloadVerdict{Under: s.IsUnderload(below), Sample: s}
 	if !h.underSince.IsZero() && (h.underBroken || h.Every > 0 && s.At.Sub(h.underLast) > 2*h.Every) {
 		v.Ended, v.Lasted, h.underSince = h.underSince, h.underLast.Sub(h.underSince), time.Time{}
 	}

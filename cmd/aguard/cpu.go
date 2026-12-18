@@ -459,7 +459,7 @@ func (a *app) cpuRoundUnderload(cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Sa
 	}
 	u := s.Underload
 	u.Suppressed = u.Suppressed || !cfg.Underload
-	uv := h.win.JudgeUnderload(u)
+	uv := h.win.JudgeUnderload(u, cfg.UnderloadBelow)
 	a.cpuUnderloadAct(cfg, &h.win, uv, now)
 }
 
@@ -474,14 +474,14 @@ func (a *app) cpuRoundDay(cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Sample, 
 
 func (a *app) cpuUnderloadAct(cfg *cpuwatch.Config, h *cpuwatch.Host, v cpuwatch.UnderloadVerdict, now time.Time) {
 	if !v.Ended.IsZero() {
-		a.log.Info("aguard cpu: недогрузка кончилась", "host", h.Name, "lasted", v.Lasted.Round(time.Second).String(), "load1", v.Sample.Avg1, "physical", v.Sample.Physical, "queued", v.Sample.Queued)
+		a.log.Info("aguard cpu: недогрузка кончилась", "host", h.Name, "lasted", v.Lasted.Round(time.Second).String(), "load1", v.Sample.Avg1, "below", cfg.UnderloadBelow, "queued", v.Sample.Queued)
 		a.note("cpu", "underload_end", h.Name, "", int64(v.Lasted.Minutes()), "min")
 	}
 	if !v.Under {
 		return
 	}
 	if v.Started {
-		a.log.Info("aguard cpu: недогрузка", "host", h.Name, "load1", v.Sample.Avg1, "physical", v.Sample.Physical, "queued", v.Sample.Queued)
+		a.log.Info("aguard cpu: недогрузка", "host", h.Name, "load1", v.Sample.Avg1, "below", cfg.UnderloadBelow, "queued", v.Sample.Queued)
 		a.note("cpu", "underload", h.Name, "", int64(v.Sample.Queued), "queued")
 	}
 	if !v.Long(now, cfg.After.D()) || !h.UnderloadDue(now, cfg.Repeat.D()) {
@@ -491,8 +491,8 @@ func (a *app) cpuUnderloadAct(cfg *cpuwatch.Config, h *cpuwatch.Host, v cpuwatch
 	if err != nil {
 		a.warn("cpu", "реестр сессий", "err", err)
 	}
-	msg := fmt.Sprintf("%s: низкая загрузка при непустой очереди graft. LA1 %.2f меньше числа физических ядер %d, живых талонов %d; подряд %.0f мин.",
-		h.Name, v.Sample.Avg1, v.Sample.Physical, v.Sample.Queued, now.Sub(v.Since).Minutes())
+	msg := fmt.Sprintf("%s: низкая загрузка при непустой очереди graft. LA1 %.2f меньше порога %g, живых талонов %d; подряд %.0f мин.",
+		h.Name, v.Sample.Avg1, cfg.UnderloadBelow, v.Sample.Queued, now.Sub(v.Since).Minutes())
 	if err := a.cpuSend(cfg, alive, cfg.Lead, "cpu.summary", msg, int64(v.Sample.Queued)); err != nil {
 		a.cpuFailed(cfg.Lead, int64(v.Sample.Queued), err)
 		return
@@ -513,8 +513,8 @@ func (a *app) cpuUnderloadDry(ctx context.Context, cfg *cpuwatch.Config) error {
 			continue
 		}
 		facts := s.Underload
-		fmt.Fprintf(a.writer(), "%s: LA1 %.2f, физических ядер %d, живых талонов %d, quiet/half=%v, underload=%v\n",
-			h.win.Name, s.Load.Avg1, facts.Physical, facts.Queued, facts.Suppressed, facts.IsUnderload())
+		fmt.Fprintf(a.writer(), "%s: LA1 %.2f, порог %g, живых талонов %d, quiet/half=%v, underload=%v\n",
+			h.win.Name, s.Load.Avg1, cfg.UnderloadBelow, facts.Queued, facts.Suppressed, facts.IsUnderload(cfg.UnderloadBelow))
 	}
 	return nil
 }

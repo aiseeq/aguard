@@ -332,25 +332,25 @@ func TestCpuUnderloadActLeadAfterAndRepeat(t *testing.T) {
 	cfg.Mode, cfg.Lead, cfg.After, cfg.Repeat = cpuwatch.ModeLog, "lead", policy.Duration(10*time.Minute), policy.Duration(30*time.Minute)
 	at := time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
 	h := cpuwatch.Host{Name: "pc", Every: 15 * time.Minute}
-	sample := cpuwatch.UnderloadSample{At: at, Avg1: 10.6, Physical: 16, Queued: 48}
-	if v := h.JudgeUnderload(sample); !v.Started {
+	sample := cpuwatch.UnderloadSample{At: at, Avg1: 10.6, Queued: 48}
+	if v := h.JudgeUnderload(sample, cfg.UnderloadBelow); !v.Started {
 		t.Fatalf("series did not start: %+v", v)
 	}
 	sample.At = at.Add(10 * time.Minute)
-	v := h.JudgeUnderload(sample)
+	v := h.JudgeUnderload(sample, cfg.UnderloadBelow)
 	a.cpuUnderloadAct(&cfg, &h, v, sample.At)
 	first := logs.String()
-	if strings.Count(first, "написал бы") != 1 || !strings.Contains(first, "session=lead") || !strings.Contains(first, "48") || !strings.Contains(first, "10.60") {
+	if strings.Count(first, "написал бы") != 1 || !strings.Contains(first, "session=lead") || !strings.Contains(first, "LA1 10.60 меньше порога 12, живых талонов 48") {
 		t.Fatalf("after did not produce one lead alert: %s", first)
 	}
 	sample.At = at.Add(11 * time.Minute)
-	v = h.JudgeUnderload(sample)
+	v = h.JudgeUnderload(sample, cfg.UnderloadBelow)
 	a.cpuUnderloadAct(&cfg, &h, v, sample.At)
 	if strings.Count(logs.String(), "написал бы") != 1 {
 		t.Fatalf("repeat fired early: %s", logs.String())
 	}
 	sample.At = at.Add(40 * time.Minute)
-	v = h.JudgeUnderload(sample)
+	v = h.JudgeUnderload(sample, cfg.UnderloadBelow)
 	a.cpuUnderloadAct(&cfg, &h, v, sample.At)
 	if strings.Count(logs.String(), "написал бы") != 2 {
 		t.Fatalf("repeat did not fire: %s", logs.String())
