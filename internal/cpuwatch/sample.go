@@ -418,10 +418,20 @@ func claudePid(s string) (int, error) {
 // remoteFiles — файлы /proc, которые читает ReadLoad: их RemoteScript отдаёт как есть.
 var remoteFiles = []string{"stat", "loadavg"}
 
+var remoteUnderloadFiles = []string{"underload/core_cpus_list", "underload/locks", "underload/tickets", "underload/pressure.yaml", "underload/quiet-until", "underload/half-until"}
+
 // RemoteScript — замер чужой машины одним вызовом ssh: файлы ReadLoad разделами «##<файл>», а с аргументом tasks
 // (`sh -s tasks`) — ещё и готовые потоки и метрики процесса построчно. Аргументы ограничены 300 байтами.
 // Разбирает ParseRemote.
 const RemoteScript = `for f in stat loadavg; do echo "##$f"; cat /proc/$f; done
+echo '##underload/core_cpus_list'
+found=0; for f in /sys/devices/system/cpu/cpu[0-9]*/topology/core_cpus_list; do [ -r "$f" ] && { cat "$f" || echo '##ERROR core_cpus_list'; found=1; }; done; [ "$found" = 1 ] || echo '##ERROR core_cpus_list'
+echo '##underload/locks'; cat /proc/locks || echo '##ERROR proc_locks'
+echo '##underload/tickets'
+qdir="${HOME}/.cache/graft"; if [ -d "$qdir" ]; then for f in "$qdir/"load.lock.queue.*.lticket; do [ -f "$f" ] && { inode=$(stat -c %i "$f") || { echo '##ERROR ticket_stat'; continue; }; printf '%s\t%s\n' "$inode" "${f##*/}"; }; done; else echo '##ERROR ticket_dir'; fi
+echo '##underload/pressure.yaml'; p="${XDG_CONFIG_HOME:-$HOME/.config}/akit/pressure.yaml"; [ ! -e "$p" ] || cat "$p" || echo '##ERROR pressure_yaml'
+echo '##underload/quiet-until'; p="${XDG_STATE_HOME:-$HOME/.local/state}/akit/quiet-until"; [ ! -e "$p" ] || cat "$p" || echo '##ERROR quiet_until'
+echo '##underload/half-until'; p="${XDG_STATE_HOME:-$HOME/.local/state}/akit/half-until"; [ ! -e "$p" ] || cat "$p" || echo '##ERROR half_until'
 echo '##tasks'
 [ "$1" = tasks ] && hz=$(getconf CLK_TCK 2>/dev/null) && [ -n "$hz" ] || hz=100
 [ "$1" = tasks ] && up=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)
@@ -481,6 +491,21 @@ func ParseRemote(raw []byte, root string) ([]Task, error) {
 		return nil, errors.New("замер оборван: нет ##end")
 	}
 	tasks := rest[:end]
+	if err := parseRemoteFiles(files, root); err != nil {
+		return nil, err
+	}
+	return parseRemoteTasks(tasks)
+}
+
+func parseRemoteFiles(files []byte, root string) error {
+	remaining, err := parseRemoteBaseFiles(files, root)
+	if err != nil {
+		return err
+	}
+	return parseRemoteUnderloadFiles(remaining, root)
+}
+
+func parseRemoteBaseFiles(files []byte, root string) ([]byte, error) {
 	for i, name := range remoteFiles {
 		head := []byte("##" + name + "\n")
 		if !bytes.HasPrefix(files, head) {
@@ -492,6 +517,9 @@ func ParseRemote(raw []byte, root string) ([]Task, error) {
 			if end = bytes.Index(body, []byte("##"+remoteFiles[i+1]+"\n")); end < 0 {
 				return nil, fmt.Errorf("замер: нет раздела ##%s", remoteFiles[i+1])
 			}
+		} else if end = bytes.Index(body, []byte("##"+remoteUnderloadFiles[0]+"\n")); end < 0 {
+			// A sample without optional underload sections ends its file list after loadavg.
+			end = len(body)
 		}
 		p := filepath.Join(root, name)
 		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
@@ -502,6 +530,45 @@ func ParseRemote(raw []byte, root string) ([]Task, error) {
 		}
 		files = body[end:]
 	}
+	return files, nil
+}
+
+func parseRemoteUnderloadFiles(files []byte, root string) error {
+	for i, name := range remoteUnderloadFiles {
+		head := []byte("##" + name + "\n")
+		if i == 0 && !bytes.HasPrefix(files, head) {
+			break
+		} // The underload section is optional for a host that does not provide it.
+		if !bytes.HasPrefix(files, head) {
+			return fmt.Errorf("замер: нет раздела ##%s", name)
+		}
+		body := files[len(head):]
+		var end int
+		if i+1 < len(remoteUnderloadFiles) {
+			if end = bytes.Index(body, []byte("##"+remoteUnderloadFiles[i+1]+"\n")); end < 0 {
+				return fmt.Errorf("замер: нет раздела ##%s", remoteUnderloadFiles[i+1])
+			}
+		} else {
+			end = len(body) // tasks was split out before parsing the file sections
+		}
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return fmt.Errorf("замер: %w", err)
+		}
+		content := body[:end]
+		if len(content) == 0 && (name == "underload/quiet-until" || name == "underload/half-until" || name == "underload/pressure.yaml") {
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("замер: удалить пустой раздел %s: %w", name, err)
+			}
+		} else if err := os.WriteFile(path, content, 0o600); err != nil {
+			return fmt.Errorf("замер: %w", err)
+		}
+		files = body[end:]
+	}
+	return nil
+}
+
+func parseRemoteTasks(tasks []byte) ([]Task, error) {
 	var out []Task
 	for l := range strings.SplitSeq(strings.TrimSuffix(string(tasks), "\n"), "\n") {
 		if l == "" {

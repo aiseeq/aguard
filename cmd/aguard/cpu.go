@@ -175,6 +175,9 @@ func (a *app) cpuCmd(ctx context.Context, args []string) error {
 		}
 		return a.cpuDry(ctx, &cfg.Cpu)
 	}
+	if cmd == "underload" {
+		return a.cpuUnderloadDry(ctx, &cfg.Cpu)
+	}
 	usage()
 	return nil
 }
@@ -372,66 +375,149 @@ func (a *app) cpuRound(ctx context.Context, cfg *cpuwatch.Config) error {
 	}
 	r := a.cpuResolver(cfg)
 	for _, h := range a.cpuHosts(cfg) {
-		now := time.Now()
-		if a.cpuRoundNow != nil {
-			now = a.cpuRoundNow()
-		}
-		sample := a.cpuSample
-		if a.cpuRoundSample != nil {
-			sample = a.cpuRoundSample
-		}
-		s, err := sample(ctx, h, now, false)
-		h.win.Every = cfg.Interval.D()
-		if err != nil {
-			if !h.win.Down {
-				a.warn("cpu", "замер "+h.win.Name+" не удался, жду", "err", err)
-			}
-			h.win.Down = true
-			h.win.Break()
-			if err := saveCPUHostState(h.state, h); err != nil {
-				a.warn("cpu", "состояние окна не сохранено", "host", h.win.Name, "err", err)
-			}
-			continue
-		}
-		if h.win.Down {
-			a.log.Info("aguard cpu: замер снова идёт", "host", h.win.Name)
-			h.win.Down = false
-		}
-		owner := r.Owner
-		if h.ssh != "" {
-			owner = r.RemoteOwner
-		} else if h.cgroup != "" {
-			loads, ready, e := h.cpuUsage.Sample(h.cgroup, now, owner, a.cpuDetailDeltas(&h.cpuDetailAt, now))
-			s.CPUTracking = ready && e == nil
-			if e != nil {
-				a.warn("cpu", "usage_usec cgroup не прочитан", "err", e)
-			} else {
-				s.CPULoads = loads
-				if ready {
-					s.CPUInterval = h.cpuUsage.IntervalSeconds()
-				}
-			}
-		}
-		v := h.win.Judge(s, owner)
-		if cpuHostTracksDay(h) {
-			if err := a.cpuLoadLimitDay(cfg, h, s, now); err != nil {
-				if !quietOnly(err) {
-					a.warn("cpu", "дневная сводка", "err", err)
-				}
-			}
-		}
-		v.Spinners, err = h.findSpinners(now, s, owner, cfg)
-		if err != nil {
-			a.warn("cpu", "часть кандидатов долгой загрузки не прочиталась", "err", err)
-		}
-		a.cpuAct(cfg, &h.win, &v, now)
-		if err := saveCPUHostState(h.state, h); err != nil {
-			a.warn("cpu", "состояние окна не сохранено", "host", h.win.Name, "err", err)
-		}
+		a.cpuRoundHost(ctx, cfg, r, h)
 	}
 	a.strayRound(ctx, cfg, r)
 	if err := r.Err(); err != nil { // поток без найденного владельца идёт без мастера: в сводке лиду он виден
 		a.warn("cpu", "владельцы найдены не все", "err", err)
+	}
+	return nil
+}
+
+func (a *app) cpuRoundHost(ctx context.Context, cfg *cpuwatch.Config, r *cpuwatch.Resolver, h *cpuHost) {
+	now := time.Now()
+	if a.cpuRoundNow != nil {
+		now = a.cpuRoundNow()
+	}
+	sample := a.cpuSample
+	if a.cpuRoundSample != nil {
+		sample = a.cpuRoundSample
+	}
+	s, err := sample(ctx, h, now, false)
+	h.win.Every = cfg.Interval.D()
+	if err != nil {
+		a.cpuSampleFailed(h, err)
+		return
+	}
+	if h.win.Down {
+		a.log.Info("aguard cpu: замер снова идёт", "host", h.win.Name)
+		h.win.Down = false
+	}
+	a.cpuRoundHostSample(cfg, r, h, s, now)
+}
+
+func (a *app) cpuSampleFailed(h *cpuHost, err error) {
+	if !h.win.Down {
+		a.warn("cpu", "замер "+h.win.Name+" не удался, жду", "err", err)
+	}
+	h.win.Down = true
+	h.win.Break()
+	h.win.BreakUnderload()
+	if err := saveCPUHostState(h.state, h); err != nil {
+		a.warn("cpu", "состояние окна не сохранено", "host", h.win.Name, "err", err)
+	}
+}
+
+func (a *app) cpuRoundHostSample(cfg *cpuwatch.Config, r *cpuwatch.Resolver, h *cpuHost, s *cpuwatch.Sample, now time.Time) {
+	owner := r.Owner
+	if h.ssh != "" {
+		owner = r.RemoteOwner
+	} else if h.cgroup != "" {
+		a.cpuCgroupLoads(h, s, owner, now)
+	}
+	v := h.win.Judge(s, owner)
+	a.cpuRoundUnderload(cfg, h, s, now)
+	a.cpuRoundDay(cfg, h, s, now)
+	spinners, err := h.findSpinners(now, s, owner, cfg)
+	if err != nil {
+		a.warn("cpu", "часть кандидатов долгой загрузки не прочиталась", "err", err)
+	}
+	v.Spinners = spinners
+	a.cpuAct(cfg, &h.win, &v, now)
+	if err := saveCPUHostState(h.state, h); err != nil {
+		a.warn("cpu", "состояние окна не сохранено", "host", h.win.Name, "err", err)
+	}
+}
+
+func (a *app) cpuCgroupLoads(h *cpuHost, s *cpuwatch.Sample, owner func(*cpuwatch.Task) cpuwatch.Owner, now time.Time) {
+	loads, ready, err := h.cpuUsage.Sample(h.cgroup, now, owner, a.cpuDetailDeltas(&h.cpuDetailAt, now))
+	s.CPUTracking = ready && err == nil
+	if err != nil {
+		a.warn("cpu", "usage_usec cgroup не прочитан", "err", err)
+		return
+	}
+	s.CPULoads = loads
+	if ready {
+		s.CPUInterval = h.cpuUsage.IntervalSeconds()
+	}
+}
+
+func (a *app) cpuRoundUnderload(cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Sample, now time.Time) {
+	facts, err := cpuwatch.ReadUnderloadFacts(h.root, a.home, now)
+	if err != nil {
+		a.warn("cpu", "замер недогрузки "+h.win.Name+" не удался", "err", err)
+		h.win.BreakUnderload()
+		return
+	}
+	uv := h.win.JudgeUnderload(cpuwatch.UnderloadSample{At: now, Avg1: s.Load.Avg1, Threshold: facts.Threshold,
+		Physical: facts.Physical, Runnable: facts.Runnable, Queued: facts.Queued,
+		Suppressed: facts.Suppressed || !cfg.Underload})
+	a.cpuUnderloadAct(cfg, &h.win, uv, now)
+}
+
+func (a *app) cpuRoundDay(cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Sample, now time.Time) {
+	if !cpuHostTracksDay(h) {
+		return
+	}
+	if err := a.cpuLoadLimitDay(cfg, h, s, now); err != nil && !quietOnly(err) {
+		a.warn("cpu", "дневная сводка", "err", err)
+	}
+}
+
+func (a *app) cpuUnderloadAct(cfg *cpuwatch.Config, h *cpuwatch.Host, v cpuwatch.UnderloadVerdict, now time.Time) {
+	if !v.Ended.IsZero() {
+		a.log.Info("aguard cpu: недогрузка кончилась", "host", h.Name, "lasted", v.Lasted.Round(time.Second).String(), "load1", v.Sample.Avg1, "threshold", v.Sample.Threshold, "queued", v.Sample.Queued)
+		a.note("cpu", "underload_end", h.Name, "", int64(v.Lasted.Minutes()), "min")
+	}
+	if !v.Under {
+		return
+	}
+	if v.Started {
+		a.log.Info("aguard cpu: недогрузка", "host", h.Name, "load1", v.Sample.Avg1, "threshold", v.Sample.Threshold, "physical", v.Sample.Physical, "runnable", v.Sample.Runnable, "queued", v.Sample.Queued)
+		a.note("cpu", "underload", h.Name, "", int64(v.Sample.Queued), "queued")
+	}
+	if !v.Long(now, cfg.After.D()) || !h.UnderloadDue(now, cfg.Repeat.D()) {
+		return
+	}
+	alive, err := a.reg.Alive()
+	if err != nil {
+		a.warn("cpu", "реестр сессий", "err", err)
+	}
+	msg := fmt.Sprintf("%s: низкая загрузка при непустой очереди graft. LA1 %.2f < порога %.2f (физических ядер %d / runnable %.0f), живых талонов %d; подряд %.0f мин.",
+		h.Name, v.Sample.Avg1, v.Sample.Threshold, v.Sample.Physical, v.Sample.Runnable, v.Sample.Queued, now.Sub(v.Since).Minutes())
+	if err := a.cpuSend(cfg, alive, cfg.Lead, "cpu.summary", msg, int64(v.Sample.Queued)); err != nil {
+		a.cpuFailed(cfg.Lead, int64(v.Sample.Queued), err)
+		return
+	}
+	h.UnderloadSent(now)
+}
+
+func (a *app) cpuUnderloadDry(ctx context.Context, cfg *cpuwatch.Config) error {
+	for _, h := range a.cpuHosts(cfg) {
+		now := time.Now()
+		s, err := a.cpuSample(ctx, h, now, false)
+		if err != nil {
+			fmt.Fprintf(a.writer(), "%s: замер CPU не удался: %v\n", h.win.Name, err)
+			continue
+		}
+		facts, err := cpuwatch.ReadUnderloadFacts(h.root, a.home, now)
+		if err != nil {
+			fmt.Fprintf(a.writer(), "%s: замер недогрузки не удался: %v\n", h.win.Name, err)
+			continue
+		}
+		under := !facts.Suppressed && facts.Queued > 0 && facts.Threshold > 0 && s.Load.Avg1 < facts.Threshold
+		fmt.Fprintf(a.writer(), "%s: LA1 %.2f, порог %.2f (физических ядер %d / runnable %.0f), живых талонов %d, quiet/half=%v, underload=%v\n",
+			h.win.Name, s.Load.Avg1, facts.Threshold, facts.Physical, facts.Runnable, facts.Queued, facts.Suppressed, under)
 	}
 	return nil
 }

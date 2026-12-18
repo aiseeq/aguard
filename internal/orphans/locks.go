@@ -53,6 +53,7 @@ func IdentifyGraftExecutable(path string) (GraftExecutable, error) {
 type LockSnapshot struct {
 	waiters             map[int]struct{}
 	graftUnknownWaiters map[int]struct{}
+	flockInodes         map[uint64]struct{}
 	known               bool
 }
 
@@ -65,10 +66,29 @@ func ReadLocks(procRoot string) (LockSnapshot, error) {
 	defer f.Close()
 
 	waiters := make(map[int]struct{})
+	flockInodes := make(map[uint64]struct{})
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := scanner.Text()
+		if strings.HasPrefix(line, "##ERROR") {
+			return LockSnapshot{}, fmt.Errorf("remote proc lock sample: %s", line)
+		}
 		fields := strings.Fields(line)
+		if len(fields) >= 6 && fields[1] == "FLOCK" {
+			// /proc/locks writes the device and inode as major:minor:inode.
+			// Take the final component; never confuse the range start in fields[6] with the inode.
+			deviceInode := fields[5]
+			colon := strings.LastIndexByte(deviceInode, ':')
+			inodeText := ""
+			if colon >= 0 {
+				inodeText = deviceInode[colon+1:]
+			}
+			inode, parseErr := strconv.ParseUint(inodeText, 10, 64)
+			if parseErr != nil {
+				return LockSnapshot{}, fmt.Errorf("parse proc locks flock %q: invalid inode", line)
+			}
+			flockInodes[inode] = struct{}{}
+		}
 		if !strings.Contains(line, "->") {
 			continue
 		}
@@ -86,7 +106,65 @@ func ReadLocks(procRoot string) (LockSnapshot, error) {
 	if err := scanner.Err(); err != nil {
 		return LockSnapshot{}, fmt.Errorf("read proc locks: %w", err)
 	}
-	return LockSnapshot{waiters: waiters, known: true}, nil
+	return LockSnapshot{waiters: waiters, flockInodes: flockInodes, known: true}, nil
+}
+
+// ReadLiveGraftTickets counts queued graft tickets whose inode currently has a FLOCK in procRoot/locks.
+// It only reads the queue directory and lock snapshot; it never opens or locks a ticket.
+func ReadLiveGraftTickets(procRoot, graftCacheDir string) (int, error) {
+	locks, err := ReadLocks(procRoot)
+	if err != nil {
+		return 0, err
+	}
+	entries, err := os.ReadDir(graftCacheDir)
+	if err != nil {
+		return 0, fmt.Errorf("read graft queue: %w", err)
+	}
+	n := 0
+	for _, entry := range entries {
+		if !graftTicketName.MatchString(entry.Name()) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return 0, fmt.Errorf("stat graft ticket %s: %w", entry.Name(), err)
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return 0, fmt.Errorf("stat graft ticket %s: no inode", entry.Name())
+		}
+		if _, held := locks.flockInodes[stat.Ino]; held {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// CountLiveGraftTicketManifest counts valid ticket-name/inode rows against one procRoot/locks snapshot.
+// The manifest is used by cpuwatch's one-shot remote sample, where remote inodes cannot be statted locally.
+func CountLiveGraftTicketManifest(procRoot string, manifest []byte) (int, error) {
+	locks, err := ReadLocks(procRoot)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for line := range strings.SplitSeq(strings.TrimSpace(string(manifest)), "\n") {
+		if line == "" {
+			continue
+		}
+		fields := strings.SplitN(line, "\t", 2)
+		if len(fields) != 2 || !graftTicketName.MatchString(fields[1]) {
+			return 0, fmt.Errorf("malformed graft ticket manifest row %q", line)
+		}
+		inode, err := strconv.ParseUint(fields[0], 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("malformed graft ticket inode %q", fields[0])
+		}
+		if _, held := locks.flockInodes[inode]; held {
+			n++
+		}
+	}
+	return n, nil
 }
 
 // ReadGraftWaitState returns known ticket holders and graft processes that

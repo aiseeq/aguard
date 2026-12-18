@@ -57,6 +57,31 @@ func TestMalformedLockWaiterMakesSnapshotUnknown(t *testing.T) {
 	}
 }
 
+func TestReadLiveGraftTicketsCountsOnlyLockedTicketInodes(t *testing.T) {
+	procRoot, cache := t.TempDir(), t.TempDir()
+	name := "load.lock.queue.00000000000000000001.ab12cd34.lticket"
+	path := filepath.Join(cache, name)
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stat := info.Sys().(*syscall.Stat_t)
+	locks := fmt.Sprintf("1: FLOCK ADVISORY WRITE -1 00:00:%d 0 EOF\n", stat.Ino)
+	if err := os.WriteFile(filepath.Join(procRoot, "locks"), []byte(locks), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cache, "load.lock.queue.00000000000000000002.deadbeef.lticket"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadLiveGraftTickets(procRoot, cache)
+	if err != nil || got != 1 {
+		t.Fatalf("live tickets = %d, err %v; want 1", got, err)
+	}
+}
+
 func TestReadGraftWaitersFindsOpenQueueFilesInFakeProc(t *testing.T) {
 	procRoot, home := t.TempDir(), t.TempDir()
 	graftDir := filepath.Join(home, ".cache", "graft")

@@ -25,6 +25,7 @@ const (
 // Config — раздел [cpu] конфига aguard.
 type Config struct {
 	Mode         string          `toml:"mode"`
+	Underload    bool            `toml:"underload"`     // включить тревогу о низкой загрузке при непустой очереди
 	Interval     policy.Duration `toml:"interval"`      // как часто читать load average и, в перегрузку, снимать готовые потоки
 	After        policy.Duration `toml:"after"`         // письма — когда перегрузка держится подряд не меньше
 	Repeat       policy.Duration `toml:"repeat"`        // письма одному адресату о машине — не чаще
@@ -44,7 +45,8 @@ type Config struct {
 func Default(home string) Config {
 	return Config{
 		Mode: ModeAlert, Interval: policy.Duration(time.Minute), After: policy.Duration(10 * time.Minute),
-		Repeat: policy.Duration(30 * time.Minute), Notify: 0.25, Hosts: DefaultHosts(), Workers: home + "/.local/state/worker",
+		Underload: true,
+		Repeat:    policy.Duration(30 * time.Minute), Notify: 0.25, Hosts: DefaultHosts(), Workers: home + "/.local/state/worker",
 		Strays: DefaultStrays(), SpinnerAfter: policy.Duration(10 * time.Minute), SpinnerCPU: 0.8, SpinnerIO: 1 << 20,
 	}
 }
@@ -76,31 +78,94 @@ type Host struct {
 	since time.Time            // начало перегрузки: первый из замеров подряд с перегрузкой; нуль — не перегружена
 	sent  map[string]time.Time // кому и когда писали о машине: переживает конец перегрузки, иначе перегрузка у порога
 	// (кончилась — снова началась) сбрасывала бы repeat и слала письма каждый замер (ревью 5572a22, 27.10)
-	told   map[string]bool // кому писали в эту перегрузку
-	last   time.Time       // прошлый удачный замер
-	broken bool            // после него замер не удался
-	Every  time.Duration   // интервал замеров: пропуск дольше двух — серия прервана
-	Down   bool            // прошлый замер не удался: о сбое пишется раз, а не каждый проход
+	told        map[string]bool // кому писали в эту перегрузку
+	last        time.Time       // прошлый удачный замер
+	broken      bool            // после него замер не удался
+	Every       time.Duration   // интервал замеров: пропуск дольше двух — серия прервана
+	Down        bool            // прошлый замер не удался: о сбое пишется раз, а не каждый проход
+	underSince  time.Time
+	underLast   time.Time
+	underSent   time.Time
+	underBroken bool
 }
 
 // State — сохраняемая часть окна перегрузки.
 type State struct {
-	Since  time.Time            `json:"since,omitzero"`
-	Last   time.Time            `json:"last,omitzero"`
-	Sent   map[string]time.Time `json:"sent,omitempty"`
-	Told   map[string]bool      `json:"told,omitempty"`
-	Broken bool                 `json:"broken,omitempty"`
+	Since       time.Time            `json:"since,omitzero"`
+	Last        time.Time            `json:"last,omitzero"`
+	Sent        map[string]time.Time `json:"sent,omitempty"`
+	Told        map[string]bool      `json:"told,omitempty"`
+	Broken      bool                 `json:"broken,omitempty"`
+	UnderSince  time.Time            `json:"under_since,omitzero"`
+	UnderLast   time.Time            `json:"under_last,omitzero"`
+	UnderSent   time.Time            `json:"under_sent,omitzero"`
+	UnderBroken bool                 `json:"under_broken,omitempty"`
 }
 
 // State возвращает копию состояния окна для сохранения.
 func (h *Host) State() State {
-	return State{Since: h.since, Last: h.last, Sent: maps.Clone(h.sent), Told: maps.Clone(h.told), Broken: h.broken}
+	return State{Since: h.since, Last: h.last, Sent: maps.Clone(h.sent), Told: maps.Clone(h.told), Broken: h.broken,
+		UnderSince: h.underSince, UnderLast: h.underLast, UnderSent: h.underSent, UnderBroken: h.underBroken}
 }
 
 // Restore восстанавливает окно из ранее сохранённого состояния.
 func (h *Host) Restore(s State) {
 	h.since, h.last, h.sent, h.told, h.broken = s.Since, s.Last, maps.Clone(s.Sent), maps.Clone(s.Told), s.Broken
+	h.underSince, h.underLast, h.underSent, h.underBroken = s.UnderSince, s.UnderLast, s.UnderSent, s.UnderBroken
 }
+
+// UnderloadSample contains all three observations that define underload.
+type UnderloadSample struct {
+	At         time.Time
+	Avg1       float64
+	Threshold  float64
+	Physical   int
+	Runnable   float64
+	Queued     int
+	Suppressed bool
+}
+
+type UnderloadVerdict struct {
+	Under   bool
+	Started bool
+	Ended   time.Time
+	Lasted  time.Duration
+	Since   time.Time
+	Sample  UnderloadSample
+}
+
+func (v UnderloadVerdict) Long(now time.Time, after time.Duration) bool {
+	return v.Under && now.Sub(v.Since) >= after
+}
+
+// JudgeUnderload tracks consecutive samples where LA1 is below the configured runnable threshold,
+// the graft queue is nonempty, and akit quiet/half modes are inactive.
+func (h *Host) JudgeUnderload(s UnderloadSample) UnderloadVerdict {
+	v := UnderloadVerdict{Under: !s.Suppressed && s.Queued > 0 && s.Threshold > 0 && s.Avg1 < s.Threshold, Sample: s}
+	if !h.underSince.IsZero() && (h.underBroken || h.Every > 0 && s.At.Sub(h.underLast) > 2*h.Every) {
+		v.Ended, v.Lasted, h.underSince = h.underSince, h.underLast.Sub(h.underSince), time.Time{}
+	}
+	h.underBroken, h.underLast = false, s.At
+	switch {
+	case v.Under && h.underSince.IsZero():
+		h.underSince, v.Started = s.At, true
+	case !v.Under && !h.underSince.IsZero():
+		v.Ended, v.Lasted, h.underSince = h.underSince, s.At.Sub(h.underSince), time.Time{}
+	}
+	if v.Under {
+		v.Since = h.underSince
+	}
+	return v
+}
+
+// BreakUnderload terminates a consecutive underload series after a failed sample.
+func (h *Host) BreakUnderload() { h.underBroken = true }
+
+func (h *Host) UnderloadDue(now time.Time, repeat time.Duration) bool {
+	return h.underSent.IsZero() || now.Sub(h.underSent) >= repeat
+}
+
+func (h *Host) UnderloadSent(now time.Time) { h.underSent = now }
 
 // Break — замер не удался: перегрузка «подряд» прервана, следующая считается с нуля (иначе после получаса без ssh
 // письмо говорило бы «перегружен 31 мин подряд» по двум замерам; проверка тикета cpu-loadavg 28.10).
