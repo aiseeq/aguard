@@ -70,6 +70,25 @@ func TestClaudeTmpDefaults(t *testing.T) {
 	}
 }
 
+func TestTranscriptRotateDefaultsAndValidation(t *testing.T) {
+	c := Default(home).TranscriptRotate
+	if c.Mode != "log" || c.Age.D() != 168*time.Hour || c.Every.D() != time.Hour {
+		t.Fatalf("transcript_rotate defaults: %+v", c)
+	}
+	loaded, err := Load(write(t, "[transcript_rotate]\nmode = \"off\"\nage = \"168h\"\nevery = \"1h\"\n"), home, 1000)
+	if err != nil || loaded.TranscriptRotate.Mode != "off" {
+		t.Fatalf("loaded=%+v err=%v", loaded.TranscriptRotate, err)
+	}
+	if _, err := Load(write(t, "[transcript_rotate]\nmode = \"delete\"\n"), home, 1000); err == nil {
+		t.Fatal("invalid transcript_rotate mode accepted")
+	}
+	for _, age := range []string{"0s", "-1h"} {
+		if _, err := Load(write(t, "[transcript_rotate]\nage = \""+age+"\"\n"), home, 1000); err == nil {
+			t.Fatalf("invalid transcript_rotate age %q accepted", age)
+		}
+	}
+}
+
 func TestClaudeTmpAcceptsModesAndAge(t *testing.T) {
 	c, err := Load(write(t, "[claude_tmp]\nmode = \"act\"\noutside_mode = \"log\"\nage = \"48h\"\n"), home, 1000)
 	if err != nil {

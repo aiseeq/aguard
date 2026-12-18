@@ -181,24 +181,31 @@ func (j *Jobs) scanPidCandidate(pid int, candidate jobDirTime) error {
 	if job == nil || job.Pid != pid {
 		return nil
 	}
-	status, err := os.ReadFile(filepath.Join(j.Dir, candidate.name, "status.json"))
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := j.readStatusEnded(candidate.name, job); err != nil {
 		// Сохраняем атрибуцию как незавершённую: WorkerByPid признает её живой,
 		// только пока процесс существует и его comm равен worker. Ошибку отдаём вызывающему.
 		j.byPid[pid] = append(j.byPid[pid], job)
-		return fmt.Errorf("статус задания worker %s: %w", candidate.name, err)
-	}
-	if err == nil {
-		var v struct {
-			Ended time.Time `json:"ended"`
-		}
-		if err := json.Unmarshal(status, &v); err != nil {
-			j.byPid[pid] = append(j.byPid[pid], job)
-			return fmt.Errorf("статус задания worker %s: %w", candidate.name, err)
-		}
-		job.Ended = v.Ended
+		return err
 	}
 	j.byPid[pid] = append(j.byPid[pid], job)
+	return nil
+}
+
+func (j *Jobs) readStatusEnded(id string, job *Job) error {
+	status, err := os.ReadFile(filepath.Join(j.Dir, id, "status.json"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("статус задания worker %s: %w", id, err)
+	}
+	var v struct {
+		Ended time.Time `json:"ended"`
+	}
+	if err := json.Unmarshal(status, &v); err != nil {
+		return fmt.Errorf("статус задания worker %s: %w", id, err)
+	}
+	job.Ended = v.Ended
 	return nil
 }
 
@@ -272,6 +279,19 @@ func (j *Jobs) get(id string) (*Job, error) {
 
 // ByID — задание по id (имя его папки, env WORKER_JOB бойца); нет — nil.
 func (j *Jobs) ByID(id string) (*Job, error) { return j.get(id) }
+
+// ByIDWithStatus возвращает задание вместе с временем окончания из status.json.
+// Отсутствующий status.json или поле ended означает, что задание не завершено.
+func (j *Jobs) ByIDWithStatus(id string) (*Job, error) {
+	job, err := j.get(id)
+	if err != nil || job == nil {
+		return job, err
+	}
+	if err := j.readStatusEnded(id, job); err != nil {
+		return nil, err
+	}
+	return job, nil
+}
 
 // ByDir находит живые и завершённые задания с точным dir и берёт самое новое.
 func (j *Jobs) ByDir(dir string) (*Job, error) {

@@ -298,6 +298,8 @@ func (a *app) dispatch(ctx context.Context, cmd string, args []string) error {
 		return a.remoteCmd(args)
 	case "codex":
 		return a.codexCmd(ctx, args)
+	case "transcript-rotate":
+		return a.transcriptRotateCmd(ctx, args)
 	case "quiet":
 		return a.quietCmd(args)
 	case "guide":
@@ -362,6 +364,7 @@ func usage() {
   aguard night tick [-dry-run]
   aguard liveness tick [-dry-run]
   aguard codex tick [-dry-run] | approve --account work|personal --said '<реплика>'
+  aguard transcript-rotate -dry-run [-n N]             отчёт о совпадении закрытых транскриптов с базой
   aguard quiet [on --until время [--why текст] [--by имя] | off]
   aguard queue tick [-dry-run] | report [-since 168h] [-json]
   aguard report [-json] [-at время RFC3339]
@@ -535,7 +538,7 @@ func (a *app) run(ctx context.Context) error {
 	defer signal.Stop(usr1)
 	signal.Notify(usr2, syscall.SIGUSR2)
 	defer signal.Stop(usr2)
-	for _, n := range []string{"orphans", "tmp", "memory", "ceiling", "waits", "agentwaits", "compact", "disk", "claude-tmp", "said", "bgtask", "cpu", "io", "gui", "remote", "codex", "queue", "night", "liveness", "sigguard", "activity", "restart"} {
+	for _, n := range []string{"orphans", "tmp", "memory", "ceiling", "waits", "agentwaits", "compact", "disk", "claude-tmp", "said", "bgtask", "cpu", "io", "gui", "remote", "codex", "transcript-rotate", "queue", "night", "liveness", "sigguard", "activity", "restart"} {
 		if err := os.MkdirAll(a.dir(n), 0o700); err != nil {
 			return fmt.Errorf("папка состояния: %w", err)
 		}
@@ -641,6 +644,7 @@ func (a *app) watchers(mw *memwatch.Watcher, judge *restart.Judge) []watcher {
 			func(c *config.Config) time.Duration { return c.Remote.Interval.D() }},
 		{"codex", func(ctx context.Context, c *config.Config) error { return a.codexRound(ctx, &c.Codex, false) },
 			func(c *config.Config) time.Duration { return a.codexEvery(&c.Codex) }},
+		{"transcript-rotate", func(ctx context.Context, c *config.Config) error { return a.transcriptRotateRound(ctx, *c) }, a.transcriptRotateEvery},
 		{"queue", func(ctx context.Context, c *config.Config) error { return a.queueRound(ctx, c, judge, false) },
 			func(c *config.Config) time.Duration { return c.Queue.Interval.D() }},
 		{"night", func(ctx context.Context, c *config.Config) error { return a.nightRound(ctx, &c.Night, false) },

@@ -38,6 +38,7 @@ import (
 	"github.com/aiseeq/aguard/internal/restart"
 	"github.com/aiseeq/aguard/internal/said"
 	"github.com/aiseeq/aguard/internal/sigguard"
+	"github.com/aiseeq/aguard/internal/transcriptrotate"
 	"github.com/aiseeq/aguard/internal/waits"
 )
 
@@ -57,25 +58,26 @@ type Config struct {
 	// Agentwaits — ожидания, которые агенты заводят сами: циклы sleep, wfor, фоновые команды, ответы сессий.
 	Agentwaits agentwait.Config `toml:"agentwaits"`
 	// Compact — своё сжатие сессий в простое, пока кэш подсказки жив.
-	Compact   restart.CompactConfig `toml:"compact"`
-	Disk      disk.Config           `toml:"disk"`       // рост папок кэшей и состояний, остатки временного
-	Btrfs     btrfswatch.Config     `toml:"btrfs"`      // запас Btrfs, заполнение метаданных и квоты
-	ClaudeTmp prune.Config          `toml:"claude_tmp"` // уборка старых scratchpad-сессий
-	AgentData agentdata.Config      `toml:"agent_data"` // уборка записей ticket/ и month/
-	Said      said.Config           `toml:"said"`       // указатель сказанного пользователем
-	Bgtask    bgtask.Config         `toml:"bgtask"`     // забытые фоновые задачи Bash: письмо владельцу
-	Cpu       cpuwatch.Config       `toml:"cpu"`        // перегрузка процессора ноута и PC: письмо тем, чья она
-	IO        iowatch.Config        `toml:"io"`         // телеметрия диска, свопа и фризов
-	GUI       guiwatch.Config       `toml:"gui"`        // потоки графического интерфейса
-	Remote    remotebroken.Config   `toml:"remote"`     // сломанный путь graft на PC: письмо владельцу и сводка лиду
-	Codex     codexwatch.Config     `toml:"codex"`      // недельный лимит Codex: журнал прогноза 100%, сброс по «да» на окно
-	Queue     queue.Config          `toml:"queue"`
-	Night     night.Config          `toml:"night"` // Сон, Дайджест и окна доверия
-	Liveness  liveness.Config       `toml:"liveness"`
-	Sigguard  sigguard.Config       `toml:"sigguard"`
-	Ceiling   ceilingwatch.Config   `toml:"ceiling"`
-	Quiet     QuietConfig           `toml:"quiet"`
-	Forkguard ForkguardConfig       `toml:"forkguard"`
+	Compact          restart.CompactConfig   `toml:"compact"`
+	Disk             disk.Config             `toml:"disk"`       // рост папок кэшей и состояний, остатки временного
+	Btrfs            btrfswatch.Config       `toml:"btrfs"`      // запас Btrfs, заполнение метаданных и квоты
+	ClaudeTmp        prune.Config            `toml:"claude_tmp"` // уборка старых scratchpad-сессий
+	AgentData        agentdata.Config        `toml:"agent_data"` // уборка записей ticket/ и month/
+	Said             said.Config             `toml:"said"`       // указатель сказанного пользователем
+	Bgtask           bgtask.Config           `toml:"bgtask"`     // забытые фоновые задачи Bash: письмо владельцу
+	Cpu              cpuwatch.Config         `toml:"cpu"`        // перегрузка процессора ноута и PC: письмо тем, чья она
+	IO               iowatch.Config          `toml:"io"`         // телеметрия диска, свопа и фризов
+	GUI              guiwatch.Config         `toml:"gui"`        // потоки графического интерфейса
+	Remote           remotebroken.Config     `toml:"remote"`     // сломанный путь graft на PC: письмо владельцу и сводка лиду
+	Codex            codexwatch.Config       `toml:"codex"`      // недельный лимит Codex: журнал прогноза 100%, сброс по «да» на окно
+	TranscriptRotate transcriptrotate.Config `toml:"transcript_rotate"`
+	Queue            queue.Config            `toml:"queue"`
+	Night            night.Config            `toml:"night"` // Сон, Дайджест и окна доверия
+	Liveness         liveness.Config         `toml:"liveness"`
+	Sigguard         sigguard.Config         `toml:"sigguard"`
+	Ceiling          ceilingwatch.Config     `toml:"ceiling"`
+	Quiet            QuietConfig             `toml:"quiet"`
+	Forkguard        ForkguardConfig         `toml:"forkguard"`
 }
 
 // RemoveConfig задаёт общие параметры пакетных удалений. По замеру 15.12:
@@ -209,33 +211,34 @@ func Default(home string) Config {
 			filepath.Join(home, "work"): "work-admin",
 			filepath.Join(home, "git"):  "git-admin",
 		},
-		Orphans:     orphans.Default(home),
-		Tmp:         policy.Default(home),
-		Remove:      RemoveConfig{BatchFiles: 2000, DirtyBytes: 64 << 20, PSIFullAvg10: 1, WaitMax: policy.Duration(30 * time.Second)},
-		AgentWrites: AgentWritesConfig{Mode: "log", Interval: policy.Duration(5 * time.Minute), MinAge: policy.Duration(30 * time.Minute)},
-		Memory:      memwatch.Default(),
-		Restart:     restart.Default(home, record.RuntimeDir()),
-		Waits:       waits.Default(),
-		Agentwaits:  agentwait.Default(),
-		Compact:     restart.DefaultCompact(),
-		Disk:        disk.Default(),
-		Btrfs:       btrfswatch.Default(),
-		ClaudeTmp:   prune.Config{Mode: prune.ModeLog, OutsideMode: prune.ModeLog, Age: policy.Duration(7 * 24 * time.Hour), Window: prune.DefaultWindow},
-		AgentData:   agentdata.Config{Mode: agentdata.ModeLog, MonthAge: policy.Duration(30 * 24 * time.Hour), TicketAge: policy.Duration(14 * 24 * time.Hour), TrashAge: policy.Duration(7 * 24 * time.Hour), Window: "00:00-01:40"},
-		Said:        said.Default(),
-		Bgtask:      bgtask.Default(),
-		Cpu:         cpuwatch.Default(home),
-		IO:          ioDefault(),
-		GUI:         guiwatch.Default(),
-		Remote:      remotebroken.Default(home),
-		Codex:       codexwatch.Default(home),
-		Queue:       queue.Default(home),
-		Night:       night.Default(home),
-		Liveness:    liveness.Default(),
-		Sigguard:    sigguard.Default(),
-		Ceiling:     ceilingwatch.Default(),
-		Quiet:       QuietConfig{AfterBoot: policy.Duration(45 * time.Minute)},
-		Forkguard:   ForkguardConfig{Mode: "log", Interval: policy.Duration(time.Second), Window: policy.Duration(10 * time.Second), Hard: 3500, Floor: 1500, Rise: 1000, Slice: "agents.slice", SliceWarn: 80},
+		Orphans:          orphans.Default(home),
+		Tmp:              policy.Default(home),
+		Remove:           RemoveConfig{BatchFiles: 2000, DirtyBytes: 64 << 20, PSIFullAvg10: 1, WaitMax: policy.Duration(30 * time.Second)},
+		AgentWrites:      AgentWritesConfig{Mode: "log", Interval: policy.Duration(5 * time.Minute), MinAge: policy.Duration(30 * time.Minute)},
+		Memory:           memwatch.Default(),
+		Restart:          restart.Default(home, record.RuntimeDir()),
+		Waits:            waits.Default(),
+		Agentwaits:       agentwait.Default(),
+		Compact:          restart.DefaultCompact(),
+		Disk:             disk.Default(),
+		Btrfs:            btrfswatch.Default(),
+		ClaudeTmp:        prune.Config{Mode: prune.ModeLog, OutsideMode: prune.ModeLog, Age: policy.Duration(7 * 24 * time.Hour), Window: prune.DefaultWindow},
+		AgentData:        agentdata.Config{Mode: agentdata.ModeLog, MonthAge: policy.Duration(30 * 24 * time.Hour), TicketAge: policy.Duration(14 * 24 * time.Hour), TrashAge: policy.Duration(7 * 24 * time.Hour), Window: "00:00-01:40"},
+		Said:             said.Default(),
+		Bgtask:           bgtask.Default(),
+		Cpu:              cpuwatch.Default(home),
+		IO:               ioDefault(),
+		GUI:              guiwatch.Default(),
+		Remote:           remotebroken.Default(home),
+		Codex:            codexwatch.Default(home),
+		TranscriptRotate: transcriptrotate.Default(),
+		Queue:            queue.Default(home),
+		Night:            night.Default(home),
+		Liveness:         liveness.Default(),
+		Sigguard:         sigguard.Default(),
+		Ceiling:          ceilingwatch.Default(),
+		Quiet:            QuietConfig{AfterBoot: policy.Duration(45 * time.Minute)},
+		Forkguard:        ForkguardConfig{Mode: "log", Interval: policy.Duration(time.Second), Window: policy.Duration(10 * time.Second), Hard: 3500, Floor: 1500, Rise: 1000, Slice: "agents.slice", SliceWarn: 80},
 	}
 }
 
@@ -361,6 +364,9 @@ func (c *Config) finishAgentData(home string) error {
 }
 
 func (c *Config) finishRemaining(home string) error {
+	if err := c.TranscriptRotate.Validate(); err != nil {
+		return err
+	}
 	if err := c.AgentWrites.Validate(); err != nil {
 		return err
 	}
