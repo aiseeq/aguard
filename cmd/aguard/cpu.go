@@ -35,7 +35,7 @@ const sshTimeout = 10 * time.Second
 // cpuHost — машина под наблюдением и её перегрузка.
 type cpuHost struct {
 	ssh         string // "" — своя машина
-	root        string // откуда читать load average: /proc или папка с файлами, снятыми по ssh
+	root        string // локальный /proc
 	cgroup      string
 	cpuUsage    cpuwatch.CgroupCPU
 	cpuDetailAt time.Time
@@ -243,7 +243,7 @@ func (a *app) cpuHosts(cfg *cpuwatch.Config) []*cpuHost {
 				h.cpuUsage.MountRoot = mount
 			}
 			if n != "" {
-				h.root, h.win.Name = filepath.Join(a.dir("cpu"), "proc-"+n), n
+				h.root, h.win.Name = "", n
 				stateName = "host-" + n + ".json"
 			}
 			h.state = filepath.Join(a.dir("cpu"), stateName)
@@ -257,64 +257,53 @@ func (a *app) cpuHosts(cfg *cpuwatch.Config) []*cpuHost {
 	return out
 }
 
-// cpuSample — load average читает всегда; без перегрузки это два файла /proc и возврат. В перегрузку читает готовые
-// потоки и stat каждого процесса; IO и подробности владельца — только у долгих CPU-кандидатов.
+// cpuSample при перегрузке повторяет замер вместе с потоками. Для решения
+// берём нагрузку, очередь и режимы из одного и того же ответа.
 func (a *app) cpuSample(ctx context.Context, h *cpuHost, now time.Time, all bool) (*cpuwatch.Sample, error) {
+	if h.ssh != "" {
+		s, err := a.cpuRemote(ctx, h, now, all)
+		if err != nil || all || !s.Over() {
+			return s, err
+		}
+		return a.cpuRemote(ctx, h, now, true)
+	}
+
 	s := &cpuwatch.Sample{At: now}
-	var err error
-	if h.ssh != "" {
-		if _, err = a.remoteTasks(ctx, h, false); err != nil {
-			return nil, err
-		}
-	}
-	if err = s.ReadLoad(h.root); err != nil {
+	if err := s.ReadLoad(h.root); err != nil {
 		return nil, err
 	}
-	if !all && !s.Over() {
-		return s, nil
-	}
-	if h.ssh != "" {
-		if s.Tasks, err = a.remoteTasks(ctx, h, true); err != nil {
+	if all || s.Over() {
+		var err error
+		if s.Tasks, err = cpuwatch.ReadTasks(h.root); err != nil {
+			a.warn("cpu", "процессы прочитаны не все", "err", err)
+		}
+		if err := s.ReadLoad(h.root); err != nil {
 			return nil, err
 		}
-	} else if s.Tasks, err = cpuwatch.ReadTasks(h.root); err != nil {
-		// часть процессов не прочиталась — замер всё равно идёт: load average от этого не зависит
-		a.warn("cpu", "процессы прочитаны не все", "err", err)
-	}
-	// готовые задачи — в момент снимка, а не минутой раньше: письмо говорит о тех же потоках, что и разбор владельцев
-	if err = s.ReadLoad(h.root); err != nil {
-		return nil, err
-	}
-	if h.ssh == "" {
-		s.Processes, err = cpuwatch.ReadProcessStats(h.root, now)
-		if err != nil {
+		if s.Processes, err = cpuwatch.ReadProcessStats(h.root, now); err != nil {
 			a.warn("cpu", "часть stat процессов не прочиталась", "err", err)
 		}
 	}
+	s.Underload, s.UnderloadErr = s.LocalUnderload(h.root, a.home)
 	return s, nil
 }
 
-func (a *app) remoteTasks(ctx context.Context, h *cpuHost, tasks bool) ([]cpuwatch.Task, error) {
+func (a *app) cpuRemote(ctx context.Context, h *cpuHost, now time.Time, tasks bool) (*cpuwatch.Sample, error) {
+	var out []byte
+	var err error
 	if a.cpuRemoteRead != nil {
-		return a.cpuRemoteRead(ctx, h, tasks)
+		out, err = a.cpuRemoteRead(ctx, h, tasks)
+	} else {
+		arg := "load"
+		if tasks {
+			arg = "tasks"
+		}
+		out, err = a.cpuSSH(ctx, h, []string{"sh", "-s", arg}, []byte(cpuwatch.RemoteScript))
 	}
-	return a.cpuRemote(ctx, h, tasks)
-}
-
-// cpuRemote — замер по ssh: файлы load average — в h.root, с tasks — и готовые потоки в ответ. Соединение одно на
-// много замеров (ControlPersist): ssh раз в минуту не нагружает ни ноут, ни PC.
-func (a *app) cpuRemote(ctx context.Context, h *cpuHost, tasks bool) ([]cpuwatch.Task, error) {
-	arg := "load"
-	if tasks {
-		arg = "tasks"
-	}
-	out, err := a.cpuSSH(ctx, h, []string{"sh", "-s", arg}, []byte(cpuwatch.RemoteScript))
 	if err != nil {
 		return nil, err
 	}
-	return cpuwatch.ParseRemoteWithWarning(out, h.root, func(what string, args ...any) {
-		a.warn("cpu", what, args...)
-	})
+	return cpuwatch.ParseRemote(out, now)
 }
 
 // cpuSSH shares cpu's ControlPersist master for all remote observers.
@@ -455,15 +444,14 @@ func (a *app) cpuCgroupLoads(h *cpuHost, s *cpuwatch.Sample, owner func(*cpuwatc
 }
 
 func (a *app) cpuRoundUnderload(cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Sample, now time.Time) {
-	facts, err := cpuwatch.ReadUnderloadFacts(h.root, a.home, now)
-	if err != nil {
+	if err := s.UnderloadErr; err != nil {
 		a.warn("cpu", "замер недогрузки "+h.win.Name+" не удался", "err", err)
 		h.win.BreakUnderload()
 		return
 	}
-	uv := h.win.JudgeUnderload(cpuwatch.UnderloadSample{At: now, Avg1: s.Load.Avg1, Threshold: facts.Threshold,
-		Physical: facts.Physical, Runnable: facts.Runnable, Queued: facts.Queued,
-		Suppressed: facts.Suppressed || !cfg.Underload})
+	u := s.Underload
+	u.Suppressed = u.Suppressed || !cfg.Underload
+	uv := h.win.JudgeUnderload(u)
 	a.cpuUnderloadAct(cfg, &h.win, uv, now)
 }
 
@@ -512,15 +500,13 @@ func (a *app) cpuUnderloadDry(ctx context.Context, cfg *cpuwatch.Config) error {
 			fmt.Fprintf(a.writer(), "%s: замер CPU не удался: %v\n", h.win.Name, err)
 			continue
 		}
-		facts, err := cpuwatch.ReadUnderloadFacts(h.root, a.home, now)
-		if err != nil {
+		if err := s.UnderloadErr; err != nil {
 			fmt.Fprintf(a.writer(), "%s: замер недогрузки не удался: %v\n", h.win.Name, err)
 			continue
 		}
-		under := (cpuwatch.UnderloadSample{At: now, Avg1: s.Load.Avg1, Threshold: facts.Threshold,
-			Physical: facts.Physical, Runnable: facts.Runnable, Queued: facts.Queued, Suppressed: facts.Suppressed}).IsUnderload()
+		facts := s.Underload
 		fmt.Fprintf(a.writer(), "%s: LA1 %.2f, порог %.2f (физических ядер %d / runnable %.0f), живых талонов %d, quiet/half=%v, underload=%v\n",
-			h.win.Name, s.Load.Avg1, facts.Threshold, facts.Physical, facts.Runnable, facts.Queued, facts.Suppressed, under)
+			h.win.Name, s.Load.Avg1, facts.Threshold, facts.Physical, facts.Runnable, facts.Queued, facts.Suppressed, facts.IsUnderload())
 	}
 	return nil
 }

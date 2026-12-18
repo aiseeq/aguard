@@ -55,7 +55,7 @@ func TestRemoteScriptReportsUnreadableAkitFilesAsErrors(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("permission fixture requires an unprivileged user")
 	}
-	for _, name := range []string{"pressure.yaml", "quiet-until"} {
+	for _, name := range []string{"pressure.yaml", "quiet-until", "half-until"} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
 			home := filepath.Join(root, "home")
@@ -68,7 +68,7 @@ func TestRemoteScriptReportsUnreadableAkitFilesAsErrors(t *testing.T) {
 			write(t, filepath.Join(root, "p", "loadavg"), "11.00 0 0 1/2 1\n")
 			write(t, filepath.Join(root, "p", "locks"), "")
 			path, blocked := filepath.Join(config, "akit", name), filepath.Join(config, "akit")
-			if name == "quiet-until" {
+			if name != "pressure.yaml" {
 				path, blocked = filepath.Join(state, "akit", name), filepath.Join(state, "akit")
 			}
 			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -76,6 +76,10 @@ func TestRemoteScriptReportsUnreadableAkitFilesAsErrors(t *testing.T) {
 			}
 			if err := os.WriteFile(path, []byte("2026-12-18T00:00:00Z\n"), 0o600); err != nil {
 				t.Fatal(err)
+			}
+			if name == "half-until" {
+				// quiet-until проверяется первым в том же каталоге.
+				blocked = path
 			}
 			if err := os.Chmod(blocked, 0); err != nil {
 				t.Fatal(err)
@@ -87,12 +91,12 @@ func TestRemoteScriptReportsUnreadableAkitFilesAsErrors(t *testing.T) {
 			}()
 			extra := []string{"HOME=" + home, "XDG_CONFIG_HOME=" + config, "XDG_STATE_HOME=" + state}
 			raw := runScriptEnv(t, root, "load", extra)
-			parsedRoot := t.TempDir()
-			if _, err := ParseRemote(raw, parsedRoot); err != nil {
+			sample, err := ParseRemote(raw, time.Now())
+			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := ReadUnderloadFacts(parsedRoot, "", time.Now()); err == nil {
-				t.Fatalf("unreadable %s was treated as an absent file", name)
+			if sample.UnderloadErr == nil || !strings.Contains(sample.UnderloadErr.Error(), name) {
+				t.Fatalf("want read failure for %s, got %v", name, sample.UnderloadErr)
 			}
 		})
 	}
@@ -119,21 +123,15 @@ func TestRemoteScriptFramesAkitContents(t *testing.T) {
 	write(t, filepath.Join(root, "p", "loadavg"), "32.00 0 0 1/2 1\n")
 	write(t, filepath.Join(root, "p", "locks"), "")
 	raw := runScriptEnv(t, root, "load", []string{"HOME=" + home, "XDG_CONFIG_HOME=" + config})
-	parsedRoot := t.TempDir()
-	tasks, err := ParseRemote(raw, parsedRoot)
+	sample, err := ParseRemote(raw, time.Now())
 	if err != nil {
 		t.Fatalf("marker in YAML broke overload parsing: %v", err)
 	}
-	if len(tasks) != 0 {
-		t.Fatalf("forged task escaped YAML: %+v", tasks)
+	if len(sample.Tasks) != 0 || !sample.Over() {
+		t.Fatalf("forged tasks or lost Over: %+v", sample)
 	}
-	var load Sample
-	if err := load.ReadLoad(parsedRoot); err != nil || !load.Over() {
-		t.Fatalf("Over verdict: sample=%+v err=%v", load, err)
-	}
-	facts, err := ReadUnderloadFacts(parsedRoot, "", time.Now())
-	if err != nil || facts.Runnable != 12 {
-		t.Fatalf("framed pressure.yaml: facts=%+v err=%v", facts, err)
+	if sample.UnderloadErr != nil || sample.Underload.Runnable != 12 {
+		t.Fatalf("framed pressure.yaml: %+v", sample)
 	}
 }
 
@@ -173,10 +171,11 @@ func TestRemoteGraftHeavySnapshotOwners(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(home, "git", "sc2go"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	parsed, err := ParseRemote(runScript(t, root, "tasks"), t.TempDir())
+	sample, err := ParseRemote(runScript(t, root, "tasks"), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
+	parsed := sample.Tasks
 	resolver := &Resolver{Home: home, MasterForRepo: func(string) (string, error) { return "sc2go-master", nil }}
 	loads := Owners(parsed, resolver.RemoteOwner)
 	if len(parsed) != 5 || len(loads) != 1 || loads[0].Owner.Master != "sc2go-master" || loads[0].Owner.Label != "sc2go:test:lines" || loads[0].N != 5 {
@@ -207,10 +206,11 @@ func TestRemoteGraftHeavySnapshotWithoutKindUsesCwd(t *testing.T) {
 	if err := os.Symlink(cwd, filepath.Join(p, pid, "cwd")); err != nil {
 		t.Fatal(err)
 	}
-	parsed, err := ParseRemote(runScript(t, root, "tasks"), t.TempDir())
+	sample, err := ParseRemote(runScript(t, root, "tasks"), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
+	parsed := sample.Tasks
 	home := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(home, "git", "sc2go"), 0o700); err != nil {
 		t.Fatal(err)
@@ -225,15 +225,16 @@ func TestRemoteGraftHeavyAiseeKindSnapshotUsesProjectRepo(t *testing.T) {
 	// Exact review snapshot: aisee:exec:env is unresolved locally, but PC reports
 	// the repository found by walking from each slot cwd to its .git directory.
 	var raw strings.Builder
-	raw.WriteString("##stat\ncpu 1\n##loadavg\n36.50 1 1 5/5 1\n##tasks\n")
+	raw.WriteString("##stat\ncpu 1\nprocs_running 1\n##loadavg\n36.50 1 1 5/5 1\n##tasks\n")
 	for i, pid := range []int{429523, 510394, 849355, 662829, 612038} {
 		fmt.Fprintf(&raw, "1\t%d\tlines.test\t/…/graft-heavy-%d.scope/child\t\t\t100\t3\t60\t\t\tlines.test\t/home/aisee/sc2/gotest/s%d/sc2go/bot/lines\taisee:exec:env\tsc2go\n", pid, pid, i+2)
 	}
 	raw.WriteString("##end\n")
-	tasks, err := ParseRemote([]byte(raw.String()), t.TempDir())
+	sample, err := ParseRemote([]byte(raw.String()), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
+	tasks := sample.Tasks
 	home := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(home, "git", "sc2go"), 0o700); err != nil {
 		t.Fatal(err)
@@ -292,8 +293,12 @@ func TestRemoteGraftHeavyLFcwdDoesNotBreakNeighbor(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	tasks, err := ParseRemote(runScript(t, root, "tasks"), t.TempDir())
-	if err != nil || len(tasks) != 2 {
+	sample, err := ParseRemote(runScript(t, root, "tasks"), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasks := sample.Tasks
+	if len(tasks) != 2 {
 		t.Fatalf("snapshot with LF cwd: tasks=%+v err=%v", tasks, err)
 	}
 	if tasks[0].Cwd != "/home/aisee/git/bad name" || tasks[1].Pid != 42 {
@@ -378,11 +383,11 @@ func TestRemoteGraftHeavyScriptToRecipients(t *testing.T) {
 					write(t, filepath.Join(base, "stat"), fmt.Sprintf("%d (idle) R 1 2 3 4 5 6 7 8 9 10 1200 300 15 16 17 18 19 20 1000\n", 700000+pid))
 					write(t, filepath.Join(base, "cmdline"), "idle\x00")
 				}
-				sampleRoot := t.TempDir()
-				tasks, err := ParseRemote(runScript(t, root, "tasks"), sampleRoot)
+				sampleData, err := ParseRemote(runScript(t, root, "tasks"), time.Now())
 				if err != nil {
 					t.Fatal(err)
 				}
+				tasks := sampleData.Tasks
 				if len(tasks) != 29 {
 					t.Fatalf("parsed %d task rows, want 29", len(tasks))
 				}
@@ -406,12 +411,7 @@ func TestRemoteGraftHeavyScriptToRecipients(t *testing.T) {
 				}
 				table := map[string]string{filepath.Join(home, "work", "sc2go"): "sc2go-master"}
 				resolver := &Resolver{Home: home, MasterForRepo: func(dir string) (string, error) { return names.For(dir, home, table), nil }}
-				var sampleData Sample
-				if err := sampleData.ReadLoad(sampleRoot); err != nil {
-					t.Fatal(err)
-				}
-				sampleData.Tasks = tasks
-				verdict := (&Host{}).Judge(&sampleData, resolver.RemoteOwner)
+				verdict := (&Host{}).Judge(sampleData, resolver.RemoteOwner)
 				recipients := verdict.Recipients(0.25)
 				if runnable == 8 {
 					if len(recipients) != 1 || recipients[0].Name != "sc2go-master" || recipients[0].N != 8 {
@@ -481,12 +481,16 @@ func TestRemoteGraftHeavyScopePIDUsesDigitsAndNestedComponent(t *testing.T) {
 
 func TestParseRemoteEndMarkerIsStandaloneAtEnd(t *testing.T) {
 	row := "1\t7\tname##end\t/app-graft.slice/graft-heavy-7.scope\t\t\t1\t0\t1\t\t\tcmd\t\t\tname##end\n"
-	full := []byte("##stat\ncpu 1\n##loadavg\n1 1 1 1/1 1\n##tasks\n" + row + "##end\n")
-	tasks, err := ParseRemote(full, t.TempDir())
-	if err != nil || len(tasks) != 1 || tasks[0].RemoteRepo != "name##end" {
+	full := []byte("##stat\ncpu 1\nprocs_running 1\n##loadavg\n1 1 1 1/1 1\n##tasks\n" + row + "##end\n")
+	sample, err := ParseRemote(full, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasks := sample.Tasks
+	if len(tasks) != 1 || tasks[0].RemoteRepo != "name##end" {
 		t.Fatalf("embedded marker row = %+v, %v", tasks, err)
 	}
-	if _, err := ParseRemote(bytes.TrimSuffix(full, []byte("##end\n")), t.TempDir()); err == nil {
+	if _, err := ParseRemote(bytes.TrimSuffix(full, []byte("##end\n")), time.Now()); err == nil {
 		t.Fatal("truncated snapshot without standalone final marker was accepted")
 	}
 }
@@ -510,8 +514,12 @@ func TestRemoteScriptFindsGitRootBeforeSanitizingTab(t *testing.T) {
 	if err := os.Symlink(cwd, filepath.Join(p, fmt.Sprint(pid), "cwd")); err != nil {
 		t.Fatal(err)
 	}
-	tasks, err := ParseRemote(runScript(t, root, "tasks"), t.TempDir())
-	if err != nil || len(tasks) != 1 || tasks[0].RemoteRepo != "sc2go" || !strings.Contains(tasks[0].Cwd, "tab parent") {
+	sample, err := ParseRemote(runScript(t, root, "tasks"), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasks := sample.Tasks
+	if len(tasks) != 1 || tasks[0].RemoteRepo != "sc2go" || !strings.Contains(tasks[0].Cwd, "tab parent") {
 		t.Fatalf("TAB cwd metadata = %+v, %v", tasks, err)
 	}
 }
@@ -543,8 +551,12 @@ func TestRemoteScriptCgroupScopeMatchDoesNotExpandGlobs(t *testing.T) {
 	if err := os.Symlink(cwd, filepath.Join(p, fmt.Sprint(pid), "cwd")); err != nil {
 		t.Fatal(err)
 	}
-	tasks, err := ParseRemote(runScript(t, root, "tasks"), t.TempDir())
-	if err != nil || len(tasks) != 1 {
+	sample, err := ParseRemote(runScript(t, root, "tasks"), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tasks := sample.Tasks
+	if len(tasks) != 1 {
 		t.Fatalf("snapshot = %+v, %v", tasks, err)
 	}
 	if tasks[0].RemoteRepo != "" {
@@ -574,10 +586,11 @@ func TestRemoteScript(t *testing.T) {
 	write(t, filepath.Join(p, "11", "task", "1101", "stat"), "1101 (idle) S 1 2 3")
 	write(t, filepath.Join(p, "11", "comm"), "idle\n")
 
-	tasks, err := ParseRemote(runScript(t, root, "tasks"), t.TempDir())
+	sample, err := ParseRemote(runScript(t, root, "tasks"), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
+	tasks := sample.Tasks
 	want := Task{Pid: 10, N: 1, Comm: "go x", Cgroup: userSlice + "/app.slice/farm-x.0123456789abcdef.scope", Claude: 77,
 		SSH: "10.0.0.1 40000 10.0.0.2 22", Remote: &RemoteStats{Start: 1000, CPU: 15, Age: 7190 * time.Second,
 			Rchar: 100, Wchar: 200, IOKnown: true, Cmdline: strings.Repeat("x", 300)}}
@@ -585,13 +598,9 @@ func TestRemoteScript(t *testing.T) {
 		t.Errorf("готовые потоки:\n got %+v\nwant %+v", tasks, want)
 	}
 
-	dir := t.TempDir()
-	if tasks, err := ParseRemote(runScript(t, root, "load"), dir); err != nil || tasks != nil {
-		t.Errorf("без tasks потоки не обходятся: %+v, %v", tasks, err)
-	}
-	var s Sample
-	if err := s.ReadLoad(dir); err != nil || s.Load.Avg1 != 2.5 || s.Runnable != 2 || s.Threads != 2 {
-		t.Errorf("load average и готовые: %+v, %v", s, err)
+	s, err := ParseRemote(runScript(t, root, "load"), time.Now())
+	if err != nil || s.Tasks != nil || s.Load.Avg1 != 2.5 || s.Runnable != 2 || s.Threads != 2 {
+		t.Errorf("без tasks: %+v, %v", s, err)
 	}
 }
 

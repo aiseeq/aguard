@@ -347,11 +347,11 @@ func TestRemoteSpinnerFixtureEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tasks, err := cpuwatch.ParseRemote(raw, t.TempDir())
+	s, err := cpuwatch.ParseRemote(raw, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ps := cpuwatch.RemoteProcesses(tasks, now)
+	ps := cpuwatch.RemoteProcesses(s.Tasks, now)
 	resolver := &cpuwatch.Resolver{}
 	owner := resolver.RemoteOwner
 	var w spinnerWatch
@@ -372,21 +372,14 @@ func TestCpuDryShowsRemoteSpinnerFromFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	localRoot, pcRoot := t.TempDir(), filepath.Join(t.TempDir(), "pc-proc")
+	localRoot := t.TempDir()
 	cpuWrite(t, filepath.Join(localRoot, "stat"), "cpu 1 2 3 4\ncpu0 1 2 3 4\nprocs_running 0\nbtime 1760000000\n")
 	cpuWrite(t, filepath.Join(localRoot, "loadavg"), "0.00 0.00 0.00 0/1 1\n")
 	local := &cpuHost{root: localRoot, win: cpuwatch.Host{Name: cpuwatch.HostLocal}}
-	pc := &cpuHost{ssh: "pc", root: pcRoot, win: cpuwatch.Host{Name: "pc"}}
+	pc := &cpuHost{ssh: "pc", win: cpuwatch.Host{Name: "pc"}}
 	a.cpu = map[string]*cpuHost{"": local, "pc": pc}
-	a.cpuRemoteRead = func(_ context.Context, h *cpuHost, _ bool) ([]cpuwatch.Task, error) {
-		tasks, err := cpuwatch.ParseRemote(raw, h.root)
-		if err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(filepath.Join(h.root, "loadavg"), []byte("1000.00 1000.00 1000.00 3/700 4242\n"), 0600); err != nil {
-			return nil, err
-		}
-		return tasks, nil
+	a.cpuRemoteRead = func(context.Context, *cpuHost, bool) ([]byte, error) {
+		return bytes.Replace(raw, []byte("2.50 3.82 4.41"), []byte("1000.00 1000.00 1000.00"), 1), nil
 	}
 	a.strayRead = func(context.Context, *cpuHost) ([]byte, error) { return []byte("##procs\n##strays\n##end\n"), nil }
 	out := &bytes.Buffer{}

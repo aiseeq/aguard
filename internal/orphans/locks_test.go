@@ -1,6 +1,7 @@
 package orphans
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -82,6 +83,42 @@ func TestReadLiveGraftTicketsCountsOnlyLockedTicketInodes(t *testing.T) {
 	}
 }
 
+type failedTicket struct {
+	os.DirEntry
+	err error
+}
+
+func (f failedTicket) Info() (os.FileInfo, error) { return nil, f.err }
+
+func TestLocalTicketStat(t *testing.T) {
+	cache := t.TempDir()
+	for i := range 2 {
+		name := fmt.Sprintf("load.lock.queue.%020d.id.lticket", i)
+		if err := os.WriteFile(filepath.Join(cache, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, err := os.ReadDir(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := entries[1].Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	locks := LockSnapshot{flockInodes: map[uint64]struct{}{info.Sys().(*syscall.Stat_t).Ino: {}}}
+	first := entries[0]
+	// Info может быть закэширован, поэтому задаём оба результата lstat явно.
+	entries[0] = failedTicket{first, &os.PathError{Op: "lstat", Path: first.Name(), Err: syscall.ENOENT}}
+	if n, err := locks.countLiveGraftTickets(entries); err != nil || n != 1 {
+		t.Fatalf("one ticket left after ReadDir: n=%d err=%v", n, err)
+	}
+	entries[0] = failedTicket{first, os.ErrPermission}
+	if _, err := locks.countLiveGraftTickets(entries); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("stat permission failure: %v", err)
+	}
+}
+
 func TestQueueTicketReadersExcludeSettleTickets(t *testing.T) {
 	procRoot, cache := t.TempDir(), t.TempDir()
 	name := "load.settle.lock.queue.00000000000000000001.ab12cd34.lticket"
@@ -102,7 +139,7 @@ func TestQueueTicketReadersExcludeSettleTickets(t *testing.T) {
 	if err != nil || local != 0 {
 		t.Fatalf("local settle ticket count = %d, err %v; want 0", local, err)
 	}
-	remote, err := CountLiveGraftTicketManifest(procRoot, fmt.Appendf(nil, "%d\t%s\n", inode, name))
+	remote, err := CountLiveGraftTicketManifest([]byte(locks), fmt.Appendf(nil, "%d\t%s\n", inode, name))
 	if err != nil || remote != 0 {
 		t.Fatalf("remote settle ticket count = %d, err %v; want 0", remote, err)
 	}

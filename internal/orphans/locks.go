@@ -2,8 +2,10 @@ package orphans
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,8 +21,12 @@ const (
 	ReasonGraftUnknown = "ожидание graft неизвестно"
 )
 
-var graftTicketName = regexp.MustCompile(`^.+\.queue\.-?\d{20}\..+\.lticket$`)
-var graftQueueTicketName = regexp.MustCompile(`^load\.lock\.queue\.-?\d{20}\..+\.lticket$`)
+var graftTicketName = regexp.MustCompile(`^(.+)\.queue\.-?\d{20}\..+\.lticket$`)
+
+func loadTicket(name string) bool {
+	m := graftTicketName.FindStringSubmatch(name)
+	return m != nil && m[1] == "load.lock"
+}
 
 // GraftExecutable contains the current PATH identity and identities observed
 // since daemon startup, bounded by the caller to the most recent 16.
@@ -65,15 +71,15 @@ func ReadLocks(procRoot string) (LockSnapshot, error) {
 		return LockSnapshot{}, fmt.Errorf("open proc locks: %w", err)
 	}
 	defer f.Close()
+	return parseLocks(f)
+}
 
+func parseLocks(f io.Reader) (LockSnapshot, error) {
 	waiters := make(map[int]struct{})
 	flockInodes := make(map[uint64]struct{})
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := scanner.Text()
-		if strings.HasPrefix(line, "##ERROR") {
-			return LockSnapshot{}, fmt.Errorf("remote proc lock sample: %s", line)
-		}
 		fields := strings.Fields(line)
 		if len(fields) >= 6 && fields[1] == "FLOCK" {
 			// /proc/locks writes the device and inode as major:minor:inode.
@@ -121,12 +127,19 @@ func ReadLiveGraftTickets(procRoot, graftCacheDir string) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("read graft queue: %w", err)
 	}
+	return locks.countLiveGraftTickets(entries)
+}
+
+func (locks LockSnapshot) countLiveGraftTickets(entries []os.DirEntry) (int, error) {
 	n := 0
 	for _, entry := range entries {
-		if !graftQueueTicketName.MatchString(entry.Name()) {
+		if !loadTicket(entry.Name()) {
 			continue
 		}
 		info, err := entry.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			continue // талон покинул очередь после ReadDir
+		}
 		if err != nil {
 			return 0, fmt.Errorf("stat graft ticket %s: %w", entry.Name(), err)
 		}
@@ -143,8 +156,8 @@ func ReadLiveGraftTickets(procRoot, graftCacheDir string) (int, error) {
 
 // CountLiveGraftTicketManifest counts valid ticket-name/inode rows against one procRoot/locks snapshot.
 // The manifest is used by cpuwatch's one-shot remote sample, where remote inodes cannot be statted locally.
-func CountLiveGraftTicketManifest(procRoot string, manifest []byte) (int, error) {
-	locks, err := ReadLocks(procRoot)
+func CountLiveGraftTicketManifest(data, manifest []byte) (int, error) {
+	locks, err := parseLocks(bytes.NewReader(data))
 	if err != nil {
 		return 0, err
 	}
@@ -157,7 +170,7 @@ func CountLiveGraftTicketManifest(procRoot string, manifest []byte) (int, error)
 		if len(fields) != 2 {
 			return 0, fmt.Errorf("malformed graft ticket manifest row %q", line)
 		}
-		if !graftQueueTicketName.MatchString(fields[1]) {
+		if !loadTicket(fields[1]) {
 			continue
 		}
 		inode, err := strconv.ParseUint(fields[0], 10, 64)
