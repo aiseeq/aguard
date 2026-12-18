@@ -131,12 +131,15 @@ func writeAtomic(path string, write func(*bufio.Writer) error) error {
 // SaveCases целиком, порча — повод разобраться, а не молча потерять историю.
 // Строки сводок сводятся к одной копии на загрузку (intern.Strings): неделя сводок — основная доля памяти службы io.
 func LoadCases(path string) ([]Case, error) {
-	cases, err := loadLines[Case](path, whatCases)
 	seen := map[string]string{}
-	for i := range cases {
-		intern.Strings(&cases[i], seen)
-	}
-	return cases, err
+	return loadLinesMap[Case](path, whatCases, false, func(dec *json.Decoder) (Case, error) {
+		var item Case
+		err := dec.Decode(&item)
+		if err == nil {
+			intern.Strings(&item, seen)
+		}
+		return item, err
+	})
 }
 
 // LoadSeries читает секунды ряда с At не раньше since, как LoadCases.

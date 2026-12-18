@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -39,6 +40,27 @@ func TestCandidateProcessSourceSelectsLargestRssAnon(t *testing.T) {
 	got, err := r.processSource("/app.slice/adream.service", procRoot)
 	if err != nil || got != "dreamstats" {
 		t.Fatalf("имя процесса в службе: %v", got)
+	}
+}
+
+func TestParseStatusAnonDoesNotRetainStatus(t *testing.T) {
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	names := make([]string, 128)
+	for i := range names {
+		data := []byte("Name:\tworker\nRssAnon:\t42 kB\nPadding:\t" + strings.Repeat("x", 64<<10))
+		name, anon, err := parseStatusAnon(data)
+		if err != nil || name != "worker" || anon != 42 {
+			t.Fatalf("parse: name=%q anon=%d err=%v", name, anon, err)
+		}
+		names[i] = name
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	runtime.KeepAlive(names)
+	if after.HeapAlloc > before.HeapAlloc+(2<<20) {
+		t.Fatalf("process names retained status buffers: before=%d after=%d", before.HeapAlloc, after.HeapAlloc)
 	}
 }
 

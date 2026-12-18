@@ -197,7 +197,8 @@ type SudoInfo struct {
 	Session    string    `json:"session,omitempty"`
 	BootID     string    `json:"boot_id,omitempty"`
 	OpenedAt   time.Time `json:"opened_at,omitzero"`
-	ClosedAt   time.Time `json:"-"`
+	//nolint:json-ignored-field-lost-in-roundtrip Close time is only used by the transient sudo lookup cache.
+	ClosedAt time.Time `json:"-"`
 }
 
 // Culprit — виновники случая за окно From..End: до caseTop имён на меру.

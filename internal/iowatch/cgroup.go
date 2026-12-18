@@ -334,7 +334,9 @@ func parseStatusAnon(data []byte) (string, int64, error) {
 	if name == "" || anon < 0 {
 		return "", 0, fmt.Errorf("нет Name или RssAnon")
 	}
-	return name, anon, nil
+	// name is a substring of the converted status file. Candidates can live in
+	// the recorder and aggregates for hours, so don't retain the whole status.
+	return strings.Clone(name), anon, nil
 }
 
 // treeChanged — у какой-то внутренней папки сменилось время изменения (создан или удалён потомок).
