@@ -82,6 +82,32 @@ func TestReadLiveGraftTicketsCountsOnlyLockedTicketInodes(t *testing.T) {
 	}
 }
 
+func TestQueueTicketReadersExcludeSettleTickets(t *testing.T) {
+	procRoot, cache := t.TempDir(), t.TempDir()
+	name := "load.settle.lock.queue.00000000000000000001.ab12cd34.lticket"
+	path := filepath.Join(cache, name)
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inode := info.Sys().(*syscall.Stat_t).Ino
+	locks := fmt.Sprintf("1: FLOCK ADVISORY WRITE -1 00:00:%d 0 EOF\n", inode)
+	if err := os.WriteFile(filepath.Join(procRoot, "locks"), []byte(locks), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	local, err := ReadLiveGraftTickets(procRoot, cache)
+	if err != nil || local != 0 {
+		t.Fatalf("local settle ticket count = %d, err %v; want 0", local, err)
+	}
+	remote, err := CountLiveGraftTicketManifest(procRoot, fmt.Appendf(nil, "%d\t%s\n", inode, name))
+	if err != nil || remote != 0 {
+		t.Fatalf("remote settle ticket count = %d, err %v; want 0", remote, err)
+	}
+}
+
 func TestReadGraftWaitersFindsOpenQueueFilesInFakeProc(t *testing.T) {
 	procRoot, home := t.TempDir(), t.TempDir()
 	graftDir := filepath.Join(home, ".cache", "graft")

@@ -515,7 +515,8 @@ func (a *app) cpuUnderloadDry(ctx context.Context, cfg *cpuwatch.Config) error {
 			fmt.Fprintf(a.writer(), "%s: замер недогрузки не удался: %v\n", h.win.Name, err)
 			continue
 		}
-		under := !facts.Suppressed && facts.Queued > 0 && facts.Threshold > 0 && s.Load.Avg1 < facts.Threshold
+		under := (cpuwatch.UnderloadSample{At: now, Avg1: s.Load.Avg1, Threshold: facts.Threshold,
+			Physical: facts.Physical, Runnable: facts.Runnable, Queued: facts.Queued, Suppressed: facts.Suppressed}).IsUnderload()
 		fmt.Fprintf(a.writer(), "%s: LA1 %.2f, порог %.2f (физических ядер %d / runnable %.0f), живых талонов %d, quiet/half=%v, underload=%v\n",
 			h.win.Name, s.Load.Avg1, facts.Threshold, facts.Physical, facts.Runnable, facts.Queued, facts.Suppressed, under)
 	}

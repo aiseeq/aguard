@@ -429,9 +429,9 @@ found=0; for f in /sys/devices/system/cpu/cpu[0-9]*/topology/core_cpus_list; do 
 echo '##underload/locks'; cat /proc/locks || echo '##ERROR proc_locks'
 echo '##underload/tickets'
 qdir="${HOME}/.cache/graft"; if [ -d "$qdir" ]; then for f in "$qdir/"load.lock.queue.*.lticket; do [ -f "$f" ] && { inode=$(stat -c %i "$f") || { echo '##ERROR ticket_stat'; continue; }; printf '%s\t%s\n' "$inode" "${f##*/}"; }; done; else echo '##ERROR ticket_dir'; fi
-echo '##underload/pressure.yaml'; p="${XDG_CONFIG_HOME:-$HOME/.config}/akit/pressure.yaml"; [ ! -e "$p" ] || cat "$p" || echo '##ERROR pressure_yaml'
-echo '##underload/quiet-until'; p="${XDG_STATE_HOME:-$HOME/.local/state}/akit/quiet-until"; [ ! -e "$p" ] || cat "$p" || echo '##ERROR quiet_until'
-echo '##underload/half-until'; p="${XDG_STATE_HOME:-$HOME/.local/state}/akit/half-until"; [ ! -e "$p" ] || cat "$p" || echo '##ERROR half_until'
+echo '##underload/pressure.yaml'; p="${XDG_CONFIG_HOME:-$HOME/.config}/akit/pressure.yaml"; if [ -e "$p" ]; then if cat "$p"; then echo; else echo; echo '##ERROR pressure_yaml'; fi; else echo '##ABSENT'; fi
+echo '##underload/quiet-until'; p="${XDG_STATE_HOME:-$HOME/.local/state}/akit/quiet-until"; if [ -e "$p" ]; then if cat "$p"; then echo; else echo; echo '##ERROR quiet_until'; fi; else echo '##ABSENT'; fi
+echo '##underload/half-until'; p="${XDG_STATE_HOME:-$HOME/.local/state}/akit/half-until"; if [ -e "$p" ]; then if cat "$p"; then echo; else echo; echo '##ERROR half_until'; fi; else echo '##ABSENT'; fi
 echo '##tasks'
 [ "$1" = tasks ] && hz=$(getconf CLK_TCK 2>/dev/null) && [ -n "$hz" ] || hz=100
 [ "$1" = tasks ] && up=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)
@@ -534,19 +534,34 @@ func parseRemoteBaseFiles(files []byte, root string) ([]byte, error) {
 }
 
 func parseRemoteUnderloadFiles(files []byte, root string) error {
+	underloadRoot := filepath.Join(root, "underload")
+	for _, name := range append(slices.Clone(remoteUnderloadFiles), "underload/sample_error") {
+		if err := os.Remove(filepath.Join(root, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("замер: удалить старый раздел %s: %w", name, err)
+		}
+	}
+	setError := func(reason string) error {
+		if err := os.MkdirAll(underloadRoot, 0o700); err != nil {
+			return fmt.Errorf("замер: %w", err)
+		}
+		if err := os.WriteFile(filepath.Join(underloadRoot, "sample_error"), []byte(reason+"\n"), 0o600); err != nil {
+			return fmt.Errorf("замер: сохранить ошибку недогрузки: %w", err)
+		}
+		return nil
+	}
 	for i, name := range remoteUnderloadFiles {
 		head := []byte("##" + name + "\n")
 		if i == 0 && !bytes.HasPrefix(files, head) {
-			break
-		} // The underload section is optional for a host that does not provide it.
+			return setError("missing section " + name)
+		}
 		if !bytes.HasPrefix(files, head) {
-			return fmt.Errorf("замер: нет раздела ##%s", name)
+			return setError("missing section " + name)
 		}
 		body := files[len(head):]
 		var end int
 		if i+1 < len(remoteUnderloadFiles) {
 			if end = bytes.Index(body, []byte("##"+remoteUnderloadFiles[i+1]+"\n")); end < 0 {
-				return fmt.Errorf("замер: нет раздела ##%s", remoteUnderloadFiles[i+1])
+				return setError("missing section " + remoteUnderloadFiles[i+1])
 			}
 		} else {
 			end = len(body) // tasks was split out before parsing the file sections
@@ -556,9 +571,9 @@ func parseRemoteUnderloadFiles(files []byte, root string) error {
 			return fmt.Errorf("замер: %w", err)
 		}
 		content := body[:end]
-		if len(content) == 0 && (name == "underload/quiet-until" || name == "underload/half-until" || name == "underload/pressure.yaml") {
+		if bytes.Equal(content, []byte("##ABSENT\n")) && (name == "underload/quiet-until" || name == "underload/half-until" || name == "underload/pressure.yaml") {
 			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("замер: удалить пустой раздел %s: %w", name, err)
+				return fmt.Errorf("замер: удалить отсутствующий раздел %s: %w", name, err)
 			}
 		} else if err := os.WriteFile(path, content, 0o600); err != nil {
 			return fmt.Errorf("замер: %w", err)

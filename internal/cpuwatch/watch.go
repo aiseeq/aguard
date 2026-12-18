@@ -125,6 +125,11 @@ type UnderloadSample struct {
 	Suppressed bool
 }
 
+// IsUnderload is the shared underload predicate used by the tracker and diagnostics.
+func (s UnderloadSample) IsUnderload() bool {
+	return !s.Suppressed && s.Queued > 0 && s.Threshold > 0 && s.Avg1 < s.Threshold
+}
+
 type UnderloadVerdict struct {
 	Under   bool
 	Started bool
@@ -141,7 +146,7 @@ func (v UnderloadVerdict) Long(now time.Time, after time.Duration) bool {
 // JudgeUnderload tracks consecutive samples where LA1 is below the configured runnable threshold,
 // the graft queue is nonempty, and akit quiet/half modes are inactive.
 func (h *Host) JudgeUnderload(s UnderloadSample) UnderloadVerdict {
-	v := UnderloadVerdict{Under: !s.Suppressed && s.Queued > 0 && s.Threshold > 0 && s.Avg1 < s.Threshold, Sample: s}
+	v := UnderloadVerdict{Under: s.IsUnderload(), Sample: s}
 	if !h.underSince.IsZero() && (h.underBroken || h.Every > 0 && s.At.Sub(h.underLast) > 2*h.Every) {
 		v.Ended, v.Lasted, h.underSince = h.underSince, h.underLast.Sub(h.underSince), time.Time{}
 	}

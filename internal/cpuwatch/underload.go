@@ -24,6 +24,11 @@ type UnderloadFacts struct {
 // ReadUnderloadFacts reads either the local machine or a remote snapshot stored by ParseRemote.
 func ReadUnderloadFacts(procRoot, home string, now time.Time) (UnderloadFacts, error) {
 	remoteRoot := filepath.Join(procRoot, "underload")
+	if b, err := os.ReadFile(filepath.Join(remoteRoot, "sample_error")); err == nil {
+		return UnderloadFacts{}, fmt.Errorf("remote underload sample: %s", strings.TrimSpace(string(b)))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return UnderloadFacts{}, fmt.Errorf("read remote underload sample status: %w", err)
+	}
 	if _, err := os.Stat(filepath.Join(remoteRoot, "core_cpus_list")); err == nil {
 		return readRemoteUnderloadFacts(procRoot, remoteRoot, now)
 	}
@@ -51,7 +56,7 @@ func readLocalUnderloadFacts(procRoot, home string, now time.Time) (UnderloadFac
 	if len(entries) == 0 {
 		return UnderloadFacts{}, fmt.Errorf("physical core topology unavailable: %s", coreRoot)
 	}
-	return factsFromData(procRoot, procRoot, home, now, data, "", "", "")
+	return factsFromData(procRoot, procRoot, home, now, data, underloadPathOverrides{})
 }
 
 func readRemoteUnderloadFacts(procRoot, root string, now time.Time) (UnderloadFacts, error) {
@@ -64,15 +69,30 @@ func readRemoteUnderloadFacts(procRoot, root string, now time.Time) (UnderloadFa
 	halfPath := filepath.Join(root, "half-until")
 	queuePath := filepath.Join(root, "tickets")
 	locksRoot := filepath.Join(root)
-	return factsFromData(procRoot, locksRoot, "", now, cores, pressurePath, quietPath, halfPath, queuePath)
+	paths := underloadPathOverrides{limits: pressurePath, quiet: quietPath, half: halfPath, manifest: queuePath}
+	for _, name := range []string{"locks", "tickets", "pressure.yaml", "quiet-until", "half-until"} {
+		path := filepath.Join(root, name)
+		b, err := os.ReadFile(path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) && (name == "pressure.yaml" || name == "quiet-until" || name == "half-until") {
+				continue
+			}
+			return UnderloadFacts{}, fmt.Errorf("read remote underload section %s: %w", name, err)
+		}
+		for line := range strings.SplitSeq(string(b), "\n") {
+			if strings.HasPrefix(line, "##ERROR") {
+				return UnderloadFacts{}, fmt.Errorf("remote underload sample %s: %s", name, line)
+			}
+		}
+	}
+	return factsFromData(procRoot, locksRoot, "", now, cores, paths)
 }
 
-func factsFromData(loadRoot, lockRoot, home string, now time.Time, cores []byte, overrides ...string) (UnderloadFacts, error) {
+func factsFromData(loadRoot, lockRoot, home string, now time.Time, cores []byte, paths underloadPathOverrides) (UnderloadFacts, error) {
 	physical, err := countPhysicalCores(cores)
 	if err != nil {
 		return UnderloadFacts{}, err
 	}
-	paths := underloadPaths(overrides)
 	runnable, err := runnableLimit(loadRoot, paths.limits)
 	if err != nil {
 		return UnderloadFacts{}, err
@@ -90,17 +110,6 @@ func factsFromData(loadRoot, lockRoot, home string, now time.Time, cores []byte,
 
 type underloadPathOverrides struct {
 	limits, quiet, half, manifest string
-}
-
-func underloadPaths(overrides []string) underloadPathOverrides {
-	var p underloadPathOverrides
-	if len(overrides) > 0 {
-		p.limits, p.quiet, p.half = overrides[0], overrides[1], overrides[2]
-	}
-	if len(overrides) > 3 {
-		p.manifest = overrides[3]
-	}
-	return p
 }
 
 func countPhysicalCores(data []byte) (int, error) {

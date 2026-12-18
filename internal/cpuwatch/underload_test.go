@@ -25,6 +25,12 @@ func remoteUnderloadFixture(t *testing.T, now time.Time, quiet, half string) str
 	raw.WriteString("##underload/locks\n1: FLOCK ADVISORY WRITE -1 00:00:4242 0 EOF\n")
 	raw.WriteString("##underload/tickets\n4242\tload.lock.queue.00000000000000000001.ab12cd34.lticket\n")
 	raw.WriteString("##underload/pressure.yaml\nrunnable: 12\n")
+	if quiet == "" {
+		quiet = "##ABSENT\n"
+	}
+	if half == "" {
+		half = "##ABSENT\n"
+	}
 	raw.WriteString("##underload/quiet-until\n" + quiet)
 	raw.WriteString("##underload/half-until\n" + half)
 	raw.WriteString("##tasks\n##end\n")
@@ -109,4 +115,69 @@ func TestParseRemoteUnderloadMalformedDataIsPreservedForError(t *testing.T) {
 	if _, err := ReadUnderloadFacts(root, "", time.Now()); err == nil {
 		t.Fatal("empty core topology must fail closed")
 	}
+}
+
+func TestUnderloadPressureReadFailureInvalidatesOnlyUnderloadSnapshot(t *testing.T) {
+	now := time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
+	raw := reviewRemoteSnapshot()
+	raw = strings.Replace(raw, "runnable: 12\n", "##ERROR pressure_yaml\n", 1)
+	root := t.TempDir()
+	if _, err := ParseRemote([]byte(raw), root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadUnderloadFacts(root, "", now); err == nil {
+		t.Fatal("pressure read error marker must invalidate underload facts")
+	}
+	var load Sample
+	if err := load.ReadLoad(root); err != nil {
+		t.Fatalf("underload error must not invalidate overload sample: %v", err)
+	}
+}
+
+func TestParseRemoteMissingUnderloadSectionsClearsPreviousSnapshot(t *testing.T) {
+	root := t.TempDir()
+	if _, err := ParseRemote([]byte(reviewRemoteSnapshot()), root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadUnderloadFacts(root, "", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	baseOnly := "##stat\ncpu 1 0 0 1 0 0 0 0 0 0\nprocs_running 1\nprocs_blocked 0\n" +
+		"##loadavg\n11.00 0 0 1/2 1\n##tasks\n##end\n"
+	if _, err := ParseRemote([]byte(baseOnly), root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadUnderloadFacts(root, "", time.Now()); err == nil {
+		t.Fatal("missing underload sections must not reuse a previous snapshot")
+	}
+	var load Sample
+	if err := load.ReadLoad(root); err != nil {
+		t.Fatalf("missing underload sections must not invalidate overload sample: %v", err)
+	}
+}
+
+func TestRemoteEmptyQuietFileMatchesAkitReadQuiet(t *testing.T) {
+	raw := reviewRemoteSnapshot()
+	raw = strings.Replace(raw, "##underload/quiet-until\n2026-12-17T14:00:00Z\n", "##underload/quiet-until\n", 1)
+	root := t.TempDir()
+	if _, err := ParseRemote([]byte(raw), root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadUnderloadFacts(root, "", time.Now()); err == nil {
+		t.Fatal("existing empty quiet-until file must have the same parse error as akit ReadQuiet")
+	}
+}
+
+func reviewRemoteSnapshot() string {
+	var raw strings.Builder
+	raw.WriteString("##stat\ncpu 1 0 0 1 0 0 0 0 0 0\nprocs_running 1\nprocs_blocked 0\n")
+	raw.WriteString("##loadavg\n11.00 0 0 1/2 1\n##underload/core_cpus_list\n")
+	for i := range 16 {
+		fmt.Fprintf(&raw, "%d,%d\n", i, i+16)
+	}
+	raw.WriteString("##underload/locks\n1: FLOCK ADVISORY WRITE -1 00:00:4242 0 EOF\n")
+	raw.WriteString("##underload/tickets\n4242\tload.lock.queue.00000000000000000001.ab12cd34.lticket\n")
+	raw.WriteString("##underload/pressure.yaml\nrunnable: 12\n##underload/quiet-until\n")
+	raw.WriteString("2026-12-17T14:00:00Z\n##underload/half-until\n2026-12-17T14:00:00Z\n##tasks\n##end\n")
+	return raw.String()
 }

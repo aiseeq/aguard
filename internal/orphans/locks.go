@@ -20,6 +20,7 @@ const (
 )
 
 var graftTicketName = regexp.MustCompile(`^.+\.queue\.-?\d{20}\..+\.lticket$`)
+var graftQueueTicketName = regexp.MustCompile(`^load\.lock\.queue\.-?\d{20}\..+\.lticket$`)
 
 // GraftExecutable contains the current PATH identity and identities observed
 // since daemon startup, bounded by the caller to the most recent 16.
@@ -122,7 +123,7 @@ func ReadLiveGraftTickets(procRoot, graftCacheDir string) (int, error) {
 	}
 	n := 0
 	for _, entry := range entries {
-		if !graftTicketName.MatchString(entry.Name()) {
+		if !graftQueueTicketName.MatchString(entry.Name()) {
 			continue
 		}
 		info, err := entry.Info()
@@ -153,8 +154,11 @@ func CountLiveGraftTicketManifest(procRoot string, manifest []byte) (int, error)
 			continue
 		}
 		fields := strings.SplitN(line, "\t", 2)
-		if len(fields) != 2 || !graftTicketName.MatchString(fields[1]) {
+		if len(fields) != 2 {
 			return 0, fmt.Errorf("malformed graft ticket manifest row %q", line)
+		}
+		if !graftQueueTicketName.MatchString(fields[1]) {
+			continue
 		}
 		inode, err := strconv.ParseUint(fields[0], 10, 64)
 		if err != nil {
