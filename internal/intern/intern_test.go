@@ -87,3 +87,42 @@ func TestInternStringsEveryKind(t *testing.T) {
 		t.Errorf("неэкспортированное поле подменено")
 	}
 }
+
+type internEmbedded struct{ Name string }
+
+type internNode struct {
+	Count int
+	Next  *internNode
+	Kids  []internNode
+	Label string
+}
+
+type internShapes struct {
+	internEmbedded
+	Numbers []int
+	Node    internNode
+}
+
+// TestInternStringsFieldPlan: строки встроенной структуры, типа, ссылающегося на себя, и поля после чисел сводятся;
+// повторный обход того же типа (план уже посчитан) даёт то же.
+func TestInternStringsFieldPlan(t *testing.T) {
+	seen := map[string]string{}
+	for range 2 {
+		v := internShapes{
+			internEmbedded: internEmbedded{Name: fresh("cg")},
+			Numbers:        []int{1, 2},
+			Node: internNode{Count: 3, Label: fresh("cg"), Next: &internNode{Label: fresh("cg")},
+				Kids: []internNode{{Kids: []internNode{{Label: fresh("cg")}}}}},
+		}
+		Strings(&v, seen)
+		for where, s := range map[string]string{"встроенная": v.Name, "узел": v.Node.Label, "следующий": v.Node.Next.Label,
+			"внук": v.Node.Kids[0].Kids[0].Label} {
+			if s != "cg" || !sameData(s, seen["cg"]) {
+				t.Errorf("%s: строка %q не сведена к общей копии", where, s)
+			}
+		}
+		if v.Numbers[1] != 2 || v.Node.Count != 3 {
+			t.Errorf("числа изменились: %+v", v)
+		}
+	}
+}

@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -601,7 +600,8 @@ func (r *processReader) processCommand(pid int) (string, string, error) {
 			e.cmdlineRead = true
 			return e.cmdline, e.cwd, fmt.Errorf("прочитать %s: %w", path, err)
 		}
-		line := strings.TrimRight(string(bytes.ReplaceAll(data, []byte{0}, []byte{' '})), " ")
+		// Trim before the conversion: a substring would keep the padding of a long cmdline alive in the cache.
+		line := string(bytes.TrimRight(bytes.ReplaceAll(data, []byte{0}, []byte{' '}), " "))
 		runes := []rune(line)
 		if len(runes) > 120 {
 			line = string(runes[:120])
