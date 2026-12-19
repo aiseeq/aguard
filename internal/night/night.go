@@ -58,9 +58,16 @@ func Default(home string) Config {
 // хватит, а демон, поднятый днём, не должен начинать ночь за дату без маркера.
 const FallbackWindow = 3 * time.Hour
 
-// FallbackDue — пора запускать запасной Сон: команда задана, маркера нет, срок прошёл не дальше FallbackWindow.
+// PrevGrace — сколько после конца прошлой ночи её живой ведущий ещё успевает начать новую сам.
+const PrevGrace = 15 * time.Minute
+
+// UnledMarkers — файлы рядом со started: ночь начала Terra (`run.sh terra`, конец за ней никто не ставит) или её сняли.
+var UnledMarkers = []string{"started-by-terra.txt", "not-started.txt"}
+
+// FallbackDue — пора запускать запасной Сон: команда задана, маркера нет, прошлая ночь не идёт, срок прошёл не дальше
+// FallbackWindow. Прошлая ночь кончилась внутри окна — запасной Сон стартует через PrevGrace.
 func FallbackDue(now time.Time, cfg Config, facts Facts) bool {
-	if cfg.DreamFallback == "" || facts.DreamMarker || facts.DreamPaused {
+	if cfg.DreamFallback == "" || facts.DreamMarker || facts.DreamPaused || facts.DreamPrevRunning {
 		return false
 	}
 	t := fallbackBy(cfg)
@@ -139,9 +146,12 @@ func validClock(s string) bool { _, err := time.Parse("15:04", s); return err ==
 
 // Facts — уже прочитанные наблюдателем данные, пригодные для чистой проверки.
 type Facts struct {
-	DreamMarker   bool
-	DreamPaused   bool
-	DreamPausedBy string
+	DreamMarker bool
+	// DreamPrevRunning — прошлую ночь ведёт живая сессия из dream_to (или кончила её меньше PrevGrace назад): она доведёт
+	// её и начнёт новую сама, запасной Сон поверх неё шёл бы вторым.
+	DreamPrevRunning bool
+	DreamPaused      bool
+	DreamPausedBy    string
 	// DreamPauseErr — файл паузы есть, а статус за ночь не получен (битый файл, сбой команды): ночь держится, как при
 	// паузе, сигнал — хозяевам Сна.
 	DreamPauseErr string
@@ -163,11 +173,21 @@ func Check(now time.Time, cfg Config, facts Facts) []Signal {
 		fallback := ""
 		if cfg.DreamFallback != "" {
 			fallback = fmt.Sprintf(" В %s без маркера aguard сам запустит `%s` (unit %s).", cfg.DreamFallbackBy, cfg.DreamFallback, FallbackUnit(now))
+			if facts.DreamPrevRunning {
+				fallback = fmt.Sprintf(" Запасной Сон `%s` ждёт конца прошлой ночи: стартует через %d мин после него, если новой ночи нет, но не раньше %s и не позже %s.",
+					cfg.DreamFallback, int(PrevGrace.Minutes()), cfg.DreamFallbackBy, FallbackDeadline(cfg))
+			}
 		}
-		out = append(out, Signal{Key: "dream:" + date, To: cfg.DreamTo, Text: fmt.Sprintf("Сон не стартовал к %s: нет %s. "+
+		cause := ""
+		if facts.DreamPrevRunning {
+			prev := now.AddDate(0, 0, -1)
+			cause = fmt.Sprintf("Прошлая ночь %s ещё идёт или только что кончилась (конец — %s), её ведущий жив: вероятно, дело в ней. ",
+				prev.Format("2006-01-02"), DreamFinishedPath(cfg, prev))
+		}
+		out = append(out, Signal{Key: "dream:" + date, To: cfg.DreamTo, Text: fmt.Sprintf("Сон не стартовал к %s: нет %s. %s"+
 			"Звенья: таймер Сна у %s (CronList; окно доверия, лимит, упавшая консоль) и сессия %s. "+
 			"%s: сначала проверь, не идёт ли он уже (открытый тикет dream-run-%s в ~/git/dream, ход лида или мастера сна: маркер пишет только шаг 4), "+
-			"и только потом запусти Сон сам по скиллу dream.%s", cfg.DreamBy, DreamPath(cfg, now), cfg.Lead, strings.Join(cfg.DreamTo, ", "),
+			"и только потом запусти Сон сам по скиллу dream.%s", cfg.DreamBy, DreamPath(cfg, now), cause, cfg.Lead, strings.Join(cfg.DreamTo, ", "),
 			strings.Join(cfg.DreamTo, ", "), now.Format("0102"), fallback)})
 	}
 	if facts.DreamPauseErr != "" {
@@ -199,6 +219,11 @@ func Check(now time.Time, cfg Config, facts Facts) []Signal {
 // DreamPath — маркер старта Сна за местную дату now.
 func DreamPath(cfg Config, now time.Time) string {
 	return strings.ReplaceAll(cfg.DreamMarker, "{date}", now.Format("2006-01-02"))
+}
+
+// DreamFinishedPath — маркер конца Сна за местную дату now: рядом с маркером старта.
+func DreamFinishedPath(cfg Config, now time.Time) string {
+	return filepath.Join(filepath.Dir(DreamPath(cfg, now)), "finished")
 }
 
 // due — местное время now не раньше clock (ЧЧ:ММ, проверено Validate) того же дня.

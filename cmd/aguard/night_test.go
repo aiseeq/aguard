@@ -241,6 +241,90 @@ func TestNightPausedSilencesDreamAndFallback(t *testing.T) {
 	}
 }
 
+// Прошлую ночь ведёт живая сессия — запасной Сон ждёт её конца, вести некому — стартует сразу (ночь 16.12.2026: запасной
+// старт в 03:10 вынудил начать новую ночь до конца прошлой, finished которой встал в 03:42).
+func TestNightFallbackWaitsForPreviousNight(t *testing.T) {
+	const alive, dead, absent = "жив", "процесс кончился", "нет в реестре"
+	for _, tc := range []struct {
+		name, leader string
+		files        []string      // признаки прошлой ночи
+		ended        time.Duration // сколько назад встал finished; 0 — нет его
+		broken       bool          // рядом недописанная запись чужой сессии
+		want         int
+	}{
+		{name: "не закончена, ведущий жив", leader: alive, files: []string{"started"}, want: 0},
+		{name: "то же, чужая запись реестра битая", leader: alive, files: []string{"started"}, broken: true, want: 0},
+		{name: "не закончена, процесс ведущего кончился", leader: dead, files: []string{"started"}, want: 1},
+		{name: "не закончена, ведущего нет в реестре", leader: absent, files: []string{"started"}, want: 1},
+		{name: "ночь начала Terra", leader: alive, files: []string{"started", "started-by-terra.txt"}, want: 1},
+		{name: "ночь снята", leader: alive, files: []string{"started", "not-started.txt"}, want: 1},
+		{name: "кончилась только что", leader: alive, files: []string{"started"}, ended: time.Minute, want: 0},
+		{name: "кончилась давно", leader: alive, files: []string{"started"}, ended: night.PrevGrace + time.Minute, want: 1},
+		{name: "не начиналась", leader: alive, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			units := &fakeUnits{}
+			a := &app{home: dir, stateDir: filepath.Join(dir, "state"), log: slog.New(slog.NewTextHandler(io.Discard, nil)), units: units}
+			liveLead(t, a)
+			write := func(path, body string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := night.Default(dir)
+			cfg.Mode, cfg.Lead, cfg.DreamTo = night.ModeAlert, "lead", []string{"ведущий"}
+			switch tc.leader {
+			case alive:
+				cfg.DreamTo = []string{"lead"} // живая сессия теста
+			case dead: // тот же pid, другое время старта: процесс с этим номером уже не он
+				write(filepath.Join(a.reg.Dir, "1.json"), `{"pid":1,"procStart":"другой процесс","name":"ведущий"}`)
+			}
+			if tc.broken {
+				write(filepath.Join(a.reg.Dir, "2.json"), `{"pid":`)
+			}
+			cfg.DreamBy, cfg.DreamFallbackBy = "00:00", pastFallbackBy()
+			cfg.DigestBy, cfg.DigestMarker = "23:59", filepath.Join(dir, "digest")
+			finished := night.DreamFinishedPath(cfg, time.Now().AddDate(0, 0, -1))
+			if err := os.MkdirAll(filepath.Dir(finished), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range tc.files {
+				write(filepath.Join(filepath.Dir(finished), name), "")
+			}
+			end := func(ago time.Duration) {
+				t.Helper()
+				write(finished, "")
+				at := time.Now().Add(-ago)
+				if err := os.Chtimes(finished, at, at); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.ended > 0 {
+				end(tc.ended)
+			}
+			round := func() {
+				t.Helper()
+				if err := a.nightRound(t.Context(), &cfg, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			round()
+			if len(units.started) != tc.want {
+				t.Fatalf("запусков запасного Сна %d, ждали %d: %v", len(units.started), tc.want, units.started)
+			}
+			if tc.want == 0 { // прошлая ночь кончилась, отсрочка прошла, новой нет — запасной стартует
+				end(night.PrevGrace + time.Minute)
+				round()
+				if len(units.started) != 1 {
+					t.Fatalf("после конца прошлой ночи запусков %d, ждали 1", len(units.started))
+				}
+			}
+		})
+	}
+}
+
 // Сон снят, а файл состояния запасного Сна битый: письмо «не знаю, запускал ли» тоже молчит — Сна сегодня не ждут.
 func TestNightPausedSilencesFallbackStateLetter(t *testing.T) {
 	dir := t.TempDir()

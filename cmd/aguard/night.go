@@ -265,6 +265,9 @@ func (a *app) fallbackStep(cfg *night.Config, now time.Time, facts night.Facts, 
 		if !launched && night.FallbackDue(now, *cfg, facts) {
 			fmt.Fprintf(a.out, "  → запустил бы сейчас\n")
 		}
+		if !launched && facts.DreamPrevRunning && now.Before(night.FallbackEndAt(now, *cfg)) {
+			fmt.Fprintf(a.out, "  ждёт прошлую ночь: её ведущий жив\n")
+		}
 		return nil, nil
 	}
 	if a.units == nil {
@@ -313,6 +316,7 @@ func (a *app) nightFacts(ctx context.Context, cfg *night.Config, now time.Time) 
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		a.log.Warn("aguard night: маркер Сна", "path", marker, "err", err)
 	}
+	facts.DreamPrevRunning = !facts.DreamMarker && a.dreamPrevRunning(cfg, now)
 	_, err = os.Stat(cfg.DreamPaused)
 	if err == nil {
 		b, readErr := os.ReadFile(cfg.DreamPaused)
@@ -343,6 +347,69 @@ func (a *app) nightFacts(ctx context.Context, cfg *night.Config, now time.Time) 
 		a.log.Warn("aguard night: журнал cl", "err", err)
 	}
 	return facts, nil
+}
+
+// dreamPrevRunning — ночь вчерашней даты ещё ведёт живая сессия из dream_to, или она кончила её только что
+// (night.PrevGrace) и новую начать не успела. Не узнал — false: запасной Сон стартует, как без этой проверки, —
+// пропущенная ночь хуже двойной.
+func (a *app) dreamPrevRunning(cfg *night.Config, now time.Time) bool {
+	prev := now.AddDate(0, 0, -1)
+	if !a.nightMarker(night.DreamPath(*cfg, prev)) {
+		return false
+	}
+	for _, name := range night.UnledMarkers { // ночь начала Terra или её сняли: вести её некому
+		if a.nightMarker(filepath.Join(filepath.Dir(night.DreamPath(*cfg, prev)), name)) {
+			return false
+		}
+	}
+	info, err := os.Stat(night.DreamFinishedPath(*cfg, prev))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		a.log.Warn("aguard night: маркер конца прошлой ночи", "err", err)
+		return false
+	}
+	if err == nil && now.Sub(info.ModTime()) >= night.PrevGrace {
+		return false
+	}
+	return a.dreamLeaderAlive(cfg)
+}
+
+// nightMarker — есть ли файл-признак ночи; сбой чтения — предупреждение и «нет».
+func (a *app) nightMarker(path string) bool {
+	_, err := os.Stat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		a.log.Warn("aguard night: признак прошлой ночи", "err", err)
+	}
+	return err == nil
+}
+
+// registryTries, registryRetry — сколько раз и с каким шагом перечитывать реестр сессий с недописанной записью:
+// в журнале демона с 17.12.2026 она не читалась до 210 мс.
+const (
+	registryTries = 4
+	registryRetry = 200 * time.Millisecond
+)
+
+// dreamLeaderAlive — жива ли сессия из dream_to. Реестр отдаёт прочитанную часть вместе с ошибкой о записи, которую в
+// этот миг пишут: ведущего ищем в ней, не нашли — перечитываем, пока запись допишут.
+func (a *app) dreamLeaderAlive(cfg *night.Config) bool {
+	var err error
+	for try := range registryTries {
+		if try > 0 {
+			time.Sleep(registryRetry)
+		}
+		var infos []session.Info
+		infos, err = a.reg.List()
+		for i := range infos {
+			if slices.Contains(cfg.DreamTo, infos[i].Name) && a.reg.IsAlive(infos[i].Pid, infos[i].ProcStart) {
+				return true
+			}
+		}
+		if err == nil {
+			return false
+		}
+	}
+	a.log.Warn("aguard night: реестр сессий прочитан не весь, ведущего прошлой ночи в нём нет", "err", err)
+	return false
 }
 
 type trustLogCache struct {
