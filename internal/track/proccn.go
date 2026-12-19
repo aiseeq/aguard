@@ -92,6 +92,15 @@ const (
 	expireEvery = 30 * time.Second
 )
 
+// Offsets in a connector datagram: nlmsghdr (16 bytes), cn_msg (20), then proc_event with its data 16 bytes further.
+const (
+	offWhat      = 16 + 20
+	offPID       = offWhat + 16
+	offTGID      = offPID + 4
+	offChildPID  = offPID + 8
+	offChildTGID = offPID + 12
+)
+
 // Проверяется первое сообщение: cn_netlink_send шлёт каждое событие отдельной датаграммой (замер: 10 783 из 10 783).
 // connectorFilterProgram builds a cBPF filter for process-level events.
 func connectorFilterProgram() []unix.SockFilter {
@@ -99,19 +108,19 @@ func connectorFilterProgram() []unix.SockFilter {
 		return binary.BigEndian.Uint32(binary.NativeEndian.AppendUint32(nil, v))
 	}
 	return []unix.SockFilter{
-		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 36},
+		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: offWhat},
 		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 12, K: nativeWord(procEvNone)},
 		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 11, K: nativeWord(procEvExec)},
 		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jf: 4, K: nativeWord(procEvFork)},
-		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 60},
+		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: offChildPID},
 		{Code: unix.BPF_MISC | unix.BPF_TAX},
-		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 64},
+		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: offChildTGID},
 		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_X, Jt: 6},
-		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 36},
+		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: offWhat},
 		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jf: 5, K: nativeWord(procEvExit)},
-		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 52},
+		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: offPID},
 		{Code: unix.BPF_MISC | unix.BPF_TAX},
-		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 56},
+		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: offTGID},
 		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_X, Jf: 1},
 		{Code: unix.BPF_RET | unix.BPF_K, K: 0xffffffff},
 		{Code: unix.BPF_RET | unix.BPF_K, K: 0},
@@ -123,9 +132,6 @@ func FilterConnector(fd int, lg *slog.Logger) {
 	filters := connectorFilterProgram()
 	prog := unix.SockFprog{Len: uint16(len(filters)), Filter: &filters[0]}
 	if err := unix.SetsockoptSockFprog(fd, unix.SOL_SOCKET, unix.SO_ATTACH_FILTER, &prog); err != nil {
-		if lg == nil {
-			lg = slog.Default()
-		}
 		lg.Warn("aguard слежение: proc connector, SO_ATTACH_FILTER не установлен; работа без фильтра", "err", err)
 	}
 }
