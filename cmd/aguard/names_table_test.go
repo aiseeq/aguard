@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -187,6 +188,10 @@ func TestDiskRoundNamesCold(t *testing.T) {
 func TestSaidRoundNamesCold(t *testing.T) {
 	b := newSaidBench(t)
 	b.roundDirs(t)
+	b.worker(t, struct {
+		json string
+		code int
+	}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, b.home("work")), 0})
 	path := filepath.Join(b.a.home, names.File)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)

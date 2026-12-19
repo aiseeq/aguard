@@ -6,10 +6,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/said"
+	"github.com/aiseeq/akit/v2/oneshot"
 )
 
 // saidNames — имя событиям без строки agent-name в прочитанном куске (сессия началась до первого прохода): по реестру
@@ -195,12 +198,6 @@ func (a *app) saidClassify(ctx context.Context, c *config.Config, st *said.State
 	if len(st.Pending) == 0 || time.Now().Before(st.Pause) {
 		return nil, nil
 	}
-	accounts, skipped := a.saidAccounts(c, st, time.Now())
-	if len(accounts) == 0 {
-		st.Pause = time.Now().Add(cfg.Pause.D())
-		st.Waiting(time.Now(), "нет учётки OpenAI с лимитом: "+strings.Join(skipped, "; "))
-		return nil, nil
-	}
 	prior, bad, err := said.Read(cfg.File)
 	if err != nil {
 		return nil, err
@@ -218,7 +215,7 @@ func (a *app) saidClassify(ctx context.Context, c *config.Config, st *said.State
 			continue
 		}
 		p.Attempts++
-		rec, entries, refused := a.saidAsk(ctx, cfg, st, &accounts, p, prior)
+		rec, entries, refused, waiting := a.saidAsk(ctx, c, cfg, p, prior)
 		recs = append(recs, refused...)
 		if !rec.Down {
 			st.Answered()
@@ -228,6 +225,12 @@ func (a *app) saidClassify(ctx context.Context, c *config.Config, st *said.State
 			p.Attempts--
 			left = append(left, *p)
 			continue // в журнал не идёт: вызова модели по сути не было
+		case rec.Down && waiting != "": // saidAsk already logged why: no model call behind the wait, nothing for the journal
+			p.Attempts--
+			down, st.Pause = true, time.Now().Add(cfg.Pause.D())
+			st.Waiting(time.Now(), waiting)
+			left = append(left, *p)
+			continue
 		case rec.Down:
 			a.warn("said", "модель не ответила, очередь ждёт", "queue", len(st.Pending), "err", rec.Err)
 			p.Attempts--
@@ -255,74 +258,158 @@ func (a *app) saidClassify(ctx context.Context, c *config.Config, st *said.State
 	return recs, nil
 }
 
-// saidAsk — реплика первой учётке списка; отказ по кредитам метит учётку и отдаёт реплику следующей. Кончились учётки —
-// запись с Down, как любой сбой модели. refused — отказы перед сменой учётки: каждый вызов идёт в журнал.
-func (a *app) saidAsk(ctx context.Context, cfg *said.Config, st *said.State, accounts *[]said.Account, p *said.Pending,
-	prior []said.Entry) (rec said.Record, entries []said.Entry, refused []said.Record) {
-	return a.saidAskWith(ctx, cfg, st, accounts, p, prior, func(acc said.Account) said.Model {
-		return cfg.OneShot(acc.Home)
-	})
+// saidAsk — worker выбирает учётку для реплики; подтверждённый отказ модели передаётся worker для выбора замены.
+// refused — отказы перед сменой учётки: каждый вызов идёт в журнал.
+type saidWorkerAccount struct {
+	Name     string `json:"account"`
+	Home     string `json:"codex_home"`
+	Accounts []struct {
+		Name   string `json:"name"`
+		Reason string `json:"reason"`
+	} `json:"accounts"`
 }
 
-func (a *app) saidAskPrompt(ctx context.Context, cfg *said.Config, st *said.State, accounts *[]said.Account, p *said.Pending,
-	prior []said.Entry, prompt string) (rec said.Record, entries []said.Entry, refused []said.Record) {
-	return a.saidAskWith(ctx, cfg, st, accounts, p, prior, func(acc said.Account) said.Model {
-		if a.saidModel != nil {
-			return a.saidModel(acc.Home, prompt)
+// saidWorkerPick applies the same bounded timeout as neighboring external calls.
+func (a *app) saidWorkerPick(ctx context.Context, duration time.Duration, outName, why string) (saidWorkerAccount, string, error) {
+	var picked saidWorkerAccount
+	if ctx.Err() != nil {
+		return picked, "", ctx.Err()
+	}
+	worker := a.saidWorker
+	if worker == "" {
+		worker = "worker"
+	}
+	args := []string{"account", "pick", "--json"}
+	args = append(args, "--for", duration.String())
+	if outName != "" {
+		args = append(args, "--out", outName, "--why", why)
+	}
+	callCtx, cancel := context.WithTimeout(ctx, codexReadTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(callCtx, worker, args...)
+	cmd.WaitDelay = queueExternalKillWait
+	raw, err := cmd.Output()
+	code := 0
+	if err != nil && ctx.Err() == nil && errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+		return picked, "", fmt.Errorf("worker account pick: нет ответа за %s", codexReadTimeout)
+	}
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			code = exitErr.ExitCode()
+		} else {
+			return picked, "", fmt.Errorf("worker account pick: %w", err)
 		}
-		return cfg.OneShotPrompt(acc.Home, prompt)
-	})
+	}
+	if code != 0 && code != 1 {
+		var stderr []byte
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			stderr = exitErr.Stderr
+		}
+		detail := strings.TrimSpace(strings.Join([]string{strings.TrimSpace(string(raw)), strings.TrimSpace(string(stderr))}, "\n"))
+		return picked, "", fmt.Errorf("worker account pick завершился с кодом %d: %s", code, detail)
+	}
+	if err := json.Unmarshal(raw, &picked); err != nil {
+		return picked, "", fmt.Errorf("worker account pick: битый JSON: %w", err)
+	}
+	if code == 1 {
+		var reasons []string
+		for _, acc := range picked.Accounts {
+			if acc.Reason != "" {
+				reasons = append(reasons, acc.Name+": "+acc.Reason)
+			}
+		}
+		return picked, "нет учётки OpenAI с лимитом: " + strings.Join(reasons, "; "), nil
+	}
+	if picked.Name == "" || picked.Home == "" {
+		return picked, "", fmt.Errorf("worker account pick: JSON без account или codex_home")
+	}
+	return picked, "", nil
 }
 
-func (a *app) saidAskWith(ctx context.Context, cfg *said.Config, st *said.State, accounts *[]said.Account, p *said.Pending,
-	prior []said.Entry, modelFor func(said.Account) said.Model) (rec said.Record, entries []said.Entry, refused []said.Record) {
+// Потолок said оставляет остаток окна бойцам: разметка не должна доводить подписку до 100%; это лимит расхода said.
+func (a *app) saidCeiling(c *config.Config, acc saidWorkerAccount, now time.Time) string {
+	if !c.Said.OnCodex() || acc.Name == "" {
+		return ""
+	}
+	m, err := codexwatch.LoadState(filepath.Join(a.dir("codex"), acc.Name+".json"))
+	if err != nil {
+		a.warn("said", "замер выбранной учётки не прочитан", "account", acc.Name, "err", err)
+		return ""
+	}
+	if len(m.Samples) == 0 || m.ResetsAt.IsZero() || !m.ResetsAt.After(now) {
+		return ""
+	}
+	used := m.Samples[len(m.Samples)-1].Used
+	if used >= c.Said.Ceiling {
+		return fmt.Sprintf("потолок said: %s used %g ≥ %g", acc.Name, used, c.Said.Ceiling)
+	}
+	return ""
+}
+
+func (a *app) saidAsk(ctx context.Context, c *config.Config, cfg *said.Config, p *said.Pending,
+	prior []said.Entry) (said.Record, []said.Entry, []said.Record, string) {
+	return a.saidAskPrompt(ctx, c, cfg, p, prior, said.Prompt)
+}
+
+func (a *app) saidAskPrompt(ctx context.Context, c *config.Config, cfg *said.Config, p *said.Pending,
+	prior []said.Entry, prompt string) (rec said.Record, entries []said.Entry, refused []said.Record, waiting string) {
+	var selected saidWorkerAccount
+	var err error
+	alreadyPicked := false
+	refusedAccounts := map[string]bool{}
 	for {
-		acc := (*accounts)[0]
-		rec, entries = cfg.Classify(ctx, modelFor(acc), p, a.home, prior, time.Now())
-		rec.Account = acc.Name
-		if !rec.Down || ctx.Err() != nil || acc.Name == "" || !said.AccountOut(rec.Err) {
-			return rec, entries, refused
+		if cfg.OnCodex() && !alreadyPicked {
+			selected, waiting, err = a.saidWorkerPick(ctx, cfg.Timeout.D(), "", "")
+			if err != nil {
+				waiting = err.Error()
+				a.warn("said", "worker не выбрал учётку, очередь ждёт", "err", err)
+			}
+			if waiting != "" || ctx.Err() != nil {
+				return said.Record{Down: true, Err: waiting}, nil, refused, waiting
+			}
 		}
-		a.warn("said", "учётка отказала по кредитам", "account", acc.Name, "err", rec.Err)
-		if st.Out == nil {
-			st.Out = map[string]time.Time{}
+		alreadyPicked = false
+		if why := a.saidCeiling(c, selected, time.Now()); why != "" {
+			a.warn("said", "выбранная учётка достигла потолка said", "account", selected.Name, "why", why)
+			return said.Record{Down: true, Err: why, Account: selected.Name}, nil, refused, why
 		}
-		st.Out[acc.Name] = time.Now().Add(said.AccountRetry)
-		if len(*accounts) == 1 {
-			return rec, entries, refused
+		model := cfg.OneShotPrompt(selected.Home, prompt)
+		if a.saidModel != nil {
+			model = a.saidModel(selected.Home, prompt)
 		}
+		var modelErr error
+		trackedModel := func(ctx context.Context, input string) (oneshot.Result, error) {
+			out, callErr := model(ctx, input)
+			modelErr = callErr
+			return out, callErr
+		}
+		rec, entries = cfg.Classify(ctx, trackedModel, p, a.home, prior, time.Now())
+		rec.Account = selected.Name
+		if !rec.Down || ctx.Err() != nil || !cfg.OnCodex() || modelErr == nil || !said.AccountOut(modelErr.Error()) {
+			return rec, entries, refused, ""
+		}
+		a.warn("said", "учётка отказала по кредитам", "account", selected.Name, "err", rec.Err)
 		refused = append(refused, rec)
-		*accounts = (*accounts)[1:]
-	}
-}
-
-// saidAccounts — учётки для прохода по замерам codexwatch, в его порядке (тот же, что у бойцов worker). Битый файл
-// замера убирает только свою учётку. Модель не на codex — один вызов без учётки. skipped — пропущенные с причиной.
-func (a *app) saidAccounts(c *config.Config, st *said.State, now time.Time) (ok []said.Account, skipped []string) {
-	if !c.Said.OnCodex() {
-		return []said.Account{{}}, nil
-	}
-	accounts := make([]said.Account, 0, len(c.Codex.Accounts))
-	var broken []string
-	for _, acc := range c.Codex.Accounts {
-		m, err := codexwatch.LoadState(filepath.Join(a.dir("codex"), acc.Name+".json"))
+		refusedAccounts[selected.Name] = true
+		selected, waiting, err = a.saidWorkerPick(ctx, cfg.Timeout.D(), selected.Name, modelErr.Error())
 		if err != nil {
-			a.warn("said", "замер учётки не прочитан, учётка пропущена", "account", acc.Name, "err", err)
-			broken = append(broken, acc.Name+": замер не прочитан")
-			continue
+			waiting = err.Error()
+			a.warn("said", "worker не выбрал замену, очередь ждёт", "err", err)
 		}
-		one := said.Account{Name: acc.Name, Home: acc.Home, ResetsAt: m.ResetsAt, Denied: m.Denied}
-		if n := len(m.Samples); n > 0 && !m.ResetsAt.IsZero() {
-			one.Known, one.Used = true, m.Samples[n-1].Used
+		if waiting != "" || ctx.Err() != nil {
+			return said.Record{Down: true, Err: waiting}, nil, refused, waiting
 		}
-		accounts = append(accounts, one)
+		if refusedAccounts[selected.Name] {
+			waiting = fmt.Sprintf("worker вернул уже отказавшую учётку %s", selected.Name)
+			return said.Record{Down: true, Err: waiting, Account: selected.Name}, nil, refused, waiting
+		}
+		if why := a.saidCeiling(c, selected, time.Now()); why != "" {
+			return said.Record{Down: true, Err: why, Account: selected.Name}, nil, refused, why
+		}
+		alreadyPicked = true
 	}
-	ok, skipped = said.Usable(accounts, st.Out, c.Said.Ceiling, now)
-	skipped = append(broken, skipped...)
-	if len(ok) == 0 {
-		a.warn("said", "нет учётки с лимитом, очередь ждёт", "queue", len(st.Pending), "skipped", strings.Join(skipped, "; "))
-	}
-	return ok, skipped
 }
 
 // saidStatus — отставание указателя сказанного для читателя said.tsv (Сон перед сверкой решений): реплики пользователя,

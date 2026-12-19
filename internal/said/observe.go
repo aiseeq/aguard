@@ -114,8 +114,6 @@ type State struct {
 	Pending   []Pending           `json:"pending,omitempty"`
 	// Pause — модель не ответила: до этого момента не звать (сбой мощности не лечится частыми повторами).
 	Pause time.Time `json:"pause,omitzero"`
-	// Out — учётки OpenAI, отказавшие по кредитам: до этого момента не звать.
-	Out map[string]time.Time `json:"out,omitempty"`
 	// DownSince — с какого момента модель не отвечает; DownErr — её последняя ошибка, Skip — когда и почему её не позвали
 	// (пересчёт на каждом проходе, исход вызова очищает). Простой из-за замера и из-за сбоя — разные причины: лиду нужны обе.
 	DownSince time.Time `json:"down_since,omitzero"`

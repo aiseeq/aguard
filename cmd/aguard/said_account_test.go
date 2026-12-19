@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"github.com/aiseeq/aguard/internal/codexwatch"
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/said"
+	"github.com/aiseeq/akit/v2/oneshot"
 )
 
 // saidBench — said на подставном codex: настоящий akit/oneshot с CODEX_HOME на вызов. Учётка отвечает по файлу
@@ -72,6 +75,7 @@ func newSaidBench(t *testing.T) *saidBench {
 			t.Fatal(err)
 		}
 	}
+	a.saidWorker = filepath.Join(dir, "worker-not-stubbed") // a test without b.worker never reaches the real worker
 	return &saidBench{a: a, c: c, logs: &logs, dir: dir, seen: seen, st: &said.State{Pending: []said.Pending{
 		{Event: said.Event{Session: "s1", Line: 1, Text: "реплика один"}},
 		{Event: said.Event{Session: "s1", Line: 2, Text: "реплика два"}},
@@ -153,23 +157,239 @@ func (b *saidBench) classify(t *testing.T) []said.Record {
 	return recs
 }
 
-func wantCalls(t *testing.T, got []string, want ...string) {
+// fakeWorker records each invocation and serves a numbered response: JSON on stdout, with the configured exit code.
+func (b *saidBench) worker(t *testing.T, responses ...struct {
+	json string
+	code int
+}) string {
 	t.Helper()
-	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("вызовы %v, надо %v", got, want)
+	dir := filepath.Join(b.dir, "worker")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i, response := range responses {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("response-%d", i+1)), []byte(response.json), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("status-%d", i+1)), []byte(strconv.Itoa(response.code)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(dir, "worker")
+	script := `#!/bin/sh
+n=0
+[ ! -f "$WORKER_COUNT" ] || n=$(cat "$WORKER_COUNT")
+n=$((n + 1))
+echo "$n $*" >>"$WORKER_ARGS"
+echo "$n" >"$WORKER_COUNT"
+if [ -f "$WORKER_DIR/stderr-$n" ]; then cat "$WORKER_DIR/stderr-$n" >&2; fi
+if [ -f "$WORKER_DIR/sleep-$n" ]; then exec sleep "$(cat "$WORKER_DIR/sleep-$n")"; fi
+cat "$WORKER_DIR/response-$n"
+exit "$(cat "$WORKER_DIR/status-$n")"
+`
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WORKER_DIR", dir)
+	t.Setenv("WORKER_COUNT", filepath.Join(dir, "count"))
+	t.Setenv("WORKER_ARGS", filepath.Join(dir, "args"))
+	b.a.saidWorker = path
+	return filepath.Join(dir, "args")
+}
+
+func TestSaidWorkerRepeatedReplacementKeepsReplyQueued(t *testing.T) {
+	b := newSaidBench(t)
+	work := b.home("work")
+	b.refuse(t, "work", "Your workspace is out of credits.")
+	b.worker(t,
+		struct {
+			json string
+			code int
+		}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[]}`, work), 0},
+		struct {
+			json string
+			code int
+		}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, work), 0},
+		// worker keeps offering the refused account on every later pick too
+		struct {
+			json string
+			code int
+		}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[]}`, work), 0},
+		struct {
+			json string
+			code int
+		}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, work), 0},
+	)
+	b.st.Pending = b.st.Pending[:1]
+	recs := b.classify(t)
+	if got := b.calls(t); strings.Join(got, ",") != "work" {
+		t.Fatalf("модель вызвана по уже отказавшей учётке: %v", got)
+	}
+	for _, rec := range recs {
+		if rec.At.IsZero() || rec.Ref == "" {
+			t.Fatalf("в журнал ушла запись без вызова модели: %+v", rec)
+		}
+	}
+	if len(b.st.Pending) != 1 || b.st.Pending[0].Attempts != 0 || b.st.Pause.IsZero() || !strings.Contains(b.st.Skip, "work") {
+		t.Fatalf("отказавшая учётка должна оставить реплику в очереди с причиной: %+v", b.st)
+	}
+}
+
+func TestSaidLocalQuotaErrorDoesNotAskWorkerOut(t *testing.T) {
+	b := newSaidBench(t)
+	work := b.home("work")
+	quotaHome := filepath.Join(b.dir, "quota-home")
+	if err := os.MkdirAll(quotaHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(quotaHome, "git"), []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b.a.home = quotaHome
+	args := b.worker(t, struct {
+		json string
+		code int
+	}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[]}`, work), 0},
+		struct {
+			json string
+			code int
+		}{fmt.Sprintf(`{"account":"personal","codex_home":%q,"accounts":[]}`, b.home("personal")), 0})
+	b.st.Pending = b.st.Pending[:1]
+	b.classify(t)
+	data, err := os.ReadFile(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "--out") {
+		t.Fatalf("локальная ошибка с quota была передана worker как отказ модели: %s", data)
+	}
+	if got := b.calls(t); len(got) != 0 {
+		t.Fatalf("модель вызвана при локальной ошибке: %v", got)
+	}
+	if len(b.st.Pending) != 1 {
+		t.Fatalf("очередь потеряна: %+v", b.st)
+	}
+}
+
+func TestSaidWorkerReplacementIncludesTimeoutAndStderr(t *testing.T) {
+	b := newSaidBench(t)
+	work, personal := b.home("work"), b.home("personal")
+	b.refuse(t, "work", "Your workspace is out of credits.")
+	args := b.worker(t,
+		struct {
+			json string
+			code int
+		}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[]}`, work), 0},
+		struct {
+			json string
+			code int
+		}{fmt.Sprintf(`{"account":"personal","codex_home":%q,"accounts":[]}`, personal), 0},
+	)
+	b.st.Pending = b.st.Pending[:1]
+	b.classify(t)
+	data, err := os.ReadFile(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[1], "--out work --why ") || !strings.Contains(lines[1], "--for "+b.c.Said.Timeout.D().String()) {
+		t.Fatalf("аргументы выбора замены: %q", data)
+	}
+}
+
+func TestSaidWorkerExitTwoIncludesStderr(t *testing.T) {
+	b := newSaidBench(t)
+	args := b.worker(t, struct {
+		json string
+		code int
+	}{"", 2})
+	if err := os.WriteFile(filepath.Join(b.dir, "worker", "stderr-1"), []byte("worker diagnostic"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b.st.Pending = b.st.Pending[:1]
+	b.classify(t)
+	if len(b.st.Pending) != 1 || !strings.Contains(b.st.Skip, "worker diagnostic") || !strings.Contains(b.logs.String(), "worker diagnostic") {
+		t.Fatalf("stderr worker отсутствует в ожидании или журнале: state=%+v logs=%s", b.st, b.logs.String())
+	}
+	if data, err := os.ReadFile(args); err != nil || !strings.Contains(string(data), "account pick --json") {
+		t.Fatalf("args=%q err=%v", data, err)
+	}
+}
+
+func TestSaidWorkerTimeoutKeepsQueueAndSkipsModel(t *testing.T) {
+	b := newSaidBench(t)
+	old := codexReadTimeout
+	codexReadTimeout = 100 * time.Millisecond
+	defer func() { codexReadTimeout = old }()
+	b.worker(t, struct {
+		json string
+		code int
+	}{fmt.Sprintf(`{"account":"work","codex_home":%q}`, b.home("work")), 0})
+	if err := os.WriteFile(filepath.Join(b.dir, "worker", "sleep-1"), []byte("2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b.st.Pending = b.st.Pending[:1]
+	b.classify(t)
+	if got := b.calls(t); len(got) != 0 {
+		t.Fatalf("модель вызвана после timeout worker: %v", got)
+	}
+	if len(b.st.Pending) != 1 || b.st.Pending[0].Attempts != 0 || b.st.Pause.IsZero() || !strings.Contains(b.st.Skip, "нет ответа") {
+		t.Fatalf("очередь/попытка/причина таймаута: %+v", b.st)
+	}
+}
+
+func TestSaidWorkerContextCancelKeepsQueueAndSkipsModel(t *testing.T) {
+	b := newSaidBench(t)
+	b.worker(t, struct {
+		json string
+		code int
+	}{fmt.Sprintf(`{"account":"work","codex_home":%q}`, b.home("work")), 0})
+	if err := os.WriteFile(filepath.Join(b.dir, "worker", "sleep-1"), []byte("5"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b.st.Pending = b.st.Pending[:1]
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { _, err := b.a.saidClassify(ctx, b.c, b.st); done <- err }()
+	deadline := time.After(3 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(b.dir, "worker", "count")); err == nil {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("worker не был вызван")
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := b.calls(t); len(got) != 0 {
+		t.Fatalf("модель вызвана после отмены worker: %v", got)
+	}
+	if len(b.st.Pending) != 1 || b.st.Pending[0].Attempts != 0 || !b.st.Pause.IsZero() {
+		t.Fatalf("очередь/попытка: %+v", b.st)
 	}
 }
 
 func TestSaidProjectRootReadFailureKeepsPendingAndMarksDown(t *testing.T) {
 	b := newSaidBench(t)
+	b.worker(t, struct {
+		json string
+		code int
+	}{fmt.Sprintf(`{"account":"work","codex_home":%q}`, b.home("work")), 0})
 	if err := os.WriteFile(filepath.Join(b.dir, "git"), []byte("not a directory"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	b.st.Pending = b.st.Pending[:1]
 	recs := b.classify(t)
 	if len(recs) != 1 || !recs[0].Down || recs[0].Err == "" {
 		t.Fatalf("ошибка чтения корня не отмечена как Down: %+v", recs)
 	}
-	if len(b.st.Pending) != 2 || b.st.Pending[0].Attempts != 0 || b.st.Pause.IsZero() || b.st.DownSince.IsZero() {
+	if len(b.st.Pending) != 1 || b.st.Pending[0].Attempts != 0 || b.st.Pause.IsZero() || b.st.DownSince.IsZero() {
 		t.Fatalf("реплика выбыла или попытка списана: pending=%+v pause=%v down=%v", b.st.Pending, b.st.Pause, b.st.DownSince)
 	}
 	if got := b.calls(t); len(got) != 0 {
@@ -177,168 +397,163 @@ func TestSaidProjectRootReadFailureKeepsPendingAndMarksDown(t *testing.T) {
 	}
 }
 
-// С1: настоящий отказ — код 1 и turn.failed на stdout; та же реплика тем же проходом идёт следующей учётке, попытка не
-// тратится, вторая реплика сразу на живой учётке.
-func TestSaidRefusalSwitchesAccountInPass(t *testing.T) {
+func TestSaidWorkerPickUsesReturnedCodexHome(t *testing.T) {
 	b := newSaidBench(t)
-	b.refuse(t, "work", "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.")
-	recs := b.classify(t)
-	wantCalls(t, b.calls(t), "work", "personal", "personal")
-	if len(recs) != 3 || len(b.st.Pending) != 0 {
-		t.Fatalf("записей %d, очередь %d", len(recs), len(b.st.Pending))
-	}
-	for _, rec := range recs[1:] {
-		if rec.Account != "personal" || rec.Down || rec.Attempt != 1 {
-			t.Fatalf("запись %+v", rec)
-		}
-	}
-	if !b.st.Pause.IsZero() || !b.st.DownSince.IsZero() {
-		t.Fatalf("пауза %v, простой %v при живой учётке", b.st.Pause, b.st.DownSince)
-	}
-	if !strings.Contains(b.logs.String(), "out of credits") {
-		t.Fatalf("текст отказа не в журнале:\n%s", b.logs.String())
-	}
-	// метка: следующий проход не тратит вызов на отказавшую учётку
-	b.st.Pending = []said.Pending{{Event: said.Event{Session: "s1", Line: 3, Text: "реплика три"}}}
-	b.classify(t)
-	wantCalls(t, b.calls(t), "personal")
-}
-
-// С3: замер старый и ниже запаса, а учётка отказывает — та же смена учётки, а не вечная пауза.
-func TestSaidStaleMeasureStillSwitches(t *testing.T) {
-	b := newSaidBench(t)
-	b.measure(t, "work", time.Now().Add(-96*time.Hour), 80, false)
-	b.refuse(t, "work", "Your workspace is out of credits.")
-	b.classify(t)
-	wantCalls(t, b.calls(t), "work", "personal", "personal")
-}
-
-// С4: текст про лимит при живом замере — метка на час, а не до сброса окна; после неё учётку снова пробуем.
-func TestSaidRefusalMarkIsAnHour(t *testing.T) {
-	b := newSaidBench(t)
-	b.measure(t, "work", time.Now(), 23, false)
-	b.refuse(t, "work", "You've reached your usage limit. Please try again later.")
-	b.classify(t)
-	until := b.st.Out["work"]
-	if d := time.Until(until); d < 59*time.Minute || d > time.Hour {
-		t.Fatalf("метка на %v, надо час", d)
-	}
-	b.calls(t)
-	b.st.Out["work"] = time.Now().Add(-time.Second)
-	if err := os.Remove(filepath.Join(b.home("work"), "answer")); err != nil {
+	home := filepath.Join(b.dir, "worker-home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	b.st.Pending = []said.Pending{{Event: said.Event{Session: "s1", Line: 3, Text: "реплика три"}}}
-	b.classify(t)
-	wantCalls(t, b.calls(t), "work")
+	args := b.worker(t, struct {
+		json string
+		code int
+	}{fmt.Sprintf(`{"account":"picked","codex_home":%q,"accounts":[],"marked":false}`, home), 0})
+	b.a.saidModel = func(gotHome, _ string) said.Model {
+		if gotHome != home {
+			t.Errorf("CODEX_HOME модели %q, worker вернул %q", gotHome, home)
+		}
+		return func(context.Context, string) (oneshot.Result, error) {
+			return oneshot.Result{Text: `{"items":[]}`, ID: "gpt-6-luna"}, nil
+		}
+	}
+	b.st.Pending = b.st.Pending[:1]
+	recs := b.classify(t)
+	if len(recs) != 1 || recs[0].Account != "picked" {
+		t.Fatalf("запись %+v", recs)
+	}
+	if got := b.calls(t); strings.Join(got, ",") != "" {
+		t.Fatalf("вызывалась модель из списка aguard: %v", got)
+	}
+	if data, err := os.ReadFile(args); err != nil || !strings.Contains(string(data), "--json --for") {
+		t.Fatalf("аргументы worker %q, err=%v", data, err)
+	}
 }
 
-// С5, С6: запрет ниже 100% и запас — учётку не зовём вовсе.
-func TestSaidMeasureSkipsAccount(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		used   float64
-		denied bool
-	}{{"запрет", 60, true}, {"запас", 90, false}, {"100%", 100, false}} {
-		t.Run(tc.name, func(t *testing.T) {
+func TestSaidWorkerOutSelectsReplacement(t *testing.T) {
+	b := newSaidBench(t)
+	work, personal := b.home("work"), b.home("personal")
+	b.refuse(t, "work", "Your workspace is out of credits.")
+	args := b.worker(t,
+		struct {
+			json string
+			code int
+		}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, work), 0},
+		struct {
+			json string
+			code int
+		}{fmt.Sprintf(`{"account":"personal","codex_home":%q,"accounts":[],"marked":true}`, personal), 0},
+		struct {
+			json string
+			code int
+		}{fmt.Sprintf(`{"account":"personal","codex_home":%q,"accounts":[],"marked":false}`, personal), 0},
+	)
+	b.st.Pending = b.st.Pending[:1]
+	b.classify(t)
+	wantCalls(t, b.calls(t), "work", "personal")
+	data, err := os.ReadFile(args)
+	if err != nil || !strings.Contains(string(data), "--out work --why oneshot: codex: exit status 1: Your workspace is out of credits.") {
+		t.Fatalf("worker не получил отказ: %q, err=%v", data, err)
+	}
+}
+
+func TestSaidWorkerReplacementUnavailableRecordsDown(t *testing.T) {
+	b := newSaidBench(t)
+	work := b.home("work")
+	b.refuse(t, "work", "Your workspace is out of credits.")
+	b.worker(t,
+		struct {
+			json string
+			code int
+		}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, work), 0},
+		struct {
+			json string
+			code int
+		}{`{"accounts":[{"name":"personal","reason":"used_percent 100"}]}`, 1})
+	b.st.Pending = b.st.Pending[:1]
+	recs := b.classify(t)
+	// only the refusal is a model call; the wait for a replacement is state, not a journal record
+	if len(recs) != 1 || !recs[0].Down || recs[0].At.IsZero() || len(b.st.Pending) != 1 || !strings.Contains(b.st.Skip, "used_percent 100") {
+		t.Fatalf("отказы/ожидание: records=%+v state=%+v", recs, b.st)
+	}
+}
+
+func TestSaidWorkerNoAccountsWaitsAndKeepsQueue(t *testing.T) {
+	b := newSaidBench(t)
+	b.worker(t, struct {
+		json string
+		code int
+	}{`{"accounts":[{"name":"personal","status":"отсечена","reason":"used_percent 100"}]}`, 1})
+	b.st.Pending = b.st.Pending[:1]
+	b.classify(t)
+	if len(b.st.Pending) != 1 || b.st.Pause.IsZero() || !strings.Contains(b.st.Skip, "used_percent 100") {
+		t.Fatalf("ожидание/очередь: pending=%d pause=%v skip=%q", len(b.st.Pending), b.st.Pause, b.st.Skip)
+	}
+}
+
+func TestSaidWorkerErrorsWaitAndKeepQueue(t *testing.T) {
+	for _, response := range []struct {
+		name, json string
+		code       int
+	}{
+		{"exit-2", `worker unavailable`, 2}, {"bad-json", `{broken`, 0},
+	} {
+		t.Run(response.name, func(t *testing.T) {
 			b := newSaidBench(t)
-			b.measure(t, "work", time.Now(), tc.used, tc.denied)
+			b.worker(t, struct {
+				json string
+				code int
+			}{response.json, response.code})
+			b.st.Pending = b.st.Pending[:1]
 			b.classify(t)
-			wantCalls(t, b.calls(t), "personal", "personal")
+			if len(b.st.Pending) != 1 || b.st.Pause.IsZero() || b.st.DownSince.IsZero() {
+				t.Fatalf("очередь потеряна: %+v", b.st)
+			}
 		})
 	}
 }
 
-// С8: битый файл одной учётки убирает только её.
-func TestSaidBrokenMeasureSkipsOnlyItsAccount(t *testing.T) {
+func TestSaidWorkerCeilingBlocksPickedAccount(t *testing.T) {
 	b := newSaidBench(t)
-	if err := os.WriteFile(filepath.Join(b.a.dir("codex"), "work.json"), []byte("{битый"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	work := b.home("work")
+	b.measure(t, "work", time.Now(), b.c.Said.Ceiling, false)
+	b.worker(t, struct {
+		json string
+		code int
+	}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, work), 0})
+	b.st.Pending = b.st.Pending[:1]
 	b.classify(t)
-	wantCalls(t, b.calls(t), "personal", "personal")
-	if !strings.Contains(b.logs.String(), "замер учётки не прочитан") {
-		t.Fatalf("журнал:\n%s", b.logs.String())
+	if _, err := os.Stat(b.seen); !os.IsNotExist(err) {
+		t.Fatalf("модель вызвана у потолка: %v", err)
+	}
+	if len(b.st.Pending) != 1 || !strings.Contains(b.st.Skip, "потолок said") {
+		t.Fatalf("очередь/причина: %+v", b.st)
 	}
 }
 
-// Все без лимита: вызова нет, очередь цела, пауза и начало простоя стоят, причина в журнале.
-func TestSaidNoAccountWaits(t *testing.T) {
+func TestSaidNonCodexDoesNotCallWorker(t *testing.T) {
 	b := newSaidBench(t)
-	for _, acc := range b.c.Codex.Accounts {
-		b.measure(t, acc.Name, time.Now(), 100, false)
-	}
-	if recs := b.classify(t); len(recs) != 0 {
-		t.Fatalf("записи %+v", recs)
-	}
-	wantCalls(t, b.calls(t))
-	if len(b.st.Pending) != 2 || b.st.Pending[0].Attempts != 0 {
-		t.Fatalf("очередь %+v", b.st.Pending)
-	}
-	if b.st.Pause.IsZero() || b.st.DownSince.IsZero() || !strings.Contains(b.logs.String(), "нет учётки с лимитом") {
-		t.Fatalf("пауза %v, простой %v, журнал:\n%s", b.st.Pause, b.st.DownSince, b.logs.String())
-	}
-	if b.st.DownErr != "" || !strings.Contains(b.st.Skip, "used 100") {
-		t.Fatalf("модель не звали, а ошибка %q; причина %q", b.st.DownErr, b.st.Skip)
-	}
-}
-
-// Отказали все: пауза, попытки целы, очередь цела, два вызова — две записи.
-func TestSaidAllRefuse(t *testing.T) {
-	b := newSaidBench(t)
-	b.refuse(t, "work", "out of credits")
-	b.refuse(t, "personal", "out of credits")
+	b.c.Said.Model = "opus"
+	b.a.saidWorker = filepath.Join(b.dir, "missing-worker")
+	b.st.Pending = b.st.Pending[:1]
 	recs := b.classify(t)
-	wantCalls(t, b.calls(t), "work", "personal")
-	if len(b.st.Pending) != 2 || b.st.Pending[0].Attempts != 0 || b.st.Pause.IsZero() {
-		t.Fatalf("очередь %+v, пауза %v", b.st.Pending, b.st.Pause)
-	}
-	if len(recs) != 2 || recs[0].Account != "work" || recs[1].Account != "personal" {
-		t.Fatalf("записи %+v", recs)
+	if len(recs) != 1 || recs[0].Account != "" {
+		t.Fatalf("запись %+v", recs)
 	}
 }
 
-// Сбой не по кредитам — как раньше: пауза без метки и без смены учётки.
-func TestSaidOtherFailurePausesWithoutMark(t *testing.T) {
-	b := newSaidBench(t)
-	b.refuse(t, "work", "stream disconnected")
-	b.classify(t)
-	wantCalls(t, b.calls(t), "work")
-	if b.st.Pause.IsZero() || len(b.st.Out) != 0 || b.st.DownErr == "" {
-		t.Fatalf("пауза %v, метки %v, ошибка %q", b.st.Pause, b.st.Out, b.st.DownErr)
-	}
-}
-
-// Подряд два замера: решает последний, а не первый из истории окна.
-func TestSaidUsesLastSample(t *testing.T) {
-	b := newSaidBench(t)
-	st := codexwatch.State{ResetsAt: time.Now().Add(72 * time.Hour), Samples: []codexwatch.Sample{
-		{At: time.Now().Add(-time.Hour), Used: 20}, {At: time.Now(), Used: 100}}}
-	data, err := json.Marshal(st)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(b.a.dir("codex"), "work.json"), data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	b.classify(t)
-	wantCalls(t, b.calls(t), "personal", "personal")
-}
-
-// Каждый вызов в журнале: отказ перед сменой учётки — тоже, с её именем.
-func TestSaidRefusedCallIsJournaled(t *testing.T) {
-	b := newSaidBench(t)
-	b.refuse(t, "work", "out of credits")
-	recs := b.classify(t)
-	wantCalls(t, b.calls(t), "work", "personal", "personal")
-	if len(recs) != 3 || recs[0].Account != "work" || !recs[0].Down || recs[1].Account != "personal" {
-		t.Fatalf("записи %+v", recs)
+func wantCalls(t *testing.T, got []string, want ...string) {
+	t.Helper()
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("вызовы %v, надо %v", got, want)
 	}
 }
 
 // Остановка демона посреди вызова: без паузы, метки и простоя, попытка цела.
 func TestSaidStopMidCall(t *testing.T) {
 	b := newSaidBench(t)
+	b.worker(t, struct {
+		json string
+		code int
+	}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, b.home("work")), 0})
 	slow := "#!/bin/sh\ncat >/dev/null\necho \"$CODEX_HOME\" >>\"$FAKE_SEEN\"\nexec sleep 5\n"
 	if err := os.WriteFile(filepath.Join(b.dir, "bin", "codex"), []byte(slow), 0o700); err != nil {
 		t.Fatal(err)
@@ -350,7 +565,7 @@ func TestSaidStopMidCall(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(recs) != 0 || len(b.st.Pending) != 2 || b.st.Pending[0].Attempts != 0 || !b.st.Pause.IsZero() ||
-		!b.st.DownSince.IsZero() || len(b.st.Out) != 0 {
+		!b.st.DownSince.IsZero() {
 		t.Fatalf("записи %+v, состояние %+v", recs, b.st)
 	}
 	wantCalls(t, b.calls(t), "work")
@@ -361,6 +576,16 @@ func TestSaidRoundStall(t *testing.T) {
 	b := newSaidBench(t)
 	b.roundDirs(t)
 	path := filepath.Join(b.a.dir("said"), "state.json")
+	b.worker(t, struct {
+		json string
+		code int
+	}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, b.home("work")), 0}, struct {
+		json string
+		code int
+	}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, b.home("work")), 0}, struct {
+		json string
+		code int
+	}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, b.home("work")), 0})
 	b.refuse(t, "work", "stream disconnected")
 	b.st.DownSince, b.st.DownErr = time.Now().Add(-7*time.Hour), "старое"
 	if err := b.st.Save(path); err != nil {
@@ -406,6 +631,10 @@ func TestSaidRoundStall(t *testing.T) {
 func TestSaidRoundFreshDownNoLetter(t *testing.T) {
 	b := newSaidBench(t)
 	b.roundDirs(t)
+	b.worker(t, struct {
+		json string
+		code int
+	}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, b.home("work")), 0})
 	b.refuse(t, "work", "stream disconnected")
 	path := filepath.Join(b.a.dir("said"), "state.json")
 	if err := b.st.Save(path); err != nil {
@@ -434,69 +663,6 @@ func letterLine(logs string) string {
 	return ""
 }
 
-// Отказ всех учёток: на следующем проходе ошибка модели цела, а причина пропуска — метки.
-func TestSaidDownReason(t *testing.T) {
-	b := newSaidBench(t)
-	b.refuse(t, "work", "out of credits")
-	b.refuse(t, "personal", "out of credits")
-	b.classify(t)
-	if !strings.Contains(b.st.DownErr, "out of credits") || b.st.Skip != "" {
-		t.Fatalf("ошибка %q, пропуск %q", b.st.DownErr, b.st.Skip)
-	}
-	b.st.Pause = time.Time{}
-	b.classify(t)
-	if !strings.Contains(b.st.DownErr, "out of credits") || !strings.Contains(b.st.Skip, "отказ, метка") {
-		t.Fatalf("ошибка %q, пропуск %q", b.st.DownErr, b.st.Skip)
-	}
-}
-
-// Сеть, потом замер: причина пропуска идёт за замером, ошибка сети остаётся, в письме обе. Вызов модели чистит пропуск.
-func TestSaidDownReasonFollowsMeasure(t *testing.T) {
-	b := newSaidBench(t)
-	b.refuse(t, "work", "stream disconnected")
-	b.classify(t)
-	again := func(used float64) {
-		t.Helper()
-		for _, acc := range b.c.Codex.Accounts {
-			b.measure(t, acc.Name, time.Now(), used, false)
-		}
-		b.st.Pause = time.Time{}
-		b.classify(t)
-	}
-	again(100)
-	if !strings.Contains(b.st.Skip, "used 100") || !strings.Contains(b.st.DownErr, "stream disconnected") {
-		t.Fatalf("пропуск %q, ошибка %q", b.st.Skip, b.st.DownErr)
-	}
-	again(95)
-	if !strings.Contains(b.st.Skip, "used 95") || strings.Contains(b.st.Skip, "used 100") {
-		t.Fatalf("причина застыла: %q", b.st.Skip)
-	}
-	b.st.DownSince = time.Now().Add(-7 * time.Hour)
-	b.a.saidStall(b.c, b.st, time.Now())
-	line := letterLine(b.logs.String())
-	if !strings.Contains(line, "used 95") || !strings.Contains(line, "stream disconnected") {
-		t.Fatalf("в письме не обе причины: %s", line)
-	}
-	again(10) // замер снят, work снова молчит: зовём модель, пропуска больше нет
-	if b.st.Skip != "" || !strings.Contains(b.st.DownErr, "stream disconnected") {
-		t.Fatalf("пропуск %q, ошибка %q", b.st.Skip, b.st.DownErr)
-	}
-}
-
-// Битые замеры всех учёток названы, ошибки модели нет: её не звали.
-func TestSaidDownReasonBrokenMeasures(t *testing.T) {
-	b := newSaidBench(t)
-	for _, acc := range b.c.Codex.Accounts {
-		if err := os.WriteFile(filepath.Join(b.a.dir("codex"), acc.Name+".json"), []byte("{битый"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	b.classify(t)
-	if !strings.Contains(b.st.Skip, "work: замер не прочитан") || !strings.Contains(b.st.Skip, "personal: замер не прочитан") || b.st.DownErr != "" {
-		t.Fatalf("пропуск %q, ошибка %q", b.st.Skip, b.st.DownErr)
-	}
-}
-
 // Настоящая отправка через сокет живой сессии лида: письмо дошло с причиной, Signal сохранён, второго письма нет.
 func TestSaidRoundLetterDelivered(t *testing.T) {
 	b := newSaidBench(t)
@@ -504,6 +670,13 @@ func TestSaidRoundLetterDelivered(t *testing.T) {
 	got := liveLead(t, b.a)
 	b.c.Lead = "lead"
 	b.c.Said.Mode = said.ModeWrite
+	b.worker(t, struct {
+		json string
+		code int
+	}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, b.home("work")), 0}, struct {
+		json string
+		code int
+	}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, b.home("work")), 0})
 	b.refuse(t, "work", "stream disconnected")
 	path := filepath.Join(b.a.dir("said"), "state.json")
 	b.st.DownSince = time.Now().Add(-7 * time.Hour)
@@ -545,6 +718,10 @@ func TestSaidRoundLetterDelivered(t *testing.T) {
 func TestSaidRoundStopNoLetter(t *testing.T) {
 	b := newSaidBench(t)
 	b.roundDirs(t)
+	b.worker(t, struct {
+		json string
+		code int
+	}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, b.home("work")), 0})
 	slow := "#!/bin/sh\ncat >/dev/null\nexec sleep 5\n"
 	if err := os.WriteFile(filepath.Join(b.dir, "bin", "codex"), []byte(slow), 0o700); err != nil {
 		t.Fatal(err)
@@ -583,6 +760,14 @@ func TestSaidRoundStopKeepsAnswered(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(b.dir, "bin", "codex"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	b.worker(t, struct {
+		json string
+		code int
+	}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, b.home("work")), 0},
+		struct {
+			json string
+			code int
+		}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, b.home("work")), 0})
 	path := filepath.Join(b.a.dir("said"), "state.json")
 	if err := b.st.Save(path); err != nil {
 		t.Fatal(err)
@@ -614,6 +799,10 @@ func TestSaidRoundStopKeepsAnswered(t *testing.T) {
 func TestSaidRoundJournalFailNoLetter(t *testing.T) {
 	b := newSaidBench(t)
 	b.roundDirs(t)
+	b.worker(t, struct {
+		json string
+		code int
+	}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, b.home("work")), 0})
 	b.refuse(t, "work", "stream disconnected")
 	b.st.DownSince = time.Now().Add(-7 * time.Hour)
 	path := filepath.Join(b.a.dir("said"), "state.json")
@@ -638,9 +827,11 @@ func TestSaidRoundJournalFailNoLetter(t *testing.T) {
 func TestSaidRoundStateFailNoLetter(t *testing.T) {
 	b := newSaidBench(t)
 	b.roundDirs(t)
-	for _, acc := range b.c.Codex.Accounts { // замер: модель не зовём, журнала нет, падает только сохранение
-		b.measure(t, acc.Name, time.Now(), 100, false)
-	}
+	b.measure(t, "work", time.Now(), b.c.Said.Ceiling, false) // выбранная учётка не вызывается, падает только сохранение
+	b.worker(t, struct {
+		json string
+		code int
+	}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, b.home("work")), 0})
 	b.st.DownSince = time.Now().Add(-7 * time.Hour)
 	path := filepath.Join(b.a.dir("said"), "state.json")
 	if err := b.st.Save(path); err != nil {
@@ -708,13 +899,22 @@ func TestSaidStallSignal(t *testing.T) {
 	}
 }
 
-// Модель не на codex: вызов без учётки, замеры OpenAI ни при чём.
+// Модель не на codex: вызов без учётки, worker не вызывается.
 func TestSaidNonCodexModelHasNoAccount(t *testing.T) {
 	b := newSaidBench(t)
 	b.c.Said.Model = "opus"
-	b.measure(t, "work", time.Now(), 100, false)
-	got, _ := b.a.saidAccounts(b.c, b.st, time.Now())
-	if len(got) != 1 || got[0].Name != "" || got[0].Home != "" {
-		t.Fatalf("учётки %+v", got)
+	b.a.saidModel = func(gotHome, _ string) said.Model {
+		if gotHome != "" {
+			t.Errorf("CODEX_HOME для non-codex модели %q", gotHome)
+		}
+		return func(context.Context, string) (oneshot.Result, error) {
+			return oneshot.Result{Text: `{"items":[]}`, ID: "claude-opus-5-5"}, nil
+		}
+	}
+	b.a.saidWorker = filepath.Join(b.dir, "missing-worker")
+	b.st.Pending = b.st.Pending[:1]
+	recs := b.classify(t)
+	if len(recs) != 1 || recs[0].Account != "" || recs[0].Down {
+		t.Fatalf("запись %+v", recs)
 	}
 }

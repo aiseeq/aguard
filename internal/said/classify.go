@@ -23,11 +23,6 @@ import (
 // Model — разовый вызов модели: инструкция Prompt, ответ по Schema; в ответе id модели и токены вызова.
 type Model func(ctx context.Context, input string) (oneshot.Result, error)
 
-// OneShot — Model через akit/oneshot: модель из списка одобренных, без инструментов; codexHome — учётка OpenAI вызова.
-func (c *Config) OneShot(codexHome string) Model {
-	return c.OneShotPrompt(codexHome, Prompt)
-}
-
 // OneShotPrompt — OneShot с prompt, переданным вызывающим кодом (например, для eval-сравнения).
 func (c *Config) OneShotPrompt(codexHome, prompt string) Model {
 	return func(ctx context.Context, input string) (oneshot.Result, error) {
