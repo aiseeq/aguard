@@ -53,13 +53,57 @@ func TestWakeFreeMasterWithWork(t *testing.T) {
 	if !has(ns, KindWake, "master") || len(w.state.Wakes) != 0 {
 		t.Fatalf("письмо и состояние: %+v %+v", ns, w.state.Wakes)
 	}
-	wantLine := "есть работа: tk next. Первый тикет не взять: ждёт внешнего (срок, человек, чужой тикет) — tk wait <X> --until <когда и чего>; ждёт своего тикета ID — tk set <ID> --blocks <X>, X — первый; просто не сейчас — оставь открытым, но админу уйдёт «встал»"
+	wantLine := "есть работа: tk next. Первый тикет не взять: ждёт внешнего (срок, человек, чужой тикет) — tk wait <X> --until <когда и чего>; ждёт своего тикета ID — tk set <ID> --blocks <X>, X — первый; просто не сейчас — оставь открытым, но админу уйдёт «встал». Пауза по словам пользователя: aguard queue pause --by <имя> --reason '<его слова>'; снять: aguard queue resume --by <имя>"
 	if ns[0].Line != wantLine {
 		t.Fatalf("строка письма: %q, ожидалось %q", ns[0].Line, wantLine)
 	}
 	w.confirm(ns)
 	if w.state.Wakes["master"].Ticket != "p/first" {
 		t.Fatal(w.state.Wakes)
+	}
+}
+
+func TestWakePauseSuppressesAllSignalsAndClearsMark(t *testing.T) {
+	w := newWakeWorld()
+	w.view.Paused = func(master string) bool { return master == "master" }
+	w.state.init()
+	w.state.Wakes["master"] = Wake{Ticket: "p/first", Session: "session-1", MasterDelivered: true, Stuck: true, StuckDelivered: true}
+	crit := w.ts[0]
+	crit.Prio, crit.Key = "CRIT", "p/critical"
+	w.ts = append(w.ts, crit)
+	ns := w.step()
+	for _, n := range ns {
+		if n.Kind == KindWake || n.Kind == KindWakeRearm || n.Kind == KindWakeStuck {
+			t.Fatalf("сигнал будильника на паузе: %+v", ns)
+		}
+	}
+	if len(w.state.Wakes) != 0 || !has(ns, KindCrit, "master") {
+		t.Fatalf("пауза должна снять будильник, сохранив CRIT: notices=%+v wakes=%+v", ns, w.state.Wakes)
+	}
+}
+
+func TestWakeResumeSendsWakeOnFirstPass(t *testing.T) {
+	w := newWakeWorld()
+	paused := true
+	w.view.Paused = func(master string) bool { return paused }
+	w.state.init()
+	w.state.Wakes["master"] = Wake{Ticket: "p/first", Session: "session-1", MasterDelivered: true, Stuck: true, StuckDelivered: true}
+	if ns := w.step(); len(ns) != 0 || len(w.state.Wakes) != 0 {
+		t.Fatalf("на паузе отметка должна быть снята: notices=%+v wakes=%+v", ns, w.state.Wakes)
+	}
+	paused = false
+	ns := w.step()
+	if !has(ns, KindWake, "master") {
+		t.Fatal("после снятия паузы нужен новый будильник сразу", ns)
+	}
+}
+
+func TestPausedAdminGetsNoOffers(t *testing.T) {
+	w := freezeWorld()
+	w.view.Paused = func(master string) bool { return master == "admin" }
+	w.view.Alive = func(name string) bool { return name == "admin" }
+	if ns := w.step(); has(ns, KindWakeAdmin, "admin") {
+		t.Fatal("админу на паузе предложили проект", ns)
 	}
 }
 func TestWakeBusyMasterSkipped(t *testing.T) {

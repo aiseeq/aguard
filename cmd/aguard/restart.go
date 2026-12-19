@@ -10,12 +10,16 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/activity"
+	"github.com/aiseeq/aguard/internal/cllog"
 	"github.com/aiseeq/aguard/internal/linesock"
 	"github.com/aiseeq/aguard/internal/restart"
 )
 
 func (a *app) restartCmd(args []string) error {
 	cmd, rest := sub(args)
+	if cmd == "wave" {
+		return a.waveCmd(rest, time.Now())
+	}
 	if cmd != "ask" {
 		usage()
 	}
@@ -24,7 +28,9 @@ func (a *app) restartCmd(args []string) error {
 	name := fl.String("name", "", "имя сессии, если реестр его не знает")
 	claude := fl.String("claude", "", "другая ссылка на установленный claude: проверить решение, как при выходе новой версии")
 	parse(fl, rest)
-	ans := a.restartAnswer(restart.NewJudge(a.home), restart.NewRequest(*pid, *name, ""), *claude)
+	j := restart.NewJudge(a.home)
+	j.Wave = a.newWave(true)
+	ans := a.restartAnswer(j, restart.NewRequest(*pid, *name, ""), *claude)
 	enc := json.NewEncoder(a.out)
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(&ans); err != nil {
@@ -75,6 +81,10 @@ func (a *app) restartServe(ctx context.Context, j *restart.Judge) {
 		a.note("restart", activity.KindConfigSkipped, "сокет не открыт", "", 0, "")
 		return
 	}
+	// Журнал cl целиком — до открытия сокета: на первом вопросе он не уложился бы в срок ответа cl (2 с).
+	if _, err := a.clJournal().Lifts(cllog.Path(a.home), time.Now()); err != nil {
+		a.log.Warn("aguard restart: волна: журнал cl", "err", err)
+	}
 	ln, err := linesock.Listen(cfg.Restart.Socket)
 	if err != nil {
 		a.log.Error("aguard restart: сокет не открыт", "err", err)
@@ -84,6 +94,13 @@ func (a *app) restartServe(ctx context.Context, j *restart.Judge) {
 	answer := func(req restart.Request) restart.Answer {
 		if req.Letter != "" {
 			return a.restartLetter(req)
+		}
+		if req.WaveClear != "" {
+			ans := restart.Answer{V: restart.Version}
+			if err := j.ClearWave(req.WaveClear, time.Now()); err != nil {
+				ans.Error = err.Error()
+			}
+			return ans
 		}
 		ans := a.restartAnswer(j, req, "")
 		a.note("restart", activity.KindPass, "", "", 0, "")

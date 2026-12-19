@@ -1,6 +1,7 @@
 package main
 
 import (
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -8,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/cllog"
 	"github.com/aiseeq/aguard/internal/restart"
 )
 
@@ -137,6 +139,88 @@ func TestPauseLetterRefused(t *testing.T) {
 	w.l.pauseTick(w.cfg, now.Add(61*time.Minute), 7, busyAnswer("status"))
 	if len(w.letters) != 1 || !w.l.pause.Waiting {
 		t.Errorf("через час письмо повторить: %q", w.letters)
+	}
+}
+
+func TestPauseWaveStopsAndCanRetryAfterRepair(t *testing.T) {
+	w := newPauseWorld(t, modeAct, 2*time.Hour)
+	now := time.Now()
+	a := busyAnswer("status")
+	a.Wave = "подъём сломан"
+	w.l.pauseTick(w.cfg, now, 7, a)
+	if len(w.letters) != 0 {
+		t.Fatalf("письмо при сломанной волне: %q", w.letters)
+	}
+	a.Wave = ""
+	w.l.pauseTick(w.cfg, now, 7, a)
+	a.Wave = "подъём на 2.1.310 сломан: y, окно"
+	w.refuse = true
+	w.l.pauseTick(w.cfg, now.Add(time.Minute), 7, a)
+	if len(w.letters) != 1 || !w.l.pause.Waiting {
+		t.Fatalf("сбой доставки потерял паузу: %q, %+v", w.letters, w.l.pause)
+	}
+	w.refuse = false
+	w.l.pauseTick(w.cfg, now.Add(2*time.Minute), 7, a)
+	w.l.pauseTick(w.cfg, now.Add(3*time.Minute), 7, a)
+	if len(w.letters) != 2 || !strings.Contains(w.letters[1], "продолжай") || !strings.Contains(w.letters[1], a.Wave) || w.l.pause.Waiting || w.l.pause.Over {
+		t.Fatalf("завершение паузы: %q, %+v", w.letters, w.l.pause)
+	}
+	a.Wave = ""
+	w.l.pauseTick(w.cfg, now.Add(4*time.Minute), 7, a)
+	if len(w.letters) != 3 || !w.l.pause.Waiting {
+		t.Fatalf("пауза после исправления: %q, %+v", w.letters, w.l.pause)
+	}
+}
+
+// 16.12 в 20:44 писем-пауз не было бы ни одного, и новая сборка cl при той же версии их не возвращает: волна aguard по
+// настоящему журналу → ответ → pauseTick.
+func TestPauseIncident1216(t *testing.T) {
+	data, err := os.ReadFile("../../internal/restart/testdata/wave-1216.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, _, ok := strings.Cut(string(data), "project1-master")
+	if !ok || !strings.Contains(head, "work-admin pid=6882: окно доверия") {
+		t.Fatalf("начало аварии: %q", head)
+	}
+	at := func(clock string) time.Time {
+		tm, err := time.Parse(time.RFC3339, "2026-12-16T"+clock+"+01:00")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tm
+	}
+	dir := t.TempDir()
+	journal := filepath.Join(dir, "restart.log")
+	daemon := func() *restart.Wave {
+		return restart.NewWave(filepath.Join(dir, "wave.json"), journal, &cllog.Log{}, slog.New(slog.DiscardHandler), false)
+	}
+	wave := daemon()
+	_, rest, _ := strings.Cut(head, "--resume ")
+	id, _, _ := strings.Cut(rest, " ")
+	probe := restart.Answer{Verdict: restart.Verdict{Restart: true}, Name: "work-admin", SessionID: id, Installed: "2.1.349"}
+	if wave.Apply(&probe, at("19:23:06"), false); !probe.Restart {
+		t.Fatalf("проба: %+v", probe.Against)
+	}
+	write(t, journal, head)
+	w := newPauseWorld(t, modeAct, 0)
+	if err := os.Chtimes(w.l.claude, at("19:17:00"), at("19:17:00")); err != nil {
+		t.Fatal(err)
+	}
+	tick := func(clock string) string {
+		a := busyAnswer("status")
+		a.Name, a.Running, a.Installed = "x-master", "2.1.348", "2.1.349"
+		wave.Apply(&a, at(clock), false)
+		w.l.pauseTick(w.cfg, at(clock), 7, a)
+		return a.Wave
+	}
+	if why := tick("20:44:09"); why == "" || len(w.letters) != 0 {
+		t.Errorf("20:44: wave=%q, письма %q", why, w.letters)
+	}
+	wave = daemon() // graft install: новый cl и новый демон, версия Claude Code та же
+	w.l.pause = &pauseNote{}
+	if why := tick("20:50:00"); why == "" || len(w.letters) != 0 {
+		t.Errorf("новая сборка cl: wave=%q, письма %q", why, w.letters)
 	}
 }
 
