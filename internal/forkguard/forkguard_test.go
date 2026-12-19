@@ -164,6 +164,7 @@ func TestWouldOnlyNamesSafeActions(t *testing.T) {
 	for name, want := range map[string]string{
 		"worker-round-123-2.service": "worker stop 123 --other-master",
 		"worker-settle.service":      "",
+		"worker-prune.service":       "",
 		"worker-random.service":      "",
 		"worker-abc-command.scope":   "",
 		"graft-heavy-x.scope":        "systemctl --user stop graft-heavy-x.scope",

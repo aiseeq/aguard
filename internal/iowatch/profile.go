@@ -229,7 +229,7 @@ func (e *KindUnknownError) Unwrap() error { return e.Err }
 // <WorkerState>/<job>/job.json (id задания — cpuwatch.JobIDs; нет файла или поля — `worker:?`, причина — в unknown:
 // вид известен, класс нет, проход не ошибка); scope сессии агента — agent; scope graft-heavy-<pid>.scope — вид задачи
 // graft из <GraftHeavy>/<scope> (нет файла — `service:<unit>`, причина — в unknown); иначе `service:<unit>` (unit —
-// systemd-сервис пути или последний компонент; служба worker-settle — тоже).
+// systemd-сервис пути или последний компонент; службы worker-settle и worker-prune — тоже).
 func ProfileKind(path string, src KindSources, unknown func(*KindUnknownError)) string {
 	if _, _, ok := proc.SessionScope(path); ok {
 		return KindAgent

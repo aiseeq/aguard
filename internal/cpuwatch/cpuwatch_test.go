@@ -589,7 +589,7 @@ func TestLeadMessageSortsMasterAndUnownedCPUTogether(t *testing.T) {
 }
 
 // id задания по unit бойца: повтор — сначала имя целиком, потом без хвоста -<n>; хвост не число или с нуля — не
-// повтор; служба worker-settle и не worker-* — не боец.
+// повтор; службы worker-settle и worker-prune и не worker-* — не боец.
 func TestJobIDs(t *testing.T) {
 	for unit, want := range map[string][]string{
 		"worker-1107-1220-dream-page-dups.service":   {"1107-1220-dream-page-dups"},
@@ -598,6 +598,7 @@ func TestJobIDs(t *testing.T) {
 		"worker-1107-1220-dups-0.service":            {"1107-1220-dups-0"},
 		"worker-12":                                  {"12"},
 		"worker-settle.service":                      nil,
+		"worker-prune.service":                       nil,
 		// имена llmark worker с 12.11 (3ab3552): jobUnit и roundUnit
 		"worker-job-1113-0946-confirm-sudo-cached.service": {"1113-0946-confirm-sudo-cached"},
 		"worker-round-1111-2150-runsh-g4-7.service":        {"1111-2150-runsh-g4"},
