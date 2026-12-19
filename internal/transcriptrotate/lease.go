@@ -1,0 +1,91 @@
+package transcriptrotate
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+)
+
+// errHeld: the file is open in some process, or the kernel cannot tell.
+var errHeld = errors.New("open in another process")
+
+// lease holds a file that nobody else has open. The kernel grants a write lease only while no other descriptor of the
+// inode exists in any process, so it also answers for the processes whose /proc/<pid>/fd is not readable. An opener
+// that comes later waits until the lease is let go (at most /proc/sys/fs/lease-break-time).
+type lease struct {
+	file *os.File
+	path string
+	id   identity
+	key  string
+}
+
+func takeLease(path string) (*lease, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open: %w", err)
+	}
+	st, err := f.Stat()
+	if err == nil && !st.Mode().IsRegular() {
+		err = errors.New("not a regular file")
+	}
+	if err == nil {
+		if _, lerr := unix.FcntlInt(f.Fd(), unix.F_SETLEASE, unix.F_WRLCK); lerr != nil {
+			err = fmt.Errorf("%w: %w", errHeld, lerr)
+		}
+	}
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	return &lease{file: f, path: path, id: fileIdentity(st), key: fileInodeKey(st)}, nil
+}
+
+// whole reports whether nobody has tried to open the file since the lease was taken.
+func (l *lease) whole() bool {
+	kind, err := unix.FcntlInt(l.file.Fd(), unix.F_GETLEASE, 0)
+	return err == nil && kind == unix.F_WRLCK
+}
+
+// at reports whether path is the very file of the lease, unchanged.
+func (l *lease) at(path string) bool {
+	st, err := os.Lstat(path)
+	return err == nil && fileInodeKey(st) == l.key && fileIdentity(st) == l.id
+}
+
+// held reports whether the file may be renamed or deleted: nobody waits for it and the path still names it.
+func (l *lease) held() bool { return l.whole() && l.at(l.path) }
+
+// sumPart — read between two looks at the leases: an opener waits no longer than this takes.
+const sumPart = 1 << 20
+
+// sum reads the file. ready is asked after each part; its error ends the reading.
+func (l *lease) sum(ready func() error) (string, error) {
+	h := sha256.New()
+	var n int64
+	for end := false; !end; {
+		part, err := io.CopyN(h, l.file, sumPart)
+		n += part
+		if end = errors.Is(err, io.EOF); err != nil && !end {
+			return "", fmt.Errorf("read: %w", err)
+		}
+		if err := ready(); err != nil {
+			return "", err
+		}
+	}
+	if n != l.id.Size {
+		return "", fmt.Errorf("read %d bytes of %d", n, l.id.Size)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func (l *lease) release() error {
+	if err := l.file.Close(); err != nil { // closing the descriptor drops the lease
+		return fmt.Errorf("release %s: %w", l.path, err)
+	}
+	return nil
+}

@@ -21,6 +21,10 @@ func TestSweepStateTemps(t *testing.T) {
 		"forkguard/.decisions.lock": true, "ceiling/.ceiling.lock": true, "io/cases.jsonl": true, "memory/2026-12-01.jsonl.gz": true,
 		"agent-data/2026-12-01.txt": true, "debug/hwm-20261211-12": true, "orphans/journal.log.1": true, "io/series.jsonl.tmp": true,
 		"io/fresh/.state.json.4": true,
+		// Корзина транскриптов — чужие имена: уходят только сверенные с базой файлы и только целой сессией.
+		"transcript-rotate/trash/20261201T120000.000000000Z/.claude/projects/-p/s/tool-results/out-tmp.json": true,
+		"transcript-rotate/trash/20261201T120000.000000000Z/.claude/projects/-p/s/tool-results/.out-12":      true,
+		"transcript-rotate/.state.json.7": false,
 	} {
 		path := filepath.Join(root, name)
 		writeIOFile(t, path, "x")

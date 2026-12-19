@@ -72,12 +72,19 @@ func TestClaudeTmpDefaults(t *testing.T) {
 
 func TestTranscriptRotateDefaultsAndValidation(t *testing.T) {
 	c := Default(home).TranscriptRotate
-	if c.Mode != "log" || c.Age.D() != 168*time.Hour || c.Every.D() != time.Hour {
+	if c.Mode != "log" || c.Age.D() != 168*time.Hour || c.Every.D() != time.Hour || c.TrashAge.D() != 7*time.Hour {
 		t.Fatalf("transcript_rotate defaults: %+v", c)
 	}
 	loaded, err := Load(write(t, "[transcript_rotate]\nmode = \"off\"\nage = \"168h\"\nevery = \"1h\"\n"), home, 1000)
 	if err != nil || loaded.TranscriptRotate.Mode != "off" {
 		t.Fatalf("loaded=%+v err=%v", loaded.TranscriptRotate, err)
+	}
+	acting, err := Load(write(t, "[transcript_rotate]\nmode = \"act\"\ntrash_age = \"2h\"\n"), home, 1000)
+	if err != nil || acting.TranscriptRotate.Mode != "act" || acting.TranscriptRotate.TrashAge.D() != 2*time.Hour {
+		t.Fatalf("act: %+v err=%v", acting.TranscriptRotate, err)
+	}
+	if _, err := Load(write(t, "[transcript_rotate]\ntrash_age = \"0s\"\n"), home, 1000); err == nil {
+		t.Fatal("zero transcript_rotate trash_age accepted")
 	}
 	if _, err := Load(write(t, "[transcript_rotate]\nmode = \"delete\"\n"), home, 1000); err == nil {
 		t.Fatal("invalid transcript_rotate mode accepted")

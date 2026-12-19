@@ -1,5 +1,6 @@
-// Package transcriptrotate reports whether closed transcript files match the bytes
-// stored by tlfeed. It never changes transcript files.
+// Package transcriptrotate checks closed transcript files against the bytes stored by tlfeed. In the mode log it
+// never changes them. In the mode act it moves the sessions whose files all match into a trash folder and deletes them
+// from there later (act.go, trash.go); at any doubt a file stays where it is.
 package transcriptrotate
 
 import (
@@ -29,23 +30,26 @@ import (
 
 const ReadBudget int64 = 1 << 30
 const StateSaveInterval = 30 * time.Second
+const modeAct = "act"
 
 type Config struct {
-	Mode  string          `toml:"mode"`
-	Age   policy.Duration `toml:"age"`
-	Every policy.Duration `toml:"every"`
+	Mode     string          `toml:"mode"`
+	Age      policy.Duration `toml:"age"`
+	Every    policy.Duration `toml:"every"`
+	TrashAge policy.Duration `toml:"trash_age"`
 }
 
 func Default() Config {
-	return Config{Mode: "log", Age: policy.Duration(168 * time.Hour), Every: policy.Duration(time.Hour)}
+	return Config{Mode: "log", Age: policy.Duration(168 * time.Hour), Every: policy.Duration(time.Hour),
+		TrashAge: policy.Duration(7 * time.Hour)}
 }
 
 func (c Config) Validate() error {
-	if c.Mode != "off" && c.Mode != "log" {
-		return fmt.Errorf("transcript_rotate.mode = %q: ожидается off или log", c.Mode)
+	if c.Mode != "off" && c.Mode != "log" && c.Mode != modeAct {
+		return fmt.Errorf("transcript_rotate.mode = %q: ожидается off, log или act", c.Mode)
 	}
-	if c.Age.D() <= 0 || c.Every.D() <= 0 {
-		return errors.New("transcript_rotate.age и every должны быть > 0")
+	if c.Age.D() <= 0 || c.Every.D() <= 0 || c.TrashAge.D() <= 0 {
+		return errors.New("transcript_rotate.age, every и trash_age должны быть > 0")
 	}
 	return nil
 }
@@ -69,6 +73,7 @@ type Hooks struct {
 	StatePath   string // empty disables state reads and writes (used by -dry-run)
 	Limit       int    // maximum number of files newly checked
 	Budget      int64  // zero uses ReadBudget; injectable for tests
+	Act         Act    // what the mode act needs; log takes the trash from it, to finish what was cut
 }
 
 type Summary struct {
@@ -99,6 +104,9 @@ type Result struct {
 	Total   Summary
 	Diffs   []string
 	Errors  []string
+	Act     ActSummary // of the mode act; log fills Trash, TrashBytes and Damaged
+	Moves   []string   // what was done to each file or session; of -dry-run — what would be
+	Stays   []string   // act: the sessions left in place, with the reason
 }
 
 type identity struct {
@@ -118,10 +126,10 @@ type checkedFile struct {
 type savedState struct {
 	Files map[string]checkedFile `json:"files"`
 	Past  Summary                `json:"past"`
+	Units map[string]unitRecord  `json:"units,omitempty"` // of the mode act, by the path of the transcript
 }
 
-func Run(ctx context.Context, c Config, h Hooks) (Result, error) {
-	var out Result
+func Run(ctx context.Context, c Config, h Hooks) (out Result, err error) {
 	if err := c.Validate(); err != nil {
 		return out, err
 	}
@@ -135,6 +143,10 @@ func Run(ctx context.Context, c Config, h Hooks) (Result, error) {
 		h.Now = time.Now
 	}
 	now := h.Now()
+	if err := h.settleTrash(ctx, c.Mode, &out); err != nil {
+		return out, err
+	}
+	defer func() { h.Act.count(&out) }() // also when the database is down
 	state, err := loadState(h.StatePath)
 	if err != nil {
 		return out, fmt.Errorf("transcript_rotate: state: %w", err)
@@ -153,12 +165,7 @@ func Run(ctx context.Context, c Config, h Hooks) (Result, error) {
 	if err != nil {
 		return out, fmt.Errorf("transcript_rotate: session registry: %w", err)
 	}
-	live := make(map[string]bool, len(infos))
-	for i := range infos {
-		if h.Registry.IsAlive(infos[i].Pid, infos[i].ProcStart) {
-			live[infos[i].SessionID] = true
-		}
-	}
+	live := liveSessions(h.Registry, infos)
 	opened, hidden, err := openedFiles(ctx, h.ProcRoot)
 	if err != nil {
 		return out, fmt.Errorf("transcript_rotate: open descriptors: %w", err)
@@ -168,7 +175,12 @@ func Run(ctx context.Context, c Config, h Hooks) (Result, error) {
 	}
 	out.Summary.Hidden = hidden
 	p := &pass{h: h, age: c.Age.D(), now: now, live: live, opened: opened, state: state, dirty: dirty, lastSave: time.Now(), out: out}
-	err = errors.Join(p.walk(ctx, files), p.flush(true))
+	err = p.walk(ctx, files)
+	if err == nil && c.Mode == modeAct {
+		err = p.rotate(ctx, files, c.TrashAge.D())
+	}
+	h.Act.at("state")
+	err = errors.Join(err, p.flush(true))
 	p.out.Total = totals(p.state)
 	if h.StatePath == "" {
 		p.out.Total = p.out.Summary
@@ -177,6 +189,33 @@ func Run(ctx context.Context, c Config, h Hooks) (Result, error) {
 		return p.out, fmt.Errorf("transcript_rotate: %w", err)
 	}
 	return p.out, nil
+}
+
+// settleTrash goes before anything that may fail: what was cut is finished also while the database is down, and in the
+// mode log too.
+func (h *Hooks) settleTrash(ctx context.Context, mode string, out *Result) error {
+	if mode == modeAct {
+		if err := h.Act.validate(); err != nil {
+			return err
+		}
+	}
+	if h.Act.Dir == "" {
+		return nil
+	}
+	if err := h.Act.recover(ctx, out); err != nil {
+		return fmt.Errorf("transcript_rotate: trash: %w", err)
+	}
+	return nil
+}
+
+func liveSessions(reg Registry, infos []session.Info) map[string]bool {
+	live := make(map[string]bool, len(infos))
+	for i := range infos {
+		if reg.IsAlive(infos[i].Pid, infos[i].ProcStart) {
+			live[infos[i].SessionID] = true
+		}
+	}
+	return live
 }
 
 // pass is one walk over the files of the database list.
@@ -189,6 +228,7 @@ type pass struct {
 	dirty        bool
 	lastSave     time.Time
 	bytesRead    int64
+	unitsRead    int
 	out          Result
 }
 
@@ -275,7 +315,7 @@ func (p *pass) record(f *transcriptdb.File, result checkedFile) {
 }
 
 func (p *pass) flush(force bool) error {
-	if p.h.StatePath == "" || !p.dirty || (!force && time.Since(p.lastSave) < StateSaveInterval) {
+	if p.h.StatePath == "" || p.h.Act.DryRun || !p.dirty || (!force && time.Since(p.lastSave) < StateSaveInterval) {
 		return nil
 	}
 	if err := saveState(p.h.StatePath, p.state); err != nil {
