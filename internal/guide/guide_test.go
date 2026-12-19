@@ -491,6 +491,7 @@ func TestOnlyApprovedDeliveryChannelsAndCommands(t *testing.T) {
 		"cmd/aguard/queue_external.go:readQueueExternal": "configured tk executable",
 		"cmd/aguard/codex.go:appServer":                  "configured codex executable",
 		"cmd/aguard/codex.go:noteTicket":                 "configured tk executable",
+		"cmd/aguard/said.go:saidWorkerPick":              "configured worker executable: worker account pick",
 		"cmd/aguard/night.go:nightPauseHolds":            "configured night command",
 		"cmd/aguard/io_bench.go:startBenchChild":         "fixed sh -c command from io bench variant",
 		"cmd/aguard/forkguard.go:forkguardExecCommand":   "fixed worker stop or systemctl stop action selected from a cgroup unit name",
@@ -611,7 +612,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		"child.timeout": {
 			"internal/guiwatch/watch.go:journalWindow", "internal/guiwatch/watch.go:kernelJournalWindow", "cmd/aguard/disk.go:diskFacts",
 			"cmd/aguard/ticket.go:findClassTicket", "cmd/aguard/ticket.go:tkRun", "cmd/aguard/codex.go:appServer",
-			"cmd/aguard/codex.go:noteTicket", "cmd/aguard/codex_userref.go:tlUserRef", "cmd/aguard/transcript_rotate.go:storedTranscript", "cmd/aguard/sigguard.go:startJournal", "cmd/aguard/ceiling.go:ceilingJournalCursor",
+			"cmd/aguard/codex.go:noteTicket", "cmd/aguard/said.go:saidWorkerPick", "cmd/aguard/codex_userref.go:tlUserRef", "cmd/aguard/transcript_rotate.go:storedTranscript", "cmd/aguard/sigguard.go:startJournal", "cmd/aguard/ceiling.go:ceilingJournalCursor",
 			"cmd/aguard/cpu.go:cpuRemote", "cmd/aguard/cpu.go:cpuSSH", "cmd/aguard/queue.go:writeQueueTicketNote", "cmd/aguard/queue.go:ticketFileTracked", "cmd/aguard/queue.go:queueTicketsWithTable", "cmd/aguard/queue.go:queueTicketsProject",
 			"cmd/aguard/queue_wake.go:nextForQueue", "cmd/aguard/queue_wake.go:wakeCandidates", "cmd/aguard/queue_wake.go:workerOwners", "cmd/aguard/queue_external.go:readQueueExternal",
 			"cmd/aguard/cpu_stray.go:readStrays", "internal/orphans/stop.go:podmanStop",
