@@ -449,6 +449,50 @@ func TestMarkLiveCreators(t *testing.T) {
 	}
 }
 
+// mktemp и mkdir создают папку для вызвавшего их скрипта и сразу завершаются: пока скрипт жив, папка занята им,
+// даже если путь лежит только в его переменной (18 папок replay-probe-* 19.12). Остаток умершего go — не занятость.
+func TestMarkLiveCreatorsCountsCallerOfMktemp(t *testing.T) {
+	creator := sess(11, "shop-master", home)
+	const caller = 6000
+	for _, tc := range []struct {
+		name, comm   string
+		parent       record.Link
+		alive        string
+		ignore, busy bool
+	}{
+		{name: "mktemp, скрипт жив", comm: "mktemp", parent: record.Link{Pid: caller, Comm: "bash", Start: "77"}, alive: "77", busy: true},
+		{name: "mkdir, скрипт жив", comm: "mkdir", parent: record.Link{Pid: caller, Comm: "bash", Start: "77"}, alive: "77", busy: true},
+		{name: "скрипт завершился", comm: "mktemp", parent: record.Link{Pid: caller, Comm: "bash", Start: "77"}},
+		{name: "pid скрипта занят другим", comm: "mktemp", parent: record.Link{Pid: caller, Comm: "bash", Start: "77"}, alive: "99"},
+		{name: "прежняя запись без времени старта", comm: "mktemp", parent: record.Link{Pid: caller, Comm: "bash"}, alive: "77"},
+		{name: "вызвал боец", comm: "mktemp", parent: record.Link{Pid: caller, Comm: "codex", Start: "77"}, alive: "77"},
+		{name: "вызвала сама сессия", comm: "mktemp", parent: record.Link{Pid: creator.Pid, Comm: "node", Start: "77"}, alive: "77"},
+		{name: "остаток go под живым скриптом", comm: "go", parent: record.Link{Pid: caller, Comm: "bash", Start: "77"}, alive: "77"},
+		{name: "запись /var/tmp", comm: "mktemp", parent: record.Link{Pid: caller, Comm: "bash", Start: "77"}, alive: "77", ignore: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := cfg()
+			it := c.Items([]record.Entry{entry("/tmp/claude-tmp/replay-probe-1", gib, time.Hour, sessionOwner(creator, tc.comm, tc.parent))}, me)[0]
+			it.Entry.Owner.Proc.Start, it.IgnoreCreatorLive = "55", tc.ignore
+			live := newLive(tLead, tShop)
+			live.proc[tc.parent.Pid] = tc.alive
+			groups := []Group{{Items: []Item{it}}}
+			c.MarkLiveCreators(groups, live)
+			got := groups[0].Items[0]
+			if got.Busy != tc.busy || tc.busy && (got.BusyPid != caller || got.BusyCommand != "bash") {
+				t.Fatalf("занята = %v (%s, pid %d), ждали %v", got.Busy, got.BusyCommand, got.BusyPid, tc.busy)
+			}
+			send, _ := c.Plan(t0, groups, live, &UserState{}, 1)
+			if len(send) != 1 {
+				t.Fatalf("сводок %d, ждали 1", len(send))
+			}
+			if msg := c.Message(&send[0], t0, false); strings.Contains(msg, "rm -rf") == tc.busy {
+				t.Fatalf("совет удалить при занятости %v: %s", tc.busy, msg)
+			}
+		})
+	}
+}
+
 // Держатель, найденный по открытым файлам, точнее создателя: его и называем.
 func TestMarkLiveCreatorsKeepsFoundHolder(t *testing.T) {
 	c := cfg()

@@ -268,6 +268,8 @@ type saidWorkerAccount struct {
 		Name   string `json:"name"`
 		Reason string `json:"reason"`
 	} `json:"accounts"`
+	// Marked — переданный отказ worker признал отказом по кредитам; сам aguard текст отказа не разбирает.
+	Marked bool `json:"marked"`
 }
 
 // saidWorkerPick applies the same bounded timeout as neighboring external calls.
@@ -365,7 +367,9 @@ func (a *app) saidAskPrompt(ctx context.Context, c *config.Config, cfg *said.Con
 			selected, waiting, err = a.saidWorkerPick(ctx, cfg.Timeout.D(), "", "")
 			if err != nil {
 				waiting = err.Error()
-				a.warn("said", "worker не выбрал учётку, очередь ждёт", "err", err)
+				if ctx.Err() == nil { // остановка демона — не сбой worker
+					a.warn("said", "worker не выбрал учётку, очередь ждёт", "err", err)
+				}
 			}
 			if waiting != "" || ctx.Err() != nil {
 				return said.Record{Down: true, Err: waiting}, nil, refused, waiting
@@ -388,17 +392,20 @@ func (a *app) saidAskPrompt(ctx context.Context, c *config.Config, cfg *said.Con
 		}
 		rec, entries = cfg.Classify(ctx, trackedModel, p, a.home, prior, time.Now())
 		rec.Account = selected.Name
-		if !rec.Down || ctx.Err() != nil || !cfg.OnCodex() || modelErr == nil || !said.AccountOut(modelErr.Error()) {
+		if !rec.Down || ctx.Err() != nil || !cfg.OnCodex() || modelErr == nil {
+			return rec, entries, refused, ""
+		}
+		next, waiting, err := a.saidWorkerPick(ctx, cfg.Timeout.D(), selected.Name, modelErr.Error())
+		if err != nil && ctx.Err() == nil {
+			a.warn("said", "worker не разобрал отказ модели, учётка прежняя", "account", selected.Name, "err", err)
+		}
+		if err != nil || !next.Marked {
 			return rec, entries, refused, ""
 		}
 		a.warn("said", "учётка отказала по кредитам", "account", selected.Name, "err", rec.Err)
 		refused = append(refused, rec)
 		refusedAccounts[selected.Name] = true
-		selected, waiting, err = a.saidWorkerPick(ctx, cfg.Timeout.D(), selected.Name, modelErr.Error())
-		if err != nil {
-			waiting = err.Error()
-			a.warn("said", "worker не выбрал замену, очередь ждёт", "err", err)
-		}
+		selected = next
 		if waiting != "" || ctx.Err() != nil {
 			return said.Record{Down: true, Err: waiting}, nil, refused, waiting
 		}

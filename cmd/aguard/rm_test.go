@@ -186,6 +186,95 @@ func TestRMSymlinkOutsideAndLoopRemoveLinkOnly(t *testing.T) {
 	}
 }
 
+// closedTree — дерево, какое оставляют тесты на отказ доступа: каталоги без чтения и обхода на нескольких уровнях.
+func closedTree(t *testing.T, root string, modes ...os.FileMode) {
+	t.Helper()
+	dirs := []string{root}
+	for i := range modes {
+		dirs = append(dirs, filepath.Join(dirs[i], fmt.Sprintf("level-%d", i)))
+	}
+	if err := os.MkdirAll(dirs[len(dirs)-1], 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range dirs {
+		if err := os.WriteFile(filepath.Join(dir, "file"), []byte("payload"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := len(modes) - 1; i >= 0; i-- {
+		if err := os.Chmod(dirs[i+1], modes[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { // что не удалено, должно убираться за тестом
+		for _, dir := range dirs {
+			if err := os.Chmod(dir, 0o700); err != nil && !os.IsNotExist(err) {
+				t.Error(err)
+			}
+		}
+	})
+}
+
+func TestRMCommandRemovesOwnClosedDirs(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		modes []os.FileMode
+	}{
+		{"0000 на двух уровнях", []os.FileMode{0, 0}},
+		{"только чтение, без обхода", []os.FileMode{0o400}},
+		{"только обход, без чтения", []os.FileMode{0o100}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, err := os.MkdirTemp("/tmp", "aguard-rm-test-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			closedTree(t, root, tc.modes...)
+			var output bytes.Buffer
+			a := &app{home: home, uid: os.Getuid(), cfgPath: filepath.Join(t.TempDir(), "missing.toml"), out: &output}
+			if err := a.rmCmd(context.Background(), []string{root}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(root); !os.IsNotExist(err) {
+				t.Fatalf("root remains: %v", err)
+			}
+			if want := fmt.Sprintf("удалено файлов %d,", len(tc.modes)+1); !strings.Contains(output.String(), want) || !strings.Contains(output.String(), "ошибок 0") {
+				t.Fatalf("итог без %q: %s", want, output.String())
+			}
+		})
+	}
+}
+
+// Права меняются только у своего закрытого каталога: чужой uid и запрет одной записи остаются отказом, режим цел.
+func TestRemoveOwnedTreeKeepsModeOnRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+		uid  int
+		want error
+	}{
+		{"чужой uid", 0, os.Getuid() + 1, prune.ErrCandidateProtected},
+		{"закрыт только на запись", 0o500, os.Getuid(), os.ErrPermission},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			closedTree(t, root, tc.mode)
+			dir := filepath.Join(root, "level-0")
+			if err := prune.RemoveOwnedTree(context.Background(), dir, tc.uid, nil); !errors.Is(err, tc.want) {
+				t.Fatalf("ошибка %v, ждали %v", err, tc.want)
+			}
+			info, err := os.Lstat(dir)
+			if err != nil || info.Mode().Perm() != tc.mode {
+				t.Fatalf("каталог изменён: %v, err=%v", info, err)
+			}
+		})
+	}
+}
+
 func TestRemoveOwnedTreeRejectsForeignUID(t *testing.T) {
 	root := t.TempDir()
 	file := filepath.Join(root, "foreign")

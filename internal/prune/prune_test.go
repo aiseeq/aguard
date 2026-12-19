@@ -109,6 +109,59 @@ func TestRemoveOwnedAtRejectsChildSwappedToSymlink(t *testing.T) {
 	}
 }
 
+// Закрытый каталог подменён другим между сверкой и сменой прав: права чужого для прохода каталога не меняются.
+func TestRemoveOwnedAtKeepsModeOfSwappedClosedDir(t *testing.T) {
+	root := t.TempDir()
+	child, moved, other := filepath.Join(root, "child"), filepath.Join(root, "moved"), filepath.Join(root, "other")
+	for _, dir := range []string{child, other} {
+		if err := os.Mkdir(dir, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		for _, dir := range []string{child, moved} {
+			if err := os.Chmod(dir, 0o700); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		t.Fatal(err)
+	}
+	mount, err := mountIDAt(fd, "", unix.AT_EMPTY_PATH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	swapped := false
+	err = removeOwnedAtWithOpen(context.Background(), fd, "child", st.Dev, mount, os.Getuid(), nil,
+		func(dirfd int, name string, flags int, mode uint32) (int, error) {
+			if !swapped {
+				swapped = true
+				if err := os.Rename(child, moved); err != nil {
+					return -1, err
+				}
+				if err := os.Rename(other, child); err != nil {
+					return -1, err
+				}
+			}
+			return unix.Openat(dirfd, name, flags, mode)
+		})
+	if err == nil {
+		t.Fatal("подменённый каталог удалён")
+	}
+	for _, dir := range []string{child, moved} {
+		if info, err := os.Lstat(dir); err != nil || info.Mode().Perm() != 0 {
+			t.Fatalf("права %s изменены: %v, err=%v", dir, info, err)
+		}
+	}
+}
+
 func TestRemoveOwnedTreePacesTopLevelRegularFile(t *testing.T) {
 	root := t.TempDir()
 	file := filepath.Join(root, "one-file")
