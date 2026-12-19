@@ -1814,7 +1814,7 @@ func TestUserFreezeCollectorChromeAndWorker(t *testing.T) {
 	if len(uf.Evictors) != 3 || len(uf.Evictors[0].Victims) != 1 {
 		t.Fatalf("snapshot: %+v", uf)
 	}
-	uf.Evictors[0].Victims[0].Cgroup = "changed"
+	uf.Evictors = nil // готовый список цикл не правит, а заменяет целиком (extendUserFreeze)
 	uf.Evidence.SwapInPaths[chrome] = 0
 	path := filepath.Join(root, "cases.jsonl")
 	if err := iowatch.SaveCases(path, cases); err != nil {
