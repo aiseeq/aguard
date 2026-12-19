@@ -114,6 +114,7 @@ type UserFreezeSource struct {
 }
 
 // CloneCases detaches mutable user-freeze evidence from cases shared with background writers or socket clients.
+// Evictors of a completed snapshot are shared: they are replaced as a whole, never edited in place.
 func CloneCases(cases []Case) []Case {
 	out := slices.Clone(cases)
 	for i := range out {
@@ -146,9 +147,11 @@ func CloneCases(cases []Case) []Case {
 			evidence.ProcessMajflt = slices.Clone(evidence.ProcessMajflt)
 			uf.Evidence = &evidence
 		}
-		uf.Evictors = slices.Clone(uf.Evictors)
-		for j := range uf.Evictors {
-			uf.Evictors[j].Victims = slices.Clone(uf.Evictors[j].Victims)
+		if !uf.SnapshotComplete { // готовый список больше не правят, только заменяют целиком: копия всей истории — 70 МБ на ответ
+			uf.Evictors = slices.Clone(uf.Evictors)
+			for j := range uf.Evictors {
+				uf.Evictors[j].Victims = slices.Clone(uf.Evictors[j].Victims)
+			}
 		}
 		uf.Overlaps = slices.Clone(uf.Overlaps)
 		uf.RoutedWith = slices.Clone(uf.RoutedWith)
