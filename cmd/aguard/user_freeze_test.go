@@ -1814,7 +1814,7 @@ func TestUserFreezeCollectorChromeAndWorker(t *testing.T) {
 	if len(uf.Evictors) != 3 || len(uf.Evictors[0].Victims) != 1 {
 		t.Fatalf("snapshot: %+v", uf)
 	}
-	uf.Evictors[0].Victims[0].Cgroup = "changed"
+	uf.Evictors = nil // готовый список цикл не правит, а заменяет целиком (extendUserFreeze)
 	uf.Evidence.SwapInPaths[chrome] = 0
 	path := filepath.Join(root, "cases.jsonl")
 	if err := iowatch.SaveCases(path, cases); err != nil {
@@ -1897,5 +1897,32 @@ func TestReadInputEventsBoundedOnEndlessSource(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("чтение ввода не вернулось с бесконечного источника")
+	}
+}
+
+// Копия для ответа и записи делит с циклом список вытеснивших готового снимка (копия истории — 70 МБ на каждый ответ,
+// пик 18.12.2026 21:06), поэтому поздний пересъём случая не должен его менять.
+func TestCloneCasesSharesFinishedEvictorsSafely(t *testing.T) {
+	end := time.Now().Add(-time.Hour)
+	rows := func() []iowatch.UserFreezeEvictor {
+		return []iowatch.UserFreezeEvictor{
+			{Cgroup: "/a.slice", Matched: 5, At: end, Victims: []evictors.Victim{{Cgroup: "/v2", Matched: 1, At: end}, {Cgroup: "/v1", Matched: 3, At: end}}},
+			{Cgroup: "/b.slice", Matched: 9, At: end},
+		}
+	}
+	s := &ioService{evictors: &evictors.Aggregate{}, cases: []iowatch.Case{
+		{Start: end.Add(-time.Second), End: end, UserFreeze: &iowatch.UserFreeze{SnapshotComplete: true, Evictors: rows()}},
+		{Start: end.Add(-time.Second), End: end, UserFreeze: &iowatch.UserFreeze{Evictors: rows()}},
+	}}
+	cloned := iowatch.CloneCases(s.cases)
+	if &cloned[0].UserFreeze.Evictors[0] != &s.cases[0].UserFreeze.Evictors[0] {
+		t.Error("готовый список скопирован")
+	}
+	if &cloned[1].UserFreeze.Evictors[0].Victims[0] == &s.cases[1].UserFreeze.Evictors[0].Victims[0] {
+		t.Error("незаконченный список общий с циклом")
+	}
+	s.extendUserFreeze(&s.cases[0], s.cases[0].Start.Add(-time.Second)) // запоздавшая строка: снимок собирается заново
+	if !reflect.DeepEqual(cloned[0].UserFreeze.Evictors, rows()) {
+		t.Errorf("пересъём изменил отданную копию: %+v", cloned[0].UserFreeze.Evictors)
 	}
 }
