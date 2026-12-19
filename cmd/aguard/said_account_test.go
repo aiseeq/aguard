@@ -209,7 +209,7 @@ func TestSaidWorkerRepeatedReplacementKeepsReplyQueued(t *testing.T) {
 		struct {
 			json string
 			code int
-		}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, work), 0},
+		}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":true}`, work), 0},
 		// worker keeps offering the refused account on every later pick too
 		struct {
 			json string
@@ -470,12 +470,62 @@ func TestSaidWorkerReplacementUnavailableRecordsDown(t *testing.T) {
 		struct {
 			json string
 			code int
-		}{`{"accounts":[{"name":"personal","reason":"used_percent 100"}]}`, 1})
+		}{`{"accounts":[{"name":"personal","reason":"used_percent 100"}],"marked":true}`, 1})
 	b.st.Pending = b.st.Pending[:1]
 	recs := b.classify(t)
 	// only the refusal is a model call; the wait for a replacement is state, not a journal record
 	if len(recs) != 1 || !recs[0].Down || recs[0].At.IsZero() || len(b.st.Pending) != 1 || !strings.Contains(b.st.Skip, "used_percent 100") {
 		t.Fatalf("отказы/ожидание: records=%+v state=%+v", recs, b.st)
+	}
+}
+
+// Отказ ли это по кредитам, решает worker: aguard слов отказа не читает и без marked учётку не меняет.
+func TestSaidWorkerDecidesCreditRefusal(t *testing.T) {
+	type answer = struct {
+		json string
+		code int
+	}
+	for _, tc := range []struct {
+		name, refusal string
+		answer        func(personal string) answer
+		calls         string
+		down          string
+	}{
+		{"незнакомый текст, marked", "billing hard stop", func(home string) answer {
+			return answer{fmt.Sprintf(`{"account":"personal","codex_home":%q,"accounts":[],"marked":true}`, home), 0}
+		}, "work,personal", ""},
+		{"слова о квоте, но не marked", "quota exceeded", func(home string) answer {
+			return answer{fmt.Sprintf(`{"account":"personal","codex_home":%q,"accounts":[],"marked":false}`, home), 0}
+		}, "work", "quota exceeded"},
+		{"код 1 без marked", "connection reset", func(string) answer {
+			return answer{`{"accounts":[{"name":"personal","reason":"used_percent 100"}],"marked":false}`, 1}
+		}, "work", "connection reset"},
+		{"worker не ответил", "quota exceeded", func(string) answer {
+			return answer{`worker unavailable`, 2}
+		}, "work", "quota exceeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newSaidBench(t)
+			b.refuse(t, "work", tc.refusal)
+			args := b.worker(t,
+				answer{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, b.home("work")), 0},
+				tc.answer(b.home("personal")))
+			b.st.Pending = b.st.Pending[:1]
+			recs := b.classify(t)
+			wantCalls(t, b.calls(t), strings.Split(tc.calls, ",")...)
+			if data, err := os.ReadFile(args); err != nil || !strings.Contains(string(data), "--out work --why") || !strings.Contains(string(data), tc.refusal) {
+				t.Fatalf("worker не получил отказ: %q, err=%v", data, err)
+			}
+			if tc.down == "" {
+				return
+			}
+			if len(recs) != 1 || !recs[0].Down || recs[0].Account != "work" || !strings.Contains(b.st.DownErr, tc.down) || b.st.Skip != "" {
+				t.Fatalf("отказ не записан как сбой модели: records=%+v state=%+v", recs, b.st)
+			}
+			if len(b.st.Pending) != 1 || b.st.Pending[0].Attempts != 0 || b.st.Pause.IsZero() {
+				t.Fatalf("реплика не осталась в очереди: %+v", b.st)
+			}
+		})
 	}
 }
 
@@ -577,12 +627,54 @@ func TestSaidStopMidCall(t *testing.T) {
 	wantCalls(t, b.calls(t), "work")
 }
 
+// Остановка демона, пока worker выбирает учётку или разбирает отказ: это не сбой worker, предупреждений нет, реплика цела.
+func TestSaidStopMidWorkerPick(t *testing.T) {
+	for _, stage := range []struct{ name, sleep string }{{"выбор учётки", "sleep-1"}, {"разбор отказа", "sleep-2"}} {
+		t.Run(stage.name, func(t *testing.T) {
+			b := newSaidBench(t)
+			b.refuse(t, "work", "stream disconnected")
+			type answer = struct {
+				json string
+				code int
+			}
+			pick := answer{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, b.home("work")), 0}
+			args := b.worker(t, pick, pick)
+			if err := os.WriteFile(filepath.Join(b.dir, "worker", stage.sleep), []byte("600"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go func() { // отмена — когда worker начал именно этот вызов
+				for ctx.Err() == nil {
+					if data, err := os.ReadFile(args); err == nil && strings.Count(string(data), "\n") == int(stage.sleep[len(stage.sleep)-1]-'0') {
+						cancel()
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+			}()
+			if _, err := b.a.saidClassify(ctx, b.c, b.st); err != nil {
+				t.Fatal(err)
+			}
+			if len(b.st.Pending) != 2 || b.st.Pending[0].Attempts != 0 || !b.st.Pause.IsZero() || !b.st.DownSince.IsZero() {
+				t.Fatalf("остановка задела очередь: %+v", b.st)
+			}
+			if logs := b.logs.String(); strings.Contains(logs, "worker не") {
+				t.Fatalf("остановка записана как сбой worker: %s", logs)
+			}
+		})
+	}
+}
+
 // Сквозь saidRound: простой от Stall даёт письмо с причиной один раз, пауза второго не даёт, ответ модели обнуляет простой.
 func TestSaidRoundStall(t *testing.T) {
 	b := newSaidBench(t)
 	b.roundDirs(t)
 	path := filepath.Join(b.a.dir("said"), "state.json")
-	b.worker(t, struct {
+	// первый проход — выбор и разбор отказа; второй и третий вызовы модели — по выбору на реплику
+	args := b.worker(t, struct {
+		json string
+		code int
+	}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, b.home("work")), 0}, struct {
 		json string
 		code int
 	}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, b.home("work")), 0}, struct {
@@ -616,6 +708,9 @@ func TestSaidRoundStall(t *testing.T) {
 	}
 	if st.Signal.IsZero() || st.Pause.IsZero() || len(st.Pending) != 2 || st.Pending[0].Attempts != 0 {
 		t.Fatalf("состояние %+v", st)
+	}
+	if data, err := os.ReadFile(args); err != nil || strings.Count(string(data), "--out work --why") != 1 {
+		t.Fatalf("сетевой отказ не передан worker: %q, err=%v", data, err)
 	}
 	if round(); letters() != 1 {
 		t.Fatalf("письмо на паузе: %d", letters())
