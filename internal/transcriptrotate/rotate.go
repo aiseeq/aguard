@@ -22,6 +22,7 @@ import (
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/procscan"
 	"github.com/aiseeq/aguard/internal/statefile"
+	"github.com/aiseeq/akit/proc"
 	"github.com/aiseeq/akit/session"
 	"github.com/aiseeq/akit/transcriptdb"
 )
@@ -84,7 +85,13 @@ type Summary struct {
 	Changed    int   `json:"changed"`
 	Cached     int   `json:"cached"`
 	Errors     int   `json:"errors"`
+	Hidden     int   `json:"hidden"` // processes whose descriptors are not readable: files they hold are not seen as open
 	Bytes      int64 `json:"bytes"`
+}
+
+func (s Summary) String() string {
+	return fmt.Sprintf("candidates=%d checked=%d match=%d diff=%d gone=%d live=%d open=%d worker=%d rollouts=%d budget=%d changed=%d cached=%d errors=%d hidden=%d bytes=%d",
+		s.Candidates, s.Checked, s.Match, s.Diff, s.Gone, s.Live, s.Open, s.Worker, s.Rollouts, s.Budget, s.Changed, s.Cached, s.Errors, s.Hidden, s.Bytes)
 }
 
 type Result struct {
@@ -147,125 +154,136 @@ func Run(ctx context.Context, c Config, h Hooks) (Result, error) {
 		return out, fmt.Errorf("transcript_rotate: session registry: %w", err)
 	}
 	live := make(map[string]bool, len(infos))
-	for _, in := range infos {
-		if h.Registry.IsAlive(in.Pid, in.ProcStart) {
-			live[in.SessionID] = true
+	for i := range infos {
+		if h.Registry.IsAlive(infos[i].Pid, infos[i].ProcStart) {
+			live[infos[i].SessionID] = true
 		}
 	}
-	opened, err := openedFiles(ctx, h.ProcRoot)
+	opened, hidden, err := openedFiles(ctx, h.ProcRoot)
 	if err != nil {
 		return out, fmt.Errorf("transcript_rotate: open descriptors: %w", err)
 	}
-	budget := h.Budget
-	if budget <= 0 {
-		budget = ReadBudget
+	if h.Budget <= 0 {
+		h.Budget = ReadBudget
 	}
-	var bytesRead int64
-	newChecks := 0
-	lastSave := time.Now()
-	flushState := func(force bool) error {
-		if h.StatePath == "" || !dirty || (!force && time.Since(lastSave) < StateSaveInterval) {
+	out.Summary.Hidden = hidden
+	p := &pass{h: h, age: c.Age.D(), now: now, live: live, opened: opened, state: state, dirty: dirty, lastSave: time.Now(), out: out}
+	err = errors.Join(p.walk(ctx, files), p.flush(true))
+	p.out.Total = totals(p.state)
+	if h.StatePath == "" {
+		p.out.Total = p.out.Summary
+	}
+	if err != nil {
+		return p.out, fmt.Errorf("transcript_rotate: %w", err)
+	}
+	return p.out, nil
+}
+
+// pass is one walk over the files of the database list.
+type pass struct {
+	h            Hooks
+	age          time.Duration
+	now          time.Time
+	live, opened map[string]bool
+	state        savedState
+	dirty        bool
+	lastSave     time.Time
+	bytesRead    int64
+	out          Result
+}
+
+func (p *pass) walk(ctx context.Context, files []transcriptdb.File) error {
+	for i := range files {
+		if p.h.Limit > 0 && p.out.Summary.Checked >= p.h.Limit {
 			return nil
 		}
-		if err := saveState(h.StatePath, state); err != nil {
+		if err := p.visit(ctx, &files[i]); err != nil {
 			return err
 		}
-		dirty = false
-		lastSave = time.Now()
+	}
+	return nil
+}
+
+// visit checks one file; an error ends the pass, a failure of this file alone goes to the report.
+func (p *pass) visit(ctx context.Context, f *transcriptdb.File) error {
+	session := sessionPathID(*f)
+	if !session.valid {
 		return nil
 	}
-	for _, f := range files {
-		if h.Limit > 0 && newChecks >= h.Limit {
-			break
-		}
-		pathID := sessionPathID(f)
-		if !pathID.valid {
-			continue
-		}
-		st, id, candidate, e := statCandidate(f, now, c.Age.D())
-		if errors.Is(e, fs.ErrNotExist) {
-			continue // Old rows with no disk file are not candidates.
-		}
-		if e != nil {
-			out.addError(f.Path, e)
-			continue
-		}
-		if !candidate {
-			continue
-		}
-		out.Summary.Candidates++
-		if opened[fileInodeKey(st)] {
-			out.Summary.Open++
-			continue
-		}
-		if live[pathID.id] {
-			out.Summary.Live++
-			continue
-		}
-		if previous, ok := state.Files[f.Path]; ok && previous.Identity == id {
-			out.Summary.Cached++
-			continue
-		}
-		if f.Kind == "codex" && !workerDone(h.WorkerState, f.Project) {
-			out.Summary.Worker++
-			continue
-		}
-		// A file above the whole budget still goes, as the first of a pass.
-		if bytesRead > 0 && id.Size > budget-bytesRead {
-			out.Summary.Budget++
-			continue
-		}
-		bytesRead += id.Size
-		match, outcome, e := checkOne(ctx, h.Database, f, id)
-		if errors.Is(e, fs.ErrNotExist) {
-			out.Summary.Gone++
-			continue
-		}
-		if e != nil {
-			out.addError(f.Path, e)
-			if outcome == databaseUnavailable {
-				out.Total = totals(state)
-				if h.StatePath == "" {
-					out.Total = out.Summary
-				}
-				if saveErr := flushState(true); saveErr != nil {
-					return out, errors.Join(e, saveErr)
-				}
-				return out, fmt.Errorf("transcript_rotate: database unavailable: %w", e)
-			}
-			continue
-		}
-		if outcome == changedDuringCheck {
-			out.Summary.Changed++
-			continue
-		}
-		newChecks++
-		out.Summary.Checked++
-		workerRollout := f.Kind == "codex" && strings.HasPrefix(f.Project, "worker:")
-		state.Files[f.Path] = checkedFile{Identity: id, Match: match, WorkerRollout: workerRollout}
-		dirty = true
-		if workerRollout {
-			out.Summary.Rollouts++
-		}
-		if match {
-			out.Summary.Match++
-			out.Summary.Bytes += id.Size
-		} else {
-			out.Summary.Diff++
-			out.Diffs = append(out.Diffs, f.Path)
-		}
-		if e := flushState(false); e != nil {
-			return out, fmt.Errorf("transcript_rotate: save state after %s: %w", f.Path, e)
-		}
+	st, id, candidate, err := statCandidate(*f, p.now, p.age)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // Old rows with no disk file are not candidates.
 	}
-	if err := flushState(true); err != nil {
-		return out, fmt.Errorf("transcript_rotate: save state: %w", err)
+	if err != nil {
+		p.out.addError(f.Path, err)
+		return nil
 	}
-	out.Total = totals(state)
-	if h.StatePath == "" {
-		out.Total = out.Summary
+	if !candidate {
+		return nil
 	}
-	return out, nil
+	p.out.Summary.Candidates++
+	if reason := p.deferred(f, session.id, fileInodeKey(st), id); reason != nil {
+		*reason++
+		return nil
+	}
+	p.bytesRead += id.Size
+	match, outcome, err := checkOne(ctx, p.h.Database, *f, id)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		p.out.Summary.Gone++
+		return nil
+	case err != nil:
+		p.out.addError(f.Path, err)
+		if outcome == databaseUnavailable {
+			return fmt.Errorf("database unavailable: %w", err)
+		}
+		return nil
+	case outcome == changedDuringCheck:
+		p.out.Summary.Changed++
+		return nil
+	}
+	p.record(f, checkedFile{Identity: id, Match: match, WorkerRollout: f.Kind == "codex" && strings.HasPrefix(f.Project, "worker:")})
+	return p.flush(false)
+}
+
+// deferred is the counter of the reason not to read the file in this pass; nil — read it.
+func (p *pass) deferred(f *transcriptdb.File, session, inode string, id identity) *int {
+	sum := &p.out.Summary
+	previous, checked := p.state.Files[f.Path]
+	switch {
+	case p.opened[inode]:
+		return &sum.Open
+	case p.live[session]:
+		return &sum.Live
+	case checked && previous.Identity == id:
+		return &sum.Cached
+	case f.Kind == "codex" && !workerDone(p.h.WorkerState, f.Project):
+		return &sum.Worker
+	case p.bytesRead > 0 && id.Size > p.h.Budget-p.bytesRead: // A file above the whole budget still goes, as the first of a pass.
+		return &sum.Budget
+	}
+	return nil
+}
+
+func (p *pass) record(f *transcriptdb.File, result checkedFile) {
+	p.state.Files[f.Path] = result
+	p.dirty = true
+	p.out.Summary.add(result)
+	if !result.Match {
+		p.out.Diffs = append(p.out.Diffs, f.Path)
+	}
+}
+
+func (p *pass) flush(force bool) error {
+	if p.h.StatePath == "" || !p.dirty || (!force && time.Since(p.lastSave) < StateSaveInterval) {
+		return nil
+	}
+	if err := saveState(p.h.StatePath, p.state); err != nil {
+		return err
+	}
+	p.dirty = false
+	p.lastSave = time.Now()
+	return nil
 }
 
 func (s *Result) addError(path string, err error) {
@@ -278,11 +296,11 @@ func loadState(path string) (savedState, error) {
 	if path != "" {
 		b, err := os.ReadFile(path)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return state, err
+			return state, fmt.Errorf("read: %w", err)
 		}
 		if err == nil {
 			if err := json.Unmarshal(b, &state); err != nil {
-				return state, err
+				return state, fmt.Errorf("%s: %w", path, err)
 			}
 		}
 	}
@@ -297,14 +315,14 @@ func loadState(path string) (savedState, error) {
 func (s *savedState) dropStale() (changed bool, err error) {
 	for path, f := range s.Files {
 		st, err := os.Lstat(path)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return changed, err
+		gone := errors.Is(err, fs.ErrNotExist)
+		if err != nil && !gone {
+			return changed, fmt.Errorf("checked file: %w", err)
 		}
-		if err == nil && fileIdentity(st) == f.Identity {
-			continue
-		}
-		if err != nil {
+		if gone {
 			s.Past.add(f)
+		} else if fileIdentity(st) == f.Identity {
+			continue
 		}
 		delete(s.Files, path)
 		changed = true
@@ -334,16 +352,11 @@ func (s *Summary) add(f checkedFile) {
 }
 
 func saveState(path string, state savedState) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return err
+	_, err := statefile.SaveAtomic(path, func(w io.Writer) error { return json.NewEncoder(w).Encode(state) })
+	if err != nil {
+		return fmt.Errorf("save state: %w", err)
 	}
-	returnErr := error(nil)
-	_, err := statefile.SaveAtomic(path, func(w io.Writer) error {
-		enc := json.NewEncoder(w)
-		returnErr = enc.Encode(state)
-		return returnErr
-	})
-	return err
+	return nil
 }
 
 type sessionID struct {
@@ -389,7 +402,7 @@ func isUUID(id string) bool {
 func statCandidate(f transcriptdb.File, now time.Time, age time.Duration) (os.FileInfo, identity, bool, error) {
 	st, err := os.Lstat(f.Path)
 	if err != nil {
-		return nil, identity{}, false, err
+		return nil, identity{}, false, fmt.Errorf("candidate: %w", err)
 	}
 	if !st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0 {
 		return st, identity{}, false, nil
@@ -495,26 +508,27 @@ func fileInodeKey(st os.FileInfo) string {
 
 // openedFiles scans each process fd directory once and records regular file
 // descriptors by device/inode, using the shared procscan reader.
-func openedFiles(ctx context.Context, root string) (map[string]bool, error) {
+func openedFiles(ctx context.Context, root string) (opened map[string]bool, hidden int, err error) {
 	if root == "" {
 		root = "/proc"
 	}
 	processes, err := os.ReadDir(root)
 	if err != nil {
-		return nil, err
+		return nil, 0, fmt.Errorf("list processes: %w", err)
 	}
-	opened := map[string]bool{}
+	opened = map[string]bool{}
 	for _, process := range processes {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if _, err := strconv.Atoi(process.Name()); err != nil {
 			continue
 		}
-		fdDir := filepath.Join(root, process.Name(), "fd")
-		unknown, err := procscan.ReadFDLinksWithPath(fdDir, func(fdPath, _ string) {
+		unseen := false
+		unknown, err := procscan.ReadFDLinksWithPath(filepath.Join(root, process.Name(), "fd"), func(fdPath, _ string) {
 			st, err := os.Stat(fdPath)
 			if err != nil {
+				unseen = unseen || !proc.Gone(err)
 				return
 			}
 			if key := fileInodeKey(st); key != "" {
@@ -522,11 +536,13 @@ func openedFiles(ctx context.Context, root string) (map[string]bool, error) {
 			}
 		})
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
-		_ = unknown // procscan skips inaccessible processes; available descriptors still protect by inode.
+		if unknown || unseen {
+			hidden++
+		}
 	}
-	return opened, nil
+	return opened, hidden, nil
 }
 
 func workerDone(root, project string) bool {
