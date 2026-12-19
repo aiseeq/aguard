@@ -150,13 +150,11 @@ func (a *app) saidEvalGroup(ctx context.Context, c *config.Config, prompt string
 			filtered = append(filtered, prior[i])
 		}
 	}
-	state := &said.State{}
-	accounts, skipped := a.saidAccounts(c, state, time.Now())
-	if len(accounts) == 0 {
-		row.Error = "нет доступной учётки: " + strings.Join(skipped, "; ")
+	rec, _, _, waiting := a.saidAskPrompt(ctx, c, &c.Said, &p, filtered, prompt)
+	if waiting != "" {
+		row.Error = waiting
 		return row
 	}
-	rec, _, _ := a.saidAskPrompt(ctx, &c.Said, state, &accounts, &p, filtered, prompt)
 	if rec.Err != "" {
 		row.Error = rec.Err
 		return row

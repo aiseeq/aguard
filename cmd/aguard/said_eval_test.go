@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -17,6 +18,58 @@ import (
 	"github.com/aiseeq/akit/v2/price"
 	"github.com/aiseeq/akit/v2/session"
 )
+
+func TestSaidEvalUsesWorkerReplacement(t *testing.T) {
+	b := newSaidBench(t)
+	b.roundDirs(t)
+	project := filepath.Join(b.dir, "git", "project")
+	if err := os.MkdirAll(project, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	folder := filepath.Join(b.a.projects, "-home-user-git-project")
+	if err := os.MkdirAll(folder, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	transcript := strings.Join([]string{
+		`{"type":"agent-name","agentName":"lead"}`,
+		`{"type":"user","origin":{"kind":"human"},"timestamp":"2026-11-16T10:00:00Z","cwd":"` + project + `","message":{"content":"eval реплика для правила"}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(folder, "eval0000-session.jsonl"), []byte(transcript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b.refuse(t, "work", "Your workspace is out of credits.")
+	args := b.worker(t,
+		struct {
+			json string
+			code int
+		}{fmt.Sprintf(`{"account":"work","codex_home":%q}`, b.home("work")), 0},
+		struct {
+			json string
+			code int
+		}{fmt.Sprintf(`{"account":"personal","codex_home":%q}`, b.home("personal")), 0},
+	)
+	var modelCalls int
+	b.a.saidModel = func(_, _ string) said.Model {
+		return func(context.Context, string) (oneshot.Result, error) {
+			modelCalls++
+			if modelCalls == 1 {
+				return oneshot.Result{}, fmt.Errorf("oneshot: codex: exit status 1: Your workspace is out of credits")
+			}
+			return oneshot.Result{Text: `{"items":[{"kind":"rule","quote":"eval реплика","scope":"~/git/project","words":"eval реплика"}]}`, ID: "stub"}, nil
+		}
+	}
+	cases := saidEvalGroup{Ref: "eval0000:2", Expected: []saidEvalPair{{Kind: said.KindRule, Scope: "~/git/project"}}}
+	c := b.c
+	c.Said.Model = "luna"
+	row := b.a.saidEvalGroup(context.Background(), c, "prompt", nil, cases)
+	if row.Error != "" || row.MatchedN != 1 || row.FoundN != 1 || modelCalls != 2 {
+		t.Fatalf("eval result=%+v model calls=%d", row, modelCalls)
+	}
+	data, err := os.ReadFile(args)
+	if err != nil || !strings.Contains(string(data), "--out work") {
+		t.Fatalf("worker calls=%q err=%v", data, err)
+	}
+}
 
 func TestSaidEvalReplay(t *testing.T) {
 	dir := t.TempDir()

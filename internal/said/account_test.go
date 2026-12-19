@@ -1,7 +1,8 @@
 package said
 
 import (
-	"reflect"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -26,48 +27,6 @@ func TestAccountOut(t *testing.T) {
 		if got := AccountOut(tc.msg); got != tc.want {
 			t.Errorf("AccountOut(%q) = %v, надо %v", tc.msg, got, tc.want)
 		}
-	}
-}
-
-func TestUsable(t *testing.T) {
-	now := time.Date(2026, 11, 6, 9, 0, 0, 0, time.UTC)
-	later, before := now.Add(72*time.Hour), now.Add(-time.Hour)
-	for _, tc := range []struct {
-		name    string
-		account Account
-		out     map[string]time.Time
-		want    bool
-	}{
-		{"нет замера — берём", Account{Name: "a"}, nil, true},
-		{"живой лимит", Account{Name: "a", Known: true, Used: 22, ResetsAt: later}, nil, true},
-		{"ниже запаса", Account{Name: "a", Known: true, Used: 89.9, ResetsAt: later}, nil, true},
-		{"запас", Account{Name: "a", Known: true, Used: 90, ResetsAt: later}, nil, false},
-		{"100%", Account{Name: "a", Known: true, Used: 100, ResetsAt: later}, nil, false},
-		{"100%, сброс прошёл — снова пробуем", Account{Name: "a", Known: true, Used: 100, ResetsAt: before}, nil, true},
-		{"запрет ниже 100%", Account{Name: "a", Known: true, Used: 60, ResetsAt: later, Denied: true}, nil, false},
-		{"запрет, сброс прошёл", Account{Name: "a", Known: true, Used: 60, ResetsAt: before, Denied: true}, nil, true},
-		{"метка впереди", Account{Name: "a"}, map[string]time.Time{"a": now.Add(time.Minute)}, false},
-		{"метка кончилась", Account{Name: "a"}, map[string]time.Time{"a": before}, true},
-		{"метка чужой учётки", Account{Name: "a"}, map[string]time.Time{"b": later}, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ok, skipped := Usable([]Account{tc.account}, tc.out, 90, now)
-			if got := len(ok) == 1; got != tc.want {
-				t.Fatalf("взята %v, надо %v; пропуски %v", got, tc.want, skipped)
-			}
-			if len(ok)+len(skipped) != 1 {
-				t.Fatalf("учётка потеряна: взяты %v, пропуски %v", ok, skipped)
-			}
-		})
-	}
-}
-
-func TestUsableKeepsOrder(t *testing.T) {
-	now := time.Date(2026, 11, 6, 9, 0, 0, 0, time.UTC)
-	ok, _ := Usable([]Account{{Name: "work"}, {Name: "personal"}}, nil, 90, now)
-	names := []string{ok[0].Name, ok[1].Name}
-	if !reflect.DeepEqual(names, []string{"work", "personal"}) {
-		t.Fatalf("порядок %v", names)
 	}
 }
 
@@ -154,5 +113,15 @@ func TestValidateEffortAtLeastHigh(t *testing.T) {
 	}
 	if Default().Effort != "high" {
 		t.Errorf("умолчание %q", Default().Effort)
+	}
+}
+
+func TestLoadStateIgnoresLegacyOutField(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(path, []byte(`{"last":{},"out":{"work":"2026-12-19T11:00:00Z"},"pending":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadState(path); err != nil {
+		t.Fatalf("legacy Out field rejected: %v", err)
 	}
 }

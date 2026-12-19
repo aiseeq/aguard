@@ -211,6 +211,7 @@ type app struct {
 	benchIO            benchBackend
 	sudoJournalSource  func(context.Context, string, string, ...string) ([]journalRecord, error)
 	saidModel          func(string, string) said.Model
+	saidWorker         string
 }
 
 type quietRuntime struct {
