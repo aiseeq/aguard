@@ -45,6 +45,7 @@ type userEvent struct {
 	Role   string
 	Text   string
 	Answer string
+	Images int // image blocks of the event: tl shows them after the words, a quote never contains them
 }
 
 // userRefResolver — событие по ссылке tl; подменяется в тестах.
@@ -362,9 +363,9 @@ func userEventFromEvents(ref string, events []transcript.Event) (userEvent, erro
 	for i := range events {
 		ev := &events[i]
 		if ev.Role == transcript.User || ev.Role == transcript.Ask {
-			return userEvent{At: ev.Time, Role: string(ev.Role), Text: ev.Text, Answer: ev.Answer}, nil
+			return userEvent{At: ev.Time, Role: string(ev.Role), Text: ev.Text, Answer: ev.Answer, Images: ev.Images}, nil
 		}
 	}
 	ev := events[0]
-	return userEvent{At: ev.Time, Role: string(ev.Role), Text: ev.Text, Answer: ev.Answer}, nil
+	return userEvent{At: ev.Time, Role: string(ev.Role), Text: ev.Text, Answer: ev.Answer, Images: ev.Images}, nil
 }
