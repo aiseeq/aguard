@@ -225,7 +225,8 @@ func (a *app) saidClassify(ctx context.Context, c *config.Config, st *said.State
 			p.Attempts--
 			left = append(left, *p)
 			continue // в журнал не идёт: вызова модели по сути не было
-		case rec.Down && waiting != "": // saidAsk already logged why: no model call behind the wait, nothing for the journal
+		case rec.Down && waiting != "": // no model call behind the wait: nothing for the said journal
+			a.warn("said", "очередь ждёт учётку", "queue", len(st.Pending), "why", waiting)
 			p.Attempts--
 			down, st.Pause = true, time.Now().Add(cfg.Pause.D())
 			st.Waiting(time.Now(), waiting)

@@ -230,6 +230,9 @@ func TestSaidWorkerRepeatedReplacementKeepsReplyQueued(t *testing.T) {
 			t.Fatalf("в журнал ушла запись без вызова модели: %+v", rec)
 		}
 	}
+	if !strings.Contains(b.logs.String(), "уже отказавшую") {
+		t.Fatalf("причина ожидания не в журнале демона: %s", b.logs.String())
+	}
 	if len(b.st.Pending) != 1 || b.st.Pending[0].Attempts != 0 || b.st.Pause.IsZero() || !strings.Contains(b.st.Skip, "work") {
 		t.Fatalf("отказавшая учётка должна оставить реплику в очереди с причиной: %+v", b.st)
 	}
@@ -486,6 +489,9 @@ func TestSaidWorkerNoAccountsWaitsAndKeepsQueue(t *testing.T) {
 	b.classify(t)
 	if len(b.st.Pending) != 1 || b.st.Pause.IsZero() || !strings.Contains(b.st.Skip, "used_percent 100") {
 		t.Fatalf("ожидание/очередь: pending=%d pause=%v skip=%q", len(b.st.Pending), b.st.Pause, b.st.Skip)
+	}
+	if !strings.Contains(b.logs.String(), "used_percent 100") {
+		t.Fatalf("причина ожидания не в журнале демона: %s", b.logs.String())
 	}
 }
 
