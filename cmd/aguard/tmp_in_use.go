@@ -320,8 +320,9 @@ func markTmpHolders(groups []policy.Group, holders map[string]tmpHolder) {
 	}
 }
 
-func (a *app) markTmpHolders(procRoot string, groups []policy.Group) {
+func (a *app) markTmpHolders(procRoot string, cfg *policy.Config, groups []policy.Group, live policy.Live) {
 	a.markTmpHoldersExceptRoot(procRoot, groups, varTmpRoot)
+	cfg.MarkLiveCreators(groups, live)
 }
 
 func (a *app) markTmpHoldersExceptRoot(procRoot string, groups []policy.Group, excludedRoot string) {

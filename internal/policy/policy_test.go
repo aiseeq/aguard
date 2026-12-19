@@ -405,6 +405,65 @@ func TestLiveCreatorProcessBlocksEscalation(t *testing.T) {
 	}
 }
 
+// Создатель жив, но внутри записи ничего не держит (graft merge в очереди, go test): запись занята им, rm не
+// предлагается. Процесс самой сессии, боец, умерший создатель и чужой процесс с тем же pid занятостью не считаются.
+func TestMarkLiveCreators(t *testing.T) {
+	creator := sess(11, "shop-master", home)
+	for _, tc := range []struct {
+		name, comm, start, alive string
+		session, ignore, busy    bool
+	}{
+		{name: "живой создатель", comm: "graft", start: "12345", alive: "12345", busy: true},
+		{name: "создатель умер", comm: "graft", start: "12345"},
+		{name: "pid занят другим процессом", comm: "graft", start: "12345", alive: "99999"},
+		{name: "время старта неизвестно", comm: "graft", alive: "12345"},
+		{name: "создатель — сама сессия", comm: "claude", start: "12345", alive: "12345", session: true},
+		{name: "создатель — боец", comm: "codex", start: "12345", alive: "12345"},
+		{name: "запись /var/tmp", comm: "graft", start: "12345", alive: "12345", ignore: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := cfg()
+			it := c.Items([]record.Entry{entry("/tmp/graft-merge-1", gib, time.Hour, sessionOwner(creator, tc.comm))}, me)[0]
+			if tc.session {
+				it.Entry.Owner.Proc.Pid = creator.Pid
+			}
+			it.Entry.Owner.Proc.Start, it.IgnoreCreatorLive = tc.start, tc.ignore
+			pid := it.Entry.Owner.Proc.Pid
+			live := newLive(tLead, tShop)
+			live.proc[pid] = tc.alive
+			groups := []Group{{Items: []Item{it}}}
+			c.MarkLiveCreators(groups, live)
+			if got := groups[0].Items[0].Busy; got != tc.busy {
+				t.Fatalf("занята = %v, ждали %v", got, tc.busy)
+			}
+			send, _ := c.Plan(t0, groups, live, &UserState{}, 1)
+			if len(send) != 1 {
+				t.Fatalf("сводок %d, ждали 1", len(send))
+			}
+			msg := c.Message(&send[0], t0, false)
+			busyText := fmt.Sprintf("занята: %s (pid %d)", tc.comm, pid)
+			if strings.Contains(msg, busyText) != tc.busy || strings.Contains(msg, "rm -rf") == tc.busy {
+				t.Fatalf("текст сводки не про занятость = %v: %s", tc.busy, msg)
+			}
+		})
+	}
+}
+
+// Держатель, найденный по открытым файлам, точнее создателя: его и называем.
+func TestMarkLiveCreatorsKeepsFoundHolder(t *testing.T) {
+	c := cfg()
+	it := c.Items([]record.Entry{entry("/tmp/held", gib, time.Hour, sessionOwner(sess(11, "shop-master", home), "go"))}, me)[0]
+	it.Entry.Owner.Proc.Start = "12345"
+	it.Busy, it.BusyCommand, it.BusyPid = true, "pkg.test", 77
+	live := newLive(tLead, tShop)
+	live.proc[it.Entry.Owner.Proc.Pid] = "12345"
+	groups := []Group{{Items: []Item{it}}}
+	c.MarkLiveCreators(groups, live)
+	if got := groups[0].Items[0]; got.BusyPid != 77 || got.BusyCommand != "pkg.test" {
+		t.Fatalf("держатель заменён создателем: %s (pid %d)", got.BusyCommand, got.BusyPid)
+	}
+}
+
 func TestCreatorSessionProcessDoesNotBlockEscalation(t *testing.T) {
 	c := cfg()
 	c.Escalation.After = 1
