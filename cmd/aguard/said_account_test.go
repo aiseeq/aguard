@@ -627,6 +627,44 @@ func TestSaidStopMidCall(t *testing.T) {
 	wantCalls(t, b.calls(t), "work")
 }
 
+// Остановка демона, пока worker выбирает учётку или разбирает отказ: это не сбой worker, предупреждений нет, реплика цела.
+func TestSaidStopMidWorkerPick(t *testing.T) {
+	for _, stage := range []struct{ name, sleep string }{{"выбор учётки", "sleep-1"}, {"разбор отказа", "sleep-2"}} {
+		t.Run(stage.name, func(t *testing.T) {
+			b := newSaidBench(t)
+			b.refuse(t, "work", "stream disconnected")
+			type answer = struct {
+				json string
+				code int
+			}
+			pick := answer{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, b.home("work")), 0}
+			args := b.worker(t, pick, pick)
+			if err := os.WriteFile(filepath.Join(b.dir, "worker", stage.sleep), []byte("5"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go func() { // отмена — когда worker начал именно этот вызов
+				for ctx.Err() == nil {
+					if data, err := os.ReadFile(args); err == nil && strings.Count(string(data), "\n") == int(stage.sleep[len(stage.sleep)-1]-'0') {
+						cancel()
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+			}()
+			if _, err := b.a.saidClassify(ctx, b.c, b.st); err != nil {
+				t.Fatal(err)
+			}
+			if len(b.st.Pending) != 2 || b.st.Pending[0].Attempts != 0 || !b.st.Pause.IsZero() || !b.st.DownSince.IsZero() {
+				t.Fatalf("остановка задела очередь: %+v", b.st)
+			}
+			if logs := b.logs.String(); strings.Contains(logs, "worker не") {
+				t.Fatalf("остановка записана как сбой worker: %s", logs)
+			}
+		})
+	}
+}
+
 // Сквозь saidRound: простой от Stall даёт письмо с причиной один раз, пауза второго не даёт, ответ модели обнуляет простой.
 func TestSaidRoundStall(t *testing.T) {
 	b := newSaidBench(t)

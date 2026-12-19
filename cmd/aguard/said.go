@@ -367,7 +367,9 @@ func (a *app) saidAskPrompt(ctx context.Context, c *config.Config, cfg *said.Con
 			selected, waiting, err = a.saidWorkerPick(ctx, cfg.Timeout.D(), "", "")
 			if err != nil {
 				waiting = err.Error()
-				a.warn("said", "worker не выбрал учётку, очередь ждёт", "err", err)
+				if ctx.Err() == nil { // остановка демона — не сбой worker
+					a.warn("said", "worker не выбрал учётку, очередь ждёт", "err", err)
+				}
 			}
 			if waiting != "" || ctx.Err() != nil {
 				return said.Record{Down: true, Err: waiting}, nil, refused, waiting
