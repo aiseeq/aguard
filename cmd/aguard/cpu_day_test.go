@@ -1036,3 +1036,15 @@ func TestLoadLimitLongAndPartialLines(t *testing.T) {
 		t.Fatalf("long line count=%d, want exactly one; incomplete tail must not count", skipped)
 	}
 }
+
+// Пустой список допусков назван словом: заголовок без строк читался как обрыв письма (17.12.2026).
+func TestLoadLimitMessageSaysNoPastLoad(t *testing.T) {
+	day := loadLimitDay{Date: "2026-12-17", Threshold: 12, Minutes: 5, Episodes: 1, Longest: 5}
+	if got := day.message(nil, 0); !strings.Contains(got, "Допуски graft с --past-load: нет\nБитых строк") {
+		t.Fatalf("пустой список допусков не назван:\n%s", got)
+	}
+	got := day.message([]pastLoadRow{{Project: "aguard", Count: 2, Reason: "срочно"}}, 0)
+	if !strings.Contains(got, "Допуски graft с --past-load:\naguard\t2\tсрочно\n") {
+		t.Fatalf("строки допусков изменились:\n%s", got)
+	}
+}
