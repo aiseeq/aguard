@@ -44,6 +44,7 @@ func NewReferencesState(ctx context.Context, home, projects, state string, since
 	if err != nil {
 		return nil, err
 	}
+	index.tmp = filepath.Join(home, ".cache", "claude-tmp") // as config sets prune.Config.Root
 	r := &References{
 		home: home, projects: projects, state: state, since: since,
 		ticketFiles: map[string]referenceFile{}, ticketByFile: map[string]map[string]bool{},

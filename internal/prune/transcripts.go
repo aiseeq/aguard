@@ -56,6 +56,7 @@ type transcriptFile struct {
 // The index only saves reading: removal of a scratchpad also needs a direct read of live transcripts.
 type transcriptIndex struct {
 	Files     map[string]*transcriptFile
+	tmp       string // the folder of claude-1000: the entry of a transcript gone from disk stays while a scratchpad it names is there
 	bytesRead int64
 	dropped   string // why a saved index was not used ("" when it was, or there was none)
 }
@@ -137,7 +138,8 @@ func (x *transcriptIndex) save(path string) error {
 	return nil
 }
 
-// update brings the index up to the transcripts on disk; files gone from disk leave it only after a full walk.
+// update brings the index up to the transcripts on disk. A file gone from disk leaves it only after a full walk and
+// only when no scratchpad it names is left: until then it is the sole record of their owner.
 func (x *transcriptIndex) update(ctx context.Context, projects string, yield func(context.Context) error) error {
 	seen := map[string]bool{}
 	err := walkAllTranscripts(ctx, projects, yield, func(path, session string, info fs.FileInfo) error {
@@ -147,12 +149,25 @@ func (x *transcriptIndex) update(ctx context.Context, projects string, yield fun
 	if err != nil {
 		return err
 	}
-	for path := range x.Files {
-		if !seen[path] {
+	for path, file := range x.Files {
+		if !seen[path] && !x.ownsScratchpad(file) {
 			delete(x.Files, path)
 		}
 	}
 	return nil
+}
+
+// ownsScratchpad reports whether a scratchpad the file names is still there; one that cannot be looked at counts as there.
+func (x *transcriptIndex) ownsScratchpad(file *transcriptFile) bool {
+	if x.tmp == "" {
+		return false
+	}
+	for id := range file.Scratchpads {
+		if _, err := os.Lstat(filepath.Join(x.tmp, filepath.FromSlash(id))); !errors.Is(err, fs.ErrNotExist) {
+			return true
+		}
+	}
+	return false
 }
 
 // mentions: IDs named by transcripts changed since the given time, with their own sessions.
@@ -203,8 +218,7 @@ func (x *transcriptIndex) visit(ctx context.Context, path, session string, info 
 	}
 	in, err := os.Open(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		delete(x.Files, path)
-		return nil
+		return nil // gone since the walk listed it: the next update decides about its entry
 	}
 	if err != nil {
 		return fmt.Errorf("open transcript %s: %w", path, err)

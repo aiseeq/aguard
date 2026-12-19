@@ -368,7 +368,8 @@ func usage() {
   aguard night tick [-dry-run]
   aguard liveness tick [-dry-run]
   aguard codex tick [-dry-run] | approve --account work|personal --said '<реплика>'
-  aguard transcript-rotate -dry-run [-n N]             отчёт о совпадении закрытых транскриптов с базой
+  aguard transcript-rotate -dry-run [-act] [-n N]      отчёт о совпадении закрытых транскриптов с базой; с -act или при mode = "act" — что ушло бы в корзину и почему остальное осталось
+  aguard transcript-rotate -restore <id или путь>      вернуть сессию из корзины на прежнее место
   aguard quiet [on --until время [--why текст] [--by имя] | off]
   aguard queue tick [-dry-run] | report [-since 168h] [-json]
   aguard queue pause --by имя --reason "слова пользователя" | resume --by имя | paused   пауза мастера: будильник очереди молчит

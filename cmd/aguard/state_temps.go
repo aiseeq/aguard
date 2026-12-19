@@ -19,11 +19,15 @@ var stateTempRE = regexp.MustCompile(`^\..+[.-]\d+$|[.-]\d+\.(tmp|part)$|-tmp\.j
 
 // sweepStateTemps удаляет временные файлы атомарной записи, оставшиеся после аварии.
 func sweepStateTemps(root string, now time.Time) error {
+	trash := filepath.Join(root, "transcript-rotate", "trash") // файлы сессий с любыми именами: их удаляет только ротатор, после сверки с базой
 	var failures []error
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			failures = append(failures, err)
 			return nil
+		}
+		if path == trash {
+			return fs.SkipDir
 		}
 		if !d.Type().IsRegular() || !stateTempRE.MatchString(d.Name()) {
 			return nil
