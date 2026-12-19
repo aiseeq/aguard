@@ -442,9 +442,9 @@ func TestUserEventFromEventsPrefersUserAndRejectsEmpty(t *testing.T) {
 	at := time.Date(2026, 11, 22, 13, 50, 4, 0, time.UTC)
 	ev, err := userEventFromEvents("mix:1", []transcript.Event{
 		{Role: transcript.Think, Time: at, Text: "вопрос агента"},
-		{Role: transcript.User, Time: at, Text: "ответ пользователя"},
+		{Role: transcript.User, Time: at, Text: "ответ пользователя", Images: 2},
 	})
-	if err != nil || ev.Role != string(transcript.User) || ev.Text != "ответ пользователя" {
+	if err != nil || ev.Role != string(transcript.User) || ev.Text != "ответ пользователя" || ev.Images != 2 {
 		t.Fatalf("среди событий выбрано не пользовательское: %+v, %v", ev, err)
 	}
 	if ev, err := userEventFromEvents("пусто:1", nil); err == nil || ev.Role != "" {
@@ -631,9 +631,10 @@ func TestLiveUserRefMatchesTL(t *testing.T) {
 			if len(lines) == 2 {
 				text = strings.TrimSuffix(lines[1], "\n")
 			}
-			if role != got.Role || when != got.At.Local().Format("02.01.2006 15:04:05 MST") || text != got.Text {
+			shown := transcript.Event{Text: got.Text, Images: got.Images}.Shown()
+			if role != got.Role || when != got.At.Local().Format("02.01.2006 15:04:05 MST") || text != shown {
 				t.Fatalf("tl и aguard разошлись: tl=(%s, %s, %q), aguard=(%s, %s, %q); raw=%q",
-					role, when, text, got.Role, got.At.Local().Format("02.01.2006 15:04:05 MST"), got.Text, out)
+					role, when, text, got.Role, got.At.Local().Format("02.01.2006 15:04:05 MST"), shown, out)
 			}
 			t.Logf("%s: совпало, %s %s %q", ref, role, when, text)
 		})
