@@ -4,8 +4,8 @@
 // 20–27.10 (задание лида 27.10): из 10 таких уведённых по таймауту задач дольше часа все 10 — зависшие или забытые
 // (медленный grep -o по jsonl, ssh с sudo, циклы pgrep -f).
 //
-// Нарочно фоновая задача (run_in_background) — по команде: ожидание (цикл со sleep, wfor, worker wait, sleep)
-// дольше Age нарушает правило «срок ожидания — не дальше часа» (пользователь 27.10 15:00 CET в shop: «у каждого
+// Нарочно фоновая задача (run_in_background) — по команде и живым процессам: ожидание (цикл со sleep, wfor, worker
+// wait, sleep), которое ждёт и сейчас, дольше Age нарушает правило «срок ожидания — не дальше часа» (пользователь 27.10 15:00 CET в shop: «у каждого
 // ожидания должно быть время когда оно кончается вне зависимости от того, дождались или нет, а то оно будет вечно
 // висеть и не давать рестартнуть консоль»), и владельцу — письмо; прогон (Сон evals, серии llmark, тесты, бенчмарк)
 // кончается сам и не трогается. Замер 20–27.10: из 38 нарочно фоновых дольше часа ожиданий 26, прогонов 12.
@@ -30,6 +30,7 @@ import (
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/akit/v2/proc"
+	"github.com/aiseeq/akit/v2/shellcmd"
 	"github.com/aiseeq/akit/v2/transcript/waits"
 )
 
@@ -497,6 +498,74 @@ func WaitHow(cmd, home string) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+// WaitingNow — ждёт ли задача с командой cmd сейчас: жив sleep, wfor, worker wait или другой ждущий процесс её оболочек.
+// По тексту команды этого не видно: «дождаться, потом graft merge» ждёт минуту, а дальше идёт прогон, которому срок не
+// ставят. Обход — только через оболочки и обёртки, а в скрипт — на один уровень и только если сама команда не ждёт:
+// ожидание тогда нашлось в его тексте (WaitHow). Глубже — уже прогон, и его sleep сошёл бы за ожидание задачи. Между
+// двумя sleep цикла ждущего процесса нет, поэтому «нет» — не решение: вызывающий спрашивает снова на следующем проходе.
+func WaitingNow(snap *proc.Snapshot, t *Task, cmd string) bool {
+	children := map[int][]*proc.Proc{}
+	for _, p := range snap.Procs {
+		children[p.Ppid] = append(children[p.Ppid], p)
+	}
+	var waiting func(p *proc.Proc, intoScript bool) bool
+	waiting = func(p *proc.Proc, intoScript bool) bool {
+		child := func(c *proc.Proc) bool { return waiting(c, intoScript) }
+		name, args := program(p)
+		switch {
+		case slices.Contains([]string{"sleep", "wfor", "inotifywait", "wait-file"}, name):
+			return true
+		case name == "worker":
+			return len(args) > 0 && args[0] == "wait"
+		case shellcmd.IsShell(name):
+			if script := shellScript(args); script != "" {
+				if !intoScript && waits.CommandHow("bash "+filepath.Base(script)) == "" {
+					return false
+				}
+				intoScript = false
+			}
+			return slices.ContainsFunc(children[p.Pid], child)
+		case slices.Contains([]string{"timeout", "env", "nice", "setsid"}, name):
+			return slices.ContainsFunc(children[p.Pid], child)
+		}
+		return false
+	}
+	for _, pid := range t.Pids {
+		p := snap.Procs[pid]
+		// Процесс с родителем в той же задаче обойдён от родителя — или родитель уже прогон.
+		if p != nil && !slices.Contains(t.Pids, p.Ppid) && waiting(p, waits.CommandHow(cmd) == "") {
+			return true
+		}
+	}
+	return false
+}
+
+// program — имя программы процесса и её аргументы; командной строки нет — имя из stat.
+func program(p *proc.Proc) (name string, args []string) {
+	f := strings.Fields(p.Args)
+	if len(f) == 0 {
+		return p.Comm, nil
+	}
+	return filepath.Base(f[0]), f[1:]
+}
+
+// shellScript — файл скрипта, который исполняет оболочка с аргументами args; команда из -c или ввода — пусто.
+func shellScript(args []string) string {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case !strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "+"):
+			return a
+		case strings.HasPrefix(a, "--"):
+		case strings.Contains(a, "c"):
+			return ""
+		case strings.HasSuffix(a, "o"): // -o pipefail, -euo pipefail
+			i++
+		}
+	}
+	return ""
 }
 
 // Span — длительность словами: «1 ч 05 мин», «42 мин».

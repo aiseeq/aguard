@@ -1,6 +1,6 @@
 // Наблюдатель bgtask: забытые фоновые задачи Bash. Обычная команда, которую Claude Code увёл в фон по таймауту, идёт
 // дольше age, и вывод не меняется дольше quiet — письмо сессии-владельцу одной строкой, по разу на задачу; нарочно
-// фоновое ожидание идёт дольше age — письмо о сроке, тоже по разу. Снимать задачу решает владелец (TaskStop), aguard
+// фоновое ожидание идёт дольше age и ждёт сейчас — письмо о сроке, тоже по разу. Снимать задачу решает владелец (TaskStop), aguard
 // её не трогает.
 package main
 
@@ -75,7 +75,7 @@ func (a *app) bgtaskRound(cfg *bgtask.Config, dry bool) error {
 		if !a.bgtaskShouldSearch(st, t, old, dry) {
 			continue
 		}
-		a.bgtaskHandleOrigin(cfg, st, t, stale, dry, now)
+		a.bgtaskHandleOrigin(cfg, st, snap, t, stale, dry, now)
 	}
 	if dry {
 		return nil
@@ -88,7 +88,8 @@ func (a *app) bgtaskShouldSearch(st bgtask.State, t *bgtask.Task, old, dry bool)
 	return old && (!ok || dry || seen.Missing)
 }
 
-func (a *app) bgtaskHandleOrigin(cfg *bgtask.Config, st bgtask.State, t *bgtask.Task, stale, dry bool, now time.Time) {
+func (a *app) bgtaskHandleOrigin(cfg *bgtask.Config, st bgtask.State, snap *proc.Snapshot, t *bgtask.Task,
+	stale, dry bool, now time.Time) {
 	o, err := bgtask.FindOrigin(session.ProjectsDir(a.home), t, &a.bgtaskOriginCache)
 	if err != nil {
 		a.warn("bgtask", "транскрипт задачи "+t.ID, "err", err)
@@ -101,16 +102,18 @@ func (a *app) bgtaskHandleOrigin(cfg *bgtask.Config, st bgtask.State, t *bgtask.
 			return
 		}
 	}
+	waiting := wait != "" && bgtask.WaitingNow(snap, t, o.Command)
 	if dry {
-		fmt.Fprintf(a.out, "  вызов найден=%v по таймауту=%v ожидание=%q суб-агент=%q «%s»\n", o.Found, o.Auto, wait, o.Agent, o.Description)
+		fmt.Fprintf(a.out, "  вызов найден=%v по таймауту=%v ожидание=%q ждёт сейчас=%v суб-агент=%q «%s»\n", o.Found, o.Auto, wait,
+			waiting, o.Agent, o.Description)
 		return
 	}
 	if !o.Found {
 		a.bgtaskMissingOrigin(st, t, stale, o.Paths, now)
 		return
 	}
-	if wait == "" && !stale {
-		return
+	if wait == "" && !stale || wait != "" && !waiting {
+		return // ожидание сейчас не ждёт: идёт прогон после него или миг между двумя sleep — решит следующий проход
 	}
 	st[t.ID] = bgtask.Seen{At: now, Auto: o.Auto, Wait: wait}
 	a.bgtaskNotify(cfg, t, &o, wait, now)
