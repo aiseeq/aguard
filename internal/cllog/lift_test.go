@@ -1,0 +1,65 @@
+package cllog
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestLogResetsAfterAppendError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "restart.log")
+	if err := os.WriteFile(path, []byte(strings.Repeat("x", 1024*1024+1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var l Log
+	if _, err := l.Lifts(path, time.Time{}); err == nil {
+		t.Fatal("строка длиннее 1 МБ прочитана")
+	}
+	if _, bad, err := l.state.Snapshot(); l.offset != 0 || bad != 0 || err != nil {
+		t.Fatalf("после сбоя: offset=%d bad=%d err=%v", l.offset, bad, err)
+	}
+}
+
+// Перезапуски видны по мере дописывания; окна и подъём относятся к своему перезапуску; чужая версия — не подъём.
+func TestLogLifts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "restart.log")
+	at := time.Date(2026, 12, 16, 19, 0, 0, 0, time.UTC)
+	var l Log
+	if lifts, err := l.Lifts(path, time.Time{}); err != nil || len(lifts) != 0 {
+		t.Fatalf("журнала нет: %+v, %v", lifts, err)
+	}
+	var text strings.Builder
+	add := func(lines ...string) []Lift {
+		t.Helper()
+		for _, s := range lines {
+			at = at.Add(time.Second)
+			text.WriteString(Line(at, s))
+		}
+		if err := os.WriteFile(path, []byte(text.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		lifts, err := l.Lifts(path, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return lifts
+	}
+	lifts := add("a pid=1: окно доверия к /old: x", "a pid=1: "+Restart("s1", "2.2"), "a pid=1 2.1→2.2 act: x")
+	if len(lifts) != 1 || lifts[0].Session != "s1" || lifts[0].Version != "2.2" || lifts[0].Left() != "" || !lifts[0].Up.IsZero() {
+		t.Fatalf("начало: %+v", lifts)
+	}
+	early := lifts[0]
+	lifts = add("a pid=2: "+TrustForeignDir("/x"), "b pid=2 2.2→2.2 act: x")
+	if lifts[0].Left() != TrustForeignDir("/x") || !lifts[0].Up.IsZero() || early.Left() != "" {
+		t.Fatalf("окно: %+v, отданное раньше: %+v", lifts, early)
+	}
+	lifts = add("a pid=3 2.2→2.2 act: x", "a pid=2: "+TrustForeignDir("/y"))
+	if lifts[0].Up.IsZero() || len(lifts[0].left) != 1 {
+		t.Fatalf("подъём: %+v", lifts)
+	}
+	if lifts, err := l.Lifts(path, at); err != nil || len(lifts) != 0 {
+		t.Fatalf("старые перезапуски отданы: %+v, %v", lifts, err)
+	}
+}

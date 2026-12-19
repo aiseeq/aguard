@@ -637,7 +637,7 @@ func (l *launcher) next(cfg config, now time.Time, pid int, a restart.Answer, as
 	}
 	last.verdict = journalOnce(cfg, last.verdict, a.Key, journalLine(cfg.Restart.Mode, name, pid, a))
 	if restarts(cfg, a) {
-		journal(cfg.Restart.Journal, now, fmt.Sprintf("%s pid=%d: SIGTERM, поднимаю --resume %s на %s", name, pid, a.SessionID, a.Installed))
+		journal(cfg.Restart.Journal, now, fmt.Sprintf("%s pid=%d: %s", name, pid, cllog.Restart(a.SessionID, a.Installed)))
 		return outcome{restart: true, sessionID: a.SessionID, name: name, version: a.Installed, at: now, lost: a.Lost}, last
 	}
 	// Сброс раньше сжатия: где можно сбросить, aguard и так не сжимает (preferReset), порядок — на случай обоих «да».
