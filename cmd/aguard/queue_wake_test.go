@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -630,5 +631,73 @@ func TestQueueFrozenThroughSymlink(t *testing.T) {
 		if yes, err := v.Frozen(filepath.Join(b.dir, "git", "другой")); err != nil || yes {
 			t.Fatalf("незамороженный проект: заморожен=%v err=%v", yes, err)
 		}
+	}
+}
+
+// TestQueueFrozenUnresolvedPath — путь не раскрывается (петля ссылок): проект остаётся замороженным, в журнале жалоба.
+func TestQueueFrozenUnresolvedPath(t *testing.T) {
+	b := newQueueBench(t, "[]", "[]")
+	loop := filepath.Join(b.dir, "петля")
+	if err := os.Symlink(loop, loop); err != nil {
+		t.Fatal(err)
+	}
+	list := filepath.Join(b.dir, "frozen")
+	if err := os.WriteFile(list, []byte(loop+"\tлид\t2026-12-19\tпричина\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	frozen, problems, err := queue.ReadFrozen(list, b.a.home)
+	if err != nil || len(problems) != 1 || !strings.Contains(problems[0], "заморожен по записанному пути") {
+		t.Fatal(problems, err)
+	}
+	v := queueView(t.Context(), b.c, nil, fakeJudge{}, time.Now(), b.a, frozen, nil)
+	if yes, err := v.Frozen(loop); err != nil || !yes {
+		t.Fatalf("проект с нераскрытой ссылкой: заморожен=%v err=%v", yes, err)
+	}
+}
+
+// Настоящий проход читает queue.paused: отметка будильника мастера на паузе забыта, у остальных цела; битая строка
+// файла паузы не снимает, команды resume достаточно, чтобы следующий проход отметку уже не трогал.
+func TestQueuePausedFileReachesRound(t *testing.T) {
+	b := newQueueBench(t, "[]", "[]")
+	b.c.Queue.Paused = filepath.Join(b.dir, "paused")
+	const state = `{"seeded":true,"wake_format":2,"wakes":{` +
+		`"p-master":{"ticket":"p/old","at":"2026-12-14T09:04:00Z","mode":"on","session":"old","master_delivered":true},` +
+		`"q-master":{"ticket":"q/old","at":"2026-12-14T09:04:00Z","mode":"on","session":"old","master_delivered":true}}}`
+	marks := func() map[string]queue.Wake {
+		t.Helper()
+		if err := os.WriteFile(b.statePath(), []byte(state), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		b.round(t)
+		data, err := os.ReadFile(b.statePath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct {
+			Wakes map[string]queue.Wake `json:"wakes"`
+		}
+		if err := json.Unmarshal(data, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got.Wakes
+	}
+	if err := os.WriteFile(b.c.Queue.Paused, []byte("битая строка\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := queue.PauseMaster(b.c.Queue.Paused, "p-master", "токены кончаются", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	got := marks()
+	if _, kept := got["p-master"]; kept {
+		t.Fatalf("мастер на паузе: отметка осталась: %+v", got)
+	}
+	if _, kept := got["q-master"]; !kept {
+		t.Fatalf("чужая пауза стёрла отметку: %+v", got)
+	}
+	if changed, err := queue.ResumeMaster(b.c.Queue.Paused, "p-master"); err != nil || !changed {
+		t.Fatal(changed, err)
+	}
+	if _, kept := marks()["p-master"]; !kept {
+		t.Fatal("пауза снята, а отметка стёрта")
 	}
 }

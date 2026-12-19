@@ -55,6 +55,43 @@ func (a *app) queueCmd(ctx context.Context, args []string) error {
 		return err
 	}
 	switch cmd {
+	case "pause":
+		fl := flag.NewFlagSet("queue pause", flag.ContinueOnError)
+		by := fl.String("by", "", "имя сессии мастера")
+		reason := fl.String("reason", "", "слова пользователя о паузе")
+		parse(fl, rest)
+		if _, err := queue.PauseMaster(cfg.Queue.Paused, *by, *reason, time.Now()); err != nil {
+			return err
+		}
+		fmt.Fprintf(a.out, "пауза мастера %s записана\n", *by)
+		return nil
+	case "resume":
+		fl := flag.NewFlagSet("queue resume", flag.ContinueOnError)
+		by := fl.String("by", "", "имя сессии мастера")
+		parse(fl, rest)
+		changed, err := queue.ResumeMaster(cfg.Queue.Paused, *by)
+		if err != nil {
+			return err
+		}
+		if changed {
+			fmt.Fprintf(a.out, "пауза мастера %s снята\n", *by)
+		} else {
+			fmt.Fprintf(a.out, "мастер %s не был на паузе\n", *by)
+		}
+		return nil
+	case "paused":
+		parse(flag.NewFlagSet("queue paused", flag.ContinueOnError), rest)
+		rows, problems, err := queue.PausedRows(cfg.Queue.Paused)
+		if err != nil {
+			return err
+		}
+		for _, problem := range problems {
+			a.warn("queue", "строка списка пауз", "problem", problem)
+		}
+		for _, row := range rows {
+			fmt.Fprintln(a.out, row)
+		}
+		return nil
 	case "tick":
 		fl := flag.NewFlagSet("queue tick", flag.ContinueOnError)
 		dry := fl.Bool("dry-run", false, "показать ворота и уведомления без записи")
@@ -279,6 +316,14 @@ func (a *app) queueNotices(ctx context.Context, c *config.Config, judge *restart
 	for _, problem := range problems {
 		a.warn("queue", "строка списка замороженных", "problem", problem)
 	}
+	paused, pauseProblems, pausedErr := queue.ReadPaused(c.Queue.Paused)
+	if pausedErr != nil {
+		a.warn("queue", "список пауз", "err", pausedErr)
+		paused = nil // unreadable means no pauses for this pass
+	}
+	for _, problem := range pauseProblems {
+		a.warn("queue", "строка списка пауз", "problem", problem)
+	}
 	statePath := filepath.Join(a.dir("queue"), "state.json")
 	before, oldBytes, err := a.queueNoticeState(statePath, dry, now)
 	if err != nil {
@@ -303,6 +348,7 @@ func (a *app) queueNotices(ctx context.Context, c *config.Config, judge *restart
 		return nil
 	}
 	view := queueView(ctx, c, alive, judge, now, a, frozen, frozenErr)
+	view.Paused = func(master string) bool { return paused[master] }
 	a.queueBootGrace(&view, c.Queue.BootGrace.D())
 	notices := before.Step(tickets, view)
 	// A first-seen rejected ticket has no state when its journal is read above. Cache the result after Step creates it,
@@ -558,6 +604,20 @@ type queueJudge interface {
 	WakeFree(cfg *restart.Config, pid int, after time.Duration, now time.Time) (bool, error)
 }
 
+// queueFrozen — заморожен ли проект по прочитанному списку frozen; список не прочитан — ошибка frozenErr.
+func (a *app) queueFrozen(frozen map[string]bool, frozenErr error) func(string) (bool, error) {
+	return func(dir string) (bool, error) {
+		if frozenErr != nil {
+			return false, frozenErr
+		}
+		path, err := queue.FrozenPath(dir, a.home)
+		if path != "" { // ссылки не раскрылись — сверяем записанный путь; жалоба уже есть в чтении списка
+			return frozen[path], nil
+		}
+		return false, err
+	}
+}
+
 func queueView(ctx context.Context, c *config.Config, alive map[string]session.Info, judge queueJudge, now time.Time, a *app, frozen map[string]bool, frozenErr error) queue.View {
 	cfg := &c.Queue
 	live := slices.Clone(cfg.Live)
@@ -633,13 +693,7 @@ func queueView(ctx context.Context, c *config.Config, alive map[string]session.I
 		return info.ModTime().After(at)
 	}
 	return queue.View{Now: now, Home: a.home, Lead: c.Lead, Rest: cfg.Rest(), Log: a.log, CritCopyAfter: cfg.CritCopyAfter.D(),
-		Frozen: func(dir string) (bool, error) {
-			if frozenErr != nil {
-				return false, frozenErr
-			}
-			path, err := queue.FrozenPath(dir, a.home)
-			return frozen[path], err
-		},
+		Frozen:   a.queueFrozen(frozen, frozenErr),
 		Projects: func() []queue.Ticket { return a.queueWakeProjects(c) },
 		Serious:  func(project string) bool { return slices.Contains(live, project) },
 		Alive:    func(name string) bool { _, ok := alive[name]; return ok }, Free: free, WakeFree: wakeFree,

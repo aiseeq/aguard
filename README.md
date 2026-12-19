@@ -34,6 +34,7 @@ Run `aguard` without arguments to print the full usage, flags, and subcommands.
 - `aguard rm [--batch N] [--dirty BYTES] [--psi PERCENT] [--wait DURATION] PATH...` removes only the named paths in batches and waits for IO pressure; it refuses `/`, `$HOME` and its ancestors, paths outside `$HOME`, `/tmp`, and `/var/tmp`, and requires every entry to belong to the current uid. Defaults come from `[remove]` (2000 files, 64 MiB Dirty+Writeback, PSI io full avg10 below 1%, at most 30 s per wait).
 - `aguard memory tick` samples session memory; `report` reviews the recorded peaks; `evictors [-since 24h] [-top 15] [-json]` ranks anon-growth candidates during intervals when other cgroups in the user's slice gained swap.
 - `aguard restart ask -pid N` asks whether `cl` may restart a session; useful for inspecting one decision.
+- `aguard restart wave` shows how the first restart on the installed Claude Code version went; after a failed one all restarts stop until `aguard restart wave -clear -why TEXT`.
 - `aguard waits tick` processes transcript wait and failure events; `report` summarizes them.
 - `aguard compact tick` evaluates idle sessions for compaction or reset; `report` reviews decisions and outcomes.
 - `aguard disk tick`, `retro`, `traces`, and `report` inspect disk growth and retained work traces, including historical estimates.

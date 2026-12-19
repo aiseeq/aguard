@@ -273,6 +273,7 @@ type View struct {
 	Projects             func() []Ticket
 	Cwd                  func(string) string
 	Frozen               func(string) (bool, error)
+	Paused               func(master string) bool
 	Log                  *slog.Logger // пропуски проекта при ошибке источника: сам источник пишет предупреждение
 	AdminNext            func(string, string) (Ticket, bool, error)
 	AdminFor             func(string) string
@@ -302,7 +303,7 @@ const wakeRearmAfter = time.Hour
 
 const wakeFormatCurrent = 2
 
-const wakeLine = "есть работа: tk next. Первый тикет не взять: ждёт внешнего (срок, человек, чужой тикет) — tk wait <X> --until <когда и чего>; ждёт своего тикета ID — tk set <ID> --blocks <X>, X — первый; просто не сейчас — оставь открытым, но админу уйдёт «встал»"
+const wakeLine = "есть работа: tk next. Первый тикет не взять: ждёт внешнего (срок, человек, чужой тикет) — tk wait <X> --until <когда и чего>; ждёт своего тикета ID — tk set <ID> --blocks <X>, X — первый; просто не сейчас — оставь открытым, но админу уйдёт «встал». Пауза по словам пользователя: aguard queue pause --by <имя> --reason '<его слова>'; снять: aguard queue resume --by <имя>"
 
 // StatusTransferred — состояние строки .transferred.jsonl: тикет ушёл во внешний трекер, у него только заказчик и ключ.
 const StatusTransferred = "перенесён"

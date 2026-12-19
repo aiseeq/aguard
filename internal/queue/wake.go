@@ -22,6 +22,7 @@ func wakeBusy(notices []Notice) map[string]bool {
 
 // wakeNotices будит свободных живых мастеров, у которых tk next показывает работу.
 func (s *State) wakeNotices(ts []Ticket, v View, notices []Notice) []Notice {
+	clearPausedWakes(s, v)
 	if v.Next == nil || v.Session == nil || v.WakeFree == nil || v.Free == nil {
 		return nil
 	}
@@ -37,6 +38,9 @@ func (s *State) wakeNotices(ts []Ticket, v View, notices []Notice) []Notice {
 	busy := wakeBusy(notices)
 	var out []Notice
 	for _, master := range slices.Sorted(maps.Keys(masters)) {
+		if pausedMaster(v, master) {
+			continue
+		}
 		if busy[master] || !alive(v, master) || !v.Free(master) || !v.WakeFree(master) {
 			continue
 		}
@@ -59,6 +63,19 @@ func (s *State) wakeNotices(ts []Ticket, v View, notices []Notice) []Notice {
 	}
 	return out
 }
+
+func clearPausedWakes(s *State, v View) {
+	if v.Paused == nil {
+		return
+	}
+	for master := range s.Wakes {
+		if v.Paused(master) {
+			delete(s.Wakes, master)
+		}
+	}
+}
+
+func pausedMaster(v View, master string) bool { return v.Paused != nil && v.Paused(master) }
 
 // wakeBlocked проверяет, держит ли первый тикет найденная незакрытая задача этого прохода.
 func wakeBlocked(ticket Ticket, ts []Ticket, v View) bool {

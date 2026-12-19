@@ -87,6 +87,10 @@ func (l launcher) pauseTick(cfg config, now time.Time, pid int, a restart.Answer
 	say := func(line string) { journal(cfg.Restart.Journal, now, fmt.Sprintf("%s pid=%d: %s", name, pid, line)) }
 	if l.pause.waits(a.SessionID) {
 		a.Compact, a.Reset = false, false // сброс потерял бы «продолжай», сжатие перед перезапуском ни к чему
+		if a.Wave != "" {
+			l.giveUpWavePause(pid, name, a, say)
+			return a
+		}
 		if a.Restart && l.console != nil && l.console.idle(time.Now()) < pauseInput {
 			a.Restart = false
 			a.Against = append(a.Against, restart.Reason{Code: "tty", Text: "ввод в терминал после письма-паузы"})
@@ -107,7 +111,7 @@ func (l launcher) pauseTick(cfg config, now time.Time, pid int, a restart.Answer
 		return a
 	}
 	mode := cfg.pauseMode(name)
-	if mode == modeOff || a.Restart || a.Compact || a.Reset {
+	if mode == modeOff || a.Wave != "" || a.Restart || a.Compact || a.Reset {
 		return a
 	}
 	info, err := os.Lstat(l.claude) // ссылка на бинарник версии меняется при установке новой
@@ -130,6 +134,17 @@ func (l launcher) pauseTick(cfg config, now time.Time, pid int, a restart.Answer
 	l.pause.Waiting = true
 	say("письмо-пауза отправлено: " + a.Running + " → " + a.Installed)
 	return a
+}
+
+// giveUpWavePause — волна на версию остановлена: беседа на паузе продолжает сразу, не дожидаясь pauseHold.
+func (l launcher) giveUpWavePause(pid int, name string, a restart.Answer, say func(string)) {
+	if reason := (restart.Reason{Code: "wave", Text: a.Wave}); !slices.Contains(a.Against, reason) {
+		a.Against = append([]restart.Reason{reason}, a.Against...)
+	}
+	l.giveUpPause(pid, name, a, say)
+	if !l.pause.Waiting { // после исправления той же версии письмо-пауза снова возможно: не Over
+		*l.pause = pauseNote{}
+	}
 }
 
 // giveUpPause — перезапуск после письма-паузы не вышел: письмо «продолжай» и конец паузы; сбой письма — повтор на
