@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -265,6 +266,21 @@ func (c *Config) planItem(now time.Time, it *Item, live Live, st *UserState, sen
 		return c.planHeldItem(it, as, steps, cname, calive, creatorProcAlive, thresholdBlocked)
 	}
 	return c.planUnheldItem(now, it, as, steps, cname, calive, idx, sendB, deferB)
+}
+
+// MarkLiveCreators — запись, чей создатель ещё работает, занята им: graft merge в очереди или go test внутри папки
+// могут ничего не держать открытым, и поиск держателей по cwd и fd их не видит. Боец живёт всю работу, как и сессия:
+// его жизнь о записи ничего не говорит.
+func (c *Config) MarkLiveCreators(groups []Group, live Live) {
+	for gi := range groups {
+		for ii := range groups[gi].Items {
+			it := &groups[gi].Items[ii]
+			if it.Busy || !creatorProcessAlive(it, live) || slices.Contains(c.Fighters, it.Entry.Owner.Proc.Comm) {
+				continue
+			}
+			it.Busy, it.BusyCommand, it.BusyPid = true, it.Entry.Owner.Proc.Comm, it.Entry.Owner.Proc.Pid
+		}
+	}
 }
 
 func creatorProcessAlive(it *Item, live Live) bool {

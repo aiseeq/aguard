@@ -374,12 +374,29 @@ func TestTmpMarkHoldersWarnsAndLeavesEntriesUnmarked(t *testing.T) {
 		t.Fatal(err)
 	}
 	groups := []policy.Group{{Items: []policy.Item{{Entry: record.Entry{Path: "/tmp/test"}}}}}
-	a.markTmpHolders(root, groups)
+	cfg := policy.Default(t.TempDir())
+	a.markTmpHolders(root, &cfg, groups, tmpInUseLive{})
 	if groups[0].Items[0].Busy || !strings.Contains(logs.String(), "занятость записей не проверена") {
 		t.Fatalf("ошибка обхода не оставила чистую запись с предупреждением: busy=%v log=%s",
 			groups[0].Items[0].Busy, logs.String())
 	}
 }
+
+// Создатель жив, но внутри записи ничего не держит: обход /proc его не находит, занятость — по самому создателю.
+func TestTmpMarkHoldersCountsLiveCreator(t *testing.T) {
+	a, _ := quietObservedApp(t)
+	cfg := policy.Default(t.TempDir())
+	groups := []policy.Group{{Items: []policy.Item{{Entry: record.Entry{Path: filepath.Join(t.TempDir(), "graft-merge-1"),
+		Owner: &record.Owner{Proc: record.Proc{Pid: 4242, Start: "777", Comm: "graft"}}}}}}}
+	a.markTmpHolders(t.TempDir(), &cfg, groups, tmpCreatorLive{})
+	if it := groups[0].Items[0]; !it.Busy || it.BusyCommand != "graft" || it.BusyPid != 4242 {
+		t.Fatalf("живой создатель не назван держателем: %+v", it)
+	}
+}
+
+type tmpCreatorLive struct{ tmpInUseLive }
+
+func (tmpCreatorLive) ProcAlive(pid int, start string) bool { return pid == 4242 && start == "777" }
 
 type tmpInUseLive struct {
 	creator, lead policy.Target
