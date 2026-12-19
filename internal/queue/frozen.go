@@ -36,9 +36,13 @@ func ReadFrozen(path, home string) (map[string]bool, []string, error) {
 		}
 		problem := frozenFieldsProblem(text)
 		dir, err := FrozenPath(akitfrozen.LinePath(text), home)
-		if err != nil {
+		switch {
+		case dir == "":
 			problem = fmt.Sprintf("путь не разобран (%v), строка не учтена", err)
-		} else {
+		case err != nil:
+			problem = fmt.Sprintf("ссылки в пути не раскрыты (%v), проект заморожен по записанному пути", err)
+		}
+		if dir != "" {
 			result[dir] = true
 		}
 		if problem != "" {
@@ -52,13 +56,21 @@ func ReadFrozen(path, home string) (map[string]bool, []string, error) {
 }
 
 // FrozenPath — папка проекта для сверки со списком замороженных: ~/ и ссылки раскрыты. Папки нет на диске — путь как
-// записан: запись о ней остаётся в силе.
+// записан: запись о ней остаётся в силе. Ссылки не раскрылись по другой причине — путь как записан и ошибка.
+// Относительный путь не годится: пустая строка и ошибка.
 func FrozenPath(dir, home string) (string, error) {
 	resolved, err := akitfrozen.ResolveListedPath(dir, home)
-	if errors.Is(err, fs.ErrNotExist) {
-		return filepath.Clean(policy.ExpandHome(dir, home)), nil
+	if err == nil {
+		return resolved, nil
 	}
-	return resolved, err
+	written := filepath.Clean(policy.ExpandHome(dir, home))
+	switch {
+	case !filepath.IsAbs(written):
+		return "", err
+	case errors.Is(err, fs.ErrNotExist):
+		return written, nil
+	}
+	return written, err
 }
 
 // frozenFieldsProblem — жалоба на поля строки; проект она не размораживает.

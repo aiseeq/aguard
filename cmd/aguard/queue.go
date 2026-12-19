@@ -638,7 +638,10 @@ func queueView(ctx context.Context, c *config.Config, alive map[string]session.I
 				return false, frozenErr
 			}
 			path, err := queue.FrozenPath(dir, a.home)
-			return frozen[path], err
+			if path != "" { // ссылки не раскрылись — сверяем записанный путь; жалоба уже есть в чтении списка
+				return frozen[path], nil
+			}
+			return false, err
 		},
 		Projects: func() []queue.Ticket { return a.queueWakeProjects(c) },
 		Serious:  func(project string) bool { return slices.Contains(live, project) },

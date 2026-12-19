@@ -632,3 +632,24 @@ func TestQueueFrozenThroughSymlink(t *testing.T) {
 		}
 	}
 }
+
+// TestQueueFrozenUnresolvedPath — путь не раскрывается (петля ссылок): проект остаётся замороженным, в журнале жалоба.
+func TestQueueFrozenUnresolvedPath(t *testing.T) {
+	b := newQueueBench(t, "[]", "[]")
+	loop := filepath.Join(b.dir, "петля")
+	if err := os.Symlink(loop, loop); err != nil {
+		t.Fatal(err)
+	}
+	list := filepath.Join(b.dir, "frozen")
+	if err := os.WriteFile(list, []byte(loop+"\tлид\t2026-12-19\tпричина\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	frozen, problems, err := queue.ReadFrozen(list, b.a.home)
+	if err != nil || len(problems) != 1 || !strings.Contains(problems[0], "заморожен по записанному пути") {
+		t.Fatal(problems, err)
+	}
+	v := queueView(t.Context(), b.c, nil, fakeJudge{}, time.Now(), b.a, frozen, nil)
+	if yes, err := v.Frozen(loop); err != nil || !yes {
+		t.Fatalf("проект с нераскрытой ссылкой: заморожен=%v err=%v", yes, err)
+	}
+}
