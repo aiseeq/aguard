@@ -639,7 +639,7 @@ func TestSaidStopMidWorkerPick(t *testing.T) {
 			}
 			pick := answer{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, b.home("work")), 0}
 			args := b.worker(t, pick, pick)
-			if err := os.WriteFile(filepath.Join(b.dir, "worker", stage.sleep), []byte("5"), 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(b.dir, "worker", stage.sleep), []byte("600"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			ctx, cancel := context.WithCancel(context.Background())
