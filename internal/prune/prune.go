@@ -1453,20 +1453,36 @@ func removeOwnedAtWithOpen(ctx context.Context, parentFD int, name string, rootD
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return unlinkOwnedEntry(ctx, parentFD, name, st.Blocks*512, afterUnlink)
 	}
-	if err := openOwnClosedDir(parentFD, name, st.Mode); err != nil {
+	if err := openOwnClosedDir(parentFD, name, st, rootDev, rootMount, openDir); err != nil {
 		return err
 	}
 	return removeOwnedDirectoryAt(ctx, parentFD, name, rootDev, rootMount, uid, afterUnlink, openDir)
 }
 
 // openOwnClosedDir возвращает владельцу доступ к каталогу без чтения или обхода: такие оставляют тесты на отказ
-// доступа, и без этого дерево не удалить. Владелец уже сверен; запрет одной записи (0500) бывает намеренным и остаётся.
-func openOwnClosedDir(parentFD int, name string, mode uint32) error {
+// доступа, и без этого дерево не удалить. Права меняются у сверенного каталога, а не у имени: имя могли подменить
+// после сверки. Запрет одной записи (0500) бывает намеренным и остаётся.
+func openOwnClosedDir(parentFD int, name string, checked unix.Stat_t, rootDev, rootMount uint64, openDir func(int, string, int, uint32) (int, error)) error {
 	const readAndSearch = unix.S_IRUSR | unix.S_IXUSR
-	if mode&readAndSearch == readAndSearch {
+	if checked.Mode&readAndSearch == readAndSearch {
 		return nil
 	}
-	if err := unix.Fchmodat(parentFD, name, mode&0o7777|unix.S_IRWXU, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	fd, err := openDir(parentFD, name, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return fmt.Errorf("open closed directory %s: %w", name, err)
+	}
+	defer unix.Close(fd)
+	var actual unix.Stat_t
+	if err := unix.Fstat(fd, &actual); err != nil {
+		return fmt.Errorf("stat closed directory %s: %w", name, err)
+	}
+	if actual.Dev != checked.Dev || actual.Ino != checked.Ino || actual.Uid != checked.Uid {
+		return fmt.Errorf("directory name %s no longer names the checked inode", name)
+	}
+	if err := verifyDirectoryMount(fd, name, rootDev, rootMount); err != nil {
+		return err
+	}
+	if err := unix.Fchmodat(fd, "", actual.Mode&0o7777|unix.S_IRWXU, unix.AT_EMPTY_PATH); err != nil {
 		return fmt.Errorf("open access to owned directory %s: %w", name, err)
 	}
 	return nil
