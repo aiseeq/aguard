@@ -295,7 +295,7 @@ func (c *Config) liveHolder(it *Item, live Live) (comm string, pid int, alive bo
 		return "", 0, false
 	}
 	holds := func(pid int, start string) bool {
-		return pid > 0 && start != "" && (o.Session == nil || pid != o.Session.Pid) && live.ProcAlive(pid, start)
+		return (o.Session == nil || pid != o.Session.Pid) && live.ProcAlive(pid, start)
 	}
 	if holds(o.Proc.Pid, o.Proc.Start) {
 		return o.Proc.Comm, o.Proc.Pid, true

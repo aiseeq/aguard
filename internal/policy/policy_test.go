@@ -482,9 +482,16 @@ func TestMarkLiveCreatorsCountsCallerOfMktemp(t *testing.T) {
 			if got.Busy != tc.busy || tc.busy && (got.BusyPid != caller || got.BusyCommand != "bash") {
 				t.Fatalf("занята = %v (%s, pid %d), ждали %v", got.Busy, got.BusyCommand, got.BusyPid, tc.busy)
 			}
-			send, _ := c.Plan(t0, groups, live, &UserState{}, 1)
+			st := &UserState{}
+			send, _ := c.Plan(t0, groups, live, st, 1)
 			if len(send) != 1 {
 				t.Fatalf("сводок %d, ждали 1", len(send))
+			}
+			// Занятая запись остаётся у создателя, свободная копит письма до следующей ступени.
+			for key, as := range st.Alerts {
+				if (as.Sent == 0) != tc.busy {
+					t.Fatalf("%s: писем к ступени %d при занятости %v", key, as.Sent, tc.busy)
+				}
 			}
 			if msg := c.Message(&send[0], t0, false); strings.Contains(msg, "rm -rf") == tc.busy {
 				t.Fatalf("совет удалить при занятости %v: %s", tc.busy, msg)
