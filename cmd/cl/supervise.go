@@ -624,6 +624,44 @@ func (l launcher) ask(pid int, argsProblem, stale string, typed bool) (restart.A
 // journalKeys — ключи последних строк журнала: решения о перезапуске, сжатии и сбросе пишутся один раз на решение.
 type journalKeys struct {
 	verdict, compact, reset, stale string
+	decision                       journalDecision
+	against                        map[string]bool // коды доводов, уже записанные при этом решении
+	key                            string          // Answer.Key прошлого ответа
+	noted                          bool            // консоль писала в журнал, строки решения после неё ещё нет
+}
+
+// verdictAnswered — ключ verdict, когда aguard ответил; после ошибки первая строка решения пишется снова.
+const verdictAnswered = "answered"
+
+// journalDecision — решение без доводов: набор доводов меняется на каждом ходе сессии, и строка на каждую смену
+// давала 20,7 из 23,6 МБ журнала (тикет cl-journal-growth).
+type journalDecision struct {
+	restart, fresh, argsStale       bool
+	name                            string
+	running, installed, mode, stale string
+}
+
+// journalVerdict пишет строку решения, когда оно сменилось или появился довод, которого при нём ещё не было. После записи
+// консоли (окно доверия) строку даёт любая смена доводов и только она: по этой строке cllog видит, что claude прошёл окно.
+func (k *journalKeys) journalVerdict(cfg config, name string, pid int, a restart.Answer) {
+	d := journalDecision{a.Restart, a.Fresh, a.ArgsStale, name, a.Running, a.Installed, cfg.Restart.Mode, a.Stale}
+	answered, moved := k.verdict == verdictAnswered, k.key != a.Key
+	k.verdict, k.key = verdictAnswered, a.Key
+	if answered && k.noted && !moved {
+		return
+	}
+	news := !answered || k.noted || k.decision != d
+	if !answered || k.decision != d {
+		k.decision, k.against = d, map[string]bool{}
+	}
+	for _, r := range a.Against {
+		news = news || !k.against[r.Code]
+		k.against[r.Code] = true
+	}
+	k.noted = false
+	if news {
+		journal(cfg.Restart.Journal, time.Now(), journalLine(cfg.Restart.Mode, name, pid, a))
+	}
 }
 
 // next — что делать с сессией по ответу aguard: перезапуск (act) важнее сжатия, сжатие — сброса. aguard не ответил —
@@ -635,7 +673,10 @@ func (l *launcher) next(cfg config, now time.Time, pid int, a restart.Answer, as
 			fmt.Sprintf("%s pid=%d %s: aguard не ответил (%v) — не перезапускаю и не сжимаю", name, pid, cfg.Restart.Mode, askErr))
 		return outcome{}, last
 	}
-	last.verdict = journalOnce(cfg, last.verdict, a.Key, journalLine(cfg.Restart.Mode, name, pid, a))
+	if l.console != nil && l.console.noted.Swap(false) {
+		last.noted = true
+	}
+	last.journalVerdict(cfg, name, pid, a)
 	if restarts(cfg, a) {
 		journal(cfg.Restart.Journal, now, fmt.Sprintf("%s pid=%d: %s", name, pid, cllog.Restart(a.SessionID, a.Installed)))
 		return outcome{restart: true, sessionID: a.SessionID, name: name, version: a.Installed, at: now, lost: a.Lost}, last

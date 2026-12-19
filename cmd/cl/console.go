@@ -55,6 +55,8 @@ type console struct {
 	// note — строка в журнал cl: сбой консоли (claude вышел, а ввод ещё шёл; окно или терминал не вернулись) и
 	// сделанное за человека (окно доверия, trust.go).
 	note func(string)
+	// noted — после последней строки решения в журнал писала консоль (journalVerdict).
+	noted atomic.Bool
 	// trustProcessed — test synchronization after trustWatch has examined output from the PTY.
 	trustProcessed func()
 }
@@ -107,6 +109,7 @@ func (c *console) report(what string, err error) {
 func (c *console) say(s string) {
 	if c.note != nil {
 		c.note(s)
+		c.noted.Store(true)
 	}
 }
 
