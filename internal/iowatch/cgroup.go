@@ -14,7 +14,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/cgroupstats"
 	"github.com/aiseeq/aguard/internal/evictors"
-	"github.com/aiseeq/akit/proc"
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 // cgroupLeavesEvery — как часто дерево cgroup обходится заново без повода: лист мог получить

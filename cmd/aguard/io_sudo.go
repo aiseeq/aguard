@@ -17,7 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/aiseeq/aguard/internal/iowatch"
-	"github.com/aiseeq/akit/proc"
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 var (

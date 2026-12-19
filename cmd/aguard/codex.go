@@ -17,7 +17,7 @@ import (
 	"github.com/aiseeq/aguard/internal/bgtask"
 	"github.com/aiseeq/aguard/internal/codexwatch"
 	"github.com/aiseeq/aguard/internal/guide"
-	"github.com/aiseeq/akit/codexlimit"
+	"github.com/aiseeq/akit/v2/codexlimit"
 )
 
 // codexReadTimeout — срок одного вызова app-server: отвечает меньше чем за 8 с (замер 02.11), как в dreamstats.

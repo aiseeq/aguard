@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/record"
-	"github.com/aiseeq/akit/pressure"
+	"github.com/aiseeq/akit/v2/pressure"
 )
 
 const (

@@ -1,6 +1,6 @@
 package policy
 
-import "github.com/aiseeq/akit/pressure"
+import "github.com/aiseeq/akit/v2/pressure"
 
 // Factor — множитель порога: 1 в норме, pressure.factor под давлением.
 func (c *Config) Factor(p pressure.Memory) float64 {

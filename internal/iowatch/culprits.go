@@ -11,7 +11,7 @@ import (
 	"strings"
 
 	"github.com/aiseeq/aguard/internal/ioroute"
-	"github.com/aiseeq/akit/proc"
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 // Culprits — кто дал I/O в детальных записях: сумма по имени процесса и cgroup.

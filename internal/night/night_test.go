@@ -175,3 +175,22 @@ func TestMachineMasterTrustEventsFromNovember17Log(t *testing.T) {
 		}
 	}
 }
+
+// Прошлая ночь ещё идёт: письмо о нестартовавшем Сне называет её и не обещает запасной Сон в 03:10.
+func TestDreamSignalNamesPreviousNight(t *testing.T) {
+	cfg := Default("/home/u")
+	cfg.DigestBy = "23:59"
+	signals := Check(local(3, 0), cfg, Facts{DreamPrevRunning: true})
+	if len(signals) != 1 {
+		t.Fatalf("%+v", signals)
+	}
+	text := signals[0].Text
+	for _, want := range []string{"Прошлая ночь", "/finished", "ждёт конца прошлой ночи", "не позже 06:10"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("нет %q в письме: %s", want, text)
+		}
+	}
+	if strings.Contains(text, "aguard сам запустит") {
+		t.Fatalf("письмо обещает запуск в срок: %s", text)
+	}
+}

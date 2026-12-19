@@ -19,7 +19,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/iowatch"
-	"github.com/aiseeq/akit/proc"
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 // journalLagEvent is the stable public/report representation of a grouped journal delay.

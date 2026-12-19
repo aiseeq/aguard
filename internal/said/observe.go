@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aiseeq/akit/transcript"
+	"github.com/aiseeq/akit/v2/transcript"
 
 	"github.com/aiseeq/aguard/internal/statefile"
 	"github.com/aiseeq/aguard/internal/tail"

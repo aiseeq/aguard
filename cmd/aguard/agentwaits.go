@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/session"
 
 	"github.com/aiseeq/aguard/internal/agentwait"
 	"github.com/aiseeq/aguard/internal/names"

@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/screen"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // facts — всё, что известно о живой сессии к решению о перезапуске.

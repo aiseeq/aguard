@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/restart"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 const (

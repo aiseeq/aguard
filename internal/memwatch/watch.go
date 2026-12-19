@@ -16,8 +16,8 @@ import (
 	"github.com/aiseeq/aguard/internal/ceiling"
 	"github.com/aiseeq/aguard/internal/daily"
 	"github.com/aiseeq/aguard/internal/policy"
-	"github.com/aiseeq/akit/proc"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/proc"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // Config — раздел [memory] конфига aguard.

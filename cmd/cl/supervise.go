@@ -18,8 +18,8 @@ import (
 
 	"github.com/aiseeq/aguard/internal/cllog"
 	"github.com/aiseeq/aguard/internal/restart"
-	"github.com/aiseeq/akit/proc"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/proc"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // launcher — запуск claude под присмотром cl: claude — дочерний процесс в своём scope, cl ждёт его выхода и раз в

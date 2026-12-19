@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/guide"
-	"github.com/aiseeq/akit/deliver"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/deliver"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 var errQuiet = errors.New("aguard тихий режим")

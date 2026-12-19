@@ -23,8 +23,8 @@ import (
 	"github.com/aiseeq/aguard/internal/orphans"
 	"github.com/aiseeq/aguard/internal/queue"
 	"github.com/aiseeq/aguard/internal/restart"
-	"github.com/aiseeq/akit/queuegate"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/queuegate"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 type queueTicketJSON struct {
@@ -633,7 +633,13 @@ func queueView(ctx context.Context, c *config.Config, alive map[string]session.I
 		return info.ModTime().After(at)
 	}
 	return queue.View{Now: now, Home: a.home, Lead: c.Lead, Rest: cfg.Rest(), Log: a.log, CritCopyAfter: cfg.CritCopyAfter.D(),
-		Frozen:   func(dir string) (bool, error) { return frozen[filepath.Clean(dir)], frozenErr },
+		Frozen: func(dir string) (bool, error) {
+			if frozenErr != nil {
+				return false, frozenErr
+			}
+			path, err := queue.FrozenPath(dir, a.home)
+			return frozen[path], err
+		},
 		Projects: func() []queue.Ticket { return a.queueWakeProjects(c) },
 		Serious:  func(project string) bool { return slices.Contains(live, project) },
 		Alive:    func(name string) bool { _, ok := alive[name]; return ok }, Free: free, WakeFree: wakeFree,

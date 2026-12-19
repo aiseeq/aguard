@@ -19,8 +19,8 @@ import (
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/disk"
 	"github.com/aiseeq/aguard/internal/policy"
-	"github.com/aiseeq/akit/proc"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/proc"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // liveNamed — живые сессии с сокетами: первая — pid теста, вторая — его родителя (реестр — по файлу на pid).

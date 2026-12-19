@@ -11,7 +11,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/orphans"
-	"github.com/aiseeq/akit/proc"
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 func applyOrphansProgress(trees []orphans.Tree, measures map[string]orphans.Measurement, st *orphans.State, now time.Time, awake, window time.Duration) {

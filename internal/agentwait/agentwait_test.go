@@ -21,8 +21,8 @@ import (
 
 	"github.com/aiseeq/aguard/internal/statefile"
 
-	"github.com/aiseeq/akit/transcript"
-	"github.com/aiseeq/akit/transcript/waits"
+	"github.com/aiseeq/akit/v2/transcript"
+	"github.com/aiseeq/akit/v2/transcript/waits"
 )
 
 var stamp = time.Date(2026, 10, 27, 10, 0, 0, 0, time.UTC)

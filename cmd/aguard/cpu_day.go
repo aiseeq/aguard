@@ -20,8 +20,8 @@ import (
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/aguard/internal/record"
-	"github.com/aiseeq/akit/pressure"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/pressure"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 const loadLimitMinutes = 30
@@ -414,7 +414,11 @@ func (d loadLimitDay) message(past []pastLoadRow, skipped int) string {
 	if d.GraftUnowned > 0 {
 		fmt.Fprintf(&b, "graft-heavy без хозяина — %.1f%%\n", d.GraftUnowned*100/total)
 	}
-	b.WriteString("Допуски graft с --past-load:\n")
+	if len(past) == 0 {
+		b.WriteString("Допуски graft с --past-load: нет\n")
+	} else {
+		b.WriteString("Допуски graft с --past-load:\n")
+	}
 	for _, r := range past {
 		fmt.Fprintf(&b, "%s\t%d\t%s\n", r.Project, r.Count, r.Reason)
 	}

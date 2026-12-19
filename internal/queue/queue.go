@@ -19,8 +19,8 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/record"
-	"github.com/aiseeq/akit/queuegate"
-	"github.com/aiseeq/akit/taskstate"
+	"github.com/aiseeq/akit/v2/queuegate"
+	"github.com/aiseeq/akit/v2/taskstate"
 )
 
 type Row struct {

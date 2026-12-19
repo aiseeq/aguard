@@ -26,7 +26,7 @@ import (
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/record"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // sshTimeout — замер PC целиком; не успел — замера нет, окно PC ждёт следующего.

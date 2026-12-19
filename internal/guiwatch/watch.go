@@ -26,7 +26,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/iowatch"
-	"github.com/aiseeq/akit/proc"
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 type Sample struct {

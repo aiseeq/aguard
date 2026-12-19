@@ -6,7 +6,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // Кривой memory.max: loadConfig отдаёт роли, но с ошибкой — вызывающие считают конфиг битым.

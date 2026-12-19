@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aiseeq/akit/pressure"
+	"github.com/aiseeq/akit/v2/pressure"
 )
 
 const userSlice = "/user.slice/user-1000.slice/user@1000.service"

@@ -136,21 +136,6 @@ func (r Rate) WeekPct(usd float64) float64 {
 	return usd * r.PlanUSD / r.APIWeek
 }
 
-func Provider(model string) string {
-	switch {
-	case strings.HasPrefix(model, "claude-"):
-		return "anthropic"
-	case strings.HasPrefix(model, "gpt-"):
-		return "openai"
-	case strings.HasPrefix(model, "deepseek-"):
-		return "ollama"
-	case strings.HasPrefix(model, "waibee/"):
-		return "waibee"
-	default:
-		return ""
-	}
-}
-
 // FormatPct uses cents below ten percent and whole percentages from ten up.
 func FormatPct(pct float64) string {
 	rounded := math.Round(pct*100) / 100

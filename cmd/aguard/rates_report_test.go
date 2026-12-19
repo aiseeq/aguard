@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aiseeq/akit/price"
+	"github.com/aiseeq/akit/v2/price"
 
 	"github.com/aiseeq/aguard/internal/compact"
 	"github.com/aiseeq/aguard/internal/config"

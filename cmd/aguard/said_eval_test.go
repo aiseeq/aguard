@@ -13,9 +13,9 @@ import (
 
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/said"
-	"github.com/aiseeq/akit/oneshot"
-	"github.com/aiseeq/akit/price"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/oneshot"
+	"github.com/aiseeq/akit/v2/price"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 func TestSaidEvalReplay(t *testing.T) {

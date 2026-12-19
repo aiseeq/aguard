@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aiseeq/akit/transcript/waits"
+	"github.com/aiseeq/akit/v2/transcript/waits"
 )
 
 // transcriptFacts — незакрытая работа процесса по его транскрипту (~/.claude/projects/<проект>/<сессия>.jsonl),

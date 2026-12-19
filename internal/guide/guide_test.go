@@ -509,7 +509,7 @@ func TestOnlyApprovedDeliveryChannelsAndCommands(t *testing.T) {
 			if name == "net" && !allowedNet[filepath.ToSlash(rel)] {
 				t.Errorf("%s: импорт net не разрешён; новый канал или команда — добавить в список осознанно", rel)
 			}
-			if name == "github.com/aiseeq/akit/deliver" {
+			if name == "github.com/aiseeq/akit/v2/deliver" {
 				alias := filepath.Base(name)
 				if imp.Name != nil {
 					alias = imp.Name.Name
@@ -523,7 +523,7 @@ func TestOnlyApprovedDeliveryChannelsAndCommands(t *testing.T) {
 				fnName = fn.Name.Name
 			}
 			if selector, ok := n.(*ast.SelectorExpr); ok && selector.Sel.Name == "Send" {
-				if id, ok := selector.X.(*ast.Ident); ok && imports[id.Name] == "github.com/aiseeq/akit/deliver" {
+				if id, ok := selector.X.(*ast.Ident); ok && imports[id.Name] == "github.com/aiseeq/akit/v2/deliver" {
 					if filepath.ToSlash(rel) != "cmd/aguard/send.go" {
 						t.Errorf("%s: deliver.Send вне cmd/aguard/send.go", rel)
 					}
@@ -1172,7 +1172,7 @@ func parentCall(file *ast.File, node ast.Node) (*ast.CallExpr, bool) {
 	return found, found != nil
 }
 
-// akitSignal — функции akit/proc, которые шлют сигнал (go doc github.com/aiseeq/akit/proc): место прерывания, как Kill.
+// akitSignal — функции akit/proc, которые шлют сигнал (go doc github.com/aiseeq/akit/v2/proc): место прерывания, как Kill.
 var akitSignal = map[string]bool{"SignalChild": true, "SignalDescendant": true, "CancelByStop": true}
 
 type importerFunc func(string) (*types.Package, error)

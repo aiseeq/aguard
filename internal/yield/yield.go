@@ -11,7 +11,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/aiseeq/akit/pressure"
+	"github.com/aiseeq/akit/v2/pressure"
 )
 
 const (

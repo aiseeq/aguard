@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/screen"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // idleFacts — сессия, которую можно перезапускать: старая версия, ход закончен, давно тихо, ничего не идёт.

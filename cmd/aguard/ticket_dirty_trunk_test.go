@@ -16,7 +16,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/disk"
 	"github.com/aiseeq/aguard/internal/ioroute"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 type ticketTestLogBuffer struct {

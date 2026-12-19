@@ -17,7 +17,7 @@ import (
 	"github.com/aiseeq/aguard/internal/prune"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/yield"
-	"github.com/aiseeq/akit/proc"
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 var errClaudeTmpFailureState = errors.New("invalid claude-tmp failure state")

@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/orphans"
-	"github.com/aiseeq/akit/proc"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/proc"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 func TestOrphansRoundUsesFakeProcAndClockForProgressWindow(t *testing.T) {

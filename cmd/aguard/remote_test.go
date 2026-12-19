@@ -11,7 +11,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/remotebroken"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // Штатные переходы на ноут не создают писем владельцу или лиду; ssh остаётся настоящей поломкой.

@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aiseeq/akit/proc"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/proc"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 func TestRunListUnderFiltersLiveSessionsByPathComponent(t *testing.T) {

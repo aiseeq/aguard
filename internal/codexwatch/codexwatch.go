@@ -18,7 +18,7 @@ import (
 	"github.com/aiseeq/aguard/internal/bgtask"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/record"
-	"github.com/aiseeq/akit/deliver"
+	"github.com/aiseeq/akit/v2/deliver"
 )
 
 const (

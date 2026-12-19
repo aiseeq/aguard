@@ -10,7 +10,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/orphans"
-	"github.com/aiseeq/akit/proc"
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 func orphanMeasurements(trees []orphans.Tree, snap *proc.Snapshot, procRoot, cgroupRoot string, now time.Time,
