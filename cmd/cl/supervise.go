@@ -624,6 +624,40 @@ func (l launcher) ask(pid int, argsProblem, stale string, typed bool) (restart.A
 // journalKeys — ключи последних строк журнала: решения о перезапуске, сжатии и сбросе пишутся один раз на решение.
 type journalKeys struct {
 	verdict, compact, reset, stale string
+	decision                       journalDecision
+	against                        map[string]bool // коды доводов, уже записанные при этом решении
+	key                            string          // Answer.Key прошлого ответа
+}
+
+// journalDecision — решение без доводов: набор доводов меняется на каждом ходе сессии, и строка на каждую смену
+// давала 20,7 из 23,6 МБ журнала (тикет cl-journal-growth).
+type journalDecision struct {
+	restart, fresh, argsStale       bool
+	name                            string
+	running, installed, mode, stale string
+}
+
+// journalVerdict пишет строку решения, когда оно сменилось или появился довод, которого при нём ещё не было. verbose —
+// строка на каждую смену доводов: по ней cllog видит, что claude прошёл окно доверия.
+func (k *journalKeys) journalVerdict(cfg config, name string, pid int, a restart.Answer, verbose bool) {
+	line := journalLine(cfg.Restart.Mode, name, pid, a)
+	if verbose {
+		k.verdict = journalOnce(cfg, k.verdict, a.Key, line)
+		return
+	}
+	d := journalDecision{a.Restart, a.Fresh, a.ArgsStale, name, a.Running, a.Installed, cfg.Restart.Mode, a.Stale}
+	news := k.against == nil || k.verdict != k.key || k.decision != d // verdict другой — после ошибки
+	if news {
+		k.decision, k.against = d, map[string]bool{}
+	}
+	for _, r := range a.Against {
+		news = news || !k.against[r.Code]
+		k.against[r.Code] = true
+	}
+	k.verdict, k.key = a.Key, a.Key
+	if news {
+		journal(cfg.Restart.Journal, time.Now(), line)
+	}
 }
 
 // next — что делать с сессией по ответу aguard: перезапуск (act) важнее сжатия, сжатие — сброса. aguard не ответил —
@@ -635,7 +669,7 @@ func (l *launcher) next(cfg config, now time.Time, pid int, a restart.Answer, as
 			fmt.Sprintf("%s pid=%d %s: aguard не ответил (%v) — не перезапускаю и не сжимаю", name, pid, cfg.Restart.Mode, askErr))
 		return outcome{}, last
 	}
-	last.verdict = journalOnce(cfg, last.verdict, a.Key, journalLine(cfg.Restart.Mode, name, pid, a))
+	last.journalVerdict(cfg, name, pid, a, l.console != nil && l.console.noted.Load())
 	if restarts(cfg, a) {
 		journal(cfg.Restart.Journal, now, fmt.Sprintf("%s pid=%d: %s", name, pid, cllog.Restart(a.SessionID, a.Installed)))
 		return outcome{restart: true, sessionID: a.SessionID, name: name, version: a.Installed, at: now, lost: a.Lost}, last

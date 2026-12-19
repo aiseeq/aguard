@@ -352,9 +352,7 @@ func TestNext(t *testing.T) {
 		if out.restart {
 			t.Errorf("%s: %+v", c.name, out)
 		}
-		if _, again := l.next(cfg, now, 7, c.a, c.err, last); again != last {
-			t.Errorf("%s: ключ сменился на повторе: %+v", c.name, again)
-		}
+		l.next(cfg, now, 7, c.a, c.err, last) // повтор: вторую строку ловит подсчёт ниже
 	}
 	journalText := strings.Join(readLines(t, cfg.Restart.Journal), "\n")
 	for _, c := range cases {
@@ -372,6 +370,85 @@ func TestNext(t *testing.T) {
 	if out, _ := l.next(cfg, now, 7, yes, nil, journalKeys{}); out.restart {
 		t.Errorf("log — без перезапуска: %+v", out)
 	}
+}
+
+func TestNextJournalDeduplicatesAgainstCodes(t *testing.T) {
+	cfg := defaultConfig(t.TempDir())
+	cfg.Restart.Mode = modeLog
+	l := launcher{name: "x-master"}
+	now := time.Now()
+	answer := func(codes ...string) restart.Answer {
+		against := make([]restart.Reason, len(codes))
+		for i, code := range codes {
+			against[i] = restart.Reason{Code: code, Text: code}
+		}
+		return restart.Answer{Verdict: restart.Verdict{Against: against}, Key: "false,false," + strings.Join(codes, ","), Name: "x-master", Running: "2.1.1", Installed: "2.1.2"}
+	}
+	var last journalKeys
+	for _, a := range []restart.Answer{answer("busy"), answer("quiet_low"), answer("busy"), answer("quiet_low")} {
+		_, last = l.next(cfg, now, 7, a, nil, last)
+	}
+	_, last = l.next(cfg, now, 7, answer("quiet_low", "busy"), nil, last)
+	if got := len(readLines(t, cfg.Restart.Journal)); got != 2 {
+		t.Fatalf("повтор доводов или их перестановка: строк %d, хотели 2", got)
+	}
+
+	_, last = l.next(cfg, now, 7, answer("new_code"), nil, last)
+	if got := len(readLines(t, cfg.Restart.Journal)); got != 3 {
+		t.Fatalf("новый код довода: строк %d, хотели 3", got)
+	}
+
+	versionChange := answer("new_code")
+	versionChange.Installed = "2.1.3"
+	_, last = l.next(cfg, now, 7, versionChange, nil, last)
+	if got := len(readLines(t, cfg.Restart.Journal)); got != 4 {
+		t.Fatalf("новая установленная версия: строк %d, хотели 4", got)
+	}
+
+	yes := restart.Answer{Verdict: restart.Verdict{Restart: true}, Key: "true,false", Name: "x-master", Running: "2.1.1", Installed: "2.1.3"}
+	no := answer("new_code")
+	no.Installed = yes.Installed
+	_, last = l.next(cfg, now, 7, yes, nil, last)
+	_, last = l.next(cfg, now, 7, no, nil, last)
+	if got := len(readLines(t, cfg.Restart.Journal)); got != 6 {
+		t.Fatalf("нет → да → нет: строк %d, хотели 6", got)
+	}
+
+	_, last = l.next(cfg, now, 7, restart.Answer{}, errors.New("нет сокета"), last)
+	_, last = l.next(cfg, now, 7, answer("new_code"), nil, last)
+	_, _ = l.next(cfg, now, 7, answer("new_code"), nil, last)
+	if got := len(readLines(t, cfg.Restart.Journal)); got != 8 {
+		t.Fatalf("aguard не ответил и снова ответил: строк %d, хотели 8", got)
+	}
+}
+
+// Окно доверия посреди работы: cllog считает claude поднявшимся по строке решения после окна.
+func TestNextJournalAfterConsoleNote(t *testing.T) {
+	cfg := defaultConfig(t.TempDir())
+	cfg.Restart.Mode = modeLog
+	now := time.Now()
+	l := launcher{name: "x-master", console: &console{note: func(s string) { journal(cfg.Restart.Journal, now, s) }}}
+	installed := "2.1.2"
+	answer := func(code string) restart.Answer {
+		return restart.Answer{Verdict: restart.Verdict{Against: []restart.Reason{{Code: code, Text: code}}}, Key: code, Name: "x-master", Running: "2.1.1", Installed: installed}
+	}
+	var last journalKeys
+	step := func(code string, want int, what string) {
+		t.Helper()
+		_, last = l.next(cfg, now, 7, answer(code), nil, last)
+		if got := len(readLines(t, cfg.Restart.Journal)); got != want {
+			t.Fatalf("%s: строк %d, хотели %d", what, got, want)
+		}
+	}
+	step("busy", 1, "первая")
+	step("quiet_low", 2, "новый довод")
+	l.console.say("окно")
+	step("quiet_low", 3, "окно ещё стоит, доводы те же")
+	installed = "2.1.3"
+	l.console.say("окно: повтор нажатия")
+	step("quiet_low", 4, "окно ещё стоит, вышла новая версия")
+	step("busy", 5, "доводы сменились после окна")
+	step("quiet_low", 6, "после окна строка на каждую смену доводов")
 }
 
 func TestScreenAnswerWritesNoPTYBytes(t *testing.T) {

@@ -178,6 +178,7 @@ func lockWriter(dir string) (*os.File, error) {
 // Run работает на паре дескрипторов до отмены ctx и закрывает её. Ошибка — сторож не поднялся или дальше работать не
 // может (чтение fanotify, журнал после ротации); вызывающий берёт новую пару.
 func Run(ctx context.Context, cfg Config, pair trackfd.Pair, lg *slog.Logger) error {
+	FilterConnector(pair.Conn, lg)
 	fan, err := pollable(pair.Fan, "fanotify")
 	if err != nil {
 		pair.Close()
