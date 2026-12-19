@@ -106,7 +106,7 @@ func TestShorterThanIngestedAndYoungerAreSkipped(t *testing.T) {
 }
 
 func TestInodeReplacementInvalidatesCachedCheck(t *testing.T) {
-	f, d, h, _ := fixture(t, "same", "same")
+	f, d, h, now := fixture(t, "same", "same")
 	if _, err := run(t, h); err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestInodeReplacementInvalidatesCachedCheck(t *testing.T) {
 	if err := os.WriteFile(replacement, []byte("same"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	old := time.Now().Add(-200 * time.Hour)
+	old := now.Add(-200 * time.Hour)
 	_ = os.Chtimes(replacement, old, old)
 	if err := os.Rename(replacement, path); err != nil {
 		t.Fatal(err)
@@ -318,14 +318,14 @@ func TestZeroSecondPassAndReadBudget(t *testing.T) {
 		}
 	})
 	t.Run("budget", func(t *testing.T) {
-		f, d, h, _ := fixture(t, "1234", "1234")
+		f, d, h, now := fixture(t, "1234", "1234")
 		f2 := f
 		f2.ID = 2
 		f2.Path = filepath.Join(t.TempDir(), "22222222-2222-4222-8222-222222222222.jsonl")
 		if err := os.WriteFile(f2.Path, []byte("5678"), 0600); err != nil {
 			t.Fatal(err)
 		}
-		old := time.Now().Add(-200 * time.Hour)
+		old := now.Add(-200 * time.Hour)
 		_ = os.Chtimes(f2.Path, old, old)
 		d.files = append(d.files, f2)
 		d.raw[2] = "5678"
