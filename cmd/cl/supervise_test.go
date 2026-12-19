@@ -448,8 +448,7 @@ func TestNextJournalAfterConsoleNote(t *testing.T) {
 	l.console.say("окно: повтор нажатия")
 	step("quiet_low", 4, "окно ещё стоит, вышла новая версия")
 	step("busy", 5, "доводы сменились после окна")
-	step("quiet_low", 6, "довод новый при этой версии")
-	step("busy", 6, "строка после окна уже есть")
+	step("quiet_low", 6, "после окна строка на каждую смену доводов")
 }
 
 func TestScreenAnswerWritesNoPTYBytes(t *testing.T) {

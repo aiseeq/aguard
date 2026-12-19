@@ -55,7 +55,8 @@ type console struct {
 	// note — строка в журнал cl: сбой консоли (claude вышел, а ввод ещё шёл; окно или терминал не вернулись) и
 	// сделанное за человека (окно доверия, trust.go).
 	note func(string)
-	// noted — после последней строки решения в журнал писала консоль (journalVerdict).
+	// noted — при этом claude консоль писала в журнал (journalVerdict); ставится до записи: строка решения после неё
+	// не должна пойти по короткому правилу.
 	noted atomic.Bool
 	// trustProcessed — test synchronization after trustWatch has examined output from the PTY.
 	trustProcessed func()
@@ -108,8 +109,8 @@ func (c *console) report(what string, err error) {
 // say — строка в журнал; журнала нет (тест) — молча: консоль от этого не ломается.
 func (c *console) say(s string) {
 	if c.note != nil {
-		c.note(s)
 		c.noted.Store(true)
+		c.note(s)
 	}
 }
 
@@ -139,6 +140,7 @@ func (c *console) start(cmd *exec.Cmd, home string, blockAddDir bool, addDirs ..
 		return nil, fmt.Errorf("pty: %w", err)
 	}
 	c.drafted.Store(false) // новый claude — поле пусто
+	c.noted.Store(false)
 	c.noteUserAddDir(blockAddDir)
 	var trust *trustWatch
 	trust = newTrustWatchWithCallbacks(home, addDirs, func(win trustWindow) { c.handleTrustWindow(win, trust) }, trustWatchCallbacks{

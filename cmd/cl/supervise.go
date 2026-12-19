@@ -627,11 +627,7 @@ type journalKeys struct {
 	decision                       journalDecision
 	against                        map[string]bool // коды доводов, уже записанные при этом решении
 	key                            string          // Answer.Key прошлого ответа
-	noted                          bool            // консоль писала в журнал, строки решения после неё ещё нет
 }
-
-// verdictAnswered — ключ verdict, когда aguard ответил; после ошибки первая строка решения пишется снова.
-const verdictAnswered = "answered"
 
 // journalDecision — решение без доводов: набор доводов меняется на каждом ходе сессии, и строка на каждую смену
 // давала 20,7 из 23,6 МБ журнала (тикет cl-journal-growth).
@@ -641,26 +637,26 @@ type journalDecision struct {
 	running, installed, mode, stale string
 }
 
-// journalVerdict пишет строку решения, когда оно сменилось или появился довод, которого при нём ещё не было. После записи
-// консоли (окно доверия) строку даёт любая смена доводов и только она: по этой строке cllog видит, что claude прошёл окно.
-func (k *journalKeys) journalVerdict(cfg config, name string, pid int, a restart.Answer) {
-	d := journalDecision{a.Restart, a.Fresh, a.ArgsStale, name, a.Running, a.Installed, cfg.Restart.Mode, a.Stale}
-	answered, moved := k.verdict == verdictAnswered, k.key != a.Key
-	k.verdict, k.key = verdictAnswered, a.Key
-	if answered && k.noted && !moved {
+// journalVerdict пишет строку решения, когда оно сменилось или появился довод, которого при нём ещё не было. verbose —
+// строка на каждую смену доводов: по ней cllog видит, что claude прошёл окно доверия.
+func (k *journalKeys) journalVerdict(cfg config, name string, pid int, a restart.Answer, verbose bool) {
+	line := journalLine(cfg.Restart.Mode, name, pid, a)
+	if verbose {
+		k.verdict = journalOnce(cfg, k.verdict, a.Key, line)
 		return
 	}
-	news := !answered || k.noted || k.decision != d
-	if !answered || k.decision != d {
+	d := journalDecision{a.Restart, a.Fresh, a.ArgsStale, name, a.Running, a.Installed, cfg.Restart.Mode, a.Stale}
+	news := k.against == nil || k.verdict != k.key || k.decision != d // verdict другой — после ошибки
+	if news {
 		k.decision, k.against = d, map[string]bool{}
 	}
 	for _, r := range a.Against {
 		news = news || !k.against[r.Code]
 		k.against[r.Code] = true
 	}
-	k.noted = false
+	k.verdict, k.key = a.Key, a.Key
 	if news {
-		journal(cfg.Restart.Journal, time.Now(), journalLine(cfg.Restart.Mode, name, pid, a))
+		journal(cfg.Restart.Journal, time.Now(), line)
 	}
 }
 
@@ -673,10 +669,7 @@ func (l *launcher) next(cfg config, now time.Time, pid int, a restart.Answer, as
 			fmt.Sprintf("%s pid=%d %s: aguard не ответил (%v) — не перезапускаю и не сжимаю", name, pid, cfg.Restart.Mode, askErr))
 		return outcome{}, last
 	}
-	if l.console != nil && l.console.noted.Swap(false) {
-		last.noted = true
-	}
-	last.journalVerdict(cfg, name, pid, a)
+	last.journalVerdict(cfg, name, pid, a, l.console != nil && l.console.noted.Load())
 	if restarts(cfg, a) {
 		journal(cfg.Restart.Journal, now, fmt.Sprintf("%s pid=%d: %s", name, pid, cllog.Restart(a.SessionID, a.Installed)))
 		return outcome{restart: true, sessionID: a.SessionID, name: name, version: a.Installed, at: now, lost: a.Lost}, last
