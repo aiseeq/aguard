@@ -1453,7 +1453,23 @@ func removeOwnedAtWithOpen(ctx context.Context, parentFD int, name string, rootD
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return unlinkOwnedEntry(ctx, parentFD, name, st.Blocks*512, afterUnlink)
 	}
+	if err := openOwnClosedDir(parentFD, name, st.Mode); err != nil {
+		return err
+	}
 	return removeOwnedDirectoryAt(ctx, parentFD, name, rootDev, rootMount, uid, afterUnlink, openDir)
+}
+
+// openOwnClosedDir возвращает владельцу доступ к каталогу без чтения или обхода: такие оставляют тесты на отказ
+// доступа, и без этого дерево не удалить. Владелец уже сверен; запрет одной записи (0500) бывает намеренным и остаётся.
+func openOwnClosedDir(parentFD int, name string, mode uint32) error {
+	const readAndSearch = unix.S_IRUSR | unix.S_IXUSR
+	if mode&readAndSearch == readAndSearch {
+		return nil
+	}
+	if err := unix.Fchmodat(parentFD, name, mode&0o7777|unix.S_IRWXU, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return fmt.Errorf("open access to owned directory %s: %w", name, err)
+	}
+	return nil
 }
 
 func unlinkOwnedEntry(ctx context.Context, parentFD int, name string, bytes int64, afterUnlink func(int64) error) error {
