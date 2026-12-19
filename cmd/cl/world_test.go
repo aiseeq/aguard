@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // world — подменённые реестр Claude Code, /proc и claude из PATH в t.TempDir: claude — ссылка на versions/2.1.310,

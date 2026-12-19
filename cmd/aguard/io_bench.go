@@ -20,8 +20,8 @@ import (
 
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/policy"
-	"github.com/aiseeq/akit/pressure"
-	"github.com/aiseeq/akit/proc"
+	"github.com/aiseeq/akit/v2/pressure"
+	"github.com/aiseeq/akit/v2/proc"
 	"golang.org/x/sys/unix"
 )
 

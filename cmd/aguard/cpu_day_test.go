@@ -16,8 +16,8 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/cpuwatch"
-	"github.com/aiseeq/akit/pressure"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/pressure"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 func dayLoads(names ...string) []cpuwatch.Load {

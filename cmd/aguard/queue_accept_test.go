@@ -18,7 +18,7 @@ import (
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/queue"
 	"github.com/aiseeq/aguard/internal/restart"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // Приёмка прохода queue, второй заход: написана мастером, боец её не правит. Живых сессий в этих тестах нет, письма не идут.

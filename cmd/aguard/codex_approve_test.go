@@ -16,7 +16,7 @@ import (
 	"github.com/aiseeq/aguard/internal/codexwatch"
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/policy"
-	"github.com/aiseeq/akit/codexlimit"
+	"github.com/aiseeq/akit/v2/codexlimit"
 )
 
 const codexApproveSaid = "«сбрось при 100%» (2026-11-16 11:00 CET, tl abcdef12:5)"

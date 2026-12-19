@@ -9,7 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aiseeq/akit/price"
+	"github.com/aiseeq/akit/v2/models"
+	"github.com/aiseeq/akit/v2/price"
 
 	"github.com/aiseeq/aguard/internal/daily"
 	"github.com/aiseeq/aguard/internal/rates"
@@ -62,7 +63,7 @@ func SummaryWithRates(read func(fn func(*Record)) (int, error), available map[st
 		d.Usage.Input += r.Usage.Input
 		d.Usage.CacheRead += r.Usage.CacheRead
 		d.Usage.Output += r.Usage.Output
-		provider := rates.Provider(r.Model)
+		provider := models.Provider(r.Model)
 		cost, priced := price.Cost(r.Model, r.Usage)
 		capacity, hasRate := available[provider]
 		if provider == "" || !priced || !hasRate || capacity.APIWeek <= 0 || capacity.PlanUSD <= 0 {

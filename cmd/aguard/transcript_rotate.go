@@ -10,7 +10,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/transcriptrotate"
-	"github.com/aiseeq/akit/transcriptdb"
+	"github.com/aiseeq/akit/v2/transcriptdb"
 )
 
 func (a *app) transcriptRotateCmd(ctx context.Context, args []string) error {

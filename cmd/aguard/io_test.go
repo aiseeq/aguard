@@ -23,8 +23,8 @@ import (
 	"github.com/aiseeq/aguard/internal/ioroute"
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/policy"
-	"github.com/aiseeq/akit/proc"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/proc"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // testIOApp — app без конфига на диске (действует Default) с выводом в буфер.

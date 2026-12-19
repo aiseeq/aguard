@@ -13,7 +13,7 @@ import (
 	"github.com/aiseeq/aguard/internal/guide"
 	"github.com/aiseeq/aguard/internal/liveness"
 	"github.com/aiseeq/aguard/internal/statefile"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 type livenessRecord struct {

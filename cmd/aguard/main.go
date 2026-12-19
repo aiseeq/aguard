@@ -81,8 +81,8 @@ import (
 	"github.com/aiseeq/aguard/internal/said"
 	"github.com/aiseeq/aguard/internal/track"
 	"github.com/aiseeq/aguard/internal/trackfd"
-	"github.com/aiseeq/akit/proc"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/proc"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 const procRoot = "/proc"

@@ -30,8 +30,8 @@ import (
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/report"
 	"github.com/aiseeq/aguard/internal/track"
-	"github.com/aiseeq/akit/pressure"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/pressure"
+	"github.com/aiseeq/akit/v2/session"
 	"golang.org/x/sys/unix"
 )
 

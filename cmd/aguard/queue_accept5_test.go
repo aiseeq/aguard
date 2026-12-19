@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/queue"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // Приёмка, пятый заход: находка проверки 1104-1119. Написана мастером.

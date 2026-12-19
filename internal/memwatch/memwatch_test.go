@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/ceiling"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 func TestParseKeyed(t *testing.T) {

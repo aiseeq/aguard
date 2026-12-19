@@ -4,7 +4,7 @@ import (
 	"math"
 	"strings"
 
-	"github.com/aiseeq/akit/price"
+	"github.com/aiseeq/akit/v2/price"
 )
 
 // cost — во что обойдётся контекст tokens модели model, в миллионных долях доллара: rewrite — следующий запрос после

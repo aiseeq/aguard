@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aiseeq/akit/pressure"
+	"github.com/aiseeq/akit/v2/pressure"
 )
 
 // Занятая машина: обход ждёт; остановка демона обрывает паузу сразу (f62029e).

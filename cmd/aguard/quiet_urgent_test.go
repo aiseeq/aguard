@@ -14,7 +14,7 @@ import (
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/sigguard"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // Оба аварийных письма sigguard — об отказе сигнала и о неразобранных строках — в тишине доходят до лида.

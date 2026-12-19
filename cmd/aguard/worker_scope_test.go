@@ -12,7 +12,7 @@ import (
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/record"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 const workerScopeCgroup = "/user.slice/user-1000.slice/user@1000.service/agents.slice/worker-io-2230260.scope"

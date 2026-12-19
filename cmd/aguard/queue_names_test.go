@@ -12,7 +12,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/queue"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // Тикет queue-names-table-stops: строка без табуляции в names.tsv не останавливает письма очереди.

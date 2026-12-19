@@ -20,8 +20,8 @@ import (
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/aguard/internal/record"
-	"github.com/aiseeq/akit/pressure"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/pressure"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 const loadLimitMinutes = 30

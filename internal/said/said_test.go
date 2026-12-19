@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aiseeq/akit/oneshot"
-	"github.com/aiseeq/akit/price"
-	"github.com/aiseeq/akit/transcript"
+	"github.com/aiseeq/akit/v2/oneshot"
+	"github.com/aiseeq/akit/v2/price"
+	"github.com/aiseeq/akit/v2/transcript"
 )
 
 const (

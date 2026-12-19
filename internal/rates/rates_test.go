@@ -67,14 +67,6 @@ func TestReadBadRowHasPathAndLine(t *testing.T) {
 	}
 }
 
-func TestProvider(t *testing.T) {
-	for model, want := range map[string]string{"claude-x": "anthropic", "gpt-x": "openai", "deepseek-x": "ollama", "waibee/deepseek-x": "waibee", "other": ""} {
-		if got := Provider(model); got != want {
-			t.Errorf("Provider(%q)=%q want %q", model, got, want)
-		}
-	}
-}
-
 func TestFormatPctRoundsBeforeThreshold(t *testing.T) {
 	for in, want := range map[float64]string{9.99: "9.99", 9.996: "10", 10: "10"} {
 		if got := FormatPct(in); got != want {

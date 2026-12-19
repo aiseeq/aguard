@@ -22,9 +22,9 @@ import (
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/procscan"
 	"github.com/aiseeq/aguard/internal/statefile"
-	"github.com/aiseeq/akit/proc"
-	"github.com/aiseeq/akit/session"
-	"github.com/aiseeq/akit/transcriptdb"
+	"github.com/aiseeq/akit/v2/proc"
+	"github.com/aiseeq/akit/v2/session"
+	"github.com/aiseeq/akit/v2/transcriptdb"
 )
 
 const ReadBudget int64 = 1 << 30

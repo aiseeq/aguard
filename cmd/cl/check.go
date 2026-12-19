@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/restart"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // checkFlag — `cl --cl-check`: решение aguard «перезапустил бы / не стал бы» и о сжатии по всем живым интерактивным

@@ -20,7 +20,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/iowatch"
-	"github.com/aiseeq/akit/proc"
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 func lagRow(at time.Time, lag time.Duration, transport, ident, pid string) journalLagLine {

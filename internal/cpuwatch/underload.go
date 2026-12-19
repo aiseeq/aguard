@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"github.com/aiseeq/aguard/internal/orphans"
-	"github.com/aiseeq/akit/pressure"
+	"github.com/aiseeq/akit/v2/pressure"
 )
 
 type akitPaths struct {

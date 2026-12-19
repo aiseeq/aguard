@@ -16,7 +16,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/ceiling"
 	"github.com/aiseeq/aguard/internal/cgroupstats"
-	"github.com/aiseeq/akit/proc"
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 // listScopes — scope сессий в папке слайса.

@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/policy"
-	akitfrozen "github.com/aiseeq/akit/frozen"
+	akitfrozen "github.com/aiseeq/akit/v2/frozen"
 )
 
 const frozenFields = 4 // путь, кто, дата, почему

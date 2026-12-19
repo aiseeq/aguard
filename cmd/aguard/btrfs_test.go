@@ -11,7 +11,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/btrfswatch"
 	"github.com/aiseeq/aguard/internal/config"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 func sysfsFile(t *testing.T, root, rel, value string) {

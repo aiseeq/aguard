@@ -16,7 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/aiseeq/aguard/internal/record"
-	"github.com/aiseeq/akit/proc"
+	"github.com/aiseeq/akit/v2/proc"
 	"golang.org/x/sys/unix"
 )
 

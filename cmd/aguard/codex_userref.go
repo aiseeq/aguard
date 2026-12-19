@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/restart"
-	"github.com/aiseeq/akit/transcript"
-	"github.com/aiseeq/akit/transcriptdb"
+	"github.com/aiseeq/akit/v2/transcript"
+	"github.com/aiseeq/akit/v2/transcriptdb"
 )
 
 // Одобрение досрочного сброса держится на реплике пользователя: строка файла одобрений несёт ссылку tl на неё

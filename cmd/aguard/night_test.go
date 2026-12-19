@@ -17,7 +17,7 @@ import (
 	"github.com/aiseeq/aguard/internal/cllog"
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/night"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 func TestNightCancelledPauseCheckDoesNotSendOrMarkDreamPause(t *testing.T) {

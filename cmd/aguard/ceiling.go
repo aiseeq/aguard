@@ -23,8 +23,8 @@ import (
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/meminfo"
 	"github.com/aiseeq/aguard/internal/noatime"
-	"github.com/aiseeq/akit/proc"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/proc"
+	"github.com/aiseeq/akit/v2/session"
 	"golang.org/x/sys/unix"
 )
 

@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/cpuwatch"
-	"github.com/aiseeq/akit/proc"
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 // Profile — итог завершившейся cgroup-листа по детальным проходам: сколько жила, сколько прочла и

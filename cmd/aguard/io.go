@@ -16,7 +16,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/noatime"
-	"github.com/aiseeq/akit/timearg"
+	"github.com/aiseeq/akit/v2/timearg"
 	"golang.org/x/sys/unix"
 )
 

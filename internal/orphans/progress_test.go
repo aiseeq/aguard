@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aiseeq/akit/proc"
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 func applyProgress(trees []Tree, measures map[string]Measurement, st *State, now time.Time, awake, window time.Duration) {

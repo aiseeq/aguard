@@ -13,7 +13,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/activity"
 	"github.com/aiseeq/aguard/internal/codexwatch"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // Проход codex: лида нет — письмо «100%» не ушло, флаг снят, следующий проход пробует снова; mode=log — «написал

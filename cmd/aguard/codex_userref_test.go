@@ -14,9 +14,9 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/codexwatch"
-	"github.com/aiseeq/akit/codexlimit"
-	"github.com/aiseeq/akit/transcript"
-	"github.com/aiseeq/akit/transcriptdb"
+	"github.com/aiseeq/akit/v2/codexlimit"
+	"github.com/aiseeq/akit/v2/transcript"
+	"github.com/aiseeq/akit/v2/transcriptdb"
 )
 
 // Одобрение держится на реплике пользователя в одобряемом окне: ссылка tl есть, роль user, время в окне, цитата из неё.

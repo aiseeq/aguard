@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/bgtask"
-	"github.com/aiseeq/akit/proc"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/proc"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 func (a *app) bgtaskCmd(args []string) error {

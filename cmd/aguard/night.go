@@ -19,7 +19,7 @@ import (
 	"github.com/aiseeq/aguard/internal/guide"
 	"github.com/aiseeq/aguard/internal/night"
 	"github.com/aiseeq/aguard/internal/record"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // nightSent — сигнал: когда и каким адресатам уже дошёл. Канал — письмо сессии: лиду и night.also_to; Telegram снят

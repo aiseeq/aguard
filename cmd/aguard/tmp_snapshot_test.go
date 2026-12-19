@@ -21,8 +21,8 @@ import (
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/report"
 	"github.com/aiseeq/aguard/internal/track"
-	"github.com/aiseeq/akit/proc"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/proc"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 func TestTmpWorkerJobOwnerAndLiveUnit(t *testing.T) {

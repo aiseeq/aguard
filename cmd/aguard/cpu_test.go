@@ -13,8 +13,8 @@ import (
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/policy"
-	"github.com/aiseeq/akit/pressure"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/pressure"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // cpuApp — app наблюдателя cpu на временной папке: реестр сессий пуст, журнал — в logs.

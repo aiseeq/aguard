@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // Приёмка queue-order-guard: признак «свободен». Написана мастером до кода, боец её не правит.

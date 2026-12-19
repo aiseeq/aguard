@@ -26,8 +26,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aiseeq/akit/pressure"
-	"github.com/aiseeq/akit/proc"
+	"github.com/aiseeq/akit/v2/pressure"
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 // Task — готовые к работе потоки одного процесса в замере.

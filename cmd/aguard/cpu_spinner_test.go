@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/cpuwatch"
-	"github.com/aiseeq/akit/pressure"
+	"github.com/aiseeq/akit/v2/pressure"
 )
 
 func spinnerRoot(t *testing.T) string { t.Helper(); return t.TempDir() }

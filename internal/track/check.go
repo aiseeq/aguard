@@ -14,7 +14,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/trackfd"
-	"github.com/aiseeq/akit/proc"
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 // checkWait — сколько ждать события от настоящего ядра.

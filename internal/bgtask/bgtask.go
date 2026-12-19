@@ -29,8 +29,8 @@ import (
 
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/record"
-	"github.com/aiseeq/akit/proc"
-	"github.com/aiseeq/akit/transcript/waits"
+	"github.com/aiseeq/akit/v2/proc"
+	"github.com/aiseeq/akit/v2/transcript/waits"
 )
 
 // Режимы: ModeOff — выключено, ModeLog — только журнал «написал бы», ModeAlert — письмо сессии-владельцу.

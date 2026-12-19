@@ -28,8 +28,8 @@ import (
 	"unsafe"
 
 	"github.com/aiseeq/aguard/internal/jsonstream"
-	"github.com/aiseeq/akit/transcript"
-	"github.com/aiseeq/akit/transcript/waits"
+	"github.com/aiseeq/akit/v2/transcript"
+	"github.com/aiseeq/akit/v2/transcript/waits"
 
 	"github.com/aiseeq/aguard/internal/statefile"
 )

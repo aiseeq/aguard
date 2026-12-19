@@ -23,8 +23,8 @@ import (
 	"github.com/aiseeq/aguard/internal/orphans"
 	"github.com/aiseeq/aguard/internal/queue"
 	"github.com/aiseeq/aguard/internal/restart"
-	"github.com/aiseeq/akit/queuegate"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/queuegate"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 type queueTicketJSON struct {

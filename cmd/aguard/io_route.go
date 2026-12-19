@@ -25,7 +25,7 @@ import (
 	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/aguard/internal/worktree"
-	"github.com/aiseeq/akit/proc"
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 // Маршрут случаев фриза (тикет alert-async): хозяин виновника по главной cgroup, класс — что фризило; письма и

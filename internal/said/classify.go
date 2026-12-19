@@ -15,9 +15,9 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/worktree"
-	"github.com/aiseeq/akit/oneshot"
-	"github.com/aiseeq/akit/price"
-	"github.com/aiseeq/akit/session"
+	"github.com/aiseeq/akit/v2/oneshot"
+	"github.com/aiseeq/akit/v2/price"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // Model — разовый вызов модели: инструкция Prompt, ответ по Schema; в ответе id модели и токены вызова.
