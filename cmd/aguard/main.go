@@ -367,6 +367,7 @@ func usage() {
   aguard transcript-rotate -dry-run [-n N]             отчёт о совпадении закрытых транскриптов с базой
   aguard quiet [on --until время [--why текст] [--by имя] | off]
   aguard queue tick [-dry-run] | report [-since 168h] [-json]
+  aguard queue pause --by имя --reason "слова пользователя" | resume --by имя | paused   пауза мастера: будильник очереди молчит
   aguard report [-json] [-at время RFC3339]
   aguard limit-reset-check --account почта --since время RFC3339 [--history путь]   сброс лимита: расход в % недели $100 учётки Claude; код 0 есть, 1 нет, 2 ошибка входа`)
 	os.Exit(2)

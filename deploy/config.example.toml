@@ -422,6 +422,7 @@ rest_holidays = "" # календарь праздников, обязателе
 level = "HIGH" # ступень ворот вне корней spaces по слову пользователя: HIGH — только CRIT и HIGH, MED — и MED-*, LOW — и LOW-* (docs/spec.md, «Очередь: ворота»)
 spaces = {} # корень пространства и его ступень, те же HIGH, MED, LOW: {"~/x" = "MED"}
 frozen = "~/.config/queue/frozen"
+paused = "~/.config/queue/paused" # сессии мастеров, временно остановленные по словам пользователя
 gate = "~/.local/state/queue/gate.json"
 history = "~/.local/state/chooks/limits-history.jsonl" # история лимитов Claude для aguard limit-reset-check; ворота её не читают
 tk = "~/bin/tk"

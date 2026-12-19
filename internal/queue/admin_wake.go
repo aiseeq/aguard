@@ -60,6 +60,9 @@ func (s *State) adminWakeNotices(ts []Ticket, v View, notices []Notice) []Notice
 
 // adminMayOffer — проект не заморожен, а его админ жив, свободен и в этом проходе ещё без письма.
 func (s *State) adminMayOffer(p Ticket, v View, busy map[string]bool) bool {
+	if v.Paused != nil && v.Paused(p.Admin) {
+		return false
+	}
 	isFrozen, err := v.Frozen(p.Dir)
 	if err != nil { // причину как предупреждение уже записал источник: без списка предлагать нельзя
 		v.Log.Debug("aguard queue: проект без предложения", "dir", p.Dir, "err", err)

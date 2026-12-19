@@ -32,6 +32,7 @@ type Config struct {
 	// Level — ступень вне корней Spaces; по умолчанию HIGH: нет слова пользователя — открыты только CRIT и HIGH.
 	Level  Level  `toml:"level"`
 	Frozen string `toml:"frozen"`
+	Paused string `toml:"paused"`
 	Gate   string `toml:"gate"`
 	// History — история лимитов Claude для aguard limit-reset-check; ворота её не читают.
 	History string `toml:"history"`
@@ -48,7 +49,7 @@ func Default(home string) Config {
 	}
 	paths := expand("~/git", "~/work", "~/docs", "~/.local/state/queue/gate.json", "~/.local/state/chooks/limits-history.jsonl", "~/bin/tk")
 	return Config{Mode: ModeOn, Live: []string{"glint", "graft"}, Interval: policy.Duration(30 * time.Second), FreeAfter: policy.Duration(2 * time.Minute), BootGrace: policy.Duration(time.Hour), CritCopyAfter: policy.Duration(15 * time.Minute),
-		GitRoots: paths[:2], Dirs: paths[2:3], Gate: paths[3], History: paths[4], Tk: paths[5], Level: LevelHigh, Frozen: policy.ExpandHome("~/.config/queue/frozen", home)}
+		GitRoots: paths[:2], Dirs: paths[2:3], Gate: paths[3], History: paths[4], Tk: paths[5], Level: LevelHigh, Frozen: policy.ExpandHome("~/.config/queue/frozen", home), Paused: policy.ExpandHome("~/.config/queue/paused", home)}
 }
 
 func (c *Config) Validate(home string) error {
@@ -93,7 +94,7 @@ func (c *Config) Validate(home string) error {
 		spaces[path] = level
 	}
 	c.Spaces = spaces
-	for _, p := range []*string{&c.Frozen, &c.Gate, &c.History, &c.Tk} {
+	for _, p := range []*string{&c.Frozen, &c.Paused, &c.Gate, &c.History, &c.Tk} {
 		*p = policy.ExpandHome(*p, home)
 	}
 	for i := range c.Live {
