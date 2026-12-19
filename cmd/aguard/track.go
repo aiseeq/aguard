@@ -35,6 +35,7 @@ func (a *app) openTrackConnector() (*os.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("proc connector: получение дескриптора: %w", err)
 	}
+	track.FilterConnector(fd, a.log)
 	if err := unix.SetNonblock(fd, true); err != nil {
 		_ = unix.Close(fd)
 		return nil, fmt.Errorf("proc connector: неблокирующий режим: %w", err)

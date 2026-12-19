@@ -24,6 +24,7 @@ const checkWait = 5 * time.Second
 // создателя и живой pidfd, proc connector видит его запуск. Идёт перед снятием прежних служб: иначе первый же отказ ядра
 // оставил бы машину без слежения.
 func Check(pair trackfd.Pair, dir string) (err error) {
+	FilterConnector(pair.Conn, nil)
 	fan, err := pollable(pair.Fan, "fanotify")
 	if err != nil {
 		pair.Close()
