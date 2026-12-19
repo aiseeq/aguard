@@ -189,11 +189,14 @@ type TrustEvent struct {
 	AccountDialog bool
 }
 
+// accountDir — вместо папки у окна учётки.
+const accountDir = "account dialog"
+
 // reUp — строка решения cl о живой сессии с прочитанными версиями («lead pid=2077626 2.1.312→2.1.312 act: …»): cl
 // пишет её, только когда claude прошёл окно и записался в реестр (28.10: lead стоял на окне с 00:38:38, такая строка —
 // в 09:34:38). «нет записи→нет записи» — реестр не прочитан, подъёмом не считается; строки «pid=N: …» (SIGTERM, переход
 // в новый бинарник) пишет cl, а не поднявшийся claude.
-var reUp = regexp.MustCompile(`^(.+?) pid=\d+ [0-9—][^ ]*→`)
+var reUp = regexp.MustCompile(`^(.+?) pid=\d+ ([0-9—][^ ]*)→`)
 var reRestart = regexp.MustCompile(`^(.+?) pid=\d+: SIGTERM, поднимаю `)
 
 // trustLine — строка журнала cl; trust и trustDir заданы, если строка — окно доверия.
@@ -212,6 +215,8 @@ type TrustState struct {
 	events  []TrustEvent
 	pending []int
 	bad     int
+	lifts   []Lift
+	open    map[string]int // имя сессии → её последний перезапуск в lifts, который ещё не кончился
 }
 
 // Append добавляет очередной непрерывный фрагмент журнала.
@@ -280,6 +285,7 @@ func (s *TrustState) addLine(text string) {
 		up = submatchName(reUp, body)
 		restart = submatchName(reRestart, body)
 	}
+	s.trackLift(when, body, lineEvent, parseErr == nil && isWindow, accountName, accountRecovered)
 	remaining := s.pending[:0]
 	for _, index := range s.pending {
 		if s.keepPending(index, when, accountRecovered, accountName, accountPID, accountIdentity, up, restart, lineEvent, isWindow) {
@@ -370,9 +376,9 @@ func parseTrustWindow(text string) (TrustEvent, bool, error) {
 				return ev, false, fmt.Errorf("застой окна учётки %q: pid: %w", text, err)
 			}
 			name = n
-			return TrustEvent{Name: name, PID: pid, Dir: "account dialog", AccountDialog: true}, true, nil
+			return TrustEvent{Name: name, PID: pid, Dir: accountDir, AccountDialog: true}, true, nil
 		}
-		return TrustEvent{Name: name, Dir: "account dialog", AccountDialog: true}, true, nil
+		return TrustEvent{Name: name, Dir: accountDir, AccountDialog: true}, true, nil
 	}
 	rest, left := strings.CutPrefix(body, trustLeft)
 	done, confirmed := strings.CutPrefix(body, trustDone)
@@ -499,8 +505,10 @@ func TrustEvents(r io.Reader) ([]TrustEvent, int, error) {
 
 // Cancelled — SIGTERM не дошёл, перезапуск (и сжатие или сброс с ним) не состоялся.
 func Cancelled(err error) string {
-	return fmt.Sprintf("%v — перезапуск отменён", err)
+	return err.Error() + cancelledSuffix
 }
+
+const cancelledSuffix = " — перезапуск отменён"
 
 // CompactResult — итог `claude -p --resume … /compact`: остановлен сигналом stop (не пусто), сжал (err == nil) или не
 // сжалось — с хвостом вывода claude, последние 300 байт одной строкой.

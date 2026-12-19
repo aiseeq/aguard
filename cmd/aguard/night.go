@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/cllog"
@@ -412,52 +411,10 @@ func (a *app) dreamLeaderAlive(cfg *night.Config) bool {
 	return false
 }
 
-type trustLogCache struct {
-	state  cllog.TrustState
-	offset int64
-	inode  uint64
-	loaded bool
-}
-
 func (a *app) readNightTrustEvents(path string) ([]cllog.TrustEvent, error) {
-	f, err := os.Open(path)
-	if errors.Is(err, os.ErrNotExist) {
-		a.nightTrust.state.Reset()
-		a.nightTrust.offset, a.nightTrust.inode, a.nightTrust.loaded = 0, 0, false
-		return nil, err
-	}
+	events, err := a.clJournal().Windows(path)
 	if err != nil {
-		return nil, fmt.Errorf("night: открыть журнал cl %s: %w", path, err)
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("night: получить сведения о журнале cl %s: %w", path, err)
-	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return nil, errors.New("night: inode журнала cl недоступен")
-	}
-	if !a.nightTrust.loaded || a.nightTrust.inode != st.Ino || info.Size() < a.nightTrust.offset {
-		a.nightTrust.state.Reset()
-		a.nightTrust.offset, a.nightTrust.inode, a.nightTrust.loaded = 0, st.Ino, true
-	}
-	if info.Size() > a.nightTrust.offset {
-		n := info.Size() - a.nightTrust.offset
-		chunk := make([]byte, int(n))
-		if _, err := f.ReadAt(chunk, a.nightTrust.offset); err != nil {
-			return nil, fmt.Errorf("night: дочитать журнал cl %s: %w", path, err)
-		}
-		if err := a.nightTrust.state.Append(chunk); err != nil {
-			a.nightTrust.state.Reset()
-			a.nightTrust.offset = 0
-			return nil, err
-		}
-		a.nightTrust.offset = info.Size()
-	}
-	events, _, err := a.nightTrust.state.Snapshot()
-	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("night: %w", err)
 	}
 	return openTrust(events, clRunning), nil
 }

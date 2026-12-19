@@ -152,12 +152,6 @@ func TestNightTrustCacheResetsAfterAppendError(t *testing.T) {
 	if _, err := a.readNightTrustEvents(path); err == nil {
 		t.Fatal("oversized unterminated line did not fail")
 	}
-	if a.nightTrust.offset != 0 {
-		t.Fatalf("offset after Append error=%d, want 0", a.nightTrust.offset)
-	}
-	if _, bad, err := a.nightTrust.state.Snapshot(); err != nil || bad != 0 {
-		t.Fatalf("cached parser state after Append error: bad=%d err=%v", bad, err)
-	}
 	valid := cllog.Line(time.Now(), "fresh: подтвердил доверие к /home/fresh: ok")
 	if err := os.WriteFile(path, []byte(valid), 0o600); err != nil {
 		t.Fatal(err)

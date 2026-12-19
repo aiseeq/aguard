@@ -47,6 +47,8 @@ type Request struct {
 	PausedAt     time.Time `json:"paused_at,omitzero"`
 	// Letter — текст письма сессии Name (письмо-пауза cl).
 	Letter string `json:"letter,omitempty"`
+	// WaveClear — не вопрос cl: снять остановку волны (aguard restart wave -clear), значение — что исправлено.
+	WaveClear string `json:"wave_clear,omitempty"`
 }
 
 // NewRequest — вопрос текущей версии протокола о процессе pid.
@@ -64,6 +66,8 @@ type Answer struct {
 	Name      string `json:"name"`
 	Running   string `json:"running"`
 	Installed string `json:"installed"`
+	// Wave — почему перезапусков на установленную версию нет ни у кого; есть и тогда, когда перезапуск запрещён и без неё.
+	Wave string `json:"wave,omitempty"`
 	// Crons — у сессии живые таймеры CronCreate.
 	Crons bool `json:"crons"`
 	// Compact — сжать беседу сейчас: cl останавливает claude, `claude -p --resume <сессия> /compact`, поднимает
@@ -92,7 +96,9 @@ const cacheTTL = 10 * time.Minute
 
 // Judge отвечает на вопросы: факты о сессии и решение. Разбор транскрипта каждой сессии кэшируется между вопросами.
 type Judge struct {
-	Home   string
+	Home string
+	// Wave — волна перезапусков; nil — не ведётся (команды, которые перезапуск не решают).
+	Wave   *Wave
 	mu     sync.Mutex
 	caches map[int]*cached
 	// paths — пути вместо живой машины (подменённая сессия в тесте); nil — pathsFor.
@@ -363,13 +369,42 @@ func (j *Judge) Answer(cfg *Config, cc *CompactConfig, req Request, now time.Tim
 	if cv.Compact {
 		v.Lost = cv.Lost
 	}
-	return Answer{
+	a := Answer{
 		V: Version, Verdict: v, Key: v.Key(), Mode: cfg.Mode,
 		SessionID: f.SessionID, Name: name, Running: f.Running, Installed: f.Installed, Crons: len(f.Transcript.Crons) > 0,
 		Compact: cv.Compact, CompactAgainst: cv.Against, CompactKey: cv.Key(), Tokens: cv.Tokens,
 		Reset: cv.Reset.Reset, ResetAgainst: cv.Reset.Against, ResetKey: cv.Reset.Key(),
 		FieldEmpty: f.PromptErr == "" && f.Prompt == screen.Empty, Stale: req.Stale,
 	}
+	j.wave(cfg, &a, req.Full, now)
+	return a
+}
+
+// wave проводит ответ через волну: вопросы всех cl по очереди под замком судьи.
+func (j *Judge) wave(cfg *Config, a *Answer, dry bool, now time.Time) {
+	if j.Wave == nil {
+		return
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	// Пока собирались факты, версию могли сменить: ответ о прежней вернул бы волну назад.
+	if v, err := InstalledVersion(j.pathsOf(cfg).claude); err != nil || v != a.Installed {
+		if a.Restart {
+			a.refuse(waveProbeCode, "установленная версия сменилась, пока шла проверка")
+		}
+		return
+	}
+	j.Wave.Apply(a, now, dry)
+}
+
+// ClearWave снимает остановку волны.
+func (j *Judge) ClearWave(why string, now time.Time) error {
+	if j.Wave == nil {
+		return errors.New("волна не ведётся")
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.Wave.clear(why, now)
 }
 
 // Serve отвечает на вопросы cl до отмены ctx (сокет — linesock.Listen). answer получает разобранный вопрос;

@@ -35,6 +35,7 @@
 //     aguard memory tick [-dry-run] | report [-since 168h] | evictors [-since 24h] [-top 15] [-json]
 //     aguard memory ceiling [размер] | --default
 //     aguard restart ask -pid N [-name имя]              вопрос, как его задаёт cl
+//     aguard restart wave [-clear -why TEXT]            волна перезапусков на новую версию; -clear — снять остановку после исправления
 //     aguard waits tick [-dry-run] | report [-since 24h]
 //     aguard compact tick [-dry-run] | report [-since 168h] [-json] [-at время]
 //     aguard disk tick [-dry-run] | retro [-days 7] | traces [-all] | report [-since 168h]
@@ -68,6 +69,7 @@ import (
 	"github.com/aiseeq/aguard/internal/activity"
 	"github.com/aiseeq/aguard/internal/bgtask"
 	"github.com/aiseeq/aguard/internal/ceiling"
+	"github.com/aiseeq/aguard/internal/cllog"
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/disk"
@@ -141,6 +143,7 @@ type app struct {
 	stateDir                   string     // ~/.local/state/aguard: у каждого наблюдателя своя подпапка
 	nightSent                  nightState // отправленное ночным сторожем; nil — ещё не прочитано из state.json
 	livenessSend               func(string, string, string) error
+	waveSent                   nightState      // письма о сломанной волне перезапусков; nil — ещё не прочитано из wave-letters.json
 	nightLogged                map[string]bool // mode=log: ключи, о которых уже написал «написал бы»
 	nightFb                    fallbackState   // запуски запасного Сна; nil — ещё не прочитано из fallback.json
 	units                      unitRunner      // запуск запасного Сна отдельным unit; nil — запасной Сон не запускается (ошибка)
@@ -166,8 +169,8 @@ type app struct {
 	diskWalkLoaded             bool                                    // sizes и traces загружены до первого обхода
 	diskStateMtimes            diskStateMtimes                         // версии state.json и round.json, принятые кешем
 	diskLoadRound              func(string) (*disk.State, bool, error) // подмена загрузчика в тестах
-	nightTrust                 trustLogCache
-	tmpFactorForTest           func() float64 // подмена давления памяти в тестах tmp
+	clLog                      *cllog.Log                              // журнал cl: окна для night, перезапуски для волны restart; брать через clJournal
+	tmpFactorForTest           func() float64                          // подмена давления памяти в тестах tmp
 	queueCache                 queueTicketCache
 	queueExternalAt            time.Time // последний обход внешнего трекера
 	queueNext                  map[string]queueNextResult
@@ -343,6 +346,7 @@ func usage() {
   aguard memory tick [-dry-run] | report [-since 168h] | evictors [-since 24h] [-top 15] [-json]
   aguard memory ceiling [размер] | --default
   aguard restart ask -pid N [-name имя]
+  aguard restart wave [-clear -why TEXT]              волна перезапусков на новую версию Claude Code; -clear — снять остановку, когда исправление установлено
   aguard waits tick [-dry-run] | report [-since 24h]
   aguard compact tick [-dry-run] | report [-since 168h] [-json] [-at время RFC3339]   цена — % недели $100 Claude
   aguard disk tick [-dry-run] | retro [-days 7] | traces [-all] | report [-since 168h]
@@ -547,6 +551,7 @@ func (a *app) run(ctx context.Context) error {
 	mw := memwatch.NewWatcher(a.reg)
 	defer a.closeWatcher(mw)
 	judge := restart.NewJudge(a.home) // общий разбор транскриптов для ответов cl и сжатия
+	judge.Wave = a.newWave(false)
 	initialCfg := config.Default(a.home)
 	if loadedCfg, err := a.config(); err != nil {
 		a.log.Warn("aguard restart: кеш будет сохраняться с интервалом по умолчанию", "err", err)
@@ -648,7 +653,9 @@ func (a *app) watchers(mw *memwatch.Watcher, judge *restart.Judge) []watcher {
 		{"transcript-rotate", func(ctx context.Context, c *config.Config) error { return a.transcriptRotateRound(ctx, *c) }, a.transcriptRotateEvery},
 		{"queue", func(ctx context.Context, c *config.Config) error { return a.queueRound(ctx, c, judge, false) },
 			func(c *config.Config) time.Duration { return c.Queue.Interval.D() }},
-		{"night", func(ctx context.Context, c *config.Config) error { return a.nightRound(ctx, &c.Night, false) },
+		{"night", func(ctx context.Context, c *config.Config) error {
+			return errors.Join(a.waveLetter(c, time.Now()), a.nightRound(ctx, &c.Night, false))
+		},
 			func(c *config.Config) time.Duration { return c.Night.Interval.D() }},
 		{"liveness", func(_ context.Context, c *config.Config) error { return a.livenessRound(&c.Liveness, false) },
 			func(c *config.Config) time.Duration { return c.Liveness.Interval.D() }},
