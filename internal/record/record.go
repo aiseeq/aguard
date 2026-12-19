@@ -68,8 +68,9 @@ type Proc struct {
 
 // Link — звено цепочки предков создателя.
 type Link struct {
-	Pid  int    `json:"pid"`
-	Comm string `json:"comm"`
+	Pid   int    `json:"pid"`
+	Comm  string `json:"comm"`
+	Start string `json:"start,omitempty"` // как Proc.Start; нет — звено уже завершилось или записано прежней версией
 }
 
 // Session — сессия Claude Code, к которой ведёт цепочка предков.

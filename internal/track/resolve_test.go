@@ -55,6 +55,20 @@ func TestResolveLiveOwnerRecordsCreatorStart(t *testing.T) {
 	}
 }
 
+// Время старта предка: без него держателя папки не отличить от чужого процесса с тем же pid.
+func TestResolveChainRecordsAncestorStart(t *testing.T) {
+	lg := slog.New(slog.DiscardHandler)
+	r := newResolver(newTombs(time.Minute, lg), lg)
+	links, _ := r.chain(os.Getpid())
+	st, err := proc.ReadStat("/proc", os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(links) == 0 || links[0].Pid != os.Getpid() || links[0].Start == "" || links[0].Start != st.Start {
+		t.Fatalf("цепочка %+v, время старта %q", links, st.Start)
+	}
+}
+
 func TestReadProcMatchesLegacyForAllPids(t *testing.T) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {

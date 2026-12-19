@@ -260,7 +260,7 @@ func (c *Config) planItem(now time.Time, it *Item, live Live, st *UserState, sen
 		st.Alerts[key] = as
 	}
 	idx := min(as.Sent/c.Escalation.After, len(steps)-1)
-	creatorProcAlive := creatorProcessAlive(it, live)
+	_, _, creatorProcAlive := c.liveHolder(it, live)
 	thresholdBlocked := it.ThresholdKnown && !it.HoldsThreshold
 	if it.Busy || creatorProcAlive || thresholdBlocked {
 		return c.planHeldItem(it, as, steps, cname, calive, creatorProcAlive, thresholdBlocked)
@@ -275,25 +275,37 @@ func (c *Config) MarkLiveCreators(groups []Group, live Live) {
 	for gi := range groups {
 		for ii := range groups[gi].Items {
 			it := &groups[gi].Items[ii]
-			if it.Busy || !creatorProcessAlive(it, live) || slices.Contains(c.Fighters, it.Entry.Owner.Proc.Comm) {
+			if it.Busy {
 				continue
 			}
-			it.Busy, it.BusyCommand, it.BusyPid = true, it.Entry.Owner.Proc.Comm, it.Entry.Owner.Proc.Pid
+			comm, pid, alive := c.liveHolder(it, live)
+			if !alive || slices.Contains(c.Fighters, comm) {
+				continue
+			}
+			it.Busy, it.BusyCommand, it.BusyPid = true, comm, pid
 		}
 	}
 }
 
-func creatorProcessAlive(it *Item, live Live) bool {
-	if it.IgnoreCreatorLive {
-		return false
+// liveHolder — живой процесс, которому нужна запись: её создатель или вызвавший его скрипт, если создатель — утилита,
+// которая делает папку для вызвавшего. У прочих создателей родитель не в счёт: остаток умершего go под долгим скриптом — утечка.
+func (c *Config) liveHolder(it *Item, live Live) (comm string, pid int, alive bool) {
+	o := it.Entry.Owner
+	if it.IgnoreCreatorLive || o == nil {
+		return "", 0, false
 	}
-	if it.Entry.Owner == nil || it.Entry.Owner.Proc.Pid <= 0 || it.Entry.Owner.Proc.Start == "" {
-		return false
+	holds := func(pid int, start string) bool {
+		return pid > 0 && start != "" && (o.Session == nil || pid != o.Session.Pid) && live.ProcAlive(pid, start)
 	}
-	if it.Entry.Owner.Session != nil && it.Entry.Owner.Proc.Pid == it.Entry.Owner.Session.Pid {
-		return false
+	if holds(o.Proc.Pid, o.Proc.Start) {
+		return o.Proc.Comm, o.Proc.Pid, true
 	}
-	return live.ProcAlive(it.Entry.Owner.Proc.Pid, it.Entry.Owner.Proc.Start)
+	if (o.Proc.Comm == "mktemp" || o.Proc.Comm == "mkdir") && len(o.Chain) > 0 {
+		if caller := o.Chain[0]; !slices.Contains(c.Fighters, caller.Comm) && holds(caller.Pid, caller.Start) {
+			return caller.Comm, caller.Pid, true
+		}
+	}
+	return "", 0, false
 }
 
 func (c *Config) planHeldItem(it *Item, as *AlertState, steps []step, cname string,

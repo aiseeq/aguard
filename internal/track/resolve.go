@@ -322,7 +322,7 @@ func (r *Resolver) chain(ppid int) ([]record.Link, *record.Session) {
 			ppid = t.ppid
 			continue
 		}
-		links = append(links, record.Link{Pid: ppid, Comm: st.Comm})
+		links = append(links, record.Link{Pid: ppid, Comm: st.Comm, Start: st.Start})
 		uid, err := procUID(ppid)
 		if err != nil { // предок умер после чтения stat: его сессию не проверить, цепочка идёт выше
 			r.log.Warn("aguard слежение: сессия не проверена", "pid", ppid, "err", err)
