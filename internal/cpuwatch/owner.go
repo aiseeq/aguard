@@ -415,14 +415,17 @@ func (j *Jobs) LiveJobs() ([]*Job, error) {
 	return jobs, errors.Join(errs...)
 }
 
-// settleUnit — служба worker, что подводит итоги заданий (llmark tool/cmd/worker/settle.go): unit worker-*, но не боец.
-const settleUnit = "worker-settle"
+// Службы самого worker (llmark tool/cmd/worker): unit worker-*, но не боец.
+const (
+	settleUnit = "worker-settle" // подводит итоги заданий, settle.go
+	pruneUnit  = "worker-prune"  // убирает старые задания по сроку, prune.go
+)
 
 // JobIDs — id задания (папка в состоянии worker) по unit бойца на ноуте, по порядку проб. Имена unit — llmark
 // tool/cmd/worker/job.go jobUnit и roundUnit (с 12.11 3ab3552): worker-job-<id>.service — id; заход
 // worker-round-<id>-<n>.service — id без хвоста -<n>. Прежний вид worker-<id>.service и повтор worker-<id>-<n>.service —
 // сначала имя целиком (у задания бывает число на конце: 1110-1118-2026-11-10), потом без хвоста -<n>. Не unit бойца
-// (нет префикса worker-, служба worker-settle) — nil.
+// (нет префикса worker-, служба самого worker) — nil.
 func JobIDs(unit string) []string {
 	// worker-io-<pid>.scope содержит pid процесса, а не id папки задания.
 	if strings.HasSuffix(unit, ".scope") {
@@ -430,7 +433,7 @@ func JobIDs(unit string) []string {
 	}
 	unit = strings.TrimSuffix(UnescapeUnit(unit), ".service")
 	id, ok := strings.CutPrefix(unit, "worker-")
-	if !ok || unit == settleUnit || id == "" {
+	if !ok || unit == settleUnit || unit == pruneUnit || id == "" {
 		return nil
 	}
 	if job, ok := strings.CutPrefix(id, "job-"); ok && job != "" {
