@@ -140,6 +140,36 @@ func TestPauseLetterRefused(t *testing.T) {
 	}
 }
 
+func TestPauseWaveStopsAndCanRetryAfterRepair(t *testing.T) {
+	w := newPauseWorld(t, modeAct, 2*time.Hour)
+	now := time.Now()
+	a := busyAnswer("status")
+	a.Wave = "подъём сломан"
+	w.l.pauseTick(w.cfg, now, 7, a)
+	if len(w.letters) != 0 {
+		t.Fatalf("письмо при сломанной волне: %q", w.letters)
+	}
+	a.Wave = ""
+	w.l.pauseTick(w.cfg, now, 7, a)
+	a.Wave = "подъём сломан"
+	w.refuse = true
+	w.l.pauseTick(w.cfg, now.Add(time.Minute), 7, a)
+	if len(w.letters) != 1 || !w.l.pause.Waiting {
+		t.Fatalf("сбой доставки потерял паузу: %q, %+v", w.letters, w.l.pause)
+	}
+	w.refuse = false
+	w.l.pauseTick(w.cfg, now.Add(2*time.Minute), 7, a)
+	w.l.pauseTick(w.cfg, now.Add(3*time.Minute), 7, a)
+	if len(w.letters) != 2 || !strings.Contains(w.letters[1], "продолжай") || w.l.pause.Waiting || w.l.pause.Over {
+		t.Fatalf("завершение паузы: %q, %+v", w.letters, w.l.pause)
+	}
+	a.Wave = ""
+	w.l.pauseTick(w.cfg, now.Add(4*time.Minute), 7, a)
+	if len(w.letters) != 3 || !w.l.pause.Waiting {
+		t.Fatalf("пауза после исправления: %q, %+v", w.letters, w.l.pause)
+	}
+}
+
 // Сессия встала, а перезапуск не разрешён — «продолжай» ровно через pauseGiveUp простоя, один раз; пока она
 // работает, срок простоя не идёт.
 func TestPauseGiveUp(t *testing.T) {

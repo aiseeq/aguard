@@ -64,6 +64,8 @@ type Answer struct {
 	Name      string `json:"name"`
 	Running   string `json:"running"`
 	Installed string `json:"installed"`
+	// Wave — причина остановки волны, в том числе если перезапуск и без неё запрещён.
+	Wave string `json:"wave,omitempty"`
 	// Crons — у сессии живые таймеры CronCreate.
 	Crons bool `json:"crons"`
 	// Compact — сжать беседу сейчас: cl останавливает claude, `claude -p --resume <сессия> /compact`, поднимает
