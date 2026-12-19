@@ -603,3 +603,32 @@ func TestJobUnitMatches(t *testing.T) {
 		}
 	}
 }
+
+// Проект заморожен, когда в списке ссылка, а в очереди настоящий путь, и наоборот.
+func TestQueueFrozenThroughSymlink(t *testing.T) {
+	b := newQueueBench(t, "[]", "[]")
+	project, link := filepath.Join(b.dir, "git", "настоящий"), filepath.Join(b.dir, "git", "ссылка")
+	if err := os.MkdirAll(project, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(project, link); err != nil {
+		t.Fatal(err)
+	}
+	list := filepath.Join(b.dir, "frozen")
+	for listed, asked := range map[string]string{link: project, project: link} {
+		if err := os.WriteFile(list, []byte(listed+"\tлид\t2026-12-19\tпричина\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		frozen, problems, err := queue.ReadFrozen(list, b.a.home)
+		if err != nil || len(problems) != 0 {
+			t.Fatal(problems, err)
+		}
+		v := queueView(t.Context(), b.c, nil, fakeJudge{}, time.Now(), b.a, frozen, nil)
+		if yes, err := v.Frozen(asked); err != nil || !yes {
+			t.Fatalf("в списке %s, спросили %s: заморожен=%v err=%v", listed, asked, yes, err)
+		}
+		if yes, err := v.Frozen(filepath.Join(b.dir, "git", "другой")); err != nil || yes {
+			t.Fatalf("незамороженный проект: заморожен=%v err=%v", yes, err)
+		}
+	}
+}

@@ -2,19 +2,23 @@ package queue
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/policy"
+	akitfrozen "github.com/aiseeq/akit/frozen"
 )
 
 const frozenFields = 4 // путь, кто, дата, почему
 
-// ReadFrozen читает список проектов, где работа допускается только при живом мастере.
-// Строка разбирается как в tk: плохая касается только себя, а неполная держит проект замороженным.
+// ReadFrozen читает список проектов, где работа допускается только при живом мастере; ключ — путь из FrozenPath.
+// Путь строки и ссылки в нём разбирает akit/frozen, как у tk: плохая строка касается только себя, а неполная держит
+// проект замороженным. Жалоб на дату и пустые поля у akit нет, они свои.
 // Ошибка — только когда сам файл не прочитан; жалобы на строки — во втором значении.
 func ReadFrozen(path, home string) (map[string]bool, []string, error) {
 	f, err := os.Open(path)
@@ -30,12 +34,15 @@ func ReadFrozen(path, home string) (map[string]bool, []string, error) {
 		if text == "" || strings.HasPrefix(text, "#") {
 			continue
 		}
-		dir, problem := frozenLine(text, home)
+		problem := frozenFieldsProblem(text)
+		dir, err := FrozenPath(akitfrozen.LinePath(text), home)
+		if err != nil {
+			problem = fmt.Sprintf("путь не разобран (%v), строка не учтена", err)
+		} else {
+			result[dir] = true
+		}
 		if problem != "" {
 			problems = append(problems, fmt.Sprintf("%s:%d: %s", path, line, problem))
-		}
-		if dir != "" {
-			result[dir] = true
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -44,21 +51,27 @@ func ReadFrozen(path, home string) (map[string]bool, []string, error) {
 	return result, problems, nil
 }
 
-// frozenLine возвращает папку проекта ("" — строка никого не называет) и жалобу на строку.
-func frozenLine(text, home string) (string, string) {
+// FrozenPath — папка проекта для сверки со списком замороженных: ~/ и ссылки раскрыты. Папки нет на диске — путь как
+// записан: запись о ней остаётся в силе.
+func FrozenPath(dir, home string) (string, error) {
+	resolved, err := akitfrozen.ResolveListedPath(dir, home)
+	if errors.Is(err, fs.ErrNotExist) {
+		return filepath.Clean(policy.ExpandHome(dir, home)), nil
+	}
+	return resolved, err
+}
+
+// frozenFieldsProblem — жалоба на поля строки; проект она не размораживает.
+func frozenFieldsProblem(text string) string {
 	fields := strings.Split(text, "\t")
-	listed, problem := strings.TrimSpace(fields[0]), ""
 	if len(fields) < frozenFields {
-		listed = strings.Fields(text)[0]
-		problem = "неполная строка, проект остаётся замороженным"
-	} else if _, err := time.Parse("2006-01-02", strings.TrimSpace(fields[2])); err != nil {
-		problem = fmt.Sprintf("дата не в виде ГГГГ-ММ-ДД (%v), проект остаётся замороженным", err)
-	} else if strings.TrimSpace(fields[1]) == "" || strings.TrimSpace(fields[3]) == "" {
-		problem = "пустое поле, проект остаётся замороженным"
+		return "неполная строка, проект остаётся замороженным"
 	}
-	dir := filepath.Clean(policy.ExpandHome(listed, home))
-	if !filepath.IsAbs(dir) {
-		return "", "нужен полный путь или ~/, строка не учтена"
+	if _, err := time.Parse("2006-01-02", strings.TrimSpace(fields[2])); err != nil {
+		return fmt.Sprintf("дата не в виде ГГГГ-ММ-ДД (%v), проект остаётся замороженным", err)
 	}
-	return dir, problem
+	if strings.TrimSpace(fields[1]) == "" || strings.TrimSpace(fields[3]) == "" {
+		return "пустое поле, проект остаётся замороженным"
+	}
+	return ""
 }
