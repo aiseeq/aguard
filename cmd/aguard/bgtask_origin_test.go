@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -163,9 +164,18 @@ func bgtaskWaitApp(t *testing.T, logs *strings.Builder, sock, command string, ch
 			Comm: "bash", Args: "/usr/bin/bash -c " + command},
 		bgtaskHolderPid: {Pid: bgtaskHolderPid, UID: uid, StartAt: started},
 	}
+	// Дети наследуют stdout оболочки, как в жизни: они тоже процессы задачи (Task.Pids).
 	for i := range children {
-		children[i].UID, children[i].StartAt = uid, started
-		procs[children[i].Pid] = &children[i]
+		c := &children[i]
+		c.UID, c.StartAt, c.Session, c.SessionID = uid, started, bgtaskHolderPid, "s1"
+		procs[c.Pid] = c
+		dir := filepath.Join(root, fmt.Sprint(c.Pid), "fd")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(output, filepath.Join(dir, "1")); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return &app{
 		home: home, stateDir: stateDir, procDir: root, uid: uid,
