@@ -269,8 +269,7 @@ func (c *Config) planItem(now time.Time, it *Item, live Live, st *UserState, sen
 }
 
 // MarkLiveCreators — запись, чей создатель ещё работает, занята им: graft merge в очереди или go test внутри папки
-// могут ничего не держать открытым, и поиск держателей по cwd и fd их не видит. Боец живёт всю работу, как и сессия:
-// его жизнь о записи ничего не говорит.
+// могут ничего не держать открытым, и поиск держателей по cwd и fd их не видит. Сессию и бойцов отсекает liveHolder.
 func (c *Config) MarkLiveCreators(groups []Group, live Live) {
 	for gi := range groups {
 		for ii := range groups[gi].Items {
@@ -279,7 +278,7 @@ func (c *Config) MarkLiveCreators(groups []Group, live Live) {
 				continue
 			}
 			comm, pid, alive := c.liveHolder(it, live)
-			if !alive || slices.Contains(c.Fighters, comm) {
+			if !alive {
 				continue
 			}
 			it.Busy, it.BusyCommand, it.BusyPid = true, comm, pid
@@ -289,19 +288,21 @@ func (c *Config) MarkLiveCreators(groups []Group, live Live) {
 
 // liveHolder — живой процесс, которому нужна запись: её создатель или вызвавший его скрипт, если создатель — утилита,
 // которая делает папку для вызвавшего. У прочих создателей родитель не в счёт: остаток умершего go под долгим скриптом — утечка.
+// Сессия и боец (claude, codex, opencode) не держат: они живут всю работу, и их жизнь о записи ничего не говорит —
+// ни в сводке («занята»), ни при подъёме к следующей ступени.
 func (c *Config) liveHolder(it *Item, live Live) (comm string, pid int, alive bool) {
 	o := it.Entry.Owner
 	if it.IgnoreCreatorLive || o == nil {
 		return "", 0, false
 	}
-	holds := func(pid int, start string) bool {
-		return (o.Session == nil || pid != o.Session.Pid) && live.ProcAlive(pid, start)
+	holds := func(pid int, comm, start string) bool {
+		return (o.Session == nil || pid != o.Session.Pid) && !slices.Contains(c.Fighters, comm) && live.ProcAlive(pid, start)
 	}
-	if holds(o.Proc.Pid, o.Proc.Start) {
+	if holds(o.Proc.Pid, o.Proc.Comm, o.Proc.Start) {
 		return o.Proc.Comm, o.Proc.Pid, true
 	}
 	if (o.Proc.Comm == "mktemp" || o.Proc.Comm == "mkdir") && len(o.Chain) > 0 {
-		if caller := o.Chain[0]; !slices.Contains(c.Fighters, caller.Comm) && holds(caller.Pid, caller.Start) {
+		if caller := o.Chain[0]; holds(caller.Pid, caller.Comm, caller.Start) {
 			return caller.Comm, caller.Pid, true
 		}
 	}

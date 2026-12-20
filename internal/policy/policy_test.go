@@ -436,9 +436,16 @@ func TestMarkLiveCreators(t *testing.T) {
 			if got := groups[0].Items[0].Busy; got != tc.busy {
 				t.Fatalf("занята = %v, ждали %v", got, tc.busy)
 			}
-			send, _ := c.Plan(t0, groups, live, &UserState{}, 1)
+			st := &UserState{}
+			send, _ := c.Plan(t0, groups, live, st, 1)
 			if len(send) != 1 {
 				t.Fatalf("сводок %d, ждали 1", len(send))
+			}
+			// Занятая запись остаётся у создателя; свободная, включая запись живого бойца, копит письма до следующей ступени.
+			for key, as := range st.Alerts {
+				if (as.Sent == 0) != tc.busy {
+					t.Fatalf("%s: писем к ступени %d при занятости %v", key, as.Sent, tc.busy)
+				}
 			}
 			msg := c.Message(&send[0], t0, false)
 			busyText := fmt.Sprintf("занята: %s (pid %d)", tc.comm, pid)
