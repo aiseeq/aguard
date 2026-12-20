@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/bgtask"
 	"github.com/aiseeq/akit/v2/proc"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // Срок — у ожидания, а не у прогона: задача, которая дождалась и теперь работает, письма «сними» не получает.
@@ -91,5 +93,75 @@ func TestBgtaskWaitMissedOnceIsJudgedAgain(t *testing.T) {
 	round()
 	if !strings.Contains(logs.String(), "написал бы") {
 		t.Fatalf("ожидание пропущено насовсем: %s", logs.String())
+	}
+}
+
+// Уведённая по таймауту команда, чей graft ждёт очереди или замка, молчит часами, но не зависла: вопроса «Нужна ли?
+// TaskStop» нет, пока graft ждёт; допущен и молчит дальше — вопрос, как прежде (случай 20.12 00:45, тикет
+// bgtask-stalled-in-graft-queue).
+func TestBgtaskStalledAutoTaskInGraftQueueIsNotAsked(t *testing.T) {
+	const queue = "/home/alice/.cache/graft/load.lock.queue.00000000000000216542.2196501501.lticket"
+	child := func(pid, ppid int, comm, args string) proc.Proc {
+		return proc.Proc{Pid: pid, Ppid: ppid, Comm: comm, Args: args}
+	}
+	for _, tc := range []struct {
+		name     string
+		children []proc.Proc
+		open     map[int]string
+		toFile   []int // вывод этих процессов — в свой файл (graft merge > log): в Task.Pids их нет
+		letter   bool
+	}{
+		{"graft в очереди тяжёлых", []proc.Proc{child(510, 500, "graft", "graft release v2.4.0")},
+			map[int]string{510: queue}, nil, false},
+		{"graft ждёт замка репо", []proc.Proc{child(510, 500, "graft", "graft merge w/x")},
+			map[int]string{510: "/home/alice/git/x/.git/graft.lock.2243835142.lwaiter"}, nil, false},
+		{"graft глубже, под скриптом", []proc.Proc{child(510, 500, "bash", "bash release.sh"),
+			child(511, 510, "graft", "graft release v2.4.0")}, map[int]string{511: queue + " (deleted)"}, nil, false},
+		{"graft с выводом в файл", []proc.Proc{child(510, 500, "graft", "graft merge w/x")},
+			map[int]string{510: queue}, []int{510}, false},
+		{"graft допущен и молчит", []proc.Proc{child(510, 500, "graft", "graft release v2.4.0")},
+			map[int]string{510: "/home/alice/.cache/graft/load.lock.2759018562.admitted"}, nil, true},
+		{"без graft", []proc.Proc{child(510, 500, "make", "make release")}, nil, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs strings.Builder
+			a := bgtaskWaitApp(t, &logs, "/нет/сокета", "graft release v2.4.0", tc.children...)
+			transcript := filepath.Join(session.ProjectsDir(a.home), "-home-alice", "s1.jsonl")
+			data, err := os.ReadFile(transcript)
+			if err != nil {
+				t.Fatal(err)
+			}
+			auto := strings.Replace(string(data), `{"backgroundTaskId":"bwaitcfg"}`,
+				`{"backgroundTaskId":"bwaitcfg","timedOutAfterMs":120000}`, 1)
+			if auto == string(data) {
+				t.Fatal("в транскрипте заготовки нет результата задачи")
+			}
+			if err := os.WriteFile(transcript, []byte(auto), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, pid := range tc.toFile {
+				fd1 := filepath.Join(a.procDir, fmt.Sprint(pid), "fd", "1")
+				if err := os.Remove(fd1); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Join(t.TempDir(), "merge.log"), fd1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for pid, path := range tc.open {
+				if err := os.Symlink(path, filepath.Join(a.procDir, fmt.Sprint(pid), "fd", "5")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := bgtask.Default()
+			cfg.Mode = bgtask.ModeLog
+			cfg.Quiet = 1 // вывод молчит
+			if err := a.bgtaskRound(&cfg, false); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(logs.String(), "написал бы"); got != tc.letter {
+				t.Fatalf("письмо = %v, ждали %v: %s", got, tc.letter, logs.String())
+			}
+		})
 	}
 }
