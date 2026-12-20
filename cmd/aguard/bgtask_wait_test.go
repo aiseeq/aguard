@@ -5,10 +5,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/bgtask"
+	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/akit/v2/proc"
 	"github.com/aiseeq/akit/v2/session"
 )
@@ -98,8 +100,7 @@ func TestBgtaskWaitMissedOnceIsJudgedAgain(t *testing.T) {
 
 // Уведённая по таймауту команда, чей graft ждёт очереди или замка, молчит часами, но не зависла: вопроса «Нужна ли?
 // TaskStop» нет, пока graft ждёт; допущен и молчит дальше — вопрос, как прежде (случай 20.12 00:45, тикет
-// bgtask-stalled-in-graft-queue). Так же боец worker на переднем плане: печатает только итог, срок ставит сам (случай
-// 20.12 03:59, тикет bgtask-stalled-worker-fg).
+// bgtask-stalled-in-graft-queue).
 func TestBgtaskStalledAutoTaskInGraftQueueIsNotAsked(t *testing.T) {
 	const queue = "/home/alice/.cache/graft/load.lock.queue.00000000000000216542.2196501501.lticket"
 	child := func(pid, ppid int, comm, args string) proc.Proc {
@@ -124,13 +125,6 @@ func TestBgtaskStalledAutoTaskInGraftQueueIsNotAsked(t *testing.T) {
 		{"graft допущен и молчит", []proc.Proc{child(510, 500, "graft", "graft release v2.4.0")},
 			map[int]string{510: "/home/alice/.cache/graft/load.lock.2759018562.admitted"}, nil, 0, true},
 		{"без graft", []proc.Proc{child(510, 500, "make", "make release")}, nil, nil, 0, true},
-		{"боец worker на переднем плане", []proc.Proc{child(510, 500, "worker",
-			"/home/alice/bin/worker continue 1219-1839-tg --brief b.md --fg")}, nil, nil, 0, false},
-		{"боец под скриптом и timeout", []proc.Proc{child(510, 500, "bash", "bash run.sh"), child(511, 510, "timeout",
-			"timeout 2h worker run --brief b.md --dir w"), child(512, 511, "worker", "worker run --brief b.md --dir w")},
-			nil, nil, 0, false},
-		{"worker ask", []proc.Proc{child(510, 500, "worker", "worker ask --diff HUNT --msg-file q.md")}, nil, nil, 0, false},
-		{"worker status — не прогон", []proc.Proc{child(510, 500, "worker", "worker status --all")}, nil, nil, 0, true},
 		{"дескриптор graft не читается", []proc.Proc{child(510, 500, "graft", "graft release v2.4.0")}, nil, nil, 510, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -176,6 +170,89 @@ func TestBgtaskStalledAutoTaskInGraftQueueIsNotAsked(t *testing.T) {
 			}
 			if warned := strings.Contains(logs.String(), "очередь graft задачи"); warned != (tc.broken != 0) {
 				t.Fatalf("предупреждение = %v, ждали %v: %s", warned, tc.broken != 0, logs.String())
+			}
+			if got := strings.Contains(logs.String(), "написал бы"); got != tc.letter {
+				t.Fatalf("письмо = %v, ждали %v: %s", got, tc.letter, logs.String())
+			}
+		})
+	}
+}
+
+// Уведённая по таймауту задача, чей процесс пишет не в вывод, а в свой файл, идёт: боец worker на переднем плане печатает
+// только итог, а ход захода codex пишет в attN.jsonl (случай 20.12 03:59, тикет bgtask-stalled-worker-fg). Файл замер,
+// открыт только на чтение или это сам вывод задачи — вопрос, как прежде.
+func TestBgtaskStalledAutoTaskWritingElsewhereIsNotAsked(t *testing.T) {
+	workerTree := []proc.Proc{
+		{Pid: 510, Ppid: 500, Comm: "worker", Args: "/home/alice/bin/worker continue 1219-1839-tg --brief b.md"},
+		{Pid: 511, Ppid: 510, Comm: "codex", Args: "codex exec resume --json"},
+	}
+	const write, read = "0100002", "0100000"
+	for _, tc := range []struct {
+		name   string
+		flags  string
+		age    time.Duration // сколько назад файл менялся
+		output bool          // дескриптор ведёт в сам вывод задачи
+		fifo   bool          // не обычный файл (терминал, канал): его время — не ход задачи
+		letter bool
+	}{
+		{"журнал захода растёт", write, time.Minute, false, false, false},
+		{"журнал захода замер", write, 90 * time.Minute, false, false, true},
+		{"файл растёт, но открыт на чтение", read, time.Minute, false, false, true},
+		{"на запись открыт только вывод задачи", write, time.Minute, true, false, true},
+		{"на запись открыт канал, а не файл", write, time.Minute, false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs strings.Builder
+			a := bgtaskWaitApp(t, &logs, "/нет/сокета", "worker continue 1219-1839-tg --brief b.md", workerTree...)
+			transcript := filepath.Join(session.ProjectsDir(a.home), "-home-alice", "s1.jsonl")
+			data, err := os.ReadFile(transcript)
+			if err != nil {
+				t.Fatal(err)
+			}
+			auto := strings.Replace(string(data), `{"backgroundTaskId":"bwaitcfg"}`,
+				`{"backgroundTaskId":"bwaitcfg","timedOutAfterMs":120000}`, 1)
+			if err := os.WriteFile(transcript, []byte(auto), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			output, err := os.Readlink(filepath.Join(a.procDir, "500", "fd", "1"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(output, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			journal := filepath.Join(t.TempDir(), "att2.jsonl")
+			switch {
+			case tc.output:
+				journal = output
+			case tc.fifo:
+				if err := syscall.Mkfifo(journal, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				if err := os.WriteFile(journal, []byte("{}\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(journal, now.Add(-tc.age), now.Add(-tc.age)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink(journal, filepath.Join(a.procDir, "511", "fd", "9")); err != nil {
+				t.Fatal(err)
+			}
+			fdinfo := filepath.Join(a.procDir, "511", "fdinfo")
+			if err := os.MkdirAll(fdinfo, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(fdinfo, "9"), []byte("pos:\t0\nflags:\t"+tc.flags+"\nmnt_id:\t30\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := bgtask.Default()
+			cfg.Mode = bgtask.ModeLog
+			cfg.Quiet = policy.Duration(time.Hour)
+			if err := a.bgtaskRound(&cfg, false); err != nil {
+				t.Fatal(err)
 			}
 			if got := strings.Contains(logs.String(), "написал бы"); got != tc.letter {
 				t.Fatalf("письмо = %v, ждали %v: %s", got, tc.letter, logs.String())

@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -579,21 +580,69 @@ func InGraftQueue(snap *proc.Snapshot, t *Task, procRoot string) (bool, error) {
 	return false, nil
 }
 
-// selfBoundedRuns — прогоны со своим сроком, которые печатают только итог: боец worker (run, continue, ask) молчит,
-// пока идёт его заход, а срок ему ставит сам worker (--max, приёмка). Уведённая по таймауту задача с таким прогоном
-// в дереве не застыла (случай 20.12 03:59, worker continue на переднем плане у git-admin, тикет
-// bgtask-stalled-worker-fg). Новый случай того же класса — строкой сюда.
-var selfBoundedRuns = map[string][]string{"worker": {"run", "continue", "ask"}}
-
-// SelfBoundedRun — прогон со своим сроком в дереве процессов задачи: «worker continue» или пусто.
-func SelfBoundedRun(snap *proc.Snapshot, t *Task) string {
+// WritesElsewhere — файл, который процесс из дерева задачи держит открытым на запись и который
+// менялся после since: задача идёт, только пишет не в вывод. Боец worker на переднем плане печатает лишь итог, а ход
+// захода пишет codex в attN.jsonl каталога задачи (случай 20.12 03:59 у git-admin, тикет bgtask-stalled-worker-fg);
+// так же «команда > лог» в скрипте. Зависший процесс файл не меняет — и вопрос приходит, как прежде.
+func WritesElsewhere(snap *proc.Snapshot, t *Task, procRoot string, since time.Time) (string, error) {
 	for _, p := range tree(snap, t) {
-		name, args := program(p)
-		if len(args) > 0 && slices.Contains(selfBoundedRuns[name], args[0]) {
-			return name + " " + args[0]
+		dir := filepath.Join(procRoot, fmt.Sprint(p.Pid), "fd")
+		fds, err := os.ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // процесс ушёл между снимком и чтением
+		}
+		if err != nil {
+			return "", fmt.Errorf("дескрипторы %d: %w", p.Pid, err)
+		}
+		for _, fd := range fds {
+			path, err := writtenFile(procRoot, p.Pid, fd.Name())
+			if err != nil {
+				return "", err
+			}
+			if path == "" {
+				continue
+			}
+			if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() && st.ModTime().After(since) {
+				return path, nil
+			}
 		}
 	}
-	return ""
+	return "", nil
+}
+
+// writtenFile — путь, открытый дескриптором fd процесса pid на запись; каналы, сокеты и закрытые за это время
+// дескрипторы — пусто. Терминал и другие не обычные файлы отсекает вызывающий. Файл вывода отдельно не исключается: у застывшей задачи он не менялся дольше quiet.
+func writtenFile(procRoot string, pid int, fd string) (string, error) {
+	link, err := os.Readlink(filepath.Join(procRoot, fmt.Sprint(pid), "fd", fd))
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("дескриптор %s процесса %d: %w", fd, pid, err)
+	}
+	if !filepath.IsAbs(link) {
+		return "", nil
+	}
+	info, err := os.ReadFile(filepath.Join(procRoot, fmt.Sprint(pid), "fdinfo", fd))
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("fdinfo %s процесса %d: %w", fd, pid, err)
+	}
+	for line := range strings.Lines(string(info)) {
+		if v, ok := strings.CutPrefix(line, "flags:"); ok {
+			flags, err := strconv.ParseUint(strings.TrimSpace(v), 8, 64)
+			if err != nil {
+				return "", fmt.Errorf("fdinfo %s процесса %d: %w", fd, pid, err)
+			}
+			if flags&3 == 0 { // O_RDONLY
+				return "", nil
+			}
+			return link, nil
+		}
+	}
+	return "", nil
 }
 
 // tree — процессы задачи и все их потомки.
