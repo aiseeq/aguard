@@ -623,7 +623,10 @@ func Writing(snap *proc.Snapshot, t *Task, procRoot string, prev, next WriteMark
 			next[key] = pos
 			first = first || !known
 			if was, seen := prev[key]; seen && pos > was && path == "" {
-				path, _ = os.Readlink(filepath.Join(dir, fd.Name()))
+				// путь — только для журнала; не прочёлся — ход всё равно есть
+				if path, err = os.Readlink(filepath.Join(dir, fd.Name())); err != nil {
+					path = fmt.Sprintf("fd %s процесса %d", fd.Name(), p.Pid)
+				}
 			}
 		}
 	}
