@@ -103,19 +103,20 @@ func (a *app) bgtaskHandleOrigin(cfg *bgtask.Config, st bgtask.State, snap *proc
 		}
 	}
 	waiting := wait != "" && bgtask.WaitingNow(snap, t, o.Command)
-	queued := false
+	queued, run := false, ""
 	if o.Auto && stale {
 		if queued, err = bgtask.InGraftQueue(snap, t, root); err != nil {
 			a.warn("bgtask", "очередь graft задачи "+t.ID, "err", err)
 		}
+		run = bgtask.SelfBoundedRun(snap, t)
 	}
 	if dry {
-		fmt.Fprintf(a.out, "  вызов найден=%v по таймауту=%v ожидание=%q ждёт сейчас=%v в очереди graft=%v суб-агент=%q «%s»\n",
-			o.Found, o.Auto, wait, waiting, queued, o.Agent, o.Description)
+		fmt.Fprintf(a.out, "  вызов найден=%v по таймауту=%v ожидание=%q ждёт сейчас=%v в очереди graft=%v прогон=%q суб-агент=%q «%s»\n",
+			o.Found, o.Auto, wait, waiting, queued, run, o.Agent, o.Description)
 		return
 	}
-	if queued {
-		return // молчит, потому что ждёт очереди graft, — не застыла; решит следующий проход
+	if queued || run != "" {
+		return // молчит, потому что ждёт очереди graft или идёт прогон со своим сроком, — не застыла; решит следующий проход
 	}
 	if !o.Found {
 		a.bgtaskMissingOrigin(st, t, stale, o.Paths, now)

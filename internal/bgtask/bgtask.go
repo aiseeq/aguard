@@ -550,26 +550,11 @@ var graftQueueFile = regexp.MustCompile(`\.queue\.[^/]+\.lticket$|\.lock\.[^/]+\
 // печатает итог гейта после него), а задача не зависла (случай 20.12 00:45, задача graft release akit, тикет
 // bgtask-stalled-in-graft-queue). Дескрипторы читаются только у процессов graft.
 func InGraftQueue(snap *proc.Snapshot, t *Task, procRoot string) (bool, error) {
-	children := map[int][]*proc.Proc{}
-	for _, p := range snap.Procs {
-		children[p.Ppid] = append(children[p.Ppid], p)
-	}
-	seen := map[int]bool{}
-	stack := slices.Clone(t.Pids)
-	for len(stack) > 0 {
-		pid := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		p := snap.Procs[pid]
-		if p == nil || seen[pid] {
-			continue
-		}
-		seen[pid] = true
-		for _, c := range children[pid] {
-			stack = append(stack, c.Pid)
-		}
+	for _, p := range tree(snap, t) {
 		if name, _ := program(p); name != "graft" {
 			continue
 		}
+		pid := p.Pid
 		dir := filepath.Join(procRoot, fmt.Sprint(pid), "fd")
 		fds, err := os.ReadDir(dir)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -592,6 +577,48 @@ func InGraftQueue(snap *proc.Snapshot, t *Task, procRoot string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// selfBoundedRuns — прогоны со своим сроком, которые печатают только итог: боец worker (run, continue, ask) молчит,
+// пока идёт его заход, а срок ему ставит сам worker (--max, приёмка). Уведённая по таймауту задача с таким прогоном
+// в дереве не застыла (случай 20.12 03:59, worker continue на переднем плане у git-admin, тикет
+// bgtask-stalled-worker-fg). Новый случай того же класса — строкой сюда.
+var selfBoundedRuns = map[string][]string{"worker": {"run", "continue", "ask"}}
+
+// SelfBoundedRun — прогон со своим сроком в дереве процессов задачи: «worker continue» или пусто.
+func SelfBoundedRun(snap *proc.Snapshot, t *Task) string {
+	for _, p := range tree(snap, t) {
+		name, args := program(p)
+		if len(args) > 0 && slices.Contains(selfBoundedRuns[name], args[0]) {
+			return name + " " + args[0]
+		}
+	}
+	return ""
+}
+
+// tree — процессы задачи и все их потомки.
+func tree(snap *proc.Snapshot, t *Task) []*proc.Proc {
+	children := map[int][]*proc.Proc{}
+	for _, p := range snap.Procs {
+		children[p.Ppid] = append(children[p.Ppid], p)
+	}
+	var out []*proc.Proc
+	seen := map[int]bool{}
+	stack := slices.Clone(t.Pids)
+	for len(stack) > 0 {
+		pid := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		p := snap.Procs[pid]
+		if p == nil || seen[pid] {
+			continue
+		}
+		seen[pid] = true
+		out = append(out, p)
+		for _, c := range children[pid] {
+			stack = append(stack, c.Pid)
+		}
+	}
+	return out
 }
 
 // program — имя программы процесса и её аргументы; командной строки нет — имя из stat.

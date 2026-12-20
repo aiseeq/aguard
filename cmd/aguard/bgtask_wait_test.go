@@ -98,7 +98,8 @@ func TestBgtaskWaitMissedOnceIsJudgedAgain(t *testing.T) {
 
 // Уведённая по таймауту команда, чей graft ждёт очереди или замка, молчит часами, но не зависла: вопроса «Нужна ли?
 // TaskStop» нет, пока graft ждёт; допущен и молчит дальше — вопрос, как прежде (случай 20.12 00:45, тикет
-// bgtask-stalled-in-graft-queue).
+// bgtask-stalled-in-graft-queue). Так же боец worker на переднем плане: печатает только итог, срок ставит сам (случай
+// 20.12 03:59, тикет bgtask-stalled-worker-fg).
 func TestBgtaskStalledAutoTaskInGraftQueueIsNotAsked(t *testing.T) {
 	const queue = "/home/alice/.cache/graft/load.lock.queue.00000000000000216542.2196501501.lticket"
 	child := func(pid, ppid int, comm, args string) proc.Proc {
@@ -123,6 +124,13 @@ func TestBgtaskStalledAutoTaskInGraftQueueIsNotAsked(t *testing.T) {
 		{"graft допущен и молчит", []proc.Proc{child(510, 500, "graft", "graft release v2.4.0")},
 			map[int]string{510: "/home/alice/.cache/graft/load.lock.2759018562.admitted"}, nil, 0, true},
 		{"без graft", []proc.Proc{child(510, 500, "make", "make release")}, nil, nil, 0, true},
+		{"боец worker на переднем плане", []proc.Proc{child(510, 500, "worker",
+			"/home/alice/bin/worker continue 1219-1839-tg --brief b.md --fg")}, nil, nil, 0, false},
+		{"боец под скриптом и timeout", []proc.Proc{child(510, 500, "bash", "bash run.sh"), child(511, 510, "timeout",
+			"timeout 2h worker run --brief b.md --dir w"), child(512, 511, "worker", "worker run --brief b.md --dir w")},
+			nil, nil, 0, false},
+		{"worker ask", []proc.Proc{child(510, 500, "worker", "worker ask --diff HUNT --msg-file q.md")}, nil, nil, 0, false},
+		{"worker status — не прогон", []proc.Proc{child(510, 500, "worker", "worker status --all")}, nil, nil, 0, true},
 		{"дескриптор graft не читается", []proc.Proc{child(510, 500, "graft", "graft release v2.4.0")}, nil, nil, 510, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
