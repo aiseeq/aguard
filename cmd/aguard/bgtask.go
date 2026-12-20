@@ -110,6 +110,9 @@ func (a *app) bgtaskHandleOrigin(cfg *bgtask.Config, st bgtask.State, snap *proc
 		if queued, err = bgtask.InGraftQueue(snap, t, root); err != nil {
 			a.warn("bgtask", "очередь graft задачи "+t.ID, "err", err)
 		}
+		if a.bgtaskNext == nil {
+			a.bgtaskNext = bgtask.WriteMarks{}
+		}
 		if writes, first, err = bgtask.Writing(snap, t, root, a.bgtaskWrites, a.bgtaskNext); err != nil {
 			a.warn("bgtask", "запись задачи "+t.ID, "err", err)
 		}

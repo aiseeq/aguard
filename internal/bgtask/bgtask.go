@@ -580,17 +580,22 @@ func InGraftQueue(snap *proc.Snapshot, t *Task, procRoot string) (bool, error) {
 	return false, nil
 }
 
-// WriteMarks — смещения дескрипторов, открытых на запись в обычные файлы, по ключу «pid/начало/fd» с прошлого прохода.
+// WriteMarks — смещения дескрипторов, открытых на запись в обычные файлы, по ключу «pid/начало/fd», и отметки
+// «task/<id>» задач, смотревшихся в проходе.
 type WriteMarks map[string]int64
 
 // Writing — пишет ли задача не в вывод: процесс из её дерева сдвинул с прошлого прохода (prev) смещение дескриптора,
 // открытого на запись в обычный файл. Боец worker на переднем плане печатает лишь итог, а ход захода codex пишет в
 // attN.jsonl (случай 20.12 03:59 у git-admin, тикет bgtask-stalled-worker-fg); так же «команда > лог» в скрипте.
 // Смещение — у открытого дескриптора самого процесса: чужой писатель того же файла и подмена пути при ротации его не
-// двигают, а зависший процесс не двигает вовсе. Смещения этого прохода ложатся в next. first — дескриптор на запись,
-// которого в prev нет: сравнить не с чем, решит следующий проход. Ошибка одного процесса не мешает смотреть остальные.
+// двигают, а зависший процесс не двигает вовсе. Смещения этого прохода ложатся в next. first — задача смотрится
+// впервые (после перезапуска демона тоже) и у неё есть дескриптор на запись: сравнить не с чем, решит следующий проход;
+// отсрочка — одна на задачу, новые дескрипторы потом её не продлевают. Ошибка одного процесса не мешает смотреть
+// остальные. Не видит запись, не двигающую смещение (pwrite, mmap), — тогда вопрос приходит, как без признака.
 func Writing(snap *proc.Snapshot, t *Task, procRoot string, prev, next WriteMarks) (path string, first bool, err error) {
 	var errs []error
+	_, known := prev["task/"+t.ID]
+	next["task/"+t.ID] = 0
 	output, err := os.Stat(t.Output) // вывод задачи молчит дольше quiet — по нему уже решено
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		errs = append(errs, fmt.Errorf("вывод задачи: %w", err))
@@ -616,11 +621,8 @@ func Writing(snap *proc.Snapshot, t *Task, procRoot string, prev, next WriteMark
 			}
 			key := fmt.Sprintf("%d/%d/%s", p.Pid, p.StartAt.UnixNano(), fd.Name())
 			next[key] = pos
-			was, seen := prev[key]
-			switch {
-			case !seen:
-				first = true
-			case pos > was && path == "":
+			first = first || !known
+			if was, seen := prev[key]; seen && pos > was && path == "" {
 				path, _ = os.Readlink(filepath.Join(dir, fd.Name()))
 			}
 		}

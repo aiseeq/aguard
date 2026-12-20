@@ -194,13 +194,15 @@ func TestBgtaskStalledAutoTaskWritingElsewhereIsNotAsked(t *testing.T) {
 		pos1, pos2       int
 		letter1, letter2 bool // письмо после первого и после второго прохода
 		broken           bool // у worker дескриптор с испорченным fdinfo: предупреждение, codex смотрится всё равно
+		renew            bool // во втором проходе — новый дескриптор вместо прежнего: отсрочка не продлевается
 	}{
-		{"журнал захода растёт", write, "file", 100, 900, false, false, false},
-		{"смещение стоит, файл меняет чужой писатель", write, "file", 100, 100, false, true, false},
-		{"файл открыт на чтение", read, "file", 100, 900, true, true, false},
-		{"на запись открыт канал, а не файл", write, "fifo", 100, 900, true, true, false},
-		{"растёт смещение самого вывода задачи", write, "output", 100, 900, true, true, false},
-		{"ошибка у одного процесса не мешает другому", write, "file", 100, 900, false, false, true},
+		{"журнал захода растёт", write, "file", 100, 900, false, false, false, false},
+		{"смещение стоит, файл меняет чужой писатель", write, "file", 100, 100, false, true, false, false},
+		{"файл открыт на чтение", read, "file", 100, 900, true, true, false, false},
+		{"на запись открыт канал, а не файл", write, "fifo", 100, 900, true, true, false, false},
+		{"растёт смещение самого вывода задачи", write, "output", 100, 900, true, true, false, false},
+		{"ошибка у одного процесса не мешает другому", write, "file", 100, 900, false, false, true, false},
+		{"новый дескриптор каждый проход", write, "file", 100, 900, false, true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs strings.Builder
@@ -254,9 +256,18 @@ func TestBgtaskStalledAutoTaskWritingElsewhereIsNotAsked(t *testing.T) {
 			cfg.Mode = bgtask.ModeLog
 			cfg.Quiet = 1 // вывод молчит
 			for pass, want := range []bool{tc.letter1, tc.letter2} {
-				pos := []int{tc.pos1, tc.pos2}[pass]
+				pos, fd := []int{tc.pos1, tc.pos2}[pass], "9"
+				if tc.renew && pass == 1 {
+					fd = "10"
+					if err := os.Rename(filepath.Join(a.procDir, "511", "fd", "9"), filepath.Join(a.procDir, "511", "fd", fd)); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Remove(filepath.Join(fdinfo, "9")); err != nil {
+						t.Fatal(err)
+					}
+				}
 				body := fmt.Sprintf("pos:\t%d\nflags:\t%s\nmnt_id:\t30\n", pos, tc.flags)
-				if err := os.WriteFile(filepath.Join(fdinfo, "9"), []byte(body), 0o600); err != nil {
+				if err := os.WriteFile(filepath.Join(fdinfo, fd), []byte(body), 0o600); err != nil {
 					t.Fatal(err)
 				}
 				if err := a.bgtaskRound(&cfg, false); err != nil {
