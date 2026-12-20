@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -550,26 +551,11 @@ var graftQueueFile = regexp.MustCompile(`\.queue\.[^/]+\.lticket$|\.lock\.[^/]+\
 // печатает итог гейта после него), а задача не зависла (случай 20.12 00:45, задача graft release akit, тикет
 // bgtask-stalled-in-graft-queue). Дескрипторы читаются только у процессов graft.
 func InGraftQueue(snap *proc.Snapshot, t *Task, procRoot string) (bool, error) {
-	children := map[int][]*proc.Proc{}
-	for _, p := range snap.Procs {
-		children[p.Ppid] = append(children[p.Ppid], p)
-	}
-	seen := map[int]bool{}
-	stack := slices.Clone(t.Pids)
-	for len(stack) > 0 {
-		pid := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		p := snap.Procs[pid]
-		if p == nil || seen[pid] {
-			continue
-		}
-		seen[pid] = true
-		for _, c := range children[pid] {
-			stack = append(stack, c.Pid)
-		}
+	for _, p := range tree(snap, t) {
 		if name, _ := program(p); name != "graft" {
 			continue
 		}
+		pid := p.Pid
 		dir := filepath.Join(procRoot, fmt.Sprint(pid), "fd")
 		fds, err := os.ReadDir(dir)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -592,6 +578,132 @@ func InGraftQueue(snap *proc.Snapshot, t *Task, procRoot string) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// WriteMarks — смещения дескрипторов, открытых на запись в обычные файлы, по ключу «pid/начало/fd», и отметки
+// «task/<id>» задач, смотревшихся в проходе.
+type WriteMarks map[string]int64
+
+// Writing — пишет ли задача не в вывод: процесс из её дерева сдвинул с прошлого прохода (prev) смещение дескриптора,
+// открытого на запись в обычный файл. Боец worker на переднем плане печатает лишь итог, а ход захода codex пишет в
+// attN.jsonl (случай 20.12 03:59 у git-admin, тикет bgtask-stalled-worker-fg); так же «команда > лог» в скрипте.
+// Смещение — у открытого дескриптора самого процесса: чужой писатель того же файла и подмена пути при ротации его не
+// двигают, а зависший процесс не двигает вовсе. Смещения этого прохода ложатся в next. first — задача смотрится
+// впервые (после перезапуска демона тоже) и у неё есть дескриптор на запись: сравнить не с чем, решит следующий проход;
+// отсрочка — одна на задачу, новые дескрипторы потом её не продлевают. Ошибка одного процесса не мешает смотреть
+// остальные. Не видит запись, не двигающую смещение (pwrite, mmap), — тогда вопрос приходит, как без признака.
+func Writing(snap *proc.Snapshot, t *Task, procRoot string, prev, next WriteMarks) (path string, first bool, err error) {
+	var errs []error
+	_, known := prev["task/"+t.ID]
+	next["task/"+t.ID] = 0
+	output, err := os.Stat(t.Output) // вывод задачи молчит дольше quiet — по нему уже решено
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		errs = append(errs, fmt.Errorf("вывод задачи: %w", err))
+	}
+	for _, p := range tree(snap, t) {
+		dir := filepath.Join(procRoot, fmt.Sprint(p.Pid), "fd")
+		fds, err := os.ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // процесс ушёл между снимком и чтением
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("дескрипторы %d: %w", p.Pid, err))
+			continue
+		}
+		for _, fd := range fds {
+			pos, file, err := writePos(procRoot, p.Pid, fd.Name())
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if file == nil || output != nil && os.SameFile(file, output) {
+				continue
+			}
+			key := fmt.Sprintf("%d/%d/%s", p.Pid, p.StartAt.UnixNano(), fd.Name())
+			next[key] = pos
+			first = first || !known
+			if was, seen := prev[key]; seen && pos > was && path == "" {
+				// путь — только для журнала; не прочёлся — ход всё равно есть, а ошибка уходит в предупреждение
+				if path, err = os.Readlink(filepath.Join(dir, fd.Name())); err != nil {
+					path = fmt.Sprintf("fd %s процесса %d", fd.Name(), p.Pid)
+					errs = append(errs, fmt.Errorf("путь дескриптора: %w", err))
+				}
+			}
+		}
+	}
+	return path, first, errors.Join(errs...)
+}
+
+// writePos — смещение дескриптора fd процесса pid и сам открытый файл, если он обычный и открыт на запись; каналы,
+// сокеты, терминал, чтение и закрытые за это время дескрипторы — file=nil.
+func writePos(procRoot string, pid int, fd string) (pos int64, file fs.FileInfo, err error) {
+	st, err := os.Stat(filepath.Join(procRoot, fmt.Sprint(pid), "fd", fd)) // сам открытый файл, не путь
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, nil, nil
+	}
+	if err != nil {
+		return 0, nil, fmt.Errorf("дескриптор %s процесса %d: %w", fd, pid, err)
+	}
+	if !st.Mode().IsRegular() {
+		return 0, nil, nil
+	}
+	info, err := os.ReadFile(filepath.Join(procRoot, fmt.Sprint(pid), "fdinfo", fd))
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, nil, nil
+	}
+	if err != nil {
+		return 0, nil, fmt.Errorf("fdinfo %s процесса %d: %w", fd, pid, err)
+	}
+	var flags uint64
+	havePos, haveFlags := false, false
+	for line := range strings.Lines(string(info)) {
+		key, value, _ := strings.Cut(line, ":")
+		value = strings.TrimSpace(value)
+		switch key {
+		case "pos":
+			if pos, err = strconv.ParseInt(value, 10, 64); err != nil {
+				return 0, nil, fmt.Errorf("fdinfo %s процесса %d: pos: %w", fd, pid, err)
+			}
+			havePos = true
+		case "flags":
+			if flags, err = strconv.ParseUint(value, 8, 64); err != nil {
+				return 0, nil, fmt.Errorf("fdinfo %s процесса %d: flags: %w", fd, pid, err)
+			}
+			haveFlags = true
+		}
+	}
+	if !havePos || !haveFlags {
+		return 0, nil, fmt.Errorf("fdinfo %s процесса %d: нет pos или flags", fd, pid)
+	}
+	if flags&3 == 0 { // O_ACCMODE: только чтение
+		return 0, nil, nil
+	}
+	return pos, st, nil
+}
+
+// tree — процессы задачи и все их потомки.
+func tree(snap *proc.Snapshot, t *Task) []*proc.Proc {
+	children := map[int][]*proc.Proc{}
+	for _, p := range snap.Procs {
+		children[p.Ppid] = append(children[p.Ppid], p)
+	}
+	var out []*proc.Proc
+	seen := map[int]bool{}
+	stack := slices.Clone(t.Pids)
+	for len(stack) > 0 {
+		pid := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		p := snap.Procs[pid]
+		if p == nil || seen[pid] {
+			continue
+		}
+		seen[pid] = true
+		out = append(out, p)
+		for _, c := range children[pid] {
+			stack = append(stack, c.Pid)
+		}
+	}
+	return out
 }
 
 // program — имя программы процесса и её аргументы; командной строки нет — имя из stat.

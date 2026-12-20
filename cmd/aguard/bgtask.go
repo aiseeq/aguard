@@ -64,6 +64,7 @@ func (a *app) bgtaskRound(cfg *bgtask.Config, dry bool) error {
 	if err != nil {
 		return err
 	}
+	a.bgtaskNext = bgtask.WriteMarks{}
 	for i := range tasks {
 		t := &tasks[i]
 		old := now.Sub(t.Start) >= cfg.Age.D()
@@ -77,6 +78,7 @@ func (a *app) bgtaskRound(cfg *bgtask.Config, dry bool) error {
 		}
 		a.bgtaskHandleOrigin(cfg, st, snap, root, t, stale, dry, now)
 	}
+	a.bgtaskWrites = a.bgtaskNext
 	if dry {
 		return nil
 	}
@@ -103,19 +105,19 @@ func (a *app) bgtaskHandleOrigin(cfg *bgtask.Config, st bgtask.State, snap *proc
 		}
 	}
 	waiting := wait != "" && bgtask.WaitingNow(snap, t, o.Command)
-	queued := false
+	queued, writes, first := false, "", false
 	if o.Auto && stale {
-		if queued, err = bgtask.InGraftQueue(snap, t, root); err != nil {
-			a.warn("bgtask", "очередь graft задачи "+t.ID, "err", err)
-		}
+		queued, writes, first = a.bgtaskBusy(snap, root, t, o.Command)
 	}
 	if dry {
-		fmt.Fprintf(a.out, "  вызов найден=%v по таймауту=%v ожидание=%q ждёт сейчас=%v в очереди graft=%v суб-агент=%q «%s»\n",
-			o.Found, o.Auto, wait, waiting, queued, o.Agent, o.Description)
+		fmt.Fprintf(a.out, "  вызов найден=%v по таймауту=%v ожидание=%q ждёт сейчас=%v в очереди graft=%v пишет в=%q суб-агент=%q «%s»\n",
+			o.Found, o.Auto, wait, waiting, queued, writes, o.Agent, o.Description)
 		return
 	}
-	if queued {
-		return // молчит, потому что ждёт очереди graft, — не застыла; решит следующий проход
+	if queued || writes != "" || first {
+		// молчит, потому что ждёт очереди graft или пишет не в вывод, — не застыла; новый дескриптор на запись сравнит
+		// следующий проход
+		return
 	}
 	if !o.Found {
 		a.bgtaskMissingOrigin(st, t, stale, o.Paths, now)
@@ -126,6 +128,26 @@ func (a *app) bgtaskHandleOrigin(cfg *bgtask.Config, st bgtask.State, snap *proc
 	}
 	st[t.ID] = bgtask.Seen{At: now, Auto: o.Auto, Wait: wait}
 	a.bgtaskNotify(cfg, t, &o, wait, now)
+}
+
+// bgtaskBusy — почему уведённая по таймауту застывшая задача всё же не застыла: её graft ждёт очереди или замка, или
+// процесс из дерева пишет в свой файл (writes; first — задача смотрится впервые, решит следующий проход).
+func (a *app) bgtaskBusy(snap *proc.Snapshot, root string, t *bgtask.Task, command string) (queued bool, writes string, first bool) {
+	queued, err := bgtask.InGraftQueue(snap, t, root)
+	if err != nil {
+		a.warn("bgtask", "очередь graft задачи "+t.ID, "err", err)
+	}
+	if a.bgtaskNext == nil {
+		a.bgtaskNext = bgtask.WriteMarks{}
+	}
+	// Цикл опроса со sleep, пишущий в свой лог, — ожидание, а не ход: запись его не оправдывает. Боец worker ждёт
+	// внутри себя, и WaitingNow в него не заходит.
+	if !bgtask.WaitingNow(snap, t, command) {
+		if writes, first, err = bgtask.Writing(snap, t, root, a.bgtaskWrites, a.bgtaskNext); err != nil {
+			a.warn("bgtask", "запись задачи "+t.ID, "err", err)
+		}
+	}
+	return queued, writes, first
 }
 
 // bgtaskMissingOrigin отмечает в общем состоянии задачу, о которой уже написано, чтобы следующий проход молчал.
