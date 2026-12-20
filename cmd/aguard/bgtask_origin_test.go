@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -108,11 +109,13 @@ func TestBgtaskRoundDoesNotNotifyAlreadySeenTaskAgain(t *testing.T) {
 	}
 }
 
-func TestBgtaskRoundWaitLetterUsesConfiguredAge(t *testing.T) {
-	var logs strings.Builder
+const bgtaskTaskPid, bgtaskHolderPid = 500, 501
+
+// bgtaskWaitApp — нарочно фоновая задача bwaitcfg с командой command: её оболочка pid 500 и процессы children.
+func bgtaskWaitApp(t *testing.T, logs *strings.Builder, sock, command string, children ...proc.Proc) *app {
+	t.Helper()
 	home, root, stateDir, registryDir := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
-	sock, delivered := quietListener(t)
-	const uid, pid, holder = 1000, 500, 501
+	const uid = 1000
 	started := time.Now().Add(-2 * time.Hour)
 	output := filepath.Join(t.TempDir(), "-home-alice", "s1", "tasks", "bwaitcfg.output")
 	if err := os.MkdirAll(filepath.Dir(output), 0o700); err != nil {
@@ -132,8 +135,12 @@ func TestBgtaskRoundWaitLetterUsesConfiguredAge(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(transcript), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	quoted, err := json.Marshal(command)
+	if err != nil {
+		t.Fatal(err)
+	}
 	content := strings.Join([]string{
-		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_wait","name":"Bash","input":{"command":"until grep -q DONE out.txt; do sleep 60; done","description":"Ждать завершения"}}]}}`,
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_wait","name":"Bash","input":{"command":` + string(quoted) + `,"description":"Ждать завершения"}}]}}`,
 		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_wait","content":"Command running in background with ID: bwaitcfg."}]},"toolUseResult":{"backgroundTaskId":"bwaitcfg"}}`,
 	}, "\n") + "\n"
 	if err := os.WriteFile(transcript, []byte(content), 0o600); err != nil {
@@ -145,24 +152,46 @@ func TestBgtaskRoundWaitLetterUsesConfiguredAge(t *testing.T) {
 	if err := os.MkdirAll(registryDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	info, err := json.Marshal(session.Info{Pid: holder, Name: "test", SocketPath: sock})
+	info, err := json.Marshal(session.Info{Pid: bgtaskHolderPid, Name: "test", SocketPath: sock})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(registryDir, "501.json"), info, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	a := &app{
+	procs := map[int]*proc.Proc{
+		bgtaskTaskPid: {Pid: bgtaskTaskPid, UID: uid, Session: bgtaskHolderPid, SessionID: "s1", StartAt: started,
+			Comm: "bash", Args: "/usr/bin/bash -c " + command},
+		bgtaskHolderPid: {Pid: bgtaskHolderPid, UID: uid, StartAt: started},
+	}
+	// Дети наследуют stdout оболочки, как в жизни: они тоже процессы задачи (Task.Pids).
+	for i := range children {
+		c := &children[i]
+		c.UID, c.StartAt, c.Session, c.SessionID = uid, started, bgtaskHolderPid, "s1"
+		procs[c.Pid] = c
+		dir := filepath.Join(root, fmt.Sprint(c.Pid), "fd")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(output, filepath.Join(dir, "1")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return &app{
 		home: home, stateDir: stateDir, procDir: root, uid: uid,
 		reg: session.Registry{Dir: registryDir},
-		log: slog.New(slog.NewTextHandler(&logs, nil)),
+		log: slog.New(slog.NewTextHandler(logs, nil)),
 		bgtaskSnapshot: func(string, int, time.Time) (*proc.Snapshot, error) {
-			return &proc.Snapshot{Procs: map[int]*proc.Proc{
-				pid:    {Pid: pid, UID: uid, Session: holder, SessionID: "s1", StartAt: started},
-				holder: {Pid: holder, UID: uid, StartAt: started},
-			}}, nil
+			return &proc.Snapshot{Procs: procs}, nil
 		},
 	}
+}
+
+func TestBgtaskRoundWaitLetterUsesConfiguredAge(t *testing.T) {
+	var logs strings.Builder
+	sock, delivered := quietListener(t)
+	a := bgtaskWaitApp(t, &logs, sock, "until grep -q DONE out.txt; do sleep 60; done",
+		proc.Proc{Pid: 510, Ppid: bgtaskTaskPid, Comm: "sleep", Args: "sleep 60"})
 	cfg := bgtask.Default()
 	cfg.Mode = bgtask.ModeAlert
 	cfg.Age = policy.Duration(90 * time.Minute)
@@ -213,7 +242,7 @@ func TestBgtaskMissingOriginStaleOnceFreshNever(t *testing.T) {
 			if !a.bgtaskShouldSearch(state, item.task, true, false) {
 				t.Fatalf("проход %d пропустил поиск задачи %s", pass+1, item.task.ID)
 			}
-			a.bgtaskHandleOrigin(&bgtask.Config{Mode: bgtask.ModeLog}, state, item.task, item.stale, false, now)
+			a.bgtaskHandleOrigin(&bgtask.Config{Mode: bgtask.ModeLog}, state, &proc.Snapshot{}, item.task, item.stale, false, now)
 		}
 		if err := state.Save(stateFile, alive); err != nil {
 			t.Fatal(err)
@@ -256,7 +285,7 @@ func TestBgtaskMissingOriginDoesNotStopLaterSearch(t *testing.T) {
 	if !a.bgtaskShouldSearch(state, task, true, false) {
 		t.Fatal("первый проход пропустил задачу")
 	}
-	a.bgtaskHandleOrigin(&bgtask.Config{Mode: bgtask.ModeLog}, state, task, true, false, now)
+	a.bgtaskHandleOrigin(&bgtask.Config{Mode: bgtask.ModeLog}, state, &proc.Snapshot{}, task, true, false, now)
 	if !state[task.ID].Missing {
 		t.Fatalf("первый проход не отметил отсутствующий вызов: %+v", state[task.ID])
 	}
@@ -281,7 +310,7 @@ func TestBgtaskMissingOriginDoesNotStopLaterSearch(t *testing.T) {
 	if err := os.WriteFile(transcript, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	a.bgtaskHandleOrigin(&bgtask.Config{Mode: bgtask.ModeLog}, state, task, true, false, now.Add(time.Minute))
+	a.bgtaskHandleOrigin(&bgtask.Config{Mode: bgtask.ModeLog}, state, &proc.Snapshot{}, task, true, false, now.Add(time.Minute))
 	if state[task.ID].Missing || !state[task.ID].Auto {
 		t.Fatalf("поздний вызов не прошёл обычный путь: %+v", state[task.ID])
 	}

@@ -268,6 +268,8 @@ type saidWorkerAccount struct {
 		Name   string `json:"name"`
 		Reason string `json:"reason"`
 	} `json:"accounts"`
+	// Marked — переданный отказ worker признал отказом по кредитам; сам aguard текст отказа не разбирает.
+	Marked bool `json:"marked"`
 }
 
 // saidWorkerPick applies the same bounded timeout as neighboring external calls.
@@ -357,17 +359,12 @@ func (a *app) saidAsk(ctx context.Context, c *config.Config, cfg *said.Config, p
 func (a *app) saidAskPrompt(ctx context.Context, c *config.Config, cfg *said.Config, p *said.Pending,
 	prior []said.Entry, prompt string) (rec said.Record, entries []said.Entry, refused []said.Record, waiting string) {
 	var selected saidWorkerAccount
-	var err error
 	alreadyPicked := false
 	refusedAccounts := map[string]bool{}
 	for {
 		if cfg.OnCodex() && !alreadyPicked {
-			selected, waiting, err = a.saidWorkerPick(ctx, cfg.Timeout.D(), "", "")
-			if err != nil {
-				waiting = err.Error()
-				a.warn("said", "worker не выбрал учётку, очередь ждёт", "err", err)
-			}
-			if waiting != "" || ctx.Err() != nil {
+			var stop bool
+			if selected, waiting, stop = a.saidFirstPick(ctx, cfg); stop {
 				return said.Record{Down: true, Err: waiting}, nil, refused, waiting
 			}
 		}
@@ -388,17 +385,23 @@ func (a *app) saidAskPrompt(ctx context.Context, c *config.Config, cfg *said.Con
 		}
 		rec, entries = cfg.Classify(ctx, trackedModel, p, a.home, prior, time.Now())
 		rec.Account = selected.Name
-		if !rec.Down || ctx.Err() != nil || !cfg.OnCodex() || modelErr == nil || !said.AccountOut(modelErr.Error()) {
+		if !rec.Down || ctx.Err() != nil || !cfg.OnCodex() || modelErr == nil {
+			return rec, entries, refused, ""
+		}
+		next, waiting, err := a.saidWorkerPick(ctx, cfg.Timeout.D(), selected.Name, modelErr.Error())
+		if err != nil {
+			if ctx.Err() == nil { // остановка демона — не сбой worker
+				a.warn("said", "worker не разобрал отказ модели, учётка прежняя", "account", selected.Name, "err", err)
+			}
+			return rec, entries, refused, ""
+		}
+		if !next.Marked {
 			return rec, entries, refused, ""
 		}
 		a.warn("said", "учётка отказала по кредитам", "account", selected.Name, "err", rec.Err)
 		refused = append(refused, rec)
 		refusedAccounts[selected.Name] = true
-		selected, waiting, err = a.saidWorkerPick(ctx, cfg.Timeout.D(), selected.Name, modelErr.Error())
-		if err != nil {
-			waiting = err.Error()
-			a.warn("said", "worker не выбрал замену, очередь ждёт", "err", err)
-		}
+		selected = next
 		if waiting != "" || ctx.Err() != nil {
 			return said.Record{Down: true, Err: waiting}, nil, refused, waiting
 		}
@@ -411,6 +414,19 @@ func (a *app) saidAskPrompt(ctx context.Context, c *config.Config, cfg *said.Con
 		}
 		alreadyPicked = true
 	}
+}
+
+// saidFirstPick — учётка для первого вызова модели; stop — ждать: worker не выбрал учётку (причина в waiting) или
+// демон останавливается.
+func (a *app) saidFirstPick(ctx context.Context, cfg *said.Config) (selected saidWorkerAccount, waiting string, stop bool) {
+	selected, waiting, err := a.saidWorkerPick(ctx, cfg.Timeout.D(), "", "")
+	if err != nil {
+		waiting = err.Error()
+		if ctx.Err() == nil { // остановка демона — не сбой worker
+			a.warn("said", "worker не выбрал учётку, очередь ждёт", "err", err)
+		}
+	}
+	return selected, waiting, waiting != "" || ctx.Err() != nil
 }
 
 // saidStatus — отставание указателя сказанного для читателя said.tsv (Сон перед сверкой решений): реплики пользователя,

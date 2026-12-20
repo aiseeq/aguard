@@ -9,27 +9,6 @@ import (
 	"github.com/aiseeq/aguard/internal/policy"
 )
 
-func TestAccountOut(t *testing.T) {
-	for _, tc := range []struct {
-		msg  string
-		want bool
-	}{
-		{"oneshot: codex: exit status 1: Your workspace is out of credits. Ask your workspace owner to refill", true},
-		{"You've reached your usage limit. Please try again later.", true},
-		{"quota exceeded", true},
-		{"rate limit reached, quota is fine", false},
-		{"status 429 usage limit", false},
-		{"too many requests", false},
-		{"too many requests, quota is fine", false},
-		{"oneshot: codex: exit status 1: ", false},
-		{"context deadline exceeded", false},
-	} {
-		if got := AccountOut(tc.msg); got != tc.want {
-			t.Errorf("AccountOut(%q) = %v, надо %v", tc.msg, got, tc.want)
-		}
-	}
-}
-
 func TestValidateCeilingAndStall(t *testing.T) {
 	for _, tc := range []struct {
 		name string

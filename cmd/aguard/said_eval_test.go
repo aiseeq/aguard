@@ -46,7 +46,7 @@ func TestSaidEvalUsesWorkerReplacement(t *testing.T) {
 		struct {
 			json string
 			code int
-		}{fmt.Sprintf(`{"account":"personal","codex_home":%q}`, b.home("personal")), 0},
+		}{fmt.Sprintf(`{"account":"personal","codex_home":%q,"marked":true}`, b.home("personal")), 0},
 	)
 	var modelCalls int
 	b.a.saidModel = func(_, _ string) said.Model {
