@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -195,18 +196,24 @@ func TestBgtaskStalledAutoTaskWritingElsewhereIsNotAsked(t *testing.T) {
 		letter1, letter2 bool // письмо после первого и после второго прохода
 		broken           bool // у worker дескриптор с испорченным fdinfo: предупреждение, codex смотрится всё равно
 		renew            bool // во втором проходе — новый дескриптор вместо прежнего: отсрочка не продлевается
+		sleeping         bool // оболочка задачи спит в цикле опроса: запись в лог — не ход
 	}{
-		{"журнал захода растёт", write, "file", 100, 900, false, false, false, false},
-		{"смещение стоит, файл меняет чужой писатель", write, "file", 100, 100, false, true, false, false},
-		{"файл открыт на чтение", read, "file", 100, 900, true, true, false, false},
-		{"на запись открыт канал, а не файл", write, "fifo", 100, 900, true, true, false, false},
-		{"растёт смещение самого вывода задачи", write, "output", 100, 900, true, true, false, false},
-		{"ошибка у одного процесса не мешает другому", write, "file", 100, 900, false, false, true, false},
-		{"новый дескриптор каждый проход", write, "file", 100, 900, false, true, false, true},
+		{"журнал захода растёт", write, "file", 100, 900, false, false, false, false, false},
+		{"смещение стоит, файл меняет чужой писатель", write, "file", 100, 100, false, true, false, false, false},
+		{"файл открыт на чтение", read, "file", 100, 900, true, true, false, false, false},
+		{"на запись открыт канал, а не файл", write, "fifo", 100, 900, true, true, false, false, false},
+		{"растёт смещение самого вывода задачи", write, "output", 100, 900, true, true, false, false, false},
+		{"ошибка у одного процесса не мешает другому", write, "file", 100, 900, false, false, true, false, false},
+		{"новый дескриптор каждый проход", write, "file", 100, 900, false, true, false, true, false},
+		{"цикл опроса со sleep пишет в лог", write, "file", 100, 900, true, true, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs strings.Builder
-			a := bgtaskWaitApp(t, &logs, "/нет/сокета", "worker continue 1219-1839-tg --brief b.md", workerTree...)
+			procs := workerTree
+			if tc.sleeping {
+				procs = append(slices.Clone(workerTree), proc.Proc{Pid: 512, Ppid: 500, Comm: "sleep", Args: "sleep 60"})
+			}
+			a := bgtaskWaitApp(t, &logs, "/нет/сокета", "worker continue 1219-1839-tg --brief b.md", procs...)
 			transcript := filepath.Join(session.ProjectsDir(a.home), "-home-alice", "s1.jsonl")
 			data, err := os.ReadFile(transcript)
 			if err != nil {

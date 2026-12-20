@@ -113,8 +113,12 @@ func (a *app) bgtaskHandleOrigin(cfg *bgtask.Config, st bgtask.State, snap *proc
 		if a.bgtaskNext == nil {
 			a.bgtaskNext = bgtask.WriteMarks{}
 		}
-		if writes, first, err = bgtask.Writing(snap, t, root, a.bgtaskWrites, a.bgtaskNext); err != nil {
-			a.warn("bgtask", "запись задачи "+t.ID, "err", err)
+		// Цикл опроса со sleep, пишущий в свой лог, — ожидание, а не ход: запись его не оправдывает. Боец worker ждёт
+		// внутри себя, и WaitingNow в него не заходит.
+		if !bgtask.WaitingNow(snap, t, o.Command) {
+			if writes, first, err = bgtask.Writing(snap, t, root, a.bgtaskWrites, a.bgtaskNext); err != nil {
+				a.warn("bgtask", "запись задачи "+t.ID, "err", err)
+			}
 		}
 	}
 	if dry {
