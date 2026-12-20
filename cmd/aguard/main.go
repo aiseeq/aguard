@@ -122,6 +122,7 @@ type app struct {
 	procDir                    string // подменяется в тестах потолка; пусто — /proc
 	bgtaskSnapshot             func(string, int, time.Time) (*proc.Snapshot, error)
 	bgtaskOriginCache          bgtask.OriginCache
+	bgtaskWrites, bgtaskNext   bgtask.WriteMarks // смещения записи застывших задач: прошлый проход и этот
 	cgroupDir                  string // подменяется в тестах потолка; пусто — /sys/fs/cgroup
 	ceilingAlive               map[string]session.Info
 	ceilingAliveAt             time.Time

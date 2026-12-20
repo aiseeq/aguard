@@ -580,11 +580,21 @@ func InGraftQueue(snap *proc.Snapshot, t *Task, procRoot string) (bool, error) {
 	return false, nil
 }
 
-// WritesElsewhere — файл, который процесс из дерева задачи держит открытым на запись и который
-// менялся после since: задача идёт, только пишет не в вывод. Боец worker на переднем плане печатает лишь итог, а ход
-// захода пишет codex в attN.jsonl каталога задачи (случай 20.12 03:59 у git-admin, тикет bgtask-stalled-worker-fg);
-// так же «команда > лог» в скрипте. Зависший процесс файл не меняет — и вопрос приходит, как прежде.
-func WritesElsewhere(snap *proc.Snapshot, t *Task, procRoot string, since time.Time) (string, error) {
+// WriteMarks — смещения дескрипторов, открытых на запись в обычные файлы, по ключу «pid/начало/fd» с прошлого прохода.
+type WriteMarks map[string]int64
+
+// Writing — пишет ли задача не в вывод: процесс из её дерева сдвинул с прошлого прохода (prev) смещение дескриптора,
+// открытого на запись в обычный файл. Боец worker на переднем плане печатает лишь итог, а ход захода codex пишет в
+// attN.jsonl (случай 20.12 03:59 у git-admin, тикет bgtask-stalled-worker-fg); так же «команда > лог» в скрипте.
+// Смещение — у открытого дескриптора самого процесса: чужой писатель того же файла и подмена пути при ротации его не
+// двигают, а зависший процесс не двигает вовсе. Смещения этого прохода ложатся в next. first — дескриптор на запись,
+// которого в prev нет: сравнить не с чем, решит следующий проход. Ошибка одного процесса не мешает смотреть остальные.
+func Writing(snap *proc.Snapshot, t *Task, procRoot string, prev, next WriteMarks) (path string, first bool, err error) {
+	var errs []error
+	output, err := os.Stat(t.Output) // вывод задачи молчит дольше quiet — по нему уже решено
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		errs = append(errs, fmt.Errorf("вывод задачи: %w", err))
+	}
 	for _, p := range tree(snap, t) {
 		dir := filepath.Join(procRoot, fmt.Sprint(p.Pid), "fd")
 		fds, err := os.ReadDir(dir)
@@ -592,57 +602,77 @@ func WritesElsewhere(snap *proc.Snapshot, t *Task, procRoot string, since time.T
 			continue // процесс ушёл между снимком и чтением
 		}
 		if err != nil {
-			return "", fmt.Errorf("дескрипторы %d: %w", p.Pid, err)
+			errs = append(errs, fmt.Errorf("дескрипторы %d: %w", p.Pid, err))
+			continue
 		}
 		for _, fd := range fds {
-			path, err := writtenFile(procRoot, p.Pid, fd.Name())
+			pos, file, err := writePos(procRoot, p.Pid, fd.Name())
 			if err != nil {
-				return "", err
-			}
-			if path == "" {
+				errs = append(errs, err)
 				continue
 			}
-			if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() && st.ModTime().After(since) {
-				return path, nil
+			if file == nil || output != nil && os.SameFile(file, output) {
+				continue
+			}
+			key := fmt.Sprintf("%d/%d/%s", p.Pid, p.StartAt.UnixNano(), fd.Name())
+			next[key] = pos
+			was, seen := prev[key]
+			switch {
+			case !seen:
+				first = true
+			case pos > was && path == "":
+				path, _ = os.Readlink(filepath.Join(dir, fd.Name()))
 			}
 		}
 	}
-	return "", nil
+	return path, first, errors.Join(errs...)
 }
 
-// writtenFile — путь, открытый дескриптором fd процесса pid на запись; каналы, сокеты и закрытые за это время
-// дескрипторы — пусто. Терминал и другие не обычные файлы отсекает вызывающий. Файл вывода отдельно не исключается: у застывшей задачи он не менялся дольше quiet.
-func writtenFile(procRoot string, pid int, fd string) (string, error) {
-	link, err := os.Readlink(filepath.Join(procRoot, fmt.Sprint(pid), "fd", fd))
+// writePos — смещение дескриптора fd процесса pid и сам открытый файл, если он обычный и открыт на запись; каналы,
+// сокеты, терминал, чтение и закрытые за это время дескрипторы — file=nil.
+func writePos(procRoot string, pid int, fd string) (pos int64, file fs.FileInfo, err error) {
+	st, err := os.Stat(filepath.Join(procRoot, fmt.Sprint(pid), "fd", fd)) // сам открытый файл, не путь
 	if errors.Is(err, fs.ErrNotExist) {
-		return "", nil
+		return 0, nil, nil
 	}
 	if err != nil {
-		return "", fmt.Errorf("дескриптор %s процесса %d: %w", fd, pid, err)
+		return 0, nil, fmt.Errorf("дескриптор %s процесса %d: %w", fd, pid, err)
 	}
-	if !filepath.IsAbs(link) {
-		return "", nil
+	if !st.Mode().IsRegular() {
+		return 0, nil, nil
 	}
 	info, err := os.ReadFile(filepath.Join(procRoot, fmt.Sprint(pid), "fdinfo", fd))
 	if errors.Is(err, fs.ErrNotExist) {
-		return "", nil
+		return 0, nil, nil
 	}
 	if err != nil {
-		return "", fmt.Errorf("fdinfo %s процесса %d: %w", fd, pid, err)
+		return 0, nil, fmt.Errorf("fdinfo %s процесса %d: %w", fd, pid, err)
 	}
+	var flags uint64
+	havePos, haveFlags := false, false
 	for line := range strings.Lines(string(info)) {
-		if v, ok := strings.CutPrefix(line, "flags:"); ok {
-			flags, err := strconv.ParseUint(strings.TrimSpace(v), 8, 64)
-			if err != nil {
-				return "", fmt.Errorf("fdinfo %s процесса %d: %w", fd, pid, err)
+		key, value, _ := strings.Cut(line, ":")
+		value = strings.TrimSpace(value)
+		switch key {
+		case "pos":
+			if pos, err = strconv.ParseInt(value, 10, 64); err != nil {
+				return 0, nil, fmt.Errorf("fdinfo %s процесса %d: pos: %w", fd, pid, err)
 			}
-			if flags&3 == 0 { // O_RDONLY
-				return "", nil
+			havePos = true
+		case "flags":
+			if flags, err = strconv.ParseUint(value, 8, 64); err != nil {
+				return 0, nil, fmt.Errorf("fdinfo %s процесса %d: flags: %w", fd, pid, err)
 			}
-			return link, nil
+			haveFlags = true
 		}
 	}
-	return "", nil
+	if !havePos || !haveFlags {
+		return 0, nil, fmt.Errorf("fdinfo %s процесса %d: нет pos или flags", fd, pid)
+	}
+	if flags&3 == 0 { // O_ACCMODE: только чтение
+		return 0, nil, nil
+	}
+	return pos, st, nil
 }
 
 // tree — процессы задачи и все их потомки.

@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/bgtask"
-	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/akit/v2/proc"
 	"github.com/aiseeq/akit/v2/session"
 )
@@ -179,27 +178,29 @@ func TestBgtaskStalledAutoTaskInGraftQueueIsNotAsked(t *testing.T) {
 }
 
 // Уведённая по таймауту задача, чей процесс пишет не в вывод, а в свой файл, идёт: боец worker на переднем плане печатает
-// только итог, а ход захода codex пишет в attN.jsonl (случай 20.12 03:59, тикет bgtask-stalled-worker-fg). Файл замер,
-// открыт только на чтение или это сам вывод задачи — вопрос, как прежде.
+// только итог, а ход захода codex пишет в attN.jsonl (случай 20.12 03:59, тикет bgtask-stalled-worker-fg). Признак —
+// смещение дескриптора на запись сдвинулось между двумя проходами: первый проход запоминает, второй решает. Смещение
+// стоит (файл меняет чужой писатель), файл открыт на чтение, это канал или сам вывод задачи — вопрос, как прежде.
 func TestBgtaskStalledAutoTaskWritingElsewhereIsNotAsked(t *testing.T) {
 	workerTree := []proc.Proc{
 		{Pid: 510, Ppid: 500, Comm: "worker", Args: "/home/alice/bin/worker continue 1219-1839-tg --brief b.md"},
 		{Pid: 511, Ppid: 510, Comm: "codex", Args: "codex exec resume --json"},
 	}
-	const write, read = "0100002", "0100000"
+	const write, read = "0102001", "0100000" // O_WRONLY|O_APPEND|O_LARGEFILE и O_RDONLY|O_LARGEFILE
 	for _, tc := range []struct {
-		name   string
-		flags  string
-		age    time.Duration // сколько назад файл менялся
-		output bool          // дескриптор ведёт в сам вывод задачи
-		fifo   bool          // не обычный файл (терминал, канал): его время — не ход задачи
-		letter bool
+		name             string
+		flags            string
+		kind             string // file, fifo или output — сам вывод задачи
+		pos1, pos2       int
+		letter1, letter2 bool // письмо после первого и после второго прохода
+		broken           bool // у worker дескриптор с испорченным fdinfo: предупреждение, codex смотрится всё равно
 	}{
-		{"журнал захода растёт", write, time.Minute, false, false, false},
-		{"журнал захода замер", write, 90 * time.Minute, false, false, true},
-		{"файл растёт, но открыт на чтение", read, time.Minute, false, false, true},
-		{"на запись открыт только вывод задачи", write, time.Minute, true, false, true},
-		{"на запись открыт канал, а не файл", write, time.Minute, false, true, true},
+		{"журнал захода растёт", write, "file", 100, 900, false, false, false},
+		{"смещение стоит, файл меняет чужой писатель", write, "file", 100, 100, false, true, false},
+		{"файл открыт на чтение", read, "file", 100, 900, true, true, false},
+		{"на запись открыт канал, а не файл", write, "fifo", 100, 900, true, true, false},
+		{"растёт смещение самого вывода задачи", write, "output", 100, 900, true, true, false},
+		{"ошибка у одного процесса не мешает другому", write, "file", 100, 900, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs strings.Builder
@@ -214,27 +215,20 @@ func TestBgtaskStalledAutoTaskWritingElsewhereIsNotAsked(t *testing.T) {
 			if err := os.WriteFile(transcript, []byte(auto), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			now := time.Now()
 			output, err := os.Readlink(filepath.Join(a.procDir, "500", "fd", "1"))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Chtimes(output, now.Add(-2*time.Hour), now.Add(-2*time.Hour)); err != nil {
-				t.Fatal(err)
-			}
 			journal := filepath.Join(t.TempDir(), "att2.jsonl")
-			switch {
-			case tc.output:
+			switch tc.kind {
+			case "output":
 				journal = output
-			case tc.fifo:
+			case "fifo":
 				if err := syscall.Mkfifo(journal, 0o600); err != nil {
 					t.Fatal(err)
 				}
 			default:
-				if err := os.WriteFile(journal, []byte("{}\n"), 0o600); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.Chtimes(journal, now.Add(-tc.age), now.Add(-tc.age)); err != nil {
+				if err := os.WriteFile(journal, []byte("{}\n"), 0o600); err != nil { // свежий: время файла — не признак
 					t.Fatal(err)
 				}
 			}
@@ -245,17 +239,35 @@ func TestBgtaskStalledAutoTaskWritingElsewhereIsNotAsked(t *testing.T) {
 			if err := os.MkdirAll(fdinfo, 0o700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(fdinfo, "9"), []byte("pos:\t0\nflags:\t"+tc.flags+"\nmnt_id:\t30\n"), 0o600); err != nil {
-				t.Fatal(err)
+			if tc.broken {
+				if err := os.Symlink(journal, filepath.Join(a.procDir, "510", "fd", "7")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Join(a.procDir, "510", "fdinfo"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(a.procDir, "510", "fdinfo", "7"), []byte("мусор\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
 			}
 			cfg := bgtask.Default()
 			cfg.Mode = bgtask.ModeLog
-			cfg.Quiet = policy.Duration(time.Hour)
-			if err := a.bgtaskRound(&cfg, false); err != nil {
-				t.Fatal(err)
+			cfg.Quiet = 1 // вывод молчит
+			for pass, want := range []bool{tc.letter1, tc.letter2} {
+				pos := []int{tc.pos1, tc.pos2}[pass]
+				body := fmt.Sprintf("pos:\t%d\nflags:\t%s\nmnt_id:\t30\n", pos, tc.flags)
+				if err := os.WriteFile(filepath.Join(fdinfo, "9"), []byte(body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := a.bgtaskRound(&cfg, false); err != nil {
+					t.Fatal(err)
+				}
+				if got := strings.Contains(logs.String(), "написал бы"); got != want {
+					t.Fatalf("проход %d: письмо = %v, ждали %v: %s", pass+1, got, want, logs.String())
+				}
 			}
-			if got := strings.Contains(logs.String(), "написал бы"); got != tc.letter {
-				t.Fatalf("письмо = %v, ждали %v: %s", got, tc.letter, logs.String())
+			if warned := strings.Contains(logs.String(), "запись задачи"); warned != tc.broken {
+				t.Fatalf("предупреждение = %v, ждали %v: %s", warned, tc.broken, logs.String())
 			}
 		})
 	}
