@@ -109,19 +109,21 @@ func TestBgtaskStalledAutoTaskInGraftQueueIsNotAsked(t *testing.T) {
 		children []proc.Proc
 		open     map[int]string
 		toFile   []int // вывод этих процессов — в свой файл (graft merge > log): в Task.Pids их нет
+		broken   int   // у этого процесса дескриптор не читается: предупреждение, решение как без признака
 		letter   bool
 	}{
 		{"graft в очереди тяжёлых", []proc.Proc{child(510, 500, "graft", "graft release v2.4.0")},
-			map[int]string{510: queue}, nil, false},
+			map[int]string{510: queue}, nil, 0, false},
 		{"graft ждёт замка репо", []proc.Proc{child(510, 500, "graft", "graft merge w/x")},
-			map[int]string{510: "/home/alice/git/x/.git/graft.lock.2243835142.lwaiter"}, nil, false},
+			map[int]string{510: "/home/alice/git/x/.git/graft.lock.2243835142.lwaiter"}, nil, 0, false},
 		{"graft глубже, под скриптом", []proc.Proc{child(510, 500, "bash", "bash release.sh"),
-			child(511, 510, "graft", "graft release v2.4.0")}, map[int]string{511: queue + " (deleted)"}, nil, false},
+			child(511, 510, "graft", "graft release v2.4.0")}, map[int]string{511: queue + " (deleted)"}, nil, 0, false},
 		{"graft с выводом в файл", []proc.Proc{child(510, 500, "graft", "graft merge w/x")},
-			map[int]string{510: queue}, []int{510}, false},
+			map[int]string{510: queue}, []int{510}, 0, false},
 		{"graft допущен и молчит", []proc.Proc{child(510, 500, "graft", "graft release v2.4.0")},
-			map[int]string{510: "/home/alice/.cache/graft/load.lock.2759018562.admitted"}, nil, true},
-		{"без graft", []proc.Proc{child(510, 500, "make", "make release")}, nil, nil, true},
+			map[int]string{510: "/home/alice/.cache/graft/load.lock.2759018562.admitted"}, nil, 0, true},
+		{"без graft", []proc.Proc{child(510, 500, "make", "make release")}, nil, nil, 0, true},
+		{"дескриптор graft не читается", []proc.Proc{child(510, 500, "graft", "graft release v2.4.0")}, nil, nil, 510, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs strings.Builder
@@ -148,6 +150,11 @@ func TestBgtaskStalledAutoTaskInGraftQueueIsNotAsked(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if tc.broken != 0 { // не ссылка: readlink отвечает EINVAL
+				if err := os.WriteFile(filepath.Join(a.procDir, fmt.Sprint(tc.broken), "fd", "7"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			for pid, path := range tc.open {
 				if err := os.Symlink(path, filepath.Join(a.procDir, fmt.Sprint(pid), "fd", "5")); err != nil {
 					t.Fatal(err)
@@ -158,6 +165,9 @@ func TestBgtaskStalledAutoTaskInGraftQueueIsNotAsked(t *testing.T) {
 			cfg.Quiet = 1 // вывод молчит
 			if err := a.bgtaskRound(&cfg, false); err != nil {
 				t.Fatal(err)
+			}
+			if warned := strings.Contains(logs.String(), "очередь graft задачи"); warned != (tc.broken != 0) {
+				t.Fatalf("предупреждение = %v, ждали %v: %s", warned, tc.broken != 0, logs.String())
 			}
 			if got := strings.Contains(logs.String(), "написал бы"); got != tc.letter {
 				t.Fatalf("письмо = %v, ждали %v: %s", got, tc.letter, logs.String())

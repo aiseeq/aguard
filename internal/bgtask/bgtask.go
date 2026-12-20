@@ -572,7 +572,7 @@ func InGraftQueue(snap *proc.Snapshot, t *Task, procRoot string) (bool, error) {
 		}
 		dir := filepath.Join(procRoot, fmt.Sprint(pid), "fd")
 		fds, err := os.ReadDir(dir)
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+		if errors.Is(err, fs.ErrNotExist) {
 			continue // процесс ушёл между снимком и чтением
 		}
 		if err != nil {
@@ -580,7 +580,13 @@ func InGraftQueue(snap *proc.Snapshot, t *Task, procRoot string) (bool, error) {
 		}
 		for _, fd := range fds {
 			link, err := os.Readlink(filepath.Join(dir, fd.Name()))
-			if err == nil && graftQueueFile.MatchString(strings.TrimSuffix(link, " (deleted)")) {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue // дескриптор закрыт между чтением каталога и ссылки
+			}
+			if err != nil {
+				return false, fmt.Errorf("дескриптор %s graft %d: %w", fd.Name(), pid, err)
+			}
+			if graftQueueFile.MatchString(strings.TrimSuffix(link, " (deleted)")) {
 				return true, nil
 			}
 		}
