@@ -242,7 +242,7 @@ func TestBgtaskMissingOriginStaleOnceFreshNever(t *testing.T) {
 			if !a.bgtaskShouldSearch(state, item.task, true, false) {
 				t.Fatalf("проход %d пропустил поиск задачи %s", pass+1, item.task.ID)
 			}
-			a.bgtaskHandleOrigin(&bgtask.Config{Mode: bgtask.ModeLog}, state, &proc.Snapshot{}, item.task, item.stale, false, now)
+			a.bgtaskHandleOrigin(&bgtask.Config{Mode: bgtask.ModeLog}, state, &proc.Snapshot{}, "", item.task, item.stale, false, now)
 		}
 		if err := state.Save(stateFile, alive); err != nil {
 			t.Fatal(err)
@@ -285,7 +285,7 @@ func TestBgtaskMissingOriginDoesNotStopLaterSearch(t *testing.T) {
 	if !a.bgtaskShouldSearch(state, task, true, false) {
 		t.Fatal("первый проход пропустил задачу")
 	}
-	a.bgtaskHandleOrigin(&bgtask.Config{Mode: bgtask.ModeLog}, state, &proc.Snapshot{}, task, true, false, now)
+	a.bgtaskHandleOrigin(&bgtask.Config{Mode: bgtask.ModeLog}, state, &proc.Snapshot{}, "", task, true, false, now)
 	if !state[task.ID].Missing {
 		t.Fatalf("первый проход не отметил отсутствующий вызов: %+v", state[task.ID])
 	}
@@ -310,7 +310,7 @@ func TestBgtaskMissingOriginDoesNotStopLaterSearch(t *testing.T) {
 	if err := os.WriteFile(transcript, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	a.bgtaskHandleOrigin(&bgtask.Config{Mode: bgtask.ModeLog}, state, &proc.Snapshot{}, task, true, false, now.Add(time.Minute))
+	a.bgtaskHandleOrigin(&bgtask.Config{Mode: bgtask.ModeLog}, state, &proc.Snapshot{}, "", task, true, false, now.Add(time.Minute))
 	if state[task.ID].Missing || !state[task.ID].Auto {
 		t.Fatalf("поздний вызов не прошёл обычный путь: %+v", state[task.ID])
 	}

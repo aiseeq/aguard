@@ -542,6 +542,58 @@ func WaitingNow(snap *proc.Snapshot, t *Task, cmd string) bool {
 	return false
 }
 
+// graftQueueFile — билет очереди graft (load.lock.queue.<номер>.<случайное>.lticket) или записка ждущего замка
+// (graft.lock.<случайное>.lwaiter): graft держит их открытыми, пока ждёт, и отпускает, когда допущен.
+var graftQueueFile = regexp.MustCompile(`\.queue\.[^/]+\.lticket$|\.lock\.[^/]+\.lwaiter$`)
+
+// InGraftQueue — ждёт ли graft где-то в дереве процессов задачи очереди или замка: вывод тогда молчит часами (graft
+// печатает итог гейта после него), а задача не зависла (случай 20.12 00:45, задача graft release akit, тикет
+// bgtask-stalled-in-graft-queue). Дескрипторы читаются только у процессов graft.
+func InGraftQueue(snap *proc.Snapshot, t *Task, procRoot string) (bool, error) {
+	children := map[int][]*proc.Proc{}
+	for _, p := range snap.Procs {
+		children[p.Ppid] = append(children[p.Ppid], p)
+	}
+	seen := map[int]bool{}
+	stack := slices.Clone(t.Pids)
+	for len(stack) > 0 {
+		pid := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		p := snap.Procs[pid]
+		if p == nil || seen[pid] {
+			continue
+		}
+		seen[pid] = true
+		for _, c := range children[pid] {
+			stack = append(stack, c.Pid)
+		}
+		if name, _ := program(p); name != "graft" {
+			continue
+		}
+		dir := filepath.Join(procRoot, fmt.Sprint(pid), "fd")
+		fds, err := os.ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // процесс ушёл между снимком и чтением
+		}
+		if err != nil {
+			return false, fmt.Errorf("дескрипторы graft %d: %w", pid, err)
+		}
+		for _, fd := range fds {
+			link, err := os.Readlink(filepath.Join(dir, fd.Name()))
+			if errors.Is(err, fs.ErrNotExist) {
+				continue // дескриптор закрыт между чтением каталога и ссылки
+			}
+			if err != nil {
+				return false, fmt.Errorf("дескриптор %s graft %d: %w", fd.Name(), pid, err)
+			}
+			if graftQueueFile.MatchString(strings.TrimSuffix(link, " (deleted)")) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
 // program — имя программы процесса и её аргументы; командной строки нет — имя из stat.
 func program(p *proc.Proc) (name string, args []string) {
 	f := strings.Fields(p.Args)
