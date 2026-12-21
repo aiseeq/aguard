@@ -131,11 +131,11 @@ func TestCPUUnderloadReview(t *testing.T) {
 		{"expired", 11, 1, 0}, {"quiet_read_failure", 13, 0, 0}, {"empty_quiet", 11, 0, 0},
 		{"empty_half", 11, 0, 0}, {"missing_sections", 11, 0, 0}, {"missing_middle", 11, 0, 0},
 		{"ssh_error", 11, 0, 0}, {"restore", 11, 1, 0}, {"python_dies", 11, 0, 0},
-		{"below_cores_only", 15, 0, 0}, {"off", 11, 0, 0}, {"equality", 12, 0, 0}, {"over", 32, 0, 1},
-		{"over_quiet_dir", 32, 0, 1}, {"over_quiet", 32, 0, 1}, {"over_missing", 32, 0, 1},
-		{"over_middle", 32, 0, 1}, {"interrupted", 11, 0, 0},
-		{"over_python_dies", 32, 0, 1}, {"no_access_quiet_dir", 11, 0, 0},
-		{"over_store_error", 32, 0, 1}, {"over_marker", 32, 0, 1},
+		{"below_cores_only", 15, 0, 0}, {"off", 11, 0, 0}, {"equality", 12, 0, 0}, {"over", 33, 0, 1},
+		{"over_quiet_dir", 33, 0, 1}, {"over_quiet", 33, 0, 1}, {"over_missing", 33, 0, 1},
+		{"over_middle", 33, 0, 1}, {"interrupted", 11, 0, 0},
+		{"over_python_dies", 33, 0, 1}, {"no_access_quiet_dir", 11, 0, 0},
+		{"over_store_error", 33, 0, 1}, {"over_marker", 33, 0, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs strings.Builder
@@ -234,9 +234,8 @@ func TestCPUUnderloadBelowAppliesToEveryHost(t *testing.T) {
 	}
 }
 
-// When an overloaded first reply triggers another SSH call, use the complete
-// second sample for diagnostics, including any error in its underload data.
-func TestCPUUnderloadDryUsesCurrentPCReply(t *testing.T) {
+// Underload diagnostics use the first PC reply, independently of the overload snapshot call.
+func TestCPUUnderloadDryUsesFirstPCReply(t *testing.T) {
 	var logs, out strings.Builder
 	a := cpuApp(t, &logs)
 	a.out = &out
@@ -245,9 +244,16 @@ func TestCPUUnderloadDryUsesCurrentPCReply(t *testing.T) {
 	local.root = t.TempDir()
 	cpuWrite(t, filepath.Join(local.root, "stat"), "cpu0 1\nprocs_running 1\n")
 	cpuWrite(t, filepath.Join(local.root, "loadavg"), "0.00 0 0 1/1 1\n")
+	cpuWrite(t, filepath.Join(local.root, "locks"), "")
+	if err := os.MkdirAll(filepath.Join(local.root, ".cache/graft"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(a.home, ".cache/graft"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 
 	good := pcSnapshot(t, "positive", 11)
-	first := strings.Replace(good, "11.00", "32.00", 1)
+	first := strings.Replace(good, "11.00", "33.00", 1)
 	second := good
 	a.cpuRemoteRead = func(_ context.Context, _ *cpuHost, tasks bool) ([]byte, error) {
 		if tasks {
@@ -258,7 +264,7 @@ func TestCPUUnderloadDryUsesCurrentPCReply(t *testing.T) {
 	if err := a.cpuUnderloadDry(t.Context(), &cfg); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "pc: LA1 11.00, порог 12, живых талонов 1, quiet/half=false, underload=true") {
+	if !strings.Contains(out.String(), "pc: LA1 33.00, порог 12, живых талонов 1, quiet/half=false, underload=false") {
 		t.Fatalf("diagnostics: %s", out.String())
 	}
 	out.Reset()
@@ -266,7 +272,7 @@ func TestCPUUnderloadDryUsesCurrentPCReply(t *testing.T) {
 	if err := a.cpuUnderloadDry(t.Context(), &cfg); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "pc: замер недогрузки не удался") || !strings.Contains(out.String(), "tickets") || strings.Contains(out.String(), "pc: LA1") {
+	if !strings.Contains(out.String(), "pc: LA1 33.00, порог 12, живых талонов 1, quiet/half=false, underload=false") {
 		t.Fatalf("diagnostics after error: %s", out.String())
 	}
 	if _, err := os.Stat(filepath.Join(a.dir("cpu"), "proc-pc")); !errors.Is(err, os.ErrNotExist) {

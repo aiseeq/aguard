@@ -352,16 +352,19 @@ func TestJudge(t *testing.T) {
 	if v := h.Judge(sample(start.Add(-time.Minute), 21, 30, map[Owner]int{glintSess: 1, desktop: 2}), byCgroup); v.Over {
 		t.Fatalf("низкий load average — не перегрузка: %+v", v)
 	}
-	v := h.Judge(sample(start, 22, 30, heavy), byCgroup)
-	if !v.Over || !v.Started || !v.Since.Equal(start) || v.Avg1 != 22 || v.Runnable != 30 || v.Threads != 22 {
+	if v := h.Judge(sample(start, 22, 30, heavy), byCgroup); v.Over {
+		t.Fatalf("load average равный числу потоков не перегрузка: %+v", v)
+	}
+	v := h.Judge(sample(start.Add(time.Minute), 22.01, 30, heavy), byCgroup)
+	if !v.Over || !v.Started || !v.Since.Equal(start.Add(time.Minute)) || v.Avg1 != 22.01 || v.Runnable != 30 || v.Threads != 22 {
 		t.Fatalf("load average за минуту дошёл до потоков — начало перегрузки: %+v", v)
 	}
-	if v.Long(start.Add(9*time.Minute), 10*time.Minute) || !v.Long(start, 0) {
+	if v.Long(start.Add(9*time.Minute), 10*time.Minute) || !v.Long(v.Since, 0) {
 		t.Error("письма — когда перегрузка держится подряд не меньше after")
 	}
-	at := start.Add(10 * time.Minute)
+	at := start.Add(11 * time.Minute)
 	v = h.Judge(sample(at, 30, 36, map[Owner]int{glintWorker: 32, glintSess: 4}), byCgroup)
-	if !v.Over || v.Started || !v.Since.Equal(start) || !v.Long(at, 10*time.Minute) {
+	if !v.Over || v.Started || !v.Since.Equal(start.Add(time.Minute)) || !v.Long(at, 10*time.Minute) {
 		t.Fatalf("перегрузка держится 10 минут подряд: %+v", v)
 	}
 	rc := v.Recipients(0.25)
@@ -373,15 +376,15 @@ func TestJudge(t *testing.T) {
 	}
 	h.Sent("glint-master", at)
 	h.Sent("сводка:lead", at)
-	if h.Due("glint-master", at.Add(29*time.Minute), 30*time.Minute) || !h.Due("glint-master", at.Add(30*time.Minute), 30*time.Minute) ||
+	if h.Due("glint-master", at.Add(29*time.Minute), 10*time.Minute) || h.Due("glint-master", at.Add(30*time.Minute), 10*time.Minute) ||
 		h.First("glint-master") || !h.Due("lead", at, 30*time.Minute) {
-		t.Error("повтор письма одному адресату — не чаще repeat, сводка лиду и письмо ему как мастеру — порознь")
+		t.Error("повтор внутри эпизода запрещён, сводка лиду и письмо ему как мастеру — порознь")
 	}
 	if told := h.Told(); !slices.Equal(told, []string{"glint-master"}) {
 		t.Errorf("написал за перегрузку — без служебных ключей: %v", told)
 	}
 	msg := MasterMessage(HostLocal, &v, &rc[0], at, true)
-	for _, part := range []string{"ноут перегружен 10 мин подряд", "load average за минуту 30.0, сейчас готовых к работе задач 36 при 22 потоках",
+	for _, part := range []string{"ноут перегружен 10 мин подряд", "load average за минуту 30.00, сейчас готовых к работе задач 36 при 22 потоках",
 		"Твоих сейчас 36: боец r-t04 — 32 (go 32); сессия — 4 (go 4)", "worker run --pc"} {
 		if !strings.Contains(msg, part) {
 			t.Errorf("письмо мастеру без %q: %s", part, msg)
@@ -399,11 +402,11 @@ func TestJudge(t *testing.T) {
 	}
 	// Высокий LA продолжает серию при низком runnable; низкий LA завершает её при высоком runnable.
 	at = at.Add(time.Minute)
-	if v = h.Judge(sample(at, 30, 3, heavy), byCgroup); !v.Over || !v.Since.Equal(start) {
+	if v = h.Judge(sample(at, 30, 3, heavy), byCgroup); !v.Over || !v.Since.Equal(start.Add(time.Minute)) {
 		t.Errorf("низкий runnable не рвёт серию: %+v", v)
 	}
 	at = at.Add(time.Minute)
-	if v = h.Judge(sample(at, 21, 30, heavy), byCgroup); v.Over || !v.Ended.Equal(start) || v.Lasted != 12*time.Minute || v.Loads != nil {
+	if v = h.Judge(sample(at, 21, 30, heavy), byCgroup); v.Over || !v.Ended.Equal(start.Add(time.Minute)) || v.Lasted != 12*time.Minute || v.Loads != nil {
 		t.Errorf("низкий LA завершает серию, даже если runnable высок: %+v", v)
 	}
 	if h.Due("glint-master", at, time.Minute) {
@@ -414,7 +417,7 @@ func TestJudge(t *testing.T) {
 	if v = h.Judge(sample(at, 25, 30, heavy), byCgroup); !v.Started || !v.Since.Equal(at) || v.Long(at, 10*time.Minute) {
 		t.Fatalf("новая перегрузка — с этого замера: %+v", v)
 	}
-	if !h.First("glint-master") || len(h.Told()) != 0 || h.Due("glint-master", at, 30*time.Minute) {
+	if !h.First("glint-master") || len(h.Told()) != 0 || h.Due("glint-master", at, 10*time.Minute) {
 		t.Error("письмо 2 минуты назад в прошлую перегрузку: в этой ещё не писали, но повтор раньше repeat")
 	}
 }
@@ -438,6 +441,13 @@ func TestJudgeLAOverloadStreakWithRunnableFluctuations(t *testing.T) {
 	}
 	if firstLong.IsZero() || firstLong.After(start.Add(15*time.Minute)) {
 		t.Fatalf("60 минут высокого LA с меняющимся runnable должны достичь порога к 15-й минуте, получили %v", firstLong)
+	}
+}
+
+func TestDefaultOverloadAlertTiming(t *testing.T) {
+	c := Default("/home/test")
+	if c.After.D() != 0 || c.Repeat.D() != 10*time.Minute || c.UnderloadAfter.D() != 10*time.Minute || c.UnderloadRepeat.D() != 30*time.Minute {
+		t.Fatalf("cpu default overload=%v/%v, underload=%v/%v; want 0/10m and 10m/30m", c.After.D(), c.Repeat.D(), c.UnderloadAfter.D(), c.UnderloadRepeat.D())
 	}
 }
 
@@ -489,7 +499,8 @@ func TestConfig(t *testing.T) {
 	for _, bad := range []func(*Config){
 		func(c *Config) { c.Mode = "act" },
 		func(c *Config) { c.Interval = 0 },
-		func(c *Config) { c.Repeat = c.Interval / 2 },
+		func(c *Config) { c.Repeat = 0 },
+		func(c *Config) { c.UnderloadRepeat = 0 },
 		func(c *Config) { c.Notify = 0 },
 		func(c *Config) { c.After = -1 },
 		func(c *Config) { c.Notify = 2 },
@@ -1056,5 +1067,19 @@ func TestWorkerScopeLookupYearFromLocalBorn(t *testing.T) {
 	job, err := (&Jobs{Dir: root}).ByPidBorn(7, born)
 	if err != nil || job == nil || job.ID != "0101-0020-newyear" {
 		t.Fatalf("born в UTC накануне местного Нового года не нашёл задание: job=%+v err=%v", job, err)
+	}
+}
+
+// Прежде допустимый конфиг с interval дольше умолчания repeat (10 мин) не отвергается целиком (повторная приёмка
+// 1221-2231, HIGH): письмо и так одно на эпизод.
+func TestValidateIntervalLongerThanRepeat(t *testing.T) {
+	c := Default("/home/u")
+	c.Interval = c.Repeat + c.Repeat/2 // 15 мин при repeat 10 мин
+	if err := c.Validate("/home/u"); err != nil {
+		t.Fatalf("interval 15m при repeat по умолчанию: %v", err)
+	}
+	c.Repeat = 0
+	if c.Validate("/home/u") == nil {
+		t.Fatal("repeat 0 должен отвергаться")
 	}
 }

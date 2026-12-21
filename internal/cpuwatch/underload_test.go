@@ -29,7 +29,7 @@ func TestRemoteUnderloadFactsUseThresholdQueueAndModes(t *testing.T) {
 	}{
 		{future, "", true}, {past, future, true}, {past, past, false},
 	} {
-		raw := strings.Replace(reviewRemoteSnapshotV2(), "32.00", "11.00", 1)
+		raw := strings.Replace(reviewRemoteSnapshotV2(), "33.00", "11.00", 1)
 		raw = replaceSection(raw, "quiet-until", "OK", tc.quiet)
 		if tc.half != "" {
 			raw = replaceSection(raw, "half-until", "OK", tc.half)
@@ -144,7 +144,8 @@ func reviewRemoteSnapshotV2() string {
 		fmt.Fprintf(&raw, "cpu%d 1 0 0 1 0 0 0 0 0 0\n", i)
 	}
 	raw.WriteString("procs_running 1\nprocs_blocked 0\n")
-	raw.WriteString("##loadavg\n32.00 0 0 1/2 1\n##underload/v2\n")
+	// Keep this fixture strictly above 32 threads: equality is not overload.
+	raw.WriteString("##loadavg\n33.00 0 0 1/2 1\n##underload/v2\n")
 	for _, record := range [][3]string{
 		{"locks", "OK", "1: FLOCK ADVISORY WRITE -1 00:00:4242 0 EOF\n"},
 		{"tickets", "OK", "4242\tload.lock.queue.00000000000000000001.ab12cd34.lticket\n"},

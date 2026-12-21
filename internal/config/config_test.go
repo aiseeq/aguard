@@ -298,6 +298,12 @@ func TestExample(t *testing.T) {
 		t.Errorf("пороги spinner из примера: after=%s cpu=%v io=%d", c.Cpu.SpinnerAfter.D(), c.Cpu.SpinnerCPU, c.Cpu.SpinnerIO)
 	}
 	defaults := cpuwatch.Default(home)
+	if c.Cpu.After.D() != 0 || c.Cpu.Repeat.D() != 10*time.Minute {
+		t.Errorf("overload intervals from example = %s/%s, want 0s/10m", c.Cpu.After.D(), c.Cpu.Repeat.D())
+	}
+	if c.Cpu.UnderloadAfter != defaults.UnderloadAfter || c.Cpu.UnderloadRepeat != defaults.UnderloadRepeat {
+		t.Errorf("underload intervals from example = %s/%s, want defaults %s/%s", c.Cpu.UnderloadAfter.D(), c.Cpu.UnderloadRepeat.D(), defaults.UnderloadAfter.D(), defaults.UnderloadRepeat.D())
+	}
 	if c.Cpu.UnderloadBelow != defaults.UnderloadBelow {
 		t.Errorf("underload_below примера %v, Default %v", c.Cpu.UnderloadBelow, defaults.UnderloadBelow)
 	}

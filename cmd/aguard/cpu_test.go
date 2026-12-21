@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/policy"
@@ -249,8 +251,85 @@ func cpuOwner(t *cpuwatch.Task) cpuwatch.Owner {
 	return cpuwatch.Owner{Master: t.Cgroup, Kind: cpuwatch.KindSession}
 }
 
-// Письма cpuAct: не раньше after подряд; сводка лиду и письмо ему же как мастеру — порознь; в сводке — все, кому
-// писали за перегрузку; длительность кончившейся — без пропуска замеров.
+// Реальные времена двух волн из 21.12 дают сигналы на 17:56 и 18:08; длинный эпизод не повторяет письмо, а новый
+// эпизод через 3 минуты подавляется межэпизодным repeat.
+func TestCpuOverloadFirstSampleEpisodesAndRetro(t *testing.T) {
+	var logs strings.Builder
+	a := cpuApp(t, &logs)
+	loaded, err := config.Load(filepath.Join("..", "..", "deploy", "config.example.toml"), a.home, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := loaded.Cpu
+	cfg.Mode, cfg.Lead = cpuwatch.ModeLog, "lead"
+	h := cpuwatch.Host{Name: cpuwatch.HostLocal}
+	var signalTimes []string
+	act := func(at time.Time, avg float64) string {
+		logs.Reset()
+		v := h.Judge(cpuSample(at, avg, 30, nil), cpuOwner)
+		a.cpuAct(&cfg, &h, &v, at)
+		out := logs.String()
+		if strings.Contains(out, "написал бы") {
+			signalTimes = append(signalTimes, at.Format("15:04:05"))
+		}
+		return out
+	}
+	start := time.Date(2026, 12, 21, 17, 55, 0, 0, time.Local)
+	if out := act(start, 22); strings.Contains(out, "написал бы") {
+		t.Fatalf("LA1 равен потокам — письма нет:\n%s", out)
+	}
+	first := time.Date(2026, 12, 21, 17, 56, 21, 0, time.Local) // журнал: load1=35.41, threads=22
+	if out := act(first, 35.41); !strings.Contains(out, "session=lead") {
+		t.Fatalf("первая волна 21.12: сигнал сразу в 17:56:\n%s", out)
+	}
+	if out := act(time.Date(2026, 12, 21, 18, 4, 37, 0, time.Local), 17.35); strings.Contains(out, "написал бы") {
+		t.Fatalf("журнальная запись конца первой волны завершает эпизод:\n%s", out)
+	}
+	second := time.Date(2026, 12, 21, 18, 8, 40, 0, time.Local) // журнал: load1=29.74, threads=22
+	if out := act(second, 29.74); !strings.Contains(out, "session=lead") {
+		t.Fatalf("вторая волна 21.12: отдельный сигнал в 18:08:\n%s", out)
+	}
+	if out := act(time.Date(2026, 12, 21, 18, 14, 44, 0, time.Local), 16.33); strings.Contains(out, "написал бы") {
+		t.Fatalf("журнальная запись конца второй волны завершает эпизод:\n%s", out)
+	}
+	if got, want := strings.Join(signalTimes, ","), "17:56:21,18:08:40"; got != want {
+		t.Fatalf("ретро 21.12: сигналы %s, want %s", got, want)
+	}
+
+	long := cpuwatch.Host{Name: cpuwatch.HostLocal}
+	logs.Reset()
+	longAct := func(at time.Time, avg float64) string {
+		logs.Reset()
+		v := long.Judge(cpuSample(at, avg, 30, nil), cpuOwner)
+		a.cpuAct(&cfg, &long, &v, at)
+		return logs.String()
+	}
+	longStart := time.Date(2026, 12, 21, 19, 0, 0, 0, time.Local)
+	if out := longAct(longStart, 30); !strings.Contains(out, "написал бы") {
+		t.Fatalf("длинный эпизод шлёт с первого замера:\n%s", out)
+	}
+	if out := longAct(longStart.Add(31*time.Minute), 73.65); strings.Contains(out, "написал бы") {
+		t.Fatalf("эпизод дольше 30 минут не повторяет письмо:\n%s", out)
+	}
+
+	flap := cpuwatch.Host{Name: cpuwatch.HostLocal, Every: time.Minute}
+	flapAct := func(at time.Time, avg float64) string {
+		logs.Reset()
+		v := flap.Judge(cpuSample(at, avg, 30, nil), cpuOwner)
+		a.cpuAct(&cfg, &flap, &v, at)
+		return logs.String()
+	}
+	if out := flapAct(start, 23); !strings.Contains(out, "написал бы") {
+		t.Fatalf("первый эпизод дребезга должен сигналить:\n%s", out)
+	}
+	flapAct(start.Add(time.Minute), 22)
+	if out := flapAct(start.Add(3*time.Minute), 23); strings.Contains(out, "написал бы") {
+		t.Fatalf("эпизод через 3 минуты подавлен repeat:\n%s", out)
+	}
+}
+
+// Письма cpuAct: с первого замера по умолчанию и один раз за эпизод каждому; сводка лиду и письмо ему же как мастеру
+// — порознь; в сводке — все, кому писали за перегрузку; длительность кончившейся — без пропуска замеров.
 func TestCpuAct(t *testing.T) {
 	var logs strings.Builder
 	a := cpuApp(t, &logs)
@@ -265,27 +344,23 @@ func TestCpuAct(t *testing.T) {
 	heavy := map[string]int{"lead": 20, "glint-master": 10}
 
 	act(start, cpuSample(start, 30, 30, heavy))
-	if strings.Contains(logs.String(), "написал бы") {
-		t.Fatalf("перегрузка только началась — писем до after нет:\n%s", logs.String())
+	if !strings.Contains(logs.String(), "session=glint-master") {
+		t.Fatalf("первый замер перегрузки — сразу письмо мастеру:\n%s", logs.String())
 	}
 
 	at := start.Add(10 * time.Minute)
 	logs.Reset()
 	act(at, cpuSample(at, 30, 30, heavy))
-	if n := strings.Count(logs.String(), "написал бы\" session=lead "); n != 2 {
-		t.Errorf("лиду — письмо как мастеру и сводка, а не %d:\n%s", n, logs.String())
-	}
-	if !strings.Contains(logs.String(), "session=glint-master") {
-		t.Errorf("мастеру с 10 задачами из 22 — письмо:\n%s", logs.String())
+	if strings.Contains(logs.String(), "написал бы") {
+		t.Errorf("внутри эпизода повторов нет даже после repeat:\n%s", logs.String())
 	}
 
-	// через repeat у glint-master задач мало: ему не пишем, но в сводке он — среди тех, кому писали за перегрузку
+	// Внутри эпизода письма не повторяются даже после 30 минут.
 	at = start.Add(40 * time.Minute)
 	logs.Reset()
 	act(at, cpuSample(at, 30, 30, map[string]int{"lead": 20, "glint-master": 1}))
-	if strings.Contains(logs.String(), "session=glint-master") ||
-		!strings.Contains(logs.String(), "Написал за перегрузку: glint-master, lead.") {
-		t.Errorf("сводка — обо всех письмах за перегрузку:\n%s", logs.String())
+	if strings.Contains(logs.String(), "написал бы") {
+		t.Errorf("один адресат — одно письмо за эпизод:\n%s", logs.String())
 	}
 
 	// замер не удался, следующий — через 2 минуты: прошлая перегрузка длилась до последнего удачного замера
@@ -514,7 +589,7 @@ func TestCpuRoundContinuesActiveSeriesAfterRestart(t *testing.T) {
 	if err := loadCPUState(state, &onDisk); err != nil {
 		t.Fatal(err)
 	}
-	if got := onDisk.State(); !got.Since.Equal(since) || got.Sent[leadKey+"lead"].IsZero() {
+	if got := onDisk.State(); !got.Since.Equal(since) || got.Sent["log:"+leadKey+"lead"].IsZero() {
 		t.Fatalf("активная серия и отметка сводки лиду не на диске: %+v", got)
 	}
 	if !strings.Contains(logs.String(), "написал бы") {
@@ -526,7 +601,7 @@ func TestCpuRoundContinuesActiveSeriesAfterRestart(t *testing.T) {
 	}
 }
 
-// Рестарт на 9-й минуте: письмо мастеру и сводка лиду уходят на 10-й от начала, следующие — не раньше repeat.
+// Рестарт во время длинного эпизода не повторяет уже отправленные письма.
 func TestCpuLetterAfterRestart(t *testing.T) {
 	var logs strings.Builder
 	a := cpuApp(t, &logs)
@@ -543,9 +618,12 @@ func TestCpuLetterAfterRestart(t *testing.T) {
 		a.cpuAct(&cfg, &h, &v, at)
 		return logs.String()
 	}
-	for i := range 10 { // минуты 0–9: серия ещё короче after
+	if out := round(0); !strings.Contains(out, "session=glint-master") || !strings.Contains(out, "session=lead") {
+		t.Fatalf("первый замер сразу шлёт мастерам и сводку:\n%s", out)
+	}
+	for i := 1; i <= 31; i++ { // включая отметку позже прежнего repeat в 30 минут
 		if out := round(i); strings.Contains(out, "написал бы") {
-			t.Fatalf("минута %d: письмо раньше after:\n%s", i, out)
+			t.Fatalf("минута %d: повтор внутри эпизода:\n%s", i, out)
 		}
 	}
 	if err := saveCPUState(path, &h); err != nil {
@@ -555,8 +633,8 @@ func TestCpuLetterAfterRestart(t *testing.T) {
 	if err := loadCPUState(path, &h); err != nil {
 		t.Fatal(err)
 	}
-	if out := round(10); !strings.Contains(out, "session=glint-master") || !strings.Contains(out, "session=lead") {
-		t.Fatalf("после рестарта отсчёт идёт от начала серии, письма на 10-й минуте:\n%s", out)
+	if out := round(32); strings.Contains(out, "написал бы") {
+		t.Fatalf("после рестарта тот же эпизод не отправляет повтор:\n%s", out)
 	}
 	if err := saveCPUState(path, &h); err != nil {
 		t.Fatal(err)
@@ -565,38 +643,88 @@ func TestCpuLetterAfterRestart(t *testing.T) {
 	if err := loadCPUState(path, &h); err != nil {
 		t.Fatal(err)
 	}
-	if out := round(11); strings.Contains(out, "написал бы") {
-		t.Fatalf("письмо раньше repeat после рестарта:\n%s", out)
+	if out := round(33); strings.Contains(out, "написал бы") {
+		t.Fatalf("после второго рестарта тот же эпизод не отправляет повтор:\n%s", out)
 	}
 }
 
-// Перегрузка одного мастера — письмо ему, сводки лиду нет; второй мастер в той же перегрузке — сводка лиду.
+// Лид получает сводку при любом числе мастеров, включая одного мастера и себя как мастера.
 func TestCpuLeadOnlyWithoutSingleOwner(t *testing.T) {
-	var logs strings.Builder
-	a := cpuApp(t, &logs)
-	cfg := cpuwatch.Default(a.home)
-	cfg.Mode, cfg.Lead = cpuwatch.ModeLog, "lead"
-	h := cpuwatch.Host{Name: cpuwatch.HostLocal}
 	start := time.Date(2026, 10, 28, 10, 0, 0, 0, time.UTC)
-	act := func(at time.Time, heavy map[string]int) string {
-		logs.Reset()
-		v := h.Judge(cpuSample(at, 30, 30, heavy), cpuOwner)
-		a.cpuAct(&cfg, &h, &v, at)
-		return logs.String()
+	for _, heavy := range []map[string]int{nil, {"glint-master": 20}, {"glint-master": 10, "akit-master": 10}, {"lead": 20}} {
+		var logs strings.Builder
+		a := cpuApp(t, &logs)
+		cfg := cpuwatch.Default(a.home)
+		cfg.Mode, cfg.Lead = cpuwatch.ModeLog, "lead"
+		h := cpuwatch.Host{Name: cpuwatch.HostLocal}
+		v := h.Judge(cpuSample(start, 30, 30, heavy), cpuOwner)
+		a.cpuAct(&cfg, &h, &v, start)
+		out := logs.String()
+		if !strings.Contains(out, "session=lead") {
+			t.Errorf("сводки лиду нет при owners=%v:\n%s", heavy, out)
+		}
+		for name := range heavy {
+			if name != "lead" && !strings.Contains(out, "session="+name) {
+				t.Errorf("нет письма мастеру %s:\n%s", name, out)
+			}
+		}
 	}
-	act(start, map[string]int{"glint-master": 20})
-	out := act(start.Add(10*time.Minute), map[string]int{"glint-master": 20})
-	if !strings.Contains(out, "session=glint-master") || strings.Contains(out, "session=lead") {
-		t.Fatalf("один мастер — письмо ему, лиду нет:\n%s", out)
-	}
-	out = act(start.Add(11*time.Minute), map[string]int{"glint-master": 10, "akit-master": 10})
-	if !strings.Contains(out, "session=akit-master") || !strings.Contains(out, "session=lead") {
-		t.Fatalf("второй мастер — письмо ему и сводка лиду:\n%s", out)
-	}
-	h = cpuwatch.Host{Name: cpuwatch.HostLocal}
-	act(start, nil)
-	if out := act(start.Add(10*time.Minute), nil); !strings.Contains(out, "session=lead") {
-		t.Fatalf("без мастеров — сводка лиду:\n%s", out)
+}
+
+func TestCpuOverloadUsesFirstLoadForLocalAndPC(t *testing.T) {
+	start := time.Date(2026, 12, 21, 17, 56, 0, 0, time.UTC)
+	t.Run("local first load", func(t *testing.T) {
+		var logs strings.Builder
+		a := cpuApp(t, &logs)
+		h := &cpuHost{root: filepath.Join(a.home, "proc"), win: cpuwatch.Host{Name: cpuwatch.HostLocal}}
+		writeCPUProc(t, h.root, "/user.slice/user-1000.slice/user@1000.service/app.slice/worker-short.service")
+		cpuWrite(t, filepath.Join(h.root, "loadavg"), "33.00 0 0 30/100 1\n")
+		s, err := a.cpuSample(context.Background(), h, start, false)
+		if err != nil || s.Load.Avg1 != 33 || !s.Over() {
+			t.Fatalf("first local LA1 was not retained: sample=%+v err=%v", s, err)
+		}
+		v := h.win.Judge(s, cpuOwner)
+		cfg := cpuwatch.Default(a.home)
+		cfg.Mode, cfg.Lead = cpuwatch.ModeLog, "lead"
+		a.cpuAct(&cfg, &h.win, &v, start)
+		if !strings.Contains(logs.String(), "session=lead") {
+			t.Fatalf("local first sample did not signal: %s", logs.String())
+		}
+	})
+	for _, second := range []struct {
+		name string
+		err  error
+	}{{name: "lower load"}, {name: "read error", err: errors.New("snapshot failed")}} {
+		t.Run("PC "+second.name, func(t *testing.T) {
+			var logs strings.Builder
+			a := cpuApp(t, &logs)
+			h := &cpuHost{ssh: "pc", win: cpuwatch.Host{Name: "pc"}}
+			calls := 0
+			a.cpuRemoteRead = func(context.Context, *cpuHost, bool) ([]byte, error) {
+				calls++
+				if calls == 1 {
+					return []byte(pcSnapshot(t, "positive", 33)), nil
+				}
+				if second.err != nil {
+					return nil, second.err
+				}
+				return []byte(pcSnapshot(t, "positive", 11)), nil
+			}
+			s, err := a.cpuSample(context.Background(), h, start, false)
+			if err != nil || calls != 2 || s.Load.Avg1 != 33 || !s.Over() {
+				t.Fatalf("first PC LA1 was not retained: sample=%+v calls=%d err=%v", s, calls, err)
+			}
+			v := h.win.Judge(s, cpuOwner)
+			cfg := cpuwatch.Default(a.home)
+			cfg.Mode, cfg.Lead = cpuwatch.ModeLog, "lead"
+			a.cpuAct(&cfg, &h.win, &v, start)
+			if !strings.Contains(logs.String(), "session=lead") {
+				t.Fatalf("PC first sample did not signal: %s", logs.String())
+			}
+			if second.err != nil && !strings.Contains(logs.String(), "Снимок готовых задач недоступен") {
+				t.Fatalf("missing snapshot was not annotated: %s", logs.String())
+			}
+		})
 	}
 }
 
@@ -627,8 +755,8 @@ func TestCPUWindowSurvivesRestartAndKeepsRepeat(t *testing.T) {
 	if restored.Due("lead", at, 30*time.Minute) {
 		t.Fatal("рестарт не должен сбрасывать интервал повторного письма")
 	}
-	if !restored.Due("lead", start.Add(35*time.Minute), 30*time.Minute) {
-		t.Fatal("письмо снова доступно по истечении repeat")
+	if restored.Due("lead", start.Add(35*time.Minute), 30*time.Minute) {
+		t.Fatal("repeat не разрешает повтор внутри того же эпизода даже после истечения интервала")
 	}
 }
 
@@ -681,5 +809,28 @@ func TestCpuRoundRemoteHeavyScopeInheritsOwner(t *testing.T) {
 	// одна lines.test — 1 из 4 потоков, ниже notify: письмо мастеру выходит только вместе с compile
 	if !strings.Contains(logs.String(), "session=sc2go-master") {
 		t.Fatalf("compile не отнесён к мастеру scope:\n%s", logs.String())
+	}
+}
+
+// Режим log («написал бы») не отмечает адресатов настоящих писем: после переключения на alert посреди эпизода письмо
+// лиду и мастеру ещё должно (повторная приёмка 1221-2231, MED).
+func TestCpuLogModeDoesNotSilenceAlert(t *testing.T) {
+	var logs strings.Builder
+	a := cpuApp(t, &logs)
+	cfg := cpuwatch.Default(a.home)
+	cfg.Mode, cfg.Lead = cpuwatch.ModeLog, "lead"
+	h := cpuwatch.Host{Name: cpuwatch.HostLocal}
+	at := time.Date(2026, 12, 21, 17, 56, 21, 0, time.Local)
+	v := h.Judge(cpuSample(at, 35.41, 30, nil), cpuOwner)
+	a.cpuAct(&cfg, &h, &v, at)
+	if !strings.Contains(logs.String(), "написал бы") {
+		t.Fatalf("режим log: «написал бы» на первом замере:\n%s", logs.String())
+	}
+	later := at.Add(time.Minute)
+	if h.Due("log:"+leadKey+"lead", later, cfg.Repeat.D()) {
+		t.Fatal("режим log: второй «написал бы» лиду в том же эпизоде")
+	}
+	if !h.Due(leadKey+"lead", later, cfg.Repeat.D()) {
+		t.Fatal("после log настоящее письмо лиду в этом эпизоде должно")
 	}
 }

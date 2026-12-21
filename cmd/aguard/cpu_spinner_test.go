@@ -296,7 +296,11 @@ func spinnerMachine(t *testing.T) (*app, *cpuHost, cpuwatch.Config, time.Time, *
 		}
 	}
 	write(filepath.Join(root, "stat"), fmt.Sprintf("btime %d\ncpu0 1 2 3\nprocs_running 2\n", boot))
-	write(filepath.Join(root, "loadavg"), "1.00 1.00 1.00 2/100 100\n")
+	write(filepath.Join(root, "loadavg"), "1.01 1.00 1.00 2/100 100\n")
+	write(filepath.Join(root, "locks"), "")
+	if err := os.MkdirAll(filepath.Join(a.home, ".cache/graft"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	dir := filepath.Join(root, "500")
 	write(filepath.Join(dir, "stat"), "500 (pipe-reader) "+strings.Join(fields, " ")+"\n")
 	write(filepath.Join(dir, "comm"), "pipe-reader\n")

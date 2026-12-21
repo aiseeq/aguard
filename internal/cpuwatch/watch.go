@@ -27,28 +27,32 @@ type Config struct {
 	Mode      string `toml:"mode"`
 	Underload bool   `toml:"underload"` // включить тревогу о низкой загрузке при непустой очереди
 	// UnderloadBelow — недогрузка, когда load average за минуту ниже этого числа; одно на все машины.
-	UnderloadBelow float64         `toml:"underload_below"`
-	Interval       policy.Duration `toml:"interval"`      // как часто читать load average и, в перегрузку, снимать готовые потоки
-	After          policy.Duration `toml:"after"`         // письма — когда перегрузка держится подряд не меньше
-	Repeat         policy.Duration `toml:"repeat"`        // письма одному адресату о машине — не чаще
-	Notify         float64         `toml:"notify"`        // мастеру — если его готовых задач в снимке не меньше этой доли потоков машины
-	Hosts          []string        `toml:"hosts"`         // машины по ssh сверх своей
-	Workers        string          `toml:"workers"`       // папка заданий worker
-	Strays         StrayConfig     `toml:"strays"`        // процессы без родителя (stray.go)
-	SpinnerAfter   policy.Duration `toml:"spinner_after"` // минимальный возраст долгого процесса
-	SpinnerCPU     float64         `toml:"spinner_cpu"`   // доля одного ядра между проходами
-	SpinnerIO      int64           `toml:"spinner_io"`    // максимум rchar+wchar
-	Lead           string          `toml:"-"`
-	SendAuth       bool            `toml:"-"`
+	UnderloadBelow  float64         `toml:"underload_below"`
+	Interval        policy.Duration `toml:"interval"`         // как часто читать load average и, в перегрузку, снимать готовые потоки
+	After           policy.Duration `toml:"after"`            // задержка письма после начала перегрузки
+	Repeat          policy.Duration `toml:"repeat"`           // нижняя граница между письмами адресату в разных эпизодах
+	UnderloadAfter  policy.Duration `toml:"underload_after"`  // задержка письма о недогрузке
+	UnderloadRepeat policy.Duration `toml:"underload_repeat"` // повтор письма о недогрузке
+	Notify          float64         `toml:"notify"`           // мастеру — если его готовых задач в снимке не меньше этой доли потоков машины
+	Hosts           []string        `toml:"hosts"`            // машины по ssh сверх своей
+	Workers         string          `toml:"workers"`          // папка заданий worker
+	Strays          StrayConfig     `toml:"strays"`           // процессы без родителя (stray.go)
+	SpinnerAfter    policy.Duration `toml:"spinner_after"`    // минимальный возраст долгого процесса
+	SpinnerCPU      float64         `toml:"spinner_cpu"`      // доля одного ядра между проходами
+	SpinnerIO       int64           `toml:"spinner_io"`       // максимум rchar+wchar
+	Lead            string          `toml:"-"`
+	SendAuth        bool            `toml:"-"`
 }
 
-// Default — замер раз в минуту (как и load average за минуту), письма — после 10 минут перегрузки подряд, повтор не
-// чаще раза в 30 минут, мастеру — от четверти потоков машины (ноут — 6 задач из 22), PC по ssh.
+// Default — замер раз в минуту, сигнал с первого замера и один раз за эпизод каждому адресату; Repeat в 10 минут
+// сдерживает дребезг у порога, но даёт отдельный сигнал следующей волне через 12 минут. Недогрузка сохраняет прежние
+// интервалы: UnderloadAfter 10 минут и UnderloadRepeat 30 минут.
+// Мастеру — от четверти потоков машины (ноут — 6 задач из 22), PC по ssh.
 func Default(home string) Config {
 	return Config{
-		Mode: ModeAlert, Interval: policy.Duration(time.Minute), After: policy.Duration(10 * time.Minute),
-		Underload: true, UnderloadBelow: 12,
-		Repeat: policy.Duration(30 * time.Minute), Notify: 0.25, Hosts: DefaultHosts(), Workers: home + "/.local/state/worker",
+		Mode: ModeAlert, Interval: policy.Duration(time.Minute), After: policy.Duration(0),
+		Underload: true, UnderloadBelow: 12, UnderloadAfter: policy.Duration(10 * time.Minute), UnderloadRepeat: policy.Duration(30 * time.Minute),
+		Repeat: policy.Duration(10 * time.Minute), Notify: 0.25, Hosts: DefaultHosts(), Workers: home + "/.local/state/worker",
 		Strays: DefaultStrays(), SpinnerAfter: policy.Duration(10 * time.Minute), SpinnerCPU: 0.8, SpinnerIO: 1 << 20,
 	}
 }
@@ -61,8 +65,10 @@ func (c *Config) Validate(home string) error {
 	if c.Mode != ModeOff && c.Mode != ModeLog && c.Mode != ModeAlert {
 		return fmt.Errorf("cpu.mode = %q: off, log или alert", c.Mode)
 	}
-	if c.Interval.D() < 10*time.Second || c.Repeat.D() < c.Interval.D() || c.After.D() < 0 {
-		return errors.New("cpu.interval >= 10s, cpu.repeat >= cpu.interval, cpu.after >= 0")
+	// repeat меньше interval допустим: письмо и так одно на эпизод; прежний запрет при умолчании repeat 10 мин отвергал
+	// весь конфиг с interval дольше 10 мин (повторная приёмка 1221-2231).
+	if c.Interval.D() < 10*time.Second || c.Repeat.D() <= 0 || c.After.D() < 0 || c.UnderloadAfter.D() < 0 || c.UnderloadRepeat.D() <= 0 {
+		return errors.New("cpu.interval >= 10s, cpu.repeat и cpu.underload_repeat > 0, cpu.after и cpu.underload_after >= 0")
 	}
 	if c.UnderloadBelow <= 0 {
 		return errors.New("cpu.underload_below должен быть положительным; выключить тревогу — cpu.underload = false")
@@ -222,6 +228,7 @@ type Verdict struct {
 	UseCPU      bool   // локальная машина: доля адресата считается по CPU, снимок остаётся пояснением
 	CPUInterval float64
 	Spinners    []Spinner
+	SnapshotErr string
 }
 
 // Long — перегрузка держится подряд не меньше after: о ней пора писать.
@@ -232,7 +239,7 @@ func (v *Verdict) Long(now time.Time, after time.Duration) bool {
 // Judge — серия перегрузки по минутному load average замера s; владельцы берутся из текущего снимка s.Tasks. Кончилась — забывается,
 // кому писали в эту перегрузку; когда писали — помнится (repeat).
 func (h *Host) Judge(s *Sample, owner func(*Task) Owner) Verdict {
-	v := Verdict{Over: s.Over(), Avg1: s.Load.Avg1, Runnable: s.Runnable, Threads: s.Threads, CPUInterval: s.CPUInterval}
+	v := Verdict{Over: s.Over(), Avg1: s.Load.Avg1, Runnable: s.Runnable, Threads: s.Threads, CPUInterval: s.CPUInterval, SnapshotErr: s.SnapshotErr}
 	if !h.since.IsZero() && (h.broken || h.Every > 0 && s.At.Sub(h.last) > 2*h.Every) { // пропуск замеров — не подряд
 		v.Ended, v.Lasted, h.since, h.told = h.since, h.last.Sub(h.since), time.Time{}, nil
 	}
@@ -369,11 +376,15 @@ func (h *Host) Told() []string {
 	return out
 }
 
-// Due — письмо адресату to сейчас: машина перегружена и о ней ему не писали дольше repeat. Ключ to — адресат и вид
-// письма: сводка лиду и письмо ему же как мастеру считаются порознь. Отметка — Sent, после отправки: не дошедшее
-// письмо repeat не откладывает.
+// Due — письмо адресату to сейчас: машина перегружена, в этой серии ему ещё не писали и с прошлого эпизода прошло
+// не меньше repeat. Внутри эпизода repeat не приводит к повтору. Ключ to — адресат и вид письма: сводка лиду и письмо
+// ему же как мастеру считаются порознь.
+// Отметка — Sent, после отправки: не дошедшее письмо repeat не откладывает.
 func (h *Host) Due(to string, now time.Time, repeat time.Duration) bool {
 	if h.since.IsZero() {
+		return false
+	}
+	if h.told[to] {
 		return false
 	}
 	last, ok := h.sent[to]
@@ -416,6 +427,9 @@ func MasterMessage(host string, v *Verdict, m *Master, now time.Time, first bool
 	labels := graftTaskLabels(v.Loads, m.Name)
 	if len(labels) > 0 {
 		fmt.Fprintf(&b, "\nЗадачи graft: %s.", strings.Join(labels, ", "))
+	}
+	if v.SnapshotErr != "" {
+		fmt.Fprintf(&b, "\nСнимок готовых задач недоступен: %s.", v.SnapshotErr)
 	}
 	var spinners []Spinner
 	for _, s := range v.Spinners {
@@ -474,6 +488,9 @@ func LeadMessage(host string, v *Verdict, told []string, now time.Time) string {
 		host, bgtask.Span(now.Sub(v.Since)), dec(v.Avg1), v.Runnable, v.Threads, total, strings.Join(who, ", "), sent)
 	if labels := graftTaskLabels(v.Loads, ""); len(labels) > 0 {
 		message += " Задачи graft: " + strings.Join(labels, ", ") + "."
+	}
+	if v.SnapshotErr != "" {
+		message += " Снимок готовых задач недоступен: " + v.SnapshotErr + "."
 	}
 	return message
 }
@@ -637,5 +654,5 @@ func humanBytes(n int64) string {
 	}
 }
 
-// dec — load average с одним знаком: 23.4.
-func dec(x float64) string { return fmt.Sprintf("%.1f", math.Round(x*10)/10) }
+// dec — load average с точностью до сотых, чтобы показывать небольшое превышение порога.
+func dec(x float64) string { return fmt.Sprintf("%.2f", math.Round(x*100)/100) }

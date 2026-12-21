@@ -107,7 +107,7 @@ func TestRemoteScriptFramesAkitContents(t *testing.T) {
 	}
 	stat.WriteString("procs_running 1\nprocs_blocked 0\n")
 	write(t, filepath.Join(root, "p", "stat"), stat.String())
-	write(t, filepath.Join(root, "p", "loadavg"), "32.00 0 0 1/2 1\n")
+	write(t, filepath.Join(root, "p", "loadavg"), "33.00 0 0 1/2 1\n")
 	write(t, filepath.Join(root, "p", "locks"), "")
 	raw := runScriptEnv(t, root, "load", []string{"HOME=" + home, "XDG_STATE_HOME=" + state})
 	sample, err := ParseRemote(raw, time.Now())
@@ -769,6 +769,6 @@ func TestDueUntilSent(t *testing.T) {
 	}
 	h.Sent("glint-master", at.Add(time.Minute))
 	if h.Due("glint-master", at.Add(2*time.Minute), 30*time.Minute) {
-		t.Error("после отправки — не раньше repeat")
+		t.Error("после отправки — повторов в одном эпизоде нет")
 	}
 }

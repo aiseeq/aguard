@@ -1,6 +1,7 @@
-// Наблюдатель cpu: серия перегрузки ноута и PC длится, пока load average за минуту не ниже числа потоков. На ноуте
-// владельцы определяются по CPU cgroup за интервал, снимок готовых задач остаётся пояснением; после after — письма, повторы
-// не чаще repeat. Окно и отметки писем хранятся в состоянии aguard; наблюдатель ничего не снимает и не понижает.
+// Наблюдатель cpu: серия перегрузки ноута и PC длится, пока load average за минуту выше числа потоков. На ноуте
+// владельцы определяются по CPU cgroup за интервал, снимок готовых задач остаётся пояснением; после after (по умолчанию —
+// с первого замера) — письма мастерам и сводка лиду, каждому адресату один раз за эпизод, между эпизодами не чаще repeat.
+// Окно и отметки писем хранятся в состоянии aguard; наблюдатель ничего не снимает и не понижает.
 package main
 
 import (
@@ -258,15 +259,20 @@ func (a *app) cpuHosts(cfg *cpuwatch.Config) []*cpuHost {
 	return out
 }
 
-// cpuSample при перегрузке повторяет замер вместе с потоками. Для решения
-// берём нагрузку, очередь и режимы из одного и того же ответа.
+// cpuSample решает о перегрузке по первому LA1. Второй ответ добавляет только снимок задач.
 func (a *app) cpuSample(ctx context.Context, h *cpuHost, now time.Time, all bool) (*cpuwatch.Sample, error) {
 	if h.ssh != "" {
 		s, err := a.cpuRemote(ctx, h, now, all)
 		if err != nil || all || !s.Over() {
 			return s, err
 		}
-		return a.cpuRemote(ctx, h, now, true)
+		details, err := a.cpuRemote(ctx, h, now, true)
+		if err != nil {
+			s.SnapshotErr = err.Error()
+			return s, nil
+		}
+		s.Tasks, s.Processes = details.Tasks, details.Processes
+		return s, nil
 	}
 
 	s := &cpuwatch.Sample{At: now}
@@ -277,12 +283,13 @@ func (a *app) cpuSample(ctx context.Context, h *cpuHost, now time.Time, all bool
 		var err error
 		if s.Tasks, err = cpuwatch.ReadTasks(h.root); err != nil {
 			a.warn("cpu", "процессы прочитаны не все", "err", err)
-		}
-		if err := s.ReadLoad(h.root); err != nil {
-			return nil, err
+			s.SnapshotErr = err.Error()
 		}
 		if s.Processes, err = cpuwatch.ReadProcessStats(h.root, now); err != nil {
 			a.warn("cpu", "часть stat процессов не прочиталась", "err", err)
+			if s.SnapshotErr == "" {
+				s.SnapshotErr = err.Error()
+			}
 		}
 	}
 	s.Underload, s.UnderloadErr = s.LocalUnderload(h.root, a.home)
@@ -490,7 +497,7 @@ func (a *app) cpuUnderloadAct(cfg *cpuwatch.Config, h *cpuwatch.Host, v cpuwatch
 		a.log.Info("aguard cpu: недогрузка", "host", h.Name, "load1", v.Sample.Avg1, "below", cfg.UnderloadBelow, "queued", v.Sample.Queued)
 		a.note("cpu", "underload", h.Name, "", int64(v.Sample.Queued), "queued")
 	}
-	if !v.Long(now, cfg.After.D()) || !h.UnderloadDue(now, cfg.Repeat.D()) {
+	if !v.Long(now, cfg.UnderloadAfter.D()) || !h.UnderloadDue(now, cfg.UnderloadRepeat.D()) {
 		return
 	}
 	alive, err := a.reg.Alive()
@@ -547,35 +554,39 @@ func (a *app) cpuAct(cfg *cpuwatch.Config, h *cpuwatch.Host, v *cpuwatch.Verdict
 		a.log.Info("aguard cpu: перегрузка", "host", h.Name, "load1", v.Avg1, "runnable", v.Runnable, "threads", v.Threads)
 		a.note("cpu", "overload", h.Name, "", int64(v.Runnable), "runnable")
 	}
-	if !v.Long(now, cfg.After.D()) { // короткая — только журнал начала и конца
+	if !v.Long(now, cfg.After.D()) { // задержка после начала серии; по умолчанию нулевая — письмо на первом замере
 		return
 	}
 	alive, err := a.reg.Alive()
 	if err != nil {
 		a.warn("cpu", "реестр сессий", "err", err)
 	}
+	// Отметки режима log («написал бы») — под своими ключами: переключение log → alert посреди эпизода не глушит
+	// настоящее письмо до конца эпизода (повторная приёмка 1221-2231).
+	key := func(to string) string {
+		if cfg.Mode != cpuwatch.ModeAlert {
+			return "log:" + to
+		}
+		return to
+	}
 	for _, m := range v.Recipients(cfg.Notify) {
-		if !h.Due(m.Name, now, cfg.Repeat.D()) {
+		if !h.Due(key(m.Name), now, cfg.Repeat.D()) {
 			continue
 		}
-		if err := a.cpuSend(cfg, alive, m.Name, "cpu.owner", cpuwatch.MasterMessage(h.Name, v, &m, now, h.First(m.Name)), int64(m.N)); err != nil {
+		if err := a.cpuSend(cfg, alive, m.Name, "cpu.owner", cpuwatch.MasterMessage(h.Name, v, &m, now, h.First(key(m.Name))), int64(m.N)); err != nil {
 			a.cpuFailed(m.Name, int64(m.N), err)
 			continue
 		}
-		h.Sent(m.Name, now)
+		h.Sent(key(m.Name), now)
 	}
-	// Сводка лиду — когда перегрузку не на кого одного повесить: мастерам не писали (хозяина нет) или писали двоим и
-	// больше (каждый видит только своё). Один мастер — он и адресат, копии лиду нет (тикет alert-async).
-	if told := h.Told(); len(told) == 1 && told[0] != cfg.Lead {
-		return
-	}
-	if h.Due(leadKey+cfg.Lead, now, cfg.Repeat.D()) {
+	// Лид получает сигнал о каждом эпизоде независимо от числа мастеров, которым ушли письма.
+	if h.Due(key(leadKey+cfg.Lead), now, cfg.Repeat.D()) {
 		lead := cpuwatch.LeadMessage(h.Name, v, h.Told(), now)
 		if err := a.cpuSend(cfg, alive, cfg.Lead, "cpu.summary", lead, int64(v.Runnable)); err != nil {
 			a.cpuFailed(cfg.Lead, int64(v.Runnable), err)
 			return
 		}
-		h.Sent(leadKey+cfg.Lead, now)
+		h.Sent(key(leadKey+cfg.Lead), now)
 	}
 }
 
