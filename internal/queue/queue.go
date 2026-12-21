@@ -303,7 +303,7 @@ const wakeRearmAfter = time.Hour
 
 const wakeFormatCurrent = 2
 
-const wakeLine = "есть работа: tk next. Первый тикет не взять: ждёт внешнего (срок, человек, чужой тикет) — tk wait <X> --until <когда и чего>; ждёт своего тикета ID — tk set <ID> --blocks <X>, X — первый; просто не сейчас — оставь открытым, но админу уйдёт «встал». Пауза по словам пользователя: aguard queue pause --by <имя> --reason '<его слова>'; снять: aguard queue resume --by <имя>"
+const wakeLine = "есть работа: tk next. Первый тикет не взять: ждёт внешнего (срок, человек, чужой тикет) — tk wait <X> --until <когда и чего>; ждёт своего тикета ID — tk set <ID> --blocks <X>, X — первый; просто не сейчас — оставь открытым, но админу уйдёт «встал». Пауза по словам пользователя: aguard queue pause --by <имя> --reason '<его слова>' [--until <срок>]; без срока — до конца начатого, --until — только срок из слов пользователя"
 
 // StatusTransferred — состояние строки .transferred.jsonl: тикет ушёл во внешний трекер, у него только заказчик и ключ.
 const StatusTransferred = "перенесён"

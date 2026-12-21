@@ -25,6 +25,7 @@ import (
 	"github.com/aiseeq/aguard/internal/restart"
 	"github.com/aiseeq/akit/v2/queuegate"
 	"github.com/aiseeq/akit/v2/session"
+	"github.com/aiseeq/akit/v2/timearg"
 )
 
 type queueTicketJSON struct {
@@ -59,8 +60,28 @@ func (a *app) queueCmd(ctx context.Context, args []string) error {
 		fl := flag.NewFlagSet("queue pause", flag.ContinueOnError)
 		by := fl.String("by", "", "имя сессии мастера")
 		reason := fl.String("reason", "", "слова пользователя о паузе")
+		untilArg := fl.String("until", "", "срок паузы, только если срок назван пользователем")
 		parse(fl, rest)
-		if _, err := queue.PauseMaster(cfg.Queue.Paused, *by, *reason, time.Now()); err != nil {
+		now := time.Now()
+		alive, err := a.reg.Alive()
+		if err != nil {
+			return fmt.Errorf("проверить живые сессии мастера: %w", err)
+		}
+		in, ok := alive[*by]
+		if !ok {
+			return fmt.Errorf("мастер %s не является живой сессией", *by)
+		}
+		var until time.Time
+		if *untilArg != "" {
+			until, err = timearg.Parse(*untilArg, now)
+			if err != nil {
+				return fmt.Errorf("срок паузы: %w", err)
+			}
+			if until.Before(now) {
+				return fmt.Errorf("срок паузы должен быть в будущем")
+			}
+		}
+		if _, err := queue.PauseMaster(cfg.Queue.Paused, in, *reason, until, now); err != nil {
 			return err
 		}
 		fmt.Fprintf(a.out, "пауза мастера %s записана\n", *by)
@@ -89,7 +110,11 @@ func (a *app) queueCmd(ctx context.Context, args []string) error {
 			a.warn("queue", "строка списка пауз", "problem", problem)
 		}
 		for _, row := range rows {
-			fmt.Fprintln(a.out, row)
+			until := "до конца начатого"
+			if !row.Until.IsZero() {
+				until = "до " + row.Until.Local().Format("02.01 15:04")
+			}
+			fmt.Fprintf(a.out, "%s\t%s\t%s\t%s\tpid %d procStart %s\n", row.Name, row.At.Local().Format("02.01 15:04:05"), row.Reason, until, row.Pid, row.ProcStart)
 		}
 		return nil
 	case "tick":
@@ -307,7 +332,7 @@ func queueDaily(a *app) daily.Store[queueRecord] {
 	return daily.Store[queueRecord]{Dir: filepath.Join(a.stateDir, "queue"), What: "журнал очереди", At: func(r *queueRecord) time.Time { return r.At }}
 }
 
-func (a *app) queueNotices(ctx context.Context, c *config.Config, judge *restart.Judge, dry bool, now time.Time) error {
+func (a *app) queueNotices(ctx context.Context, c *config.Config, judge queueJudge, dry bool, now time.Time) error {
 	defer a.namesAlert(c, dry, now) // и на выходе до Step: при холодном старте с битой таблицей лид узнаёт, почему письма стоят; письмо одно на все места демона
 	frozen, problems, frozenErr := queue.ReadFrozen(c.Queue.Frozen, a.home)
 	if frozenErr != nil {
@@ -316,10 +341,10 @@ func (a *app) queueNotices(ctx context.Context, c *config.Config, judge *restart
 	for _, problem := range problems {
 		a.warn("queue", "строка списка замороженных", "problem", problem)
 	}
-	paused, pauseProblems, pausedErr := queue.ReadPaused(c.Queue.Paused)
+	pausedRows, pauseProblems, pausedErr := queue.ReadPaused(c.Queue.Paused)
 	if pausedErr != nil {
 		a.warn("queue", "список пауз", "err", pausedErr)
-		paused = nil // unreadable means no pauses for this pass
+		pausedRows = nil // unreadable means no pauses for this pass
 	}
 	for _, problem := range pauseProblems {
 		a.warn("queue", "строка списка пауз", "problem", problem)
@@ -348,6 +373,7 @@ func (a *app) queueNotices(ctx context.Context, c *config.Config, judge *restart
 		return nil
 	}
 	view := queueView(ctx, c, alive, judge, now, a, frozen, frozenErr)
+	paused := a.settleQueuePauses(c.Queue.Paused, pausedRows, alive, view.WakeFree, dry, now)
 	view.Paused = func(master string) bool { return paused[master] }
 	a.queueBootGrace(&view, c.Queue.BootGrace.D())
 	notices := before.Step(tickets, view)
@@ -1297,4 +1323,53 @@ func parseCancelJournal(data []byte, status string) (string, string, error) {
 		return author, reason, fmt.Errorf("время последней записи журнала: %w", err)
 	}
 	return author, reason, nil
+}
+
+// settleQueuePauses снимает паузы, чей момент прошёл (старая строка без процесса, смена процесса мастера, срок, свобода
+// мастера без срока), и возвращает мастеров, которые в этом проходе на паузе. Снятой пауза считается, только если строка
+// действительно удалена: ошибка удаления или замена строки новой паузой оставляют мастера на паузе.
+func (a *app) settleQueuePauses(path string, rows map[string]queue.Pause, alive map[string]session.Info, wakeFree func(string) bool, dry bool, now time.Time) map[string]bool {
+	paused := make(map[string]bool, len(rows))
+	remove := a.queueRemovePause
+	if remove == nil {
+		remove = queue.RemovePauseSnapshot
+	}
+	for _, name := range slices.Sorted(maps.Keys(rows)) {
+		pause := rows[name]
+		if !pauseMomentPassed(pause, alive, wakeFree, now) {
+			paused[name] = true
+			continue
+		}
+		if dry {
+			fmt.Fprintf(a.out, "снял бы: %s\n", pause.Reason)
+			continue
+		}
+		changed, err := remove(path, pause)
+		if err != nil {
+			a.warn("queue", "снять паузу", "master", name, "err", err)
+		}
+		if err != nil || !changed { // строку заменили или удалили не мы — в этом проходе пауза стоит
+			paused[name] = true
+		}
+	}
+	return paused
+}
+
+// pauseMomentPassed — пауза больше не держит мастера: старая строка без процесса; у живого мастера сменился процесс,
+// наступил срок или (без срока) мастер свободен после паузы. Не живой мастер паузу держит.
+func pauseMomentPassed(pause queue.Pause, alive map[string]session.Info, wakeFree func(string) bool, now time.Time) bool {
+	if pause.Legacy {
+		return true
+	}
+	in, ok := alive[pause.Name]
+	if !ok {
+		return false
+	}
+	if in.Pid != pause.Pid || in.ProcStart != pause.ProcStart {
+		return true
+	}
+	if !pause.Until.IsZero() {
+		return !now.Before(pause.Until)
+	}
+	return !now.Before(pause.At) && wakeFree != nil && wakeFree(pause.Name)
 }

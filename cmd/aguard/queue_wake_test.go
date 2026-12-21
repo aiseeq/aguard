@@ -684,7 +684,7 @@ func TestQueuePausedFileReachesRound(t *testing.T) {
 	if err := os.WriteFile(b.c.Queue.Paused, []byte("битая строка\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := queue.PauseMaster(b.c.Queue.Paused, "p-master", "токены кончаются", time.Now()); err != nil {
+	if _, err := queue.PauseMaster(b.c.Queue.Paused, session.Info{Name: "p-master", Pid: 43, ProcStart: "start"}, "токены кончаются", time.Time{}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	got := marks()

@@ -173,7 +173,8 @@ type app struct {
 	clLog                      *cllog.Log                              // журнал cl: окна для night, перезапуски для волны restart; брать через clJournal
 	tmpFactorForTest           func() float64                          // подмена давления памяти в тестах tmp
 	queueCache                 queueTicketCache
-	queueExternalAt            time.Time // последний обход внешнего трекера
+	queueRemovePause           func(string, queue.Pause) (bool, error) // снятие строки паузы; подменяется в тестах
+	queueExternalAt            time.Time                               // последний обход внешнего трекера
 	queueNext                  map[string]queueNextResult
 	queueWorkers               func() ([]string, error)
 	namesMem                   namesMemory // таблица имён cl: прошлая удачная и письмо лиду о битой
@@ -374,7 +375,7 @@ func usage() {
   aguard transcript-rotate -restore <id или путь>      вернуть сессию из корзины на прежнее место
   aguard quiet [on --until время [--why текст] [--by имя] | off]
   aguard queue tick [-dry-run] | report [-since 168h] [-json]
-  aguard queue pause --by имя --reason "слова пользователя" | resume --by имя | paused   пауза мастера: будильник очереди молчит
+  aguard queue pause --by имя --reason "слова пользователя" [--until срок] | resume --by имя | paused   без срока — до конца начатого; --until — только срок из слов пользователя
   aguard report [-json] [-at время RFC3339]
   aguard limit-reset-check --account почта --since время RFC3339 [--history путь]   сброс лимита: расход в % недели $100 учётки Claude; код 0 есть, 1 нет, 2 ошибка входа`)
 	os.Exit(2)
