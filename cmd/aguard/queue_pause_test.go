@@ -318,6 +318,36 @@ func TestQueueNoticesPauseHoldsWithoutLiveMasterAndEndsOnNewPID(t *testing.T) {
 			t.Fatalf("пауза пережила смену procStart при том же PID: %+v", rows)
 		}
 	})
+	t.Run("until survives console restart", func(t *testing.T) {
+		b, in, judge := queuePauseWorld(t, now, true)
+		inPaused := in
+		inPaused.ProcStart = "old-proc-start"
+		if _, err := queue.PauseMaster(b.c.Queue.Paused, inPaused, "до 18:00", now.Add(time.Hour), now); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.a.queueNotices(context.Background(), b.c, judge, false, now); err != nil {
+			t.Fatal(err)
+		}
+		if rows, _, _ := queue.PausedRows(b.c.Queue.Paused); len(rows) != 1 {
+			t.Fatalf("срок пользователя снят перезапуском консоли: %+v", rows)
+		}
+		if strings.Contains(b.a.out.(*strings.Builder).String(), "есть работа: tk next") {
+			t.Fatal("wake letter passed before user's deadline after restart")
+		}
+	})
+	t.Run("expired until without live master", func(t *testing.T) {
+		b, in, judge := queuePauseWorld(t, now, true)
+		putQueuePause(t, b, in, now.Add(-2*time.Hour), now.Add(-time.Hour), now.Add(-2*time.Hour))
+		if err := os.Remove(filepath.Join(b.a.reg.Dir, strconv.Itoa(in.Pid)+".json")); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.a.queueNotices(context.Background(), b.c, judge, false, now); err != nil {
+			t.Fatal(err)
+		}
+		if rows, _, _ := queue.PausedRows(b.c.Queue.Paused); len(rows) != 0 {
+			t.Fatalf("истёкшая пауза осталась у не живого мастера: %+v", rows)
+		}
+	})
 	t.Run("new daemon keeps pause while master busy", func(t *testing.T) {
 		b, in, judge := queuePauseWorld(t, now, false)
 		putQueuePause(t, b, in, now.Add(-time.Minute), time.Time{}, now)

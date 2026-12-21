@@ -1355,11 +1355,15 @@ func (a *app) settleQueuePauses(path string, rows map[string]queue.Pause, alive 
 	return paused
 }
 
-// pauseMomentPassed — пауза больше не держит мастера: старая строка без процесса; у живого мастера сменился процесс,
-// наступил срок или (без срока) мастер свободен после паузы. Не живой мастер паузу держит.
+// pauseMomentPassed — пауза больше не держит мастера: старая строка без процесса; срок пользователя наступил (и у не
+// живого мастера: строка не висит после срока); без срока — у живого мастера сменился процесс консоли или он свободен
+// после паузы. Срок из слов пользователя перезапуск консоли не снимает: его снимает срок или `queue resume`.
 func pauseMomentPassed(pause queue.Pause, alive map[string]session.Info, wakeFree func(string) bool, now time.Time) bool {
 	if pause.Legacy {
 		return true
+	}
+	if !pause.Until.IsZero() {
+		return !now.Before(pause.Until)
 	}
 	in, ok := alive[pause.Name]
 	if !ok {
@@ -1367,9 +1371,6 @@ func pauseMomentPassed(pause queue.Pause, alive map[string]session.Info, wakeFre
 	}
 	if in.Pid != pause.Pid || in.ProcStart != pause.ProcStart {
 		return true
-	}
-	if !pause.Until.IsZero() {
-		return !now.Before(pause.Until)
 	}
 	return !now.Before(pause.At) && wakeFree != nil && wakeFree(pause.Name)
 }
