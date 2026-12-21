@@ -67,10 +67,44 @@ func TestReadBadRowHasPathAndLine(t *testing.T) {
 	}
 }
 
+func TestReadErrorsOnFirstApplicableBadRateBeforeLaterValidRow(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rates.tsv")
+	body := "valid_from\tprovider\tplan_usd_month\tapi_usd_week\n" +
+		"2026-01-01\tanthropic\tbad\t1000\n" +
+		"2026-02-01\tanthropic\t200\t2000\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Read(path, time.Date(2026, 3, 1, 0, 0, 0, 0, time.Local))
+	if err == nil || !strings.Contains(err.Error(), path+":2:") {
+		t.Fatalf("Read error = %v, want first applicable bad row at line 2", err)
+	}
+}
+
 func TestFormatPctRoundsBeforeThreshold(t *testing.T) {
 	for in, want := range map[float64]string{9.99: "9.99", 9.996: "10", 10: "10"} {
 		if got := FormatPct(in); got != want {
 			t.Errorf("FormatPct(%v)=%q want %q", in, got, want)
 		}
+	}
+}
+
+func TestReadDateOnlyRowIsLocalWhateverZoneOfAt(t *testing.T) {
+	saved := time.Local
+	time.Local = time.FixedZone("CET", 3600)
+	t.Cleanup(func() { time.Local = saved })
+	path := filepath.Join(t.TempDir(), "rates.tsv")
+	body := "valid_from\tprovider\tplan_usd_month\tapi_usd_week\n" +
+		"2026-01-01\tanthropic\t100\t1000\n" +
+		"2026-02-01\tanthropic\t200\t2000\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Read(path, time.Date(2026, 1, 31, 23, 30, 0, 0, time.UTC)) // 1 февраля 00:30 по местному
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["anthropic"].PlanUSD != 200 {
+		t.Fatalf("plan = %v, want the 2026-02-01 local row", got["anthropic"].PlanUSD)
 	}
 }

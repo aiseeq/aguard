@@ -1896,3 +1896,13 @@ func procCPU(pid int) int64 {
 	stime, _ := strconv.ParseInt(fields[12], 10, 64)
 	return utime + stime
 }
+
+func TestJournalUsecKeepsUTC(t *testing.T) {
+	got, err := journalUsec("1766275200000000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Location() != time.UTC || !got.Equal(time.UnixMicro(1766275200000000)) {
+		t.Fatalf("journalUsec = %v (%v), want the same instant in UTC", got, got.Location())
+	}
+}

@@ -40,8 +40,8 @@ func TestOriginReadVolume(t *testing.T) {
 		b.WriteString(`{"padding":"` + strings.Repeat("x", 1024) + `"}` + "\n")
 	}
 	for i := range 3 {
-		fmt.Fprintf(&b, "{\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"u%d\",\"input\":{\"command\":\"cmd%d\",\"description\":\"desc%d\"}}]}}\n", i, i, i)
-		fmt.Fprintf(&b, "{\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"u%d\"}]},\"toolUseResult\":{\"backgroundTaskId\":\"b%d\",\"timedOutAfterMs\":%d}}\n", i, i, i)
+		fmt.Fprintf(&b, "{\"type\":\"assistant\",\"timestamp\":\"2026-10-25T10:00:02Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"u%d\",\"name\":\"Bash\",\"input\":{\"command\":\"cmd%d\",\"description\":\"desc%d\"}}]}}\n", i, i, i)
+		fmt.Fprintf(&b, "{\"type\":\"user\",\"timestamp\":\"2026-10-25T10:00:03Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"u%d\",\"content\":\"done\"}]},\"toolUseResult\":{\"backgroundTaskId\":\"b%d\",\"timedOutAfterMs\":%d}}\n", i, i, i)
 	}
 	if err := os.WriteFile(path, []byte(b.String()), 0600); err != nil {
 		t.Fatal(err)
@@ -91,8 +91,8 @@ func TestOriginMemoRetainAndRetry(t *testing.T) {
 	if o, err := FindOrigin(root, task, cache); err != nil || o.Found {
 		t.Fatalf("missing origin: %+v %v", o, err)
 	}
-	data := `{"message":{"content":[{"type":"tool_use","id":"u1","input":{"command":"sleep 1","description":"wait"}}]}}` + "\n" +
-		`{"message":{"content":[{"type":"tool_result","tool_use_id":"u1"}]},"toolUseResult":{"backgroundTaskId":"b1","timedOutAfterMs":10}}` + "\n"
+	data := `{"type":"assistant","timestamp":"2026-10-25T10:00:02Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"u1","name":"Bash","input":{"command":"sleep 1","description":"wait"}}]}}` + "\n" +
+		`{"type":"user","timestamp":"2026-10-25T10:00:03Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"u1","content":"done"}]},"toolUseResult":{"backgroundTaskId":"b1","timedOutAfterMs":10}}` + "\n"
 	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}

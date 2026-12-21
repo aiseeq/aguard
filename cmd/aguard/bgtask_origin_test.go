@@ -61,8 +61,8 @@ func TestBgtaskRoundDoesNotNotifyAlreadySeenTaskAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	content := strings.Join([]string{
-		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_old","name":"Bash","input":{"command":"echo old","description":"Ранее найденная задача"}}]}}`,
-		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_old","content":"moved to the background (ID: balready"}]},"toolUseResult":{"backgroundTaskId":"balready","timedOutAfterMs":120000}}`,
+		`{"type":"assistant","timestamp":"2026-10-25T10:00:01Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_old","name":"Bash","input":{"command":"echo old","description":"Ранее найденная задача"}}]}}`,
+		`{"type":"user","timestamp":"2026-10-25T10:00:02Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_old","content":"moved to the background (ID: balready"}]},"toolUseResult":{"backgroundTaskId":"balready","timedOutAfterMs":120000}}`,
 	}, "\n") + "\n"
 	if err := os.WriteFile(transcript, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
@@ -140,8 +140,8 @@ func bgtaskWaitApp(t *testing.T, logs *strings.Builder, sock, command string, ch
 		t.Fatal(err)
 	}
 	content := strings.Join([]string{
-		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_wait","name":"Bash","input":{"command":` + string(quoted) + `,"description":"Ждать завершения"}}]}}`,
-		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_wait","content":"Command running in background with ID: bwaitcfg."}]},"toolUseResult":{"backgroundTaskId":"bwaitcfg"}}`,
+		`{"type":"assistant","timestamp":"2026-10-25T10:00:01Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_wait","name":"Bash","input":{"command":` + string(quoted) + `,"description":"Ждать завершения"}}]}}`,
+		`{"type":"user","timestamp":"2026-10-25T10:00:02Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_wait","content":"Command running in background with ID: bwaitcfg."}]},"toolUseResult":{"backgroundTaskId":"bwaitcfg"}}`,
 	}, "\n") + "\n"
 	if err := os.WriteFile(transcript, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
@@ -304,8 +304,8 @@ func TestBgtaskMissingOriginDoesNotStopLaterSearch(t *testing.T) {
 		t.Fatal(err)
 	}
 	content := strings.Join([]string{
-		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_later","name":"Bash","input":{"command":"echo later","description":"Появился позже"}}]}}`,
-		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_later","content":"moved to the background (ID: blater"}]},"toolUseResult":{"backgroundTaskId":"blater","timedOutAfterMs":120000}}`,
+		`{"type":"assistant","timestamp":"2026-10-25T10:00:01Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_later","name":"Bash","input":{"command":"echo later","description":"Появился позже"}}]}}`,
+		`{"type":"user","timestamp":"2026-10-25T10:00:02Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_later","content":"moved to the background (ID: blater"}]},"toolUseResult":{"backgroundTaskId":"blater","timedOutAfterMs":120000}}`,
 	}, "\n") + "\n"
 	if err := os.WriteFile(transcript, []byte(content), 0o600); err != nil {
 		t.Fatal(err)

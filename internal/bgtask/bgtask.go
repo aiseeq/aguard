@@ -32,6 +32,7 @@ import (
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/akit/v2/proc"
 	"github.com/aiseeq/akit/v2/shellcmd"
+	"github.com/aiseeq/akit/v2/transcript"
 	"github.com/aiseeq/akit/v2/transcript/waits"
 )
 
@@ -313,24 +314,6 @@ func FindOrigin(projects string, t *Task, cache *OriginCache) (Origin, error) {
 	return Origin{Paths: paths}, nil
 }
 
-// event — нужное из строки транскрипта: блоки вызова и результата, результат вызова.
-type event struct {
-	Message struct {
-		Content json.RawMessage `json:"content"`
-	} `json:"message"`
-	ToolUseResult json.RawMessage `json:"toolUseResult"`
-}
-
-type block struct {
-	Type      string `json:"type"`
-	ID        string `json:"id"`
-	ToolUseID string `json:"tool_use_id"`
-	Input     struct {
-		Command     string `json:"command"`
-		Description string `json:"description"`
-	} `json:"input"`
-}
-
 // findOriginInFile ищет результат задачи id, затем её вызов по tool_use id.
 func findOriginInFile(file string, key originKey, cache *OriginCache) (Origin, bool, error) {
 	id := key.id
@@ -349,27 +332,23 @@ func findOriginInFile(file string, key originKey, cache *OriginCache) (Origin, b
 			return o, false, nil
 		}
 	}
+	parser := transcript.NewParser()
 	next, err := eachLine(file, from, []byte(`"backgroundTaskId":"`+id+`"`), func(line []byte) bool {
-		var ev event
-		if json.Unmarshal(line, &ev) != nil {
+		events, err := parser.Parse(line)
+		if err != nil { //nolint:error-masking,silent-error-handling // битая JSONL строка пропускается; ищем дальше
 			return true
 		}
 		var res struct {
 			ID       string `json:"backgroundTaskId"`
 			TimedOut int64  `json:"timedOutAfterMs"`
 		}
-		if json.Unmarshal(ev.ToolUseResult, &res) != nil || res.ID != id {
-			return true
-		}
-		var blocks []block
-		if json.Unmarshal(ev.Message.Content, &blocks) != nil {
-			return true
-		}
-		for _, b := range blocks {
-			if b.Type == "tool_result" {
-				o.Found, o.Auto, useID = true, res.TimedOut > 0, b.ToolUseID
-				return false
+		for i := range events {
+			event := &events[i]
+			if event.Role != transcript.Out || json.Unmarshal(event.Result, &res) != nil || res.ID != id {
+				continue
 			}
+			o.Found, o.Auto, useID = true, res.TimedOut > 0, event.CallID
+			return false
 		}
 		return true
 	})
@@ -379,18 +358,23 @@ func findOriginInFile(file string, key originKey, cache *OriginCache) (Origin, b
 	if err != nil || !o.Found {
 		return o, false, err
 	}
+	parser = transcript.NewParser()
 	_, err = eachLine(file, 0, []byte(`"id":"`+useID+`"`), func(line []byte) bool {
-		var ev event
-		if json.Unmarshal(line, &ev) != nil {
+		events, err := parser.Parse(line)
+		if err != nil { //nolint:error-masking,silent-error-handling // битая JSONL строка пропускается; ищем дальше
 			return true
 		}
-		var blocks []block
-		if json.Unmarshal(ev.Message.Content, &blocks) != nil {
-			return true
-		}
-		for _, b := range blocks {
-			if b.Type == "tool_use" && b.ID == useID {
-				o.Description, o.Command = b.Input.Description, b.Input.Command
+		for i := range events {
+			event := &events[i]
+			if event.Role == transcript.Cmd && event.CallID == useID {
+				var input struct {
+					Command     string `json:"command"`
+					Description string `json:"description"`
+				}
+				if json.Unmarshal(event.Raw, &input) != nil {
+					return true
+				}
+				o.Description, o.Command = input.Description, input.Command
 				complete = true
 				return false
 			}

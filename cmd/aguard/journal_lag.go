@@ -147,11 +147,8 @@ func stopJournalChildByDefault(pid int, grace time.Duration, fallback func() err
 }
 
 func journalUsec(s string) (time.Time, error) {
-	n, e := strconv.ParseInt(s, 10, 64)
-	if e != nil {
-		return time.Time{}, e
-	}
-	return time.UnixMicro(n).UTC(), nil
+	t, err := journalTimestamp(s)
+	return t.UTC(), err
 }
 func journalMono(s string) (int64, error) { return strconv.ParseInt(s, 10, 64) }
 func senderKey(r journalLagLine) string {

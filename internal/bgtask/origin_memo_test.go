@@ -8,10 +8,10 @@ import (
 )
 
 func memoPair(command string) string {
-	return fmt.Sprintf("{\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"u1\",\"input\":{\"command\":%q}}]}}\n", command) + memoResult
+	return fmt.Sprintf("{\"type\":\"assistant\",\"timestamp\":\"2026-10-25T10:00:02Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"u1\",\"name\":\"Bash\",\"input\":{\"command\":%q}}]}}\n", command) + memoResult
 }
 
-const memoResult = `{"message":{"content":[{"type":"tool_result","tool_use_id":"u1"}]},"toolUseResult":{"backgroundTaskId":"b1"}}` + "\n"
+const memoResult = `{"type":"user","timestamp":"2026-10-25T10:00:01Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"u1","content":"done"}]},"toolUseResult":{"backgroundTaskId":"b1"}}` + "\n"
 
 func memoFile(t *testing.T, path, data string) {
 	t.Helper()

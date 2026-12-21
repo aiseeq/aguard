@@ -492,14 +492,14 @@ func kwinHangTime(line userFreezeJournalLine) (time.Time, bool, error) {
 		!strings.Contains(line.Message, "The main thread was hanging temporarily!") {
 		return time.Time{}, false, nil
 	}
-	usec, err := strconv.ParseInt(line.Realtime, 10, 64)
+	at, err := journalTimestamp(line.Realtime)
 	if err != nil {
 		return time.Time{}, false, fmt.Errorf("parse realtime microseconds: %w", err)
 	}
-	if usec <= 0 {
+	if at.UnixMicro() <= 0 {
 		return time.Time{}, false, errors.New("timestamp must be positive")
 	}
-	return time.UnixMicro(usec), true, nil
+	return at, true, nil
 }
 
 func sessionCgroupPath(path string) bool {

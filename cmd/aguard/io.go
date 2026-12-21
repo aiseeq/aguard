@@ -286,15 +286,14 @@ func ioTimeArg(s string, now time.Time) (time.Time, error) {
 
 // parseIOTime — ЧЧ:ММ[:СС] сегодня по местному времени или RFC3339.
 func parseIOTime(s string, now time.Time) (time.Time, error) {
-	if t, err := time.Parse(time.RFC3339, s); err == nil {
-		return t, nil
+	if !strings.ContainsAny(s, ":.-") {
+		return time.Time{}, fmt.Errorf("время %q: для -at укажите ЧЧ:ММ[:СС], дату или RFC3339; относительное время назад не поддерживается", s)
 	}
-	for _, layout := range []string{"15:04:05", "15:04"} {
-		if t, err := time.ParseInLocation(layout, s, now.Location()); err == nil {
-			return time.Date(now.Year(), now.Month(), now.Day(), t.Hour(), t.Minute(), t.Second(), 0, now.Location()), nil
-		}
+	t, err := timearg.Parse(s, now)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("время -at: %w", err)
 	}
-	return time.Time{}, fmt.Errorf("время %q: нужно ЧЧ:ММ[:СС] или RFC3339", s)
+	return t, nil
 }
 
 // ioAt — окно ±window/2 вокруг at по всем снимкам dir.

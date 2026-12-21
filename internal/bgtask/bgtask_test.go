@@ -78,17 +78,17 @@ func TestFindOrigin(t *testing.T) {
 		}
 	}
 	write("-home-alice/s1.jsonl",
-		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_bg","name":"Bash","input":{"command":"bash wait.sh","description":"Ждать итог","run_in_background":true}}]}}`,
-		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_bg","content":"Command running in background with ID: bwait1."}]},"toolUseResult":{"backgroundTaskId":"bwait1"}}`)
+		`{"type":"assistant","timestamp":"2026-10-25T10:00:01Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_bg","name":"Bash","input":{"command":"bash wait.sh","description":"Ждать итог","run_in_background":true}}]}}`,
+		`{"type":"user","timestamp":"2026-10-25T10:00:02Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_bg","content":"Command running in background with ID: bwait1."}]},"toolUseResult":{"backgroundTaskId":"bwait1"}}`)
 	write("-home-alice/s1/subagents/agent-ab805f71.jsonl",
-		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_g","name":"Bash","input":{"command":"grep -o x f.jsonl","description":"Grep transcript for user quote"}}]}}`,
-		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_g","content":"moved to the background (ID: b7xi68io0)"}]},"toolUseResult":{"backgroundTaskId":"b7xi68io0","timedOutAfterMs":120000}}`)
+		`{"type":"assistant","timestamp":"2026-10-25T10:00:01Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_g","name":"Bash","input":{"command":"grep -o x f.jsonl","description":"Grep transcript for user quote"}}]}}`,
+		`{"type":"user","timestamp":"2026-10-25T10:00:02Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_g","content":"moved to the background (ID: b7xi68io0)"}]},"toolUseResult":{"backgroundTaskId":"b7xi68io0","timedOutAfterMs":120000}}`)
 	write("-home-alice/s2/subagents/agent-newagent.jsonl",
-		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_new","name":"Bash","input":{"command":"echo compacted","description":"После сжатия"}}]}}`,
-		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_new","content":"moved to the background (ID: bnew"}]},"toolUseResult":{"backgroundTaskId":"bnew","timedOutAfterMs":120000}}`)
+		`{"type":"assistant","timestamp":"2026-10-25T10:00:01Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_new","name":"Bash","input":{"command":"echo compacted","description":"После сжатия"}}]}}`,
+		`{"type":"user","timestamp":"2026-10-25T10:00:02Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_new","content":"moved to the background (ID: bnew"}]},"toolUseResult":{"backgroundTaskId":"bnew","timedOutAfterMs":120000}}`)
 	write("-home-alice/s2.jsonl",
-		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_main","name":"Bash","input":{"command":"echo main","description":"Основная беседа"}}]}}`,
-		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_main","content":"moved to the background (ID: bmain"}]},"toolUseResult":{"backgroundTaskId":"bmain","timedOutAfterMs":120000}}`)
+		`{"type":"assistant","timestamp":"2026-10-25T10:00:01Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_main","name":"Bash","input":{"command":"echo main","description":"Основная беседа"}}]}}`,
+		`{"type":"user","timestamp":"2026-10-25T10:00:02Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_main","content":"moved to the background (ID: bmain"}]},"toolUseResult":{"backgroundTaskId":"bmain","timedOutAfterMs":120000}}`)
 	task := func(id string) *Task {
 		return &Task{ID: id, Output: "/c/claude-1000/-home-alice/s1/tasks/" + id + ".output",
 			SessionIDs: map[string]struct{}{"s2": {}, "": {}, "s1": {}}}
@@ -128,7 +128,7 @@ func TestFindOriginIncrementalRead(t *testing.T) {
 	}
 	cache := &OriginCache{}
 	task := &Task{ID: "blater", Output: "/tmp/-home-alice/s1/tasks/blater.output"}
-	prefixLine := `{"type":"user","message":{"content":[]},"padding":"` + strings.Repeat("x", 900) + `"}` + "\n"
+	prefixLine := `{"type":"user","timestamp":"2026-10-25T10:00:00Z","message":{"role":"user","content":[]},"padding":"` + strings.Repeat("x", 900) + `"}` + "\n"
 	prefix := strings.Repeat(prefixLine, 64)
 	if err := os.WriteFile(file, []byte(prefix), 0o600); err != nil {
 		t.Fatal(err)
@@ -144,7 +144,7 @@ func TestFindOriginIncrementalRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	decoy := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_decoy","input":{"command":"echo decoy","description":"Подложка"}},{"type":"tool_result","tool_use_id":"toolu_decoy"}]},"toolUseResult":{"backgroundTaskId":"blater"}}`
+	decoy := `{"type":"user","timestamp":"2026-10-25T10:00:01Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_decoy","content":"Command running in background with ID: blater."}]},"toolUseResult":{"backgroundTaskId":"blater"}}`
 	decoyLine := decoy + strings.Repeat(" ", len(prefixLine)-1-len(decoy)) + "\n"
 	if len(decoyLine) != len(prefixLine) {
 		t.Fatalf("строка-подложка длиной %d вместо %d", len(decoyLine), len(prefixLine))
@@ -168,7 +168,7 @@ func TestFindOriginIncrementalRead(t *testing.T) {
 		t.Fatalf("подложка изменила inode или размер: same=%v size=%d → %d", os.SameFile(before, after), before.Size(), after.Size())
 	}
 	changedPrefix := decoyLine + prefix[len(prefixLine):]
-	added := `{"type":"user","message":{"content":[]}}` + "\n"
+	added := `{"type":"user","timestamp":"2026-10-25T10:00:02Z","message":{"role":"user","content":[]}}` + "\n"
 	if err := os.WriteFile(file, []byte(changedPrefix+added), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -179,8 +179,8 @@ func TestFindOriginIncrementalRead(t *testing.T) {
 		t.Fatalf("второй поиск продвинулся на %d байт, ожидалось %d дописанных байт", got, want)
 	}
 	fileOffset = cache.files[originKey{task.ID, task.Output}][file].offset
-	result := `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_later"}]},"toolUseResult":{"backgroundTaskId":"blater","timedOutAfterMs":120000}}` + "\n"
-	use := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_later","input":{"command":"echo later","description":"Поздний вызов"}}]}}` + "\n"
+	result := `{"type":"user","timestamp":"2026-10-25T10:00:03Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_later","content":"moved to the background (ID: blater)"}]},"toolUseResult":{"backgroundTaskId":"blater","timedOutAfterMs":120000}}` + "\n"
+	use := `{"type":"assistant","timestamp":"2026-10-25T10:00:04Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_later","name":"Bash","input":{"command":"echo later","description":"Поздний вызов"}}]}}` + "\n"
 	if err := os.WriteFile(file, []byte(changedPrefix+added+result+use), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -213,11 +213,11 @@ func TestFindOriginIncrementalResetsChangedFile(t *testing.T) {
 			if _, err := FindOrigin(projects, task, cache); err != nil {
 				t.Fatal(err)
 			}
-			result := `{"message":{"content":[{"type":"tool_result","tool_use_id":"toolu_reset"}]},"toolUseResult":{"backgroundTaskId":"breset"}}` + "\n"
-			use := `{"message":{"content":[{"type":"tool_use","id":"toolu_reset","input":{"command":"true"}}]}}` + "\n"
+			result := `{"type":"user","timestamp":"2026-10-25T10:00:01Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_reset","content":"done"}]},"toolUseResult":{"backgroundTaskId":"breset"}}` + "\n"
+			use := `{"type":"assistant","timestamp":"2026-10-25T10:00:02Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_reset","name":"Bash","input":{"command":"true"}}]}}` + "\n"
 			content := []byte(result + use)
 			if mode == "replace" {
-				content = append(content, []byte(strings.Repeat(`{"type":"user","message":{"content":[]}}`+"\n", 30))...)
+				content = append(content, []byte(strings.Repeat(`{"type":"user","timestamp":"2026-10-25T10:00:02Z","message":{"role":"user","content":[]}}`+"\n", 30))...)
 			}
 			if mode == "truncate" {
 				if err := os.WriteFile(file, content, 0o600); err != nil {
@@ -248,8 +248,8 @@ func TestFindOriginIncrementalUnterminatedResult(t *testing.T) {
 	}
 	cache := &OriginCache{}
 	task := &Task{ID: "bfinal", Output: "/tmp/-home-alice/s1/tasks/bfinal.output"}
-	use := `{"message":{"content":[{"type":"tool_use","id":"toolu_final","input":{"command":"echo final","description":"Последняя строка"}}]}}` + "\n"
-	result := `{"message":{"content":[{"type":"tool_result","tool_use_id":"toolu_final"}]},"toolUseResult":{"backgroundTaskId":"bfinal"}}`
+	use := `{"type":"assistant","timestamp":"2026-10-25T10:00:01Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_final","name":"Bash","input":{"command":"echo final","description":"Последняя строка"}}]}}` + "\n"
+	result := `{"type":"user","timestamp":"2026-10-25T10:00:02Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_final","content":"done"}]},"toolUseResult":{"backgroundTaskId":"bfinal"}}`
 	if err := os.WriteFile(file, []byte(use+result), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -284,14 +284,14 @@ func TestFindOriginIncrementalIncompleteLine(t *testing.T) {
 	}
 	cache := &OriginCache{}
 	task := &Task{ID: "bpartial", Output: "/tmp/-home-alice/s1/tasks/bpartial.output"}
-	partial := `{"message":{"content":[{"type":"tool_result","tool_use_id":"toolu_partial"}]},"toolUseResult":{"backgroundTaskId":"bpartial"}`
+	partial := `{"type":"user","timestamp":"2026-10-25T10:00:01Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_partial","content":"done"}]},"toolUseResult":{"backgroundTaskId":"bpartial"}`
 	if err := os.WriteFile(file, []byte(partial), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if o, err := FindOrigin(projects, task, cache); err != nil || o.Found {
 		t.Fatalf("неполная строка преждевременно найдена: %+v %v", o, err)
 	}
-	use := `{"message":{"content":[{"type":"tool_use","id":"toolu_partial","input":{"command":"echo complete"}}]}}` + "\n"
+	use := `{"type":"assistant","timestamp":"2026-10-25T10:00:02Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_partial","name":"Bash","input":{"command":"echo complete"}}]}}` + "\n"
 	if err := os.WriteFile(file, []byte(partial+"}\n"+use), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -409,8 +409,8 @@ func TestOriginMemoResetsAfterGrowthThenRewrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	pair := func(cmd string) string {
-		return `{"message":{"content":[{"type":"tool_result","tool_use_id":"toolu_m"}]},"toolUseResult":{"backgroundTaskId":"bmemo"}}` + "\n" +
-			`{"message":{"content":[{"type":"tool_use","id":"toolu_m","input":{"command":"` + cmd + `"}}]}}` + "\n"
+		return `{"type":"user","timestamp":"2026-10-25T10:00:01Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_m","content":"done"}]},"toolUseResult":{"backgroundTaskId":"bmemo"}}` + "\n" +
+			`{"type":"assistant","timestamp":"2026-10-25T10:00:02Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_m","name":"Bash","input":{"command":"` + cmd + `"}}]}}` + "\n"
 	}
 	first := pair("first")
 	if err := os.WriteFile(file, []byte(first), 0o600); err != nil {
@@ -421,7 +421,7 @@ func TestOriginMemoResetsAfterGrowthThenRewrite(t *testing.T) {
 	if o, err := FindOrigin(projects, task, cache); err != nil || o.Command != "first" {
 		t.Fatalf("первый поиск: %+v %v", o, err)
 	}
-	pad := strings.Repeat(`{"type":"user","message":{"content":[]}}`+"\n", 50)
+	pad := strings.Repeat(`{"type":"user","timestamp":"2026-10-25T10:00:02Z","message":{"role":"user","content":[]}}`+"\n", 50)
 	if err := os.WriteFile(file, []byte(first+pad), 0o600); err != nil {
 		t.Fatal(err)
 	}

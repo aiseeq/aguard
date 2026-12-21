@@ -299,8 +299,8 @@ func (a *app) sigguardRecord(cfg *sigguard.Config, b *sigguard.Batcher, path str
 		return nil
 	}
 	at := time.Now()
-	if us, e := strconv.ParseInt(rec.Realtime, 10, 64); e == nil {
-		at = time.UnixMicro(us)
+	if parsed, e := journalTimestamp(rec.Realtime); e == nil {
+		at = parsed
 	}
 	if time.Since(at) > cfg.Stale.D() {
 		unit, count := "", int64(0)

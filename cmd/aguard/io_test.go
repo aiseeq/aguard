@@ -174,7 +174,20 @@ func TestAtWindowFormatCgroupFromIOStatAndManualSnapshot(t *testing.T) {
 
 func TestAtTimeUsesLocalTimezone(t *testing.T) {
 	now := time.Date(2026, 10, 28, 23, 10, 0, 0, time.FixedZone("MSK", 3*3600))
-	got, err := parseIOTime("15:04:05", now)
+	got, err := parseIOTime("12:05", now)
+	if err != nil || !got.Equal(time.Date(2026, 10, 28, 12, 5, 0, 0, now.Location())) {
+		t.Fatalf("today's hour = %s, err=%v", got, err)
+	}
+	rfc := "2026-10-27T12:05:06+03:00"
+	got, err = parseIOTime(rfc, now)
+	wantRFC, _ := time.Parse(time.RFC3339, rfc)
+	if err != nil || !got.Equal(wantRFC) {
+		t.Fatalf("RFC3339 time = %s, err=%v", got, err)
+	}
+	if _, err := parseIOTime("21.12", now); err != nil {
+		t.Fatalf("date = error %v", err)
+	}
+	got, err = parseIOTime("15:04:05", now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,6 +196,11 @@ func TestAtTimeUsesLocalTimezone(t *testing.T) {
 	}
 	if _, err := parseIOTime("вчера", now); err == nil {
 		t.Fatal("непонятное время — должна быть ошибка")
+	}
+	for _, relative := range []string{"3d", "30m", "90s"} {
+		if _, err := parseIOTime(relative, now); err == nil || !strings.Contains(err.Error(), "назад") {
+			t.Errorf("%s error = %v, want clear rejection of relative time", relative, err)
+		}
 	}
 }
 
