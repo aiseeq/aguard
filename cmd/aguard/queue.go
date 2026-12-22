@@ -1348,8 +1348,10 @@ func (a *app) settleQueuePauses(path string, rows map[string]queue.Pause, alive 
 		changed, err := remove(path, pause)
 		if err != nil {
 			a.warn("queue", "снять паузу", "master", name, "err", err)
+			paused[name] = true
+			continue
 		}
-		if err != nil || !changed { // строку заменили или удалили не мы — в этом проходе пауза стоит
+		if !changed { // строку заменили или удалили не мы — в этом проходе пауза стоит
 			paused[name] = true
 			continue
 		}

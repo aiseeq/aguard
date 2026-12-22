@@ -108,32 +108,7 @@ func (l launcher) pauseTick(cfg config, now time.Time, pid int, a restart.Answer
 		l.pause.Stale, l.pause.StaleAt = a.Stale, now
 	}
 	if l.pause.waits(a.SessionID) {
-		a.Compact, a.Reset = false, false // сброс потерял бы «продолжай», сжатие перед перезапуском ни к чему
-		if a.Wave != "" {
-			l.giveUpWavePause(pid, name, a, say)
-			return a
-		}
-		if a.Fresh {
-			a.Against = append(a.Against, restart.Reason{Code: "fresh", Text: "расхождения сейчас нет"})
-		}
-		if a.Restart && l.console != nil && l.console.idle(time.Now()) < pauseInput {
-			a.Restart = false
-			a.Against = append(a.Against, restart.Reason{Code: "tty", Text: "ввод в терминал после письма-паузы"})
-		}
-		// Срок паузы ждёт только перезапуск, который cl выполнит сейчас: разрешённый при restart.mode=log или снятый
-		// вводом в терминал не выполняется, и без срока такая пауза держала бы сессию бесконечно (ревью 1218-0019).
-		switch {
-		case restarts(cfg, a):
-		case now.Sub(l.pause.At) >= pauseHold:
-			l.giveUpPause(pid, name, a, say)
-		case working(a.Against):
-			l.pause.idleAt = time.Time{}
-		case l.pause.idleAt.IsZero():
-			l.pause.idleAt = now
-		case now.Sub(l.pause.idleAt) >= pauseGiveUp:
-			l.giveUpPause(pid, name, a, say)
-		}
-		return a
+		return l.pausedTick(cfg, now, pid, name, a, say)
 	}
 	mode := cfg.pauseMode(name)
 	if mode == modeOff || a.Wave != "" || a.Restart || a.Compact || a.Reset {
@@ -166,6 +141,36 @@ func (l launcher) pauseTick(cfg config, now time.Time, pid int, a restart.Answer
 	}
 	l.pause.Waiting = true
 	say("письмо-пауза отправлено: " + why)
+	return a
+}
+
+// pausedTick — проверка беседы, стоящей на паузе: ждать перезапуска или написать «продолжай».
+func (l launcher) pausedTick(cfg config, now time.Time, pid int, name string, a restart.Answer, say func(string)) restart.Answer {
+	a.Compact, a.Reset = false, false // сброс потерял бы «продолжай», сжатие перед перезапуском ни к чему
+	if a.Wave != "" {
+		l.giveUpWavePause(pid, name, a, say)
+		return a
+	}
+	if a.Fresh {
+		a.Against = append(a.Against, restart.Reason{Code: "fresh", Text: "расхождения сейчас нет"})
+	}
+	if a.Restart && l.console != nil && l.console.idle(time.Now()) < pauseInput {
+		a.Restart = false
+		a.Against = append(a.Against, restart.Reason{Code: "tty", Text: "ввод в терминал после письма-паузы"})
+	}
+	// Срок паузы ждёт только перезапуск, который cl выполнит сейчас: разрешённый при restart.mode=log или снятый
+	// вводом в терминал не выполняется, и без срока такая пауза держала бы сессию бесконечно (ревью 1218-0019).
+	switch {
+	case restarts(cfg, a):
+	case now.Sub(l.pause.At) >= pauseHold:
+		l.giveUpPause(pid, name, a, say)
+	case working(a.Against):
+		l.pause.idleAt = time.Time{}
+	case l.pause.idleAt.IsZero():
+		l.pause.idleAt = now
+	case now.Sub(l.pause.idleAt) >= pauseGiveUp:
+		l.giveUpPause(pid, name, a, say)
+	}
 	return a
 }
 
