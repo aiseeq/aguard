@@ -743,8 +743,9 @@ func (p *scanPass) revalidateOutsideAndAct(item *Candidate, slot outsideSlot) (b
 		return true, nil
 	}
 	protected := ""
-	err = removeRootEntryPaced(slot.parent, slot.name, p.yield, p.ctx, func() error {
-		return p.beforeRemoveOutside(item, slot, &protected)
+	opened := &openedDirs{}
+	err = removeRootEntryPaced(slot.parent, slot.name, p.yield, p.ctx, opened, func() error {
+		return p.beforeRemoveOutside(item, slot, opened, &protected)
 	}, p.afterUnlinkFor(item, ""))
 	if errors.Is(err, ErrLiveSession) {
 		item.Reason = "живая сессия"
@@ -780,7 +781,7 @@ func (p *scanPass) refreshOutsideLinks() error {
 	return nil
 }
 
-func (p *scanPass) beforeRemoveOutside(item *Candidate, slot outsideSlot, protected *string) error {
+func (p *scanPass) beforeRemoveOutside(item *Candidate, slot outsideSlot, opened *openedDirs, protected *string) error {
 	if err := p.refreshOutsideLinks(); err != nil {
 		*protected = "сомнение: ошибка чтения ссылок: " + err.Error()
 		return ErrCandidateProtected
@@ -801,7 +802,7 @@ func (p *scanPass) beforeRemoveOutside(item *Candidate, slot outsideSlot, protec
 		*protected = "сомнение: ошибка чтения /proc: " + err.Error()
 		return ErrCandidateProtected
 	}
-	latest, err := measureOutside(item.Path, targets, p.yield, p.ctx)
+	latest, err := measureOpened(item.Path, targets, opened, p.yield, p.ctx)
 	if err != nil {
 		return err
 	}
@@ -967,7 +968,11 @@ func (p *scanPass) revalidateAndAct(item *Candidate, id, project string) (bool, 
 		item.Reason = "ночное окно закончилось"
 		return true, nil
 	}
-	err = removeSessionPaced(p.cfg.Root, project, id, p.yield, p.ctx, func() error {
+	opened := &openedDirs{}
+	err = removeSessionPaced(p.cfg.Root, project, id, p.yield, p.ctx, opened, func() error {
+		if err := p.checkOpened(item, opened); err != nil {
+			return err
+		}
 		live, err := p.hooks.Live(p.ctx)
 		if err != nil {
 			return fmt.Errorf("recheck session liveness: %w", err)
@@ -982,10 +987,30 @@ func (p *scanPass) revalidateAndAct(item *Candidate, id, project string) (bool, 
 			item.Reason = "живая сессия"
 			return false, nil
 		}
+		if errors.Is(err, ErrCandidateProtected) {
+			item.Reason = "свежее порога"
+			return false, nil
+		}
 		return p.handleCandidateError(item, err, "ошибка удаления: ")
 	}
 	item.Removed, item.Reason = true, "удалил"
 	return false, nil
+}
+
+// checkOpened measures the entry again when preflight has opened closed directories in it: what they hid may be fresh.
+func (p *scanPass) checkOpened(item *Candidate, opened *openedDirs) error {
+	if len(opened.dirs) == 0 {
+		return nil
+	}
+	bytes, changed, err := p.measureCandidate(item.Path)
+	if err != nil {
+		return err
+	}
+	item.Bytes, item.Age = bytes, p.now.Sub(changed)
+	if item.Age < p.cfg.Age.D() {
+		return ErrCandidateProtected
+	}
+	return nil
 }
 
 func (p *scanPass) afterUnlink(bytes int64) error {
@@ -1028,11 +1053,12 @@ func removeSession(root, project, id string, yield func(context.Context) error, 
 
 // removeRootEntryChecked removes one direct child without following its name if it is a symlink.
 func removeRootEntryChecked(root, name string, yield func(context.Context) error, ctx context.Context, beforeRemove func() error) (result error) {
-	return removeRootEntryPaced(root, name, yield, ctx, beforeRemove, nil)
+	return removeRootEntryPaced(root, name, yield, ctx, &openedDirs{}, beforeRemove, nil)
 }
 
-func removeRootEntryPaced(root, name string, yield func(context.Context) error, ctx context.Context, beforeRemove func() error, afterUnlink func(int64) error) (result error) {
+func removeRootEntryPaced(root, name string, yield func(context.Context) error, ctx context.Context, opened *openedDirs, beforeRemove func() error, afterUnlink func(int64) error) (result error) {
 	const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
+	defer func() { result = errors.Join(result, opened.restore()) }()
 	rootFD, err := unix.Open(root, dirFlags, 0)
 	if err != nil {
 		return fmt.Errorf("open cleanup parent %s: %w", root, err)
@@ -1067,13 +1093,16 @@ func removeRootEntryPaced(root, name string, yield func(context.Context) error, 
 		return err
 	}
 	if entry.Mode&unix.S_IFMT == unix.S_IFDIR {
-		if err := preflightRootDir(rootFD, name, entry.Mode, rootStat.Dev, rootMountID, yield, ctx); err != nil {
+		if err := preflightDirAt(rootFD, name, rootStat.Dev, rootMountID, yield, ctx, opened); err != nil {
 			return err
 		}
 		if beforeRemove != nil {
 			if err := beforeRemove(); err != nil {
 				return err
 			}
+		}
+		if err := opened.keep(); err != nil {
+			return err
 		}
 		return removeDirAtPaced(rootFD, name, rootStat.Dev, rootMountID, yield, ctx, afterUnlink)
 	}
@@ -1098,11 +1127,12 @@ func removeRootEntryPaced(root, name string, yield func(context.Context) error, 
 }
 
 func removeSessionChecked(root, project, id string, yield func(context.Context) error, ctx context.Context, beforeRemove func() error) (result error) {
-	return removeSessionPaced(root, project, id, yield, ctx, beforeRemove, nil)
+	return removeSessionPaced(root, project, id, yield, ctx, &openedDirs{}, beforeRemove, nil)
 }
 
-func removeSessionPaced(root, project, id string, yield func(context.Context) error, ctx context.Context, beforeRemove func() error, afterUnlink func(int64) error) (result error) {
+func removeSessionPaced(root, project, id string, yield func(context.Context) error, ctx context.Context, opened *openedDirs, beforeRemove func() error, afterUnlink func(int64) error) (result error) {
 	const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
+	defer func() { result = errors.Join(result, opened.restore()) }()
 	rootFD, err := unix.Open(root, dirFlags, 0)
 	if err != nil {
 		return fmt.Errorf("open cleanup root %s: %w", root, err)
@@ -1143,7 +1173,7 @@ func removeSessionPaced(root, project, id string, yield func(context.Context) er
 	if projectMountID != rootMountID {
 		return fmt.Errorf("%w: project %s", ErrMountBoundary, project)
 	}
-	if err := preflightDirAt(projectFD, id, rootStat.Dev, rootMountID, yield, ctx); err != nil {
+	if err := preflightDirAt(projectFD, id, rootStat.Dev, rootMountID, yield, ctx, opened); err != nil {
 		return err
 	}
 	if beforeRemove != nil {
@@ -1151,25 +1181,23 @@ func removeSessionPaced(root, project, id string, yield func(context.Context) er
 			return err
 		}
 	}
+	if err := opened.keep(); err != nil {
+		return err
+	}
 	return removeDirAtPaced(projectFD, id, rootStat.Dev, rootMountID, yield, ctx, afterUnlink)
 }
 
 func crossesMount(rootDev, entryDev uint64) bool { return rootDev != entryDev }
 
-// preflightRootDir leaves an entry closed to its owner to openClosedForRemoval.
-func preflightRootDir(rootFD int, name string, mode uint32, rootDev, rootMountID uint64, yield func(context.Context) error, ctx context.Context) error {
-	if closedToOwner(mode) {
-		return nil
-	}
-	return preflightDirAt(rootFD, name, rootDev, rootMountID, yield, ctx)
+func preflightDirAt(parentFD int, name string, rootDev, rootMountID uint64, yield func(context.Context) error, ctx context.Context, opened *openedDirs) (retErr error) {
+	return preflightDirAtWithStat(parentFD, name, rootDev, rootMountID, yield, ctx, opened, unix.Fstatat)
 }
 
-func preflightDirAt(parentFD int, name string, rootDev, rootMountID uint64, yield func(context.Context) error, ctx context.Context) (retErr error) {
-	return preflightDirAtWithStat(parentFD, name, rootDev, rootMountID, yield, ctx, unix.Fstatat)
-}
-
-func preflightDirAtWithStat(parentFD int, name string, rootDev, rootMountID uint64, yield func(context.Context) error, ctx context.Context, statEntry func(int, string, *unix.Stat_t, int) error) (retErr error) {
+func preflightDirAtWithStat(parentFD int, name string, rootDev, rootMountID uint64, yield func(context.Context) error, ctx context.Context, dirs *openedDirs, statEntry func(int, string, *unix.Stat_t, int) error) (retErr error) {
 	if err := yield(ctx); err != nil {
+		return err
+	}
+	if err := dirs.open(parentFD, name, rootDev, rootMountID); err != nil {
 		return err
 	}
 	const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
@@ -1206,8 +1234,8 @@ func preflightDirAtWithStat(parentFD int, name string, rootDev, rootMountID uint
 		if err := verifyMountBoundaryAt(fd, entry.Name(), unix.AT_SYMLINK_NOFOLLOW, filepath.Join(name, entry.Name()), rootMountID); err != nil {
 			return err
 		}
-		if stat.Mode&unix.S_IFMT == unix.S_IFDIR && !closedToOwner(stat.Mode) {
-			if err := preflightDirAtWithStat(fd, entry.Name(), rootDev, rootMountID, yield, ctx, statEntry); err != nil {
+		if stat.Mode&unix.S_IFMT == unix.S_IFDIR {
+			if err := preflightDirAtWithStat(fd, entry.Name(), rootDev, rootMountID, yield, ctx, dirs, statEntry); err != nil {
 				return err
 			}
 		}
@@ -1223,9 +1251,6 @@ func removeDirAtPaced(parentFD int, name string, rootDev, rootMountID uint64, yi
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := openClosedForRemoval(parentFD, name, rootDev, rootMountID, yield, ctx); err != nil {
 		return err
 	}
 	const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
@@ -1281,25 +1306,6 @@ func removeDirAtPaced(parentFD int, name string, rootDev, rootMountID uint64, yi
 		return fmt.Errorf("remove session directory %s: %w", name, err)
 	}
 	return nil
-}
-
-// openClosedForRemoval opens a directory closed to its owner and gives its contents the mount and owner check that
-// preflight could not.
-func openClosedForRemoval(parentFD int, name string, rootDev, rootMountID uint64, yield func(context.Context) error, ctx context.Context) error {
-	var stat unix.Stat_t
-	if err := unix.Fstatat(parentFD, name, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return fmt.Errorf("stat session entry %s: %w", name, err)
-	}
-	if stat.Mode&unix.S_IFMT != unix.S_IFDIR || !closedToOwner(stat.Mode) {
-		return nil
-	}
-	if err := requireOwnEntry(&stat, name); err != nil {
-		return err
-	}
-	if err := openOwnClosedDir(parentFD, name, stat, rootDev, rootMountID, unix.Openat); err != nil {
-		return err
-	}
-	return preflightDirAt(parentFD, name, rootDev, rootMountID, yield, ctx)
 }
 
 // allowDirWrite gives the owner back the right to remove entries of a read-only directory. The kernel refuses it for
@@ -1493,29 +1499,47 @@ func removeOwnedAtWithOpen(ctx context.Context, parentFD int, name string, rootD
 // доступа, и без этого дерево не удалить. Права меняются у сверенного каталога, а не у имени: имя могли подменить
 // после сверки. Запрет одной записи (0500) бывает намеренным и остаётся.
 func openOwnClosedDir(parentFD int, name string, checked unix.Stat_t, rootDev, rootMount uint64, openDir func(int, string, int, uint32) (int, error)) error {
-	const readAndSearch = unix.S_IRUSR | unix.S_IXUSR
-	if checked.Mode&readAndSearch == readAndSearch {
+	if !closedToOwner(checked.Mode) {
 		return nil
 	}
-	fd, err := openDir(parentFD, name, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	fd, err := openOwnClosedDirFD(parentFD, name, checked, rootDev, rootMount, openDir)
 	if err != nil {
-		return fmt.Errorf("open closed directory %s: %w", name, err)
-	}
-	defer unix.Close(fd)
-	var actual unix.Stat_t
-	if err := unix.Fstat(fd, &actual); err != nil {
-		return fmt.Errorf("stat closed directory %s: %w", name, err)
-	}
-	if actual.Dev != checked.Dev || actual.Ino != checked.Ino || actual.Uid != checked.Uid {
-		return fmt.Errorf("directory name %s no longer names the checked inode", name)
-	}
-	if err := verifyDirectoryMount(fd, name, rootDev, rootMount); err != nil {
 		return err
 	}
-	if err := unix.Fchmodat(fd, "", actual.Mode&0o7777|unix.S_IRWXU, unix.AT_EMPTY_PATH); err != nil {
-		return fmt.Errorf("open access to owned directory %s: %w", name, err)
+	return unix.Close(fd)
+}
+
+// closedToOwner — владельцу нельзя прочитать каталог или войти в него.
+func closedToOwner(mode uint32) bool {
+	const readAndSearch = unix.S_IRUSR | unix.S_IXUSR
+	return mode&readAndSearch != readAndSearch
+}
+
+// openOwnClosedDirFD — openOwnClosedDir с O_PATH-дескриптором открытого каталога: закрывает его вызывающий.
+func openOwnClosedDirFD(parentFD int, name string, checked unix.Stat_t, rootDev, rootMount uint64, openDir func(int, string, int, uint32) (int, error)) (opened int, result error) {
+	fd, err := openDir(parentFD, name, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return -1, fmt.Errorf("open closed directory %s: %w", name, err)
 	}
-	return nil
+	defer func() {
+		if result != nil {
+			result = errors.Join(result, unix.Close(fd))
+		}
+	}()
+	var actual unix.Stat_t
+	if err := unix.Fstat(fd, &actual); err != nil {
+		return -1, fmt.Errorf("stat closed directory %s: %w", name, err)
+	}
+	if actual.Dev != checked.Dev || actual.Ino != checked.Ino || actual.Uid != checked.Uid {
+		return -1, fmt.Errorf("directory name %s no longer names the checked inode", name)
+	}
+	if err := verifyDirectoryMount(fd, name, rootDev, rootMount); err != nil {
+		return -1, err
+	}
+	if err := unix.Fchmodat(fd, "", actual.Mode&0o7777|unix.S_IRWXU, unix.AT_EMPTY_PATH); err != nil {
+		return -1, fmt.Errorf("open access to owned directory %s: %w", name, err)
+	}
+	return fd, nil
 }
 
 func unlinkOwnedEntry(ctx context.Context, parentFD int, name string, bytes int64, afterUnlink func(int64) error) error {
@@ -1692,7 +1716,7 @@ func measure(root string, yield func(context.Context) error, ctx context.Context
 		if info.Mode().IsRegular() {
 			size += info.Size()
 		}
-		return nil
+		return skipClosed(info)
 	})
 	if err != nil {
 		return size, newest, fmt.Errorf("measure tree %s: %w", root, err)
@@ -1707,11 +1731,13 @@ type outsideTree struct {
 	Busy              bool
 }
 
-// closedToOwner: mode 000 for the owner. Nobody but root enters such a directory by name, and its ctime tells since when,
-// so it is measured by its own times and opened only to be removed.
-func closedToOwner(mode uint32) bool { return mode&unix.S_IRWXU == 0 }
+func measureOutside(root string, targets procTargets, yield func(context.Context) error, ctx context.Context) (outsideTree, error) {
+	return measureOpened(root, targets, nil, yield, ctx)
+}
 
-func measureOutside(root string, targets procTargets, yield func(context.Context) error, ctx context.Context) (result outsideTree, retErr error) {
+// measureOpened measures a tree in which preflight has opened closed directories: the ctime left by that chmod is not
+// a change of the entry.
+func measureOpened(root string, targets procTargets, opened *openedDirs, yield func(context.Context) error, ctx context.Context) (result outsideTree, retErr error) {
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return fmt.Errorf("walk %s: %w", path, walkErr)
@@ -1732,7 +1758,7 @@ func measureOutside(root string, targets procTargets, yield func(context.Context
 		if changed.After(result.Modified) {
 			result.Modified = changed
 		}
-		if ctime := statChangeTime(info); ctime.After(changed) {
+		if ctime := statChangeTime(info); ctime.After(changed) && !opened.changedByUs(info) {
 			changed = ctime
 		}
 		if changed.After(result.Changed) {
@@ -1752,10 +1778,7 @@ func measureOutside(root string, targets procTargets, yield func(context.Context
 				result.Busy = true
 			}
 		}
-		if closedToOwner(uint32(info.Mode().Perm())) && info.IsDir() {
-			return fs.SkipDir
-		}
-		return nil
+		return skipClosed(info)
 	})
 	if err != nil {
 		return result, fmt.Errorf("measure tree %s: %w", root, err)

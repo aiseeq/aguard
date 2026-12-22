@@ -3,6 +3,7 @@ package disk
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -101,6 +102,21 @@ const (
 )
 
 // copyName — имя файла транскрипта Claude Code: сессия (uuid) или суб-агент.
+// AddScratchpads — живость и имена папок s/<N>: их имя — не id сессии, хозяев называют транскрипты («s/<N>» → id сессий).
+func (f *Facts) AddScratchpads(owners map[string]map[string]bool) {
+	for ref, sessions := range owners {
+		id := filepath.Base(ref)
+		for _, session := range slices.Sorted(maps.Keys(sessions)) {
+			if f.Live[session] {
+				f.Live[id] = true
+			}
+			if name := f.Names[session]; name != "" && (f.Names[id] == "" || f.Live[session]) {
+				f.Names[id] = name
+			}
+		}
+	}
+}
+
 var copyName = regexp.MustCompile(`^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|agent-[0-9a-f]+)\.jsonl$`)
 
 // isScratchpad — путь — scratchpad сессии: …/claude-tmp/claude-<uid>/<папка проекта>/<сессия>.

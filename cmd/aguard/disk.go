@@ -28,6 +28,7 @@ import (
 	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/aguard/internal/prune"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/statefile"
 	"github.com/aiseeq/aguard/internal/track"
@@ -545,6 +546,11 @@ func (a *app) diskFacts(ctx context.Context, cfg *config.Config, owners *disk.Ow
 				f.Names[id] = file.Name
 			}
 		}
+	}
+	if scratchpads, err := prune.ScratchpadOwners(filepath.Join(a.dir("claude-tmp"), "transcripts.json")); err != nil {
+		a.warn("disk", "хозяева s/<N>", "err", err)
+	} else {
+		f.AddScratchpads(scratchpads)
 	}
 	a.diskCreators(cfg, f)
 	repos, err := disk.WorktreeRepos(list)

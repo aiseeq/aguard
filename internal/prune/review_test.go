@@ -206,7 +206,7 @@ func TestPreflightRejectsDifferentDevice(t *testing.T) {
 		}
 		return nil
 	}
-	err = preflightDirAtWithStat(fd, "session", stat.Dev, mountID, func(context.Context) error { return nil }, t.Context(), statEntry)
+	err = preflightDirAtWithStat(fd, "session", stat.Dev, mountID, func(context.Context) error { return nil }, t.Context(), &openedDirs{}, statEntry)
 	if !errors.Is(err, ErrMountBoundary) {
 		t.Fatalf("preflight different-device entry err=%v", err)
 	}
@@ -370,7 +370,8 @@ func TestOldTranscriptDoesNotProtectSession(t *testing.T) {
 	}
 }
 
-func TestRealMeasureUnreadableSubdirectorySkipsCandidate(t *testing.T) {
+// Закрытая папка меряется по своим временам: свежая оставляет старую папку сессии и сама остаётся закрытой.
+func TestClosedSubdirectoryKeepsSessionByItsOwnTime(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can read mode-000 directories")
 	}
@@ -386,15 +387,15 @@ func TestRealMeasureUnreadableSubdirectorySkipsCandidate(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(blocked, 0o700) })
-	if _, _, err := measure(filepath.Join(c.Root, "-project", oldID), nil, t.Context()); err == nil {
-		t.Fatal("measure unexpectedly read an unreadable subtree")
-	}
 	r := Run(context.Background(), c, baseHooks(t, now))
 	if r.Err != nil {
 		t.Fatal(r.Err)
 	}
-	if !exists(t, filepath.Join(c.Root, "-project", oldID)) || !strings.Contains(r.Items[0].Reason, "ошибка обхода") {
-		t.Fatalf("real measure error was not reported or session was deleted: %+v", r.Items)
+	if !exists(t, filepath.Join(c.Root, "-project", oldID)) || r.Items[0].Reason != "свежее порога" {
+		t.Fatalf("session with a fresh closed directory was deleted or misreported: %+v", r.Items)
+	}
+	if info, err := os.Lstat(blocked); err != nil || info.Mode().Perm() != 0 {
+		t.Fatalf("closed directory: %v %v, want mode 000", info, err)
 	}
 }
 

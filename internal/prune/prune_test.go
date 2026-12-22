@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -207,7 +208,7 @@ func TestRemoveRootEntryPacesTopLevelRegularFile(t *testing.T) {
 	})
 	item := &Candidate{ID: "candidate"}
 	pass := scanPass{ctx: context.Background(), hooks: Hooks{Live: func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }}, pacer: pc, owners: map[string]map[string]bool{}}
-	err := removeRootEntryPaced(root, "one-file", func(context.Context) error { return nil }, context.Background(), nil, pass.afterUnlinkFor(item, ""))
+	err := removeRootEntryPaced(root, "one-file", func(context.Context) error { return nil }, context.Background(), &openedDirs{}, nil, pass.afterUnlinkFor(item, ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +297,7 @@ func TestRemoveSessionProjectDoesNotFollowSymlink(t *testing.T) {
 	if err := os.Symlink(target, filepath.Join(root, project)); err != nil {
 		t.Fatal(err)
 	}
-	err := removeSessionPaced(root, project, id, func(context.Context) error { return nil }, context.Background(), nil, nil)
+	err := removeSessionPaced(root, project, id, func(context.Context) error { return nil }, context.Background(), &openedDirs{}, nil, nil)
 	if err == nil {
 		t.Fatal("followed project symlink")
 	}
@@ -339,7 +340,7 @@ func TestRemoveSessionDoesNotFollowSwappedSessionSymlink(t *testing.T) {
 			}
 		}
 		return nil
-	}, context.Background(), nil, nil)
+	}, context.Background(), &openedDirs{}, nil, nil)
 	if err == nil {
 		t.Fatal("session removal followed swapped symlink")
 	}
@@ -672,6 +673,8 @@ func TestClosedOwnDirectories(t *testing.T) {
 			if err := os.Chmod(root, 0); err != nil {
 				t.Fatal(err)
 			}
+			session := filepath.Join(c.Root, "-project", "11111111-2222-4333-8444-555555555555")
+			dirs = append(dirs, closedTree(t, session))
 			ownScratchpads(t, c, deadSession, now.Add(-10*24*time.Hour), "123456789012")
 			c.Mode, c.OutsideMode, c.Window = tc.mode, tc.mode, windowAround(at)
 			h := baseHooks(t, at)
@@ -682,7 +685,7 @@ func TestClosedOwnDirectories(t *testing.T) {
 			if r.Err != nil {
 				t.Fatal(r.Err)
 			}
-			for _, entry := range []string{scratch, outside, root} {
+			for _, entry := range []string{scratch, outside, root, session} {
 				if exists(t, entry) == tc.removed {
 					t.Errorf("%s: want removed=%v; items=%+v outside=%+v", entry, tc.removed, r.Items, r.Outside)
 				}
@@ -696,6 +699,143 @@ func TestClosedOwnDirectories(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Скрытое в закрытой папке проверяется до первого удаления теми же правилами, что видимое: при отказе запись остаётся
+// целой, а права — прежними (ревью 39fc94a).
+func TestClosedDirectoryContentsKeepEntry(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	for name, tc := range map[string]struct {
+		session bool
+		prepare func(t *testing.T, file, closed string, at time.Time, h *Hooks)
+	}{
+		"свежий файл": {prepare: func(t *testing.T, file, _ string, at time.Time, _ *Hooks) {
+			hiddenTimes(t, file, at)
+		}},
+		"свежий файл в папке сессии": {session: true, prepare: func(t *testing.T, file, _ string, at time.Time, _ *Hooks) {
+			hiddenTimes(t, file, at)
+		}},
+		"чужой файл": {prepare: func(t *testing.T, file, _ string, _ time.Time, _ *Hooks) {
+			hidden(t, file, func() { markForeign(t, file, func() bool { return true }) })
+		}},
+		"окно кончилось после открытия": {prepare: func(_ *testing.T, _, closed string, _ time.Time, h *Hooks) {
+			h.Yield = func(context.Context) error {
+				if info, err := os.Lstat(closed); err != nil || info.Mode().Perm() != 0 {
+					return errors.New("busy machine")
+				}
+				return nil
+			}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, now := world(t)
+			at := now.Add(20 * 24 * time.Hour)
+			entry := filepath.Join(filepath.Dir(c.Root), "overlay-probe")
+			if tc.session {
+				entry = filepath.Join(c.Root, "-project", "11111111-2222-4333-8444-555555555555")
+			}
+			sibling := filepath.Join(entry, "a-first", "own")
+			writeOwnFile(t, sibling)
+			closed := closedTree(t, entry)
+			c.Mode, c.OutsideMode, c.Window = ModeAct, ModeAct, windowAround(at)
+			h := baseHooks(t, at)
+			tc.prepare(t, filepath.Join(closed, "work", "file"), closed, at, &h)
+			r := Run(context.Background(), c, h)
+			if !exists(t, sibling) {
+				t.Fatalf("запись удалена частично: %+v %+v err=%v", r.Items, r.Outside, r.Err)
+			}
+			if info, err := os.Lstat(closed); err != nil || info.Mode().Perm() != 0 {
+				t.Fatalf("права закрытой папки: %v %v, want 000", info, err)
+			}
+			hidden(t, filepath.Join(closed, "work", "file"), func() {
+				if !exists(t, filepath.Join(closed, "work", "file")) {
+					t.Error("скрытый файл удалён")
+				}
+			})
+		})
+	}
+}
+
+// Время ctime от нашего chmod записи не молодит, от чужого — молодит, и чужой каталог под тем же именем — тоже.
+func TestOpenedDirectoryChangeTime(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	for name, tc := range map[string]struct {
+		touch   func(t *testing.T, closed string)
+		removed bool
+	}{
+		"только наш chmod": {func(*testing.T, string) {}, true},
+		"чужой chmod": {func(t *testing.T, closed string) {
+			if err := os.Chmod(closed, 0o750); err != nil {
+				t.Error(err)
+			}
+		}, false},
+		"подменённый каталог": {func(t *testing.T, closed string) {
+			old := closed + ".old"
+			if err := errors.Join(os.Rename(closed, old), os.Mkdir(closed, 0o700)); err != nil {
+				t.Error(err)
+			}
+			t.Cleanup(func() { _, _ = os.Chmod(old, 0o700), os.Chmod(filepath.Join(old, "work"), 0o700) })
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, _ := world(t)
+			c.Age = policy.Duration(50 * time.Millisecond)
+			entry := filepath.Join(filepath.Dir(c.Root), "overlay-probe")
+			closed := closedTree(t, entry)
+			time.Sleep(200 * time.Millisecond) // ctime задать нельзя: запись стареет по-настоящему
+			at := time.Now()
+			c.Mode, c.OutsideMode, c.Window = ModeAct, ModeAct, windowAround(at)
+			h := baseHooks(t, at)
+			var once sync.Once
+			h.Yield = func(context.Context) error {
+				if info, err := os.Lstat(closed); err == nil && info.Mode().Perm() != 0 {
+					once.Do(func() { tc.touch(t, closed) })
+				}
+				return nil
+			}
+			r := Run(context.Background(), c, h)
+			if r.Err != nil {
+				t.Fatal(r.Err)
+			}
+			if exists(t, entry) == tc.removed {
+				t.Fatalf("want removed=%v: %+v", tc.removed, r.Outside)
+			}
+		})
+	}
+}
+
+func writeOwnFile(t *testing.T, path string) {
+	t.Helper()
+	if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o700), os.WriteFile(path, []byte("x"), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func hiddenTimes(t *testing.T, file string, at time.Time) {
+	t.Helper()
+	hidden(t, file, func() {
+		if err := os.Chtimes(file, at, at); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// hidden открывает две закрытые папки над file на время do.
+func hidden(t *testing.T, file string, do func()) {
+	t.Helper()
+	inner := filepath.Dir(file)
+	outer := filepath.Dir(inner)
+	if err := errors.Join(os.Chmod(outer, 0o700), os.Chmod(inner, 0o700)); err != nil {
+		t.Fatal(err)
+	}
+	do()
+	if err := errors.Join(os.Chmod(inner, 0), os.Chmod(outer, 0)); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -2406,7 +2546,7 @@ func TestOutsideFileChangedBetweenWalkAndRemovalStays(t *testing.T) {
 	slot := outsideSlot{parent: filepath.Dir(path), name: filepath.Base(path), id: "changed-during-prune", mode: ModeAct}
 	protected := ""
 	item := Candidate{Path: path, ID: slot.id}
-	err = p.beforeRemoveOutside(&item, slot, &protected)
+	err = p.beforeRemoveOutside(&item, slot, &openedDirs{}, &protected)
 	if !errors.Is(err, ErrCandidateProtected) || protected != "свежее порога" || !exists(t, path) {
 		t.Fatalf("fresh child was not caught by removal recheck: err=%v protected=%q exists=%v item=%+v", err, protected, exists(t, path), item)
 	}
@@ -2420,7 +2560,7 @@ func TestOutsideReadOnlyAndClosedTreeIsRemoved(t *testing.T) {
 		name    string
 		inner   os.FileMode
 		removed bool
-	}{{"read-only", 0o555, true}, {"closed", 0, true}, {"names-only", 0o400, false}, {"no-list", 0o300, false}} {
+	}{{"read-only", 0o555, true}, {"closed", 0, true}, {"names-only", 0o400, true}, {"no-list", 0o300, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, now := world(t)
 			root := filepath.Join(filepath.Dir(c.Root), "tree-"+tc.name)
@@ -2889,7 +3029,7 @@ func TestSessionStopsAfterPressureWaitWhenItBecomesLive(t *testing.T) {
 			return nil
 		},
 	})
-	err := removeSessionPaced(root, "-project", session, func(context.Context) error { return nil }, context.Background(), nil, pass.afterUnlinkFor(item, session))
+	err := removeSessionPaced(root, "-project", session, func(context.Context) error { return nil }, context.Background(), &openedDirs{}, nil, pass.afterUnlinkFor(item, session))
 	if !errors.Is(err, ErrLiveSession) {
 		t.Fatalf("removeSessionPaced error %v", err)
 	}

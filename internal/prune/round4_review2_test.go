@@ -55,7 +55,7 @@ func TestReviewSessionRmdirChecksOpenedInode(t *testing.T) {
 		}
 	}
 	swapped := false
-	err := removeSessionPaced(root, "-project", id, func(context.Context) error { return nil }, context.Background(), nil, func(int64) error {
+	err := removeSessionPaced(root, "-project", id, func(context.Context) error { return nil }, context.Background(), &openedDirs{}, nil, func(int64) error {
 		if !swapped {
 			swapped = true
 			if err := os.Rename(dir, dir+".moved"); err != nil {
