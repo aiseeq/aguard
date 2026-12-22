@@ -82,7 +82,7 @@ func newSelinuxRig(t *testing.T, unit string, change func(*selinux.Config)) *sel
 		}
 		return selinuxAgents + r.unit, nil
 	}
-	r.w.source = func(_ context.Context, cursor string, _ time.Time) (io.ReadCloser, error) {
+	r.w.journal.source = func(_ context.Context, cursor string, _ time.Time) (io.ReadCloser, error) {
 		rd, wr := io.Pipe()
 		r.mu.Lock()
 		r.feed, r.opened = wr, append(r.opened, cursor)
@@ -267,7 +267,7 @@ func TestSelinuxAvalancheStopsSessionCommand(t *testing.T) {
 	if total != 2006 || len(r.letters) != 1 || len(r.removed) != 0 {
 		t.Errorf("в учёте отказов %d, писем %d, снято бойцов %d", total, len(r.letters), len(r.removed))
 	}
-	r.w.finder.Stop(selinux.Process{PID: tree.Commands[1], Start: next.Start})
+	r.w.finder.Stop("", selinux.Process{PID: tree.Commands[1], Start: next.Start})
 }
 
 // rg и wfor у бойца: команда остановлена, боец жив, письмо его мастеру.
@@ -299,7 +299,10 @@ func TestSelinuxSingleDenialKeepsFighter(t *testing.T) {
 func TestSelinuxSystemServiceOnlyLetter(t *testing.T) {
 	r := newSelinuxRig(t, selinuxSession, nil)
 	r.w.finder.Cgroup = func(int) (string, error) { return "/system.slice/dbus-broker.service", nil }
-	r.w.stop = func(p selinux.Process) selinux.Report { t.Errorf("остановка %+v", p); return selinux.Report{} }
+	r.w.stop = func(_ string, p selinux.Process, _ ...selinux.Process) selinux.Report {
+		t.Errorf("остановка %+v", p)
+		return selinux.Report{}
+	}
 	r.start()
 	r.deny("dbus-broker", os.Getpid())
 	l := r.sent(1)[0]
@@ -322,7 +325,7 @@ func TestSelinuxGoneOrReusedPID(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newSelinuxRig(t, selinuxSession, nil)
-			r.w.since = tc.at.Add(-time.Second)
+			r.w.journal.since = tc.at.Add(-time.Second)
 			r.start()
 			r.write(r.record("rg", tc.pid, tc.at))
 			l := r.sent(1)[0]
@@ -432,7 +435,10 @@ func TestSelinuxCommandScope(t *testing.T) {
 	r := newSelinuxRig(t, "worker-7-command.scope", nil)
 	var units []string
 	r.w.stopUnit = func(_ context.Context, unit string) error { units = append(units, unit); return nil }
-	r.w.stop = func(p selinux.Process) selinux.Report { t.Errorf("сигнал %+v", p); return selinux.Report{} }
+	r.w.stop = func(_ string, p selinux.Process, _ ...selinux.Process) selinux.Report {
+		t.Errorf("сигнал %+v", p)
+		return selinux.Report{}
+	}
 	r.start()
 	r.deny("rg", os.Getpid())
 	l := r.sent(1)[0]
@@ -495,7 +501,7 @@ func TestSelinuxModes(t *testing.T) {
 		if len(r.removed) != 0 || !selinuxRunning(tree.Commands[0], root.Start) {
 			t.Errorf("%s: остановка в режиме без остановок", mode)
 		}
-		r.w.finder.Stop(selinux.Process{PID: tree.Commands[0], Start: root.Start})
+		r.w.finder.Stop("", selinux.Process{PID: tree.Commands[0], Start: root.Start})
 	}
 }
 

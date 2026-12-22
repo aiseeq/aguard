@@ -19,6 +19,7 @@ import (
 	"github.com/aiseeq/aguard/internal/forkguard"
 	"github.com/aiseeq/aguard/internal/selinux"
 	"github.com/aiseeq/aguard/internal/sigguard"
+	"github.com/aiseeq/aguard/internal/track"
 	"github.com/aiseeq/akit/v2/proc"
 	"github.com/aiseeq/akit/v2/secretmask"
 	"github.com/aiseeq/akit/v2/session"
@@ -31,39 +32,63 @@ const (
 	selinuxLetterTries  = 20
 	selinuxFighterLimit = time.Minute // на одну попытку worker stop
 	selinuxDrainLimit   = 10 * time.Second
-	selinuxStopSlack    = 100 * time.Millisecond
+	selinuxStopTries    = 3 // попыток остановить одну команду, если отказы идут и после остановки
+	selinuxBornSlack    = 100 * time.Millisecond
+	// selinuxRunGap — отказы, между которыми прошло больше, в одну серию бойца не складываются. За 08–22.12.2026
+	// паузы внутри лавины k.test доходили до 8,9 с, а между отдельными случаями одной программы — от 35 часов.
+	selinuxRunGap = time.Minute
 )
 
 // selinuxSource — поток журнала: после курсора, а без него — с момента since.
 type selinuxSource func(ctx context.Context, cursor string, since time.Time) (io.ReadCloser, error)
+
+// selinuxJournal читает отказы из журнала; его состояние меняет только горутина чтения.
+type selinuxJournal struct {
+	a      *app
+	config func() (selinux.Config, error)
+	source selinuxSource
+	since  time.Time // записи старше не берутся: старт демона или конец режима off
+	cursor string
+	seqID  string
+	seq    uint64
+	out    chan selinux.Denial
+}
 
 // selinuxWatch — наблюдатель отказов SELinux. Одна горутина читает журнал, вторая (run) держит всё состояние; остановки
 // и письма идут своими горутинами и возвращают итог в run функцией через results.
 type selinuxWatch struct {
 	a           *app
 	config      func() (selinux.Config, error)
-	source      selinuxSource
+	journal     *selinuxJournal
 	finder      *selinux.Finder
-	stop        func(selinux.Process) selinux.Report
+	stop        func(note string, root selinux.Process, known ...selinux.Process) selinux.Report
 	stopUnit    func(context.Context, string) error // worker-*-command.scope целиком
 	stopFighter func(context.Context, string) error
 	alive       func() (map[string]session.Info, error)
 	send        func(alive map[string]session.Info, to string, auth bool, msg string) error
 
-	// чтение журнала
-	since  time.Time // записи старше не берутся: старт демона или конец режима off
-	cursor string
-	seqID  string
-	seq    uint64
-
-	denials chan selinux.Denial
 	results chan func()
 	pending int
 
 	cfg      selinux.Config // последний прочитанный конфиг
-	series   map[string]*selinuxSeries
-	byPID    map[int]*selinuxSeries
+	cases    *selinuxCases
+	held     []selinux.Denial // ждут конца идущей остановки: её процессы исчезают, и хозяин по ним не находится
 	fighters map[string]*selinuxFighter
+}
+
+// selinuxCases — начатые серии и процессы, отнесённые к ним.
+type selinuxCases struct {
+	a      *app
+	finder *selinux.Finder
+	series map[string]*selinuxSeries
+	byPID  map[int]selinuxCulprit
+}
+
+// selinuxCulprit — разобранный процесс; Start пуст — к разбору он уже вышел.
+type selinuxCulprit struct {
+	series  *selinuxSeries
+	process selinux.Process
+	before  int // отказов в серии до него
 }
 
 // selinuxSeries — отказы одной команды; где команды нет — одной программы.
@@ -73,23 +98,34 @@ type selinuxSeries struct {
 	last     time.Time // время последнего отказа
 	seen     time.Time // когда он обработан
 	count    int
+	run      int // отказов подряд, без пауз длиннее selinuxRunGap
 	origin   selinux.Origin
 	job      string
 	fighter  string // что сделано с бойцом
 	report   *selinux.Report
 	stopping bool
 	stopEnd  time.Time
+	stops    int  // попыток остановки
+	gaveUp   bool // попытки кончились, письмо об этом назначено
 	act      bool // режим act на момент начала
 	alert    bool // письма включены
 
 	letterAt time.Time // когда письмо должно уйти; ноль — письма не ждут
 	sending  bool
 	tries    int
+
+	// для программы без хозяина: первый ещё не описанный письмом процесс, отказов до него, время и пауза писем
+	fresh     *selinux.Denial
+	freshBase int
+	base      int // отказов в прежних письмах
+	sentAt    time.Time
+	pause     time.Duration
 }
 
 // selinuxFighter — память о бойце между сериями.
 type selinuxFighter struct {
 	stopEnd  time.Time // конец его последней команды с отказом
+	how      string    // как она кончилась
 	removing bool
 	removed  time.Time // когда снят
 }
@@ -97,26 +133,30 @@ type selinuxFighter struct {
 func (a *app) newSelinuxWatch() *selinuxWatch {
 	w := &selinuxWatch{
 		a: a,
+		journal: &selinuxJournal{a: a, since: time.Now(), out: make(chan selinux.Denial, 256),
+			source: func(ctx context.Context, cursor string, since time.Time) (io.ReadCloser, error) {
+				return startJournal(ctx, selinuxJournalArgs(cursor, since)...)
+			}},
 		config: func() (selinux.Config, error) {
 			c, err := a.config()
 			return c.Selinux, err
 		},
-		source: func(ctx context.Context, cursor string, since time.Time) (io.ReadCloser, error) {
-			return startJournal(ctx, selinuxJournalArgs(cursor, since)...)
-		},
-		finder: &selinux.Finder{Root: procRoot, UID: a.uid},
+		finder: &selinux.Finder{Root: procRoot, UID: a.uid, Log: a.log, Past: func(pid int) (track.Past, bool) {
+			if a.trackShared == nil {
+				return track.Past{}, false
+			}
+			return a.trackShared.Past(pid)
+		}},
 		stopUnit: func(ctx context.Context, unit string) error {
 			return a.forkguardExecCommand(ctx, "systemctl", "--user", "kill", "--signal=SIGKILL", unit)
 		},
 		stopFighter: a.forkguardRunCommand,
 		alive:       a.sigguardAlive,
-		since:       time.Now(),
-		denials:     make(chan selinux.Denial, 256),
 		results:     make(chan func()),
-		series:      map[string]*selinuxSeries{},
-		byPID:       map[int]*selinuxSeries{},
 		fighters:    map[string]*selinuxFighter{},
 	}
+	w.cases = &selinuxCases{a: a, finder: w.finder, series: map[string]*selinuxSeries{}, byPID: map[int]selinuxCulprit{}}
+	w.journal.config = func() (selinux.Config, error) { return w.config() }
 	w.stop = w.finder.Stop
 	w.send = func(alive map[string]session.Info, to string, auth bool, msg string) error {
 		// Сквозь тишину: команда уже остановлена, без письма агент не знает почему и повторит её.
@@ -146,7 +186,7 @@ func (w *selinuxWatch) run(ctx context.Context) {
 	reading := make(chan struct{})
 	go func() {
 		defer close(reading)
-		w.a.followJournal(ctx, "selinux", func(onRead func()) error { return w.read(ctx, onRead) })
+		w.a.followJournal(ctx, "selinux", func(onRead func()) error { return w.journal.read(ctx, onRead) })
 	}()
 	w.a.note("selinux", activity.KindPass, "", "", 0, "")
 	passAt := time.Now().Add(selinuxPassEvery)
@@ -159,7 +199,7 @@ func (w *selinuxWatch) run(ctx context.Context) {
 			<-reading
 			w.finish()
 			return
-		case d := <-w.denials:
+		case d := <-w.journal.out:
 			w.handle(ctx, d)
 		case f := <-w.results:
 			w.pending--
@@ -182,29 +222,29 @@ func (w *selinuxWatch) async(work func() func()) {
 }
 
 // read читает один запуск journalctl.
-func (w *selinuxWatch) read(ctx context.Context, onRead func()) error {
-	cfg, err := w.config()
+func (j *selinuxJournal) read(ctx context.Context, onRead func()) error {
+	cfg, err := j.config()
 	if err != nil {
-		w.a.warn("selinux", "конфиг", "err", err)
+		j.a.warn("selinux", "конфиг", "err", err)
 		return nil
 	}
 	if cfg.Mode == selinux.ModeOff { // включат снова — только с этого момента
-		w.since, w.cursor = time.Now(), ""
+		j.since, j.cursor = time.Now(), ""
 		return nil
 	}
-	r, err := w.source(ctx, w.cursor, w.since)
+	r, err := j.source(ctx, j.cursor, j.since)
 	if err != nil {
 		return err
 	}
 	lines, scanErr := scanJournal(r)
 	line := func(text string) bool {
 		onRead()
-		d, ok := w.parse(text)
+		d, ok := j.parse(text)
 		if !ok {
 			return true
 		}
 		select {
-		case w.denials <- d:
+		case j.out <- d:
 			return true
 		case <-ctx.Done():
 			return false
@@ -231,7 +271,7 @@ func (w *selinuxWatch) read(ctx context.Context, onRead func()) error {
 			}
 			err = errors.Join(cmp.Or(err, io.ErrUnexpectedEOF), r.Close())
 			if errors.Is(err, errSigguardCursorSeek) { // курсор не принят: заново с since, прочитанное отсеет parse
-				w.cursor = ""
+				j.cursor = ""
 			}
 			return err
 		}
@@ -240,7 +280,7 @@ func (w *selinuxWatch) read(ctx context.Context, onRead func()) error {
 
 // parse — отказ из строки журнала. Курсор на удалённую запись journalctl не считает ошибкой и отдаёт журнал с
 // ближайшего места, поэтому прочитанное отсеивается по номеру записи, а то, что старше старта, — по времени.
-func (w *selinuxWatch) parse(text string) (selinux.Denial, bool) {
+func (j *selinuxJournal) parse(text string) (selinux.Denial, bool) {
 	var rec struct {
 		sigguardRecord
 		Source string `json:"_SOURCE_REALTIME_TIMESTAMP"`
@@ -248,23 +288,31 @@ func (w *selinuxWatch) parse(text string) (selinux.Denial, bool) {
 		SeqID  string `json:"__SEQNUM_ID"`
 	}
 	if err := json.Unmarshal([]byte(text), &rec); err != nil {
-		w.a.warn("selinux", "строка журнала", "err", err)
+		j.a.warn("selinux", "строка журнала", "err", err)
 		return selinux.Denial{}, false
 	}
 	if seq, err := strconv.ParseUint(rec.Seq, 10, 64); err == nil {
-		if rec.SeqID == w.seqID && seq <= w.seq {
+		if rec.SeqID == j.seqID && seq <= j.seq {
 			return selinux.Denial{}, false
 		}
-		w.seqID, w.seq = rec.SeqID, seq
+		j.seqID, j.seq = rec.SeqID, seq
 	}
 	if rec.Cursor != "" {
-		w.cursor = rec.Cursor
+		j.cursor = rec.Cursor
 	}
 	logged, err := journalTimestamp(rec.Realtime)
-	if err != nil || logged.Before(w.since) {
+	if err != nil {
+		j.a.warn("selinux", "время записи журнала", "err", err)
 		return selinux.Denial{}, false
 	}
-	d, ok := selinux.Parse(rec.message())
+	if logged.Before(j.since) {
+		return selinux.Denial{}, false
+	}
+	d, ok, err := selinux.Parse(rec.message())
+	if err != nil {
+		j.a.warn("selinux", "запись журнала", "err", err)
+		return selinux.Denial{}, false
+	}
 	if !ok {
 		return selinux.Denial{}, false
 	}
@@ -277,56 +325,114 @@ func (w *selinuxWatch) parse(text string) (selinux.Denial, bool) {
 
 func (w *selinuxWatch) handle(ctx context.Context, d selinux.Denial) {
 	now := time.Now()
-	s := w.known(d)
+	s := w.cases.known(d)
 	if s == nil {
-		if s = w.open(ctx, d, now); s == nil {
+		o := w.finder.Inspect(d)
+		if o.Command == nil && w.cases.stopping() {
+			w.held = append(w.held, d)
 			return
 		}
+		if s = w.cases.find(d, o); s == nil {
+			if s = w.open(ctx, d, o, now); s == nil {
+				return
+			}
+		} else if s.origin.Unknown && s.fresh == nil && (s.sending || s.letterAt.IsZero()) { // в назначенное письмо он и так войдёт
+			s.fresh, s.freshBase = &d, s.count
+		}
+		w.cases.byPID[d.PID] = selinuxCulprit{series: s, process: o.Process, before: s.count}
+		w.fighterEnded(ctx, s, o)
 	}
-	w.byPID[d.PID] = s
+	if d.At.Sub(s.last) > selinuxRunGap {
+		s.run = 0
+	}
 	s.count++
-	s.last, s.seen = d.At, now
+	s.run++
+	s.seen = now
+	if d.At.After(s.last) {
+		s.last = d.At
+	}
+	w.stopAgain(ctx, s, d)
 	w.fighterSeries(ctx, s)
+	w.follow(s)
+}
+
+func (c *selinuxCases) stopping() bool {
+	for _, s := range c.series {
+		if s.stopping {
+			return true
+		}
+	}
+	return false
 }
 
 // known — серия, к которой относится отказ pid, если его процесс уже разобран.
-func (w *selinuxWatch) known(d selinux.Denial) *selinuxSeries {
-	s := w.byPID[d.PID]
-	p, _, ok := w.finder.At(d.PID, d.At)
-	if ok {
-		if s != nil && s.origin.Process == p {
-			return s
-		}
-		return nil // новый для нас процесс, в том числе занявший прежний pid
+func (c *selinuxCases) known(d selinux.Denial) *selinuxSeries {
+	was, ok := c.byPID[d.PID]
+	if !ok {
+		return nil
 	}
-	if s != nil {
-		return s
+	p, alive, err := c.finder.At(d.PID, d.At)
+	if err != nil { // сверить не вышло: отказ остаётся в серии этого pid
+		c.a.warn("selinux", "процесс отказа не прочитан", "err", err)
 	}
-	// Процесса уже нет: отказ, сделанный до конца остановки той же программы, — хвост её серии.
-	for _, s := range w.series {
-		if s.first.Comm == d.Comm && s.origin.Command != nil && !d.At.Before(s.first.At) &&
-			(s.stopping || !s.stopEnd.IsZero() && !d.At.After(s.stopEnd.Add(selinuxStopSlack))) {
-			return s
-		}
+	if alive && p != was.process {
+		return nil // pid занял новый для нас процесс
 	}
-	return nil
+	return was.series
 }
 
-// open находит или начинает серию отказа, чей процесс ещё не разобран; начатая серия сразу останавливает команду.
-func (w *selinuxWatch) open(ctx context.Context, d selinux.Denial, now time.Time) *selinuxSeries {
-	o := w.finder.Inspect(d)
-	key := ""
+// find — начатая серия, к которой относится отказ из o.
+func (c *selinuxCases) find(d selinux.Denial, o selinux.Origin) *selinuxSeries {
+	if o.Command == nil { // вышедшая программа остановленной команды: её родителя держали до самой остановки
+		for _, pid := range o.Chain {
+			if was, ok := c.byPID[pid]; ok && was.process.Start != "" && was.series.report != nil && !d.At.After(was.series.stopEnd) {
+				return was.series
+			}
+		}
+	}
+	if o.Ended != nil {
+		for _, key := range slices.Sorted(maps.Keys(c.series)) {
+			s := c.series[key]
+			if root := s.origin.Command; root != nil && root.PID == o.Ended.PID && s.origin.Born.Sub(o.Born).Abs() <= selinuxBornSlack {
+				return s
+			}
+		}
+	}
+	return c.series[selinuxKey(d, o)]
+}
+
+// culprits — процессы серии, которых в прежних её письмах не было.
+func (c *selinuxCases) culprits(s *selinuxSeries) []int {
+	var out []int
+	for pid, p := range c.byPID {
+		if p.series == s && p.before >= s.base {
+			out = append(out, pid)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (c *selinuxCases) forget(s *selinuxSeries) {
+	delete(c.series, s.key)
+	maps.DeleteFunc(c.byPID, func(_ int, p selinuxCulprit) bool { return p.series == s })
+}
+
+// selinuxKey — что считать одной серией: команду, а без неё — программу в одном unit.
+func selinuxKey(d selinux.Denial, o selinux.Origin) string {
 	switch {
 	case o.Scope:
-		key = "unit " + o.Unit
+		return "unit " + o.Unit
 	case o.Command != nil:
-		key = fmt.Sprintf("команда %d/%s", o.Command.PID, o.Command.Start)
-	default:
-		key = "программа " + d.Comm + " " + o.Unit
+		return fmt.Sprintf("команда %d/%s", o.Command.PID, o.Command.Start)
+	case o.Unknown:
+		return "без хозяина " + d.Comm
 	}
-	if s := w.series[key]; s != nil {
-		return s
-	}
+	return "программа " + d.Comm + " " + cmp.Or(o.Unit, o.Place)
+}
+
+// open начинает серию; команда, если её можно остановить, останавливается сразу.
+func (w *selinuxWatch) open(ctx context.Context, d selinux.Denial, o selinux.Origin, now time.Time) *selinuxSeries {
 	if cfg, err := w.config(); err == nil {
 		w.cfg = cfg
 	} else {
@@ -339,7 +445,7 @@ func (w *selinuxWatch) open(ctx context.Context, d selinux.Denial, now time.Time
 		w.a.note("selinux", "stale", d.Comm, o.Unit, 1, "denials")
 		return nil
 	}
-	s := &selinuxSeries{key: key, first: d, last: d.At, seen: now, origin: o,
+	s := &selinuxSeries{key: selinuxKey(d, o), first: d, last: d.At, seen: now, origin: o, pause: w.cfg.Window.D(),
 		act: w.cfg.Mode == selinux.ModeAct, alert: w.cfg.Mode != selinux.ModeLog}
 	if selinux.Fighter(o.Unit) {
 		s.job = cmp.Or(slices.Concat(cpuwatch.JobIDs(o.Unit), []string{""})[0], o.Unit)
@@ -347,20 +453,51 @@ func (w *selinuxWatch) open(ctx context.Context, d selinux.Denial, now time.Time
 	if s.alert {
 		s.letterAt = now.Add(w.cfg.Window.D())
 	}
-	w.series[key] = s
+	w.cases.series[s.key] = s
 	w.a.log.Warn("aguard selinux: отказ", "mode", w.cfg.Mode, "comm", d.Comm, "pid", d.PID, "action", d.Action, "target", d.Target,
-		"class", d.Class, "scontext", d.SContext, "tcontext", d.TContext, "unit", o.Unit, "key", key, "stop", s.act && o.Command != nil, "why", o.Why)
+		"class", d.Class, "scontext", d.SContext, "tcontext", d.TContext, "unit", o.Unit, "key", s.key, "stop", s.act && o.Command != nil, "why", o.Why)
 	w.a.note("selinux", "denied", d.Comm, o.Unit, 1, "denials")
 	if s.act && o.Command != nil {
 		w.stopCommand(ctx, s)
-		w.fighterRepeat(ctx, s)
+		w.fighterRepeat(ctx, s, o.Born)
 	}
 	return s
 }
 
+// follow назначает письмо о процессах без хозяина, которых в прежнем письме не было: они могут быть другой сессии, и
+// общая серия не должна их глушить. Пауза между такими письмами каждый раз вдвое длиннее.
+func (w *selinuxWatch) follow(s *selinuxSeries) {
+	if s.fresh == nil || s.sending || !s.letterAt.IsZero() || s.sentAt.IsZero() {
+		return
+	}
+	s.first, s.base, s.fresh = *s.fresh, s.freshBase, nil
+	w.mail(s, time.Until(s.sentAt.Add(s.pause)))
+	s.pause *= 2
+}
+
+// stopAgain — отказ после остановки: команда пережила её, ещё попытка, но не больше selinuxStopTries.
+func (w *selinuxWatch) stopAgain(ctx context.Context, s *selinuxSeries, d selinux.Denial) {
+	if !s.act || s.origin.Command == nil || s.stopping || s.report == nil || s.report.Refused() || !d.At.After(s.stopEnd) {
+		return
+	}
+	if s.stops < selinuxStopTries {
+		w.stopCommand(ctx, s)
+		return
+	}
+	if len(s.report.Left) > 0 && !s.gaveUp {
+		s.gaveUp = true
+		w.mail(s, 0)
+	}
+}
+
 func (w *selinuxWatch) stopCommand(ctx context.Context, s *selinuxSeries) {
 	s.stopping = true
+	s.stops++
 	command, unit, scope := *s.origin.Command, s.origin.Unit, s.origin.Scope
+	note, known := selinux.Note(s.first), []selinux.Process(nil)
+	if s.report != nil {
+		note, known = "", s.report.Tree
+	}
 	w.async(func() func() {
 		var r selinux.Report
 		if scope {
@@ -369,16 +506,31 @@ func (w *selinuxWatch) stopCommand(ctx context.Context, s *selinuxSeries) {
 				r = selinux.Report{Left: []selinux.Process{command}, Err: err}
 			}
 		} else {
-			r = w.stop(command)
+			r = w.stop(note, command, known...)
 		}
 		end := time.Now()
 		return func() {
-			s.stopping, s.stopEnd, s.report = false, end, &r
-			if s.job != "" && !r.Refused() { // и та, что завершилась сама: следующая с отказом — повтор
-				w.fighter(s.job).stopEnd = end
+			w.a.log.Warn("aguard selinux: остановка команды", "key", s.key, "unit", unit, "try", s.stops, "stopped", r.Stopped, "left", len(r.Left), "err", r.Err)
+			if r.TellErr != nil {
+				w.a.log.Warn("aguard selinux: причина не дописана в вывод команды", "key", s.key, "err", r.TellErr)
 			}
-			w.a.log.Warn("aguard selinux: остановка команды", "key", s.key, "unit", unit, "stopped", r.Stopped, "left", len(r.Left), "err", r.Err)
 			w.a.note("selinux", "stopped", s.first.Comm, unit, int64(r.Stopped), "procs")
+			if s.report != nil {
+				r = r.After(*s.report)
+			}
+			s.stopping, s.stopEnd, s.report = false, end, &r
+			for _, p := range r.Tree { // их отказы, ещё не прочитанные из журнала, — хвост этой серии
+				w.cases.byPID[p.PID] = selinuxCulprit{series: s, process: p}
+			}
+			if s.job != "" && !r.Refused() { // и та, что завершилась сама: следующая с отказом — повтор
+				f := w.fighter(s.job)
+				f.stopEnd, f.how = end, "остановки"
+			}
+			held := w.held
+			w.held = nil
+			for i := range held {
+				w.handle(ctx, held[i])
+			}
 		}
 	})
 }
@@ -392,22 +544,34 @@ func (w *selinuxWatch) fighter(job string) *selinuxFighter {
 	return f
 }
 
-// fighterSeries снимает бойца, когда отказов в одной серии набралось на лавину.
+// fighterSeries снимает бойца, когда отказов подряд набралось на лавину.
 func (w *selinuxWatch) fighterSeries(ctx context.Context, s *selinuxSeries) {
-	if s.job != "" && s.act && s.count >= w.cfg.FighterDenials {
-		w.removeFighter(ctx, s, fmt.Sprintf("серия, отказов %d", s.count))
+	if s.job != "" && s.act && s.run >= w.cfg.FighterDenials {
+		w.removeFighter(ctx, s, fmt.Sprintf("серия, отказов подряд %d", s.run))
 	}
 }
 
-// fighterRepeat снимает бойца за повтор: команда начата после остановки прежней. Команды, запущенные разом, — один
-// случай: боец ещё не мог увидеть, что первую остановили.
-func (w *selinuxWatch) fighterRepeat(ctx context.Context, s *selinuxSeries) {
+// fighterRepeat снимает бойца за повтор: команда начата в born, после остановки прежней. Команды, запущенные разом, —
+// один случай: боец ещё не мог увидеть, что первую остановили.
+func (w *selinuxWatch) fighterRepeat(ctx context.Context, s *selinuxSeries, born time.Time) {
 	if s.job == "" {
 		return
 	}
 	prev := w.fighter(s.job).stopEnd
-	if !prev.IsZero() && s.origin.Born.After(prev) && s.origin.Born.Sub(prev) <= w.cfg.FighterRepeat.D() {
-		w.removeFighter(ctx, s, "повтор после остановки прежней команды в "+prev.Local().Format("15:04:05"))
+	if !prev.IsZero() && born.After(prev) && born.Sub(prev) <= w.cfg.FighterRepeat.D() {
+		w.removeFighter(ctx, s, fmt.Sprintf("повтор после %s прежней команды в %s", w.fighter(s.job).how, prev.Local().Format("15:04:05")))
+	}
+}
+
+// fighterEnded учитывает команду бойца, которая завершилась сама: следующая с отказом — тоже повтор. Без приметы
+// вызова Bash это мог быть хук, он повтором не считается.
+func (w *selinuxWatch) fighterEnded(ctx context.Context, s *selinuxSeries, o selinux.Origin) {
+	if s.job == "" || !s.act || o.Ended == nil || !o.Ended.Marked || s.origin.Command != nil {
+		return
+	}
+	w.fighterRepeat(ctx, s, o.Born)
+	if f := w.fighter(s.job); o.Ended.At.After(f.stopEnd) {
+		f.stopEnd, f.how = o.Ended.At, "завершения"
 	}
 }
 
@@ -456,7 +620,7 @@ func (w *selinuxWatch) mail(s *selinuxSeries, delay time.Duration) {
 
 // next — ближайший срок: письмо, конец серии или отметка прохода.
 func (w *selinuxWatch) next(passAt time.Time) time.Time {
-	for _, s := range w.series {
+	for _, s := range w.cases.series {
 		if s.stopping || s.sending { // дальше — по итогу из results
 			continue
 		}
@@ -480,7 +644,7 @@ func (w *selinuxWatch) closeAt(s *selinuxSeries) time.Time {
 }
 
 func (w *selinuxWatch) tick(now time.Time) {
-	for _, s := range w.series {
+	for _, s := range w.cases.series {
 		if s.stopping || s.sending {
 			continue
 		}
@@ -506,13 +670,12 @@ func (w *selinuxWatch) close(s *selinuxSeries) {
 	w.a.log.Warn("aguard selinux: серия закрыта", "key", s.key, "comm", s.first.Comm, "unit", s.origin.Unit, "denials", s.count,
 		"first", s.first.At.Format(time.RFC3339), "last", s.last.Format(time.RFC3339))
 	w.a.note("selinux", "series", s.first.Comm, s.origin.Unit, int64(s.count), "denials")
-	delete(w.series, s.key)
-	maps.DeleteFunc(w.byPID, func(_ int, v *selinuxSeries) bool { return v == s })
+	w.cases.forget(s)
 }
 
 func (w *selinuxWatch) sendLetter(s *selinuxSeries) {
 	s.sending = true
-	fighter := s.fighter
+	fighter, gaveUp := s.fighter, s.gaveUp
 	letter, count, cfg := w.letter(s), s.count, w.cfg
 	w.async(func() func() {
 		to, err := w.deliver(letter, cfg)
@@ -520,10 +683,11 @@ func (w *selinuxWatch) sendLetter(s *selinuxSeries) {
 			s.sending = false
 			if err == nil {
 				w.a.note("selinux", "sent", s.first.Comm, to, int64(count), "denials")
-				s.letterAt = time.Time{}
-				if s.fighter != fighter { // пока письмо шло, с бойцом что-то сделано
+				s.letterAt, s.sentAt = time.Time{}, time.Now()
+				if s.fighter != fighter || s.gaveUp && !gaveUp { // пока письмо шло, что-то сделано
 					w.mail(s, 0)
 				}
+				w.follow(s)
 				return
 			}
 			s.tries++
@@ -540,7 +704,11 @@ func (w *selinuxWatch) sendLetter(s *selinuxSeries) {
 
 func (w *selinuxWatch) letter(s *selinuxSeries) selinux.Letter {
 	command, _ := secretmask.Mask(s.origin.Line)
-	return selinux.Letter{First: s.first, Count: s.count, Last: s.last, Origin: s.origin, Command: command,
+	var culprits []int
+	if s.origin.Unknown {
+		culprits = w.cases.culprits(s)
+	}
+	return selinux.Letter{First: s.first, Count: s.count - s.base, Tries: s.stops, PIDs: culprits, Last: s.last, Origin: s.origin, Command: command,
 		Report: s.report, Job: s.job, Fighter: s.fighter, NoStop: !s.act}
 }
 
@@ -637,13 +805,13 @@ func (w *selinuxWatch) finish() {
 			break
 		}
 		sent = true
-		for _, s := range w.series {
+		for _, s := range w.cases.series {
 			if !s.letterAt.IsZero() {
 				w.sendLetter(s)
 			}
 		}
 	}
-	for _, s := range w.series {
+	for _, s := range w.cases.series {
 		w.close(s)
 	}
 }

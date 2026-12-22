@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -145,21 +147,47 @@ func TestStopRefusesUnsafeTree(t *testing.T) {
 		"сеанс вне потомков":  {pid: 104, ppid: 50, sid: 101, start: 1003, comm: "cl", cgroup: agents + sessionUnit},
 	} {
 		f := fakeFinder(t, session(extra)...)
-		f.stop = func(p Process, _ time.Duration) error {
+		f.signal = func(p Process, _ unix.Signal) error {
 			t.Errorf("%s: сигнал сеансу %d", name, p.PID)
 			return nil
 		}
-		if r := f.Stop(Process{PID: 101, Start: "1000"}); !r.Refused() || r.Stopped != 0 {
+		if r := f.Stop("", Process{PID: 101, Start: "1000"}); !r.Refused() || r.Stopped != 0 {
 			t.Errorf("%s: %+v", name, r)
 		}
 	}
 	// Корень сменился процессом с тем же pid.
 	f := fakeFinder(t, session()...)
-	f.stop = func(p Process, _ time.Duration) error {
+	f.signal = func(p Process, _ unix.Signal) error {
 		t.Errorf("сигнал чужому pid %d", p.PID)
 		return nil
 	}
-	if r := f.Stop(Process{PID: 101, Start: "999"}); r.Err == nil {
+	if r := f.Stop("", Process{PID: 101, Start: "999"}); r.Err == nil {
 		t.Errorf("переиспользованный pid: %+v", r)
+	}
+}
+
+// Сбой чтения /proc виден в причине, а не выдаётся за «другой процесс» или «это не вызов Bash».
+func TestInspectReadErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name, file string
+		unknown    bool
+		why        string
+	}{
+		{"stat виновника", "103/stat", true, "процесс не прочитан: stat pid 103"},
+		{"stat предка", "102/stat", false, "stat pid 102"},
+		{"командная строка", "101/cmdline", false, "примета вызова Bash не прочитана: командная строка pid 101"},
+	} {
+		f := fakeFinder(t, session()...)
+		path := filepath.Join(f.Root, tc.file)
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(path, 0o700); err != nil { // чтение папки — ошибка, но не «процесса нет»
+			t.Fatal(err)
+		}
+		o := f.Inspect(Denial{PID: 103, Comm: "k.test", At: at(2000)})
+		if o.Command != nil || o.Unknown != tc.unknown || !strings.Contains(o.Why, tc.why) {
+			t.Errorf("%s: %+v", tc.name, o)
+		}
 	}
 }

@@ -611,11 +611,11 @@ func (a *app) run(ctx context.Context) error {
 	wg.Go(func() { a.hwmLoop(ctx, filepath.Join(procRoot, "self", "status")) })
 	wg.Go(func() { a.guiLoop(ctx) })
 	wg.Go(func() { a.sigguardLoop(ctx) })
-	wg.Go(func() { a.selinuxLoop(ctx) })
 	wg.Go(func() { a.ceilingLoop(ctx) })
 	insts := a.trackInstances()
 	a.trackMode = &trackModeState{}
 	a.trackShared = track.NewSharedTombs(2*time.Minute, a.log, a.openTrackConnector)
+	wg.Go(func() { a.selinuxLoop(ctx) }) // после trackShared: вышедшего виновника он ищет там
 	startTrackLoops(&wg, ctx, a, insts)
 	startWatcherLoops(&wg, ctx, a, ws)
 	wg.Go(func() { a.flushLoop(ctx) })

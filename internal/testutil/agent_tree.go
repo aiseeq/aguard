@@ -2,6 +2,7 @@ package testutil
 
 import (
 	"bufio"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,12 @@ type AgentTree struct {
 // потомок, свой сеанс, снимок оболочки в командной строке. Команды должны завершаться сами, если тест их не остановит.
 func StartAgentTree(t *testing.T, commands ...string) AgentTree {
 	t.Helper()
+	return StartAgentTreeOutput(t, ">/dev/null 2>&1", commands...)
+}
+
+// StartAgentTreeOutput — StartAgentTree, где вывод команд направлен перенаправлением оболочки redirect.
+func StartAgentTreeOutput(t *testing.T, redirect string, commands ...string) AgentTree {
+	t.Helper()
 	dir := t.TempDir()
 	snapshots := filepath.Join(dir, ".claude", "shell-snapshots")
 	if err := os.MkdirAll(snapshots, 0o700); err != nil {
@@ -33,7 +40,7 @@ func StartAgentTree(t *testing.T, commands ...string) AgentTree {
 	if err := os.Symlink("/bin/bash", client); err != nil {
 		t.Fatal(err)
 	}
-	args := []string{"-c", `for c in "$@"; do setsid /bin/bash -c "$c" </dev/null >/dev/null 2>&1 & echo $!; done; read -r _`, "claude"}
+	args := []string{"-c", `for c in "$@"; do setsid /bin/bash -c "$c" </dev/null ` + redirect + ` & echo $!; done; read -r _ || true`, "claude"}
 	for _, c := range commands {
 		args = append(args, "source "+snapshot+" 2>/dev/null || true && eval '"+strings.ReplaceAll(c, "'", `'\''`)+"' < /dev/null && pwd -P >| /dev/null")
 	}
@@ -49,7 +56,11 @@ func StartAgentTree(t *testing.T, commands ...string) AgentTree {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = in.Close(); _ = cmd.Wait() })
+	t.Cleanup(func() {
+		if err := errors.Join(in.Close(), cmd.Wait()); err != nil {
+			t.Errorf("подставной claude: %v", err)
+		}
+	})
 	tree := AgentTree{Client: cmd.Process.Pid}
 	scanner := bufio.NewScanner(out)
 	for range commands {

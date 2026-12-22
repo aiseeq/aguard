@@ -3,6 +3,7 @@ package selinux
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/track"
 	"github.com/aiseeq/akit/v2/proc"
 	"golang.org/x/sys/unix"
 )
@@ -19,6 +21,7 @@ const (
 	clockTicks = 100                   // USER_HZ: в этих тиках /proc/<pid>/stat отдаёт время старта
 	bornSlack  = 50 * time.Millisecond // тик старта, миллисекунды аудита и подстройка часов
 	maxChain   = 128
+	inspectTry = 10 * time.Millisecond // пауза перед повтором, если предки сменились при чтении
 )
 
 // clients — программы агента, под которыми идут его команды.
@@ -39,24 +42,66 @@ type Origin struct {
 	Born    time.Time
 	Unit    string   // unit агента или бойца; пусто — процесс не из них
 	Chain   []int    // виновник и предки до клиента агента включительно
+	Place   string   // cgroup процесса не из агентов
 	Command *Process // корень команды; nil — останавливать нельзя, причина в Why
 	Line    string   // командная строка корня
 	Scope   bool     // команда — весь Unit (worker-*-command.scope)
+	Ended   *Ended   // команда агента, которая уже завершилась
+	Unknown bool     // чей это процесс, выяснить не удалось
 	Why     string
+}
+
+// Ended — корень завершившейся команды; Born — время его старта.
+type Ended struct {
+	PID    int
+	At     time.Time
+	Marked bool // командная строка — вызов Bash
 }
 
 // Gone — процесс исчез до обработки отказа.
 func (o Origin) Gone() bool { return o.Process.Start == "" }
 
-// Finder ищет команду по живому /proc.
+// Finder ищет команду по живому /proc, а вышедшие процессы — в слежении.
 type Finder struct {
-	Root   string                             // корень /proc
-	UID    int                                // чьи процессы можно останавливать
-	Boot   func() time.Time                   // время загрузки; nil — по часам ядра
-	Cgroup func(pid int) (string, error)      // nil — из Root
-	Freeze time.Duration                      // сколько держать дерево замороженным, добирая новых потомков; 0 — 200 мс
-	stop   func(Process, time.Duration) error // nil — akit; подменяется в тестах
+	Root   string                                 // корень /proc
+	UID    int                                    // чьи процессы можно останавливать
+	Boot   func() time.Time                       // время загрузки; nil — по часам ядра
+	Cgroup func(pid int) (string, error)          // nil — из Root
+	Past   func(pid int) (track.Past, bool)       // слежение за процессами; nil — нет
+	Freeze time.Duration                          // предел заморозки дерева перед SIGKILL; 0 — 500 мс
+	Log    *slog.Logger                           // сбои, которые остановке не мешают; nil — не пишутся
+	signal func(p Process, sig unix.Signal) error // nil — pidfd; подменяется в тестах
 }
+
+func (f *Finder) warn(msg string, err error) {
+	if f.Log != nil {
+		f.Log.Warn("aguard selinux: "+msg, "err", err)
+	}
+}
+
+// refusal — почему команду не остановить; текст идёт в письмо.
+type refusal struct {
+	why     string
+	err     error // сбой чтения; nil — чтение удалось
+	retry   bool  // процессы читаются не разом: цепочка сменилась или ещё не вся, есть смысл прочитать заново
+	unknown bool  // хозяин не установлен
+}
+
+func (r *refusal) Error() string {
+	if r.err != nil {
+		return r.why + ": " + r.err.Error()
+	}
+	return r.why
+}
+
+func (r *refusal) Unwrap() error { return r.err }
+
+// unread — /proc не прочитан, поэтому хозяин неизвестен.
+func unread(why string, err error) error {
+	return &refusal{why: why, err: err, retry: true, unknown: true}
+}
+
+func refuse(format string, args ...any) error { return &refusal{why: fmt.Sprintf(format, args...)} }
 
 func (f *Finder) cgroup(pid int) (string, error) {
 	if f.Cgroup != nil {
@@ -71,16 +116,16 @@ func (f *Finder) cgroup(pid int) (string, error) {
 
 // bootTime — начало отсчёта времени старта процессов. btime из /proc/stat округлён до секунды, для сверки с
 // отказом этого мало.
-func (f *Finder) bootTime() time.Time {
+func (f *Finder) bootTime() (time.Time, error) {
 	if f.Boot != nil {
-		return f.Boot()
+		return f.Boot(), nil
 	}
 	var ts unix.Timespec
 	now := time.Now()
 	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &ts); err != nil {
-		return now // все процессы окажутся моложе отказа: только письма
+		return time.Time{}, fmt.Errorf("время загрузки: %w", err)
 	}
-	return now.Add(-time.Duration(ts.Nano()))
+	return now.Add(-time.Duration(ts.Nano())), nil
 }
 
 func (f *Finder) born(start string) (time.Time, error) {
@@ -88,20 +133,38 @@ func (f *Finder) born(start string) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, fmt.Errorf("время старта %q: %w", start, err)
 	}
-	return f.bootTime().Add(time.Duration(ticks) * (time.Second / clockTicks)), nil
+	boot, err := f.bootTime()
+	if err != nil {
+		return time.Time{}, err
+	}
+	return boot.Add(time.Duration(ticks) * (time.Second / clockTicks)), nil
 }
 
 // At — процесс, занимавший pid в момент at; ok = false — его уже нет или pid занял процесс моложе отказа.
-func (f *Finder) At(pid int, at time.Time) (p Process, born time.Time, ok bool) {
-	st, err := proc.ReadStat(f.Root, pid)
-	if err != nil || dead(st) {
-		return Process{}, time.Time{}, false
+func (f *Finder) At(pid int, at time.Time) (p Process, ok bool, err error) {
+	st, ok, err := f.statAt(pid, at)
+	if err != nil || !ok {
+		return Process{}, false, err
 	}
-	born, err = f.born(st.Start)
-	if err != nil || born.After(at.Add(bornSlack)) {
-		return Process{}, time.Time{}, false
+	return Process{PID: pid, Start: st.Start}, true, nil
+}
+
+func (f *Finder) statAt(pid int, at time.Time) (st proc.Stat, ok bool, err error) {
+	st, err = proc.ReadStat(f.Root, pid)
+	if proc.Gone(err) {
+		return proc.Stat{}, false, nil
 	}
-	return Process{PID: pid, Start: st.Start}, born, true
+	if err != nil {
+		return proc.Stat{}, false, fmt.Errorf("stat pid %d: %w", pid, err)
+	}
+	if dead(st) {
+		return proc.Stat{}, false, nil
+	}
+	born, err := f.born(st.Start)
+	if err != nil {
+		return proc.Stat{}, false, fmt.Errorf("pid %d: %w", pid, err)
+	}
+	return st, !born.After(at.Add(bornSlack)), nil
 }
 
 func dead(st proc.Stat) bool { return st.State == "Z" || st.State == "X" }
@@ -110,169 +173,321 @@ func dead(st proc.Stat) bool { return st.State == "Z" || st.State == "X" }
 // вызовом своего Bash: прямой потомок клиента, лидер своего сеанса и с приметой вызова (isCommand). Хуки, statusline
 // и MCP-серверы идут под тем же клиентом, но приметы не имеют.
 func (f *Finder) Inspect(d Denial) Origin {
-	p, _, ok := f.At(d.PID, d.At)
-	if !ok {
-		return Origin{Why: "процесс завершился до обработки отказа"}
-	}
-	o := Origin{Process: p}
-	cg, err := f.cgroup(d.PID)
-	if err != nil {
-		if proc.Gone(err) {
-			return Origin{Why: "процесс завершился до обработки отказа"}
+	for try := 0; ; try++ {
+		var o Origin
+		err := f.inspect(&o, d)
+		if err == nil {
+			return o
 		}
-		o.Why = "cgroup процесса не прочитана: " + err.Error()
-		return o
+		var r *refusal
+		known := errors.As(err, &r)
+		if !known || !r.retry || try == 2 {
+			o.Command, o.Scope, o.Why = nil, false, err.Error()
+			o.Unknown = known && r.unknown
+			return o
+		}
+		time.Sleep(inspectTry)
+	}
+}
+
+func (f *Finder) inspect(o *Origin, d Denial) error {
+	p, ok, err := f.At(d.PID, d.At)
+	if err != nil {
+		return unread("процесс не прочитан", err)
+	}
+	if !ok {
+		return f.past(o, d)
+	}
+	o.Process = p
+	return f.live(o, p)
+}
+
+// past поднимается от вышедшего виновника по записям слежения до первого живого предка.
+func (f *Finder) past(o *Origin, d Denial) error {
+	barred := "" // защищённая программа среди вышедших: хозяина ищем, но не останавливаем
+	if protected[d.Comm] {
+		barred = d.Comm
+	}
+	pid, until := d.PID, d.At
+	for range maxChain {
+		if pid != d.PID { // виновник ещё не сверен, а этот — родитель сверенного
+			o.Chain = append(o.Chain, pid)
+		}
+		p, err := f.exited(d, pid, until)
+		if err != nil {
+			return err
+		}
+		if pid == d.PID {
+			o.Chain = append(o.Chain, pid)
+		}
+		if protected[p.Comm] {
+			barred = p.Comm
+		}
+		parent, ok, err := f.survivor(p.Ppid, d.At)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			pid, until = p.Ppid, p.Exited
+			continue
+		}
+		if clients[parent.Comm] {
+			err = f.ended(o, pid, p, Process{PID: p.Ppid, Start: parent.Start}, parent.Comm)
+		} else {
+			err = f.live(o, Process{PID: p.Ppid, Start: parent.Start})
+		}
+		var r *refusal
+		if barred == "" || errors.As(err, &r) && r.unknown {
+			return err
+		}
+		o.Ended = nil
+		return &refusal{why: "процесс завершился до обработки отказа; это " + barred + " или его потомок, а не сама команда агента", retry: r != nil && r.retry}
+	}
+	return lost(false, "; слишком длинная цепочка предков")
+}
+
+// lost — хозяин вышедшего процесса не установлен.
+func lost(retry bool, format string, args ...any) error {
+	return &refusal{why: "процесс завершился до обработки отказа" + fmt.Sprintf(format, args...), retry: retry, unknown: true}
+}
+
+// exited — запись о вышедшем процессе: виновнике или его предке. Он должен быть жив в момент отказа и дожить до
+// until — выхода своего потомка: иначе его pid успел занять другой процесс.
+func (f *Finder) exited(d Denial, pid int, until time.Time) (track.Past, error) {
+	if f.Past == nil {
+		return track.Past{}, lost(false, ", слежения за процессами нет")
+	}
+	p, ok := f.Past(pid)
+	switch {
+	case !ok:
+		return track.Past{}, lost(false, ", в слежении нет записи о pid %d", pid)
+	case p.Exited.IsZero(): // событие выхода ещё в пути или потеряно
+		return track.Past{}, lost(true, ", время выхода pid %d неизвестно", pid)
+	case p.Born.IsZero() || p.Born.After(d.At.Add(bornSlack)) || p.Exited.Before(until.Add(-bornSlack)):
+		return track.Past{}, lost(false, ", а по слежению pid %d в момент отказа мог занимать другой процесс", pid)
+	case pid == d.PID && p.Comm != "" && p.Comm != d.Comm:
+		return track.Past{}, lost(false, ", а по слежению pid %d занимала программа %s", pid, p.Comm)
+	}
+	return p, nil
+}
+
+// survivor — родитель вышедшего процесса, если он жив.
+func (f *Finder) survivor(pid int, at time.Time) (st proc.Stat, ok bool, err error) {
+	if pid <= 1 {
+		return proc.Stat{}, false, lost(false, "; он был оторван от клиента агента")
+	}
+	st, ok, err = f.statAt(pid, at)
+	if err != nil {
+		return proc.Stat{}, false, unread("процесс завершился до обработки отказа, его предок не прочитан", err)
+	}
+	if ok && st.Comm == "systemd" {
+		return proc.Stat{}, false, lost(false, "; он был оторван от клиента агента")
+	}
+	return st, ok, nil
+}
+
+// ended — вышел сам корень команды pid: останавливать нечего, но хозяин известен.
+func (f *Finder) ended(o *Origin, pid int, p track.Past, client Process, comm string) error {
+	o.Chain = append(o.Chain, client.PID)
+	if err := f.client(o, client, comm); err != nil {
+		return err
+	}
+	o.Born, o.Ended = p.Born, &Ended{PID: pid, At: p.Exited}
+	if comm == "claude" {
+		o.Line, o.Ended.Marked = bashLine(p.Args)
+	}
+	return refuse("команда завершилась до обработки отказа")
+}
+
+// live ищет команду от живого процесса p — виновника или его первого живого предка.
+func (f *Finder) live(o *Origin, p Process) error {
+	cg, err := f.cgroup(p.PID)
+	if err != nil {
+		return &refusal{why: "cgroup процесса не прочитана", err: err, retry: proc.Gone(err), unknown: true}
 	}
 	unit, kind := agentUnit(cg)
 	if kind == unitOther {
-		o.Why = "процесс не из cgroup агентов и бойцов (" + filepath.Base(cg) + ")"
-		return o
+		o.Place = filepath.Base(cg)
+		return refuse("процесс не из cgroup агентов и бойцов (%s)", o.Place)
 	}
 	if kind != unitHeavy {
 		o.Unit = unit
 	}
-	if kind == unitCommand {
-		if err := f.own(d.PID); err != nil {
-			o.Why = err.Error()
-			return o
-		}
-		o.Scope, o.Command, o.Line = true, &Process{PID: p.PID, Start: p.Start}, f.line(p.PID)
-		return o
+	if kind != unitCommand {
+		return f.chain(o, p)
 	}
-	for range 3 { // цепочка читается не разом: сменилась — ещё раз
-		if f.chain(&o) {
-			break
-		}
+	if err := f.own(p.PID); err != nil {
+		return err
 	}
-	if o.Command != nil {
-		if o.Born, err = f.born(o.Command.Start); err != nil {
-			o.Command, o.Why = nil, err.Error()
-		}
+	line, err := f.line(p.PID)
+	if err != nil { // для письма, остановке не мешает
+		f.warn("командная строка", err)
 	}
-	return o
+	return f.found(o, p, line, true)
 }
 
-// chain поднимается от виновника к клиенту агента. false — цепочка менялась при чтении.
-func (f *Finder) chain(o *Origin) bool {
-	o.Command, o.Chain, o.Why = nil, nil, ""
-	st, err := proc.ReadStat(f.Root, o.Process.PID)
-	if err != nil || st.Start != o.Process.Start {
-		o.Why = "процесс завершился до остановки"
-		return true
+// found записывает найденную команду.
+func (f *Finder) found(o *Origin, root Process, line string, scope bool) error {
+	born, err := f.born(root.Start)
+	if err != nil {
+		return err
+	}
+	o.Command, o.Born, o.Line, o.Scope = &root, born, line, scope
+	return nil
+}
+
+// same читает процесс p заново; pid занят другим или освободился — отказ с причиной gone.
+func (f *Finder) same(p Process, gone string) (proc.Stat, error) {
+	st, err := proc.ReadStat(f.Root, p.PID)
+	if proc.Gone(err) || err == nil && st.Start != p.Start {
+		return proc.Stat{}, &refusal{why: gone, retry: true}
+	}
+	if err != nil {
+		return proc.Stat{}, &refusal{why: fmt.Sprintf("stat pid %d", p.PID), err: err, retry: true}
+	}
+	return st, nil
+}
+
+const (
+	whyChanged  = "предки процесса сменились при чтении"
+	whyOrphaned = "процесс оторван от клиента агента: родитель завершился"
+)
+
+// chain поднимается от from к клиенту агента.
+func (f *Finder) chain(o *Origin, from Process) error {
+	st, err := f.same(from, "процесс завершился до остановки")
+	if err != nil {
+		return err
 	}
 	if protected[st.Comm] {
-		o.Chain, o.Why = []int{o.Process.PID}, "отказ получил сам "+st.Comm+", а не команда агента"
-		return true
+		o.Chain = append(o.Chain, from.PID)
+		if o.Gone() {
+			return refuse("между процессом и клиентом агента работает %s", st.Comm)
+		}
+		return refuse("отказ получил сам %s, а не команда агента", st.Comm)
 	}
-	seen := []Process{o.Process}
-	child, childStat := o.Process, st
+	seen := []Process{from}
+	child, childStat := from, st
 	for range maxChain {
 		o.Chain = append(o.Chain, child.PID)
 		parentPID := childStat.Ppid
 		if parentPID <= 1 {
-			o.Why = "процесс оторван от клиента агента: родитель завершился"
-			return true
+			return refuse(whyOrphaned)
 		}
 		parent, err := proc.ReadStat(f.Root, parentPID)
+		if proc.Gone(err) {
+			return &refusal{why: whyChanged, retry: true}
+		}
 		if err != nil {
-			o.Why = "предки процесса сменились при чтении"
-			return false
+			return &refusal{why: fmt.Sprintf("stat pid %d", parentPID), err: err, retry: true}
 		}
 		if clients[parent.Comm] {
 			o.Chain = append(o.Chain, parentPID)
 			for _, p := range seen {
-				if again, err := proc.ReadStat(f.Root, p.PID); err != nil || again.Start != p.Start {
-					o.Why = "предки процесса сменились при чтении"
-					return false
+				if _, err := f.same(p, whyChanged); err != nil {
+					return err
 				}
 			}
-			f.command(o, child, childStat, Process{PID: parentPID, Start: parent.Start}, parent)
-			return true
+			return f.command(o, child, childStat, Process{PID: parentPID, Start: parent.Start}, parent)
 		}
 		if parent.Comm == "systemd" {
-			o.Why = "процесс оторван от клиента агента: родитель завершился"
-			return true
+			return refuse(whyOrphaned)
 		}
 		if protected[parent.Comm] {
-			o.Why = "между процессом и клиентом агента работает " + parent.Comm
-			return true
+			return refuse("между процессом и клиентом агента работает %s", parent.Comm)
 		}
 		child, childStat = Process{PID: parentPID, Start: parent.Start}, parent
 		seen = append(seen, child)
 	}
-	o.Why = "слишком длинная цепочка предков"
-	return true
+	return refuse("слишком длинная цепочка предков")
 }
 
-// command проверяет, что root — команда агента, и записывает её в o.
-func (f *Finder) command(o *Origin, root Process, st proc.Stat, client Process, clientStat proc.Stat) {
+// client проверяет, что клиент агента работает в unit сессии или бойца, и записывает этот unit.
+func (f *Finder) client(o *Origin, client Process, comm string) error {
 	cg, err := f.cgroup(client.PID)
 	if err != nil {
-		o.Why = "cgroup клиента агента не прочитана: " + err.Error()
-		return
+		return &refusal{why: "cgroup клиента агента не прочитана", err: err}
 	}
 	unit, kind := agentUnit(cg)
 	if kind != unitSession && kind != unitFighter {
-		o.Why = "клиент " + clientStat.Comm + " не в cgroup агента или бойца"
-		return
+		o.Place = filepath.Base(cg)
+		return refuse("клиент %s не в cgroup агента или бойца", comm)
 	}
 	o.Unit = unit
+	return nil
+}
+
+// command проверяет, что root — команда агента, и записывает её в o.
+func (f *Finder) command(o *Origin, root Process, st proc.Stat, client Process, clientStat proc.Stat) error {
+	if err := f.client(o, client, clientStat.Comm); err != nil {
+		return err
+	}
 	if st.Sid != root.PID || clientStat.Sid == root.PID {
-		o.Why = "под " + clientStat.Comm + " это не отдельная команда, а его служебный процесс"
-		return
+		return refuse("под %s это не отдельная команда, а его служебный процесс", clientStat.Comm)
 	}
-	line, ok := f.isCommand(root.PID, clientStat.Comm)
+	line, ok, err := f.isCommand(root.PID, clientStat.Comm)
+	if err != nil {
+		return &refusal{why: "примета вызова Bash не прочитана", err: err}
+	}
 	if !ok {
-		o.Why = "под " + clientStat.Comm + " это не вызов Bash, а хук, MCP-сервер или другой служебный процесс"
-		return
+		return refuse("под %s это не вызов Bash, а хук, MCP-сервер или другой служебный процесс", clientStat.Comm)
 	}
-	o.Command, o.Line = &root, line
+	return f.found(o, root, line, false)
 }
 
 // isCommand — примета вызова Bash. У claude — командная строка: снимок оболочки подключается только в ней, у хуков,
 // statusline и MCP его нет. У codex — CODEX_TOOL_CALL_ID в окружении: оно переживает exec последней команды, а хукам
 // codex его не даёт. Проверено 22.12.2026 на живых claude 2.1.355 и codex 0.177.1.
-func (f *Finder) isCommand(pid int, client string) (string, bool) {
-	raw, err := os.ReadFile(filepath.Join(f.Root, strconv.Itoa(pid), "cmdline"))
+func (f *Finder) isCommand(pid int, client string) (line string, ok bool, err error) {
+	line, err = f.line(pid)
 	if err != nil {
-		return "", false
+		return "", false, err
 	}
-	args := strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")
 	if client == "claude" {
-		if len(args) < 3 || args[1] != "-c" {
-			return "", false
-		}
-		first, _, _ := strings.Cut(strings.TrimPrefix(args[2], "source "), " ")
-		if !strings.HasPrefix(args[2], "source ") || !strings.Contains(first, "/.claude/shell-snapshots/snapshot-") {
-			return "", false
-		}
-		if _, body, ok := strings.Cut(args[2], "&& eval "); ok {
-			if i := strings.LastIndex(body, "< /dev/null"); i >= 0 {
-				body = body[:i]
-			}
-			body = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(body), "'"), "'")
-			return strings.ReplaceAll(body, `'"'"'`, "'"), true
-		}
-		return args[2], true
+		line, ok = bashLine(line)
+		return line, ok, nil
 	}
 	env, err := os.ReadFile(filepath.Join(f.Root, strconv.Itoa(pid), "environ"))
 	if err != nil {
-		return "", false
+		return "", false, fmt.Errorf("окружение pid %d: %w", pid, err)
 	}
 	for kv := range strings.SplitSeq(string(env), "\x00") {
 		if strings.HasPrefix(kv, "CODEX_TOOL_CALL_ID=") {
-			return strings.Join(args, " "), true
+			return line, true, nil
 		}
 	}
-	return "", false
+	return "", false, nil
 }
 
-func (f *Finder) line(pid int) string {
+// bashLine — текст команды из командной строки вызова Bash у claude: bash -c "source <снимок оболочки> … eval '…'".
+// Обрезанная строка из слежения отдаётся без конца.
+func bashLine(args string) (string, bool) {
+	_, script, ok := strings.Cut(args, " -c source ")
+	if !ok || strings.Contains(args[:len(args)-len(script)-len(" -c source ")], " ") {
+		return "", false
+	}
+	snapshot, _, _ := strings.Cut(script, " ")
+	if !strings.Contains(snapshot, "/.claude/shell-snapshots/snapshot-") {
+		return "", false
+	}
+	_, body, ok := strings.Cut(script, "&& eval ")
+	if !ok {
+		return "source " + script, true
+	}
+	if i := strings.LastIndex(body, "< /dev/null"); i >= 0 {
+		body = body[:i]
+	}
+	body = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(body), "'"), "'")
+	return strings.ReplaceAll(body, `'"'"'`, "'"), true
+}
+
+// line — командная строка через пробел.
+func (f *Finder) line(pid int) (string, error) {
 	raw, err := os.ReadFile(filepath.Join(f.Root, strconv.Itoa(pid), "cmdline"))
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("командная строка pid %d: %w", pid, err)
 	}
-	return strings.Join(strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00"), " ")
+	return strings.ReplaceAll(strings.TrimRight(string(raw), "\x00"), "\x00", " "), nil
 }
 
 // own — процесс того же пользователя.

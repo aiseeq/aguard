@@ -2,6 +2,7 @@ package selinux
 
 import (
 	"encoding/hex"
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -23,18 +24,25 @@ type Denial struct {
 
 var avcDenied = regexp.MustCompile(`avc:\s+denied\s+\{ ([^}]*) \} for\s+(.*)`)
 
-// Parse разбирает текст записи журнала. Не отказ (granted, другая запись аудита) или нет pid — ok = false.
-func Parse(message string) (Denial, bool) {
+// Parse разбирает текст записи журнала. Не отказ (granted, другая запись аудита) или отказ не процессу (нет pid,
+// pid ядра 0) — ok = false.
+func Parse(message string) (d Denial, ok bool, err error) {
 	m := avcDenied.FindStringSubmatch(message)
 	if m == nil {
-		return Denial{}, false
+		return Denial{}, false, nil
 	}
 	f := avcFields(m[2])
-	pid, err := strconv.Atoi(f["pid"])
-	if err != nil || pid <= 0 {
-		return Denial{}, false
+	if f["pid"] == "" {
+		return Denial{}, false, nil
 	}
-	d := Denial{PID: pid, Comm: f["comm"], Action: strings.TrimSpace(m[1]), Dev: f["dev"], Class: f["tclass"],
+	pid, err := strconv.Atoi(f["pid"])
+	if err != nil {
+		return Denial{}, false, fmt.Errorf("pid отказа: %w", err)
+	}
+	if pid <= 0 {
+		return Denial{}, false, nil
+	}
+	d = Denial{PID: pid, Comm: f["comm"], Action: strings.TrimSpace(m[1]), Dev: f["dev"], Class: f["tclass"],
 		SContext: f["scontext"], TContext: f["tcontext"]}
 	for _, key := range []string{"path", "name", "dest", "src", "capability"} {
 		if v := f[key]; v != "" {
@@ -45,7 +53,7 @@ func Parse(message string) (Denial, bool) {
 			break
 		}
 	}
-	return d, true
+	return d, true, nil
 }
 
 // avcFields — поля вида ключ=значение. Строку с пробелом, кавычкой или не-ASCII аудит пишет без кавычек, в hex.

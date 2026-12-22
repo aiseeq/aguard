@@ -45,7 +45,7 @@ func TestStopCommandTreeOnly(t *testing.T) {
 	f := liveFinder()
 	root, tree := waitTree(t, f, agent.Commands[0], 5)
 	neighbour, others := waitTree(t, f, agent.Commands[1], 2)
-	t.Cleanup(func() { f.Stop(neighbour) })
+	t.Cleanup(func() { f.Stop("", neighbour) })
 	client, err := proc.ReadStat("/proc", agent.Client)
 	if err != nil {
 		t.Fatal(err)
@@ -66,7 +66,7 @@ func TestStopCommandTreeOnly(t *testing.T) {
 	if o.Command == nil || *o.Command != root {
 		t.Fatalf("команда не найдена: %+v", o)
 	}
-	r := f.Stop(*o.Command)
+	r := f.Stop("", *o.Command)
 	if r.Err != nil || len(r.Left) != 0 || r.Stopped != len(tree) {
 		t.Fatalf("остановка: %+v, процессов было %d", r, len(tree))
 	}
@@ -105,7 +105,7 @@ func TestStopForkingCommand(t *testing.T) {
 			t.Fatal("команда не расплодилась")
 		}
 	}
-	if r := f.Stop(root); r.Err != nil || len(r.Left) != 0 {
+	if r := f.Stop("", root); r.Err != nil || len(r.Left) != 0 {
 		t.Fatalf("остановка: %+v", r)
 	}
 	entries, err := os.ReadDir("/proc")

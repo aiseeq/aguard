@@ -28,6 +28,9 @@ type tomb struct {
 	uid        int
 	exited     time.Time
 	seen       time.Time // когда завели запись: без события выхода её снимает проверка /proc
+	// bornNS, exitNS — время событий fork и exit по CLOCK_MONOTONIC ядра; ноль — события не было
+	bornNS, exitNS uint64
+	unread         bool // exec был, но /proc прочитать не успели: comm и args — от прежней программы
 }
 
 // Tombs — таблица процессов из proc connector.
@@ -271,6 +274,7 @@ func (t *Tombs) handle(cn []byte) {
 	}
 	ev := cn[20:]
 	what := binary.LittleEndian.Uint32(ev[0:])
+	at := binary.LittleEndian.Uint64(ev[8:])
 	d := ev[16:]
 	u := func(i int) int { return int(binary.LittleEndian.Uint32(d[i*4:])) }
 	switch what {
@@ -278,10 +282,10 @@ func (t *Tombs) handle(cn []byte) {
 		if u(2) != u(3) { // поток, не процесс
 			return
 		}
-		x := &tomb{ppid: u(1), uid: -1, seen: time.Now()}
+		x := &tomb{ppid: u(1), uid: -1, seen: time.Now(), bornNS: at}
 		t.mu.Lock()
 		if p := t.m[u(1)]; p != nil { // без exec ребёнок остаётся копией родителя
-			x.comm, x.args, x.uid = p.comm, p.args, p.uid
+			x.comm, x.args, x.uid, x.unread = p.comm, p.args, p.uid, p.unread
 		}
 		t.m[u(3)] = x
 		t.mu.Unlock()
@@ -289,6 +293,11 @@ func (t *Tombs) handle(cn []byte) {
 		pid := u(1)
 		d, err := readProcForTomb(pid)
 		if err != nil { //nolint:silent-error-handling // процесс вышел раньше, чем прочитали /proc: обычно для однодневок, остаётся унаследованное при fork
+			t.mu.Lock()
+			if x := t.m[pid]; x != nil {
+				x.unread = true
+			}
+			t.mu.Unlock()
 			return
 		}
 		t.mu.Lock()
@@ -297,7 +306,7 @@ func (t *Tombs) handle(cn []byte) {
 			x = &tomb{uid: -1, seen: time.Now()}
 			t.m[pid] = x
 		}
-		x.comm, x.args, x.uid = d.comm, d.args, d.uid
+		x.comm, x.args, x.uid, x.unread = d.comm, d.args, d.uid, false
 		x.seen = time.Now() // exec — процесс жив сейчас: обход, начатый раньше, эту запись не пометит
 		t.mu.Unlock()
 	case procEvExit: // process_pid, process_tgid, exit_code, exit_signal, parent_pid, parent_tgid
@@ -310,8 +319,11 @@ func (t *Tombs) handle(cn []byte) {
 			x = &tomb{uid: -1, seen: time.Now()}
 			t.m[u(1)] = x
 		}
-		x.ppid = u(5)
+		if ppid := u(5); ppid != 0 { // ноль — родитель уже забрал процесс; тогда верен родитель из fork
+			x.ppid = ppid
+		}
 		x.exited = time.Now()
+		x.exitNS = at
 		t.mu.Unlock()
 	}
 }

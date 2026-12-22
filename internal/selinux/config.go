@@ -23,8 +23,8 @@ type Config struct {
 	Window         policy.Duration `toml:"window"`          // столько от первого отказа копится число для письма; остановка его не ждёт
 	Gap            policy.Duration `toml:"gap"`             // тишина, после которой серия закрыта, и новый отказ — новая серия
 	Stale          policy.Duration `toml:"stale"`           // отказ старше только записывается
-	FighterDenials int             `toml:"fighter_denials"` // отказов в одной серии, после которых боец снимается целиком
-	FighterRepeat  policy.Duration `toml:"fighter_repeat"`  // новая команда с отказом не позже этого после остановки прежней — повтор
+	FighterDenials int             `toml:"fighter_denials"` // отказов подряд, после которых боец снимается целиком
+	FighterRepeat  policy.Duration `toml:"fighter_repeat"`  // новая команда с отказом не позже этого после конца прежней — повтор
 	Lead           string          `toml:"-"`
 	SendAuth       bool            `toml:"-"`
 }

@@ -22,8 +22,8 @@ func TestParseRealDenials(t *testing.T) {
 		{`AVC avc:  denied  { name_connect } for  pid=8 comm="nc" dest=8443 scontext=a tcontext=b tclass=tcp_socket permissive=0`,
 			Denial{PID: 8, Comm: "nc", Action: "name_connect", Target: "dest=8443", Class: "tcp_socket", SContext: "a", TContext: "b"}},
 	} {
-		got, ok := Parse(tc.message)
-		if !ok || got != tc.want {
+		got, ok, err := Parse(tc.message)
+		if err != nil || !ok || got != tc.want {
 			t.Errorf("Parse(%s)\n got %+v %t\nwant %+v", tc.message, got, ok, tc.want)
 		}
 	}
@@ -31,8 +31,11 @@ func TestParseRealDenials(t *testing.T) {
 		"", "SYSCALL arch=c000003e syscall=257 success=no", `AVC avc:  granted  { load_policy } for  pid=1 comm="x"`,
 		`AVC avc:  denied  { read } for  comm="x" tclass=file`, `AVC avc:  denied  { read } for  pid=0 comm="x"`,
 	} {
-		if d, ok := Parse(message); ok {
-			t.Errorf("Parse(%q) принял не отказ: %+v", message, d)
+		if d, ok, err := Parse(message); ok || err != nil {
+			t.Errorf("Parse(%q) принял не отказ: %+v %v", message, d, err)
 		}
+	}
+	if _, ok, err := Parse(`AVC avc:  denied  { read } for  pid=x1 comm="x"`); ok || err == nil {
+		t.Errorf("испорченный pid: ok %t, ошибка %v", ok, err)
 	}
 }
