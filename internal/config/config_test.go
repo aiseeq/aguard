@@ -218,6 +218,9 @@ func TestBtrfsIntervalIndependentOfDisk(t *testing.T) {
 	if c.Disk.Interval.D() != 10*time.Minute || c.Btrfs.Interval.D() != time.Minute {
 		t.Fatalf("intervals not preserved: disk=%s btrfs=%s", c.Disk.Interval.D(), c.Btrfs.Interval.D())
 	}
+	if c.IO.Home != home || c.IO.Device != "" {
+		t.Fatalf("диск io: home %q, device %q", c.IO.Home, c.IO.Device)
+	}
 	if c.IO.BtrfsSysfsRoot != c.Btrfs.SysfsRoot || c.IO.BtrfsCommitReportMS != 2000 {
 		t.Fatalf("IO Btrfs config root/threshold = %q/%d", c.IO.BtrfsSysfsRoot, c.IO.BtrfsCommitReportMS)
 	}
@@ -363,6 +366,14 @@ func TestQuietAfterBootConfig(t *testing.T) {
 	}
 	if _, err := Load(write(t, "[quiet]\nafter_boot = \"-1s\"\n"), home, 1000); err == nil {
 		t.Fatal("negative quiet.after_boot accepted")
+	}
+	if c.Quiet.Overload != "02:00-09:00" {
+		t.Fatalf("overload default = %q", c.Quiet.Overload)
+	}
+	for body, ok := range map[string]bool{"\"\"": true, "\"23:00-05:30\"": true, "\"ночью\"": false, "\"25:00-09:00\"": false} {
+		if _, err := Load(write(t, "[quiet]\noverload = "+body+"\n"), home, 1000); (err == nil) != ok {
+			t.Errorf("quiet.overload = %s: err=%v", body, err)
+		}
 	}
 }
 

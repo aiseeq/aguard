@@ -34,10 +34,6 @@ func TestConnectorFilter(t *testing.T) {
 	if err := unix.SetsockoptSockFprog(pair[1], unix.SOL_SOCKET, unix.SO_ATTACH_FILTER, &prog); err != nil {
 		t.Fatalf("attach filter to socketpair: %v", err)
 	}
-	timeout := unix.Timeval{Usec: 50_000}
-	if err := unix.SetsockoptTimeval(pair[1], unix.SOL_SOCKET, unix.SO_RCVTIMEO, &timeout); err != nil {
-		t.Fatal(err)
-	}
 
 	fork := func(childPID, childTGID uint32) []byte {
 		return connectorDatagram(procEvFork, func(d []byte) {
@@ -72,7 +68,8 @@ func TestConnectorFilter(t *testing.T) {
 				t.Fatal(err)
 			}
 			buf := make([]byte, len(tt.msg)+1)
-			n, _, err := unix.Recvfrom(pair[1], buf, 0)
+			// AF_UNIX кладёт датаграмму в очередь до возврата write: ждать нечего, а ожидание прерывал бы сигнал Go (EINTR).
+			n, _, err := unix.Recvfrom(pair[1], buf, unix.MSG_DONTWAIT)
 			if tt.want {
 				if err != nil {
 					t.Fatalf("receive kept datagram: %v", err)
@@ -83,7 +80,7 @@ func TestConnectorFilter(t *testing.T) {
 				return
 			}
 			if !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EWOULDBLOCK) {
-				t.Fatalf("receive dropped datagram: got n=%d err=%v, want timeout", n, err)
+				t.Fatalf("receive dropped datagram: got n=%d err=%v, want EAGAIN", n, err)
 			}
 		})
 	}

@@ -190,14 +190,22 @@ func LoadForkguard(path string) (ForkguardConfig, error) {
 	return c, c.Validate()
 }
 
-// QuietConfig — окно тишины после загрузки машины.
+// QuietConfig — окна тишины писем: после загрузки машины и ночное для писем о перегрузке и фризах.
 type QuietConfig struct {
 	AfterBoot policy.Duration `toml:"after_boot"`
+	Overload  string          `toml:"overload"` // местное окно ЧЧ:ММ-ЧЧ:ММ каждую ночь; пусто — без окна
 }
+
+// QuietOverload — пользователь 22.12.2026 (tl 091a6f8b:1649): «дефолтное время для суровых действий с 2 до 9 ночи.
+// Давай ещё сделаем так, чтобы в это время не триггерились алерты, которые следят за перегрузкой системы, фризами».
+const QuietOverload = "02:00-09:00"
 
 func (c QuietConfig) Validate() error {
 	if c.AfterBoot.D() < 0 {
 		return fmt.Errorf("quiet.after_boot должен быть не меньше нуля")
+	}
+	if c.Overload != "" && !prune.ValidWindow(c.Overload) {
+		return fmt.Errorf("quiet.overload = %q: ожидается ЧЧ:ММ-ЧЧ:ММ", c.Overload)
 	}
 	return nil
 }
@@ -240,7 +248,7 @@ func Default(home string) Config {
 		Sigguard:         sigguard.Default(),
 		Selinux:          selinux.Default(),
 		Ceiling:          ceilingwatch.Default(),
-		Quiet:            QuietConfig{AfterBoot: policy.Duration(45 * time.Minute)},
+		Quiet:            QuietConfig{AfterBoot: policy.Duration(45 * time.Minute), Overload: QuietOverload},
 		Forkguard:        ForkguardConfig{Mode: "log", Interval: policy.Duration(time.Second), Window: policy.Duration(10 * time.Second), Hard: 3500, Floor: 1500, Rise: 1000, Slice: "agents.slice", SliceWarn: 80},
 	}
 }
@@ -302,7 +310,7 @@ func (c *Config) finish(home string, uid int) error {
 	c.Disk.Lead, c.Disk.SendAuth = c.Lead, c.SendAuth
 	c.Btrfs.Lead, c.Btrfs.SendAuth = c.Lead, c.SendAuth
 	c.IO.Lead, c.IO.SendAuth = c.Lead, c.SendAuth
-	c.IO.BtrfsSysfsRoot = c.Btrfs.SysfsRoot
+	c.IO.BtrfsSysfsRoot, c.IO.Home = c.Btrfs.SysfsRoot, home
 	c.IO.Socket = policy.ExpandHome(c.IO.Socket, home)
 	c.IO.Tk = policy.ExpandHome(c.IO.Tk, home)
 	c.Disk.Tk = c.IO.Tk // тикеты хозяевам disk — тем же tk

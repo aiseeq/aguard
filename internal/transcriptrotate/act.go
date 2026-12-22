@@ -68,7 +68,7 @@ const (
 	stayChanged   = "changed"   // the files changed during the check
 	stayBudget    = "budget"    // the pass has read enough
 	stayLimit     = "limit"     // the pass has moved enough sessions, or -n has ended it
-	stayCrossDev  = "crossdev"  // the trash is on another file system
+	stayCrossDev  = "crossdev"  // the trash is on another file system, or no one mount shows both
 	stayError     = "error"     // a failure with this session alone, see the errors
 )
 
