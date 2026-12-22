@@ -160,16 +160,17 @@ func (l *Log) refresh(path string) error {
 		l.state.rotate()
 		l.offset, l.inode, l.loaded = 0, st.Ino, true
 	}
-	skipped := l.offset == 0 && info.Size() > journalTail
-	if skipped {
-		l.offset = info.Size() - journalTail
+	from := l.offset
+	tail := from == 0 && info.Size() > journalTail
+	if tail {
+		from = info.Size() - journalTail
 	}
-	if info.Size() > l.offset {
-		chunk := make([]byte, int(info.Size()-l.offset))
-		if _, err := f.ReadAt(chunk, l.offset); err != nil {
+	if info.Size() > from {
+		chunk := make([]byte, int(info.Size()-from))
+		if _, err := f.ReadAt(chunk, from); err != nil {
 			return fmt.Errorf("дочитать журнал cl %s: %w", path, err)
 		}
-		if skipped { // хвост начался посреди строки
+		if tail { // хвост начался посреди строки
 			_, chunk, _ = bytes.Cut(chunk, []byte("\n"))
 		}
 		if err := l.state.Append(chunk); err != nil {
