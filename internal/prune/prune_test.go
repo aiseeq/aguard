@@ -735,10 +735,15 @@ func TestClaudeTmpUnreadableInFreshEntryKeepsMode(t *testing.T) {
 	}
 }
 
-// Свой chmod меняет ctime папки, но записи не молодит.
-func TestMeasureOutsideIgnoresOwnChmod(t *testing.T) {
-	dir := t.TempDir()
-	old := time.Now().Add(-10 * 24 * time.Hour).Truncate(time.Second)
+// Свой chmod записи не молодит, а правка после него и другая папка под тем же именем (у неё свой ctime) — молодят.
+func TestMeasureOutsideIgnoresOnlyOwnChmod(t *testing.T) {
+	const tick = 20 * time.Millisecond // ctime ядра идёт тиками
+	dir := filepath.Join(t.TempDir(), "closed")
+	if err := os.Mkdir(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+	old := time.Now().Add(-10 * 24 * time.Hour)
 	if err := os.Chtimes(dir, old, old); err != nil {
 		t.Fatal(err)
 	}
@@ -746,9 +751,28 @@ func TestMeasureOutsideIgnoresOwnChmod(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tree, err := measureOutside(dir, targets, map[string]time.Time{dir: old}, nil, context.Background())
-	if err != nil || !tree.Changed.Equal(old) {
-		t.Fatalf("Changed = %s %v, want %s", tree.Changed, err, old)
+	time.Sleep(tick)
+	ctimes, err := openOwnDir(dir, dir, uint32(os.Getuid()))
+	if err != nil || !ctimes.after.After(ctimes.before) {
+		t.Fatalf("openOwnDir = %+v %v", ctimes, err)
+	}
+	changed := func() time.Time {
+		t.Helper()
+		tree, err := measureOutside(dir, targets, map[string]openedDir{dir: ctimes}, nil, context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tree.Changed
+	}
+	if got := changed(); !got.Equal(ctimes.before) {
+		t.Fatalf("after own chmod Changed = %s, want %s", got, ctimes.before)
+	}
+	time.Sleep(tick)
+	if err := os.Chmod(dir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	if got := changed(); !got.After(ctimes.after) {
+		t.Fatalf("after a later chmod Changed = %s, want later than %s", got, ctimes.after)
 	}
 }
 

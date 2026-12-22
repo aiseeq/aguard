@@ -349,7 +349,7 @@ type scanPass struct {
 	owners                   map[string]map[string]bool
 	procTargets              procTargets
 	procErr                  error
-	opened                   map[string]time.Time                // own closed directories opened this pass → ctime before chmod
+	opened                   map[string]openedDir                // own closed directories opened this pass
 	readDir                  func(string) ([]fs.DirEntry, error) // os.ReadDir; tests replace it
 	indexRebuilt             bool                                // the saved transcript index was dropped this pass
 	pacer                    *pressuredelete.Pacer
@@ -671,14 +671,14 @@ func (p *scanPass) openAndMeasure(path string, closed []string) (outsideTree, er
 			if _, again := p.opened[dir]; again {
 				return outsideTree{}, fmt.Errorf("directory %s stays closed after chmod: %w", dir, fs.ErrPermission)
 			}
-			ctime, err := openOwnDir(path, dir, uint32(os.Getuid()))
+			ctimes, err := openOwnDir(path, dir, uint32(os.Getuid()))
 			if err != nil {
 				return outsideTree{}, err
 			}
 			if p.opened == nil {
-				p.opened = map[string]time.Time{}
+				p.opened = map[string]openedDir{}
 			}
-			p.opened[dir] = ctime
+			p.opened[dir] = ctimes
 		}
 		tree, err := p.measureOutside(path)
 		if len(tree.Closed) == 0 {
@@ -1738,8 +1738,8 @@ func latest(t time.Time, others ...time.Time) time.Time {
 }
 
 // measureOutside measures a tree. Directories closed to us are stepped over and listed in Closed, and the measure of the
-// rest comes with an error. opened — ctimes to use instead of those our own chmod left.
-func measureOutside(root string, targets procTargets, opened map[string]time.Time, yield func(context.Context) error, ctx context.Context) (result outsideTree, retErr error) {
+// rest comes with an error. opened — our own chmods, they do not make a directory younger.
+func measureOutside(root string, targets procTargets, opened map[string]openedDir, yield func(context.Context) error, ctx context.Context) (result outsideTree, retErr error) {
 	closed := func(dir string) error {
 		if !slices.Contains(result.Closed, dir) {
 			result.Closed = append(result.Closed, dir)
@@ -1768,9 +1768,9 @@ func measureOutside(root string, targets procTargets, opened map[string]time.Tim
 		if err != nil {
 			return fmt.Errorf("stat %s: %w", path, err)
 		}
-		ctime, ours := opened[path]
-		if !ours {
-			ctime = statChangeTime(info)
+		ctime := statChangeTime(info)
+		if o, ok := opened[path]; ok && ctime.Equal(o.after) {
+			ctime = o.before
 		}
 		result.Modified = latest(result.Modified, info.ModTime())
 		result.Changed = latest(result.Changed, info.ModTime(), ctime)
@@ -1799,40 +1799,48 @@ func measureOutside(root string, targets procTargets, opened map[string]time.Tim
 	return result, nil
 }
 
-// openOwnDir gives the owner read and search on a closed directory inside root and returns its ctime before that.
+// openedDir is the ctime of a directory before our chmod and right after it: any later change, or another directory
+// under the same name, has a ctime of its own.
+type openedDir struct{ before, after time.Time }
+
+// openOwnDir gives the owner read and search on a closed directory inside root.
 // It works on one descriptor opened without following links; a foreign owner or another mount is refused.
-func openOwnDir(root, path string, uid uint32) (time.Time, error) {
+func openOwnDir(root, path string, uid uint32) (openedDir, error) {
 	rootParent, err := openAbsoluteDirNoFollow(filepath.Dir(root))
 	if err != nil {
-		return time.Time{}, err
+		return openedDir{}, err
 	}
 	defer unix.Close(rootParent)
 	mount, err := mountIDAt(rootParent, filepath.Base(root), unix.AT_SYMLINK_NOFOLLOW)
 	if err != nil {
-		return time.Time{}, err
+		return openedDir{}, err
 	}
 	parent, err := openAbsoluteDirNoFollow(filepath.Dir(path))
 	if err != nil {
-		return time.Time{}, err
+		return openedDir{}, err
 	}
 	defer unix.Close(parent)
 	fd, err := unix.Openat(parent, filepath.Base(path), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("open directory %s: %w", path, err)
+		return openedDir{}, fmt.Errorf("open directory %s: %w", path, err)
 	}
 	defer unix.Close(fd)
 	if err := verifyMountBoundaryAt(fd, "", unix.AT_EMPTY_PATH, path, mount); err != nil {
-		return time.Time{}, err
+		return openedDir{}, err
 	}
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		return time.Time{}, fmt.Errorf("stat directory %s: %w", path, err)
+		return openedDir{}, fmt.Errorf("stat directory %s: %w", path, err)
 	}
 	if st.Uid != uid {
-		return time.Time{}, fmt.Errorf("%w: %s", ErrForeignOwner, path)
+		return openedDir{}, fmt.Errorf("%w: %s", ErrForeignOwner, path)
 	}
 	if err := unix.Fchmodat(fd, "", st.Mode&0o7777|unix.S_IRUSR|unix.S_IXUSR, unix.AT_EMPTY_PATH); err != nil {
-		return time.Time{}, fmt.Errorf("open access to own directory %s: %w", path, err)
+		return openedDir{}, fmt.Errorf("open access to own directory %s: %w", path, err)
 	}
-	return time.Unix(st.Ctim.Sec, st.Ctim.Nsec), nil
+	before := time.Unix(st.Ctim.Sec, st.Ctim.Nsec)
+	if err := unix.Fstat(fd, &st); err != nil {
+		return openedDir{}, fmt.Errorf("stat opened directory %s: %w", path, err)
+	}
+	return openedDir{before: before, after: time.Unix(st.Ctim.Sec, st.Ctim.Nsec)}, nil
 }
