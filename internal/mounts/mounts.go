@@ -83,7 +83,7 @@ func Parse(line string) (Mount, error) {
 	return m, nil
 }
 
-// unescape — так ядро пишет в mountinfo пробел, табуляцию, перевод строки и обратную косую черту.
+// escapes — так ядро пишет в mountinfo пробел, табуляцию, перевод строки и обратную косую черту.
 var escapes = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
 
 func unescape(s string) string {
