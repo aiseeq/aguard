@@ -12,12 +12,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -121,7 +119,6 @@ type Tracker struct {
 	evCh          chan []fevent
 	readErr       chan error
 	readers       sync.WaitGroup
-	overflowDev   map[uint64]bool
 	done          chan struct{}
 	res           *Resolver
 	tombs         *Tombs
@@ -154,7 +151,6 @@ type measureJob struct {
 	start time.Time
 	full  bool
 	list  bool
-	dev   uint64  // сверяется одна файловая система; 0 — все
 	items []usage // путь и inode на входе
 	dirs  []string
 }
@@ -236,7 +232,7 @@ func runWithTombs(ctx context.Context, cfg Config, fanFD int, fan *os.File, tomb
 		cfg: cfg, log: lg, entries: map[string]*record.Entry{}, watchKey: map[string]string{},
 		watched: map[string]string{}, containers: map[string]bool{}, started: time.Now(),
 		fd: fanFD, fan: fan, openFan: openFan, groups: make(map[uint64]*fanGroup),
-		overflowDev: make(map[uint64]bool), done: make(chan struct{}),
+		done: make(chan struct{}),
 	}
 	defer t.closeGroups()
 	defer close(t.done)
@@ -287,10 +283,6 @@ func (t *Tracker) loop(parent context.Context) error {
 	evCh := make(chan []fevent, 64)
 	readErr := make(chan error, 1)
 	t.evCh, t.readErr = evCh, readErr
-	if len(t.groups) == 0 && t.fan != nil {
-		// Тестовые Tracker без markRoots используют переданную группу напрямую.
-		t.startGroupReader(&fanGroup{fd: t.fd, fan: t.fan})
-	}
 	for _, g := range t.groups {
 		t.startGroupReader(g)
 	}
@@ -318,13 +310,12 @@ func (t *Tracker) loop(parent context.Context) error {
 				return err
 			}
 		case <-tick.C:
-			if dev, ok := t.nextOverflowDev(); ok {
-				t.startGroupMeasure(ctx, doneCh, dev)
-			} else {
-				t.startMeasure(ctx, doneCh, time.Since(t.lastFull) >= t.cfg.Full)
-			}
+			t.startMeasure(ctx, doneCh, time.Since(t.lastFull) >= t.cfg.Full)
 		case <-hourly.C:
 			t.logStats()
+			if err := t.retryMarks(); err != nil {
+				return err
+			}
 		case <-ctx.Done():
 			t.log.Info("aguard слежение: остановка, сохраняю снимок", "name", t.cfg.Name)
 			t.save(true)
@@ -334,15 +325,6 @@ func (t *Tracker) loop(parent context.Context) error {
 			return t.owners.err
 		}
 	}
-}
-
-func (t *Tracker) nextOverflowDev() (uint64, bool) {
-	if len(t.overflowDev) == 0 {
-		return 0, false
-	}
-	dev := slices.Min(slices.Collect(maps.Keys(t.overflowDev)))
-	delete(t.overflowDev, dev)
-	return dev, true
 }
 
 // stopMeasure — выход цикла: идущий замер отменяется, и цикл ждёт его горутину. Без этого перезапуск цикла через 30 с
@@ -414,14 +396,7 @@ func (t *Tracker) markRoots() error {
 	for _, root := range t.cfg.Roots {
 		if err := t.mark(root); err != nil {
 			t.unmarkedRoots = append(t.unmarkedRoots, root)
-			key := rootMarkWarning{root: root, err: err.Error()}
-			warnedRootMarks.Lock()
-			_, warned := warnedRootMarks.keys[key]
-			warnedRootMarks.keys[key] = struct{}{}
-			warnedRootMarks.Unlock()
-			if !warned {
-				t.log.Warn("aguard слежение: корень пропущен", "root", root, "err", err)
-			}
+			t.warnMarkOnce(root, err)
 			if errors.Is(err, errFanMarkCleanup) {
 				return err // RunShared/Run closes this fanotify group; the retry creates a clean group.
 			}
@@ -438,6 +413,38 @@ func (t *Tracker) markRoots() error {
 	return nil
 }
 
+// warnMarkOnce — папка осталась без метки: одно предупреждение о причине за жизнь процесса.
+func (t *Tracker) warnMarkOnce(dir string, err error) {
+	key := rootMarkWarning{root: dir, err: err.Error()}
+	warnedRootMarks.Lock()
+	_, warned := warnedRootMarks.keys[key]
+	warnedRootMarks.keys[key] = struct{}{}
+	warnedRootMarks.Unlock()
+	if !warned {
+		t.log.Warn("aguard слежение: корень пропущен", "root", dir, "err", err)
+	}
+}
+
+// retryMarks — папки, оставшиеся без метки: helper мог отказать в группе для второй файловой системы, а папка —
+// появиться там, где родитель не помечен. Содержимое помеченной теперь папки найдёт полная сверка.
+func (t *Tracker) retryMarks() error {
+	for _, dir := range slices.Concat(t.unmarkedRoots, t.cfg.Containers) {
+		if _, ok := t.watched[dir]; ok || !exists(dir) {
+			continue
+		}
+		if err := t.mark(dir); err != nil {
+			t.warnMarkOnce(dir, err)
+			if errors.Is(err, errFanMarkCleanup) {
+				return err
+			}
+			continue
+		}
+		t.unmarkedRoots = slices.DeleteFunc(slices.Clone(t.unmarkedRoots), func(r string) bool { return r == dir })
+		t.lastFull = time.Time{}
+	}
+	return nil
+}
+
 func (t *Tracker) unmarkGone(dir string) {
 	if key, ok := t.watched[dir]; ok {
 		delete(t.watchKey, key)
@@ -445,6 +452,7 @@ func (t *Tracker) unmarkGone(dir string) {
 	}
 }
 
+// closeGroups закрывает группы с метками; первая группа без меток не читается, её закрывает вызывающий.
 func (t *Tracker) closeGroups() {
 	// Срок чтения в прошлом будит читателей; закрывать дескриптор можно, только когда они вышли.
 	for _, g := range t.groups {
@@ -529,11 +537,8 @@ func (t *Tracker) handle(fe *fevent) error {
 	t.st.events++
 	if fe.ovf {
 		t.st.overflow++
-		t.log.Warn("aguard слежение: переполнение очереди fanotify, сверка файловой системы на следующем тике", "st_dev", fe.group)
-		if t.overflowDev == nil {
-			t.overflowDev = make(map[uint64]bool)
-		}
-		t.overflowDev[fe.group] = true
+		t.log.Warn("aguard слежение: переполнение очереди fanotify, полная сверка на следующем тике", "st_dev", fe.group)
+		t.lastFull = time.Time{}
 		return nil
 	}
 	now := time.Now()
@@ -722,48 +727,6 @@ func (t *Tracker) startInitialMeasure(ctx context.Context, done chan<- measureDo
 	t.startMeasureMode(ctx, done, !fresh, true)
 }
 
-func (t *Tracker) startGroupMeasure(ctx context.Context, done chan<- measureDone, dev uint64) {
-	if t.measuring {
-		t.overflowDev[dev] = true
-		return
-	}
-	job := measureJob{start: time.Now(), list: true, dev: dev}
-	for path, key := range t.watched {
-		if onDev(key, dev) {
-			job.dirs = append(job.dirs, path)
-		}
-	}
-	for _, e := range t.entries {
-		if entryDev(e.Path) == dev {
-			job.items = append(job.items, usage{path: e.Path, ino: e.Ino})
-		}
-	}
-	if len(job.items) == 0 && len(job.dirs) == 0 {
-		return
-	}
-	t.measuring = true
-	go func() { done <- runMeasure(ctx, job, t.cfg.Yield) }()
-}
-
-// onDev — ключ папки (dev:handle) с файловой системы dev.
-func onDev(key string, dev uint64) bool {
-	return strings.HasPrefix(key, strconv.FormatUint(dev, 10)+":")
-}
-
-// entryDev — файловая система ближайшей живой папки над path; 0 — ни одна не читается.
-func entryDev(path string) uint64 {
-	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
-		var st unix.Stat_t
-		if unix.Stat(dir, &st) == nil {
-			return uint64(st.Dev)
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return 0
-		}
-	}
-}
-
 func (t *Tracker) startMeasureMode(ctx context.Context, done chan<- measureDone, full, list bool) {
 	if t.measuring {
 		return
@@ -888,7 +851,7 @@ func (t *Tracker) finishMeasure(d measureDone) error {
 		applyUsage(e, u.bytes, u.files, now)
 	}
 	if d.job.list || d.job.full {
-		if err := t.reconcile(d.listing, d.job.start, now, d.job.dev); err != nil {
+		if err := t.reconcile(d.listing, d.job.start, now); err != nil {
 			return err
 		}
 	}
@@ -918,8 +881,7 @@ func applyUsage(e *record.Entry, bytes, files int64, now time.Time) {
 
 // reconcile сверяет таблицу с содержимым папок: незнакомое — запись без
 // создателя, пропавшее без события — закрыть, в том числе вместе со своей папкой.
-// dev — сверка одной файловой системы: записи остальных не трогает; 0 — вся таблица.
-func (t *Tracker) reconcile(listing map[string][]string, scanStart, now time.Time, dev uint64) error {
+func (t *Tracker) reconcile(listing map[string][]string, scanStart, now time.Time) error {
 	present := map[string]bool{}
 	for dir, names := range listing {
 		for _, n := range names {
@@ -931,9 +893,6 @@ func (t *Tracker) reconcile(listing map[string][]string, scanStart, now time.Tim
 		}
 	}
 	for p, e := range t.entries {
-		if dev != 0 && entryDev(p) != dev {
-			continue
-		}
 		if present[p] || !e.Born.Before(scanStart) {
 			continue
 		}

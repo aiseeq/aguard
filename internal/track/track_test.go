@@ -192,7 +192,7 @@ func TestFanotifyMarksRootsOnTwoFilesystems(t *testing.T) {
 	for i, root := range roots {
 		var st unix.Stat_t
 		_ = unix.Stat(root, &st)
-		if !onDev(tr.watched[root], uint64(st.Dev)) {
+		if !strings.HasPrefix(tr.watched[root], fmt.Sprintf("%d:", st.Dev)) {
 			t.Fatalf("корень %d не привязан к группе своей ФС: %s -> %s", i+1, root, tr.watched[root])
 		}
 	}
@@ -491,60 +491,125 @@ func TestWatchKeyIncludesFilesystem(t *testing.T) {
 	}
 }
 
-func TestOverflowReconcilesOnlyItsFilesystem(t *testing.T) {
-	baseA := os.Getenv("HOME")
-	baseB := filepath.Join(baseA, "agent-data")
-	var a, b unix.Stat_t
-	if err := unix.Stat(baseA, &a); err != nil {
+// Переполнение любой группы ведёт к полной сверке, и сорванный замер её не отменяет.
+func TestOverflowRequestsFullReconcile(t *testing.T) {
+	tr := &Tracker{log: slog.New(slog.DiscardHandler), lastFull: time.Now()}
+	if err := tr.handle(&fevent{ovf: true, group: 64513}); err != nil {
 		t.Fatal(err)
 	}
-	if err := unix.Stat(baseB, &b); errors.Is(err, unix.ENOENT) {
-		t.Skip("~/agent-data отсутствует: второй ФС нет")
-	} else if err != nil {
+	if !tr.lastFull.IsZero() {
+		t.Fatal("после переполнения полная сверка не назначена")
+	}
+	if err := tr.finishMeasure(measureDone{job: measureJob{full: true}, err: context.Canceled}); err != nil {
+		t.Fatal(err)
+	}
+	if !tr.lastFull.IsZero() {
+		t.Fatal("сорванный замер снял назначенную сверку")
+	}
+}
+
+// Контейнер появился на ходу и лежит на новой файловой системе: её группа открывается и читается без перезапуска.
+func TestRunSharedReadsGroupOpenedLater(t *testing.T) {
+	root := t.TempDir()
+	other, err := os.MkdirTemp("/dev/shm", "aguard-late-fs-")
+	if err != nil {
+		t.Skipf("/dev/shm недоступен: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(other) })
+	var a, b unix.Stat_t
+	if err := errors.Join(unix.Stat(root, &a), unix.Stat(other, &b)); err != nil {
 		t.Fatal(err)
 	}
 	if a.Dev == b.Dev {
-		t.Skip("~/agent-data не на второй ФС")
+		t.Skip("/dev/shm на той же файловой системе, что временная папка")
 	}
-	rootA, err := os.MkdirTemp(baseA, "aguard-ovf-")
+	cfg := runConfig(t, root)
+	late := filepath.Join(root, "late")
+	cfg.Containers = []string{late}
+	fd, err := unprivFan()
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(rootA) })
-	rootB, err := os.MkdirTemp(baseB, "aguard-ovf-")
-	if err != nil {
+	var logs lockedBuffer
+	lg := slog.New(slog.NewTextHandler(&logs, nil))
+	ctx, cancel := context.WithCancel(t.Context())
+	res := make(chan error, 1)
+	go func() { res <- RunShared(ctx, cfg, fd, newTombs(time.Minute, lg), unprivFan, lg) }()
+	defer func() {
+		cancel()
+		if err := <-res; err != nil {
+			t.Error(err)
+		}
+	}()
+	if !waitForTrackerStart(&logs, time.Now().Add(10*time.Second)) {
+		t.Fatalf("сторож не поднялся: %s", logs.String())
+	}
+	if err := os.Symlink(other, late); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(rootB) })
-	pa, pb := filepath.Join(rootA, "entry"), filepath.Join(rootB, "entry")
-	for _, p := range []string{pa, pb} {
-		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+	journal := filepath.Join(cfg.StateDir, record.OwnersFile)
+	for attempt := range 100 { // метка ставится по событию: файл, созданный раньше неё, событием не придёт
+		name := fmt.Sprintf("inner-%d", attempt)
+		if err := os.WriteFile(filepath.Join(other, name), nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
+		if waitForJournalEvent(journal, filepath.Join(late, name), record.EvCreate, time.Now().Add(100*time.Millisecond)) {
+			return
+		}
 	}
-	ownerLog, err := openEventLog(filepath.Join(t.TempDir(), record.OwnersFile), 0, slog.New(slog.DiscardHandler))
+	t.Fatalf("события новой файловой системы не читаются: %s", logs.String())
+}
+
+// Ни одной папки ещё нет: слежение ждёт их и по отмене выходит сразу.
+func TestRunSharedStopsWithoutMarks(t *testing.T) {
+	cfg := runConfig(t, "")
+	cfg.Roots, cfg.Containers = nil, []string{filepath.Join(t.TempDir(), "absent")}
+	fd, err := unprivFan()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ownerLog.close()
-	tr := &Tracker{log: slog.New(slog.DiscardHandler), owners: ownerLog, entries: map[string]*record.Entry{
-		pa: {Path: pa, Born: time.Now().Add(-time.Hour)}, pb: {Path: pb, Born: time.Now().Add(-time.Hour)},
-	}, overflowDev: map[uint64]bool{}}
-	if err := tr.handle(&fevent{ovf: true, group: uint64(a.Dev)}); err != nil {
+	var logs lockedBuffer
+	lg := slog.New(slog.NewTextHandler(&logs, nil))
+	ctx, cancel := context.WithCancel(t.Context())
+	res := make(chan error, 1)
+	go func() { res <- RunShared(ctx, cfg, fd, newTombs(time.Minute, lg), unprivFan, lg) }()
+	if !waitForTrackerStart(&logs, time.Now().Add(10*time.Second)) {
+		t.Fatalf("сторож не поднялся: %s", logs.String())
+	}
+	cancel()
+	select {
+	case err := <-res:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("сторож без меток не остановился")
+	}
+}
+
+// Разовый отказ helper в группе для второй файловой системы не лишает корень слежения до перезапуска; то же с
+// контейнером, появившимся под непомеченным родителем.
+func TestRetryMarksAfterTransientFailure(t *testing.T) {
+	root, late, fail := t.TempDir(), filepath.Join(t.TempDir(), "late"), true
+	tr := &Tracker{cfg: Config{Roots: []string{root}, Containers: []string{late}}, log: slog.New(slog.DiscardHandler), lastFull: time.Now(),
+		watched: map[string]string{}, watchKey: map[string]string{}, markFn: func(_ int, dir string) (string, error) {
+			if fail {
+				return "", errors.New("helper занят")
+			}
+			return dir, nil
+		}}
+	if err := tr.markRoots(); err == nil || len(tr.unmarkedRoots) != 1 {
+		t.Fatalf("корень помечен при отказе: err=%v unmarked=%v", err, tr.unmarkedRoots)
+	}
+	fail = false
+	if err := os.Mkdir(late, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	dev, ok := tr.nextOverflowDev()
-	if !ok || dev != uint64(a.Dev) {
-		t.Fatalf("переполнение назначено ФС %d, ожидали %d", dev, a.Dev)
-	}
-	if err := os.Remove(pa); err != nil {
+	if err := tr.retryMarks(); err != nil {
 		t.Fatal(err)
 	}
-	if err := tr.reconcile(map[string][]string{}, time.Now(), time.Now(), dev); err != nil {
-		t.Fatal(err)
-	}
-	if tr.entries[pa] != nil || tr.entries[pb] == nil {
-		t.Fatalf("после сверки одной ФС остались записи %v", tr.entries)
+	if tr.watched[root] == "" || tr.watched[late] == "" || len(tr.unmarkedRoots) != 0 || !tr.lastFull.IsZero() {
+		t.Fatalf("после повтора watched=%v unmarked=%v lastFull=%v", tr.watched, tr.unmarkedRoots, tr.lastFull)
 	}
 }
 
@@ -825,7 +890,7 @@ func TestReconcileClosesEntriesOfGoneDirs(t *testing.T) {
 	for _, p := range append([]string{kept}, gone...) {
 		tr.entries[p] = &record.Entry{Path: p, Born: time.Now().Add(-time.Hour)}
 	}
-	if err := tr.reconcile(map[string][]string{dir: {}}, time.Now(), time.Now(), 0); err != nil {
+	if err := tr.reconcile(map[string][]string{dir: {}}, time.Now(), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if tr.entries[gone[0]] != nil || tr.entries[gone[1]] != nil || tr.entries[kept] == nil {
@@ -1488,7 +1553,7 @@ func TestTrackerNeverMutatesOwner(t *testing.T) {
 	checkOwner("rename", tr.entries[path].Owner, want)
 	tr.finishMeasure(measureDone{usages: []usage{{path: path, ok: true, bytes: 42, files: 3}}})
 	checkOwner("finishMeasure", tr.entries[path].Owner, want)
-	tr.reconcile(map[string][]string{dir: {filepath.Base(path)}}, now.Add(-time.Minute), now.Add(2*time.Second), 0)
+	tr.reconcile(map[string][]string{dir: {filepath.Base(path)}}, now.Add(-time.Minute), now.Add(2*time.Second))
 	checkOwner("reconcile", tr.entries[path].Owner, want)
 	tr.save(false)
 	snapshot := Snapshot(dir)
@@ -1522,7 +1587,7 @@ func TestTrackerNeverMutatesOwner(t *testing.T) {
 	if adoptedSnapshot == nil || adoptedSnapshot.Owner != adopted.Owner {
 		t.Fatalf("adopt: снимок не разделяет Owner таблицы: table=%p snapshot=%p", adopted.Owner, adoptedSnapshot)
 	}
-	tr.reconcile(map[string][]string{dir: {filepath.Base(adoptPath)}}, now.Add(-time.Minute), now.Add(time.Second), 0)
+	tr.reconcile(map[string][]string{dir: {filepath.Base(adoptPath)}}, now.Add(-time.Minute), now.Add(time.Second))
 	tr.save(false)
 	if adopted.Owner != nil || adoptedSnapshot.Owner != adopted.Owner {
 		t.Fatal("последующие шаги изменили Owner принятой записи")

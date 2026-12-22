@@ -48,7 +48,7 @@ func fanMarkWith(fd int, dir string, mark func(int, uint, uint64, int, string) e
 	if err := mark(fd, unix.FAN_MARK_ADD, fanMask, unix.AT_FDCWD, dir); err != nil {
 		return "", fmt.Errorf("fanotify_mark %s: %w", dir, err)
 	}
-	h, _, err := nameToHandle(unix.AT_FDCWD, dir, 0)
+	h, _, err := nameToHandle(unix.AT_FDCWD, dir, unix.AT_SYMLINK_FOLLOW) // метка стоит на цели ссылки, и handle нужен её
 	if err != nil {
 		handleErr := fmt.Errorf("name_to_handle_at %s: %w", dir, err)
 		if removeErr := mark(fd, unix.FAN_MARK_REMOVE, fanMask, unix.AT_FDCWD, dir); removeErr != nil {
