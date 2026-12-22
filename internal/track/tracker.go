@@ -12,10 +12,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -114,6 +116,12 @@ type Tracker struct {
 	cfg           Config
 	fd            int      // группа fanotify: fanotify_mark
 	fan           *os.File // она же: чтение через опрос среды, Close будит читателя
+	groups        map[uint64]*fanGroup
+	openFan       func() (int, error)
+	evCh          chan []fevent
+	readErr       chan error
+	readers       sync.WaitGroup
+	overflowDev   map[uint64]bool
 	done          chan struct{}
 	res           *Resolver
 	tombs         *Tombs
@@ -136,10 +144,17 @@ type Tracker struct {
 	st            counters
 }
 
+type fanGroup struct {
+	dev uint64
+	fd  int
+	fan *os.File
+}
+
 type measureJob struct {
 	start time.Time
 	full  bool
 	list  bool
+	dev   uint64  // сверяется одна файловая система; 0 — все
 	items []usage // путь и inode на входе
 	dirs  []string
 }
@@ -178,6 +193,13 @@ func lockWriter(dir string) (*os.File, error) {
 // Run работает на паре дескрипторов до отмены ctx и закрывает её. Ошибка — сторож не поднялся или дальше работать не
 // может (чтение fanotify, журнал после ротации); вызывающий берёт новую пару.
 func Run(ctx context.Context, cfg Config, pair trackfd.Pair, lg *slog.Logger) error {
+	return RunWithFanOpener(ctx, cfg, pair, func() (int, error) {
+		return trackfd.FetchFan(trackfd.Socket, 0)
+	}, lg)
+}
+
+// RunWithFanOpener открывает дополнительные группы тем же способом, что и первая пара.
+func RunWithFanOpener(ctx context.Context, cfg Config, pair trackfd.Pair, openFan func() (int, error), lg *slog.Logger) error {
 	FilterConnector(pair.Conn, lg)
 	fan, err := pollable(pair.Fan, "fanotify")
 	if err != nil {
@@ -195,26 +217,28 @@ func Run(ctx context.Context, cfg Config, pair trackfd.Pair, lg *slog.Logger) er
 	done := make(chan struct{})
 	defer close(done)
 	tombs.listen(conn, done)
-	return runWithTombs(ctx, cfg, pair.Fan, fan, tombs, lg)
+	return runWithTombs(ctx, cfg, pair.Fan, fan, tombs, openFan, lg)
 }
 
-// RunShared uses the common connector table while retaining a separate fanotify group.
-func RunShared(ctx context.Context, cfg Config, fanFD int, tombs *Tombs, lg *slog.Logger) error {
+// RunShared — Run на общей таблице процессов tombs; openFan открывает группу fanotify для каждой следующей файловой системы.
+func RunShared(ctx context.Context, cfg Config, fanFD int, tombs *Tombs, openFan func() (int, error), lg *slog.Logger) error {
 	fan, err := pollable(fanFD, "fanotify")
 	if err != nil {
 		_ = unix.Close(fanFD)
 		return err
 	}
 	defer fan.Close()
-	return runWithTombs(ctx, cfg, fanFD, fan, tombs, lg)
+	return runWithTombs(ctx, cfg, fanFD, fan, tombs, openFan, lg)
 }
 
-func runWithTombs(ctx context.Context, cfg Config, fanFD int, fan *os.File, tombs *Tombs, lg *slog.Logger) error {
+func runWithTombs(ctx context.Context, cfg Config, fanFD int, fan *os.File, tombs *Tombs, openFan func() (int, error), lg *slog.Logger) error {
 	t := &Tracker{
 		cfg: cfg, log: lg, entries: map[string]*record.Entry{}, watchKey: map[string]string{},
 		watched: map[string]string{}, containers: map[string]bool{}, started: time.Now(),
-		fd: fanFD, fan: fan, done: make(chan struct{}),
+		fd: fanFD, fan: fan, openFan: openFan, groups: make(map[uint64]*fanGroup),
+		overflowDev: make(map[uint64]bool), done: make(chan struct{}),
 	}
+	defer t.closeGroups()
 	defer close(t.done)
 	for _, c := range cfg.Containers {
 		t.containers[c] = true
@@ -262,7 +286,14 @@ func (t *Tracker) withFinalSnapshot(run func() error) error {
 func (t *Tracker) loop(parent context.Context) error {
 	evCh := make(chan []fevent, 64)
 	readErr := make(chan error, 1)
-	go t.readLoop(evCh, readErr)
+	t.evCh, t.readErr = evCh, readErr
+	if len(t.groups) == 0 && t.fan != nil {
+		// Тестовые Tracker без markRoots используют переданную группу напрямую.
+		t.startGroupReader(&fanGroup{fd: t.fd, fan: t.fan})
+	}
+	for _, g := range t.groups {
+		t.startGroupReader(g)
+	}
 	doneCh := make(chan measureDone, 1)
 	ctx, cancel := context.WithCancel(parent)
 	defer t.stopMeasure(cancel, doneCh)
@@ -287,7 +318,11 @@ func (t *Tracker) loop(parent context.Context) error {
 				return err
 			}
 		case <-tick.C:
-			t.startMeasure(ctx, doneCh, time.Since(t.lastFull) >= t.cfg.Full)
+			if dev, ok := t.nextOverflowDev(); ok {
+				t.startGroupMeasure(ctx, doneCh, dev)
+			} else {
+				t.startMeasure(ctx, doneCh, time.Since(t.lastFull) >= t.cfg.Full)
+			}
 		case <-hourly.C:
 			t.logStats()
 		case <-ctx.Done():
@@ -301,6 +336,15 @@ func (t *Tracker) loop(parent context.Context) error {
 	}
 }
 
+func (t *Tracker) nextOverflowDev() (uint64, bool) {
+	if len(t.overflowDev) == 0 {
+		return 0, false
+	}
+	dev := slices.Min(slices.Collect(maps.Keys(t.overflowDev)))
+	delete(t.overflowDev, dev)
+	return dev, true
+}
+
 // stopMeasure — выход цикла: идущий замер отменяется, и цикл ждёт его горутину. Без этого перезапуск цикла через 30 с
 // (trackLoop) шёл бы рядом со старым замером на занятой машине и делил с ним Yield — проверка 10.11: гонка под -race.
 func (t *Tracker) stopMeasure(cancel context.CancelFunc, done <-chan measureDone) {
@@ -312,14 +356,47 @@ func (t *Tracker) stopMeasure(cancel context.CancelFunc, done <-chan measureDone
 }
 
 func (t *Tracker) mark(dir string) error {
+	var st unix.Stat_t
+	if err := unix.Stat(dir, &st); err != nil {
+		return fmt.Errorf("stat %s: %w", dir, err)
+	}
+	dev := uint64(st.Dev)
+	g, ok := t.groups[dev]
+	if !ok {
+		if len(t.groups) == 0 {
+			g = &fanGroup{dev: dev, fd: t.fd, fan: t.fan}
+		} else {
+			if t.openFan == nil {
+				return fmt.Errorf("fanotify для файловой системы %d не доступен", dev)
+			}
+			fd, err := t.openFan()
+			if err != nil {
+				return fmt.Errorf("fanotify для файловой системы %d: %w", dev, err)
+			}
+			fan, err := pollable(fd, "fanotify")
+			if err != nil {
+				_ = unix.Close(fd)
+				return err
+			}
+			g = &fanGroup{dev: dev, fd: fd, fan: fan}
+		}
+		if t.groups == nil {
+			t.groups = make(map[uint64]*fanGroup)
+		}
+		t.groups[dev] = g
+		if t.evCh != nil {
+			t.startGroupReader(g)
+		}
+	}
 	mark := t.markFn
 	if mark == nil {
 		mark = fanMark
 	}
-	key, err := mark(t.fd, dir)
+	key, err := mark(g.fd, dir)
 	if err != nil {
 		return err
 	}
+	key = fmt.Sprintf("%d:%s", dev, key)
 	if old, ok := t.watched[dir]; ok {
 		delete(t.watchKey, old)
 	}
@@ -368,18 +445,51 @@ func (t *Tracker) unmarkGone(dir string) {
 	}
 }
 
+func (t *Tracker) closeGroups() {
+	// Срок чтения в прошлом будит читателей; закрывать дескриптор можно, только когда они вышли.
+	for _, g := range t.groups {
+		if g.fan == nil {
+			continue
+		}
+		if err := g.fan.SetReadDeadline(time.Unix(1, 0)); err != nil {
+			t.log.Warn("aguard слежение: остановка чтения группы fanotify", "st_dev", g.dev, "err", err)
+			_ = g.fan.Close() // будит читателя и без срока
+		}
+	}
+	t.readers.Wait()
+	for _, g := range t.groups {
+		if g.fan != nil {
+			_ = g.fan.Close()
+		}
+	}
+}
+
 // fanReadBuf — буфер одного read(2) группы fanotify.
 const fanReadBuf = 256 << 10
 
+func (t *Tracker) startGroupReader(g *fanGroup) {
+	t.readers.Add(1)
+	go func() {
+		defer t.readers.Done()
+		t.readLoop(g, t.evCh, t.readErr)
+	}()
+}
+
 // readLoop читает события fanotify до неустранимой ошибки чтения; её
 // отдаёт в errCh, и главный цикл завершает сторож.
-func (t *Tracker) readLoop(ch chan<- []fevent, errCh chan<- error) {
+func (t *Tracker) readLoop(g *fanGroup, ch chan<- []fevent, errCh chan<- error) {
 	buf := make([]byte, fanReadBuf)
 	for {
-		evs, err := t.readOnce(buf)
+		evs, err := readOnce(g.fan, t.log, buf)
 		if err != nil {
-			errCh <- err // в канале место на одну ошибку, а отправитель один: запись не ждёт
+			select {
+			case errCh <- fmt.Errorf("fanotify fs %d fd %d: %w", g.dev, g.fd, err):
+			case <-t.done:
+			}
 			return
+		}
+		for i := range evs {
+			evs[i].group = g.dev
 		}
 		select {
 		case ch <- evs:
@@ -391,9 +501,9 @@ func (t *Tracker) readLoop(ch chan<- []fevent, errCh chan<- error) {
 
 // readOnce — один read(2) и разбор буфера; паника в разборе пишется в лог,
 // а чтение продолжается.
-func (t *Tracker) readOnce(buf []byte) ([]fevent, error) {
-	defer recovered(t.log, "разбор событий fanotify")
-	n, err := t.fan.Read(buf)
+func readOnce(fan *os.File, lg *slog.Logger, buf []byte) ([]fevent, error) {
+	defer recovered(lg, "разбор событий fanotify")
+	n, err := fan.Read(buf)
 	if err != nil {
 		return nil, fmt.Errorf("read fanotify: %w", err)
 	}
@@ -401,11 +511,15 @@ func (t *Tracker) readOnce(buf []byte) ([]fevent, error) {
 }
 
 // dirOf — путь помеченной папки события; непомеченная — ошибка: по handle её путь без root не узнать (open_by_handle_at).
-func (t *Tracker) dirOf(dn *dirName) (path string, watched bool, err error) {
+func (t *Tracker) dirOf(fe *fevent, dn *dirName) (path string, watched bool, err error) {
 	if dn == nil {
 		return "", false, errors.New("в событии нет папки")
 	}
-	if p, ok := t.watchKey[dn.key]; ok {
+	key := dn.key
+	if fe.group != 0 {
+		key = fmt.Sprintf("%d:%s", fe.group, key)
+	}
+	if p, ok := t.watchKey[key]; ok {
 		return p, true, nil
 	}
 	return "", false, errors.New("папка не помечена")
@@ -415,8 +529,11 @@ func (t *Tracker) handle(fe *fevent) error {
 	t.st.events++
 	if fe.ovf {
 		t.st.overflow++
-		t.log.Warn("aguard слежение: переполнение очереди fanotify, полная сверка на следующем тике")
-		t.lastFull = time.Time{}
+		t.log.Warn("aguard слежение: переполнение очереди fanotify, сверка файловой системы на следующем тике", "st_dev", fe.group)
+		if t.overflowDev == nil {
+			t.overflowDev = make(map[uint64]bool)
+		}
+		t.overflowDev[fe.group] = true
 		return nil
 	}
 	now := time.Now()
@@ -445,8 +562,8 @@ func (t *Tracker) handle(fe *fevent) error {
 // или запись стала контейнером.
 func (t *Tracker) handleRename(fe *fevent, owner func() *record.Owner, now time.Time) error {
 	t.st.renames++
-	od, ow, oerr := t.dirOf(fe.old)
-	nd, nw, nerr := t.dirOf(fe.new)
+	od, ow, oerr := t.dirOf(fe, fe.old)
+	nd, nw, nerr := t.dirOf(fe, fe.new)
 	if oerr != nil && nerr != nil {
 		t.log.Warn("aguard слежение: переименование без папок", "old", oerr, "new", nerr)
 		return nil
@@ -480,7 +597,7 @@ func (t *Tracker) handleRename(fe *fevent, owner func() *record.Owner, now time.
 
 // handleCreateDelete — создание и удаление в помеченной папке.
 func (t *Tracker) handleCreateDelete(fe *fevent, owner func() *record.Owner, now time.Time) error {
-	d, w, err := t.dirOf(fe.dn)
+	d, w, err := t.dirOf(fe, fe.dn)
 	if err != nil {
 		t.log.Warn("aguard слежение: событие без папки", "err", err)
 		return nil
@@ -603,6 +720,48 @@ func (t *Tracker) startInitialMeasure(ctx context.Context, done chan<- measureDo
 	now := time.Now()
 	fresh := !t.lastFull.IsZero() && !t.lastFull.After(now) && now.Sub(t.lastFull) < t.cfg.Full
 	t.startMeasureMode(ctx, done, !fresh, true)
+}
+
+func (t *Tracker) startGroupMeasure(ctx context.Context, done chan<- measureDone, dev uint64) {
+	if t.measuring {
+		t.overflowDev[dev] = true
+		return
+	}
+	job := measureJob{start: time.Now(), list: true, dev: dev}
+	for path, key := range t.watched {
+		if onDev(key, dev) {
+			job.dirs = append(job.dirs, path)
+		}
+	}
+	for _, e := range t.entries {
+		if entryDev(e.Path) == dev {
+			job.items = append(job.items, usage{path: e.Path, ino: e.Ino})
+		}
+	}
+	if len(job.items) == 0 && len(job.dirs) == 0 {
+		return
+	}
+	t.measuring = true
+	go func() { done <- runMeasure(ctx, job, t.cfg.Yield) }()
+}
+
+// onDev — ключ папки (dev:handle) с файловой системы dev.
+func onDev(key string, dev uint64) bool {
+	return strings.HasPrefix(key, strconv.FormatUint(dev, 10)+":")
+}
+
+// entryDev — файловая система ближайшей живой папки над path; 0 — ни одна не читается.
+func entryDev(path string) uint64 {
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		var st unix.Stat_t
+		if unix.Stat(dir, &st) == nil {
+			return uint64(st.Dev)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return 0
+		}
+	}
 }
 
 func (t *Tracker) startMeasureMode(ctx context.Context, done chan<- measureDone, full, list bool) {
@@ -729,7 +888,7 @@ func (t *Tracker) finishMeasure(d measureDone) error {
 		applyUsage(e, u.bytes, u.files, now)
 	}
 	if d.job.list || d.job.full {
-		if err := t.reconcile(d.listing, d.job.start, now); err != nil {
+		if err := t.reconcile(d.listing, d.job.start, now, d.job.dev); err != nil {
 			return err
 		}
 	}
@@ -759,7 +918,8 @@ func applyUsage(e *record.Entry, bytes, files int64, now time.Time) {
 
 // reconcile сверяет таблицу с содержимым папок: незнакомое — запись без
 // создателя, пропавшее без события — закрыть, в том числе вместе со своей папкой.
-func (t *Tracker) reconcile(listing map[string][]string, scanStart, now time.Time) error {
+// dev — сверка одной файловой системы: записи остальных не трогает; 0 — вся таблица.
+func (t *Tracker) reconcile(listing map[string][]string, scanStart, now time.Time, dev uint64) error {
 	present := map[string]bool{}
 	for dir, names := range listing {
 		for _, n := range names {
@@ -771,6 +931,9 @@ func (t *Tracker) reconcile(listing map[string][]string, scanStart, now time.Tim
 		}
 	}
 	for p, e := range t.entries {
+		if dev != 0 && entryDev(p) != dev {
+			continue
+		}
 		if present[p] || !e.Born.Before(scanStart) {
 			continue
 		}

@@ -25,6 +25,7 @@ type dirName struct {
 // fevent — разобранное событие fanotify.
 type fevent struct {
 	mask  uint64
+	group uint64 // st_dev группы, из которой прочитано событие
 	pid   int
 	pidfd int // >=0 — открытый pidfd; FAN_NOPIDFD (-1) — процесс уже ушёл; FAN_EPIDFD (-2) — ошибка
 	dn    *dirName

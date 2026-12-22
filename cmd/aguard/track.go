@@ -162,7 +162,7 @@ func (a *app) trackOnceShared(ctx context.Context, cfg *track.Config) (bool, err
 	run := a.trackRunShared
 	if run == nil {
 		run = func(ctx context.Context, cfg *track.Config, fd int, tombs *track.Tombs) error {
-			return track.RunShared(ctx, *cfg, fd, tombs, a.log)
+			return track.RunShared(ctx, *cfg, fd, tombs, a.fetchTrackFan, a.log)
 		}
 	}
 	if err := run(ctx, cfg, fd, tombs); err != nil {
@@ -182,7 +182,7 @@ func (a *app) trackOncePair(ctx context.Context, cfg *track.Config) error {
 	run := a.trackRunLegacy
 	if run == nil {
 		run = func(ctx context.Context, cfg *track.Config, pair trackfd.Pair) error {
-			return track.Run(ctx, *cfg, pair, a.log)
+			return track.RunWithFanOpener(ctx, *cfg, pair, a.fetchTrackFan, a.log)
 		}
 	}
 	if err := run(ctx, cfg, pair); err != nil {
