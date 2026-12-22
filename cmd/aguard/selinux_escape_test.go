@@ -39,6 +39,11 @@ func (r *selinuxRig) tracked(log string) {
 					return track.Past{Ppid: d.ppid, Comm: "rg", Born: d.at.Add(-5 * time.Millisecond), Exited: d.at.Add(5 * time.Millisecond)}, true
 				}
 			}
+			for _, d := range readShort(r.t, commandLog(log)) {
+				if d.pid == pid {
+					return track.Past{Ppid: d.ppid, Comm: "bash", Born: d.at.Add(-5 * time.Millisecond), Exited: d.at.Add(time.Second)}, true
+				}
+			}
 			return track.Past{}, false
 		}
 		return
@@ -49,6 +54,9 @@ func (r *selinuxRig) tracked(log string) {
 	}
 	r.t.Cleanup(r.a.trackShared.Release)
 }
+
+// commandLog — журнал самих команд рядом с журналом их программ: команда, которая завершится, пишет туда свой запуск.
+func commandLog(log string) string { return log + ".commands" }
 
 func stopSelinuxTest(r *selinuxRig, pid int, start string) {
 	r.w.finder.Stop("", selinux.Process{PID: pid, Start: start})
@@ -140,11 +148,13 @@ func TestSelinuxShortLivedCulprit(t *testing.T) {
 			for _, d := range ds {
 				r.write(r.record("rg", d.pid, d.at))
 			}
-			l := r.sent(1)[0]
-			if l.to != "demo-master" {
-				t.Errorf("письмо ушло %s", l.to)
+			letters := r.sentSeries(tc.removed > 0)
+			for _, l := range letters {
+				if l.to != "demo-master" {
+					t.Errorf("письмо ушло %s", l.to)
+				}
+				has(t, l.msg, "боец job-7", "Остановлено")
 			}
-			has(t, l.msg, "боец job-7", "Остановлено")
 			if selinuxRunning(tree.Commands[0], root.Start) {
 				t.Error("команда жива")
 			}
@@ -155,7 +165,7 @@ func TestSelinuxShortLivedCulprit(t *testing.T) {
 				t.Errorf("отказов %d, снятий %v", tc.denials, r.removed)
 			}
 			r.deny("rg", 1<<30+5) // чужая, о ней слежение не знает
-			other := r.sent(2)[1]
+			other := r.sent(len(letters) + 1)[len(letters)]
 			if other.to != "lead" {
 				t.Errorf("письмо о чужой программе ушло %s", other.to)
 			}
@@ -186,7 +196,7 @@ func TestSelinuxEndedCommandsKeepFighter(t *testing.T) {
 	log := filepath.Join(dir, "log")
 	r.tracked(log)
 	stop := r.start()
-	command := fmt.Sprintf(`export LC_ALL=C; %s/rg -c 'echo "$$ $PPID $EPOCHREALTIME" >> %s'; true`, dir, log)
+	command := fmt.Sprintf(`export LC_ALL=C; echo "$$ $PPID $EPOCHREALTIME" >> %s; %s/rg -c 'echo "$$ $PPID $EPOCHREALTIME" >> %s'; true`, commandLog(log), dir, log)
 	for i := 1; i <= 2; i++ {
 		tree := testutil.StartAgentTree(t, command)
 		d := shortDenials(t, log, i)[i-1]
