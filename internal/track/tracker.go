@@ -480,22 +480,21 @@ const fanReadBuf = 256 << 10
 
 func (t *Tracker) startGroupReader(g *fanGroup) {
 	t.readers.Go(func() {
-		t.readLoop(g, t.evCh, t.readErr)
+		select {
+		case t.readErr <- t.readLoop(g, t.evCh):
+		case <-t.done:
+		}
 	})
 }
 
-// readLoop читает события fanotify до неустранимой ошибки чтения; её
-// отдаёт в errCh, и главный цикл завершает сторож.
-func (t *Tracker) readLoop(g *fanGroup, ch chan<- []fevent, errCh chan<- error) {
+// readLoop читает события fanotify до неустранимой ошибки чтения: по ней главный цикл завершает сторож. nil — только
+// после остановки, когда ошибку уже никто не ждёт.
+func (t *Tracker) readLoop(g *fanGroup, ch chan<- []fevent) error {
 	buf := make([]byte, fanReadBuf)
 	for {
 		evs, err := readOnce(g.fan, t.log, buf)
 		if err != nil {
-			select {
-			case errCh <- fmt.Errorf("fanotify fs %d fd %d: %w", g.dev, g.fd, err):
-			case <-t.done:
-			}
-			return
+			return fmt.Errorf("fanotify fs %d fd %d: %w", g.dev, g.fd, err)
 		}
 		for i := range evs {
 			evs[i].group = g.dev
@@ -503,7 +502,7 @@ func (t *Tracker) readLoop(g *fanGroup, ch chan<- []fevent, errCh chan<- error) 
 		select {
 		case ch <- evs:
 		case <-t.done:
-			return
+			return nil
 		}
 	}
 }

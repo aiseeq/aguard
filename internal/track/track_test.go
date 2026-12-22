@@ -539,9 +539,12 @@ func TestRunSharedReadsGroupOpenedLater(t *testing.T) {
 func runGroupOpenedLater(t *testing.T, fails int32) {
 	t.Helper()
 	root := t.TempDir()
+	if !exists("/dev/shm") {
+		t.Skip("нет /dev/shm: вторая файловая система не найдена")
+	}
 	other, err := os.MkdirTemp("/dev/shm", "aguard-late-fs-")
 	if err != nil {
-		t.Skipf("/dev/shm недоступен: %v", err)
+		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(other) })
 	var a, b unix.Stat_t
