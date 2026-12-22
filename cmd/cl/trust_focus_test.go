@@ -288,6 +288,8 @@ func TestTrustEnterFollowsScreen(t *testing.T) {
 		{"человек нажал ↑", selected + `key 3 2 >/dev/null; cat "$0"; echo "DONE-$(key 3 5)-"`, "\x1b[A", "DONE-1b5b42-"},
 		{"человек нажал Enter", selected + `key 1 2 >/dev/null; cat testdata/trust-adddir-2.1.349.raw; echo "DONE-$(key 1 2)-"`, "\r", "DONE--"},
 		{"возврат на No одним куском с Yes", `cat "$0"; key 3 5 >/dev/null; cat "$1" "$0"; echo READY; echo "DONE-$(key 3 5)-"`, "", "DONE-1b5b42-"},
+		{"возврат на No одним куском с переездом ❯", `cat "$0"; key 3 5 >/dev/null; printf '%s\n' "$(printf '\033[1B❯'; cat "$0")"; echo READY; echo "DONE-$(key 3 5)-"`, "", "DONE-1b5b42-"},
+		{"Enter не принят, дальше едет только ❯", selected + `key 1 5 >/dev/null; cat "$0"; key 3 5 >/dev/null; printf '\033[1B❯'; echo "DONE-$(key 1 5)-"`, "", "DONE-0d-"},
 		{"баннер одним куском с Yes", `cat "$0"; key 3 5 >/dev/null; cat "$1" "$2"; echo READY; echo "DONE-$(key 1 2)-"`, "", "DONE--"},
 		{"следующее окно ещё без ❯", selected + `key 1 2 >/dev/null; sed 's/❯/ /g' testdata/trust-adddir-2.1.349.raw; echo "DONE-$(key 1 2)-"`, "\r", "DONE--"},
 		{"ответ терминала", selected + `key 12 2 >/dev/null; echo "DONE-$(key 1 5)-"`, "\x1b_Gi=31;OK\x1b\\", "DONE-0d-"},
@@ -295,6 +297,7 @@ func TestTrustEnterFollowsScreen(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setTrustTiming(t, 5*time.Second, 20*time.Millisecond)
+			typePause = 600 * time.Millisecond // клавиша человека должна прийти раньше Enter от cl
 			human, tty, shown := outerTerminal(t)
 			c := openConsole(tty, tty, nil)
 			cmd := exec.Command("sh", "-c", "stty raw -echo; "+readKey+tc.script, "testdata/trust-home-2.1.355.raw", "testdata/trust-home-down-2.1.355.raw", banner)

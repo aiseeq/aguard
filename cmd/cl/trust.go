@@ -69,7 +69,7 @@ type trustWatch struct {
 	selecting        bool
 	checkingEnter    bool
 	selectedDir      []byte
-	selectionEvent   chan trustSelectionEvent // отдельное ожидание для каждого нажатия
+	selectionEvent   chan trustSelectionEvent // отдельное ожидание для каждого нажатия ↓ вместе с его Enter
 	selectedNeedle   []byte
 	buf              []byte
 	accountBuf       []byte
@@ -200,13 +200,7 @@ func (w *trustWatch) Write(p []byte) (int, error) {
 	}
 	if w.selecting && w.selectionEvent != nil {
 		w.selectBuf = append(w.selectBuf, p...)
-		event := w.classifySelection()
-		if event != 0 {
-			w.selecting = false
-			w.selectionEvent <- event
-		} else if len(w.selectBuf) > trustScanMax {
-			w.selectBuf = append(w.selectBuf[:0], w.selectBuf[len(w.selectBuf)-trustScanMax:]...)
-		}
+		w.observeSelectionLocked()
 	}
 	w.observeAccountDialogLocked(p)
 	w.selectMu.Unlock()
@@ -273,9 +267,43 @@ func (w *trustWatch) observeAccountDialogLocked(p []byte) {
 	}
 }
 
-// classifySelection — что значит вывод, накопленный с последнего нажатия: проверка Enter (окно ушло, снова «❯ No»,
-// подсказка), ожидание фокуса или выбор «Yes» после Down. 0 — ещё ничего. Звать под selectMu.
-func (w *trustWatch) classifySelection() trustSelectionEvent {
+// observeSelectionLocked — разобрать вывод, накопленный с последнего нажатия, и сообщить событие. Выбран «Yes» — остаток
+// вывода сразу идёт в проверку Enter: возврат на «No» или другое окно могли прийти одним куском с выбором.
+func (w *trustWatch) observeSelectionLocked() {
+	event := w.classifySelectionLocked()
+	if event == trustSelectionRedrawn && w.selectedNeedle != nil {
+		w.selectionEvent <- event
+		w.selectBuf = w.afterSelectedLocked()
+		w.checkingEnter = true
+		event = w.classifySelectionLocked()
+	}
+	if event != 0 {
+		w.selecting = false
+		w.selectionEvent <- event
+	} else if len(w.selectBuf) > trustScanMax {
+		w.selectBuf = append(w.selectBuf[:0], w.selectBuf[len(w.selectBuf)-trustScanMax:]...)
+	}
+}
+
+// markerDown — выделение переехало строкой ниже без перерисовки текста пунктов.
+var markerDown = []byte("\x1b[1B❯")
+
+// afterSelectedLocked — вывод после выбора «Yes», каким бы из трёх способов (эхо диктора, ❯ строкой ниже, строка целиком)
+// его ни показали.
+func (w *trustWatch) afterSelectedLocked() []byte {
+	if at := readerEcho.FindIndex(w.selectBuf); at != nil {
+		return slices.Clone(w.selectBuf[at[1]:])
+	}
+	if _, rest, ok := bytes.Cut(w.selectBuf, markerDown); ok {
+		return slices.Clone(rest)
+	}
+	_, rest, _ := bytes.Cut(compactText(escSeq.ReplaceAll(w.selectBuf, nil)), w.selectedNeedle)
+	return slices.Clone(rest)
+}
+
+// classifySelectionLocked — что значит вывод, накопленный с последнего нажатия: проверка Enter (окно ушло, снова «❯ No»,
+// подсказка), ожидание фокуса или выбор «Yes» после Down. 0 — ещё ничего.
+func (w *trustWatch) classifySelectionLocked() trustSelectionEvent {
 	compact := compactText(escSeq.ReplaceAll(w.selectBuf, nil))
 	switch {
 	case w.checkingEnter:
@@ -283,7 +311,7 @@ func (w *trustWatch) classifySelection() trustSelectionEvent {
 	case w.selectedNeedle == nil && trustNoFocusForDir(compact, w.selectedDir):
 		return trustSelectionFocus
 	case readerEcho.Match(w.selectBuf) || (len(w.selectedNeedle) > 0 && bytes.Contains(compact, w.selectedNeedle)) ||
-		!w.accountSelecting && bytes.Contains(w.selectBuf, []byte("\x1b[1B❯")) ||
+		!w.accountSelecting && bytes.Contains(w.selectBuf, markerDown) ||
 		w.accountSelecting && accountMenuTextRedraw(w.selectBuf):
 		return trustSelectionRedrawn
 	case trustRetryPrompt(compact):
@@ -747,7 +775,7 @@ func (c *console) confirmTrust(win trustWindow, w *trustWatch) {
 		if w.repl.Load() { // пока cl ждал, окно ушло и беседа поднялась — клавиша попала бы в неё
 			return
 		}
-		event := c.armTrustSelection(w, compactText([]byte("❯"+win.yes)), false, false, nil)
+		event := c.armTrustSelection(w, compactText([]byte("❯"+win.yes)), false, false, compactText([]byte(win.dir)))
 		if err := c.write(key); err != nil {
 			w.stopSelecting(event)
 			c.say(cllog.TrustWriteFailed(dir, err))
@@ -758,8 +786,8 @@ func (c *console) confirmTrust(win trustWindow, w *trustWatch) {
 		}
 		select {
 		case result := <-event:
-			w.stopSelecting(event)
 			if result != trustSelectionRedrawn {
+				w.stopSelecting(event)
 				if !c.retryTrustSelection(dir, w, deadline, &retries) {
 					return
 				}
@@ -774,7 +802,7 @@ func (c *console) confirmTrust(win trustWindow, w *trustWatch) {
 			return
 		}
 
-		switch c.enterTrust(win, w, deadline) {
+		switch c.enterTrust(win, w, event, deadline) {
 		case enterRetry:
 			if !c.retryTrustSelection(dir, w, deadline, &retries) {
 				return
@@ -796,34 +824,29 @@ const (
 // без «❯ No» и подсказки — «подтвердил»; выход claude (stop) — без строки: принятие не доказано.
 // Экран смотрим и всю паузу до Enter: выбор вернулся на «No, exit» (человек нажал ↑, claude перерисовал окно) — Enter
 // закрыл бы Claude Code, окно сменилось — ушёл бы в следующее.
-func (c *console) enterTrust(win trustWindow, w *trustWatch, deadline *time.Timer) enterResult {
-	event := c.armTrustSelection(w, compactText([]byte("❯"+win.yes)), true, true, compactText([]byte(win.dir)))
+func (c *console) enterTrust(win trustWindow, w *trustWatch, event chan trustSelectionEvent, deadline *time.Timer) enterResult {
+	defer w.stopSelecting(event)
 	pause := time.NewTimer(typePause)
 	defer pause.Stop()
 	select {
 	case <-pause.C:
 	case result := <-event:
-		w.stopSelecting(event)
 		if result == trustSelectionGone {
 			return enterDone
 		}
 		return enterRetry
 	case <-w.stop:
-		w.stopSelecting(event)
 		return enterDone
 	}
 	if w.repl.Load() {
-		w.stopSelecting(event)
 		return enterDone
 	}
 	if err := c.write("\r"); err != nil {
-		w.stopSelecting(event)
 		c.say(cllog.TrustWriteFailed(win.dir, err))
 		return enterDone
 	}
 	enterTimer := time.NewTimer(trustEnterWait)
 	defer enterTimer.Stop()
-	defer w.stopSelecting(event)
 	select {
 	case result := <-event:
 		if result != trustSelectionGone {
@@ -844,39 +867,22 @@ func (c *console) enterTrust(win trustWindow, w *trustWatch, deadline *time.Time
 	return enterDone
 }
 
-// armTrustSelection — следить за выводом с этого места. seed — и за уже полученным: весь последний вывод, а перед Enter
-// (checkingEnter) — то, что пришло после выбора needle: возврат на «No» мог прийти одним куском с ним.
+// armTrustSelection — следить за выводом с этого места; seed — и за последним уже полученным. С needle и dir вслед за
+// выбором «Yes» в тот же канал придёт проверка Enter.
 func (c *console) armTrustSelection(w *trustWatch, needle []byte, seed, checkingEnter bool, dir []byte) chan trustSelectionEvent {
-	event := make(chan trustSelectionEvent, 1)
+	event := make(chan trustSelectionEvent, 2)
 	w.selectMu.Lock()
 	defer w.selectMu.Unlock()
 	w.selectionEvent = event
 	w.selectBuf = nil
+	if seed {
+		w.selectBuf = append(w.selectBuf, w.recentBuf...)
+	}
 	w.selecting = true
 	w.checkingEnter = checkingEnter
 	w.selectedDir = dir
 	w.selectedNeedle = needle
-	switch {
-	case seed && checkingEnter:
-		if _, after, ok := cutLast(compactText(escSeq.ReplaceAll(w.recentBuf, nil)), needle); ok {
-			w.selectBuf = slices.Clone(after)
-		}
-		if got := w.classifySelection(); got != 0 {
-			w.selecting = false
-			event <- got
-		}
-	case seed:
-		w.selectBuf = append(w.selectBuf, w.recentBuf...)
-	}
 	return event
-}
-
-// cutLast — bytes.Cut по последнему sep.
-func cutLast(s, sep []byte) (before, after []byte, found bool) {
-	if i := bytes.LastIndex(s, sep); i >= 0 {
-		return s[:i], s[i+len(sep):], true
-	}
-	return s, nil, false
 }
 
 func (c *console) waitTrustFocus(w *trustWatch, dir string) bool {
