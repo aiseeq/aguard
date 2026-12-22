@@ -197,10 +197,14 @@ func (l launcher) attachAdopted(master *os.File, pid int, userAddDir bool) (func
 		}
 		return l.console.attach(master, nil)
 	}
-	if err := l.console.redraw(master); err != nil {
+	finish, err := l.console.attachTrust(master, l.trustDir(), userAddDir, addDirsFromFlags(addDirFlags(l.home), l.home))
+	if err != nil {
+		return nil, err
+	}
+	if err := l.console.redraw(master); err != nil { // после attach: ввод человека за паузу не теряется
 		l.console.report("перерисовать окно запуска", err)
 	}
-	return l.console.attachTrust(master, l.trustDir(), userAddDir, addDirsFromFlags(addDirFlags(l.home), l.home))
+	return finish, nil
 }
 
 // redraw — claude рисует экран заново: на SIGWINCH при том же размере он не выводит ничего (замер 2.1.355, 22.12),

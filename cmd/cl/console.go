@@ -47,6 +47,7 @@ type console struct {
 	master  *os.File
 	raw     *term.State
 	typed   atomic.Int64 // последний ввод человека, unix nano
+	keys    atomic.Int64 // сколько раз человек нажал клавиши: стрелки, текст; ответы терминала и фокус — нет
 	// drafted — в поле может быть текст человека (draft.go); чисто — после запуска claude, отправки или набора cl.
 	// До первого запуска и от прежнего cl без этого знания — может быть.
 	drafted atomic.Bool
@@ -83,6 +84,9 @@ func (c *console) pump() {
 		if n > 0 {
 			c.typed.Store(time.Now().UnixNano())
 			c.drafted.Store(draftAfter(c.drafted.Load(), buf[:n]))
+			if draftAfter(false, buf[:n]) {
+				c.keys.Add(1)
+			}
 
 			c.mu.Lock()
 			if c.master != nil {

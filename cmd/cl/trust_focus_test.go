@@ -274,3 +274,40 @@ func TestTrustNoConfirmWhenClaudeExitsAfterEnter(t *testing.T) {
 		t.Fatalf("claude вышел после Enter, а в журнале «подтвердил»: %q", notes)
 	}
 }
+
+// Между стрелкой cl и его Enter человек сам вернул выбор на «No, exit»: Enter закрыл бы Claude Code — cl его не жмёт.
+// Баннер беседы вслед за окном: окно позади, клавиш нет вовсе (ревью 1222-0746).
+func TestTrustYieldsToHumanAndRepl(t *testing.T) {
+	for _, tc := range []struct{ name, script, human, want, note string }{
+		{"человек нажал ↑", `cat "$0"; key 3 5 >/dev/null; cat "$1"; echo READY; echo "DONE-$(key 4 2)-"`, "\x1b[A", "DONE-1b5b41-", "человек нажимает сам"},
+		{"беседа уже поднялась", `cat "$0"; printf '\r\nClaude Code v2.1.355\r\n'; echo READY; echo "DONE-$(key 3 2)-"`, "", "DONE--", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setTrustTiming(t, 5*time.Second, 20*time.Millisecond)
+			human, tty, shown := outerTerminal(t)
+			var mu sync.Mutex
+			var notes []string
+			c := openConsole(tty, tty, func(s string) { mu.Lock(); notes = append(notes, s); mu.Unlock() })
+			cmd := exec.Command("sh", "-c", "stty raw -echo; "+readKey+tc.script, "testdata/trust-home-2.1.355.raw", "testdata/trust-home-down-2.1.355.raw")
+			finish, err := c.start(cmd, "/home/alice", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			finish = trackTrustFinish(t, finish)
+			shown.wait(t, "READY")
+			if _, err := human.WriteString(tc.human); err != nil {
+				t.Fatal(err)
+			}
+			shown.wait(t, tc.want)
+			if err := cmd.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			finish()
+			mu.Lock()
+			defer mu.Unlock()
+			if tc.note != "" && !hasNote(notes, tc.note) || hasNote(notes, "подтвердил") {
+				t.Fatalf("журнал: %q", notes)
+			}
+		})
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -169,9 +170,13 @@ func TestLiveUpgrade(t *testing.T) {
 }
 
 // handedPty — cmd под pty, как от прежнего cl: у нового только переданный дескриптор мастера.
-func handedPty(t *testing.T, cmd *exec.Cmd) (fd int) {
+func handedPty(t *testing.T, cmd *exec.Cmd, tty *os.File) (fd int) {
 	t.Helper()
-	master, err := pty.Start(cmd)
+	size, err := pty.GetsizeFull(tty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	master, err := pty.StartWithSize(cmd, size)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,10 +212,19 @@ func TestAdoptConfirmsTrustWindow(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, tty, shown := outerTerminal(t)
+			size, err := pty.GetsizeFull(tty)
+			if err != nil {
+				t.Fatal(err)
+			}
+			redrawn := fmt.Sprintf("%d %d", size.Rows, size.Cols) // кадр — только после смены размера и возврата
+			if running {
+				redrawn = ""
+			}
 			cmd := exec.Command("sh", "-c", "stty raw -echo; "+readKey+
-				`w=$(stty size); i=0; while [ $i -lt 100 ] && [ "$(stty size)" = "$w" ]; do i=$((i+1)); sleep 0.02; done; cat "$0"; `+
-				`k=$(key 3 3); [ "$k" = 1b5b42 ] || { echo "DONE-KEYS-$k-"; exit 0; }; cat "$1"; echo "DONE-ENTER-$(key 1 3)-"`, frame, selected)
-			u := upgrade{Master: handedPty(t, cmd), Clean: true}
+				`until_size() { i=0; while [ $i -lt 100 ]; do [ "$(stty size)" $1 "$2" ] && return; i=$((i+1)); sleep 0.02; done; echo "DONE-NO-RESIZE-"; exit; }; `+
+				`[ -z "$2" ] || { until_size != "$2"; until_size = "$2"; }; cat "$0"; `+
+				`k=$(key 3 3); [ "$k" = 1b5b42 ] || { echo "DONE-KEYS-$k-"; exit 0; }; cat "$1"; echo "DONE-ENTER-$(key 1 3)-"`, frame, selected, redrawn)
+			u := upgrade{Master: handedPty(t, cmd, tty), Clean: true}
 			u.Pid = cmd.Process.Pid
 			if running {
 				dir := filepath.Join(home, ".claude", "sessions")
@@ -244,19 +258,26 @@ func TestAdopt(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("sh", "-c", `while read -r x; do echo "got:$x"; done; echo bye`)
-	fd := handedPty(t, cmd)
+	fd := handedPty(t, cmd, tty)
 	l := launcher{console: openConsole(tty, tty, nil)}
 	if l.console.clean() {
 		t.Error("консоль без claude ничего не знает о поле — может быть текст")
 	}
 	typed := time.Now().Add(-time.Hour).UnixNano()
+	early := time.AfterFunc(redrawPause/5, func() { // пока cl просит кадр заново, ввод человека не теряется
+		if _, err := human.WriteString("early\r"); err != nil {
+			t.Error(err)
+		}
+	})
+	defer early.Stop()
 	proc, finish, err := l.adopt(upgrade{Pid: cmd.Process.Pid, Master: fd, Typed: typed, Clean: true}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if l.console.typed.Load() != typed || !l.console.clean() {
-		t.Error("тишина человека и чистое поле — от прежнего cl")
+	if l.console.typed.Load() == typed || !l.console.clean() {
+		t.Error("ввод человека за время подхвата не учтён, или поле не чисто после его Enter")
 	}
+	shown.wait(t, "got:early")
 	if _, err := human.WriteString("hello\r"); err != nil {
 		t.Fatal(err)
 	}
