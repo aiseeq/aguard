@@ -82,6 +82,11 @@ func (a *app) forkguardLoadHeld() {
 		a.log.Error("forkguard held letters load", "err", err)
 		return
 	}
+	for i := range saved {
+		if saved[i].Kind == "" { // файл прежней версии: вида нет, а без него доставка письмо не примет
+			saved[i].Kind = forkguardStopped
+		}
+	}
 	held := a.forkguardHeldQueue()
 	held.mu.Lock()
 	defer held.mu.Unlock()
@@ -102,7 +107,6 @@ func (a *app) forkguardHeldLoop(ctx context.Context, lead string) {
 }
 
 // next — первое письмо, которое можно отправить, и его место; в ночном окне (night) предупреждения ждут его конца.
-// Письма из файла прежней версии вида не имеют и идут без ожидания.
 func (h *forkguardHeldLetters) next(night bool) (forkguardHeldLetter, int, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()

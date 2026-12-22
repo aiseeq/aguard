@@ -238,6 +238,81 @@ func TestOverloadWindowPassesForkguardStop(t *testing.T) {
 	expect("отложенное предупреждение")
 }
 
+// Файл отложенных писем прежней версии не хранил вид: письмо доходит настоящей доставкой.
+func TestForkguardHeldLetterWithoutKindIsDelivered(t *testing.T) {
+	at := overloadClock(4, 0)
+	a, _ := overloadApp(t, &at)
+	received := liveNamed(t, a, "lead")["lead"]
+	a.forkguardAlive = a.reg.Alive
+	if err := os.MkdirAll(filepath.Dir(a.forkguardHeldPath()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(a.forkguardHeldPath(), []byte(`[{"to":"lead","message":"старое письмо"}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.forkguardLoadHeld()
+	a.forkguardFlushHeld("lead")
+	select {
+	case msg := <-received:
+		if !strings.Contains(msg, "старое письмо") {
+			t.Fatalf("пришло другое: %s", msg)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("письмо без вида потеряно")
+	}
+}
+
+// Виды писем PC: пропуск решений — предупреждение, остановка остаётся остановкой и в запасном письме лиду.
+func TestForkguardPCLetterKinds(t *testing.T) {
+	at := overloadClock(4, 0)
+	a, _ := overloadApp(t, &at)
+	a.workerJobsDir = t.TempDir()
+	job := filepath.Join(a.workerJobsDir, "1222-1801-x")
+	if err := os.MkdirAll(job, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(job, "job.json"), []byte(`{"id":"1222-1801-x","master":"master"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.forkguardAlive = func() (map[string]session.Info, error) {
+		return map[string]session.Info{"master": {Name: "master"}, "lead": {Name: "lead"}}, nil
+	}
+	var sent []string
+	a.forkguardSend = func(_ map[string]session.Info, to string, _ bool, kind guide.Kind, _ string) error {
+		sent = append(sent, to+" "+string(kind))
+		if to == "master" {
+			return errors.New("сокет закрыт")
+		}
+		return nil
+	}
+	if err := a.forkguardSendPCGap(&config.ForkguardConfig{Lead: "lead"}, 3, 7); err != nil {
+		t.Fatal(err)
+	}
+	a.forkguardPCWorkerLetter(forkguard.Decision{Unit: forkguard.Unit{Name: "worker-proj.0123456789abcdef.scope"}, Stopping: true}, "1222-1801-x", "действие выполнено", "lead")
+	if got, want := strings.Join(sent, ", "), "lead forkguard.warned, master forkguard.stopped, lead forkguard.stopped"; got != want {
+		t.Fatalf("письма: %s; нужно: %s", got, want)
+	}
+}
+
+// В режиме log ночная перегрузка не пишет «написал бы», а дневная пишет.
+func TestOverloadWindowMutesCPUJournalLetters(t *testing.T) {
+	var at time.Time
+	a, log := overloadApp(t, &at)
+	for _, tc := range []struct {
+		hour int
+		want bool
+	}{{4, false}, {12, true}} {
+		at = overloadClock(tc.hour, 0)
+		log.Reset()
+		host := &cpuwatch.Host{Name: cpuwatch.HostLocal}
+		v := host.Judge(cpuSample(at, 99, 30, nil), cpuOwner)
+		a.cpuAct(&cpuwatch.Config{Mode: cpuwatch.ModeLog, Lead: "lead"}, host, &v, at)
+		if got := strings.Contains(log.String(), "написал бы"); got != tc.want {
+			t.Errorf("%02d:00: «написал бы» = %v, нужно %v: %s", tc.hour, got, tc.want, log)
+		}
+	}
+}
+
 func TestOverloadWindowStatusAndConfig(t *testing.T) {
 	at := overloadClock(4, 0)
 	a, _ := overloadApp(t, &at)
