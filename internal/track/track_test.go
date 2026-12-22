@@ -13,8 +13,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,7 +72,7 @@ func TestMarkRootsSkipsFailedRootAndWarnsOnce(t *testing.T) {
 	if len(tr.unmarkedRoots) != 1 || tr.unmarkedRoots[0] != "/var/tmp" {
 		t.Fatalf("неотмеченные корни = %v", tr.unmarkedRoots)
 	}
-	if got := strings.Count(logs.String(), "корень пропущен"); got != 1 {
+	if got := strings.Count(logs.String(), "папка без метки"); got != 1 {
 		t.Fatalf("WARN о пропущенном корне = %d, лог: %s", got, logs.String())
 	}
 	tr2 := &Tracker{cfg: Config{Roots: []string{"/var/tmp", "/tmp"}},
@@ -82,8 +84,8 @@ func TestMarkRootsSkipsFailedRootAndWarnsOnce(t *testing.T) {
 			}
 			return "tmp-handle", nil
 		}}
-	if err := tr2.markRoots(); err != nil || strings.Count(logs.String(), "корень пропущен") != 1 {
-		t.Fatalf("повторный трекер вернул %v, WARN count=%d: %s", err, strings.Count(logs.String(), "корень пропущен"), logs.String())
+	if err := tr2.markRoots(); err != nil || strings.Count(logs.String(), "папка без метки") != 1 {
+		t.Fatalf("повторный трекер вернул %v, WARN count=%d: %s", err, strings.Count(logs.String(), "папка без метки"), logs.String())
 	}
 }
 
@@ -508,8 +510,34 @@ func TestOverflowRequestsFullReconcile(t *testing.T) {
 	}
 }
 
-// Контейнер появился на ходу и лежит на новой файловой системе: её группа открывается и читается без перезапуска.
+// fanGroups — открытые группы fanotify этого процесса.
+func fanGroups(t *testing.T) (n int) {
+	t.Helper()
+	fds, err := filepath.Glob("/proc/self/fd/*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fd := range fds {
+		if to, err := os.Readlink(fd); err == nil && to == "anon_inode:[fanotify]" {
+			n++
+		}
+	}
+	return n
+}
+
+// Контейнер появился на ходу и лежит на новой файловой системе: её группа открывается и читается без перезапуска, а
+// первый отказ helper исправляет часовой повтор. После остановки открытых групп не остаётся.
 func TestRunSharedReadsGroupOpenedLater(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fails int32
+	}{{"сразу", 0}, {"после отказа helper", 1}} {
+		t.Run(tc.name, func(t *testing.T) { runGroupOpenedLater(t, tc.fails) })
+	}
+}
+
+func runGroupOpenedLater(t *testing.T, fails int32) {
+	t.Helper()
 	root := t.TempDir()
 	other, err := os.MkdirTemp("/dev/shm", "aguard-late-fs-")
 	if err != nil {
@@ -524,21 +552,34 @@ func TestRunSharedReadsGroupOpenedLater(t *testing.T) {
 		t.Skip("/dev/shm на той же файловой системе, что временная папка")
 	}
 	cfg := runConfig(t, root)
+	cfg.hourly = 100 * time.Millisecond
 	late := filepath.Join(root, "late")
 	cfg.Containers = []string{late}
+	runtime.GC() // группы прежних тестов, брошенные без Close, закрывает сборщик мусора
+	before := fanGroups(t)
 	fd, err := unprivFan()
 	if err != nil {
 		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	open := func() (int, error) {
+		if calls.Add(1) <= fails {
+			return -1, errors.New("helper занят")
+		}
+		return unprivFan()
 	}
 	var logs lockedBuffer
 	lg := slog.New(slog.NewTextHandler(&logs, nil))
 	ctx, cancel := context.WithCancel(t.Context())
 	res := make(chan error, 1)
-	go func() { res <- RunShared(ctx, cfg, fd, newTombs(time.Minute, lg), unprivFan, lg) }()
+	go func() { res <- RunShared(ctx, cfg, fd, newTombs(time.Minute, lg), open, lg) }()
 	defer func() {
 		cancel()
 		if err := <-res; err != nil {
 			t.Error(err)
+		}
+		if after := fanGroups(t); after != before {
+			t.Errorf("групп fanotify до запуска %d, после остановки %d", before, after)
 		}
 	}()
 	if !waitForTrackerStart(&logs, time.Now().Add(10*time.Second)) {
@@ -557,7 +598,7 @@ func TestRunSharedReadsGroupOpenedLater(t *testing.T) {
 			return
 		}
 	}
-	t.Fatalf("события новой файловой системы не читаются: %s", logs.String())
+	t.Fatalf("события новой файловой системы не читаются, групп запрошено %d: %s", calls.Load(), logs.String())
 }
 
 // Ни одной папки ещё нет: слежение ждёт их и по отмене выходит сразу.
@@ -683,7 +724,7 @@ func TestLegacyFanHelperSkipsSecondFilesystem(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("сторож со старым helper не завершился")
 	}
-	if !strings.Contains(logs.String(), "корень пропущен") {
+	if !strings.Contains(logs.String(), "папка без метки") {
 		t.Fatalf("корень второй ФС не пропущен с WARN: %s", logs.String())
 	}
 }

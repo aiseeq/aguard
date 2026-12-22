@@ -6,6 +6,7 @@
 package track
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -45,6 +46,8 @@ type Config struct {
 	// каждые yieldEvery записей каталога внутри обхода; ошибка замера обрывает неполный замер. nil — без уступки.
 	// Зовётся из горутины замера; замеры одного экземпляра идут по одному и при перезапуске цикла (stopMeasure).
 	Yield func(context.Context) (bool, error)
+
+	hourly time.Duration // отчёт и повтор меток; ноль — раз в час, меняют только тесты
 }
 
 type counters struct {
@@ -291,7 +294,7 @@ func (t *Tracker) loop(parent context.Context) error {
 	defer t.stopMeasure(cancel, doneCh)
 	tick := time.NewTicker(t.cfg.YoungEvery)
 	defer tick.Stop()
-	hourly := time.NewTicker(time.Hour)
+	hourly := time.NewTicker(cmp.Or(t.cfg.hourly, time.Hour))
 	defer hourly.Stop()
 	t.log.Info(fmt.Sprintf("aguard слежение: следим за %v, контейнеры %v, записей при старте %d", t.cfg.Roots, t.cfg.Containers, len(t.entries)))
 	t.startInitialMeasure(ctx, doneCh)
@@ -421,7 +424,7 @@ func (t *Tracker) warnMarkOnce(dir string, err error) {
 	warnedRootMarks.keys[key] = struct{}{}
 	warnedRootMarks.Unlock()
 	if !warned {
-		t.log.Warn("aguard слежение: корень пропущен", "root", dir, "err", err)
+		t.log.Warn("aguard слежение: папка без метки", "root", dir, "err", err)
 	}
 }
 
