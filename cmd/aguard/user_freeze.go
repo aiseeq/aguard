@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1027,15 +1028,28 @@ func (s *ioService) captureUserFreezeEvidence(c *iowatch.Case) {
 	rows, missing := s.evictors.FreezeRowsAfter(c.End.Add(-24*time.Hour), c.End, swapIn, uf.SwapInAfter, uf.Evictors...)
 	uf.EvictorTimesMissing = uf.EvictorTimesMissing || missing
 	uf.Evictors = nil
-	// Keep the general ranking for letters and every linked candidate for
-	// later analysis, even if it falls below the report's display limit.
+	// Первые места общего рейтинга и рейтинга связанных с жертвами: хвост в тысячу строк на фриз никто не читал, а в
+	// cases.jsonl и в памяти демона он занимал 147 из 196 МБ (rss-growth-1118).
+	linked := 0
 	for i := range rows {
-		if i >= 15 && len(rows[i].Victims) == 0 {
+		if len(rows[i].Victims) > 0 {
+			linked++
+		}
+		if i >= freezeEvictorsKept && (len(rows[i].Victims) == 0 || linked > freezeEvictorsKept) {
 			continue
+		}
+		if len(rows[i].Victims) > freezeVictimsKept {
+			rows[i].Victims = slices.Clone(rows[i].Victims[:freezeVictimsKept]) // без Clone хвост остался бы в памяти
 		}
 		uf.Evictors = append(uf.Evictors, rows[i])
 	}
 }
+
+// freezeEvictorsKept и freezeVictimsKept — сколько вытесняющих и жертв каждого хранит случай.
+const (
+	freezeEvictorsKept = 15
+	freezeVictimsKept  = 10
+)
 
 func userFreezeMachineWindow(series *iowatch.Series, start time.Time) []iowatch.MachineSecond {
 	return userFreezeMachineRange(series, start, start)

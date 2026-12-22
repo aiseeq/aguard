@@ -1881,6 +1881,48 @@ func TestUserFreezeCollectorBeforeTopLimit(t *testing.T) {
 	}
 }
 
+// Случай хранит первые места рейтинга, а не каждую пару кандидат–жертва (rss-growth-1118).
+func TestUserFreezeKeepsTopEvictorsAndVictims(t *testing.T) {
+	const victims, linked = freezeVictimsKept + 2, freezeEvictorsKept + 5
+	at := time.Date(2026, 12, 12, 19, 56, 8, 0, time.Local)
+	tr := evictors.NewTracker(0, 0)
+	var groups []evictors.Group
+	var swapIn []iowatch.Cgroup
+	for i := range victims {
+		path := fmt.Sprintf("/victim-%02d", i)
+		groups = append(groups, evictors.Group{Path: path})
+		swapIn = append(swapIn, iowatch.Cgroup{Path: path, SwapIn: 300})
+	}
+	for i := range linked {
+		groups = append(groups, evictors.Group{Path: fmt.Sprintf("/linked-%02d", i)})
+	}
+	tr.Sample(at.Add(-30*time.Second), groups)
+	for i := range groups {
+		if i < victims {
+			groups[i].Swap = int64(i+1) << 20
+		} else {
+			groups[i].Anon = int64(100+i) << 20
+		}
+	}
+	s := ioService{evictors: evictors.NewAggregate(), rec: iowatch.NewRecorder(iowatch.Default())}
+	s.evictors.Add(tr.Sample(at, groups))
+	s.rec.Detail(iowatch.Step{At: at, Cgroups: swapIn})
+	c := iowatch.Case{Start: at, End: at, UserFreeze: &iowatch.UserFreeze{}}
+	s.captureUserFreezeEvidence(&c)
+	rows := c.UserFreeze.Evictors
+	if len(rows) != freezeEvictorsKept {
+		t.Fatalf("кандидатов %d, хранить %d", len(rows), freezeEvictorsKept)
+	}
+	for _, row := range rows {
+		if len(row.Victims) != freezeVictimsKept || cap(row.Victims) >= 2*freezeVictimsKept {
+			t.Fatalf("%s: жертв %d (cap %d), хранить %d", row.Cgroup, len(row.Victims), cap(row.Victims), freezeVictimsKept)
+		}
+		if row.Victims[0].Cgroup != fmt.Sprintf("/victim-%02d", victims-1) {
+			t.Fatalf("%s: первая жертва %s — не самая большая", row.Cgroup, row.Victims[0].Cgroup)
+		}
+	}
+}
+
 // Источник без EAGAIN (/dev/zero) не держит чтение ввода бесконечно: не больше maxInputReads чтений за проход.
 func TestReadInputEventsBoundedOnEndlessSource(t *testing.T) {
 	fd, err := unix.Open("/dev/zero", unix.O_RDONLY|unix.O_NONBLOCK, 0)
