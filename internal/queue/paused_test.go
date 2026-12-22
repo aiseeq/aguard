@@ -81,7 +81,7 @@ func TestPauseConcurrentWritersDoNotLoseRows(t *testing.T) {
 
 func TestPauseRejectsInvalidFields(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "paused")
-	for _, tc := range [][2]string{{"", "reason"}, {"me", ""}, {"me\tother", "reason"}, {"me", "reason\nother"}} {
+	for _, tc := range [][2]string{{"", "reason"}, {"me\tother", "reason"}, {"me", "reason\nother"}} {
 		if _, err := PauseMaster(path, session.Info{Name: tc[0], Pid: 42, ProcStart: "start"}, tc[1], time.Time{}, time.Now()); err == nil {
 			t.Fatalf("accepted invalid fields %q %q", tc[0], tc[1])
 		}

@@ -35,11 +35,11 @@
 //     aguard memory tick [-dry-run] | report [-since 168h] | evictors [-since 24h] [-top 15] [-json]
 //     aguard memory ceiling [размер] | --default
 //     aguard restart ask -pid N [-name имя]              вопрос, как его задаёт cl
-//     aguard restart wave [-clear -why TEXT]            волна перезапусков на новую версию; -clear — снять остановку после исправления
+//     aguard restart wave [-clear [-why TEXT]]            волна перезапусков на новую версию; -clear — снять остановку после исправления
 //     aguard waits tick [-dry-run] | report [-since 24h]
 //     aguard compact tick [-dry-run] | report [-since 168h] [-json] [-at время]
 //     aguard disk tick [-dry-run] | retro [-days 7] | traces [-all] | report [-since 168h]
-//     aguard said supersede -ref REF -why TEXT | tick [-dry-run] | report [-since 168h] | status [-max 30m] [-json]  разметка реплик, расход по суткам, отставание
+//     aguard said supersede -ref REF [-why TEXT] | tick [-dry-run] | report [-since 168h] | status [-max 30m] [-json]  разметка реплик, расход по суткам, отставание
 //     aguard bgtask tick [-dry-run]                     забытые фоновые задачи: письмо владельцу
 //     aguard agentwaits tick [-dry-run] | report [-json] [-window week]  ожидания, которые агенты заводят сами
 //     aguard cpu tick [-dry-run]                        замер ноута и PC: готовые задачи по владельцам
@@ -350,11 +350,11 @@ func usage() {
   aguard memory tick [-dry-run] | report [-since 168h] | evictors [-since 24h] [-top 15] [-json]
   aguard memory ceiling [размер] | --default
   aguard restart ask -pid N [-name имя]
-  aguard restart wave [-clear -why TEXT]              волна перезапусков на новую версию Claude Code; -clear — снять остановку, когда исправление установлено
+  aguard restart wave [-clear [-why TEXT]]              волна перезапусков на новую версию Claude Code; -clear — снять остановку, когда исправление установлено
   aguard waits tick [-dry-run] | report [-since 24h]
   aguard compact tick [-dry-run] | report [-since 168h] [-json] [-at время RFC3339]   цена — % недели $100 Claude
   aguard disk tick [-dry-run] | retro [-days 7] | traces [-all] | report [-since 168h]
-  aguard said supersede -ref REF -why TEXT | tick [-dry-run] | report [-since 168h]   цена — % недели $100 по каждому поставщику
+  aguard said supersede -ref REF [-why TEXT] | tick [-dry-run] | report [-since 168h]   цена — % недели $100 по каждому поставщику
   aguard said status [-max 30m] [-json]                 отставание said.tsv; код 3 — проход старше max или не было, режим не write, реплика ждёт дольше max, транскрипт не прочитан
   aguard bgtask tick [-dry-run]
   aguard agentwaits tick [-dry-run] | report [-json] [-window week]
@@ -376,7 +376,7 @@ func usage() {
   aguard transcript-rotate -restore <id или путь>      вернуть сессию из корзины на прежнее место
   aguard quiet [on --until время [--why текст] [--by имя] | off]
   aguard queue tick [-dry-run] | report [-since 168h] [-json]
-  aguard queue pause --by имя --reason "слова пользователя" [--until срок] | resume --by имя | paused   без срока — до конца начатого; --until — только срок из слов пользователя
+  aguard queue pause --by имя [--reason "слова пользователя"] [--until срок] | resume --by имя | paused   без срока — до конца начатого; --until — только срок из слов пользователя
   aguard report [-json] [-at время RFC3339]
   aguard limit-reset-check --account почта --since время RFC3339 [--history путь]   сброс лимита: расход в % недели $100 учётки Claude; код 0 есть, 1 нет, 2 ошибка входа`)
 	os.Exit(2)

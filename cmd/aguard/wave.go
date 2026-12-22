@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"flag"
 	"fmt"
@@ -81,17 +82,14 @@ func (a *app) waveLetter(cfg *config.Config, now time.Time) error {
 	return saveNightState(path, sent)
 }
 
-// waveCmd — aguard restart wave [-clear -why «что исправлено»]: состояние волны; -clear просит демон снять остановку.
+// waveCmd — aguard restart wave [-clear [-why «что исправлено»]]: состояние волны; -clear просит демон снять остановку.
 func (a *app) waveCmd(args []string, now time.Time) error {
 	fl := flag.NewFlagSet("restart wave", flag.ContinueOnError)
 	clearStop := fl.Bool("clear", false, "снять остановку: исправление установлено")
-	why := fl.String("why", "", "что исправлено (обязательно с -clear)")
+	why := fl.String("why", "", "что исправлено")
 	parse(fl, args)
 	if *clearStop {
-		reason := strings.TrimSpace(*why)
-		if reason == "" {
-			return errors.New("restart wave -clear: нужна причина -why «что исправлено»")
-		}
+		reason := cmp.Or(strings.TrimSpace(*why), "причина не указана") // пустой WaveClear служба читает как обычный вопрос
 		cfg, err := a.config()
 		if err != nil {
 			return err

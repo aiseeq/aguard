@@ -2,6 +2,7 @@ package said
 
 import (
 	"bufio"
+	"cmp"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -161,8 +162,8 @@ func Append(path string, entries []Entry) error {
 // Supersede помечает ошибочную запись, не меняя историю. Поиск и запись под той же блокировкой, что Append.
 // Служебная запись ссылается на исходную реплику, но не выдаётся модели как высказывание пользователя.
 func Supersede(path, ref, why string) (entry Entry, err error) {
-	if strings.TrimSpace(ref) == "" || strings.TrimSpace(why) == "" {
-		return Entry{}, errors.New("нужны ref и причина")
+	if strings.TrimSpace(ref) == "" {
+		return Entry{}, errors.New("нужен ref")
 	}
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0)
 	if err != nil {
@@ -189,7 +190,7 @@ func Supersede(path, ref, why string) (entry Entry, err error) {
 	}
 	marker := Entry{Time: time.Now(), Session: original.Session, Name: "said-supersede", Project: original.Project,
 		Scope: original.Scope, Kind: KindDecision, Words: "said-supersede служебная пометка",
-		Quote: "Служебная пометка: запись " + ref + " ошибочна. " + strings.TrimSpace(why), Ref: next, Supersedes: ref}
+		Quote: "Служебная пометка: запись " + ref + " ошибочна. " + cmp.Or(strings.TrimSpace(why), "Причина не указана."), Ref: next, Supersedes: ref}
 	info, err := f.Stat()
 	if err != nil {
 		return Entry{}, fmt.Errorf("указатель сказанного: состояние: %w", err)

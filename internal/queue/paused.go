@@ -104,6 +104,9 @@ func parsePauseLine(text string) (p Pause, why string, ok bool) {
 
 // PauseMaster atomically replaces one master's row while preserving all other bytes under an exclusive file lock.
 func PauseMaster(path string, in session.Info, reason string, until time.Time, now time.Time) (bool, error) {
+	if strings.TrimSpace(reason) == "" {
+		reason = "причина не указана"
+	}
 	if err := validatePauseFields(in.Name, reason); err != nil {
 		return false, err
 	}
@@ -196,8 +199,8 @@ func RemovePauseSnapshot(path string, snapshot Pause) (bool, error) {
 }
 
 func validatePauseFields(name, reason string) error {
-	if strings.TrimSpace(name) == "" || strings.TrimSpace(reason) == "" {
-		return fmt.Errorf("имя сессии и причина обязательны")
+	if strings.TrimSpace(name) == "" {
+		return fmt.Errorf("имя сессии обязательно")
 	}
 	if strings.ContainsAny(name+reason, "\t\r\n") {
 		return fmt.Errorf("имя сессии и причина не должны содержать табуляцию или перевод строки")
