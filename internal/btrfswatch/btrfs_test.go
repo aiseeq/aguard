@@ -183,3 +183,36 @@ func TestLiveSysfsNumbers(t *testing.T) {
 		}
 	}
 }
+
+// Пробный образ на loop писем не даёт; том на LUKS (dm-0) и том, где loop лишь одно из устройств, — даёт.
+func TestReadSkipsLoopImages(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		devices []string
+		want    int
+	}{
+		{"loop", []string{"loop0"}, 0},
+		{"несколько loop и раздел на loop", []string{"loop0", "loop12p1"}, 0},
+		{"LUKS", []string{"dm-0"}, 1},
+		{"loop и диск", []string{"loop0", "nvme0n1p3"}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			for _, dev := range tc.devices {
+				put(t, root, "devices/"+dev+"/size", fmtInt(GiB/512))
+			}
+			for _, kind := range []string{"data", "metadata", "system"} {
+				put(t, root, "allocation/"+kind+"/disk_total", "0")
+			}
+			put(t, root, "allocation/metadata/bytes_used", "0")
+			put(t, root, "allocation/metadata/total_bytes", "0")
+			files, err := Read(root)
+			if err != nil || len(files) != tc.want {
+				t.Fatalf("Read = %+v, %v; томов должно быть %d", files, err, tc.want)
+			}
+			if tc.want == 1 && len(files[0].Alerts(Default())) == 0 {
+				t.Fatal("том ниже порога не дал сигнала")
+			}
+		})
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -50,10 +51,12 @@ type FS struct {
 	UUID                                                             string
 	DeviceBytes, Allocated, Unallocated, MetadataUsed, MetadataTotal int64
 	Qgroups                                                          bool
+	Loop                                                             bool // образ в файле: числа не прочитаны
 }
 type Alert struct{ Key, Text string }
 
-// Read discovers registered (mounted) Btrfs filesystems and uses sysfs counters only.
+// Read discovers registered (mounted) Btrfs filesystems and uses sysfs counters only. Файловые системы только на loop —
+// пробные образы агентов, у каждого новый UUID — пропускает.
 func Read(root string) ([]FS, error) {
 	dirs, err := os.ReadDir(root)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -73,7 +76,9 @@ func Read(root string) ([]FS, error) {
 			failures = append(failures, ReadFailure{UUID: d.Name(), Err: err})
 			continue
 		}
-		out = append(out, f)
+		if !f.Loop {
+			out = append(out, f)
+		}
 	}
 	if len(failures) > 0 {
 		return out, &ReadError{Failures: failures}
@@ -122,6 +127,9 @@ func readFS(root, uuid string) (FS, error) {
 	}
 	if len(devs) == 0 {
 		return FS{}, errors.New("devices is empty")
+	}
+	if !slices.ContainsFunc(devs, func(d os.DirEntry) bool { return !strings.HasPrefix(d.Name(), "loop") }) {
+		return FS{UUID: uuid, Loop: true}, nil
 	}
 	for _, dev := range devs {
 		b, err := os.ReadFile(filepath.Join(base, "devices", dev.Name(), "size"))
