@@ -217,6 +217,9 @@ func TestBtrfsIntervalIndependentOfDisk(t *testing.T) {
 	if c.Disk.Interval.D() != 10*time.Minute || c.Btrfs.Interval.D() != time.Minute {
 		t.Fatalf("intervals not preserved: disk=%s btrfs=%s", c.Disk.Interval.D(), c.Btrfs.Interval.D())
 	}
+	if c.IO.Home != home || c.IO.Device != "" {
+		t.Fatalf("диск io: home %q, device %q", c.IO.Home, c.IO.Device)
+	}
 	if c.IO.BtrfsSysfsRoot != c.Btrfs.SysfsRoot || c.IO.BtrfsCommitReportMS != 2000 {
 		t.Fatalf("IO Btrfs config root/threshold = %q/%d", c.IO.BtrfsSysfsRoot, c.IO.BtrfsCommitReportMS)
 	}

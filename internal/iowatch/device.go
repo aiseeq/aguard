@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-// ErrNoDevice — диска из настройки device нет в системе: замер не идёт, пока его не поправят.
+// ErrNoDevice — нужного диска нет в системе: замер не идёт, пока это не поправят.
 var ErrNoDevice = errors.New("нет диска")
 
 // blockDevices — major:minor диска и всех устройств device mapper, стоящих на нём или его разделах

@@ -32,6 +32,11 @@ type ioSink interface {
 
 type ioPressureSink interface{ pressure() bool }
 
+// ioDiskSink узнаёт, какой диск меряет начатый цикл.
+type ioDiskSink interface {
+	disk(name string, devices []string)
+}
+
 type ioDetailChange struct {
 	interval  time.Duration
 	immediate bool
@@ -117,7 +122,15 @@ func (p *ioPressureState) update(at time.Time, open bool, context time.Duration)
 // runIOSampling — быстрые шаги по тикеру здесь, детальные записи из своей горутины, extra —
 // действия других горутин (сигнал, итог разбора), исполняются здесь же. Возвращается по ctx.
 func runIOSampling(ctx context.Context, cfg iowatch.Config, roots iowatch.Roots, sink ioSink, extra <-chan func()) error {
-	fast, err := iowatch.NewFastReaderWithCgroup(roots.Proc, roots.Block, cfg.Device, roots.Cgroup)
+	disk, err := cfg.Disk(roots)
+	if err != nil {
+		return err
+	}
+	devices, err := iowatch.BenchBlockDevices(roots.Block, disk)
+	if err != nil {
+		return err
+	}
+	fast, err := iowatch.NewFastReaderWithCgroup(roots.Proc, roots.Block, disk, roots.Cgroup)
 	if err != nil {
 		return err
 	}
@@ -128,9 +141,12 @@ func runIOSampling(ctx context.Context, cfg iowatch.Config, roots iowatch.Roots,
 	if err := fast.LastVRateError(); err != nil {
 		sink.sampleErr("vrate", err)
 	}
-	detail, err := iowatch.NewDetailReader(roots, cfg.Device)
+	detail, err := iowatch.NewDetailReader(roots, disk)
 	if err != nil {
 		return err
+	}
+	if s, ok := sink.(ioDiskSink); ok { // после всех отказов: цикл с ошибкой повторяется каждую секунду
+		s.disk(disk, devices)
 	}
 	detail.SetGraftHeavyDir(iowatch.GraftHeavyDir(record.RuntimeDir()))
 	detail.SetEvictorThresholds(cfg.EvictorSwapMin, cfg.EvictorAnonMin)
@@ -463,7 +479,7 @@ func (a *app) ioLoop(ctx context.Context, usr2 <-chan os.Signal) {
 		switch {
 		case ctx.Err() != nil || errors.Is(err, errIORestart):
 		case errors.Is(err, iowatch.ErrNoDevice):
-			s.warnEvery(time.Now(), "device", ioNoDeviceEvery, "замер не идёт: диска из [io] device нет", err)
+			s.warnEvery(time.Now(), "device", ioNoDeviceEvery, "замер не идёт: диск не найден", err)
 			s.wait(ioReloadEvery)
 		default:
 			s.warn(time.Now(), "loop", "цикл замеров перезапускается", err)
@@ -831,6 +847,10 @@ func (s *ioService) run(cfg iowatch.Config) (err error) {
 		return errIORestart
 	}
 	return err
+}
+
+func (s *ioService) disk(name string, devices []string) {
+	s.a.log.Info("aguard io: замер диска", "disk", name, "devices", devices)
 }
 
 func (s *ioService) step(st iowatch.Step) {
