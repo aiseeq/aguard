@@ -10,7 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -154,8 +157,11 @@ func (l launcher) liveUpgrade(cfg config, now time.Time, pid, n int, args []stri
 	return true
 }
 
+// redrawPause — пауза между сужением окна и возвратом размера: claude успевает увидеть оба.
+const redrawPause = 500 * time.Millisecond
+
 // adopt — живой claude от прежнего cl (liveUpgrade): дочерний процесс по pid и его pty в консоль. finish — как у launch.
-func (l launcher) adopt(u upgrade) (*os.Process, func(), error) {
+func (l launcher) adopt(u upgrade, userAddDir bool) (*os.Process, func(), error) {
 	proc, err := os.FindProcess(u.Pid)
 	if err != nil {
 		return nil, nil, fmt.Errorf("claude pid=%d от прежнего cl: %w", u.Pid, err)
@@ -169,7 +175,7 @@ func (l launcher) adopt(u upgrade) (*os.Process, func(), error) {
 	}
 	l.console.typed.Store(u.Typed)
 	l.console.drafted.Store(!u.Clean)
-	finish, err := l.console.attach(master, nil)
+	finish, err := l.attachAdopted(master, u.Pid, userAddDir)
 	if err != nil {
 		return nil, nil, errors.Join(err, master.Close())
 	}
@@ -178,6 +184,39 @@ func (l launcher) adopt(u upgrade) (*os.Process, func(), error) {
 		l.console.report("перерисовать экран", err)
 	}
 	return proc, finish, nil
+}
+
+// attachAdopted — pty живого claude в консоль. Записи о сессии нет — беседа ещё не поднялась, claude стоит на окне
+// запуска, которое прежний cl мог не узнать (окно 2.1.355, 22.12): окна доверия смотрит и новый cl. У идущей беседы не
+// смотрит: текст окна в её истории — не окно.
+func (l launcher) attachAdopted(master *os.File, pid int, userAddDir bool) (func(), error) {
+	_, err := os.Stat(filepath.Join(l.home, ".claude", "sessions", strconv.Itoa(pid)+".json"))
+	if !errors.Is(err, fs.ErrNotExist) {
+		if err != nil {
+			l.console.report("запись сессии claude", err)
+		}
+		return l.console.attach(master, nil)
+	}
+	if err := l.console.redraw(master); err != nil {
+		l.console.report("перерисовать окно запуска", err)
+	}
+	return l.console.attachTrust(master, l.trustDir(), userAddDir, addDirsFromFlags(addDirFlags(l.home), l.home))
+}
+
+// redraw — claude рисует экран заново: на SIGWINCH при том же размере он не выводит ничего (замер 2.1.355, 22.12),
+// поэтому окно на redrawPause уже на колонку.
+func (c *console) redraw(master *os.File) error {
+	size, err := pty.GetsizeFull(c.in)
+	if err != nil {
+		return fmt.Errorf("размер окна: %w", err)
+	}
+	narrow := *size
+	narrow.Cols = max(narrow.Cols, 2) - 1
+	if err := pty.Setsize(master, &narrow); err != nil {
+		return fmt.Errorf("сузить окно: %w", err)
+	}
+	time.Sleep(redrawPause)
+	return pty.InheritSize(c.in, master)
 }
 
 // journalUpgradeFail — сбой подхвата в новом бинаре — в журнал перезапусков: по нему решается откат на прежний

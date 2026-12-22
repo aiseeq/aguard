@@ -142,6 +142,15 @@ func (c *console) start(cmd *exec.Cmd, home string, blockAddDir bool, addDirs ..
 	c.drafted.Store(false) // новый claude — поле пусто
 	c.noted.Store(false)
 	c.noteUserAddDir(blockAddDir)
+	finish, err := c.attachTrust(master, home, blockAddDir, addDirs)
+	if err != nil { // без сырого режима ввод шёл бы строками с эхом — claude не запускать
+		return nil, errors.Join(err, stopChild(cmd), master.Close())
+	}
+	return finish, nil
+}
+
+// attachTrust — attach с просмотром окон доверия на первом экране.
+func (c *console) attachTrust(master *os.File, home string, blockAddDir bool, addDirs []string) (func(), error) {
 	var trust *trustWatch
 	trust = newTrustWatchWithCallbacks(home, addDirs, func(win trustWindow) { c.handleTrustWindow(win, trust) }, trustWatchCallbacks{
 		pathError:   func(dir string, err error) { c.say(cllog.TrustPathResolveFailed(dir, err)) },
@@ -149,11 +158,10 @@ func (c *console) start(cmd *exec.Cmd, home string, blockAddDir bool, addDirs ..
 		processed:   c.trustProcessed,
 		blockAddDir: blockAddDir,
 	})
-	var watch io.Writer = trust
-	finish, err := c.attach(master, watch)
-	if err != nil { // без сырого режима ввод шёл бы строками с эхом — claude не запускать
+	finish, err := c.attach(master, trust)
+	if err != nil {
 		trust.close()
-		return nil, errors.Join(err, stopChild(cmd), master.Close())
+		return nil, err
 	}
 	return func() { finish(); trust.close() }, nil
 }

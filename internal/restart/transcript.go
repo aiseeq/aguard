@@ -539,17 +539,7 @@ func (s *transcriptScan) result(b block, raw json.RawMessage) error {
 	if err != nil {
 		return err
 	}
-	label := use.name + " «" + short(firstNonEmpty(use.input.str("description"), use.input.str("prompt"), use.input.str("command"), use.input.str("summary"))) + "»"
-	if id := res.str("backgroundTaskId"); id != "" {
-		s.tasks[id] = label
-		s.agents[id] = use.name == "Workflow"
-	}
-	if id := res.str("agentId"); id != "" && res.flag("isAsync") {
-		s.tasks[id], s.agents[id] = label, true
-	}
-	if id := res.str("resumedAgentId"); id != "" { // SendMessage поднял законченного: конец снова придёт уведомлением
-		s.tasks[id], s.agents[id], s.closed[id] = firstNonEmpty(s.tasks[id], label), true, false
-	}
+	label := s.started(use, res)
 	switch use.name {
 	case "Monitor":
 		if m := monitorStarted.FindStringSubmatch(string(b.Content)); m != nil {
@@ -580,6 +570,22 @@ func (s *transcriptScan) result(b block, raw json.RawMessage) error {
 		}
 	}
 	return nil
+}
+
+// started — вызов запустил фоновую задачу или суб-агента либо поднял законченного; возвращает подпись вызова.
+func (s *transcriptScan) started(use toolUse, res object) string {
+	label := use.name + " «" + short(firstNonEmpty(use.input.str("description"), use.input.str("prompt"), use.input.str("command"), use.input.str("summary"))) + "»"
+	if id := res.str("backgroundTaskId"); id != "" {
+		s.tasks[id] = label
+		s.agents[id] = use.name == "Workflow"
+	}
+	if id := res.str("agentId"); id != "" && res.flag("isAsync") {
+		s.tasks[id], s.agents[id] = label, true
+	}
+	if id := res.str("resumedAgentId"); id != "" { // SendMessage поднял законченного: конец снова придёт уведомлением
+		s.tasks[id], s.agents[id], s.closed[id] = firstNonEmpty(s.tasks[id], label), true, false
+	}
+	return label
 }
 
 // taskGone — TaskStop ответил ошибкой, что задача id ему неизвестна или уже не идёт: завершение в транскрипт не попало.

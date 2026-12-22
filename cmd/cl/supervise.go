@@ -123,7 +123,7 @@ func (l launcher) supervise(pre, userArgs []string) int {
 		var finish func()
 		var err error
 		if n == first && l.upgraded != nil && l.upgraded.Pid > 0 {
-			if proc, finish, err = l.adopt(*l.upgraded); err != nil {
+			if proc, finish, err = l.adopt(*l.upgraded, userAddDir); err != nil {
 				l.journalUpgradeFail(err, "выход")
 			}
 		} else {

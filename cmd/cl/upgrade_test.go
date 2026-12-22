@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -167,6 +168,73 @@ func TestLiveUpgrade(t *testing.T) {
 	}
 }
 
+// handedPty — cmd под pty, как от прежнего cl: у нового только переданный дескриптор мастера.
+func handedPty(t *testing.T, cmd *exec.Cmd) (fd int) {
+	t.Helper()
+	master, err := pty.Start(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = proc.StopChild(cmd.Process.Pid, 0, func() error { return cmd.Process.Kill() })
+		_ = cmd.Wait()
+	})
+	conn, err := master.SyscallConn()
+	if err == nil {
+		err = conn.Control(func(f uintptr) { fd, err = unix.Dup(int(f)) })
+	}
+	if err = errors.Join(err, master.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return fd
+}
+
+// Прежний cl не узнал окно доверия, claude на нём стоит: новый cl после подхвата просит кадр заново и подтверждает.
+// Беседа уже поднялась (запись о сессии есть) — тот же текст на экране не окно, клавиш нет.
+func TestAdoptConfirmsTrustWindow(t *testing.T) {
+	setTrustTiming(t, 10*time.Second, 20*time.Millisecond)
+	selected, err := filepath.Abs("testdata/trust-home-down-2.1.355.raw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	window := readTrust(t, "testdata/trust-home-2.1.355.raw")
+	for name, running := range map[string]bool{"окно запуска": false, "беседа идёт": true} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Chdir(home)
+			frame := filepath.Join(home, "frame.raw")
+			if err := os.WriteFile(frame, bytes.ReplaceAll(window, []byte("/home/alice"), []byte(home)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, tty, shown := outerTerminal(t)
+			cmd := exec.Command("sh", "-c", "stty raw -echo; "+readKey+
+				`w=$(stty size); i=0; while [ $i -lt 100 ] && [ "$(stty size)" = "$w" ]; do i=$((i+1)); sleep 0.02; done; cat "$0"; `+
+				`k=$(key 3 3); [ "$k" = 1b5b42 ] || { echo "DONE-KEYS-$k-"; exit 0; }; cat "$1"; echo "DONE-ENTER-$(key 1 3)-"`, frame, selected)
+			u := upgrade{Master: handedPty(t, cmd), Clean: true}
+			u.Pid = cmd.Process.Pid
+			if running {
+				dir := filepath.Join(home, ".claude", "sessions")
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, strconv.Itoa(u.Pid)+".json"), []byte("{}"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, finish, err := launcher{home: home, console: openConsole(tty, tty, nil)}.adopt(u, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "DONE-ENTER-0d-"
+			if running {
+				want = "DONE-KEYS--"
+			}
+			shown.wait(t, want)
+			finish()
+		})
+	}
+}
+
 // Новый cl принимает живой claude от прежнего: ввод человека — в его pty, выход claude — как у своего, на finish
 // терминал в прежнем режиме.
 func TestAdopt(t *testing.T) {
@@ -176,28 +244,13 @@ func TestAdopt(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("sh", "-c", `while read -r x; do echo "got:$x"; done; echo bye`)
-	master, err := pty.Start(cmd)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_, _ = proc.StopChild(cmd.Process.Pid, 0, func() error { return cmd.Process.Kill() })
-		_ = cmd.Wait()
-	})
-	var fd int
-	conn, err := master.SyscallConn()
-	if err == nil {
-		err = conn.Control(func(f uintptr) { fd, err = unix.Dup(int(f)) })
-	}
-	if err = errors.Join(err, master.Close()); err != nil { // у нового cl — только переданный дескриптор
-		t.Fatal(err)
-	}
+	fd := handedPty(t, cmd)
 	l := launcher{console: openConsole(tty, tty, nil)}
 	if l.console.clean() {
 		t.Error("консоль без claude ничего не знает о поле — может быть текст")
 	}
 	typed := time.Now().Add(-time.Hour).UnixNano()
-	proc, finish, err := l.adopt(upgrade{Pid: cmd.Process.Pid, Master: fd, Typed: typed, Clean: true})
+	proc, finish, err := l.adopt(upgrade{Pid: cmd.Process.Pid, Master: fd, Typed: typed, Clean: true}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
