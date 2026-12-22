@@ -26,7 +26,8 @@ const quietHelp = `aguard quiet — тишина писем сторожа се�
   ждут её конца и повторяются: forkguard, orphans.busy, io лиду
   пропадают: bgtask, remote, orphans.summary, disk о быстрой убыли места
 
-Каждую ночь с 02:00 до 09:00 ([quiet] overload) молчат письма о перегрузке и фризах: cpu, io, forkguard, btrfs.
+Каждую ночь с 02:00 до 09:00 ([quiet] overload) молчат письма о перегрузке и фризах: cpu, io и предупреждения forkguard;
+об остановленной задаче forkguard пишет и ночью.
 Остальные идут как днём, замеры и журнал пишутся. Письма из окна не откладываются до утра; перегрузка, которая
 держится и после него, — обычное письмо. quiet off это окно не снимает.
 
@@ -64,7 +65,7 @@ func (a *app) quietStatus() error {
 		if a.overloadQuiet(a.currentTime()) {
 			mark = ", идёт сейчас"
 		}
-		fmt.Fprintf(a.out, "ночное окно %s%s: письма о перегрузке и фризах (cpu, io, forkguard, btrfs) молчат\n", window, mark)
+		fmt.Fprintf(a.out, "ночное окно %s%s: письма о перегрузке и фризах (cpu, io, предупреждения forkguard) молчат\n", window, mark)
 	}
 	return nil
 }

@@ -115,24 +115,111 @@ func TestIONightFreezeDoesNotSeedRouteAfterRestart(t *testing.T) {
 	}
 }
 
+func quietIOLetters(s *ioService, lead <-chan string) (got []string) {
+	s.letters.Wait()
+	for {
+		select {
+		case msg := <-lead:
+			got = append(got, msg)
+		default:
+			return got
+		}
+	}
+}
+
+// Машинный случай из окна не идёт в маршрут и не заводит паузу дневному: сутки маршрута начинаются в 08:00, раньше
+// конца окна.
+func TestIONightMachineCaseDoesNotPauseDayCase(t *testing.T) {
+	at := overloadClock(8, 31)
+	s, lead, _ := quietIOProbe(t, &at)
+	s.cfg.DayStartHour = 8
+	machine := func(end time.Time) iowatch.Case {
+		return iowatch.Case{Start: end.Add(-12 * time.Second), End: end, DurMS: 12000}
+	}
+	s.cases = []iowatch.Case{machine(overloadClock(8, 30))}
+	s.routeReadyMachineCases(at)
+	if got := quietIOLetters(s, lead); len(got) != 0 || !s.cases[0].AlertRouted || s.route.Pending() != 0 {
+		t.Fatalf("ночной случай: письма %q, разобран %v, в паузе %d", got, s.cases[0].AlertRouted, s.route.Pending())
+	}
+	at = overloadClock(9, 6)
+	s.cases = append(s.cases, machine(overloadClock(9, 5)))
+	s.routeReadyMachineCases(at)
+	if got := quietIOLetters(s, lead); len(got) != 1 {
+		t.Fatalf("дневной случай: писем %d, нужно 1: %q", len(got), got)
+	}
+}
+
+// Фриз до окна, разобранный уже в окне: письмо лиду остаётся в журнале и утром не всплывает.
+func TestIODayFreezeRoutedAtNightStaysInJournal(t *testing.T) {
+	at := overloadClock(2, 0).Add(10 * time.Second)
+	s, lead, log := quietIOProbe(t, &at)
+	s.leadLetters.retryAfter = 20 * time.Millisecond
+	c := quietIOFreeze(overloadClock(1, 59).Add(50 * time.Second))
+	s.routeUserFreeze(&c)
+	s.letters.Wait()
+	if !strings.Contains(log.String(), "написал бы") {
+		t.Fatalf("случая нет в журнале: %s", log)
+	}
+	at = overloadClock(9, 0).Add(5 * time.Second)
+	time.Sleep(3 * s.leadLetters.retryAfter)
+	if got := quietIOLetters(s, lead); len(got) != 0 {
+		t.Fatalf("утреннее письмо о фризе 01:59: %q", got)
+	}
+}
+
+// Письмо о росте ушло днём: ночной перезапуск его утром не повторяет.
+func TestIOWeeklyGrowthNotRepeatedAfterNightRestart(t *testing.T) {
+	at := overloadClock(1, 0)
+	s, lead, _ := quietIOProbe(t, &at)
+	s.cfg.WeeklyGrowth = .5
+	s.growthPath = t.TempDir() + "/growth"
+	s.seedWeeklyGrowth(s.cfg, at)
+	s.cases = quietGrowthCases(at)
+	s.checkWeeklyGrowth(&s.cases[2], s.cfg, at)
+	if got := quietIOLetters(s, lead); len(got) != 1 {
+		t.Fatalf("письмо о росте до окна: %q", got)
+	}
+	at = overloadClock(3, 0)
+	s.growthAlertActive = false // новый процесс знает только файл
+	s.seedWeeklyGrowth(s.cfg, at)
+	at = overloadClock(9, 30)
+	s.checkWeeklyGrowth(&s.cases[2], s.cfg, at)
+	if got := quietIOLetters(s, lead); len(got) != 0 {
+		t.Fatalf("повтор письма о росте: %q", got)
+	}
+}
+
+func quietGrowthCases(at time.Time) []iowatch.Case {
+	var cases []iowatch.Case
+	for _, ago := range []time.Duration{8 * 24 * time.Hour, time.Hour, 30 * time.Minute} {
+		cases = append(cases, iowatch.Case{Start: at.Add(-ago), End: at.Add(-ago), DurMS: 3000})
+	}
+	return cases
+}
+
+// Рост замечен в окне: письмо ждёт утра, и перезапуск его не теряет — ни ночной, ни сразу после окна.
 func TestIONightWeeklyGrowthSurvivesRestart(t *testing.T) {
+	for _, restart := range []time.Time{overloadClock(5, 0), overloadClock(9, 1)} {
+		t.Run(restart.Format("15:04"), func(t *testing.T) { nightGrowthRestart(t, restart) })
+	}
+}
+
+func nightGrowthRestart(t *testing.T, restart time.Time) {
 	at := overloadClock(4, 0)
 	s, lead, _ := quietIOProbe(t, &at)
 	s.cfg.WeeklyGrowth = .5
 	s.growthPath = t.TempDir() + "/growth"
-	s.cases = []iowatch.Case{
-		{Start: at.Add(-8 * 24 * time.Hour), End: at.Add(-8 * 24 * time.Hour), DurMS: 3000},
-		{Start: at.Add(-time.Hour), End: at.Add(-time.Hour), DurMS: 3000},
-		{Start: at.Add(-30 * time.Minute), End: at.Add(-30 * time.Minute), DurMS: 3000},
-	}
+	s.seedWeeklyGrowth(s.cfg, at) // запуск до роста
+	s.cases = quietGrowthCases(at)
 	s.checkWeeklyGrowth(&s.cases[2], s.cfg, at)
 	if s.growthAlertActive {
 		t.Fatal("недельный рост пометился сообщённым в ночном окне")
 	}
-	at = overloadClock(5, 0)
+	at = restart
+	s.growthAlertActive = true // новый процесс знает только файл
 	s.seedWeeklyGrowth(s.cfg, at)
 	if s.growthAlertActive {
-		t.Fatal("засев в окне пометил недельный рост сообщённым")
+		t.Fatal("засев пометил недельный рост сообщённым")
 	}
 	at = overloadClock(9, 30)
 	s.checkWeeklyGrowth(&s.cases[2], s.cfg, at)
@@ -143,6 +230,6 @@ func TestIONightWeeklyGrowthSurvivesRestart(t *testing.T) {
 			t.Fatalf("неожиданное письмо после окна: %s", msg)
 		}
 	default:
-		t.Fatal("письмо о недельном росте потеряно после перезапуска в ночном окне")
+		t.Fatal("письмо о недельном росте потеряно после перезапуска")
 	}
 }

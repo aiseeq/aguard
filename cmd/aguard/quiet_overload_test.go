@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -49,7 +50,7 @@ func TestOverloadWindowMutesOnlyOverloadLetters(t *testing.T) {
 	}{
 		{1, 59, "cpu.summary", false}, {2, 0, "cpu.summary", true}, {8, 59, "cpu.owner", true}, {9, 0, "cpu.summary", false},
 		{4, 0, "cpu.day", true}, {4, 0, "cpu.stray", true}, {4, 0, "cpu.stray_copy", true}, {4, 0, "io.urgent", true},
-		{4, 0, "io.machine", true}, {4, 0, "forkguard.stopped", true}, {4, 0, "btrfs.threshold", true},
+		{4, 0, "io.machine", true}, {4, 0, "forkguard.warned", true}, {4, 0, "forkguard.stopped", false}, {4, 0, "btrfs.threshold", false},
 		{4, 0, "cpu.underload", false}, {4, 0, "queue.wake", false}, {4, 0, "night.digest", false},
 		{4, 0, "liveness.stuck", false}, {4, 0, "disk.low_free", false}, {4, 0, "pressure.failure", false},
 	} {
@@ -174,7 +175,7 @@ func TestOverloadWindowSkipsHeldForkguardFlush(t *testing.T) {
 	if err := os.WriteFile(a.quietPath(), state, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	a.forkguardHold("lead", "отложенная лавина")
+	a.forkguardHold(forkguardWarned, "lead", "отложенная лавина")
 	if got := len(a.forkguardHeldQueue().letters); got != 1 {
 		t.Fatalf("письмо до окна не отложено: %d", got)
 	}
@@ -197,6 +198,44 @@ func TestOverloadWindowSkipsHeldForkguardFlush(t *testing.T) {
 	if got := len(a.forkguardHeldQueue().letters); got != 1 {
 		t.Fatalf("письмо снято с паузы в окне: %d", got)
 	}
+}
+
+// Об остановке задачи пишут и ночью: своей, на PC и отложенной тишиной; предупреждение рядом ждёт конца окна.
+func TestOverloadWindowPassesForkguardStop(t *testing.T) {
+	at := overloadClock(4, 0)
+	a, _ := overloadApp(t, &at)
+	received := liveNamed(t, a, "lead")["lead"]
+	a.forkguardAlive = a.reg.Alive
+	a.workerJobsDir = t.TempDir()
+	expect := func(want string) {
+		t.Helper()
+		select {
+		case msg := <-received:
+			if !strings.Contains(msg, want) {
+				t.Fatalf("письмо %q, нужно %q", msg, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("письмо %q ночью не пришло", want)
+		}
+	}
+	a.forkguardLetter(forkguard.Decision{Unit: forkguard.Unit{Name: "worker-x-command.scope"}, Stopping: true}, "действие выполнено", "lead")
+	expect("действие выполнено")
+	a.forkguardExec = func(context.Context, string, ...string) error { return nil }
+	stop := forkguardEvent{TaskID: "1222-1801-x", Decision: forkguard.Decision{Unit: forkguard.Unit{Name: "worker-proj.0123456789abcdef.scope"}, Reason: "лавина PC"}}
+	if err := a.forkguardHandlePCEvent(&config.ForkguardConfig{Mode: "act", Lead: "lead"}, stop, false); err != nil {
+		t.Fatal(err)
+	}
+	expect("worker stop 1222-1801-x")
+	a.forkguardHold(forkguardWarned, "lead", "отложенное предупреждение")
+	a.forkguardHold(forkguardStopped, "lead", "отложенная остановка")
+	a.forkguardFlushHeld("lead")
+	expect("отложенная остановка")
+	if held := a.forkguardHeldQueue().letters; len(held) != 1 || held[0].Kind != forkguardWarned {
+		t.Fatalf("в окне должно остаться одно предупреждение: %+v", held)
+	}
+	at = overloadClock(9, 1)
+	a.forkguardFlushHeld("lead")
+	expect("отложенное предупреждение")
 }
 
 func TestOverloadWindowStatusAndConfig(t *testing.T) {

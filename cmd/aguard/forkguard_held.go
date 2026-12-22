@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/guide"
 	"github.com/aiseeq/aguard/internal/record"
 )
 
@@ -18,8 +20,9 @@ const forkguardHeldEvery = 5 * time.Second
 
 // forkguardHeldLetter — письмо forkguard, отложенное тишиной.
 type forkguardHeldLetter struct {
-	To      string `json:"to"`
-	Message string `json:"message"`
+	Kind    guide.Kind `json:"kind"`
+	To      string     `json:"to"`
+	Message string     `json:"message"`
 }
 
 // forkguardHeldLetters — отложенные письма; файл — их копия на случай перезапуска демона.
@@ -40,7 +43,7 @@ func (a *app) forkguardHeldQueue() *forkguardHeldLetters {
 	return &a.forkguardLetters.held
 }
 
-func (a *app) forkguardHold(to, msg string) {
+func (a *app) forkguardHold(kind guide.Kind, to, msg string) {
 	held := a.forkguardHeldQueue()
 	held.mu.Lock()
 	defer held.mu.Unlock()
@@ -48,7 +51,7 @@ func (a *app) forkguardHold(to, msg string) {
 		a.log.Warn("forkguard letters dropped in quiet mode", "to", to, "limit", forkguardLetterQueueLimit)
 		return
 	}
-	held.letters = append(held.letters, forkguardHeldLetter{To: to, Message: msg})
+	held.letters = append(held.letters, forkguardHeldLetter{Kind: kind, To: to, Message: msg})
 	a.forkguardSaveHeld(held.letters)
 }
 
@@ -98,21 +101,28 @@ func (a *app) forkguardHeldLoop(ctx context.Context, lead string) {
 	}
 }
 
+// next — первое письмо, которое можно отправить, и его место; в ночном окне (night) предупреждения ждут его конца.
+// Письма из файла прежней версии вида не имеют и идут без ожидания.
+func (h *forkguardHeldLetters) next(night bool) (forkguardHeldLetter, int, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	at := slices.IndexFunc(h.letters, func(l forkguardHeldLetter) bool { return !night || l.Kind != forkguardWarned })
+	if at < 0 {
+		return forkguardHeldLetter{}, 0, false
+	}
+	return h.letters[at], at, true
+}
+
 // forkguardFlushHeld — отложенные письма, если тишина кончилась. Не дошедшее до хозяина идёт лиду; не дошедшее и ему
 // не повторяется, как и обычное письмо forkguard.
 func (a *app) forkguardFlushHeld(lead string) {
-	if a.overloadQuiet(a.currentTime()) {
-		return
-	}
+	night := a.overloadQuiet(a.currentTime())
 	held := a.forkguardHeldQueue()
 	for {
-		held.mu.Lock()
-		if len(held.letters) == 0 {
-			held.mu.Unlock()
+		letter, at, ok := held.next(night)
+		if !ok {
 			return
 		}
-		letter := held.letters[0]
-		held.mu.Unlock()
 		if _, active, err := a.readQuiet(); err != nil || active {
 			return
 		}
@@ -121,10 +131,10 @@ func (a *app) forkguardFlushHeld(lead string) {
 			a.log.Warn("forkguard session registry", "err", err)
 			return
 		}
-		err = a.forkguardDeliver(alive, letter.To, letter.Message)
+		err = a.forkguardDeliver(alive, letter.Kind, letter.To, letter.Message)
 		if err != nil && !errors.Is(err, errQuiet) && lead != "" && letter.To != lead {
 			a.log.Warn("forkguard letter failed", "to", letter.To, "err", err)
-			err = a.forkguardDeliver(alive, lead, fmt.Sprintf("%s Хозяину %s не доставлено: %v.", letter.Message, letter.To, err))
+			err = a.forkguardDeliver(alive, letter.Kind, lead, fmt.Sprintf("%s Хозяину %s не доставлено: %v.", letter.Message, letter.To, err))
 		}
 		if errors.Is(err, errQuiet) {
 			return
@@ -133,7 +143,7 @@ func (a *app) forkguardFlushHeld(lead string) {
 			a.log.Warn("forkguard letter failed", "to", letter.To, "err", err)
 		}
 		held.mu.Lock()
-		held.letters = held.letters[1:]
+		held.letters = slices.Delete(held.letters, at, at+1)
 		a.forkguardSaveHeld(held.letters)
 		held.mu.Unlock()
 	}

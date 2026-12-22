@@ -1136,13 +1136,15 @@ func weeklyGrowth(current, previous int, threshold float64) bool {
 	return current > previous && float64(current) >= float64(previous)*(1+threshold)
 }
 
-// seedWeeklyGrowth records the current level at startup so old cases cannot trigger a new letter.
+// seedWeeklyGrowth — рост, о котором письмо уже было, после перезапуска не повторяется, а замеченный в ночном окне
+// ждёт утра. Без файла прошлого запуска рост считается старым: письма о нём не будет.
 func (s *ioService) seedWeeklyGrowth(cfg iowatch.Config, now time.Time) {
-	if current, previous := s.weeklyCounts(cfg, now); !s.a.overloadQuiet(now) && weeklyGrowth(current, previous, cfg.WeeklyGrowth) {
-		s.growthAlertActive = true
-	} else {
-		s.growthAlertActive = false
+	current, previous := s.weeklyCounts(cfg, now)
+	saved, err := os.ReadFile(s.growthPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		s.a.warn("io", "прочитать состояние недельного роста", "err", err)
 	}
+	s.growthAlertActive = weeklyGrowth(current, previous, cfg.WeeklyGrowth) && string(saved) != growthInactive
 	s.persistGrowthEpisode()
 }
 
@@ -1171,10 +1173,16 @@ func (s *ioService) checkWeeklyGrowth(c *iowatch.Case, cfg iowatch.Config, now t
 	s.sendLeadLetter(cfg, ioroute.WhyMachine, msg, 0, now)
 }
 
+// Содержимое файла weekly-growth-alert: было ли письмо о нынешнем росте.
+const (
+	growthActive   = "active\n"
+	growthInactive = "inactive\n"
+)
+
 func (s *ioService) persistGrowthEpisode() {
-	state := "inactive\n"
+	state := growthInactive
 	if s.growthAlertActive {
-		state = "active\n"
+		state = growthActive
 	}
 	if err := os.WriteFile(s.growthPath, []byte(state), 0o600); err != nil {
 		s.a.warn("io", "сохранить состояние недельного роста", "err", err)
@@ -1184,7 +1192,6 @@ func (s *ioService) persistGrowthEpisode() {
 // routeOne — закрытый случай в маршрут; c — запись в кеше службы: хозяин не в сети сохраняется с ней для засева.
 func (s *ioService) routeOne(c *iowatch.Case) {
 	if s.quietRoute(c.End) {
-		c.AlertRouted = true
 		return
 	}
 	rc, err := s.ownerFinder().routeCase(c)
@@ -1356,8 +1363,9 @@ func (s *ioService) act(acts []ioroute.Action) {
 	}
 }
 
+// sendLeadLetter — письмо лиду с повтором; в режиме log и в ночном окне — только строка журнала.
 func (s *ioService) sendLeadLetter(cfg iowatch.Config, why ioroute.Why, msg string, dur int64, at time.Time) {
-	if cfg.Mode == iowatch.ModeLog {
+	if cfg.Mode == iowatch.ModeLog || s.a.overloadQuiet(s.a.currentTime()) {
 		s.letters.Go(func() {
 			defer s.a.recoverIOLetter()
 			s.a.ioLogLetter(cfg.Lead, string(why), msg, dur)
