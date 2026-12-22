@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -18,6 +20,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/disk"
+	"github.com/aiseeq/aguard/internal/mounts"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/statefile"
 	"github.com/aiseeq/aguard/internal/track"
@@ -139,7 +142,7 @@ func TestDiskFreeOneRecipientAndDailyMark(t *testing.T) {
 	cfg := disk.Default()
 	cfg.Lead, cfg.FreeTell, cfg.FreeMode, cfg.FreeMin = "lead", []string{"git-admin"}, disk.FreeAlert, 150<<30
 	now := time.Date(2026, 10, 31, 12, 0, 0, 0, time.Local)
-	if err := a.diskFree(&cfg, &disk.State{}, now, 140<<30); err != nil {
+	if err := a.diskFree(&cfg, &disk.State{}, now, 140<<30, "/home", "free.json", true, nil); err != nil {
 		t.Fatal(err)
 	}
 	letter(t, got["git-admin"], "единственное письмо git-admin")
@@ -175,10 +178,182 @@ func TestDiskFreeOneRecipientAndDailyMark(t *testing.T) {
 	if removed != 1 {
 		t.Fatalf("из реестра удалено записей git-admin: %d, ждали 1", removed)
 	}
-	if err := a.diskFree(&cfg, &disk.State{}, now.Add(time.Hour), 140<<30); err != nil {
+	if err := a.diskFree(&cfg, &disk.State{}, now.Add(time.Hour), 140<<30, "/home", "free.json", true, nil); err != nil {
 		t.Fatal(err)
 	}
 	noLetter(t, got["lead"], "лиду после смены адресата в течение суток")
+}
+
+func TestDiskFreeNewFilesystemSeedsWithoutLetter(t *testing.T) {
+	a, _ := diskRouteApp(t)
+	got := liveNamed(t, a, "lead")
+	cfg := disk.Default()
+	cfg.Lead, cfg.FreeMode, cfg.FreeMin = "lead", disk.FreeAlert, 150<<30
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.Local)
+	if err := a.diskFree(&cfg, &disk.State{}, now, 140<<30, "/mnt/agents", "fs-agents-free.json", false,
+		[]string{"/mnt/agents/cache"}); err != nil {
+		t.Fatal(err)
+	}
+	noLetter(t, got["lead"], "первый замер новой файловой системы")
+	told, err := disk.LoadFreeTold(filepath.Join(a.dir("disk"), "fs-agents-free.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(told) != 0 {
+		t.Fatalf("новое состояние должно только запомнить диск: %v", told)
+	}
+}
+
+func TestDiskFreeSignalsAreIndependentByFilesystem(t *testing.T) {
+	for _, tc := range []struct {
+		name, lowDisk, quietDisk string
+	}{
+		{name: "agents low", lowDisk: "/mnt/agents", quietDisk: "/home"},
+		{name: "system low", lowDisk: "/home", quietDisk: "/mnt/agents"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _ := diskRouteApp(t)
+			got := liveNamed(t, a, "lead")
+			cfg := disk.Default()
+			cfg.Lead, cfg.FreeMode, cfg.FreeMin = "lead", disk.FreeAlert, 150<<30
+			now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.Local)
+			stateName := func(name string) string {
+				if name == "/home" {
+					return "free.json"
+				}
+				return "fs-mnt-agents-free.json"
+			}
+			if err := a.diskFree(&cfg, &disk.State{}, now, 200<<30, tc.quietDisk, stateName(tc.quietDisk), true, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.diskFree(&cfg, &disk.State{}, now, 140<<30, tc.lowDisk, stateName(tc.lowDisk), true, nil); err != nil {
+				t.Fatal(err)
+			}
+			msg := letter(t, got["lead"], "сигнал низкого места")
+			if !strings.Contains(msg, "на "+tc.lowDisk+" свободно") || strings.Contains(msg, "на "+tc.quietDisk+" свободно") {
+				t.Fatalf("письмо не привязано к нужной ФС: %s", msg)
+			}
+			noLetter(t, got["lead"], "повтор или сигнал тихой ФС")
+		})
+	}
+}
+
+func TestDiskFilesystemSignalsContinuesAfterUnavailableFilesystem(t *testing.T) {
+	a, _ := testIOApp(t)
+	if err := os.MkdirAll(a.dir("disk"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default(a.home)
+	cfg.Disk.FreeMode = disk.FreeOff
+	filesystems := []disk.Filesystem{
+		{Mount: mounts.Mount{ID: 1, Dev: 1, Point: "/"}, Entries: []string{a.home + "/cache"}},
+		{Mount: mounts.Mount{ID: 2, Parent: 1, Dev: 2, Point: "/mnt/agents"}, Entries: []string{"/mnt/agents/cache"}},
+	}
+	// Системная ФС отсутствует в карте после ошибки измерения; доступная вторая ФС всё равно сохраняет прогноз.
+	a.diskFilesystemSignals(&cfg, &disk.State{}, time.Now(), diskMeasurements{
+		Filesystems: filesystems, NameByDev: map[uint64]string{1: "/home", 2: "/mnt/agents"},
+		FreeByDisk: map[string]int64{"/mnt/agents": 800 << 30},
+	})
+	if _, err := os.Stat(filepath.Join(a.dir("disk"), "forecast.json")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("недоступный /home породил прогноз: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(a.dir("disk"), "fs-mnt-agents-forecast.json")); err != nil {
+		t.Fatalf("сигнал доступной ФС не сохранён: %v", err)
+	}
+}
+
+func TestDiskTemporaryPassMatchesDF(t *testing.T) {
+	a, _ := testIOApp(t)
+	list, err := mounts.Read("/proc/self/mountinfo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{a.home}
+	if info, err := os.Stat("/mnt/agents"); err == nil && info.IsDir() {
+		paths = append(paths, "/mnt/agents")
+	}
+	filesystems := disk.Filesystems(list, paths)
+	freeByDisk := make(map[string]int64, len(filesystems))
+	diskByPath := make(map[string]string)
+	for _, fs := range filesystems {
+		name := fs.Mount.Point
+		if m, ok := mounts.Holding(list, a.home); ok && m.Dev == fs.Mount.Dev {
+			name = "/home"
+		}
+		got, err := disk.Free(fs.Mount.Point)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := exec.Command("df", "-B1", "--output=avail", fs.Mount.Point).Output()
+		if err != nil {
+			t.Fatalf("df %s: %v", fs.Mount.Point, err)
+		}
+		want, err := strconv.ParseInt(strings.TrimSpace(string(out[strings.IndexByte(string(out), '\n')+1:])), 10, 64)
+		if err != nil || got != want {
+			t.Fatalf("свободное место %s: statfs=%d df=%d parse=%v", name, got, want, err)
+		}
+		freeByDisk[name] = got
+		for _, path := range fs.Entries {
+			diskByPath[path] = name
+		}
+	}
+	cfg := disk.Default()
+	cfg.Walk = 0
+	st := &disk.State{}
+	if _, _, err := st.PassDisks(&cfg, time.Now(), freeByDisk, diskByPath,
+		func() ([]string, error) { return paths, nil },
+		func(entries []string) map[string]disk.Usage {
+			usage := make(map[string]disk.Usage, len(entries))
+			for _, path := range entries {
+				usage[path] = disk.Usage{}
+			}
+			return usage
+		}, func(string) (string, string) { return "", "" }); err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	if err := st.SaveFrequent(statePath); err != nil {
+		t.Fatal(err)
+	}
+	loaded, _, err := disk.LoadRound(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(freeByDisk) > 1 && len(loaded.DiskFree) != len(freeByDisk)-1 {
+		t.Fatalf("временный round.json не сохранил второй ряд: free=%v state=%+v", freeByDisk, loaded.DiskFree)
+	}
+}
+
+func TestDiskForPathUsesContainingTrackedEntry(t *testing.T) {
+	got, err := diskForPath("/home/u/.cache/akit/repo/worktree", map[string]string{
+		"/home/u/.cache/akit":   "/mnt/agents",
+		"/home/u/.cache/claude": "/home",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "/mnt/agents" {
+		t.Fatalf("вложенный след получил ФС %q, ждали /mnt/agents", got)
+	}
+}
+
+func TestDiskForPathBreaksEqualLengthTiesByPath(t *testing.T) {
+	got, err := diskForPath("/home/user/cache/item", map[string]string{
+		"/home/user/cache/": "/mnt/agents",
+		"/home/user/cache":  "/home",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "/home" {
+		t.Fatalf("равные пути выбраны неустойчиво: %q", got)
+	}
+}
+
+func TestDiskForPathReturnsRelativePathError(t *testing.T) {
+	if _, err := diskForPath("/home/user/cache/item", map[string]string{"relative": "/mnt/agents"}); err == nil {
+		t.Fatal("ошибка filepath.Rel потерялась")
+	}
 }
 
 func TestDiskFreeEmptyTellGoesToLead(t *testing.T) {
@@ -186,7 +361,7 @@ func TestDiskFreeEmptyTellGoesToLead(t *testing.T) {
 	got := liveNamed(t, a, "lead")
 	cfg := disk.Default()
 	cfg.Lead, cfg.FreeTell, cfg.FreeMode, cfg.FreeMin = "lead", nil, disk.FreeAlert, 150<<30
-	if err := a.diskFree(&cfg, &disk.State{}, time.Now(), 140<<30); err != nil {
+	if err := a.diskFree(&cfg, &disk.State{}, time.Now(), 140<<30, "/home", "free.json", true, nil); err != nil {
 		t.Fatal(err)
 	}
 	letter(t, got["lead"], "лиду при пустом free_tell")
@@ -293,6 +468,30 @@ func TestDiskRoundRestartPreservesFreeAndTold(t *testing.T) {
 	}
 }
 
+func TestDiskRoundStateLoadsSizesForLowAdditionalFilesystem(t *testing.T) {
+	a, _ := testIOApp(t)
+	if err := os.MkdirAll(a.dir("disk"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(a.dir("disk"), "state.json")
+	full := &disk.State{Sizes: map[string][]disk.Point{"/mnt/agents/cache": {{At: time.Now(), Bytes: 123}}}}
+	if err := full.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	a.diskLoadRound = func(string) (*disk.State, bool, error) {
+		return &disk.State{Sizes: map[string][]disk.Point{}}, false, nil
+	}
+	cfg := config.Default(a.home)
+	cfg.Disk.FreeMode, cfg.Disk.FreeMin = disk.FreeAlert, 100
+	got, err := a.diskRoundState(path, &cfg, time.Now(), map[string]int64{"/home": 200, "/mnt/agents": 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Sizes["/mnt/agents/cache"][0].Bytes != 123 {
+		t.Fatalf("низкое место на второй ФС не загрузило размеры: %+v", got.Sizes)
+	}
+}
+
 func TestDiskRoundReloadsExternalRoundState(t *testing.T) {
 	a, _ := testIOApp(t)
 	if err := os.MkdirAll(a.dir("disk"), 0o700); err != nil {
@@ -358,7 +557,7 @@ func TestDiskRoundReloadsExternalWalkState(t *testing.T) {
 	if err := initial.Save(statePath); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.diskRoundState(statePath, &cfg, now, 100); err != nil {
+	if _, err := a.diskRoundState(statePath, &cfg, now, map[string]int64{"/home": 100}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -368,7 +567,7 @@ func TestDiskRoundReloadsExternalWalkState(t *testing.T) {
 		t.Fatal(err)
 	}
 	setDiskMtime(t, statePath, now.Add(time.Minute))
-	if _, err := a.diskRoundState(statePath, &cfg, now, 100); err != nil {
+	if _, err := a.diskRoundState(statePath, &cfg, now, map[string]int64{"/home": 100}); err != nil {
 		t.Fatal(err)
 	}
 	if got := a.diskState.Sizes["/external"]; len(got) != 1 || got[0].Bytes != 321 {
@@ -828,7 +1027,7 @@ func TestDiskFreeLetterKindAndAccounting(t *testing.T) {
 	got := liveNamed(t, a, "lead")
 	cfg := disk.Default()
 	cfg.Lead, cfg.FreeTell, cfg.FreeMode, cfg.FreeMin = "lead", nil, disk.FreeAlert, 150<<30
-	if err := a.diskFree(&cfg, &disk.State{}, time.Now(), 140<<30); err != nil {
+	if err := a.diskFree(&cfg, &disk.State{}, time.Now(), 140<<30, "/home", "free.json", true, nil); err != nil {
 		t.Fatal(err)
 	}
 	letter(t, got["lead"], "о месте")

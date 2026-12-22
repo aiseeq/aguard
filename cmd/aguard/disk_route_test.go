@@ -165,7 +165,7 @@ func TestDiskFreeOfflineFreeTellSendsOnlyToLead(t *testing.T) {
 		t.Fatal("git-admin неожиданно остался в реестре")
 	}
 	cfg := alertDiskConfig()
-	if err := a.diskFree(&cfg, &disk.State{}, time.Now(), 100<<30); err != nil {
+	if err := a.diskFree(&cfg, &disk.State{}, time.Now(), 100<<30, "/home", "free.json", true, nil); err != nil {
 		t.Fatal(err)
 	}
 	letter(t, got["lead"], "единственное письмо лиду при недоступном git-admin")
@@ -180,7 +180,7 @@ func TestDiskFreeAndForecastFailedDeliveryRetryAfterFreeRetry(t *testing.T) {
 		deadSocket(t, a, "git-admin")
 		cfg := alertDiskConfig()
 		now := time.Now()
-		if err := a.diskFree(&cfg, &disk.State{}, now, 100<<30); err != nil {
+		if err := a.diskFree(&cfg, &disk.State{}, now, 100<<30, "/home", "free.json", true, nil); err != nil {
 			t.Fatal(err)
 		}
 		told, err := disk.LoadFreeTold(filepath.Join(a.dir("disk"), "free.json"))
@@ -199,7 +199,7 @@ func TestDiskFreeAndForecastFailedDeliveryRetryAfterFreeRetry(t *testing.T) {
 		cfg := alertDiskConfig()
 		now := time.Now()
 		path := forecastSeries(t, a, now)
-		if err := a.diskForecast(&cfg, now, 260<<30); err != nil {
+		if err := a.diskForecast(&cfg, now, 260<<30, "/home", "forecast.json", nil); err != nil {
 			t.Fatal(err)
 		}
 		st, err := disk.LoadForecast(path)
@@ -1100,14 +1100,14 @@ func TestDiskForecastLetterDailyAndLineOnChange(t *testing.T) {
 	if err := st.Save(path); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.diskForecast(&cfg, now, 260<<30); err != nil {
+	if err := a.diskForecast(&cfg, now, 260<<30, "/home", "forecast.json", nil); err != nil {
 		t.Fatal(err)
 	}
 	if m := letter(t, got["git-admin"], "git-admin"); !strings.Contains(m, "~11 ч до 150 ГБ") {
 		t.Fatalf("письмо git-admin: %s", m)
 	}
 	noLetter(t, got["lead"], "лиду при живом git-admin")
-	if err := a.diskForecast(&cfg, now.Add(time.Minute), 260<<30-160<<20); err != nil {
+	if err := a.diskForecast(&cfg, now.Add(time.Minute), 260<<30-160<<20, "/home", "forecast.json", nil); err != nil {
 		t.Fatal(err)
 	}
 	noLetter(t, got["lead"], "второе за сутки")
@@ -1123,7 +1123,7 @@ func TestDiskForecastLetterDailyAndLineOnChange(t *testing.T) {
 		t.Fatalf("строки прогноза: %q", lines)
 	}
 	// Убыль встала: вывод сменился — строка «прогноза нет».
-	if err := a.diskForecast(&cfg, now.Add(2*time.Hour), 260<<30); err != nil {
+	if err := a.diskForecast(&cfg, now.Add(2*time.Hour), 260<<30, "/home", "forecast.json", nil); err != nil {
 		t.Fatal(err)
 	}
 	lines = nil
@@ -1290,7 +1290,7 @@ func TestDiskForecastLogModeNoLetter(t *testing.T) {
 	cfg.Mode = disk.ModeLog
 	now := time.Now()
 	forecastSeries(t, a, now)
-	if err := a.diskForecast(&cfg, now, 260<<30); err != nil {
+	if err := a.diskForecast(&cfg, now, 260<<30, "/home", "forecast.json", nil); err != nil {
 		t.Fatal(err)
 	}
 	noLetter(t, got["lead"], "лиду в режиме log")
@@ -1316,7 +1316,7 @@ func TestDiskForecastOfflineRecipientUsesLeadOncePerDay(t *testing.T) {
 		}
 		return st.Told
 	}
-	if err := a.diskForecast(&cfg, now, 260<<30); err != nil {
+	if err := a.diskForecast(&cfg, now, 260<<30, "/home", "forecast.json", nil); err != nil {
 		t.Fatal(err)
 	}
 	letter(t, got["lead"], "лиду")
@@ -1324,10 +1324,10 @@ func TestDiskForecastOfflineRecipientUsesLeadOncePerDay(t *testing.T) {
 		t.Fatalf("отметки: %v", tl)
 	}
 	// Через час прогноз остаётся ниже порога, но отметка не зависит от смены выбранного адресата.
-	if err := a.diskForecast(&cfg, now.Add(30*time.Minute), 255<<30); err != nil {
+	if err := a.diskForecast(&cfg, now.Add(30*time.Minute), 255<<30, "/home", "forecast.json", nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.diskForecast(&cfg, now.Add(time.Hour), 250<<30); err != nil {
+	if err := a.diskForecast(&cfg, now.Add(time.Hour), 250<<30, "/home", "forecast.json", nil); err != nil {
 		t.Fatal(err)
 	}
 	noLetter(t, got["lead"], "лиду раньше суток")
@@ -1353,7 +1353,7 @@ func TestDiskForecastLetterGrewOnly(t *testing.T) {
 	if err := disk.NewStore(a.dir("disk")).Append(recs); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.diskForecast(&cfg, now, 260<<30); err != nil {
+	if err := a.diskForecast(&cfg, now, 260<<30, "/home", "forecast.json", nil); err != nil {
 		t.Fatal(err)
 	}
 	m := letter(t, got["lead"], "лиду")

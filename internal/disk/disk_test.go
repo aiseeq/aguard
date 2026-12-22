@@ -767,7 +767,7 @@ func TestLowFreeMessage(t *testing.T) {
 		paths[0]: {{Bytes: 300 << 30}}, paths[1]: {{Bytes: 5 << 30}},
 		paths[2]: {{Bytes: 1 << 30}}, paths[3]: {{Bytes: 1 << 20}},
 	}}
-	msg := s.LowFreeMessage(&c, 140<<30, home)
+	msg := s.LowFreeMessage(&c, 140<<30, home, "/home")
 	for _, want := range []string{"свободно 140", "порога 150", "~/.cache/go-build 300", "~/.cache/glint 5", "~/.local/state/x 1"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("в письме нет %q: %s", want, msg)
@@ -776,7 +776,7 @@ func TestLowFreeMessage(t *testing.T) {
 	if strings.Contains(msg, "small") {
 		t.Fatalf("в письме больше трёх записей: %s", msg)
 	}
-	if msg := (&State{}).LowFreeMessage(&c, 140<<30, home); !strings.Contains(msg, "обхода записей ещё не было") {
+	if msg := (&State{}).LowFreeMessage(&c, 140<<30, home, "/home"); !strings.Contains(msg, "обхода записей ещё не было") {
 		t.Fatalf("письмо без обхода: %s", msg)
 	}
 }
@@ -802,7 +802,7 @@ func TestLowFreeMessageNearMin(t *testing.T) {
 		{140 << 30, "свободно 140 ГБ — меньше порога 150 ГБ"},
 	}
 	for _, tc := range cases {
-		if msg := s.LowFreeMessage(&c, tc.free, home); !strings.Contains(msg, tc.want) || !strings.Contains(msg, "по обходу 01.12 15:40: ~/big 79 ГБ") ||
+		if msg := s.LowFreeMessage(&c, tc.free, home, "/home"); !strings.Contains(msg, tc.want) || !strings.Contains(msg, "по обходу 01.12 15:40: ~/big 79 ГБ") ||
 			!strings.Contains(msg, "выше порога с запасом 5.0 ГБ непрерывно 2 ч") {
 			t.Errorf("свободно %d Б: ждал %q, время обхода и запас: %s", tc.free, tc.want, msg)
 		}
@@ -869,7 +869,7 @@ func TestLowFreeMessageSkipsRemovedEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	msg := s.LowFreeMessage(&c, 100<<30, home)
+	msg := s.LowFreeMessage(&c, 100<<30, home, "/home")
 	if strings.Contains(msg, "largest") {
 		t.Fatalf("удалённая запись попала в письмо: %s", msg)
 	}

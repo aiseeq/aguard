@@ -25,6 +25,7 @@ import (
 	"github.com/aiseeq/aguard/internal/disk"
 	"github.com/aiseeq/aguard/internal/guide"
 	"github.com/aiseeq/aguard/internal/iowatch"
+	"github.com/aiseeq/aguard/internal/mounts"
 	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/aguard/internal/policy"
@@ -164,23 +165,31 @@ func (a *app) diskProjects() (map[string]string, error) {
 // Остановка демона посреди обхода — проход бросается без записи: неполный замер дал бы ложные сигналы и следы.
 func (a *app) diskRound(ctx context.Context, cfg *config.Config) error {
 	now := time.Now()
-	free, err := disk.Free(a.home)
+	entries, entriesErr := cfg.Disk.Entries()
+	if entriesErr != nil {
+		a.warn("disk", "записи", "err", entriesErr)
+	}
+	mountList, err := mounts.Read("/proc/self/mountinfo")
 	if err != nil {
 		return err
+	}
+	measurements := collectDiskMeasurements(a.home, entries, mountList)
+	for _, failure := range measurements.FreeFailures {
+		a.warn("disk", "свободное место на "+failure.Name, "err", failure.Err)
 	}
 	statePath := filepath.Join(a.dir("disk"), "state.json")
-	st, err := a.diskRoundState(statePath, cfg, now, free)
+	st, err := a.diskRoundState(statePath, cfg, now, measurements.FreeByDisk)
 	if err != nil {
 		return err
 	}
-	a.diskFreeSignals(cfg, st, now, free)
+	a.diskFilesystemSignals(cfg, st, now, measurements)
 	owners, err := a.diskOwners(cfg)
 	if err != nil { // холодный старт с битой таблицей имён: обход ждёт, состояние не тронуто — следующий проход повторит
 		return err
 	}
 	// Пауза обхода на занятой машине — internal/yield (общая с замером слежения).
 	yielder := a.pressureYielder("disk", func(err error) { a.warn("disk", "замер машины для паузы обхода", "err", err) }, cfg.Lead, cfg.SendAuth)
-	walkReason := st.WalkDue(&cfg.Disk, now, free)
+	walkReason := st.WalkDueDisks(&cfg.Disk, now, measurements.FreeByDisk)
 	var yieldErr error
 	measure := func(entries []string) map[string]disk.Usage {
 		usage, err := a.measureDiskEntries(ctx, cfg, entries, walkReason, now, yielder)
@@ -189,19 +198,9 @@ func (a *app) diskRound(ctx context.Context, cfg *config.Config) error {
 		}
 		return usage
 	}
-	recs, usage, err := st.Pass(&cfg.Disk, now, free, cfg.Disk.Entries, measure, owners.Of)
-	if ctx.Err() != nil {
-		// Pass обновляет состояние до окончания обхода; остановка демона должна отбросить эти частичные изменения.
-		if err := a.restoreDiskRoundState(statePath); err != nil {
-			return err
-		}
-		return nil
-	}
-	if yieldErr != nil {
-		if err := a.restoreDiskRoundState(statePath); err != nil {
-			return err
-		}
-		return fmt.Errorf("уступка disk: %w", yieldErr)
+	recs, usage, err := st.PassDisks(&cfg.Disk, now, measurements.FreeByDisk, measurements.DiskByPath, func() ([]string, error) { return entries, entriesErr }, measure, owners.Of)
+	if stopped, stopErr := a.diskRoundStopped(ctx, statePath, yieldErr); stopped {
+		return stopErr
 	}
 	if err != nil { // список записей неполон: сигналы по прочитанным всё равно пишем
 		a.warn("disk", "записи", "err", err)
@@ -214,7 +213,7 @@ func (a *app) diskRound(ctx context.Context, cfg *config.Config) error {
 	var walk *disk.TraceWalk
 	if usage != nil { // был обход: следы по свежим замерам
 		var traceRecs []disk.Record
-		traceRecs, walk = a.diskTraces(ctx, cfg, st, owners, now, free, usage, err == nil)
+		traceRecs, walk = a.diskTraces(ctx, cfg, st, owners, now, measurements.FreeByDisk, measurements.DiskByPath, usage, err == nil)
 		recs = append(recs, traceRecs...)
 	}
 	journal := a.diskLogRecords(recs)
@@ -240,6 +239,101 @@ func (a *app) diskRound(ctx context.Context, cfg *config.Config) error {
 		return err
 	}
 	return store.Rotate(now, cfg.Disk.Keep.D())
+}
+
+func (a *app) diskRoundStopped(ctx context.Context, statePath string, yieldErr error) (bool, error) {
+	if ctx.Err() != nil {
+		// Pass обновляет состояние до окончания обхода; остановка демона должна отбросить эти частичные изменения.
+		return true, a.restoreDiskRoundState(statePath)
+	}
+	if yieldErr != nil {
+		if err := a.restoreDiskRoundState(statePath); err != nil {
+			return true, err
+		}
+		return true, fmt.Errorf("уступка disk: %w", yieldErr)
+	}
+	return false, nil
+}
+
+type diskFreeFailure struct {
+	Name string
+	Err  error
+}
+
+type diskMeasurements struct {
+	Filesystems  []disk.Filesystem
+	FreeByDisk   map[string]int64
+	DiskByPath   map[string]string
+	NameByDev    map[uint64]string
+	FreeFailures []diskFreeFailure
+}
+
+// collectDiskMeasurements находит реальные ФС записей и один раз назначает системному диску имя /home.
+func collectDiskMeasurements(home string, entries []string, list []mounts.Mount) diskMeasurements {
+	result := diskMeasurements{Filesystems: disk.Filesystems(list, entries), FreeByDisk: map[string]int64{}, DiskByPath: map[string]string{}, NameByDev: map[uint64]string{}}
+	homeMount, haveHome := mounts.Holding(list, home)
+	if haveHome {
+		found := false
+		for _, filesystem := range result.Filesystems {
+			if filesystem.Mount.Dev == homeMount.Dev {
+				found = true
+				break
+			}
+		}
+		if !found {
+			result.Filesystems = append(result.Filesystems, disk.Filesystem{Mount: homeMount})
+		}
+	}
+	if len(result.Filesystems) == 0 {
+		if !haveHome {
+			result.Filesystems = append(result.Filesystems, disk.Filesystem{Mount: mounts.Mount{Point: home}})
+		}
+		for _, path := range entries {
+			result.DiskByPath[path] = "/home"
+		}
+	}
+	for _, filesystem := range result.Filesystems {
+		name := filesystem.Mount.Point
+		if haveHome && filesystem.Mount.Dev == homeMount.Dev {
+			name = "/home"
+		} else if !haveHome && filesystem.Mount.Point == home {
+			name = "/home"
+		}
+		result.NameByDev[filesystem.Mount.Dev] = name
+		if available, err := disk.Free(filesystem.Mount.Point); err == nil {
+			result.FreeByDisk[name] = available
+		} else {
+			result.FreeFailures = append(result.FreeFailures, diskFreeFailure{Name: name, Err: err})
+		}
+		for _, path := range filesystem.Entries {
+			result.DiskByPath[path] = name
+		}
+	}
+	for _, path := range entries {
+		if result.DiskByPath[path] == "" {
+			result.DiskByPath[path] = "/home"
+		}
+	}
+	return result
+}
+
+func diskForPath(path string, diskByPath map[string]string) (string, error) {
+	path = filepath.Clean(path)
+	name, longest, bestEntry := "/home", -1, ""
+	for entry, diskName := range diskByPath {
+		entry = filepath.Clean(entry)
+		rel, err := filepath.Rel(entry, path)
+		if err != nil {
+			return "", fmt.Errorf("путь %s относительно %s: %w", path, entry, err)
+		}
+		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		if len(entry) > longest || len(entry) == longest && (entry < bestEntry || entry == bestEntry && diskName < name) {
+			name, longest, bestEntry = diskName, len(entry), entry
+		}
+	}
+	return name, nil
 }
 
 // diskLogRecords writes user visible lines and returns records for the journal.
@@ -389,20 +483,35 @@ func (a *app) saveDiskState(save func(string) error, savePath, mtimePath string,
 	return nil
 }
 
-// diskFreeSignals — сигнал о свободном месте и прогноз запаса; сбой — WARN, проход идёт. Без хозяев записей: идут и
-// при холодном старте с битой таблицей имён.
-func (a *app) diskFreeSignals(cfg *config.Config, st *disk.State, now time.Time, free int64) {
-	if cfg.Disk.FreeMode != disk.FreeOff {
-		if err := a.diskFree(&cfg.Disk, st, now, free); err != nil {
-			a.warn("disk", "сигнал о свободном месте", "err", err)
+// diskFilesystemSignals измеряет и предупреждает отдельно на каждой ФС, где лежит отслеживаемая запись.
+func (a *app) diskFilesystemSignals(cfg *config.Config, st *disk.State, now time.Time, measurements diskMeasurements) {
+	for _, filesystem := range measurements.Filesystems {
+		name := measurements.NameByDev[filesystem.Mount.Dev]
+		free, ok := measurements.FreeByDisk[name]
+		if !ok {
+			continue // эта ФС недоступна — сигналы остальных продолжаются
 		}
-	}
-	if err := a.diskForecast(&cfg.Disk, now, free); err != nil {
-		a.warn("disk", "прогноз запаса", "err", err)
+		key := filesystemStatePrefix(name)
+		freePath, forecastPath := key+"-free.json", key+"-forecast.json"
+		if name == "/home" {
+			freePath, forecastPath = "free.json", "forecast.json"
+		}
+		if cfg.Disk.FreeMode != disk.FreeOff {
+			if err := a.diskFree(&cfg.Disk, st, now, free, name, freePath, name == "/home", filesystem.Entries); err != nil {
+				a.warn("disk", "сигнал о свободном месте на "+name, "err", err)
+			}
+		}
+		if err := a.diskForecast(&cfg.Disk, now, free, name, forecastPath, filesystem.Entries); err != nil {
+			a.warn("disk", "прогноз запаса на "+name, "err", err)
+		}
 	}
 }
 
-func (a *app) diskRoundState(path string, cfg *config.Config, now time.Time, free int64) (*disk.State, error) {
+func filesystemStatePrefix(name string) string {
+	return "fs-" + strings.Trim(strings.ReplaceAll(filepath.Clean(name), string(filepath.Separator), "-"), "-")
+}
+
+func (a *app) diskRoundState(path string, cfg *config.Config, now time.Time, freeByDisk map[string]int64) (*disk.State, error) {
 	if a.diskState != nil {
 		mtimes, err := readDiskStateMtimes(path)
 		if err != nil {
@@ -431,8 +540,16 @@ func (a *app) diskRoundState(path string, cfg *config.Config, now time.Time, fre
 		a.diskStateMtimes = loadedMtimes
 	}
 	st := a.diskState
-	needsSizes := cfg.Disk.FreeMode != disk.FreeOff && free < int64(cfg.Disk.FreeMin)
-	if !a.diskWalkLoaded && (needsSizes || st.WalkDue(&cfg.Disk, now, free) != "") {
+	needsSizes := false
+	if cfg.Disk.FreeMode != disk.FreeOff {
+		for _, available := range freeByDisk {
+			if available < int64(cfg.Disk.FreeMin) {
+				needsSizes = true
+				break
+			}
+		}
+	}
+	if !a.diskWalkLoaded && (needsSizes || st.WalkDueDisks(&cfg.Disk, now, freeByDisk) != "") {
 		loadedMtimes, err := readDiskStateMtimes(path)
 		if err != nil {
 			return nil, err
@@ -631,8 +748,8 @@ func (a *app) diskCreators(cfg *config.Config, f *disk.Facts) {
 
 // diskTraces — следы среди замеренных записей, записи журнала о них и знание обхода для сверки тикетных следов;
 // listed — список записей прочитан целиком, иначе знания нет (nil): исчезнувшее и непрочитанное не различить.
-func (a *app) diskTraces(ctx context.Context, cfg *config.Config, st *disk.State, owners *disk.Owners, now time.Time, free int64,
-	usage map[string]disk.Usage, listed bool) ([]disk.Record, *disk.TraceWalk) {
+func (a *app) diskTraces(ctx context.Context, cfg *config.Config, st *disk.State, owners *disk.Owners, now time.Time, freeByDisk map[string]int64,
+	diskByPath map[string]string, usage map[string]disk.Usage, listed bool) ([]disk.Record, *disk.TraceWalk) {
 	list := slices.Sorted(maps.Keys(usage))
 	facts := a.diskFacts(ctx, cfg, owners, list)
 	traces := cfg.Disk.FindTraces(now, list, usage, facts, owners.Of)
@@ -645,12 +762,27 @@ func (a *app) diskTraces(ctx context.Context, cfg *config.Config, st *disk.State
 		_, err := os.Lstat(path)
 		return !errors.Is(err, fs.ErrNotExist)
 	}
-	recs := st.AccountWithTickets(&cfg.Disk, now, traces, free, a.home, exists, owners.AdminOf,
+	recs := st.AccountWithTickets(&cfg.Disk, now, traces, freeByDisk["/home"], a.home, exists, owners.AdminOf,
 		tickets.TraceTicketSent, disk.UnknownTo(listed, usage, facts))
-	if !listed {
-		return recs, nil
+	valid := recs[:0]
+	for i := range recs {
+		rec := recs[i]
+		name, err := diskForPath(rec.Path, diskByPath)
+		if err != nil {
+			a.warn("disk", "определение ФС следа", "path", rec.Path, "err", err)
+			continue
+		}
+		free, ok := freeByDisk[name]
+		if !ok {
+			continue
+		}
+		rec.Disk, rec.Free = name, free
+		valid = append(valid, rec)
 	}
-	return recs, disk.KnownTraces(st.Traces, usage, facts)
+	if !listed {
+		return valid, nil
+	}
+	return valid, disk.KnownTraces(st.Traces, usage, facts)
 }
 
 // diskTracesNow — следы на диске сейчас: обход всех записей, находки по классам, с -all — каждый след; ничего не пишет.
@@ -710,15 +842,35 @@ func lastLine(b []byte) string {
 	return lines[len(lines)-1]
 }
 
-// diskFree — сигнал «свободно меньше free_min»: письмо одному выбранному адресату, отметка — в free.json.
-func (a *app) diskFree(cfg *disk.Config, st *disk.State, now time.Time, free int64) error {
-	path := filepath.Join(a.dir("disk"), "free.json")
+// diskFree — сигнал «свободно меньше free_min» с отметкой отдельно для файловой системы.
+func (a *app) diskFree(cfg *disk.Config, st *disk.State, now time.Time, free int64, name, stateName string, existing bool, entries []string) error {
+	path := filepath.Join(a.dir("disk"), stateName)
 	told, err := disk.LoadFreeTold(path)
 	if err != nil {
 		return err
 	}
+	if !existing {
+		if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+			return told.Save(path)
+		} else if err != nil {
+			return err
+		}
+	}
 	if told.Due(cfg, now, free) {
-		msg := st.LowFreeMessage(cfg, free, a.home)
+		messageState := st
+		if len(entries) > 0 {
+			allowed := make(map[string]bool, len(entries))
+			for _, entry := range entries {
+				allowed[filepath.Clean(entry)] = true
+			}
+			messageState = &disk.State{Sizes: map[string][]disk.Point{}}
+			for sizePath, points := range st.Sizes {
+				if allowed[filepath.Clean(sizePath)] {
+					messageState.Sizes[sizePath] = points
+				}
+			}
+		}
+		msg := messageState.LowFreeMessage(cfg, free, a.home, name)
 		told.Mark(now, a.diskFreeLetter(cfg, cfg.FreeMode == disk.FreeAlert, "free", "disk.low_free", msg, free))
 	}
 	return told.Save(path)
@@ -785,7 +937,7 @@ func (a *app) diskFreeTest(cfg *disk.Config, minFree, to string) error {
 	} else {
 		fmt.Fprintf(a.out, "кому: %s\n", recipient)
 	}
-	msg := st.LowFreeMessage(cfg, free, a.home)
+	msg := st.LowFreeMessage(cfg, free, a.home, "/home")
 	fmt.Fprintln(a.out, msg)
 	if to == "" {
 		return nil
