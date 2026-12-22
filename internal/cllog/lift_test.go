@@ -63,3 +63,29 @@ func TestLogLifts(t *testing.T) {
 		t.Fatalf("старые перезапуски отданы: %+v, %v", lifts, err)
 	}
 }
+
+// Первый заход берёт хвост журнала с целой строки: старое начало не читается, а дописанное потом видно всё.
+func TestLogReadsTailAtFirstLoad(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "restart.log")
+	at := time.Date(2026, 12, 21, 9, 0, 0, 0, time.UTC)
+	text := Line(at, "a pid=1: "+Restart("old", "2.1")) + strings.Repeat(Line(at, strings.Repeat("x", 100_000)), 90) +
+		Line(at.Add(time.Hour), "a pid=1: "+Restart("new", "2.2"))
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var l Log
+	lifts, err := l.Lifts(path, time.Time{})
+	if err != nil || len(lifts) != 1 || lifts[0].Session != "new" {
+		t.Fatalf("первый заход: %+v, %v", lifts, err)
+	}
+	if _, bad, err := l.state.Snapshot(); bad != 0 || err != nil {
+		t.Fatalf("обрезок строки учтён как битая: %d, %v", bad, err)
+	}
+	text += Line(at.Add(2*time.Hour), "b pid=2: "+Restart("next", "2.2"))
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if lifts, err = l.Lifts(path, time.Time{}); err != nil || len(lifts) != 2 || lifts[1].Session != "next" {
+		t.Fatalf("дописанное: %+v, %v", lifts, err)
+	}
+}

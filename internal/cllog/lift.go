@@ -1,6 +1,7 @@
 package cllog
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -132,6 +133,10 @@ func (s *TrustState) liftsSince(since time.Time) []Lift {
 	return out
 }
 
+// journalTail — сколько журнала читать при первом заходе: 8 МБ — больше недели самых шумных суток (17.12.2026: 0,9 МБ).
+// Весь журнал растёт годами, а cl до конца этого чтения ждёт сокет перезапусков (cl-journal-growth).
+const journalTail = 8 << 20
+
 func (l *Log) refresh(path string) error {
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -155,10 +160,17 @@ func (l *Log) refresh(path string) error {
 		l.state.rotate()
 		l.offset, l.inode, l.loaded = 0, st.Ino, true
 	}
+	skipped := l.offset == 0 && info.Size() > journalTail
+	if skipped {
+		l.offset = info.Size() - journalTail
+	}
 	if info.Size() > l.offset {
 		chunk := make([]byte, int(info.Size()-l.offset))
 		if _, err := f.ReadAt(chunk, l.offset); err != nil {
 			return fmt.Errorf("дочитать журнал cl %s: %w", path, err)
+		}
+		if skipped { // хвост начался посреди строки
+			_, chunk, _ = bytes.Cut(chunk, []byte("\n"))
 		}
 		if err := l.state.Append(chunk); err != nil {
 			l.state.Reset()
