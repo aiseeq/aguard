@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -16,6 +17,7 @@ import (
 // Mount — строка mountinfo.
 type Mount struct {
 	ID     uint64
+	Parent uint64 // монтирование, поверх которого стоит это
 	Dev    uint64 // st_dev файловой системы; у btrfs — не у подтома
 	Root   string // папка файловой системы, видная в Point
 	Point  string
@@ -58,6 +60,10 @@ func Parse(line string) (Mount, error) {
 	if err != nil {
 		return bad(err)
 	}
+	parent, err := strconv.ParseUint(fields[1], 10, 64)
+	if err != nil {
+		return bad(err)
+	}
 	majorText, minorText, _ := strings.Cut(fields[2], ":")
 	major, err := strconv.ParseUint(majorText, 10, 32)
 	if err != nil {
@@ -67,10 +73,10 @@ func Parse(line string) (Mount, error) {
 	if err != nil {
 		return bad(err)
 	}
-	m := Mount{ID: id, Dev: unix.Mkdev(uint32(major), uint32(minor)), Root: unescape.Replace(fields[3]), Point: unescape.Replace(fields[4])}
+	m := Mount{ID: id, Parent: parent, Dev: unix.Mkdev(uint32(major), uint32(minor)), Root: unescape(fields[3]), Point: unescape(fields[4])}
 	for i, f := range fields[6:] {
 		if rest := fields[6+i:]; f == "-" && len(rest) > 2 {
-			m.Source = unescape.Replace(rest[2])
+			m.Source = unescape(rest[2])
 			break
 		}
 	}
@@ -78,18 +84,39 @@ func Parse(line string) (Mount, error) {
 }
 
 // unescape — так ядро пишет в mountinfo пробел, табуляцию, перевод строки и обратную косую черту.
-var unescape = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+var escapes = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
 
-// Holding — монтирование, на котором лежит абсолютный путь без ссылок.
+func unescape(s string) string {
+	if !strings.Contains(s, `\`) { // почти все строки; prune разбирает их десятками тысяч
+		return s
+	}
+	return escapes.Replace(s)
+}
+
+// Holding — монтирование, на котором лежит абсолютный путь без ссылок. Идёт, как ядро: от корня к монтированию поверх
+// текущего, ближайшему к началу пути, — оно скрывает более глубокие соседние.
 func Holding(list []Mount, path string) (Mount, bool) {
-	var best Mount
-	found := false
+	over := map[uint64][]Mount{}
+	ids := map[uint64]bool{}
 	for _, m := range list {
-		if _, ok := below(m.Point, path); ok && len(m.Point) >= len(best.Point) {
-			best, found = m, true
+		ids[m.ID] = true
+		if _, ok := below(m.Point, path); ok {
+			over[m.Parent] = append(over[m.Parent], m)
 		}
 	}
-	return best, found
+	var at Mount
+	found := false
+	for _, m := range list {
+		if _, ok := below(m.Point, path); ok && !ids[m.Parent] {
+			at, found = m, true
+			break
+		}
+	}
+	for next := over[at.ID]; found && len(next) > 0; next = over[at.ID] {
+		delete(over, at.ID) // испорченная таблица не зациклит
+		at = slices.MinFunc(next, func(a, b Mount) int { return len(a.Point) - len(b.Point) })
+	}
+	return at, found
 }
 
 // Common — те же два файла путями через одно монтирование, которое видит оба: rename и link между разными

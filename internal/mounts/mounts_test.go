@@ -32,10 +32,10 @@ func table(t *testing.T, text string) []Mount {
 
 func TestParse(t *testing.T) {
 	got, err := Parse(`36 35 98:2 /a\040b /mnt/x\134y rw,noatime master:1 propagate_from:2 - ext3 /dev/root\040disk rw`)
-	if want := (Mount{ID: 36, Dev: unix.Mkdev(98, 2), Root: "/a b", Point: `/mnt/x\y`, Source: "/dev/root disk"}); err != nil || got != want {
+	if want := (Mount{ID: 36, Parent: 35, Dev: unix.Mkdev(98, 2), Root: "/a b", Point: `/mnt/x\y`, Source: "/dev/root disk"}); err != nil || got != want {
 		t.Fatalf("%+v %v", got, err)
 	}
-	for _, bad := range []string{"", "not-a-mountinfo-line", "x 0 1:2 / / rw", "1 0 1 / / rw", "1 0 1:x / / rw", "1 0 1:2 /"} {
+	for _, bad := range []string{"", "not-a-mountinfo-line", "x 0 1:2 / / rw", "1 x 1:2 / / rw", "1 0 1 / / rw", "1 0 1:x / / rw", "1 0 1:2 /"} {
 		if _, err := Parse(bad); err == nil {
 			t.Errorf("%q разобрана", bad)
 		}
@@ -49,6 +49,11 @@ func TestHolding(t *testing.T) {
 		if m, ok := Holding(list, path); !ok || m.Source != want {
 			t.Errorf("%s на %+v", path, m)
 		}
+	}
+	// Смонтированное поверх родителя скрывает и то, что стояло глубже него.
+	hidden := table(t, laptop+"1700 65 0:97 / /home/u/.claude rw - tmpfs over rw\n")
+	if m, ok := Holding(hidden, "/home/u/.claude/projects/p"); !ok || m.Source != "over" {
+		t.Errorf("скрытое монтирование: %+v", m)
 	}
 	if m, ok := Holding(nil, "/x"); ok {
 		t.Fatalf("%+v", m)

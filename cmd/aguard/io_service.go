@@ -33,7 +33,9 @@ type ioSink interface {
 type ioPressureSink interface{ pressure() bool }
 
 // ioDiskSink узнаёт, какой диск меряет начатый цикл.
-type ioDiskSink interface{ disk(name string) }
+type ioDiskSink interface {
+	disk(name string, devices []string)
+}
 
 type ioDetailChange struct {
 	interval  time.Duration
@@ -140,7 +142,11 @@ func runIOSampling(ctx context.Context, cfg iowatch.Config, roots iowatch.Roots,
 		return err
 	}
 	if s, ok := sink.(ioDiskSink); ok {
-		s.disk(disk)
+		devices, err := iowatch.BenchBlockDevices(roots.Block, disk)
+		if err != nil {
+			return err
+		}
+		s.disk(disk, devices)
 	}
 	detail.SetGraftHeavyDir(iowatch.GraftHeavyDir(record.RuntimeDir()))
 	detail.SetEvictorThresholds(cfg.EvictorSwapMin, cfg.EvictorAnonMin)
@@ -843,7 +849,9 @@ func (s *ioService) run(cfg iowatch.Config) (err error) {
 	return err
 }
 
-func (s *ioService) disk(name string) { s.a.log.Info("aguard io: замер диска", "disk", name) }
+func (s *ioService) disk(name string, devices []string) {
+	s.a.log.Info("aguard io: замер диска", "disk", name, "devices", devices)
+}
 
 func (s *ioService) step(st iowatch.Step) {
 	if !st.At.Before(s.passAt) {

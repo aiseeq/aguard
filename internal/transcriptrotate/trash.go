@@ -147,7 +147,7 @@ func rename(from, to string) error {
 		// The folders of the agents are bind mounts of one disk: the kernel renames only within a mount.
 		list, readErr := mounts.Read("/proc/self/mountinfo")
 		if readErr != nil {
-			return fmt.Errorf("перенос %s: %w", from, errors.Join(err, readErr))
+			return fmt.Errorf("перенос %s: %v: %w", from, err, readErr) // не EXDEV: иначе причину не увидит никто
 		}
 		if viaFrom, viaTo, ok := mounts.Common(list, from, to); ok {
 			err = renameNew(viaFrom, viaTo)
