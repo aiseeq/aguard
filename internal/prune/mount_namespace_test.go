@@ -130,7 +130,7 @@ func TestOutsideProcCwdInOtherMountNamespace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tree, err := measureOutside(entry, targets, nil, context.Background())
+	tree, err := measureOutside(entry, targets, nil, nil, context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +221,7 @@ func TestOutsideFDOpenedBeforeUnshareUsesSelfMountinfo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tree, err := measureOutside(path, targets, nil, context.Background())
+	tree, err := measureOutside(path, targets, nil, nil, context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}

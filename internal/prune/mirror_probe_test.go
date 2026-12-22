@@ -44,7 +44,7 @@ func TestProbe3LiveMirrorLog(t *testing.T) {
 	}
 	busyPaths := map[string]bool{}
 	for _, item := range r.Outside {
-		tree, measureErr := measureOutside(item.Path, targets, nil, context.Background())
+		tree, measureErr := measureOutside(item.Path, targets, nil, nil, context.Background())
 		if measureErr != nil {
 			t.Errorf("measure mirror candidate %s: %v", item.ID, measureErr)
 			continue

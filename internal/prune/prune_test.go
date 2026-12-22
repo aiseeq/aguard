@@ -625,6 +625,164 @@ func TestOutsideModeAgeTicketAndExactName(t *testing.T) {
 	}
 }
 
+func unreadableWorld(t *testing.T, mode string) (Config, Hooks, string, string) {
+	t.Helper()
+	c, now := world(t)
+	future := now.Add(10 * 24 * time.Hour)
+	old := now.Add(-10 * 24 * time.Hour)
+	scratch := filepath.Join(c.Root, "s", "123456789012")
+	outside := filepath.Join(filepath.Dir(c.Root), "unreadable-record")
+	for _, base := range []string{scratch, outside} {
+		inner := filepath.Join(base, "closed")
+		if err := os.MkdirAll(filepath.Dir(inner), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(inner, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(inner, "old-data"), []byte("old"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(filepath.Join(inner, "old-data"), old, old); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(inner, 0000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(inner, 0700) })
+	}
+	c.Mode, c.OutsideMode, c.Window = mode, mode, windowAround(future)
+	h := dryRunHooks(c, emptyProcRoot(t), future)
+	h.Live = func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }
+	ownScratchpads(t, c, deadSession, now.Add(-10*24*time.Hour), "123456789012")
+	h.References = func(ctx context.Context, since time.Time, y func(context.Context) error) (*References, error) {
+		return NewReferencesState(ctx, c.Home, c.Projects, "", since, y)
+	}
+	return c, h, filepath.Join(scratch, "closed"), filepath.Join(outside, "closed")
+}
+
+func TestClaudeTmpUnreadableOwnDirRemoved(t *testing.T) {
+	c, h, scratch, outside := unreadableWorld(t, ModeAct)
+	r := Run(context.Background(), c, h)
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	if exists(t, filepath.Dir(scratch)) || exists(t, filepath.Dir(outside)) {
+		t.Fatalf("old records with unreadable own directories remain: items=%+v outside=%+v", r.Items, r.Outside)
+	}
+}
+
+func TestClaudeTmpUnreadableDryRunKeepsMode(t *testing.T) {
+	c, h, scratch, outside := unreadableWorld(t, ModeLog)
+	r := Run(context.Background(), c, h)
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	for _, path := range []string{scratch, outside} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm()&0700 != 0 {
+			t.Errorf("dry run changed %s mode to %o", path, info.Mode().Perm())
+		}
+	}
+}
+
+func TestClaudeTmpUnreadableFreshInsideKept(t *testing.T) {
+	c, h, scratch, _ := unreadableWorld(t, ModeAct)
+	if err := os.Chmod(scratch, 0700); err != nil {
+		t.Fatal(err)
+	}
+	fresh := filepath.Join(scratch, "fresh-data")
+	if err := os.WriteFile(fresh, []byte("fresh"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	freshTime := time.Now().Add(11 * 24 * time.Hour)
+	if err := os.Chtimes(fresh, freshTime, freshTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(scratch, 0000); err != nil {
+		t.Fatal(err)
+	}
+	r := Run(context.Background(), c, h)
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	if !exists(t, filepath.Dir(scratch)) {
+		t.Fatalf("record with fresh content removed: items=%+v", r.Items)
+	}
+}
+
+// Права закрытой папки не трогаем, пока видимая часть записи свежая: с ней работают.
+func TestClaudeTmpUnreadableInFreshEntryKeepsMode(t *testing.T) {
+	c, h, scratch, _ := unreadableWorld(t, ModeAct)
+	fresh := filepath.Join(filepath.Dir(scratch), "in-work")
+	if err := os.WriteFile(fresh, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	soon := time.Now().Add(10 * 24 * time.Hour)
+	if err := os.Chtimes(fresh, soon, soon); err != nil {
+		t.Fatal(err)
+	}
+	r := Run(context.Background(), c, h)
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	info, err := os.Stat(scratch)
+	if err != nil || info.Mode().Perm() != 0 {
+		t.Fatalf("closed directory of a fresh entry: %v %v, want mode 0; items=%+v", info, err, r.Items)
+	}
+}
+
+// Свой chmod меняет ctime папки, но записи не молодит.
+func TestMeasureOutsideIgnoresOwnChmod(t *testing.T) {
+	dir := t.TempDir()
+	old := time.Now().Add(-10 * 24 * time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(dir, old, old); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := collectProcTargets(context.Background(), emptyProcRoot(t), dir, os.Getuid(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree, err := measureOutside(dir, targets, map[string]time.Time{dir: old}, nil, context.Background())
+	if err != nil || !tree.Changed.Equal(old) {
+		t.Fatalf("Changed = %s %v, want %s", tree.Changed, err, old)
+	}
+}
+
+// Закрытое внутри закрытого и папка, где имена видны, а записи нет (r--), открываются по очереди.
+func TestClaudeTmpUnreadableNestedRemoved(t *testing.T) {
+	c, h, scratch, _ := unreadableWorld(t, ModeAct)
+	if err := os.Chmod(scratch, 0700); err != nil {
+		t.Fatal(err)
+	}
+	inner := filepath.Join(scratch, "work", "names-only")
+	if err := os.MkdirAll(filepath.Join(inner, "dir"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inner, "file"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []struct {
+		dir  string
+		mode os.FileMode
+	}{{inner, 0400}, {filepath.Dir(inner), 0}, {scratch, 0}} {
+		if err := os.Chmod(m.dir, m.mode); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(m.dir, 0700) })
+	}
+	r := Run(context.Background(), c, h)
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	if exists(t, filepath.Dir(scratch)) {
+		t.Fatalf("entry with nested closed directories remains: items=%+v outside=%+v", r.Items, r.Outside)
+	}
+}
+
 func TestOutsideTicketPunctuationAndWildcardProtectNames(t *testing.T) {
 	c, now := world(t)
 	c.Mode, c.OutsideMode = ModeLog, ModeAct
@@ -1063,7 +1221,7 @@ func TestOutsideSameNamespaceFDUsesMountIDAndInode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tree, err := measureOutside(path, targets, nil, context.Background())
+	tree, err := measureOutside(path, targets, nil, nil, context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1260,7 +1418,7 @@ func TestOutsideBtrfsChildOpenFDProtectsRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tree, err := measureOutside(path, targets, nil, context.Background())
+	tree, err := measureOutside(path, targets, nil, nil, context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1288,7 +1446,7 @@ func TestOutsideUnmappedFDMountIDsAreIgnored(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unmapped pipe/socket mount IDs caused uncertainty: %v", err)
 	}
-	tree, err := measureOutside(path, targets, nil, context.Background())
+	tree, err := measureOutside(path, targets, nil, nil, context.Background())
 	if err != nil || tree.Busy {
 		t.Fatalf("unmapped fd targets should not protect or fail scan: tree=%+v err=%v", tree, err)
 	}
@@ -1366,7 +1524,7 @@ func TestOutsideUnknownFDMountIDNeedsScopedLink(t *testing.T) {
 func TestOutsideEmptyMountDevicesAreUncertain(t *testing.T) {
 	c, now := world(t)
 	path := makeOutside(t, c, "empty-mount-devices", now.Add(-10*24*time.Hour))
-	_, err := measureOutside(path, procTargets{Inodes: map[inodeKey]struct{}{}, MountDevices: map[uint64]uint64{}}, nil, context.Background())
+	_, err := measureOutside(path, procTargets{Inodes: map[inodeKey]struct{}{}, MountDevices: map[uint64]uint64{}}, nil, nil, context.Background())
 	if err == nil || !strings.Contains(err.Error(), "absent from self mountinfo") {
 		t.Fatalf("empty mount device map must make tree measurement uncertain, got %v", err)
 	}
@@ -1796,7 +1954,7 @@ func TestOutsideProcessChildCwdAndOpenFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tree, err := measureOutside(target, targets, nil, context.Background())
+	tree, err := measureOutside(target, targets, nil, nil, context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2346,7 +2504,7 @@ func TestOutsideReadOnlyTreeIsRemovedUnreadableStays(t *testing.T) {
 		name    string
 		inner   os.FileMode
 		removed bool
-	}{{"read-only", 0o555, true}, {"unreadable", 0, false}} {
+	}{{"read-only", 0o555, true}, {"unreadable", 0, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, now := world(t)
 			root := filepath.Join(filepath.Dir(c.Root), "tree-"+tc.name)

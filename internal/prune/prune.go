@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -348,6 +349,7 @@ type scanPass struct {
 	owners                   map[string]map[string]bool
 	procTargets              procTargets
 	procErr                  error
+	opened                   map[string]time.Time                // own closed directories opened this pass → ctime before chmod
 	readDir                  func(string) ([]fs.DirEntry, error) // os.ReadDir; tests replace it
 	indexRebuilt             bool                                // the saved transcript index was dropped this pass
 	pacer                    *pressuredelete.Pacer
@@ -600,10 +602,25 @@ func (s outsideSlot) age(now time.Time, tree outsideTree) time.Duration {
 
 func (p *scanPass) scanOutsideCandidate(slot outsideSlot) error {
 	path := filepath.Join(slot.parent, slot.name)
-	tree, err := measureOutside(path, p.procTargets, p.yield, p.ctx)
+	tree, err := p.measureOutside(path)
 	item := Candidate{Path: path, ID: slot.id, Bytes: tree.Bytes}
 	scratchpad := strings.HasPrefix(strings.ToLower(slot.id), scratchpadRefPrefix)
 	item.Ownerless = scratchpad && len(p.owners[strings.ToLower(slot.id)]) == 0
+	if len(tree.Closed) > 0 {
+		// The part in sight decides first: what is hidden can only make the entry younger, and
+		// permissions of an entry somebody works in are not ours to change.
+		item.Age = slot.age(p.now, tree)
+		reason, checkErr := p.outsideKeep(item, tree.Busy, scratchpad)
+		switch {
+		case checkErr != nil:
+			return checkErr
+		case reason != "":
+			err = nil
+		case slot.mode == ModeAct:
+			tree, err = p.openAndMeasure(path, tree.Closed)
+			item.Bytes = tree.Bytes
+		}
+	}
 	if err == nil && p.hooks.Measure != nil {
 		if _, _, measureErr := p.hooks.Measure(p.ctx, path); measureErr != nil {
 			err = fmt.Errorf("measure outside candidate: %w", measureErr)
@@ -620,14 +637,11 @@ func (p *scanPass) scanOutsideCandidate(slot outsideSlot) error {
 		}
 	} else {
 		item.Age = slot.age(p.now, tree)
-		item.Reason = p.outsideReason(item, tree.Busy)
-		if item.Reason == "" && scratchpad {
-			reason, checkErr := p.liveTranscriptReason(item.ID)
-			if checkErr != nil {
-				return checkErr
-			}
-			item.Reason = reason
+		reason, checkErr := p.outsideKeep(item, tree.Busy, scratchpad)
+		if checkErr != nil {
+			return checkErr
 		}
+		item.Reason = reason
 		if item.Reason == "" && slot.mode == ModeLog {
 			item.Reason = "удалил бы"
 		}
@@ -644,6 +658,42 @@ func (p *scanPass) scanOutsideCandidate(slot outsideSlot) error {
 	}
 	*slot.list = append(*slot.list, item)
 	return nil
+}
+
+func (p *scanPass) measureOutside(path string) (outsideTree, error) {
+	return measureOutside(path, p.procTargets, p.opened, p.yield, p.ctx)
+}
+
+// openAndMeasure opens the closed directories of a candidate and measures it again, until nothing is hidden.
+func (p *scanPass) openAndMeasure(path string, closed []string) (outsideTree, error) {
+	for {
+		for _, dir := range closed {
+			if _, again := p.opened[dir]; again {
+				return outsideTree{}, fmt.Errorf("directory %s stays closed after chmod: %w", dir, fs.ErrPermission)
+			}
+			ctime, err := openOwnDir(path, dir, uint32(os.Getuid()))
+			if err != nil {
+				return outsideTree{}, err
+			}
+			if p.opened == nil {
+				p.opened = map[string]time.Time{}
+			}
+			p.opened[dir] = ctime
+		}
+		tree, err := p.measureOutside(path)
+		if len(tree.Closed) == 0 {
+			return tree, err
+		}
+		closed = tree.Closed
+	}
+}
+
+// outsideKeep tells why the entry stays, empty when nothing keeps it.
+func (p *scanPass) outsideKeep(item Candidate, busy, scratchpad bool) (string, error) {
+	if reason := p.outsideReason(item, busy); reason != "" || !scratchpad {
+		return reason, nil
+	}
+	return p.liveTranscriptReason(item.ID)
 }
 
 func (p *scanPass) outsideReason(item Candidate, busy bool) string {
@@ -729,7 +779,7 @@ func (p *scanPass) revalidateOutsideAndAct(item *Candidate, slot outsideSlot) (b
 	if err := p.refreshOutsideLinks(); err != nil {
 		return false, err
 	}
-	tree, err := measureOutside(item.Path, procTargets{Inodes: map[inodeKey]struct{}{}, MountDevices: p.procTargets.MountDevices}, p.yield, p.ctx)
+	tree, err := measureOutside(item.Path, procTargets{Inodes: map[inodeKey]struct{}{}, MountDevices: p.procTargets.MountDevices}, p.opened, p.yield, p.ctx)
 	if err != nil {
 		return p.handleCandidateError(item, err, "повторная проверка возраста: ")
 	}
@@ -801,7 +851,7 @@ func (p *scanPass) beforeRemoveOutside(item *Candidate, slot outsideSlot, protec
 		*protected = "сомнение: ошибка чтения /proc: " + err.Error()
 		return ErrCandidateProtected
 	}
-	latest, err := measureOutside(item.Path, targets, p.yield, p.ctx)
+	latest, err := measureOutside(item.Path, targets, p.opened, p.yield, p.ctx)
 	if err != nil {
 		return err
 	}
@@ -1675,10 +1725,31 @@ type outsideTree struct {
 	Bytes             int64
 	Changed, Modified time.Time
 	Busy              bool
+	Closed            []string // directories we may not read; the rest is measured
 }
 
-func measureOutside(root string, targets procTargets, yield func(context.Context) error, ctx context.Context) (result outsideTree, retErr error) {
+func latest(t time.Time, others ...time.Time) time.Time {
+	for _, o := range others {
+		if o.After(t) {
+			t = o
+		}
+	}
+	return t
+}
+
+// measureOutside measures a tree. Directories closed to us are stepped over and listed in Closed, and the measure of the
+// rest comes with an error. opened — ctimes to use instead of those our own chmod left.
+func measureOutside(root string, targets procTargets, opened map[string]time.Time, yield func(context.Context) error, ctx context.Context) (result outsideTree, retErr error) {
+	closed := func(dir string) error {
+		if !slices.Contains(result.Closed, dir) {
+			result.Closed = append(result.Closed, dir)
+		}
+		return fs.SkipDir
+	}
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if d != nil && errors.Is(walkErr, fs.ErrPermission) {
+			return closed(path)
+		}
 		if walkErr != nil {
 			return fmt.Errorf("walk %s: %w", path, walkErr)
 		}
@@ -1691,19 +1762,18 @@ func measureOutside(root string, targets procTargets, yield func(context.Context
 			}
 		}
 		info, err := d.Info()
+		if path != root && errors.Is(err, fs.ErrPermission) { // names are readable, the entries are not
+			return closed(filepath.Dir(path))
+		}
 		if err != nil {
 			return fmt.Errorf("stat %s: %w", path, err)
 		}
-		changed := info.ModTime()
-		if changed.After(result.Modified) {
-			result.Modified = changed
+		ctime, ours := opened[path]
+		if !ours {
+			ctime = statChangeTime(info)
 		}
-		if ctime := statChangeTime(info); ctime.After(changed) {
-			changed = ctime
-		}
-		if changed.After(result.Changed) {
-			result.Changed = changed
-		}
+		result.Modified = latest(result.Modified, info.ModTime())
+		result.Changed = latest(result.Changed, info.ModTime(), ctime)
 		if info.Mode().IsRegular() {
 			result.Bytes += info.Size()
 		}
@@ -1723,5 +1793,46 @@ func measureOutside(root string, targets procTargets, yield func(context.Context
 	if err != nil {
 		return result, fmt.Errorf("measure tree %s: %w", root, err)
 	}
+	if len(result.Closed) > 0 {
+		return result, fmt.Errorf("measure tree %s: closed directories %s: %w", root, strings.Join(result.Closed, ", "), fs.ErrPermission)
+	}
 	return result, nil
+}
+
+// openOwnDir gives the owner read and search on a closed directory inside root and returns its ctime before that.
+// It works on one descriptor opened without following links; a foreign owner or another mount is refused.
+func openOwnDir(root, path string, uid uint32) (time.Time, error) {
+	rootParent, err := openAbsoluteDirNoFollow(filepath.Dir(root))
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer unix.Close(rootParent)
+	mount, err := mountIDAt(rootParent, filepath.Base(root), unix.AT_SYMLINK_NOFOLLOW)
+	if err != nil {
+		return time.Time{}, err
+	}
+	parent, err := openAbsoluteDirNoFollow(filepath.Dir(path))
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer unix.Close(parent)
+	fd, err := unix.Openat(parent, filepath.Base(path), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("open directory %s: %w", path, err)
+	}
+	defer unix.Close(fd)
+	if err := verifyMountBoundaryAt(fd, "", unix.AT_EMPTY_PATH, path, mount); err != nil {
+		return time.Time{}, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return time.Time{}, fmt.Errorf("stat directory %s: %w", path, err)
+	}
+	if st.Uid != uid {
+		return time.Time{}, fmt.Errorf("%w: %s", ErrForeignOwner, path)
+	}
+	if err := unix.Fchmodat(fd, "", st.Mode&0o7777|unix.S_IRUSR|unix.S_IXUSR, unix.AT_EMPTY_PATH); err != nil {
+		return time.Time{}, fmt.Errorf("open access to own directory %s: %w", path, err)
+	}
+	return time.Unix(st.Ctim.Sec, st.Ctim.Nsec), nil
 }

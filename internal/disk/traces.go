@@ -91,11 +91,9 @@ type Facts struct {
 	Born     func(path string) time.Time
 }
 
-// scratchCleanup — уборка scratchpad: user tmpfiles (~/.config/user-tmpfiles.d, «D ~/.cache/claude-tmp 0700 alice
-// alice 7d»), таймер systemd-tmpfiles-clean раз в сутки.
+// scratchCleanup — уборка aguard по [claude_tmp].age; названный транскриптом scratchpad ограничен 2 × age, живая сессия — без срока.
 const (
-	scratchCleanup = "systemd-tmpfiles-clean: D ~/.cache/claude-tmp 7d"
-	scratchLife    = 7 * 24 * time.Hour
+	scratchCleanup = "aguard: [claude_tmp].age (названный транскриптом: 2 × age; живая сессия: без срока)"
 	worktreeClean  = "graft-worktree-clean.timer (ежедневно в 04:45)"
 	// slack — запас к сроку уборки: таймер раз в сутки.
 	slack = 24 * time.Hour
@@ -147,7 +145,14 @@ func (c *Config) FindTraces(now time.Time, list []string, usage map[string]Usage
 
 func (c *Config) scratchTrace(t *Trace, now time.Time, f *Facts) bool {
 	id := filepath.Base(t.Path)
-	t.Class, t.Cleanup, t.Lifetime = ClassScratchpad, scratchCleanup, scratchLife
+	life := c.ScratchAge
+	if f.Names[id] != "" {
+		life *= 2
+	}
+	if f.Live[id] {
+		life = 0
+	}
+	t.Class, t.Cleanup, t.Lifetime = ClassScratchpad, scratchCleanup, life
 	if name := f.Names[id]; name != "" {
 		t.Producer = name
 	} else if t.Producer == "" {
@@ -161,7 +166,7 @@ func (c *Config) scratchTrace(t *Trace, now time.Time, f *Facts) bool {
 	default:
 		t.Kind = TraceLeft
 	}
-	t.Outlived = !f.Live[id] && !t.Changed.IsZero() && now.Sub(t.Changed) > scratchLife+slack
+	t.Outlived = !f.Live[id] && !t.Changed.IsZero() && now.Sub(t.Changed) > life+slack
 	return true
 }
 
