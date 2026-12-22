@@ -432,7 +432,7 @@ func isSendFunction(name string) bool {
 }
 
 func TestGuideHasAllObserverSections(t *testing.T) {
-	want := []string{"bgtask", "remote", "orphans", "night", "disk", "disk, track", "names_table", "io_route", "codex", "tmp", "cpu", "ceiling", "sigguard", "said", "queue", "claude-tmp", "btrfs", "liveness", "forkguard", "restart"}
+	want := []string{"bgtask", "remote", "orphans", "night", "disk", "disk, track", "names_table", "io_route", "codex", "tmp", "cpu", "ceiling", "sigguard", "selinux", "said", "queue", "claude-tmp", "btrfs", "liveness", "forkguard", "restart"}
 	seen := map[string]bool{}
 	for _, x := range Letters() {
 		seen[x.Observer] = true
@@ -466,7 +466,7 @@ func TestLettersUseOnlyThreeQuietOutcomes(t *testing.T) {
 			t.Errorf("%s: неизвестное значение тишины %q", letter.Kind, letter.Quiet)
 		}
 	}
-	for _, kind := range []Kind{"ceiling.oom", "sigguard.denied", "sigguard.unparsed"} {
+	for _, kind := range []Kind{"ceiling.oom", "selinux.denied", "sigguard.denied", "sigguard.unparsed"} {
 		letter, ok := Lookup(kind)
 		if !ok || letter.Quiet != QuietPass {
 			t.Errorf("%s: аварийное письмо должно проходить сквозь тишину", kind)
@@ -479,6 +479,7 @@ func TestOnlyApprovedDeliveryChannelsAndCommands(t *testing.T) {
 	allowedNet := map[string]bool{"internal/restart/serve.go": true, "internal/linesock/linesock.go": true, "internal/trackfd/trackfd.go": true, "cmd/aguard/forkguard.go": true, "cmd/aguard/main.go": true}
 	commands := map[string]bool{"sh": true, "systemctl": true, "journalctl": true, "ssh": true, "git": true, "tmux": true, "systemd-run": true, "podman": true, "graft": true, "tl": true, "worker": true}
 	variableCommands := map[string]string{
+		"internal/testutil/agent_tree.go:StartAgentTree": "тестовый помощник: bash под именем claude",
 		"cmd/cl/supervise.go:compactSession":             "configured systemd-run command",
 		"cmd/cl/supervise.go:start":                      "configured systemd-run command",
 		"cmd/aguard/ticket.go:findClassTicket":           "configured tk executable",
@@ -604,6 +605,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		"orphans.kill": {"internal/orphans/stop.go:Stop"}, "orphans.container": {"internal/orphans/stop.go:podmanStop"},
 		"forkguard.action": {"cmd/aguard/main.go:dispatch", "cmd/aguard/main.go:dispatchLate", "cmd/aguard/forkguard.go:forkguardCmd", "cmd/aguard/forkguard.go:forkguardRun", "cmd/aguard/forkguard.go:forkguardHandleResult", "cmd/aguard/forkguard.go:forkguardHandleDecision", "cmd/aguard/forkguard.go:forkguardAttempt", "cmd/aguard/forkguard.go:forkguardRunCommand", "cmd/aguard/forkguard.go:forkguardExecCommand", "cmd/aguard/forkguard_delivery.go:forkguardPCPoll", "cmd/aguard/forkguard_delivery.go:forkguardConsumePC", "cmd/aguard/forkguard_delivery.go:forkguardHandlePCEvent", "cmd/aguard/forkguard_delivery.go:forkguardStopPCWorker"},
 		"sigguard.deny":    {"cmd/aguard/sigguard.go:sigguardSend"}, "ceiling.oom": {"cmd/aguard/ceiling.go:ceilingGoneNotice"},
+		"selinux.stop":   {"internal/selinux/stop.go:stopSession", "cmd/aguard/selinux.go:selinuxLoop", "cmd/aguard/selinux.go:newSelinuxWatch"},
 		"io.bench.scope": {"cmd/aguard/io_bench.go:Stop", "cmd/aguard/io_bench.go:Signal", "cmd/aguard/io_bench.go:benchHold", "cmd/aguard/io_bench.go:runBenchHold", "cmd/aguard/io.go:ioCmd"},
 		"night.run":      {"cmd/aguard/night_fallback.go:clean"}, "io.service": {"cmd/aguard/io_report.go:ioImport"},
 		"io.dump_signal": {"cmd/aguard/io.go:ioSignal", "cmd/aguard/io.go:ioDump"}, "cl.supervise": {"cmd/cl/supervise.go:watch", "cmd/cl/supervise.go:compactSession", "cmd/cl/supervise.go:start"},
@@ -664,7 +666,9 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		"cmd/aguard/main.go:watchers":                             {"cmd/aguard/orphans.go:orphansRound"},
 		"cmd/aguard/io.go:ioCmd":                                  {"cmd/aguard/io.go:ioDump", "cmd/aguard/io_report.go:ioImport", "cmd/aguard/io_bench.go:ioBench", "cmd/aguard/io_bench.go:benchHold", "cmd/aguard/journal_lag.go:ioJournalLag"},
 		"cmd/aguard/orphans.go:orphansCmd":                        {"cmd/aguard/orphans.go:orphansRound"},
-		"cmd/aguard/main.go:run":                                  {"cmd/aguard/main.go:watchers", "cmd/aguard/io_service.go:ioLoop"},
+		"cmd/aguard/main.go:run":                                  {"cmd/aguard/main.go:watchers", "cmd/aguard/io_service.go:ioLoop", "cmd/aguard/selinux.go:selinuxLoop"},
+		"cmd/aguard/selinux.go:selinuxLoop":                       {"cmd/aguard/selinux.go:newSelinuxWatch"},
+		"cmd/aguard/selinux.go:newSelinuxWatch":                   {"cmd/aguard/forkguard.go:forkguardExecCommand"},
 		"cmd/aguard/io_service.go:ioLoop":                         {"cmd/aguard/journal_lag.go:journalLagLoop"},
 		"cmd/aguard/journal_lag.go:journalLagLoop":                {"cmd/aguard/journal_lag.go:consumeJournalLagChild"},
 		"cmd/aguard/journal_lag.go:consumeJournalLagChild":        {"cmd/aguard/journal_lag.go:stopJournalChild"},

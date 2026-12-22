@@ -21,7 +21,7 @@ const quietHelp = `aguard quiet — тишина писем сторожа се�
   aguard quiet off                                     снять
 
 В тишине:
-  идут сквозь неё (аварии): sigguard — отказ сигнала и неразобранные строки; ceiling — снятие процессов потолком памяти
+  идут сквозь неё (аварии): sigguard — отказ сигнала и неразобранные строки; selinux — отказ SELinux и остановка команды; ceiling — снятие процессов потолком памяти
   ждут её конца и уходят обычным повтором: queue, night, cpu, tmp, codex, disk, said
   ждут её конца и повторяются: forkguard, orphans.busy, io лиду
   пропадают: bgtask, remote, orphans.summary, disk о быстрой убыли места
