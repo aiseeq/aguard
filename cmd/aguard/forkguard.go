@@ -93,6 +93,9 @@ func (a *app) forkguardCmd(ctx context.Context, args []string) error {
 		}
 		return nil
 	case "run":
+		if err := a.loadQuietConfig(); err != nil { // окна тишины — по умолчанию; сторожу чужие разделы не нужны
+			a.log.Warn("forkguard: окна тишины из конфига не прочитаны", "err", err)
+		}
 		if runFor > 0 {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, runFor)
@@ -745,10 +748,15 @@ func (a *app) forkguardWorkerRecipient(d forkguard.Decision) (map[string]session
 	return alive, job.Master, true
 }
 
-// forkguardSendLetter — письмо сессии to; в тишину оно отложено до её конца — для вызывающего это успех: ни остановка
+// forkguardSendLetter — письмо сессии to; в тишину оно отложено до её конца, в ночное окно — только
+// в журнал: для вызывающего это успех: ни остановка
 // задачи, ни курсор журнала PC письма не ждут.
 func (a *app) forkguardSendLetter(alive map[string]session.Info, to, msg string) error {
 	err := a.forkguardDeliver(alive, to, msg)
+	if errors.Is(err, errOverloadQuiet) {
+		a.log.Info("forkguard: ночное окно, письмо не отправлено и не отложено", "to", to, "msg", msg)
+		return nil
+	}
 	if errors.Is(err, errQuiet) {
 		a.forkguardHold(to, msg)
 		return nil

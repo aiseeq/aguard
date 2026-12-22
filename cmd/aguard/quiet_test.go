@@ -429,7 +429,7 @@ func TestQuietAfterBootOffAndExplicitQuietPrecedence(t *testing.T) {
 		t.Fatalf("статус окна: %s", output.String())
 	}
 	want := fmt.Sprintf("тихо до %s (осталось 35m0s): после загрузки машины в %s, [quiet] after_boot = 45m\n", boot.Add(45*time.Minute).Local().Format("15:04:05 MST"), boot.Local().Format("15:04"))
-	if output.String() != want {
+	if first, _, _ := strings.Cut(output.String(), "ночное окно"); first != want {
 		t.Fatalf("статус окна = %q, хотим %q", output.String(), want)
 	}
 	if err := a.quietCmd([]string{"off"}); err != nil {
@@ -539,7 +539,7 @@ func TestQuietBootReadErrorDoesNotBlockStatusOrSend(t *testing.T) {
 	if err := a.quietCmd(nil); err != nil {
 		t.Fatalf("quiet status: %v", err)
 	}
-	if out.String() != "громко\n" {
+	if first, _, _ := strings.Cut(out.String(), "ночное окно"); first != "громко\n" {
 		t.Fatalf("status при boot ошибке: %q", out.String())
 	}
 	sock, got := quietListener(t)

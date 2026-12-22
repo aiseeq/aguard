@@ -44,6 +44,45 @@ type loadLimitDay struct {
 	Unowned        float64              `json:"unowned,omitempty"`
 	GraftUnowned   float64              `json:"graft_unowned,omitempty"`
 	Sent           map[string]bool      `json:"sent,omitempty"`
+	// Night — минуты ночного окна [quiet] overload: в письмо не входят, в архив суток входят.
+	Night *loadLimitDay `json:"night,omitempty"`
+}
+
+// addNight — замер внутри ночного окна.
+func (d *loadLimitDay) addNight(at time.Time, threshold float64, la1 float64, loads []cpuwatch.Load) {
+	if date := at.Format(time.DateOnly); d.Date != date {
+		*d = loadLimitDay{Date: date}
+	}
+	if d.Night == nil {
+		d.Night = &loadLimitDay{}
+	}
+	d.Night.add(at, threshold, la1, loads)
+}
+
+// total — сутки целиком, с ночным окном.
+func (d loadLimitDay) total() loadLimitDay {
+	n := d.Night
+	if n == nil {
+		return d
+	}
+	d.Night = nil
+	d.Minutes += n.Minutes
+	d.Episodes += n.Episodes
+	d.Longest = max(d.Longest, n.Longest)
+	if d.Threshold == 0 {
+		d.Threshold = n.Threshold
+	}
+	d.Unowned += n.Unowned
+	d.GraftUnowned += n.GraftUnowned
+	owners := maps.Clone(n.Owners)
+	if owners == nil {
+		owners = map[string]float64{}
+	}
+	for name, cpu := range d.Owners {
+		owners[name] += cpu
+	}
+	d.Owners = owners
+	return d
 }
 
 func (d *loadLimitDay) add(at time.Time, threshold float64, la1 float64, loads []cpuwatch.Load) {
@@ -170,6 +209,10 @@ func (a *app) cpuLoadLimitDayWithOps(cfg *cpuwatch.Config, h *cpuHost, s *cpuwat
 		return fmt.Errorf("лимиты нагрузки: %w", err)
 	}
 	threshold := loadLimitThreshold(limit)
+	if a.overloadQuiet(now) {
+		h.day.addNight(now, threshold, s.Load.Avg1, s.CPULoads)
+		return nil
+	}
 	h.day.add(now, threshold, s.Load.Avg1, s.CPULoads)
 	if !loadLimitReady(h.day) {
 		return nil
@@ -242,6 +285,7 @@ type cpuDayRecord struct {
 }
 
 func archiveCPUDay(path, machine string, day loadLimitDay) error {
+	day = day.total()
 	if strings.TrimSpace(path) == "" {
 		return errors.New("пустой путь архива CPU")
 	}
@@ -390,6 +434,9 @@ func dispatchLoadLimitRecipientsAt(day *loadLimitDay, recipients []string, messa
 func (d loadLimitDay) message(past []pastLoadRow, skipped int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "За %s LA1 не ниже порога %.2f держался %d %s; эпизодов: %d, самый долгий: %d %s.\n", d.Date, d.Threshold, d.Minutes, russianMinutes(d.Minutes), d.Episodes, d.Longest, russianMinutes(d.Longest))
+	if d.Night != nil {
+		b.WriteString("Минуты ночного окна [quiet] overload сюда не входят.\n")
+	}
 	owners := d.topOwners()
 	total := 0.0
 	ownerNames := slices.Sorted(maps.Keys(d.Owners))

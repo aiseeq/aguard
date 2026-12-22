@@ -24,6 +24,7 @@ type Letter struct {
 	Observer, To, When, Next string
 	Quiet                    Quiet
 	QuietDetail              string
+	Overload                 bool // перегрузка или фриз: молчит в ночном окне [quiet] overload
 }
 
 type Interruption struct {
@@ -50,30 +51,31 @@ var letters = []Letter{
 	{Kind: "liveness.stuck", Observer: "liveness", To: "указанные сессии", When: "файл состояния постоянного процесса сообщает остановку или процесс отсутствует", Next: "проверьте процесс и его файл состояния; после исправления aguard пришлёт отдельное письмо о восстановлении", Quiet: QuietWait},
 	{Kind: "liveness.recovered", Observer: "liveness", To: "указанные сессии", When: "состояние процесса восстановилось", Next: "продолжайте наблюдение за процессом", Quiet: QuietWait},
 	{Kind: "disk.low_free", Observer: "disk", To: "первый живой free_tell, иначе лид", When: "свободное место ниже disk.free_min", Next: "освободите место и проверьте `aguard disk report`", Quiet: QuietWait},
-	{Kind: "btrfs.threshold", Observer: "btrfs", To: "лид и btrfs.tell", When: "один из порогов Btrfs пересечён", Next: "проверьте числа из письма и справку по Snapper", Quiet: QuietWait},
+	{Kind: "btrfs.threshold", Observer: "btrfs", To: "лид и btrfs.tell", When: "один из порогов Btrfs пересечён", Next: "проверьте числа из письма и справку по Snapper", Quiet: QuietWait, Overload: true},
 	{Kind: "disk.fast", Observer: "disk", To: "владелец папки или лид", When: "свободное место быстро заканчивается", Next: "сверьте названные папки и освободите место; `aguard disk report`", Quiet: QuietLose, QuietDetail: "в тишине письмо пропадает: отметка ставится до отправки; следующее возможно не раньше fast_every, если быстрый расход сохранится"},
 	{Kind: "disk.forecast", Observer: "disk", To: "первый живой free_tell, иначе лид", When: "по темпу роста прогнозируется заполнение диска", Next: "проверьте растущие пути через `aguard disk report` и освободите место", Quiet: QuietWait},
 	{Kind: "disk.ticket_note", Observer: "disk", To: "владелец тикета", When: "заметка для тикета под git", Next: "прочитайте заметку из письма", Quiet: QuietWait},
 	{Kind: "names.broken", Observer: "names_table", To: "лид", When: "таблица имён не читается или повреждена", Next: "исправьте указанную строку таблицы; следующий проход перечитает файл", Quiet: QuietWait},
-	{Kind: "io.machine", Observer: "io_route", To: "лид", When: "обнаружен общий ущерб машины от фризов", Next: "изучите `aguard io report -since 168h` и разберите главные cgroup", Quiet: QuietLose},
-	{Kind: "io.urgent", Observer: "io_route", To: "владельцу виновника", When: "вред продолжается сейчас у хозяина", Next: "проверьте нагрузку и `aguard io report -since 168h`", Quiet: QuietLose},
-	{Kind: "io.cross", Observer: "io_route", To: "лид", When: "один класс фризит у разных хозяев; классы-обёртки из `[io] wrappers` (bash, claude, node…) не считаются", Next: "сверьте тикеты `io-freeze-*` и общую причину класса", Quiet: QuietLose},
-	{Kind: "io.offline", Observer: "io_route", To: "лид", When: "срочный вред продолжается, а хозяин не в сети", Next: "проверьте `aguard io report -since 168h` и тикет хозяина", Quiet: QuietLose},
-	{Kind: "io.victim", Observer: "io_route", To: "лид", When: "возможная жертва вытеснения памяти вызывает фриз", Next: "проверьте cgroup и тикет владельца; подробности — `aguard io report -since 168h`", Quiet: QuietLose},
-	{Kind: "io.no_owner", Observer: "io_route", To: "лид", When: "срочный вред есть, но хозяин не установлен", Next: "найдите виновника через `aguard io report -since 168h`", Quiet: QuietLose},
-	{Kind: "io.after_pause", Observer: "io_route", To: "тот, чья пауза писем закончилась", When: "фризы продолжаются после паузы писем", Next: "изучите `aguard io report -since 168h`", Quiet: QuietLose},
-	{Kind: "io.other", Observer: "io_route", To: "получатель маршрута", When: "получена неизвестная причина io; исходное значение записано в a.log", Next: "проверьте случай через `aguard io report -since 168h` и исходное значение в a.log", Quiet: QuietLose},
-	{Kind: "io.ticket_note", Observer: "io_route", To: "владелец тикета", When: "заметка для тикета под git", Next: "прочитайте заметку из письма", Quiet: QuietWait},
+	{Kind: "io.machine", Observer: "io_route", To: "лид", When: "обнаружен общий ущерб машины от фризов", Next: "изучите `aguard io report -since 168h` и разберите главные cgroup", Quiet: QuietLose, Overload: true},
+	{Kind: "io.urgent", Observer: "io_route", To: "владельцу виновника", When: "вред продолжается сейчас у хозяина", Next: "проверьте нагрузку и `aguard io report -since 168h`", Quiet: QuietLose, Overload: true},
+	{Kind: "io.cross", Observer: "io_route", To: "лид", When: "один класс фризит у разных хозяев; классы-обёртки из `[io] wrappers` (bash, claude, node…) не считаются", Next: "сверьте тикеты `io-freeze-*` и общую причину класса", Quiet: QuietLose, Overload: true},
+	{Kind: "io.offline", Observer: "io_route", To: "лид", When: "срочный вред продолжается, а хозяин не в сети", Next: "проверьте `aguard io report -since 168h` и тикет хозяина", Quiet: QuietLose, Overload: true},
+	{Kind: "io.victim", Observer: "io_route", To: "лид", When: "возможная жертва вытеснения памяти вызывает фриз", Next: "проверьте cgroup и тикет владельца; подробности — `aguard io report -since 168h`", Quiet: QuietLose, Overload: true},
+	{Kind: "io.no_owner", Observer: "io_route", To: "лид", When: "срочный вред есть, но хозяин не установлен", Next: "найдите виновника через `aguard io report -since 168h`", Quiet: QuietLose, Overload: true},
+	{Kind: "io.after_pause", Observer: "io_route", To: "тот, чья пауза писем закончилась", When: "фризы продолжаются после паузы писем", Next: "изучите `aguard io report -since 168h`", Quiet: QuietLose, Overload: true},
+	{Kind: "io.other", Observer: "io_route", To: "получатель маршрута", When: "получена неизвестная причина io; исходное значение записано в a.log", Next: "проверьте случай через `aguard io report -since 168h` и исходное значение в a.log", Quiet: QuietLose, Overload: true},
+	{Kind: "io.ticket_note", Observer: "io_route", To: "владелец тикета", When: "заметка для тикета под git", Next: "прочитайте заметку из письма", Quiet: QuietWait, Overload: true},
 	{Kind: "codex.rejected", Observer: "codex", To: "лид", When: "строка «да» на окно есть, но aguard её не принял", Next: "перепишите строку через `aguard codex approve` по реплике пользователя — coordinator, «Лимиты и темп»", Quiet: QuietWait},
 	{Kind: "tmp.summary", Observer: "tmp", To: "владельцы записей", When: "сводка объёма временных файлов владельца готова", Next: "разберите перечисленные записи; `aguard tmp report` покажет историю", Quiet: QuietWait},
 	{Kind: "tmp.test", Observer: "tmp", To: "адресат `aguard tmp send-test`", When: "пользователь вручную запросил тестовую сводку", Next: "проверьте сокет сессии; повторите `aguard tmp send-test` после окончания тишины, если нужно", Quiet: QuietLose},
-	{Kind: "cpu.owner", Observer: "cpu", To: "мастеров с наибольшей долей готовых задач", When: "LA1 выше числа потоков машины (с первого замера; cpu.after задерживает), доля мастера не меньше cpu.notify; один раз за эпизод", Next: "проверьте свои готовые задачи и процессы; отложите тяжёлую работу", Quiet: QuietWait},
-	{Kind: "cpu.summary", Observer: "cpu", To: "лид", When: "каждый эпизод перегрузки (LA1 выше числа потоков машины), один раз за эпизод", Next: "изучите сводку хозяев и распределение готовых задач в письме", Quiet: QuietWait},
-	{Kind: "cpu.day", Observer: "cpu", To: "лид и главные владельцы нагрузки", When: "LA1 был выше лимита допуска не менее 30 минут за местные сутки", Next: "проверьте нагрузку и допуски --past-load за сутки", Quiet: QuietWait},
-	{Kind: "cpu.stray", Observer: "cpu", To: "мастер процесса без родителя или лид", When: "обнаружен достаточно старый процесс без родителя", Next: "если процесс не нужен и он в вашей сессии — снимите дерево (TERM, затем KILL при необходимости); процесс чужой или умершей сессии снимает пользователь — передайте ему PID (agent-signal-guard такой сигнал агенту не даст); если нужен в фоне — запустите службой `systemd-run --user`", Quiet: QuietWait},
-	{Kind: "cpu.stray_copy", Observer: "cpu", To: "лид", When: "процесс без родителя повторно сообщён, а мастер его не снял", Next: "проверьте PID и решите, нужно ли останавливать процесс; снять его может только пользователь — агенту сигнал чужому процессу запрещает agent-signal-guard", Quiet: QuietWait},
+	{Kind: "cpu.owner", Observer: "cpu", To: "мастеров с наибольшей долей готовых задач", When: "LA1 выше числа потоков машины (с первого замера; cpu.after задерживает), доля мастера не меньше cpu.notify; один раз за эпизод", Next: "проверьте свои готовые задачи и процессы; отложите тяжёлую работу", Quiet: QuietWait, Overload: true},
+	{Kind: "cpu.summary", Observer: "cpu", To: "лид", When: "каждый эпизод перегрузки (LA1 выше числа потоков машины), один раз за эпизод", Next: "изучите сводку хозяев и распределение готовых задач в письме", Quiet: QuietWait, Overload: true},
+	{Kind: "cpu.underload", Observer: "cpu", To: "лид", When: "машина свободна, а очередь graft не пуста дольше cpu.underload_after", Next: "выясните, почему очередь тяжёлых задач стоит", Quiet: QuietWait},
+	{Kind: "cpu.day", Observer: "cpu", To: "лид и главные владельцы нагрузки", When: "LA1 был выше лимита допуска не менее 30 минут за местные сутки", Next: "проверьте нагрузку и допуски --past-load за сутки", Quiet: QuietWait, Overload: true},
+	{Kind: "cpu.stray", Observer: "cpu", To: "мастер процесса без родителя или лид", When: "обнаружен достаточно старый процесс без родителя", Next: "если процесс не нужен и он в вашей сессии — снимите дерево (TERM, затем KILL при необходимости); процесс чужой или умершей сессии снимает пользователь — передайте ему PID (agent-signal-guard такой сигнал агенту не даст); если нужен в фоне — запустите службой `systemd-run --user`", Quiet: QuietWait, Overload: true},
+	{Kind: "cpu.stray_copy", Observer: "cpu", To: "лид", When: "процесс без родителя повторно сообщён, а мастер его не снял", Next: "проверьте PID и решите, нужно ли останавливать процесс; снять его может только пользователь — агенту сигнал чужому процессу запрещает agent-signal-guard", Quiet: QuietWait, Overload: true},
 	{Kind: "ceiling.oom", Observer: "ceiling", To: "сессия-жертва или лид", When: "ядро сняло процессы по MemoryMax/OOM", Next: "проверьте перечисленные процессы; при необходимости поднимите лимит через `aguard memory ceiling <N>`", Quiet: QuietPass},
-	{Kind: "forkguard.stopped", Observer: "forkguard", To: "мастер worker-задачи; сессия-владелец agent-scope; мастер задачи или лид для worker-command.scope", When: "worker остановлен или две попытки не удались; у agent-scope или worker-command.scope достигнут hard либо вырос pids.events max", Next: "проверьте причину и числа; для worker проверьте задачу и повторите команду, для scope выполните `systemd-cgls <unit>` и решите, что остановить", Quiet: QuietWait},
+	{Kind: "forkguard.stopped", Observer: "forkguard", To: "мастер worker-задачи; сессия-владелец agent-scope; мастер задачи или лид для worker-command.scope", When: "worker остановлен или две попытки не удались; у agent-scope или worker-command.scope достигнут hard либо вырос pids.events max", Next: "проверьте причину и числа; для worker проверьте задачу и повторите команду, для scope выполните `systemd-cgls <unit>` и решите, что остановить", Quiet: QuietWait, Overload: true},
 	{Kind: "sigguard.denied", Observer: "sigguard", To: "владелец задания или лид", When: "agent-signal-guard запретил сигнал чужому unit; cgroup_ctl без SIGKILL — без письма, только журнал", Next: "найдите в письме, что послало сигнал", Quiet: QuietPass},
 	{Kind: "sigguard.unparsed", Observer: "sigguard", To: "лид", When: "журнал отказов сигнала не удалось разобрать", Next: "разберите первую исходную строку из письма", Quiet: QuietPass},
 	{Kind: "said.stalled", Observer: "said", To: "лид", When: "модель обработки реплик не отвечает дольше said.stall", Next: "выполните `aguard said report`; проверьте зависшую обработку", Quiet: QuietWait},
@@ -187,6 +189,9 @@ func renderLetter(b *strings.Builder, x Letter) {
 	quiet := string(x.Quiet)
 	if x.QuietDetail != "" {
 		quiet = x.QuietDetail
+	}
+	if x.Overload {
+		quiet += "; в ночном окне [quiet] overload молчит, до утра не откладывается"
 	}
 	fmt.Fprintf(b, "- %s — кому: %s; когда: %s; дальше: %s; тишина: %s.\n", x.Kind, x.To, x.When, x.Next, quiet)
 }

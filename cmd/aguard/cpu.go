@@ -509,7 +509,7 @@ func (a *app) cpuUnderloadAct(cfg *cpuwatch.Config, h *cpuwatch.Host, v cpuwatch
 	}
 	msg := fmt.Sprintf("%s: низкая загрузка при непустой очереди graft. LA1 %.2f меньше порога %g, живых талонов %d; подряд %.0f мин.",
 		h.Name, v.Sample.Avg1, cfg.UnderloadBelow, v.Sample.Queued, now.Sub(v.Since).Minutes())
-	if err := a.cpuSend(cfg, alive, cfg.Lead, "cpu.summary", msg, int64(v.Sample.Queued)); err != nil {
+	if err := a.cpuSend(cfg, alive, cfg.Lead, "cpu.underload", msg, int64(v.Sample.Queued)); err != nil {
 		a.cpuFailed(cfg.Lead, int64(v.Sample.Queued), err)
 		return
 	}
@@ -556,6 +556,9 @@ func (a *app) cpuAct(cfg *cpuwatch.Config, h *cpuwatch.Host, v *cpuwatch.Verdict
 	if v.Started {
 		a.log.Info("aguard cpu: перегрузка", "host", h.Name, "load1", v.Avg1, "runnable", v.Runnable, "threads", v.Threads)
 		a.note("cpu", "overload", h.Name, "", int64(v.Runnable), "runnable")
+	}
+	if a.overloadQuiet(now) {
+		return
 	}
 	if !v.Long(now, cfg.After.D()) { // задержка после начала серии; по умолчанию нулевая — письмо на первом замере
 		return
