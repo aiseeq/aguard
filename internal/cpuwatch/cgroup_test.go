@@ -472,13 +472,13 @@ func TestCgroupCPUContainersAndBusyCores(t *testing.T) {
 	}
 }
 
-// machineFixture — машина с сессией на 6 ядер, контейнерами A и B; step ставит счётчики k-й минуты.
+// machineFixture — машина с сессией на 6 ядер, контейнерами A и B и ещё одним ядром без хозяина; step ставит счётчики k-й минуты.
 func machineFixture(t *testing.T) (mount, user string, step func(k int64)) {
 	t.Helper()
 	mount = t.TempDir()
 	user = filepath.Join(mount, "user.slice")
 	return mount, user, func(k int64) {
-		for rel, n := range map[string]int64{"": 60_000_000_000 + k*660_000_000, "user.slice": k * 360_000_000,
+		for rel, n := range map[string]int64{"": 60_000_000_000 + k*780_000_000, "user.slice": k * 360_000_000,
 			"system.slice/docker-" + ctrA + ".scope": 6_000_000_000 + k*300_000_000,
 			"system.slice/docker-" + ctrB + ".scope": 5_000_000_000 + k*60_000_000} {
 			cpuStat(t, mount, rel, n)
@@ -506,15 +506,17 @@ func TestCgroupCPUMachineReadFailureKeepsSessions(t *testing.T) {
 	slice, scopeA := "system.slice", "system.slice/docker-"+ctrA+".scope/cpu.stat"
 	for _, tc := range []struct {
 		name, bad   string
-		err         error
+		err         error   // nil — файл читается, но поля usage_usec в нём нет
 		a, b, busy  float64 // во время сбоя
 		a2, b2, bu2 float64 // первый замер после сбоя
 		warned      bool
 	}{
-		{"список контейнеров", slice, os.ErrPermission, 0, 0, 11, 0, 0, 11, true},
-		{"system.slice пропал", slice, os.ErrNotExist, 0, 0, 11, 0, 0, 11, false},
-		{"один контейнер", scopeA, os.ErrPermission, 0, 1, 11, 0, 1, 11, true},
-		{"счётчика контейнера нет", scopeA, os.ErrNotExist, 0, 1, 11, 0, 1, 11, false},
+		{"список контейнеров", slice, os.ErrPermission, 0, 0, 13, 0, 0, 13, true},
+		{"system.slice пропал", slice, os.ErrNotExist, 0, 0, 13, 0, 0, 13, false},
+		{"один контейнер", scopeA, os.ErrPermission, 0, 1, 13, 0, 1, 13, true},
+		{"счётчика контейнера нет", scopeA, os.ErrNotExist, 0, 1, 13, 0, 1, 13, false},
+		{"у контейнера нет usage_usec", scopeA, nil, 0, 1, 13, 0, 1, 13, true},
+		{"у корня нет usage_usec", "cpu.stat", nil, 5, 1, 0, 5, 1, 0, true},
 		{"корень машины", "cpu.stat", os.ErrPermission, 5, 1, 0, 5, 1, 0, true},
 		{"счётчика корня нет", "cpu.stat", os.ErrNotExist, 5, 1, 0, 5, 1, 0, false},
 	} {
@@ -523,7 +525,7 @@ func TestCgroupCPUMachineReadFailureKeepsSessions(t *testing.T) {
 			c := CgroupCPU{MountRoot: mount}
 			at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 			fail := func(path string) error {
-				if path == filepath.Join(mount, tc.bad) {
+				if tc.err != nil && path == filepath.Join(mount, tc.bad) {
 					return &os.PathError{Op: "open", Path: path, Err: tc.err}
 				}
 				return nil
@@ -541,6 +543,9 @@ func TestCgroupCPUMachineReadFailureKeepsSessions(t *testing.T) {
 						if e := fail(p); broken && e != nil {
 							return nil, e
 						}
+						if broken && tc.err == nil && p == filepath.Join(mount, tc.bad) {
+							return []byte("nr_periods 0\n"), nil
+						}
 						return os.ReadFile(p)
 					})
 				if err != nil || ready != (k > 0) {
@@ -549,7 +554,7 @@ func TestCgroupCPUMachineReadFailureKeepsSessions(t *testing.T) {
 				if k == 0 {
 					continue
 				}
-				want := [4]float64{6, 5, 1, 11}
+				want := [4]float64{6, 5, 1, 13}
 				switch k {
 				case 2:
 					want = [4]float64{6, tc.a, tc.b, tc.busy}

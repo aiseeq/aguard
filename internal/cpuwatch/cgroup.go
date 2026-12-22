@@ -109,7 +109,7 @@ type containerCPU struct {
 
 // sample перечитывает счётчики и возвращает прирост CPU контейнеров по id; base — замер служит только базой.
 func (m *machineCPU) sample(mountRoot string, base bool, dt float64, readDir func(string) ([]os.DirEntry, error), readFile func(string) ([]byte, error)) map[string]int64 {
-	total, known, totalErr := readUsageWith(mountRoot, false, readFile)
+	total, known, totalErr := readCounter(mountRoot, readFile)
 	m.busy = 0
 	if !base && known && m.totalKnown && total >= m.total {
 		m.busy = float64(total-m.total) / 1e6 / dt
@@ -155,7 +155,7 @@ func readContainersCPU(slice string, readDir func(string) ([]os.DirEntry, error)
 		if vanishedCgroup(err) {
 			continue
 		}
-		use, ok, useErr := readUsageWith(path, false, readFile)
+		use, ok, useErr := readCounter(path, readFile)
 		after, afterErr := cgroupInode(path)
 		if vanishedCgroup(afterErr) {
 			continue
@@ -167,6 +167,16 @@ func readContainersCPU(slice string, readDir func(string) ([]os.DirEntry, error)
 		out[id] = containerCPU{usec: use, inode: after, known: ok && err == nil && before == after}
 	}
 	return out, errors.Join(errs...)
+}
+
+// readCounter — usage_usec из cpu.stat. Файл без этого поля — ошибка, а не нулевой счётчик: иначе следующий замер
+// принял бы весь прежний CPU за один интервал.
+func readCounter(path string, readFile func(string) ([]byte, error)) (int64, bool, error) {
+	use, ok, found, err := readUsageWithFound(path, false, readFile)
+	if err == nil && ok && !found {
+		err = fmt.Errorf("%s/cpu.stat: нет usage_usec", path)
+	}
+	return use, ok && found, err
 }
 
 func cgroupInode(path string) (uint64, error) {
