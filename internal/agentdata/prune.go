@@ -16,6 +16,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/policy"
 	cleanupprune "github.com/aiseeq/aguard/internal/prune"
+	akitagentdata "github.com/aiseeq/akit/v2/agentdata"
 	"golang.org/x/sys/unix"
 )
 
@@ -258,23 +259,9 @@ func readDirectoryTimes(path string) (time.Time, time.Time, error) {
 }
 
 func ticketRoots(c Config, project string) []string {
-	if roots, ok := c.TicketRoots[project]; ok {
-		return roots
-	}
-	var roots []string
-	switch project {
-	case "lead":
-		roots = append(roots, filepath.Join(c.Home, "docs", "tasks"))
-	case "git-admin":
-		roots = append(roots, filepath.Join(c.Home, "git", "docs", "tasks"))
-	case "work-admin":
-		roots = append(roots, filepath.Join(c.Home, "work", "docs", "tasks"))
-	default:
-		roots = append(roots,
-			filepath.Join(c.Home, "git", project, "docs", "tasks"),
-			filepath.Join(c.Home, "work", project, "docs", "tasks"),
-			filepath.Join(c.Home, "git", "tasks", project),
-			filepath.Join(c.Home, "work", "tasks", project))
+	roots, ok := c.TicketRoots[project]
+	if !ok {
+		roots = akitagentdata.TicketRoots(c.Home, project)
 	}
 	// Archive folders are searched as part of task roots and as adjacent siblings.
 	var expanded []string

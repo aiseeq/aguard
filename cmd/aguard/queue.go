@@ -25,6 +25,7 @@ import (
 	"github.com/aiseeq/aguard/internal/restart"
 	"github.com/aiseeq/akit/v2/queuegate"
 	"github.com/aiseeq/akit/v2/session"
+	"github.com/aiseeq/akit/v2/taskroots"
 	"github.com/aiseeq/akit/v2/timearg"
 )
 
@@ -881,38 +882,26 @@ func queueFingerprintDirs(cfg *queue.Config) ([]string, error) {
 	return dirs, nil
 }
 
-// queueTaskRepos mirrors tk taskRepos(root, root): root and direct child directories with docs/tasks,
-// excluding a .git marker that is not itself a directory.
+// queueTaskRepos preserves an absent configured root as a candidate, as before.
 func queueTaskRepos(root string) ([]string, error) {
-	entries, err := noatime.ReadDir(root)
-	if errors.Is(err, os.ErrNotExist) {
-		return []string{root}, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("чтение корня задач %s: %w", root, err)
-	}
-	candidates := []string{root}
-	for _, entry := range entries {
-		if entry.IsDir() {
-			candidates = append(candidates, filepath.Join(root, entry.Name()))
+	absent := false
+	return taskroots.Find(root, func(path string) ([]os.DirEntry, error) {
+		entries, err := noatime.ReadDir(path)
+		if path == root && errors.Is(err, os.ErrNotExist) {
+			absent = true
+			return nil, nil
 		}
-	}
-	var repos []string
-	for _, project := range candidates {
-		gitInfo, err := os.Lstat(filepath.Join(project, ".git"))
-		if err == nil && !gitInfo.IsDir() {
-			continue
+		return entries, err
+	}, os.Lstat, func(project string) (bool, error) {
+		if absent && project == root {
+			return true, nil
 		}
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("проверка .git в %s: %w", project, err)
+		_, err := os.Stat(filepath.Join(project, "docs", "tasks"))
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			return false, nil
 		}
-		if _, err := os.Stat(filepath.Join(project, "docs", "tasks")); err == nil {
-			repos = append(repos, project)
-		} else if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
-			return nil, fmt.Errorf("проверка docs/tasks в %s: %w", project, err)
-		}
-	}
-	return repos, nil
+		return err == nil, err
+	})
 }
 
 func queueKey(project, slug, path string) string {
