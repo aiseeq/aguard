@@ -319,7 +319,7 @@ func TestLoopExitWaitsMeasure(t *testing.T) {
 		}
 		tr := &Tracker{cfg: cfg, log: lg, entries: map[string]*record.Entry{}, watchKey: map[string]string{},
 			watched: map[string]string{}, containers: map[string]bool{}, started: time.Now(),
-			fan: r, done: make(chan struct{}), owners: owners}
+			groups: map[uint64]*fanGroup{1: {dev: 1, fan: r}}, done: make(chan struct{}), owners: owners}
 		for _, it := range job.items {
 			tr.entries[it.path] = &record.Entry{Path: it.path}
 		}

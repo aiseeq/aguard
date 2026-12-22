@@ -13,8 +13,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,6 +53,7 @@ func TestMarkRootsSkipsFailedRootAndWarnsOnce(t *testing.T) {
 		cfg:     Config{Roots: []string{"/var/tmp", "/tmp"}},
 		log:     slog.New(slog.NewTextHandler(&logs, nil)),
 		watched: map[string]string{}, watchKey: map[string]string{},
+		openFan: unprivFan,
 	}
 	var marked []string
 	tr.markFn = func(_ int, root string) (string, error) {
@@ -63,25 +66,26 @@ func TestMarkRootsSkipsFailedRootAndWarnsOnce(t *testing.T) {
 	if err := tr.markRoots(); err != nil {
 		t.Fatalf("ошибка одного корня остановила сторож: %v", err)
 	}
-	if len(marked) != 1 || marked[0] != "/tmp" || tr.watched["/tmp"] != "tmp-handle" {
+	if len(marked) != 1 || marked[0] != "/tmp" || !strings.HasSuffix(tr.watched["/tmp"], ":tmp-handle") {
 		t.Fatalf("отмеченные корни = %v, watched = %v", marked, tr.watched)
 	}
 	if len(tr.unmarkedRoots) != 1 || tr.unmarkedRoots[0] != "/var/tmp" {
 		t.Fatalf("неотмеченные корни = %v", tr.unmarkedRoots)
 	}
-	if got := strings.Count(logs.String(), "корень пропущен"); got != 1 {
+	if got := strings.Count(logs.String(), "папка без метки"); got != 1 {
 		t.Fatalf("WARN о пропущенном корне = %d, лог: %s", got, logs.String())
 	}
 	tr2 := &Tracker{cfg: Config{Roots: []string{"/var/tmp", "/tmp"}},
 		log: slog.New(slog.NewTextHandler(&logs, nil)), watched: map[string]string{}, watchKey: map[string]string{},
+		openFan: unprivFan,
 		markFn: func(_ int, root string) (string, error) {
 			if root == "/var/tmp" {
 				return "", fmt.Errorf("fanotify_mark %s: %w", root, unix.EXDEV)
 			}
 			return "tmp-handle", nil
 		}}
-	if err := tr2.markRoots(); err != nil || strings.Count(logs.String(), "корень пропущен") != 1 {
-		t.Fatalf("повторный трекер вернул %v, WARN count=%d: %s", err, strings.Count(logs.String(), "корень пропущен"), logs.String())
+	if err := tr2.markRoots(); err != nil || strings.Count(logs.String(), "папка без метки") != 1 {
+		t.Fatalf("повторный трекер вернул %v, WARN count=%d: %s", err, strings.Count(logs.String(), "папка без метки"), logs.String())
 	}
 }
 
@@ -118,14 +122,15 @@ func TestFanMarkCleanupFailureRequiresFreshGroup(t *testing.T) {
 	if !errors.Is(err, errFanMarkCleanup) || !errors.Is(err, removeErr) || len(calls) != 2 {
 		t.Fatalf("cleanup failure = %v calls=%v; expected fatal cleanup failure", err, calls)
 	}
-	tr := &Tracker{cfg: Config{Roots: []string{"/bad-handle", "/tmp"}}, log: slog.New(slog.DiscardHandler),
+	badRoot := t.TempDir()
+	tr := &Tracker{cfg: Config{Roots: []string{badRoot, "/tmp"}}, log: slog.New(slog.DiscardHandler),
 		watched: map[string]string{}, watchKey: map[string]string{},
 		markFn: func(_ int, root string) (string, error) {
-			if root == "/bad-handle" {
+			if root == badRoot {
 				return "", err
 			}
 			return "tmp-handle", nil
-		}}
+		}, openFan: unprivFan}
 	if err := tr.markRoots(); !errors.Is(err, errFanMarkCleanup) || tr.watched["/tmp"] != "" {
 		t.Fatalf("небезопасная группа продолжила разбор событий: err=%v watched=%v", err, tr.watched)
 	}
@@ -138,6 +143,606 @@ func TestMarkRootsReturnsErrorWhenAllRootsFail(t *testing.T) {
 	if err := tr.markRoots(); !errors.Is(err, unix.EXDEV) {
 		t.Fatalf("ошибка всех корней = %v, ожидался EXDEV", err)
 	}
+}
+
+// Tracker должен разнести метки по группам, когда корни находятся на разных ФС.
+func TestFanotifyMarksRootsOnTwoFilesystems(t *testing.T) {
+	fs := []string{os.Getenv("HOME"), filepath.Join(os.Getenv("HOME"), "agent-data")}
+	if fs[0] == "" {
+		t.Fatal("HOME не задан")
+	}
+	roots := make([]string, 2)
+	devs := make([]uint64, 2)
+	for i, base := range fs {
+		var baseStat unix.Stat_t
+		if err := unix.Stat(base, &baseStat); err != nil {
+			if i == 1 && errors.Is(err, unix.ENOENT) {
+				t.Skip("~/agent-data отсутствует: второй ФС нет")
+			}
+			t.Fatalf("stat корня файловой системы %s до fanotify: %v", base, err)
+		}
+		root, err := os.MkdirTemp(base, "aguard-two-fs-")
+		if err != nil {
+			t.Fatalf("временная папка на %s: %v", base, err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(root) })
+		var st unix.Stat_t
+		if err := unix.Stat(root, &st); err != nil {
+			t.Fatal(err)
+		}
+		roots[i], devs[i] = root, uint64(st.Dev)
+		var fsStat unix.Statfs_t
+		if err := unix.Statfs(root, &fsStat); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("файловая система %d: path=%s st_dev=%d fsid=%x type=%x", i+1, root, st.Dev, fsStat.Fsid, fsStat.Type)
+	}
+	if devs[0] == devs[1] {
+		t.Skipf("второй файловой системы нет: выбранные корни имеют st_dev=%d", devs[0])
+	}
+	pair := unprivPair(t)
+	t.Cleanup(func() { _ = unix.Close(pair.Conn) })
+	tr := &Tracker{cfg: Config{Roots: roots}, log: slog.New(slog.DiscardHandler), watched: map[string]string{}, watchKey: map[string]string{}, fd: pair.Fan}
+	defer tr.closeGroups()
+	tr.openFan = unprivFan
+	if err := tr.markRoots(); err != nil {
+		t.Fatalf("метки корней разных ФС: %v", err)
+	}
+	if len(tr.groups) != 2 || len(tr.watched) != 2 {
+		t.Fatalf("группы=%d, метки=%v", len(tr.groups), tr.watched)
+	}
+	for i, root := range roots {
+		var st unix.Stat_t
+		_ = unix.Stat(root, &st)
+		if !strings.HasPrefix(tr.watched[root], fmt.Sprintf("%d:", st.Dev)) {
+			t.Fatalf("корень %d не привязан к группе своей ФС: %s -> %s", i+1, root, tr.watched[root])
+		}
+	}
+}
+
+func TestRunTracksCreateRenameDeleteOnTwoFilesystems(t *testing.T) {
+	bases := []string{os.Getenv("HOME"), filepath.Join(os.Getenv("HOME"), "agent-data")}
+	if bases[0] == "" {
+		t.Fatal("HOME не задан")
+	}
+	roots := make([]string, len(bases))
+	var dev [2]uint64
+	for i, base := range bases {
+		if _, err := os.Stat(base); err != nil && i == 1 && errors.Is(err, os.ErrNotExist) {
+			t.Skip("~/agent-data отсутствует: второй ФС нет")
+		}
+		root, err := os.MkdirTemp(base, "aguard-two-fs-run-")
+		if err != nil {
+			t.Fatalf("новая папка на %s: %v", base, err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(root) })
+		var st unix.Stat_t
+		if err := unix.Stat(root, &st); err != nil {
+			t.Fatal(err)
+		}
+		roots[i], dev[i] = root, uint64(st.Dev)
+	}
+	if dev[0] == dev[1] {
+		t.Skipf("второй файловой системы нет: выбранные корни имеют st_dev=%d", dev[0])
+	}
+	cfg := runConfig(t, roots[0])
+	cfg.Roots = roots
+	for _, root := range roots {
+		cfg.Containers = append(cfg.Containers, filepath.Join(root, "third-fs-late-container"))
+	}
+	for _, root := range roots {
+		cfg.Containers = append(cfg.Containers, filepath.Join(root, "late-container"))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	res := make(chan error, 1)
+	joined := false
+	t.Cleanup(func() {
+		cancel()
+		if !joined {
+			select {
+			case <-res:
+			case <-time.After(10 * time.Second):
+				t.Error("сторож не завершился при очистке теста")
+			}
+		}
+	})
+	pair := unprivPair(t)
+	openFan := unprivFan
+	tombs := newTombs(time.Minute, slog.New(slog.DiscardHandler))
+	var trackLogs lockedBuffer
+	lg := slog.New(slog.NewTextHandler(&trackLogs, nil))
+	go func() {
+		res <- RunShared(ctx, cfg, pair.Fan, tombs, openFan, lg)
+	}()
+	logPath := filepath.Join(cfg.StateDir, record.OwnersFile)
+	if !waitForTrackerStart(&trackLogs, time.Now().Add(10*time.Second)) {
+		t.Fatalf("сторож на двух ФС не поднялся: %s", trackLogs.String())
+	}
+	want := make(map[string]map[string]bool)
+	for i, root := range roots {
+		a := filepath.Join(root, "created")
+		b := filepath.Join(root, "renamed")
+		if err := os.WriteFile(a, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(a, b); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(b); err != nil {
+			t.Fatal(err)
+		}
+		container := filepath.Join(root, "late-container")
+		if err := os.Mkdir(container, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Повторяем разные имена до события: оно подтверждает, что метка
+		// появившегося контейнера уже установлена.
+		want[a] = map[string]bool{record.EvCreate: false}
+		want[b] = map[string]bool{record.EvRename: false, record.EvDelete: false}
+		deadline := time.Now().Add(10 * time.Second)
+		for attempt := 0; ; attempt++ {
+			select {
+			case err := <-res:
+				joined = true
+				t.Fatalf("сторож завершился до поздней папки %s: %v; log=%s", container, err, trackLogs.String())
+			default:
+			}
+			inner := filepath.Join(container, fmt.Sprintf("inner-created-%d-%d", i, attempt))
+			if err := os.WriteFile(inner, []byte("y"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			window := time.Now().Add(50 * time.Millisecond)
+			if window.After(deadline) {
+				window = deadline
+			}
+			if waitForJournalEvent(logPath, inner, record.EvCreate, window) {
+				want[inner] = map[string]bool{record.EvCreate: false}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("поздно созданная папка не отслеживает файлы: %s; log=%s", container, trackLogs.String())
+			}
+		}
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		f, err := os.Open(logPath)
+		if err == nil {
+			_, _ = record.ParseEvents(f, func(e record.Event) {
+				if kinds := want[e.Path]; kinds != nil {
+					if _, ok := kinds[e.Ev]; ok {
+						kinds[e.Ev] = e.Owner != nil && e.Owner.Proc.Pid == os.Getpid()
+					}
+				}
+			})
+			_ = f.Close()
+		}
+		done := true
+		for _, kinds := range want {
+			for _, ok := range kinds {
+				done = done && ok
+			}
+		}
+		if done {
+			break
+		}
+		select {
+		case err := <-res:
+			joined = true
+			t.Fatalf("сторож завершился до событий: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			b, _ := os.ReadFile(logPath)
+			t.Fatalf("не все пути и создатели пришли с обеих ФС: wanted=%v journal=%s", want, b)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-res:
+		joined = true
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("сторож не закрыл группу после отмены")
+	}
+}
+
+func TestRunTracksThirdFilesystem(t *testing.T) {
+	baseA, baseB := os.Getenv("HOME"), filepath.Join(os.Getenv("HOME"), "agent-data")
+	var stA, stB, stTmp unix.Stat_t
+	if err := unix.Stat(baseA, &stA); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Stat(baseB, &stB); errors.Is(err, unix.ENOENT) {
+		t.Skip("~/agent-data отсутствует: второй ФС нет")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Stat("/tmp", &stTmp); err != nil {
+		t.Fatalf("stat /tmp до слежения: %v", err)
+	}
+	if stA.Dev == stB.Dev {
+		t.Skip("~/agent-data не на второй ФС")
+	}
+	if stTmp.Dev == stA.Dev || stTmp.Dev == stB.Dev {
+		t.Fatalf("/tmp не добавляет третью ФС: st_dev=%d, корни=%d и %d", stTmp.Dev, stA.Dev, stB.Dev)
+	}
+	roots := make([]string, 0, 3)
+	for _, base := range []string{baseA, baseB, "/tmp"} {
+		root, err := os.MkdirTemp(base, "aguard-three-fs-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(root) })
+		roots = append(roots, root)
+	}
+	cfg := runConfig(t, roots[0])
+	cfg.Roots = roots
+	for _, root := range roots {
+		cfg.Containers = append(cfg.Containers, filepath.Join(root, "third-fs-late-container"))
+	}
+	pair := unprivPair(t)
+	t.Cleanup(func() { _ = unix.Close(pair.Conn) })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	res := make(chan error, 1)
+	joined := false
+	t.Cleanup(func() {
+		cancel()
+		if !joined {
+			select {
+			case <-res:
+			case <-time.After(10 * time.Second):
+				t.Error("сторож не завершился при очистке теста")
+			}
+		}
+	})
+	var logs lockedBuffer
+	lg := slog.New(slog.NewTextHandler(&logs, nil))
+	tombs := newTombs(time.Minute, slog.New(slog.DiscardHandler))
+	go func() {
+		res <- RunShared(ctx, cfg, pair.Fan, tombs, unprivFan, lg)
+	}()
+	logPath := filepath.Join(cfg.StateDir, record.OwnersFile)
+	if !waitForTrackerStart(&logs, time.Now().Add(10*time.Second)) {
+		t.Fatalf("сторож не поднялся: %s", logs.String())
+	}
+	for _, root := range roots {
+		p := filepath.Join(root, "third-fs-created")
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !waitForJournalEvent(logPath, p, record.EvCreate, time.Now().Add(10*time.Second)) {
+			t.Fatalf("нет create для %s", p)
+		}
+		container := filepath.Join(root, "third-fs-late-container")
+		if err := os.Mkdir(container, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for attempt := 0; ; attempt++ {
+			inner := filepath.Join(container, fmt.Sprintf("late-%d", attempt))
+			if err := os.WriteFile(inner, []byte("y"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			window := time.Now().Add(50 * time.Millisecond)
+			if window.After(deadline) {
+				window = deadline
+			}
+			if waitForJournalEvent(logPath, inner, record.EvCreate, window) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("поздний контейнер не отслеживается: %s", container)
+			}
+		}
+	}
+	cancel()
+	select {
+	case err := <-res:
+		joined = true
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("сторож не завершился")
+	}
+}
+
+func waitForTrackerStart(logs *lockedBuffer, deadline time.Time) bool {
+	for time.Now().Before(deadline) {
+		if strings.Contains(logs.String(), "следим за") {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return false
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestWatchKeyIncludesFilesystem(t *testing.T) {
+	tr := &Tracker{watchKey: map[string]string{"55:same-handle": "/home/root", "64513:same-handle": "/xfs/root"}}
+	for _, tc := range []struct {
+		dev  uint64
+		want string
+	}{{55, "/home/root"}, {64513, "/xfs/root"}} {
+		got, watched, err := tr.dirOf(&fevent{group: tc.dev}, &dirName{key: "same-handle"})
+		if err != nil || !watched || got != tc.want {
+			t.Fatalf("ФС %d: path=%q watched=%v err=%v", tc.dev, got, watched, err)
+		}
+	}
+}
+
+// Переполнение любой группы ведёт к полной сверке, и сорванный замер её не отменяет.
+func TestOverflowRequestsFullReconcile(t *testing.T) {
+	tr := &Tracker{log: slog.New(slog.DiscardHandler), lastFull: time.Now()}
+	if err := tr.handle(&fevent{ovf: true, group: 64513}); err != nil {
+		t.Fatal(err)
+	}
+	if !tr.lastFull.IsZero() {
+		t.Fatal("после переполнения полная сверка не назначена")
+	}
+	if err := tr.finishMeasure(measureDone{job: measureJob{full: true}, err: context.Canceled}); err != nil {
+		t.Fatal(err)
+	}
+	if !tr.lastFull.IsZero() {
+		t.Fatal("сорванный замер снял назначенную сверку")
+	}
+}
+
+// fanGroups — открытые группы fanotify этого процесса.
+func fanGroups(t *testing.T) (n int) {
+	t.Helper()
+	fds, err := filepath.Glob("/proc/self/fd/*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fd := range fds {
+		if to, err := os.Readlink(fd); err == nil && to == "anon_inode:[fanotify]" {
+			n++
+		}
+	}
+	return n
+}
+
+// Контейнер появился на ходу и лежит на новой файловой системе: её группа открывается и читается без перезапуска, а
+// первый отказ helper исправляет часовой повтор. После остановки открытых групп не остаётся.
+func TestRunSharedReadsGroupOpenedLater(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fails int32
+	}{{"сразу", 0}, {"после отказа helper", 1}} {
+		t.Run(tc.name, func(t *testing.T) { runGroupOpenedLater(t, tc.fails) })
+	}
+}
+
+func runGroupOpenedLater(t *testing.T, fails int32) {
+	t.Helper()
+	root := t.TempDir()
+	other, err := os.MkdirTemp("/dev/shm", "aguard-late-fs-")
+	if err != nil {
+		t.Skipf("/dev/shm недоступен: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(other) })
+	var a, b unix.Stat_t
+	if err := errors.Join(unix.Stat(root, &a), unix.Stat(other, &b)); err != nil {
+		t.Fatal(err)
+	}
+	if a.Dev == b.Dev {
+		t.Skip("/dev/shm на той же файловой системе, что временная папка")
+	}
+	cfg := runConfig(t, root)
+	cfg.hourly = 100 * time.Millisecond
+	late := filepath.Join(root, "late")
+	cfg.Containers = []string{late}
+	runtime.GC() // группы прежних тестов, брошенные без Close, закрывает сборщик мусора
+	before := fanGroups(t)
+	fd, err := unprivFan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	open := func() (int, error) {
+		if calls.Add(1) <= fails {
+			return -1, errors.New("helper занят")
+		}
+		return unprivFan()
+	}
+	var logs lockedBuffer
+	lg := slog.New(slog.NewTextHandler(&logs, nil))
+	ctx, cancel := context.WithCancel(t.Context())
+	res := make(chan error, 1)
+	go func() { res <- RunShared(ctx, cfg, fd, newTombs(time.Minute, lg), open, lg) }()
+	defer func() {
+		cancel()
+		if err := <-res; err != nil {
+			t.Error(err)
+		}
+		if after := fanGroups(t); after != before {
+			t.Errorf("групп fanotify до запуска %d, после остановки %d", before, after)
+		}
+	}()
+	if !waitForTrackerStart(&logs, time.Now().Add(10*time.Second)) {
+		t.Fatalf("сторож не поднялся: %s", logs.String())
+	}
+	if err := os.Symlink(other, late); err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(cfg.StateDir, record.OwnersFile)
+	for attempt := range 100 { // метка ставится по событию: файл, созданный раньше неё, событием не придёт
+		name := fmt.Sprintf("inner-%d", attempt)
+		if err := os.WriteFile(filepath.Join(other, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if waitForJournalEvent(journal, filepath.Join(late, name), record.EvCreate, time.Now().Add(100*time.Millisecond)) {
+			return
+		}
+	}
+	t.Fatalf("события новой файловой системы не читаются, групп запрошено %d: %s", calls.Load(), logs.String())
+}
+
+// Ни одной папки ещё нет: слежение ждёт их и по отмене выходит сразу.
+func TestRunSharedStopsWithoutMarks(t *testing.T) {
+	cfg := runConfig(t, "")
+	cfg.Roots, cfg.Containers = nil, []string{filepath.Join(t.TempDir(), "absent")}
+	fd, err := unprivFan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs lockedBuffer
+	lg := slog.New(slog.NewTextHandler(&logs, nil))
+	ctx, cancel := context.WithCancel(t.Context())
+	res := make(chan error, 1)
+	go func() { res <- RunShared(ctx, cfg, fd, newTombs(time.Minute, lg), unprivFan, lg) }()
+	if !waitForTrackerStart(&logs, time.Now().Add(10*time.Second)) {
+		t.Fatalf("сторож не поднялся: %s", logs.String())
+	}
+	cancel()
+	select {
+	case err := <-res:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("сторож без меток не остановился")
+	}
+}
+
+// Разовый отказ helper в группе для второй файловой системы не лишает корень слежения до перезапуска; то же с
+// контейнером, появившимся под непомеченным родителем.
+func TestRetryMarksAfterTransientFailure(t *testing.T) {
+	root, late, fail := t.TempDir(), filepath.Join(t.TempDir(), "late"), true
+	tr := &Tracker{cfg: Config{Roots: []string{root}, Containers: []string{late}}, log: slog.New(slog.DiscardHandler), lastFull: time.Now(),
+		watched: map[string]string{}, watchKey: map[string]string{}, markFn: func(_ int, dir string) (string, error) {
+			if fail {
+				return "", errors.New("helper занят")
+			}
+			return dir, nil
+		}}
+	if err := tr.markRoots(); err == nil || len(tr.unmarkedRoots) != 1 {
+		t.Fatalf("корень помечен при отказе: err=%v unmarked=%v", err, tr.unmarkedRoots)
+	}
+	fail = false
+	if err := os.Mkdir(late, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.retryMarks(); err != nil {
+		t.Fatal(err)
+	}
+	if tr.watched[root] == "" || tr.watched[late] == "" || len(tr.unmarkedRoots) != 0 || !tr.lastFull.IsZero() {
+		t.Fatalf("после повтора watched=%v unmarked=%v lastFull=%v", tr.watched, tr.unmarkedRoots, tr.lastFull)
+	}
+}
+
+func TestLegacyFanHelperSkipsSecondFilesystem(t *testing.T) {
+	home := os.Getenv("HOME")
+	other := filepath.Join(home, "agent-data")
+	var a, b unix.Stat_t
+	if err := unix.Stat(home, &a); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Stat(other, &b); errors.Is(err, unix.ENOENT) {
+		t.Skip("~/agent-data отсутствует: второй ФС нет")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	if a.Dev == b.Dev {
+		t.Skip("~/agent-data не на второй ФС")
+	}
+	first, err := os.MkdirTemp(home, "aguard-legacy-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(first) })
+	second, err := os.MkdirTemp(other, "aguard-legacy-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(second) })
+	pair := unprivPair(t)
+	t.Cleanup(func() { _ = unix.Close(pair.Conn) })
+	cfg := runConfig(t, first)
+	cfg.Roots = []string{first, second}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	res := make(chan error, 1)
+	joined := false
+	t.Cleanup(func() {
+		cancel()
+		if !joined {
+			select {
+			case <-res:
+			case <-time.After(10 * time.Second):
+				t.Error("сторож не завершился при очистке теста")
+			}
+		}
+	})
+	var logs lockedBuffer
+	lg := slog.New(slog.NewTextHandler(&logs, nil))
+	go func() {
+		res <- RunShared(ctx, cfg, pair.Fan, newTombs(time.Minute, slog.New(slog.DiscardHandler)),
+			func() (int, error) { return -1, errors.New("helper does not support F") }, lg)
+	}()
+	logPath := filepath.Join(cfg.StateDir, record.OwnersFile)
+	if !waitForTrackerStart(&logs, time.Now().Add(10*time.Second)) {
+		t.Fatalf("сторож со старым helper не поднялся: %s", logs.String())
+	}
+	p := filepath.Join(first, "still-tracked")
+	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !waitForJournalEvent(logPath, p, record.EvCreate, time.Now().Add(10*time.Second)) {
+		t.Fatalf("первая ФС не отслеживается старым helper; log=%s", logs.String())
+	}
+	cancel()
+	select {
+	case err := <-res:
+		joined = true
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("сторож со старым helper не завершился")
+	}
+	if !strings.Contains(logs.String(), "папка без метки") {
+		t.Fatalf("корень второй ФС не пропущен с WARN: %s", logs.String())
+	}
+}
+
+func waitForJournalEvent(path, target, kind string, deadline time.Time) bool {
+	for time.Now().Before(deadline) {
+		f, err := os.Open(path)
+		if err == nil {
+			found := false
+			_, _ = record.ParseEvents(f, func(e record.Event) { found = found || (e.Path == target && e.Ev == kind) })
+			_ = f.Close()
+			if found {
+				return true
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return false
 }
 
 func TestParseDirName(t *testing.T) {
@@ -514,7 +1119,7 @@ func BenchmarkSave(b *testing.B) {
 // на настоящей паре от помощника.
 func unprivPair(t *testing.T) trackfd.Pair {
 	t.Helper()
-	fan, err := unix.FanotifyInit(unix.FAN_CLASS_NOTIF|unix.FAN_CLOEXEC|unix.FAN_REPORT_DFID_NAME_TARGET, unix.O_RDONLY|unix.O_LARGEFILE)
+	fan, err := unprivFan()
 	if err != nil {
 		t.Fatalf("fanotify без root: %v", err)
 	}
@@ -524,6 +1129,12 @@ func unprivPair(t *testing.T) trackfd.Pair {
 	}
 	t.Cleanup(func() { _ = unix.Close(p[1]) })
 	return trackfd.Pair{Fan: fan, Conn: p[0]}
+}
+
+// unprivFan — группа без root. Владеет ею Tracker: он оборачивает номер в os.File, и закрытие номера ещё и здесь
+// попало бы в дескриптор соседнего теста.
+func unprivFan() (int, error) {
+	return unix.FanotifyInit(unix.FAN_CLASS_NOTIF|unix.FAN_CLOEXEC|unix.FAN_REPORT_DFID_NAME_TARGET, unix.O_RDONLY|unix.O_LARGEFILE)
 }
 
 func runConfig(t *testing.T, root string) Config {
@@ -597,10 +1208,10 @@ func TestRunStopsOnCancelAndSingleWriter(t *testing.T) {
 // Переименование из непомеченной папки: новая запись заводится, ошибки в обработке нет (open_by_handle_at без root нет).
 func TestDirOfUnmarked(t *testing.T) {
 	tr := &Tracker{watchKey: map[string]string{"k": "/tmp"}}
-	if p, w, err := tr.dirOf(&dirName{key: "k"}); p != "/tmp" || !w || err != nil {
+	if p, w, err := tr.dirOf(&fevent{}, &dirName{key: "k"}); p != "/tmp" || !w || err != nil {
 		t.Fatalf("%q %v %v", p, w, err)
 	}
-	if _, w, err := tr.dirOf(&dirName{key: "другая"}); w || err == nil {
+	if _, w, err := tr.dirOf(&fevent{}, &dirName{key: "другая"}); w || err == nil {
 		t.Fatalf("непомеченная: %v %v", w, err)
 	}
 }
@@ -1071,7 +1682,7 @@ func TestRev2FailedStartKeepsRunSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Close()
-	if err := runWithTombs(t.Context(), cfg, -1, nil, nil, lg); err == nil {
+	if err := runWithTombs(t.Context(), cfg, -1, nil, nil, nil, lg); err == nil {
 		t.Fatal("second writer started under a held lock")
 	}
 	st, err := record.ReadState(filepath.Join(runDir, record.StateFile))
