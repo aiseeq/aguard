@@ -30,7 +30,7 @@ func TestForkguardLetterWaitsForQuietEnd(t *testing.T) {
 		if err := a.forkguardSendPCGap(cfg, 3, 7); err != nil {
 			t.Fatalf("пропуск PC: %v", err)
 		}
-		a.forkguardHold("gone", "письмо ушедшему")
+		a.forkguardHold(forkguardStopped, "gone", "письмо ушедшему")
 		a.forkguardFlushHeld("lead")
 		select {
 		case msg := <-received:

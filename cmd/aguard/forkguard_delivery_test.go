@@ -156,7 +156,7 @@ func TestForkguardPCWorkerDecisionNotifiesLeadWithoutAction(t *testing.T) {
 	var calls [][]string
 	a.forkguardAlive = func() (map[string]session.Info, error) { return map[string]session.Info{"lead": {Name: "lead"}}, nil }
 	a.forkguardSend = func(_ map[string]session.Info, to string, _ bool, kind guide.Kind, msg string) error {
-		if kind != "forkguard.stopped" || !strings.Contains(msg, "worker-") || !strings.Contains(msg, "hard threshold") {
+		if kind != "forkguard.warned" || !strings.Contains(msg, "worker-") || !strings.Contains(msg, "hard threshold") {
 			t.Errorf("unexpected notification kind=%q msg=%q", kind, msg)
 		}
 		recipients = append(recipients, to)

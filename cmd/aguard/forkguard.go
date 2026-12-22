@@ -674,7 +674,7 @@ func (a *app) forkguardLetter(d forkguard.Decision, outcome, lead string) {
 	if !isForkguardAgentScope(d.Unit.Name) {
 		msg += " Перезапуск: проверьте задачу и повторите команду владельца."
 	}
-	if err := a.forkguardSendLetter(alive, to, msg); err != nil {
+	if err := a.forkguardSendLetter(alive, forkguardLetterKind(&d), to, msg); err != nil {
 		a.log.Warn("forkguard letter failed", "unit", d.Unit.Name, "to", to, "err", err)
 	}
 }
@@ -748,27 +748,39 @@ func (a *app) forkguardWorkerRecipient(d forkguard.Decision) (map[string]session
 	return alive, job.Master, true
 }
 
-// forkguardSendLetter — письмо сессии to; в тишину оно отложено до её конца, в ночное окно — только
-// в журнал: для вызывающего это успех: ни остановка
-// задачи, ни курсор журнала PC письма не ждут.
-func (a *app) forkguardSendLetter(alive map[string]session.Info, to, msg string) error {
-	err := a.forkguardDeliver(alive, to, msg)
+// Виды писем forkguard: об остановке задачи пишут и в ночном окне, предупреждение в нём молчит.
+const (
+	forkguardStopped guide.Kind = "forkguard.stopped"
+	forkguardWarned  guide.Kind = "forkguard.warned"
+)
+
+func forkguardLetterKind(d *forkguard.Decision) guide.Kind {
+	if d.Stopping {
+		return forkguardStopped
+	}
+	return forkguardWarned
+}
+
+// forkguardSendLetter — письмо сессии to; в тишину оно отложено до её конца, предупреждение в ночном окне — только
+// в журнал. Для вызывающего это успех: ни остановка задачи, ни курсор журнала PC письма не ждут.
+func (a *app) forkguardSendLetter(alive map[string]session.Info, kind guide.Kind, to, msg string) error {
+	err := a.forkguardDeliver(alive, kind, to, msg)
 	if errors.Is(err, errOverloadQuiet) {
 		a.log.Info("forkguard: ночное окно, письмо не отправлено и не отложено", "to", to, "msg", msg)
 		return nil
 	}
 	if errors.Is(err, errQuiet) {
-		a.forkguardHold(to, msg)
+		a.forkguardHold(kind, to, msg)
 		return nil
 	}
 	return err
 }
 
-func (a *app) forkguardDeliver(alive map[string]session.Info, to, msg string) error {
+func (a *app) forkguardDeliver(alive map[string]session.Info, kind guide.Kind, to, msg string) error {
 	if a.forkguardSend != nil {
-		return a.forkguardSend(alive, to, false, guide.Kind("forkguard.stopped"), msg)
+		return a.forkguardSend(alive, to, false, kind, msg)
 	}
-	return a.sendAlive(alive, to, false, "forkguard.stopped", msg)
+	return a.sendAlive(alive, to, false, kind, msg)
 }
 
 func (a *app) forkguardSessions() (map[string]session.Info, error) {
