@@ -60,6 +60,99 @@ func (w *pauseWorld) journal(t *testing.T) string {
 	return string(data)
 }
 
+const staleSettings1 = "файл настроек роли: no-artifact.json → no-artifact-opus56.json"
+
+func staleAnswer(stale string, codes ...string) restart.Answer {
+	a := busyAnswer(codes...)
+	a.Installed, a.Stale, a.Fresh = a.Running, stale, stale == ""
+	return a
+}
+
+// Расхождение аргументов при свежей версии: письмо через pauseWait от первой встречи, одно на расхождение; новое
+// расхождение — новый срок и письмо.
+func TestPauseLetterStaleArgs(t *testing.T) {
+	w := newPauseWorld(t, modeAct, 2*time.Hour) // бинарник claude стоит давно: срок письма не от него
+	now := time.Now()
+	for i, tc := range []struct {
+		stale   string
+		after   time.Duration
+		letters int
+		waits   bool
+	}{
+		{staleSettings1, 0, 0, false},
+		{staleSettings1, pauseWait - time.Second, 0, false},
+		{staleSettings1, pauseWait, 1, true},
+		{staleSettings1, pauseWait + 5*time.Minute, 1, true},
+		{staleSettings1, pauseWait + pauseHold, 2, false}, // «продолжай»
+		{staleSettings1, 4 * pauseWait, 2, false},
+		{"модель: sonnet → opus", 5 * pauseWait, 2, false},
+		{"модель: sonnet → opus", 6*pauseWait - time.Second, 2, false},
+		{"модель: sonnet → opus", 6 * pauseWait, 3, true},
+	} {
+		w.l.pauseTick(w.cfg, now.Add(tc.after), 7, staleAnswer(tc.stale, "status"))
+		if len(w.letters) != tc.letters || w.l.pause.waits("s1") != tc.waits {
+			t.Fatalf("шаг %d: писем %d (%q), ждёт %v; want %d, %v", i, len(w.letters), w.letters, w.l.pause.Waiting, tc.letters, tc.waits)
+		}
+	}
+	if !strings.Contains(w.letters[0], staleSettings1) || strings.Contains(w.letters[0], pauseVersion) || !strings.Contains(w.letters[1], "продолжай") {
+		t.Errorf("письма: %q", w.letters)
+	}
+	if got := w.journal(t); !strings.Contains(got, "письмо-пауза отправлено: "+staleSettings1) {
+		t.Errorf("журнал: %q", got)
+	}
+}
+
+// Разошлись и версия, и аргументы: письмо о версии одно, конец паузы его не повторяет, смена расхождения тоже.
+func TestPauseLetterVersionWithStaleOnce(t *testing.T) {
+	w := newPauseWorld(t, modeAct, 2*time.Hour)
+	now := time.Now()
+	for i := range 40 {
+		a := busyAnswer("status")
+		a.Stale = staleSettings1
+		if i > 20 {
+			a.Stale = "модель: sonnet → opus"
+		}
+		w.l.pauseTick(w.cfg, now.Add(time.Duration(i)*5*time.Minute), 7, a)
+	}
+	if len(w.letters) != 2 || w.letters[0] != pauseLetter || !strings.Contains(w.letters[1], "продолжай") {
+		t.Errorf("письма: %q", w.letters)
+	}
+}
+
+// Расхождения нет или настройки на миг не читаются: письма нет, отсчёт и пауза целы; осталось так — «продолжай» в
+// обычный срок.
+func TestPauseStaleArgsGone(t *testing.T) {
+	w := newPauseWorld(t, modeAct, 2*time.Hour)
+	now := time.Now()
+	for i, tc := range []struct {
+		stale   string
+		after   time.Duration
+		letters int
+		waits   bool
+	}{
+		{staleSettings1, 0, 0, false},
+		{"", pauseWait - time.Minute, 0, false},
+		{"", pauseWait, 0, false},
+		{staleSettings1, pauseWait + time.Minute, 1, true},
+		{"", pauseWait + 2*time.Minute, 1, true},
+		{staleSettings1, pauseWait + 3*time.Minute, 1, true},
+		{"", pauseWait + 4*time.Minute, 1, true},
+		{"", pauseWait + 4*time.Minute + pauseGiveUp, 2, false},
+	} {
+		a := staleAnswer(tc.stale)
+		if tc.stale != "" {
+			a = staleAnswer(tc.stale, "status")
+		}
+		w.l.pauseTick(w.cfg, now.Add(tc.after), 7, a)
+		if len(w.letters) != tc.letters || w.l.pause.waits("s1") != tc.waits {
+			t.Fatalf("шаг %d: письма %q, ждёт %v; want %d, %v", i, w.letters, w.l.pause.Waiting, tc.letters, tc.waits)
+		}
+	}
+	if !strings.Contains(w.letters[1], "расхождения сейчас нет") {
+		t.Errorf("письмо: %q", w.letters[1])
+	}
+}
+
 // Одно письмо на беседу и версию; новая версия или беседа — новое.
 func TestPauseLetterOnce(t *testing.T) {
 	w := newPauseWorld(t, modeAct, 2*time.Hour)

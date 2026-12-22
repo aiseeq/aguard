@@ -178,6 +178,23 @@ func TestQueueNoticesPauseEndsOnlyWhenWakeFree(t *testing.T) {
 	}
 }
 
+func TestSettleQueuePausesLogsRemovalReason(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	b, in, _ := queuePauseWorld(t, now, false)
+	var logs strings.Builder
+	b.a.log = slog.New(slog.NewTextHandler(&logs, nil))
+	pause := putQueuePause(t, b, in, now.Add(-time.Minute), time.Time{}, now)
+	paused := b.a.settleQueuePauses(b.c.Queue.Paused, map[string]queue.Pause{in.Name: pause}, map[string]session.Info{in.Name: in}, func(string) bool { return false }, false, now)
+	if !paused[in.Name] || logs.Len() != 0 {
+		t.Fatalf("действующая пауза: paused=%v журнал=%q", paused, logs.String())
+	}
+	logs.Reset()
+	paused = b.a.settleQueuePauses(b.c.Queue.Paused, map[string]queue.Pause{in.Name: pause}, map[string]session.Info{in.Name: in}, func(string) bool { return true }, false, now)
+	if paused[in.Name] || !strings.Contains(logs.String(), in.Name) || !strings.Contains(logs.String(), "свобод") {
+		t.Fatalf("снятие паузы не записано с мастером и причиной: paused=%v журнал=%q", paused, logs.String())
+	}
+}
+
 func TestQueueNoticesDuplicatePauseRowsRemovedTogether(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	b, in, judge := queuePauseWorld(t, now, true)

@@ -16,8 +16,8 @@ import (
 // конца хода ждёт минуту вместо десяти, перезапускает и велит продолжать (пользователь 08.12, tl d60373f4:3986,4112).
 
 const (
-	// pauseWait — сколько новая версия стоит до письма: обычный перезапуск в простое успевает сам; и срок до повтора
-	// недоставленного письма.
+	// pauseWait — сколько новая версия или расхождение аргументов запуска стоит до письма: обычный перезапуск в простое
+	// успевает сам; и срок до повтора недоставленного письма.
 	pauseWait = time.Hour
 	// pauseGiveUp — сессия кончила ход и столько стоит, а перезапуск всё не разрешён: ей «продолжай».
 	pauseGiveUp = 15 * time.Minute
@@ -28,21 +28,27 @@ const (
 	// pauseInput — ввод в терминал не старше этого перезапуск после письма держит: aguard ответил до него.
 	pauseInput = 2 * time.Minute
 
-	pauseLetter = "Поставь работу на паузу ради перезапуска на новую версию Claude Code: доведи начатое, новых фоновых " +
+	pauseVersion = "на новую версию Claude Code"
+	pauseLetter  = pauseHead + pauseVersion + pauseTail
+	pauseHead    = "Поставь работу на паузу ради перезапуска "
+	pauseTail    = ": доведи начатое, новых фоновых " +
 		"задач не запускай, идущие ожидания (worker wait, wfor) останови через TaskStop — бойцы работают дальше, их итог " +
 		"придёт письмом. Следующий шаг запиши в тикет и закончи ход. После перезапуска получишь «продолжай»."
 	pauseFailed = "Перезапуск пока не вышел (%s) — продолжай работу, паузу больше не держи."
 )
 
-// pauseNote — письмо-пауза беседе Session ради версии Version; нулевое — письма не было.
+// pauseNote — письмо-пауза беседе Session; нулевое — письма не было.
 type pauseNote struct {
 	Session string    `json:"session,omitempty"`
-	Version string    `json:"version,omitempty"`
-	Mode    string    `json:"mode,omitempty"` // log — «отправил бы»
+	Version string    `json:"version,omitempty"` // ради чего письмо (pauseCause)
+	Mode    string    `json:"mode,omitempty"`    // log — «отправил бы»
 	At      time.Time `json:"at,omitzero"`
 	// Waiting — письмо доставлено, сессия на паузе ждёт перезапуска; Over — не дождалась, больше о версии не писать.
 	Waiting bool `json:"waiting,omitempty"`
 	Over    bool `json:"over,omitempty"`
+	// Stale, StaleAt — расхождение аргументов запуска на прошлой проверке и с какой проверки оно стоит.
+	Stale   string    `json:"stale,omitempty"`
+	StaleAt time.Time `json:"stale_at,omitzero"`
 	// idleAt — с какой проверки сессия стоит; failed — о сбое письма «продолжай» уже записано.
 	idleAt time.Time
 	failed bool
@@ -53,13 +59,25 @@ func (p *pauseNote) waits(session string) bool {
 	return p != nil && p.Waiting && session != "" && p.Session == session
 }
 
-// due — пора писать: сессия не на установленной версии, та стоит (с released) дольше pauseWait, этой беседе о ней не
-// писали или письмо не дошло.
-func (p *pauseNote) due(mode string, a restart.Answer, released, now time.Time) bool {
-	if a.SessionID == "" || a.Running == "" || a.Installed == "" || a.Running == a.Installed || now.Sub(released) < pauseWait {
+// pauseCause — ради чего перезапуск: установленная версия, а при свежей — расхождение аргументов запуска; пусто — незачем
+// или версия не прочитана.
+func pauseCause(a restart.Answer) string {
+	switch {
+	case a.Running == "" || a.Installed == "":
+		return ""
+	case a.Running != a.Installed:
+		return a.Installed
+	}
+	return a.Stale
+}
+
+// due — пора писать: причина перезапуска стоит (с since) дольше pauseWait, этой беседе о ней не писали или письмо не
+// дошло.
+func (p *pauseNote) due(mode string, a restart.Answer, since, now time.Time) bool {
+	if a.SessionID == "" || pauseCause(a) == "" || now.Sub(since) < pauseWait {
 		return false
 	}
-	same := p.Session == a.SessionID && p.Version == a.Installed
+	same := p.Session == a.SessionID && p.Version == pauseCause(a)
 	if same && p.Over { // пауза этой беседы на эту версию кончилась — смена режима её не повторяет (ревью 1218-0019)
 		return false
 	}
@@ -85,11 +103,18 @@ func (c config) pauseMode(name string) string {
 func (l launcher) pauseTick(cfg config, now time.Time, pid int, a restart.Answer) restart.Answer {
 	name := firstNonEmpty(a.Name, l.name)
 	say := func(line string) { journal(cfg.Restart.Journal, now, fmt.Sprintf("%s pid=%d: %s", name, pid, line)) }
+	// Пусто — не только «совпало», но и «настройки сейчас не читаются»: отсчёт сбрасывает лишь новое расхождение.
+	if a.Stale != "" && l.pause.Stale != a.Stale {
+		l.pause.Stale, l.pause.StaleAt = a.Stale, now
+	}
 	if l.pause.waits(a.SessionID) {
 		a.Compact, a.Reset = false, false // сброс потерял бы «продолжай», сжатие перед перезапуском ни к чему
 		if a.Wave != "" {
 			l.giveUpWavePause(pid, name, a, say)
 			return a
+		}
+		if a.Fresh {
+			a.Against = append(a.Against, restart.Reason{Code: "fresh", Text: "расхождения сейчас нет"})
 		}
 		if a.Restart && l.console != nil && l.console.idle(time.Now()) < pauseInput {
 			a.Restart = false
@@ -114,25 +139,33 @@ func (l launcher) pauseTick(cfg config, now time.Time, pid int, a restart.Answer
 	if mode == modeOff || a.Wave != "" || a.Restart || a.Compact || a.Reset {
 		return a
 	}
-	info, err := os.Lstat(l.claude) // ссылка на бинарник версии меняется при установке новой
-	if err != nil {
-		say(fmt.Sprintf("письмо-пауза: %v", err))
+	since, why := l.pause.StaleAt, a.Stale
+	if a.Running != a.Installed {
+		info, err := os.Lstat(l.claude) // ссылка на бинарник версии меняется при установке новой
+		if err != nil {
+			say(fmt.Sprintf("письмо-пауза: %v", err))
+			return a
+		}
+		since, why = info.ModTime(), a.Running+" → "+a.Installed
+	}
+	if !l.pause.due(mode, a, since, now) {
 		return a
 	}
-	if !l.pause.due(mode, a, info.ModTime(), now) {
-		return a
-	}
-	*l.pause = pauseNote{Session: a.SessionID, Version: a.Installed, Mode: mode, At: now}
+	*l.pause = pauseNote{Session: a.SessionID, Version: pauseCause(a), Mode: mode, At: now, Stale: l.pause.Stale, StaleAt: l.pause.StaleAt}
 	if mode == modeLog {
-		say("log: отправил бы письмо-паузу: " + a.Running + " → " + a.Installed)
+		say("log: отправил бы письмо-паузу: " + why)
 		return a
 	}
-	if err := l.letter(pid, name, pauseLetter); err != nil {
+	letter := pauseLetter
+	if a.Running == a.Installed {
+		letter = pauseHead + "с новыми настройками запуска (" + a.Stale + ")" + pauseTail
+	}
+	if err := l.letter(pid, name, letter); err != nil {
 		say(fmt.Sprintf("письмо-пауза не ушло: %v", err))
 		return a
 	}
 	l.pause.Waiting = true
-	say("письмо-пауза отправлено: " + a.Running + " → " + a.Installed)
+	say("письмо-пауза отправлено: " + why)
 	return a
 }
 
@@ -143,7 +176,7 @@ func (l launcher) giveUpWavePause(pid int, name string, a restart.Answer, say fu
 	}
 	l.giveUpPause(pid, name, a, say)
 	if !l.pause.Waiting { // после исправления той же версии письмо-пауза снова возможно: не Over
-		*l.pause = pauseNote{}
+		*l.pause = pauseNote{Stale: l.pause.Stale, StaleAt: l.pause.StaleAt}
 	}
 }
 

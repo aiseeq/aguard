@@ -1336,7 +1336,8 @@ func (a *app) settleQueuePauses(path string, rows map[string]queue.Pause, alive 
 	}
 	for _, name := range slices.Sorted(maps.Keys(rows)) {
 		pause := rows[name]
-		if !pauseMomentPassed(pause, alive, wakeFree, now) {
+		why := pauseEnd(pause, alive, wakeFree, now)
+		if why == "" {
 			paused[name] = true
 			continue
 		}
@@ -1350,27 +1351,34 @@ func (a *app) settleQueuePauses(path string, rows map[string]queue.Pause, alive 
 		}
 		if err != nil || !changed { // строку заменили или удалили не мы — в этом проходе пауза стоит
 			paused[name] = true
+			continue
 		}
+		a.log.Info("очередь: пауза снята", "master", name, "why", why)
 	}
 	return paused
 }
 
-// pauseMomentPassed — пауза больше не держит мастера: старая строка без процесса; срок пользователя наступил (и у не
-// живого мастера: строка не висит после срока); без срока — у живого мастера сменился процесс консоли или он свободен
-// после паузы. Срок из слов пользователя перезапуск консоли не снимает: его снимает срок или `queue resume`.
-func pauseMomentPassed(pause queue.Pause, alive map[string]session.Info, wakeFree func(string) bool, now time.Time) bool {
+// pauseEnd — почему пауза больше не держит мастера, пусто — держит: старая строка без процесса; срок пользователя
+// наступил (и у не живого мастера: строка не висит после срока); без срока — у живого мастера сменился процесс консоли
+// или он свободен после паузы. Срок из слов пользователя перезапуск консоли не снимает: его снимает срок или `queue resume`.
+func pauseEnd(pause queue.Pause, alive map[string]session.Info, wakeFree func(string) bool, now time.Time) string {
 	if pause.Legacy {
-		return true
+		return "старая строка"
 	}
 	if !pause.Until.IsZero() {
-		return !now.Before(pause.Until)
+		if now.Before(pause.Until) {
+			return ""
+		}
+		return "срок"
 	}
 	in, ok := alive[pause.Name]
-	if !ok {
-		return false
+	switch {
+	case !ok:
+		return ""
+	case in.Pid != pause.Pid || in.ProcStart != pause.ProcStart:
+		return "сменился процесс консоли"
+	case !now.Before(pause.At) && wakeFree != nil && wakeFree(pause.Name):
+		return "свободен"
 	}
-	if in.Pid != pause.Pid || in.ProcStart != pause.ProcStart {
-		return true
-	}
-	return !now.Before(pause.At) && wakeFree != nil && wakeFree(pause.Name)
+	return ""
 }

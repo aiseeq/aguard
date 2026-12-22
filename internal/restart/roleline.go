@@ -24,9 +24,12 @@ func RoleWhy(reset bool, version string, at time.Time) string {
 var roleWhy = regexp.MustCompile(`cl начал новую беседу в \d\d:\d\d вместо простаивавшей; Claude Code \d|cl поднял сессию заново в \d\d:\d\d на Claude Code \d|старт cl на Claude Code \d`)
 
 // PauseResume — первая реплика cl после перезапуска, ради которого он просил сессию о паузе.
-const PauseResume = "Перезапуск на новую версию Claude Code сделан, продолжай работу с места паузы."
+const PauseResume = "Перезапуск сделан, продолжай работу с места паузы."
+
+// pauseResumeOld — прежний вид PauseResume: остался в транскриптах.
+const pauseResumeOld = "Перезапуск на новую версию Claude Code сделан, продолжай работу с места паузы."
 
 // IsCLLine — реплику подал cl (строка роли или PauseResume): Claude Code пишет её в транскрипт как набранную человеком.
 func IsCLLine(text string) bool {
-	return roleWhy.MatchString(text) || strings.Contains(text, PauseResume)
+	return roleWhy.MatchString(text) || strings.Contains(text, PauseResume) || strings.Contains(text, pauseResumeOld)
 }
