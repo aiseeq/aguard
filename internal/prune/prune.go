@@ -1058,7 +1058,6 @@ func removeRootEntryChecked(root, name string, yield func(context.Context) error
 
 func removeRootEntryPaced(root, name string, yield func(context.Context) error, ctx context.Context, opened *openedDirs, beforeRemove func() error, afterUnlink func(int64) error) (result error) {
 	const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
-	defer func() { result = errors.Join(result, opened.restore()) }()
 	rootFD, err := unix.Open(root, dirFlags, 0)
 	if err != nil {
 		return fmt.Errorf("open cleanup parent %s: %w", root, err)
@@ -1093,18 +1092,7 @@ func removeRootEntryPaced(root, name string, yield func(context.Context) error, 
 		return err
 	}
 	if entry.Mode&unix.S_IFMT == unix.S_IFDIR {
-		if err := preflightDirAt(rootFD, name, rootStat.Dev, rootMountID, yield, ctx, opened); err != nil {
-			return err
-		}
-		if beforeRemove != nil {
-			if err := beforeRemove(); err != nil {
-				return err
-			}
-		}
-		if err := opened.keep(); err != nil {
-			return err
-		}
-		return removeDirAtPaced(rootFD, name, rootStat.Dev, rootMountID, yield, ctx, afterUnlink)
+		return removeCheckedDir(rootFD, name, rootStat.Dev, rootMountID, yield, ctx, opened, beforeRemove, afterUnlink)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1132,7 +1120,6 @@ func removeSessionChecked(root, project, id string, yield func(context.Context) 
 
 func removeSessionPaced(root, project, id string, yield func(context.Context) error, ctx context.Context, opened *openedDirs, beforeRemove func() error, afterUnlink func(int64) error) (result error) {
 	const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
-	defer func() { result = errors.Join(result, opened.restore()) }()
 	rootFD, err := unix.Open(root, dirFlags, 0)
 	if err != nil {
 		return fmt.Errorf("open cleanup root %s: %w", root, err)
@@ -1173,7 +1160,14 @@ func removeSessionPaced(root, project, id string, yield func(context.Context) er
 	if projectMountID != rootMountID {
 		return fmt.Errorf("%w: project %s", ErrMountBoundary, project)
 	}
-	if err := preflightDirAt(projectFD, id, rootStat.Dev, rootMountID, yield, ctx, opened); err != nil {
+	return removeCheckedDir(projectFD, id, rootStat.Dev, rootMountID, yield, ctx, opened, beforeRemove, afterUnlink)
+}
+
+// removeCheckedDir снимает каталог: preflight всего дерева, последняя проверка вызывающего, удаление. Отказ до удаления
+// возвращает права каталогам, которые открыл preflight.
+func removeCheckedDir(parentFD int, name string, rootDev, rootMountID uint64, yield func(context.Context) error, ctx context.Context, opened *openedDirs, beforeRemove func() error, afterUnlink func(int64) error) (result error) {
+	defer func() { result = errors.Join(result, opened.restore()) }()
+	if err := preflightDirAt(parentFD, name, rootDev, rootMountID, yield, ctx, opened); err != nil {
 		return err
 	}
 	if beforeRemove != nil {
@@ -1184,7 +1178,7 @@ func removeSessionPaced(root, project, id string, yield func(context.Context) er
 	if err := opened.keep(); err != nil {
 		return err
 	}
-	return removeDirAtPaced(projectFD, id, rootStat.Dev, rootMountID, yield, ctx, afterUnlink)
+	return removeDirAtPaced(parentFD, name, rootDev, rootMountID, yield, ctx, afterUnlink)
 }
 
 func crossesMount(rootDev, entryDev uint64) bool { return rootDev != entryDev }
