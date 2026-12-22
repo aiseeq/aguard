@@ -79,7 +79,7 @@ func TestSaidEvalReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, project := range []string{"project", "other", "elsewhere", "another", "wrong"} {
-		if err := os.MkdirAll(filepath.Join(dir, "git", project), 0o700); err != nil {
+		if err := os.MkdirAll(filepath.Join(dir, "git", project, ".git"), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
