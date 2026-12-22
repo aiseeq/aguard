@@ -24,7 +24,7 @@ type Config struct {
 	Gap            policy.Duration `toml:"gap"`             // тишина, после которой серия закрыта, и новый отказ — новая серия
 	Stale          policy.Duration `toml:"stale"`           // отказ старше только записывается
 	FighterDenials int             `toml:"fighter_denials"` // отказов подряд, после которых боец снимается целиком
-	FighterRepeat  policy.Duration `toml:"fighter_repeat"`  // новая команда с отказом не позже этого после конца прежней — повтор
+	FighterRepeat  policy.Duration `toml:"fighter_repeat"`  // новая команда с отказом не позже этого после остановки прежней — повтор
 	Lead           string          `toml:"-"`
 	SendAuth       bool            `toml:"-"`
 }

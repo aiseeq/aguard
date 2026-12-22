@@ -124,8 +124,7 @@ type selinuxSeries struct {
 
 // selinuxFighter — память о бойце между сериями.
 type selinuxFighter struct {
-	stopEnd  time.Time // конец его последней команды с отказом
-	how      string    // как она кончилась
+	stopEnd  time.Time // когда остановлена его последняя команда с отказом
 	removing bool
 	removed  time.Time // когда снят
 }
@@ -340,7 +339,6 @@ func (w *selinuxWatch) handle(ctx context.Context, d selinux.Denial) {
 			s.fresh, s.freshBase = &d, s.count
 		}
 		w.cases.byPID[d.PID] = selinuxCulprit{series: s, process: o.Process, before: s.count}
-		w.fighterEnded(ctx, s, o)
 	}
 	if d.At.Sub(s.last) > selinuxRunGap {
 		s.run = 0
@@ -522,9 +520,8 @@ func (w *selinuxWatch) stopCommand(ctx context.Context, s *selinuxSeries) {
 			for _, p := range r.Tree { // их отказы, ещё не прочитанные из журнала, — хвост этой серии
 				w.cases.byPID[p.PID] = selinuxCulprit{series: s, process: p}
 			}
-			if s.job != "" && !r.Refused() { // и та, что завершилась сама: следующая с отказом — повтор
-				f := w.fighter(s.job)
-				f.stopEnd, f.how = end, "остановки"
+			if s.job != "" && r.Stopped > 0 { // завершилась сама — не остановка: причины боец не видел
+				w.fighter(s.job).stopEnd = end
 			}
 			held := w.held
 			w.held = nil
@@ -559,19 +556,7 @@ func (w *selinuxWatch) fighterRepeat(ctx context.Context, s *selinuxSeries, born
 	}
 	prev := w.fighter(s.job).stopEnd
 	if !prev.IsZero() && born.After(prev) && born.Sub(prev) <= w.cfg.FighterRepeat.D() {
-		w.removeFighter(ctx, s, fmt.Sprintf("повтор после %s прежней команды в %s", w.fighter(s.job).how, prev.Local().Format("15:04:05")))
-	}
-}
-
-// fighterEnded учитывает команду бойца, которая завершилась сама: следующая с отказом — тоже повтор. Без приметы
-// вызова Bash это мог быть хук, он повтором не считается.
-func (w *selinuxWatch) fighterEnded(ctx context.Context, s *selinuxSeries, o selinux.Origin) {
-	if s.job == "" || !s.act || o.Ended == nil || !o.Ended.Marked || s.origin.Command != nil {
-		return
-	}
-	w.fighterRepeat(ctx, s, o.Born)
-	if f := w.fighter(s.job); o.Ended.At.After(f.stopEnd) {
-		f.stopEnd, f.how = o.Ended.At, "завершения"
+		w.removeFighter(ctx, s, fmt.Sprintf("повтор после остановки прежней команды в %s", prev.Local().Format("15:04:05")))
 	}
 }
 

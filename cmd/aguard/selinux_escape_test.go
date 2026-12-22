@@ -164,6 +164,49 @@ func TestSelinuxShortLivedCulprit(t *testing.T) {
 	}
 }
 
+// seriesDenials — отказов в самой длинной серии по учёту сторожа.
+func seriesDenials(t *testing.T, r *selinuxRig) (total int64) {
+	t.Helper()
+	for _, rec := range flushSigguardActivity(t, r.a) {
+		if rec.Watcher == "selinux" && rec.Kind == "series" {
+			total = max(total, rec.Max)
+		}
+	}
+	return total
+}
+
+// Команды бойца завершились сами раньше записи журнала: причины он не видел, поэтому вторая — не повтор. Одно письмо на серию.
+func TestSelinuxEndedCommandsKeepFighter(t *testing.T) {
+	r := newSelinuxRig(t, selinuxFighter1, nil)
+	r.w.journal.since = time.Now()
+	dir := t.TempDir()
+	if err := os.Symlink("/bin/bash", filepath.Join(dir, "rg")); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(dir, "log")
+	r.tracked(log)
+	stop := r.start()
+	command := fmt.Sprintf(`export LC_ALL=C; %s/rg -c 'echo "$$ $PPID $EPOCHREALTIME" >> %s'; true`, dir, log)
+	for i := 1; i <= 2; i++ {
+		tree := testutil.StartAgentTree(t, command)
+		d := shortDenials(t, log, i)[i-1]
+		r.wait("конец команды", func() bool { _, err := proc.ReadStat("/proc", tree.Commands[0]); return proc.Gone(err) })
+		r.write(r.record("rg", d.pid, d.at))
+	}
+	l := r.sent(1)[0]
+	if l.to != "demo-master" {
+		t.Errorf("письмо ушло %s", l.to)
+	}
+	has(t, l.msg, "боец job-7", "Ничего не остановлено", "команда завершилась до обработки отказа")
+	stop()
+	if n := seriesDenials(t, r); n != 2 {
+		t.Errorf("в серии отказов %d, нужно 2", n)
+	}
+	if len(r.removed) != 0 {
+		t.Fatalf("боец снят, хотя причины не видел: %v", r.removed)
+	}
+}
+
 // П. 1 и 4: слежение включилось позже запуска команды и её корня не знает. После остановки отказы вышедших программ всё
 // равно остаются в её серии.
 func TestSelinuxShortLivedTrackedLate(t *testing.T) {
@@ -188,12 +231,7 @@ func TestSelinuxShortLivedTrackedLate(t *testing.T) {
 	}
 	has(t, r.sent(1)[0].msg, "Остановлено")
 	stop()
-	total := int64(0)
-	for _, rec := range flushSigguardActivity(t, r.a) {
-		if rec.Watcher == "selinux" && rec.Kind == "series" {
-			total = max(total, rec.Max)
-		}
-	}
+	total := seriesDenials(t, r)
 	if total != 13 || len(r.letters) != 1 {
 		t.Errorf("в серии команды отказов %d, писем %d", total, len(r.letters))
 	}

@@ -53,9 +53,8 @@ type Origin struct {
 
 // Ended — корень завершившейся команды; Born — время его старта.
 type Ended struct {
-	PID    int
-	At     time.Time
-	Marked bool // командная строка — вызов Bash
+	PID int
+	At  time.Time
 }
 
 // Gone — процесс исчез до обработки отказа.
@@ -223,7 +222,7 @@ func (f *Finder) past(o *Origin, d Denial) error {
 		if protected[p.Comm] {
 			barred = p.Comm
 		}
-		parent, ok, err := f.survivor(p.Ppid, d.At)
+		parent, ok, err := f.survivor(p.Ppid, p.Born)
 		if err != nil {
 			return err
 		}
@@ -271,12 +270,12 @@ func (f *Finder) exited(d Denial, pid int, until time.Time) (track.Past, error) 
 	return p, nil
 }
 
-// survivor — родитель вышедшего процесса, если он жив.
-func (f *Finder) survivor(pid int, at time.Time) (st proc.Stat, ok bool, err error) {
+// survivor — родитель вышедшего процесса, если он жив; born — старт потомка: кто моложе, тот не родитель, а занял его pid.
+func (f *Finder) survivor(pid int, born time.Time) (st proc.Stat, ok bool, err error) {
 	if pid <= 1 {
 		return proc.Stat{}, false, lost(false, "; он был оторван от клиента агента")
 	}
-	st, ok, err = f.statAt(pid, at)
+	st, ok, err = f.statAt(pid, born)
 	if err != nil {
 		return proc.Stat{}, false, unread("процесс завершился до обработки отказа, его предок не прочитан", err)
 	}
@@ -294,7 +293,7 @@ func (f *Finder) ended(o *Origin, pid int, p track.Past, client Process, comm st
 	}
 	o.Born, o.Ended = p.Born, &Ended{PID: pid, At: p.Exited}
 	if comm == "claude" {
-		o.Line, o.Ended.Marked = bashLine(p.Args)
+		o.Line, _ = bashLine(p.Args)
 	}
 	return refuse("команда завершилась до обработки отказа")
 }

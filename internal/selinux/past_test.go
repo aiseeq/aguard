@@ -51,12 +51,14 @@ func TestInspectPast(t *testing.T) {
 		{name: "другая программа", past: map[int]track.Past{500: past(102, "cat", 1999, 2001)}, unknown: true, why: "программа cat"},
 		{name: "родитель вышел раньше потомка", past: map[int]track.Past{500: past(499, "rg", 1999, 2050), 499: past(102, "bash", 1998, 2010)}, unknown: true, why: "другой процесс"},
 		{name: "живой родитель моложе отказа", past: map[int]track.Past{500: past(150, "rg", 1999, 2001)}, unknown: true, why: "нет записи о pid 150"},
+		{name: "живой родитель моложе потомка", past: map[int]track.Past{500: past(151, "rg", 1200, 2001)}, unknown: true, why: "нет записи о pid 151"},
 		{name: "оторван", past: map[int]track.Past{500: past(50, "rg", 1999, 2001)}, unknown: true, why: "оторван"},
 		{name: "под вышедшим worker", past: map[int]track.Past{500: past(499, "rg", 1999, 2001), 499: past(102, "worker", 1998, 2002)}, unit: sessionUnit, why: "worker"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			young := fakeProc{pid: 150, ppid: 101, sid: 101, start: 2030, comm: "bash", cgroup: agents + sessionUnit}
-			f := fakeFinder(t, session(young)...)
+			reused := fakeProc{pid: 151, ppid: 101, sid: 101, start: 1995, comm: "bash", cgroup: agents + sessionUnit}
+			f := fakeFinder(t, session(young, reused)...)
 			f.Past = func(pid int) (track.Past, bool) { p, ok := tc.past[pid]; return p, ok }
 			o := f.Inspect(Denial{PID: 500, Comm: "rg", At: at(2000)})
 			command, ended := 0, 0
@@ -65,7 +67,7 @@ func TestInspectPast(t *testing.T) {
 			}
 			if o.Ended != nil {
 				ended = o.Ended.PID
-				if !o.Ended.Marked || o.Line == "" || !o.Born.Equal(at(1990)) {
+				if o.Line == "" || !o.Born.Equal(at(1990)) {
 					t.Errorf("завершившаяся команда: %+v, строка %q, начата %v", o.Ended, o.Line, o.Born)
 				}
 			}
@@ -174,5 +176,19 @@ func TestTellTargets(t *testing.T) {
 		if b, err := os.ReadFile(file); err != nil || string(b) != "данные" {
 			t.Errorf("%s: файл изменён: %q %v", tc.name, b, err)
 		}
+	}
+}
+
+// Вывод команды на зависшей сетевой папке не держит дерево замороженным: остановка идёт дальше без причины.
+func TestTellHasDeadline(t *testing.T) {
+	hung := make(chan struct{})
+	defer close(hung)
+	begin := time.Now()
+	err := within(20*time.Millisecond, func() error { <-hung; return nil })
+	if err == nil || time.Since(begin) > 5*time.Second {
+		t.Fatalf("за %v: %v", time.Since(begin), err)
+	}
+	if err := within(5*time.Second, func() error { return nil }); err != nil {
+		t.Fatal(err)
 	}
 }

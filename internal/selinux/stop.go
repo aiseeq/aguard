@@ -18,6 +18,7 @@ import (
 const (
 	defaultFreeze = 500 * time.Millisecond
 	freezePoll    = 2 * time.Millisecond
+	tellWait      = 300 * time.Millisecond
 	exitWait      = time.Second // сколько ждать выхода после SIGKILL: процессу в вызове ядра нужно время
 )
 
@@ -55,7 +56,7 @@ func (f *Finder) Stop(note string, root Process, known ...Process) Report {
 	}
 	var r Report
 	if _, ok := h.pins[root]; ok && note != "" {
-		r.TellErr = f.tell(root.PID, note)
+		r.TellErr = within(tellWait, func() error { return f.tell(root.PID, note) })
 		r.Told = r.TellErr == nil
 	}
 	h.fail(h.sendAll(unix.SIGKILL))

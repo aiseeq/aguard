@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -29,6 +30,18 @@ func (f *Finder) tell(pid int, text string) error {
 		return errors.Join(fmt.Errorf("stderr: %w", err), fmt.Errorf("stdout: %w", out))
 	}
 	return nil
+}
+
+// within ждёт do не дольше limit: на зависшей сетевой папке запись не возвращается, а команда в это время заморожена.
+func within(limit time.Duration, do func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- do() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(limit):
+		return fmt.Errorf("вывод команды не ответил за %v", limit)
+	}
 }
 
 func (f *Finder) appendTo(path, text string, file bool) error {
