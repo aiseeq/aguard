@@ -882,26 +882,19 @@ func queueFingerprintDirs(cfg *queue.Config) ([]string, error) {
 	return dirs, nil
 }
 
-// queueTaskRepos preserves an absent configured root as a candidate, as before.
+// queueTaskRepos — проекты с docs/tasks в корне root; корня нет — он сам: чтение задач назовёт его отсутствие.
 func queueTaskRepos(root string) ([]string, error) {
-	absent := false
-	return taskroots.Find(root, func(path string) ([]os.DirEntry, error) {
-		entries, err := noatime.ReadDir(path)
-		if path == root && errors.Is(err, os.ErrNotExist) {
-			absent = true
-			return nil, nil
-		}
-		return entries, err
-	}, os.Lstat, func(project string) (bool, error) {
-		if absent && project == root {
-			return true, nil
-		}
+	repos, err := taskroots.Find(root, noatime.ReadDir, os.Lstat, func(project string) (bool, error) {
 		_, err := os.Stat(filepath.Join(project, "docs", "tasks"))
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			return false, nil
 		}
 		return err == nil, err
 	})
+	if errors.Is(err, os.ErrNotExist) {
+		return []string{root}, nil
+	}
+	return repos, err
 }
 
 func queueKey(project, slug, path string) string {

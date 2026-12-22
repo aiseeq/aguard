@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -228,6 +229,15 @@ func TestTicketLookupMatchesWholeSlugAndAllFiles(t *testing.T) {
 	}
 	if len(r.Items) != 0 {
 		t.Fatalf("unexpected expired entries: %+v", r.Items)
+	}
+}
+
+// Папки тикетов заданы явно — список точный: закрытый тикет в незаданном соседнем архиве срок данным не ставит
+// (ревью 1222-0822).
+func TestTicketRootsOverrideIsExact(t *testing.T) {
+	want := []string{"/repo/docs/tasks"}
+	if got := ticketRoots(Config{Home: "/home/alice", TicketRoots: map[string][]string{"demo": want}}, "demo"); !slices.Equal(got, want) {
+		t.Fatalf("ticketRoots = %q, ждали %q", got, want)
 	}
 }
 

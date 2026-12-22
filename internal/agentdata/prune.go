@@ -35,7 +35,7 @@ type Config struct {
 	TrashAge                 policy.Duration `toml:"trash_age"`
 	// TicketRoots overrides the project map when supplied; roots may include
 	// archive folders or docs/tasks-archive directly.
-	TicketRoots map[string][]string
+	TicketRoots map[string][]string `toml:"ticket_roots"`
 }
 
 type Hooks struct {
@@ -259,10 +259,10 @@ func readDirectoryTimes(path string) (time.Time, time.Time, error) {
 }
 
 func ticketRoots(c Config, project string) []string {
-	roots, ok := c.TicketRoots[project]
-	if !ok {
-		roots = akitagentdata.TicketRoots(c.Home, project)
+	if roots, ok := c.TicketRoots[project]; ok { // заданы явно — точный список: архивы рядом не добавлять
+		return roots
 	}
+	roots := akitagentdata.TicketRoots(c.Home, project)
 	// Archive folders are searched as part of task roots and as adjacent siblings.
 	var expanded []string
 	for _, root := range roots {
