@@ -1027,6 +1027,9 @@ func (s *ioService) seedRoute(cfg iowatch.Config, now time.Time) {
 		if c.End.Before(from) {
 			continue
 		}
+		if s.quietRoute(c.End) {
+			continue
+		}
 		if c.UserFreeze != nil && c.UserFreeze.Routed && !c.UserFreeze.Unsent {
 			// письмо о фризе могло ждать конца паузы адресата
 			overlaps, _ := s.freezeOverlaps(c)
@@ -1135,7 +1138,7 @@ func weeklyGrowth(current, previous int, threshold float64) bool {
 
 // seedWeeklyGrowth records the current level at startup so old cases cannot trigger a new letter.
 func (s *ioService) seedWeeklyGrowth(cfg iowatch.Config, now time.Time) {
-	if current, previous := s.weeklyCounts(cfg, now); weeklyGrowth(current, previous, cfg.WeeklyGrowth) {
+	if current, previous := s.weeklyCounts(cfg, now); !s.a.overloadQuiet(now) && weeklyGrowth(current, previous, cfg.WeeklyGrowth) {
 		s.growthAlertActive = true
 	} else {
 		s.growthAlertActive = false
@@ -1159,7 +1162,7 @@ func (s *ioService) checkWeeklyGrowth(c *iowatch.Case, cfg iowatch.Config, now t
 	if s.growthAlertActive {
 		return
 	}
-	if s.a.ioNight(cfg).Mode != cfg.Mode { // рост виден по неделям: письмо о нём — после ночного окна
+	if cfg.Mode == iowatch.ModeAlert && s.a.overloadQuiet(s.a.currentTime()) { // рост виден по неделям: письмо о нём — после ночного окна
 		return
 	}
 	s.growthAlertActive = true
@@ -1180,6 +1183,10 @@ func (s *ioService) persistGrowthEpisode() {
 
 // routeOne — закрытый случай в маршрут; c — запись в кеше службы: хозяин не в сети сохраняется с ней для засева.
 func (s *ioService) routeOne(c *iowatch.Case) {
+	if s.quietRoute(c.End) {
+		c.AlertRouted = true
+		return
+	}
 	rc, err := s.ownerFinder().routeCase(c)
 	if err != nil {
 		s.a.warn("io", "сбой поиска хозяина случая, маршрут — по найденному", "owner", rc.Owner, "ticket_owner", rc.TicketOwner, "err", err)
@@ -1233,6 +1240,10 @@ func (s *ioService) freezeOverlaps(c *iowatch.Case) (overlaps []freezeOverlap, b
 
 func (s *ioService) routeUserFreezePending(c *iowatch.Case, pendingText string) {
 	if c == nil || c.UserFreeze == nil || s.route == nil {
+		return
+	}
+	if s.quietRoute(c.End) {
+		c.UserFreeze.Routed, c.UserFreeze.Unsent = true, false
 		return
 	}
 	overlaps, best := s.freezeOverlaps(c)
@@ -1295,17 +1306,12 @@ func (s *ioService) aliveFunc() func(string) bool {
 	}
 }
 
-// ioNight — в ночном окне письма и тикеты io идут только в журнал, как в режиме log: отложенные пришли бы утром пачкой.
-func (a *app) ioNight(cfg iowatch.Config) iowatch.Config {
-	if cfg.Mode == iowatch.ModeAlert && a.overloadQuiet(a.currentTime()) {
-		cfg.Mode = iowatch.ModeLog
-	}
-	return cfg
-}
+// quietRoute — случай, закончившийся в ночном окне, остаётся в журнале, но не меняет состояние маршрута.
+func (s *ioService) quietRoute(end time.Time) bool { return s.a != nil && s.a.overloadQuiet(end) }
 
 // act — действия маршрута: тикеты — в очередь, письма — своей горутиной каждое.
 func (s *ioService) act(acts []ioroute.Action) {
-	cfg := s.a.ioNight(s.cfg)
+	cfg := s.cfg
 	for _, act := range acts {
 		if act.Kind == ioroute.Summary {
 			continue // только в сводку
@@ -1351,7 +1357,6 @@ func (s *ioService) act(acts []ioroute.Action) {
 }
 
 func (s *ioService) sendLeadLetter(cfg iowatch.Config, why ioroute.Why, msg string, dur int64, at time.Time) {
-	cfg = s.a.ioNight(cfg)
 	if cfg.Mode == iowatch.ModeLog {
 		s.letters.Go(func() {
 			defer s.a.recoverIOLetter()

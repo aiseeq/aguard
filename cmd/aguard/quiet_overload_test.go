@@ -15,7 +15,6 @@ import (
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/forkguard"
 	"github.com/aiseeq/aguard/internal/guide"
-	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/akit/v2/session"
 )
 
@@ -161,21 +160,42 @@ func TestOverloadWindowDropsForkguardLetter(t *testing.T) {
 	}
 }
 
-func TestOverloadWindowTurnsIOLettersIntoLog(t *testing.T) {
-	at := overloadClock(8, 59)
-	a, _ := overloadApp(t, &at)
-	cfg := iowatch.Config{Mode: iowatch.ModeAlert}
-	if got := a.ioNight(cfg).Mode; got != iowatch.ModeLog {
-		t.Fatalf("ночью режим io %q", got)
+func TestOverloadWindowSkipsHeldForkguardFlush(t *testing.T) {
+	at := overloadClock(1, 55)
+	a, log := overloadApp(t, &at)
+	a.forkguardAlive = a.reg.Alive
+	if err := os.MkdirAll(a.dir("quiet"), 0o700); err != nil {
+		t.Fatal(err)
 	}
-	at = overloadClock(9, 0)
-	if got := a.ioNight(cfg).Mode; got != iowatch.ModeAlert {
-		t.Fatalf("днём режим io %q", got)
+	state, err := json.Marshal(quietState{Until: overloadClock(2, 5), Why: "x", By: "y", At: at})
+	if err != nil {
+		t.Fatal(err)
 	}
-	cfg.Mode = iowatch.ModeOff
-	at = overloadClock(4, 0)
-	if got := a.ioNight(cfg).Mode; got != iowatch.ModeOff {
-		t.Fatalf("выключенный io включился: %q", got)
+	if err := os.WriteFile(a.quietPath(), state, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.forkguardHold("lead", "отложенная лавина")
+	if got := len(a.forkguardHeldQueue().letters); got != 1 {
+		t.Fatalf("письмо до окна не отложено: %d", got)
+	}
+	attempts := 0
+	a.forkguardSend = func(map[string]session.Info, string, bool, guide.Kind, string) error {
+		attempts++
+		return errOverloadQuiet
+	}
+	log.Reset()
+	at = overloadClock(2, 10)
+	for range 12 {
+		a.forkguardFlushHeld("lead")
+	}
+	if log.Len() != 0 {
+		t.Fatalf("в окне flush пишет в журнал: %s", log.String())
+	}
+	if attempts != 0 {
+		t.Fatalf("flush пробовал доставить письмо %d раз в окне", attempts)
+	}
+	if got := len(a.forkguardHeldQueue().letters); got != 1 {
+		t.Fatalf("письмо снято с паузы в окне: %d", got)
 	}
 }
 

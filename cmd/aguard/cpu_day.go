@@ -435,7 +435,7 @@ func (d loadLimitDay) message(past []pastLoadRow, skipped int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "За %s LA1 не ниже порога %.2f держался %d %s; эпизодов: %d, самый долгий: %d %s.\n", d.Date, d.Threshold, d.Minutes, russianMinutes(d.Minutes), d.Episodes, d.Longest, russianMinutes(d.Longest))
 	if d.Night != nil {
-		b.WriteString("Минуты ночного окна [quiet] overload сюда не входят.\n")
+		b.WriteString("Минуты ночного окна [quiet] overload сюда не входят; окно --past-load считается от полуночи.\n")
 	}
 	owners := d.topOwners()
 	total := 0.0

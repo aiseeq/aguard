@@ -101,6 +101,9 @@ func (a *app) forkguardHeldLoop(ctx context.Context, lead string) {
 // forkguardFlushHeld — отложенные письма, если тишина кончилась. Не дошедшее до хозяина идёт лиду; не дошедшее и ему
 // не повторяется, как и обычное письмо forkguard.
 func (a *app) forkguardFlushHeld(lead string) {
+	if a.overloadQuiet(a.currentTime()) {
+		return
+	}
 	held := a.forkguardHeldQueue()
 	for {
 		held.mu.Lock()
