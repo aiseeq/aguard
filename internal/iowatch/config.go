@@ -51,7 +51,8 @@ type Config struct {
 	QuietBytes    int64             `toml:"quiet_bytes"`    // обмен с диском меньше — случай тихий (простой без трафика)
 	CasesKeep     policy.Duration   `toml:"cases_keep"`     // срок сводок случаев
 	Keep          policy.Duration   `toml:"keep"`           // срок файлов ручных снимков буфера
-	Device        string            `toml:"device"`         // диск в /proc/diskstats и /sys/block
+	Device        string            `toml:"device"`         // диск в /proc/diskstats и /sys/block; пусто — диск под Home, как бы он ни назывался (Config.Disk)
+	Home          string            `toml:"-"`
 	// Посекундный ряд машины и профили завершившихся cgroup — в памяти службы; файлы — их копия при
 	// остановке (профили — и раз в час, как сводки).
 	SeriesKeep          policy.Duration `toml:"series_keep"`      // срок посекундного ряда в памяти
@@ -101,7 +102,6 @@ func Default() Config {
 		QuietBytes:          1 << 20,
 		CasesKeep:           policy.Duration(14 * 24 * time.Hour),
 		Keep:                policy.Duration(7 * 24 * time.Hour),
-		Device:              "nvme0n1",
 		Wrappers:            []string{"codex", "claude", "bash", "sh", "node", "worker", "python3", "timeout", "conmon"},
 		SeriesKeep:          policy.Duration(24 * time.Hour),
 		ProfilesKeep:        policy.Duration(30 * 24 * time.Hour),
@@ -134,9 +134,6 @@ func (c *Config) Validate() error {
 	}
 	if c.CasesKeep.D() <= 0 || c.Keep.D() <= 0 || c.QuietBytes < 0 || c.EvictorSwapMin <= 0 || c.EvictorAnonMin <= 0 || c.BtrfsCommitReportMS <= 0 {
 		return errors.New("cases_keep, keep, evictor_swap_min, evictor_anon_min и btrfs_commit_report_ms должны быть положительными; quiet_bytes — не отрицательным")
-	}
-	if c.Device == "" {
-		return errors.New("device не должен быть пустым")
 	}
 	if err := c.validateRoute(); err != nil {
 		return err
