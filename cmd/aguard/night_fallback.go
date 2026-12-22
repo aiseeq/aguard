@@ -155,32 +155,10 @@ func fallbackRound(cfg *night.Config, now time.Time, facts night.Facts, state fa
 	}
 	var signals []night.Signal
 	for _, d := range slices.Sorted(maps.Keys(state)) {
-		rec := state[d]
-		if rec.Err == "" && !rec.Done {
-			st, err := runner.status(rec.Unit)
-			if err != nil {
-				notes = append(notes, err.Error())
-			} else if st.finished() {
-				rec.Done, rec.Lost, rec.Code, rec.Result, rec.EndedAt = true, st.lost(), st.Code, st.Result, now
-				if rec.Lost {
-					rec.Code, rec.Result = 0, ""
-				}
-				if rec.Lost || rec.Code != 0 {
-					rec.Tail = runner.tail(rec.Unit)
-				}
-				state[d] = rec
-				// исход — на диск до снятия unit: демон, упавший между ними, принял бы снятый unit за пропавший
-				if err := save(state); err != nil {
-					notes = append(notes, "состояние не записано: "+err.Error())
-				} else if !rec.Lost {
-					if err := runner.clean(rec.Unit); err != nil {
-						notes = append(notes, err.Error())
-					}
-				}
-				notes = append(notes, fmt.Sprintf("%s кончился: код %d, %s, пропал %v", rec.Unit, rec.Code, rec.Result, rec.Lost))
-			}
+		if rec := state[d]; rec.Err == "" && !rec.Done {
+			notes = append(notes, checkNightUnit(state, d, now, runner, save)...)
 		}
-		signals = append(signals, fallbackSignals(cfg, d, rec)...)
+		signals = append(signals, fallbackSignals(cfg, d, state[d])...)
 	}
 	if len(notes) > 0 {
 		if err := save(state); err != nil {
@@ -188,6 +166,37 @@ func fallbackRound(cfg *night.Config, now time.Time, facts night.Facts, state fa
 		}
 	}
 	return signals, notes
+}
+
+// checkNightUnit — исход unit ночи date: кончился — в state и на диск, затем unit снимается. Возвращает строки журнала.
+func checkNightUnit(state fallbackState, date string, now time.Time, runner unitRunner, save func(fallbackState) error) []string {
+	rec := state[date]
+	st, err := runner.status(rec.Unit)
+	if err != nil {
+		return []string{err.Error()}
+	}
+	if !st.finished() {
+		return nil
+	}
+	rec.Done, rec.EndedAt = true, now
+	if rec.Lost = st.lost(); !rec.Lost {
+		rec.Code, rec.Result = st.Code, st.Result
+	}
+	if rec.Lost || rec.Code != 0 {
+		rec.Tail = runner.tail(rec.Unit)
+	}
+	state[date] = rec
+	notes := []string{fmt.Sprintf("%s кончился: код %d, %s, пропал %v", rec.Unit, rec.Code, rec.Result, rec.Lost)}
+	// исход — на диск до снятия unit: демон, упавший между ними, принял бы снятый unit за пропавший
+	if err := save(state); err != nil {
+		return append(notes, "состояние не записано: "+err.Error())
+	}
+	if !rec.Lost {
+		if err := runner.clean(rec.Unit); err != nil {
+			notes = append(notes, err.Error())
+		}
+	}
+	return notes
 }
 
 // fallbackSignals — одно письмо лидеру только при сбое запуска или завершения.
