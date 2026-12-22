@@ -625,6 +625,80 @@ func TestOutsideModeAgeTicketAndExactName(t *testing.T) {
 	}
 }
 
+// closedTree — запись base с закрытой (000) папкой, а в ней ещё одной закрытой с файлом; возвращает внешнюю закрытую.
+func closedTree(t *testing.T, base string) string {
+	t.Helper()
+	closed := filepath.Join(base, "work")
+	inner := filepath.Join(closed, "work")
+	if err := os.MkdirAll(inner, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(inner, "file"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{inner, closed} {
+		if err := os.Chmod(dir, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		if exists(t, base) {
+			_, _ = os.Chmod(base, 0o700), os.Chmod(closed, 0o700)
+			_ = os.Chmod(inner, 0o700)
+		}
+	})
+	return closed
+}
+
+// Закрытую для владельца папку (рабочий каталог overlayfs) уборка снимает и в s/<N>, и вне claude-1000, и когда закрыта
+// сама запись; у записи, которая остаётся, права не меняются (claude-tmp-unreadable-own-dirs).
+func TestClosedOwnDirectories(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	for _, tc := range []struct {
+		name, mode string
+		days       int
+		removed    bool
+	}{{"старая", ModeAct, 20, true}, {"свежая", ModeAct, 1, false}, {"режим log", ModeLog, 20, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, now := world(t)
+			at := now.Add(time.Duration(tc.days) * 24 * time.Hour)
+			scratch := filepath.Join(c.Root, "s", "123456789012")
+			outside := filepath.Join(filepath.Dir(c.Root), "overlay-probe")
+			root := filepath.Join(filepath.Dir(c.Root), "closed-root")
+			dirs := []string{closedTree(t, scratch), closedTree(t, outside)}
+			closedTree(t, root)
+			if err := os.Chmod(root, 0); err != nil {
+				t.Fatal(err)
+			}
+			ownScratchpads(t, c, deadSession, now.Add(-10*24*time.Hour), "123456789012")
+			c.Mode, c.OutsideMode, c.Window = tc.mode, tc.mode, windowAround(at)
+			h := baseHooks(t, at)
+			h.References = func(ctx context.Context, since time.Time, y func(context.Context) error) (*References, error) {
+				return NewReferencesState(ctx, c.Home, c.Projects, "", since, y)
+			}
+			r := Run(context.Background(), c, h)
+			if r.Err != nil {
+				t.Fatal(r.Err)
+			}
+			for _, entry := range []string{scratch, outside, root} {
+				if exists(t, entry) == tc.removed {
+					t.Errorf("%s: want removed=%v; items=%+v outside=%+v", entry, tc.removed, r.Items, r.Outside)
+				}
+			}
+			if tc.removed {
+				return
+			}
+			for _, dir := range append(dirs, root) {
+				if info, err := os.Lstat(dir); err != nil || info.Mode().Perm() != 0 {
+					t.Errorf("%s: %v %v, want mode 000", dir, info, err)
+				}
+			}
+		})
+	}
+}
+
 func TestOutsideTicketPunctuationAndWildcardProtectNames(t *testing.T) {
 	c, now := world(t)
 	c.Mode, c.OutsideMode = ModeLog, ModeAct
@@ -2338,7 +2412,7 @@ func TestOutsideFileChangedBetweenWalkAndRemovalStays(t *testing.T) {
 	}
 }
 
-func TestOutsideReadOnlyTreeIsRemovedUnreadableStays(t *testing.T) {
+func TestOutsideReadOnlyAndClosedTreeIsRemoved(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("root ignores directory permissions")
 	}
@@ -2346,7 +2420,7 @@ func TestOutsideReadOnlyTreeIsRemovedUnreadableStays(t *testing.T) {
 		name    string
 		inner   os.FileMode
 		removed bool
-	}{{"read-only", 0o555, true}, {"unreadable", 0, false}} {
+	}{{"read-only", 0o555, true}, {"closed", 0, true}, {"names-only", 0o400, false}, {"no-list", 0o300, false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, now := world(t)
 			root := filepath.Join(filepath.Dir(c.Root), "tree-"+tc.name)

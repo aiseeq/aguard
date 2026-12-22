@@ -56,6 +56,8 @@ type Config struct {
 	Traces []TraceClass `toml:"traces"`
 	// TraceMin — scratchpad умершей сессии и копии транскриптов — следы от этого размера; worktree check/in work — исключение.
 	TraceMin policy.Size `toml:"trace_min"`
+	// ScratchLife — дольше этого уборка aguard scratchpad не хранит: 2 × [claude_tmp].age (раздаёт config).
+	ScratchLife time.Duration `toml:"-"`
 	// TraceMode — отдельный режим тикетов следов; alert отправляет их даже при mode=log.
 	TraceMode string `toml:"trace_mode"`
 	// Track — снимки слежения aguard по ~/.cache и ~/.local/state (экземпляр track-home): кто создал запись.

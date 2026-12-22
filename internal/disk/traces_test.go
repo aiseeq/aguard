@@ -132,6 +132,7 @@ func TestReferenceTraceOnWalkRootGivesNoTraces(t *testing.T) {
 func TestFindTraces(t *testing.T) {
 	home := "/home/u"
 	c := traceConfig(t, home)
+	c.ScratchLife = 96 * time.Hour
 	now := time.Date(2026, 10, 26, 12, 0, 0, 0, time.UTC)
 	pads := home + "/.cache/claude-tmp/claude-1000/-home-u-git-x/"
 	live, dead, small, copies := pads+"live", pads+"dead", pads+"small", pads+"copies"
@@ -171,6 +172,8 @@ func TestFindTraces(t *testing.T) {
 	}
 	if tr := got[dead]; tr.Producer != "x-master" || !tr.Outlived || tr.Owner != "x-master" {
 		t.Errorf("scratchpad умершей сессии: %+v", tr)
+	} else if tr.Lifetime != 96*time.Hour {
+		t.Errorf("срок scratchpad = %s, want ScratchLife", tr.Lifetime)
 	}
 	if tr := got[fresh]; tr.Producer != "боец w/x" || tr.Command == "" || tr.Owner != "sc2go-master" || tr.Why != "config" || tr.Outlived {
 		t.Errorf("свежая неудача: %+v", tr)

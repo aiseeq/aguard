@@ -1067,7 +1067,7 @@ func removeRootEntryPaced(root, name string, yield func(context.Context) error, 
 		return err
 	}
 	if entry.Mode&unix.S_IFMT == unix.S_IFDIR {
-		if err := preflightDirAt(rootFD, name, rootStat.Dev, rootMountID, yield, ctx); err != nil {
+		if err := preflightRootDir(rootFD, name, entry.Mode, rootStat.Dev, rootMountID, yield, ctx); err != nil {
 			return err
 		}
 		if beforeRemove != nil {
@@ -1156,6 +1156,14 @@ func removeSessionPaced(root, project, id string, yield func(context.Context) er
 
 func crossesMount(rootDev, entryDev uint64) bool { return rootDev != entryDev }
 
+// preflightRootDir leaves an entry closed to its owner to openClosedForRemoval.
+func preflightRootDir(rootFD int, name string, mode uint32, rootDev, rootMountID uint64, yield func(context.Context) error, ctx context.Context) error {
+	if closedToOwner(mode) {
+		return nil
+	}
+	return preflightDirAt(rootFD, name, rootDev, rootMountID, yield, ctx)
+}
+
 func preflightDirAt(parentFD int, name string, rootDev, rootMountID uint64, yield func(context.Context) error, ctx context.Context) (retErr error) {
 	return preflightDirAtWithStat(parentFD, name, rootDev, rootMountID, yield, ctx, unix.Fstatat)
 }
@@ -1198,7 +1206,7 @@ func preflightDirAtWithStat(parentFD int, name string, rootDev, rootMountID uint
 		if err := verifyMountBoundaryAt(fd, entry.Name(), unix.AT_SYMLINK_NOFOLLOW, filepath.Join(name, entry.Name()), rootMountID); err != nil {
 			return err
 		}
-		if stat.Mode&unix.S_IFMT == unix.S_IFDIR {
+		if stat.Mode&unix.S_IFMT == unix.S_IFDIR && !closedToOwner(stat.Mode) {
 			if err := preflightDirAtWithStat(fd, entry.Name(), rootDev, rootMountID, yield, ctx, statEntry); err != nil {
 				return err
 			}
@@ -1215,6 +1223,9 @@ func removeDirAtPaced(parentFD int, name string, rootDev, rootMountID uint64, yi
 		return err
 	}
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := openClosedForRemoval(parentFD, name, rootDev, rootMountID, yield, ctx); err != nil {
 		return err
 	}
 	const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC | unix.O_NOFOLLOW
@@ -1270,6 +1281,25 @@ func removeDirAtPaced(parentFD int, name string, rootDev, rootMountID uint64, yi
 		return fmt.Errorf("remove session directory %s: %w", name, err)
 	}
 	return nil
+}
+
+// openClosedForRemoval opens a directory closed to its owner and gives its contents the mount and owner check that
+// preflight could not.
+func openClosedForRemoval(parentFD int, name string, rootDev, rootMountID uint64, yield func(context.Context) error, ctx context.Context) error {
+	var stat unix.Stat_t
+	if err := unix.Fstatat(parentFD, name, &stat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return fmt.Errorf("stat session entry %s: %w", name, err)
+	}
+	if stat.Mode&unix.S_IFMT != unix.S_IFDIR || !closedToOwner(stat.Mode) {
+		return nil
+	}
+	if err := requireOwnEntry(&stat, name); err != nil {
+		return err
+	}
+	if err := openOwnClosedDir(parentFD, name, stat, rootDev, rootMountID, unix.Openat); err != nil {
+		return err
+	}
+	return preflightDirAt(parentFD, name, rootDev, rootMountID, yield, ctx)
 }
 
 // allowDirWrite gives the owner back the right to remove entries of a read-only directory. The kernel refuses it for
@@ -1677,6 +1707,10 @@ type outsideTree struct {
 	Busy              bool
 }
 
+// closedToOwner: mode 000 for the owner. Nobody but root enters such a directory by name, and its ctime tells since when,
+// so it is measured by its own times and opened only to be removed.
+func closedToOwner(mode uint32) bool { return mode&unix.S_IRWXU == 0 }
+
 func measureOutside(root string, targets procTargets, yield func(context.Context) error, ctx context.Context) (result outsideTree, retErr error) {
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -1717,6 +1751,9 @@ func measureOutside(root string, targets procTargets, yield func(context.Context
 			if _, watched := targets.Inodes[inodeKey{Dev: dev, Ino: id.Ino}]; watched {
 				result.Busy = true
 			}
+		}
+		if closedToOwner(uint32(info.Mode().Perm())) && info.IsDir() {
+			return fs.SkipDir
 		}
 		return nil
 	})
