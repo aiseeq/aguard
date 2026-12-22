@@ -1,0 +1,205 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aiseeq/aguard/internal/config"
+	"github.com/aiseeq/aguard/internal/cpuwatch"
+	"github.com/aiseeq/aguard/internal/forkguard"
+	"github.com/aiseeq/aguard/internal/guide"
+	"github.com/aiseeq/aguard/internal/iowatch"
+	"github.com/aiseeq/akit/v2/session"
+)
+
+func overloadClock(hour, minute int) time.Time {
+	return time.Date(2026, 12, 23, hour, minute, 0, 0, time.Local)
+}
+
+// overloadApp — сторож с окном 02:00–09:00 и часами *at.
+func overloadApp(t *testing.T, at *time.Time) (*app, *bytes.Buffer) {
+	t.Helper()
+	a := quietTestApp(t)
+	var log bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&log, nil))
+	a.quietRuntime.overload = config.QuietOverload
+	a.now = func() time.Time { return *at }
+	a.bootTime = func() (time.Time, error) { return at.Add(-48 * time.Hour), nil }
+	return a, &log
+}
+
+func TestOverloadWindowMutesOnlyOverloadLetters(t *testing.T) {
+	var at time.Time
+	a, _ := overloadApp(t, &at)
+	received := liveNamed(t, a, "lead")["lead"]
+	alive, err := a.reg.Alive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		hour, minute int
+		kind         guide.Kind
+		muted        bool
+	}{
+		{1, 59, "cpu.summary", false}, {2, 0, "cpu.summary", true}, {8, 59, "cpu.owner", true}, {9, 0, "cpu.summary", false},
+		{4, 0, "cpu.day", true}, {4, 0, "cpu.stray", true}, {4, 0, "cpu.stray_copy", true}, {4, 0, "io.urgent", true},
+		{4, 0, "io.machine", true}, {4, 0, "forkguard.stopped", true}, {4, 0, "btrfs.threshold", true},
+		{4, 0, "cpu.underload", false}, {4, 0, "queue.wake", false}, {4, 0, "night.digest", false},
+		{4, 0, "liveness.stuck", false}, {4, 0, "disk.low_free", false}, {4, 0, "pressure.failure", false},
+	} {
+		at = overloadClock(tc.hour, tc.minute)
+		if _, ok := guide.Lookup(tc.kind); !ok {
+			t.Fatalf("вида %s нет в справочнике", tc.kind)
+		}
+		err := a.sendAlive(alive, "lead", false, tc.kind, "письмо")
+		if tc.muted {
+			if !errors.Is(err, errOverloadQuiet) || !quietOnly(err) {
+				t.Errorf("%s %s: ожидалось молчание, err=%v", at.Format("15:04"), tc.kind, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s %s: %v", at.Format("15:04"), tc.kind, err)
+			continue
+		}
+		select {
+		case <-received:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s %s: письмо не пришло", at.Format("15:04"), tc.kind)
+		}
+	}
+	at = overloadClock(4, 0)
+	if err := a.sendUrgent(alive, "lead", false, "ceiling.oom", "авария"); err != nil {
+		t.Fatalf("авария в ночном окне: %v", err)
+	}
+	<-received
+}
+
+// Ночная перегрузка не даёт дневного письма ни ночью, ни в 09:00; архив суток её помнит; дневная — даёт, без ночных минут.
+func TestOverloadWindowKeepsNightOutOfDayLetter(t *testing.T) {
+	at := overloadClock(2, 0)
+	a, _ := overloadApp(t, &at)
+	h := &cpuHost{win: cpuwatch.Host{Name: "local"}}
+	var letters []string
+	ops := dayOps(time.Time{}, 12, map[string]session.Info{"lead": {SocketPath: "l"}, "night": {SocketPath: "n"}, "day": {SocketPath: "d"}},
+		func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+			return pastLoadResult{}, nil
+		},
+		func(to, msg string) error { letters = append(letters, to+": "+msg); return nil }, func(*cpuHost) error { return nil })
+	round := func(minutes int, owner string) {
+		t.Helper()
+		for range minutes {
+			s := &cpuwatch.Sample{Threads: 12, CPULoads: dayLoads(owner)}
+			s.Load.Avg1 = 99
+			if err := a.cpuLoadLimitDayWithOps(&cpuwatch.Config{Mode: cpuwatch.ModeAlert, Lead: "lead"}, h, s, at, ops); err != nil {
+				t.Fatal(err)
+			}
+			at = at.Add(time.Minute)
+		}
+	}
+	round(60, "night")
+	b, err := json.Marshal(h.day) // перезапуск демона посреди ночи
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.day = loadLimitDay{}
+	if err := json.Unmarshal(b, &h.day); err != nil {
+		t.Fatal(err)
+	}
+	at = overloadClock(9, 0)
+	round(loadLimitMinutes-1, "day")
+	if len(letters) != 0 {
+		t.Fatalf("письма о ночной перегрузке: %q", letters)
+	}
+	round(1, "day")
+	if len(letters) != 2 {
+		t.Fatalf("после дневной перегрузки писем %d, нужно 2 (lead и day): %q", len(letters), letters)
+	}
+	if got := strings.Join(letters, "\n"); strings.Contains(got, "night") || !strings.Contains(got, "держался 30 минут") {
+		t.Fatalf("ночь попала в дневное письмо: %s", got)
+	}
+	at = overloadClock(0, 0).AddDate(0, 0, 1)
+	round(1, "day")
+	b, err = os.ReadFile(filepath.Join(a.dir("cpu"), "days.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var row cpuDayRecord
+	if err := json.Unmarshal(bytes.TrimSpace(b), &row); err != nil {
+		t.Fatal(err)
+	}
+	if row.Minutes != 90 || row.Episodes != 2 || row.Longest != 60 || row.Owners["night"] == 0 || row.Owners["day"] == 0 {
+		t.Fatalf("архив суток неполон: %+v", row)
+	}
+}
+
+func TestOverloadWindowDropsForkguardLetter(t *testing.T) {
+	at := overloadClock(4, 0)
+	a, log := overloadApp(t, &at)
+	received := liveNamed(t, a, "lead")["lead"]
+	a.forkguardAlive = a.reg.Alive
+	a.forkguardLetter(forkguard.Decision{Unit: forkguard.Unit{Name: "worker-x-command.scope"}, Reason: "hard threshold"}, "ночная лавина", "lead")
+	if n := len(a.forkguardHeldQueue().letters); n != 0 {
+		t.Fatalf("ночное письмо отложено: %d", n)
+	}
+	at = overloadClock(9, 1)
+	a.forkguardFlushHeld("lead")
+	select {
+	case msg := <-received:
+		t.Fatalf("утреннее письмо о ночном случае: %s", msg)
+	default:
+	}
+	if !strings.Contains(log.String(), "ночная лавина") {
+		t.Fatalf("случая нет в журнале: %s", log)
+	}
+}
+
+func TestOverloadWindowTurnsIOLettersIntoLog(t *testing.T) {
+	at := overloadClock(8, 59)
+	a, _ := overloadApp(t, &at)
+	cfg := iowatch.Config{Mode: iowatch.ModeAlert}
+	if got := a.ioNight(cfg).Mode; got != iowatch.ModeLog {
+		t.Fatalf("ночью режим io %q", got)
+	}
+	at = overloadClock(9, 0)
+	if got := a.ioNight(cfg).Mode; got != iowatch.ModeAlert {
+		t.Fatalf("днём режим io %q", got)
+	}
+	cfg.Mode = iowatch.ModeOff
+	at = overloadClock(4, 0)
+	if got := a.ioNight(cfg).Mode; got != iowatch.ModeOff {
+		t.Fatalf("выключенный io включился: %q", got)
+	}
+}
+
+func TestOverloadWindowStatusAndConfig(t *testing.T) {
+	at := overloadClock(4, 0)
+	a, _ := overloadApp(t, &at)
+	a.cfgPath = filepath.Join(a.home, "config.toml")
+	var out bytes.Buffer
+	a.out = &out
+	for _, tc := range []struct{ body, want string }{
+		{"", "ночное окно 02:00-09:00, идёт сейчас"},
+		{"[quiet]\noverload = \"01:00-03:00\"\n", "ночное окно 01:00-03:00:"},
+		{"[quiet]\noverload = \"\"\n", ""},
+	} {
+		if err := os.WriteFile(a.cfgPath, []byte(tc.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		if err := a.quietCmd(nil); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), "громко") || !strings.Contains(out.String(), tc.want) ||
+			tc.want == "" && strings.Contains(out.String(), "ночное") {
+			t.Errorf("конфиг %q: %s", tc.body, out.String())
+		}
+	}
+}

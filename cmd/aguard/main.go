@@ -78,6 +78,7 @@ import (
 	"github.com/aiseeq/aguard/internal/journal"
 	"github.com/aiseeq/aguard/internal/memwatch"
 	"github.com/aiseeq/aguard/internal/orphans"
+	"github.com/aiseeq/aguard/internal/prune"
 	"github.com/aiseeq/aguard/internal/queue"
 	"github.com/aiseeq/aguard/internal/restart"
 	"github.com/aiseeq/aguard/internal/said"
@@ -220,6 +221,7 @@ type app struct {
 type quietRuntime struct {
 	mu        sync.RWMutex
 	afterBoot time.Duration
+	overload  string // [quiet] overload
 	warnedAt  map[string]time.Time
 }
 
@@ -238,7 +240,7 @@ func main() {
 		reg:           session.ForHome(home),
 		uid:           os.Getuid(),
 		log:           lg,
-		quietRuntime:  &quietRuntime{afterBoot: 45 * time.Minute},
+		quietRuntime:  &quietRuntime{afterBoot: 45 * time.Minute, overload: config.QuietOverload},
 		cpuDetails:    &cpuDetailBuffer{},
 		out:           os.Stdout,
 		units:         systemdUnits{},
@@ -419,6 +421,7 @@ func (a *app) config() (config.Config, error) {
 		a.quietBootWarning("config", fmt.Errorf("конфиг: %w", err))
 	} else {
 		a.setQuietWindow(c.Quiet.AfterBoot.D())
+		a.setOverloadWindow(c.Quiet.Overload)
 	}
 	return c, err
 }
@@ -434,6 +437,28 @@ func (a *app) setQuietWindow(d time.Duration) {
 	a.quietRuntime.afterBoot = d
 	a.quietRuntime.mu.Unlock()
 }
+
+// setOverloadWindow запоминает ночное окно; при сбое чтения конфига действует прежнее.
+func (a *app) setOverloadWindow(window string) {
+	if a.quietRuntime == nil {
+		return
+	}
+	a.quietRuntime.mu.Lock()
+	a.quietRuntime.overload = window
+	a.quietRuntime.mu.Unlock()
+}
+
+func (a *app) overloadWindow() string {
+	if a.quietRuntime == nil {
+		return ""
+	}
+	a.quietRuntime.mu.RLock()
+	defer a.quietRuntime.mu.RUnlock()
+	return a.quietRuntime.overload
+}
+
+// overloadQuiet — идёт ночное окно: письма о перегрузке и фризах (guide.Letter.Overload) молчат.
+func (a *app) overloadQuiet(now time.Time) bool { return prune.InWindow(a.overloadWindow(), now) }
 
 func (a *app) loadQuietConfig() error {
 	_, err := a.config()

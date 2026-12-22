@@ -343,6 +343,14 @@ func TestQuietAfterBootConfig(t *testing.T) {
 	if _, err := Load(write(t, "[quiet]\nafter_boot = \"-1s\"\n"), home, 1000); err == nil {
 		t.Fatal("negative quiet.after_boot accepted")
 	}
+	if c.Quiet.Overload != "02:00-09:00" {
+		t.Fatalf("overload default = %q", c.Quiet.Overload)
+	}
+	for body, ok := range map[string]bool{"\"\"": true, "\"23:00-05:30\"": true, "\"ночью\"": false, "\"25:00-09:00\"": false} {
+		if _, err := Load(write(t, "[quiet]\noverload = "+body+"\n"), home, 1000); (err == nil) != ok {
+			t.Errorf("quiet.overload = %s: err=%v", body, err)
+		}
+	}
 }
 
 // Ступени ворот — слово пользователя: строка HIGH, MED или LOW; прежний сдвиг числом — ошибка с понятным текстом,

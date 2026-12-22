@@ -1159,6 +1159,9 @@ func (s *ioService) checkWeeklyGrowth(c *iowatch.Case, cfg iowatch.Config, now t
 	if s.growthAlertActive {
 		return
 	}
+	if s.a.ioNight(cfg).Mode != cfg.Mode { // рост виден по неделям: письмо о нём — после ночного окна
+		return
+	}
 	s.growthAlertActive = true
 	s.persistGrowthEpisode()
 	msg := fmt.Sprintf("aguard io: резкий рост машинных фризов от %s: %d случаев за 7 дней против %d за предыдущие 7 дней (порог роста %.0f%%).", ioSeconds(cfg.AlertMin.D().Milliseconds()), current, previous, cfg.WeeklyGrowth*100)
@@ -1292,9 +1295,17 @@ func (s *ioService) aliveFunc() func(string) bool {
 	}
 }
 
+// ioNight — в ночном окне письма и тикеты io идут только в журнал, как в режиме log: отложенные пришли бы утром пачкой.
+func (a *app) ioNight(cfg iowatch.Config) iowatch.Config {
+	if cfg.Mode == iowatch.ModeAlert && a.overloadQuiet(a.currentTime()) {
+		cfg.Mode = iowatch.ModeLog
+	}
+	return cfg
+}
+
 // act — действия маршрута: тикеты — в очередь, письма — своей горутиной каждое.
 func (s *ioService) act(acts []ioroute.Action) {
-	cfg := s.cfg
+	cfg := s.a.ioNight(s.cfg)
 	for _, act := range acts {
 		if act.Kind == ioroute.Summary {
 			continue // только в сводку
@@ -1340,6 +1351,7 @@ func (s *ioService) act(acts []ioroute.Action) {
 }
 
 func (s *ioService) sendLeadLetter(cfg iowatch.Config, why ioroute.Why, msg string, dur int64, at time.Time) {
+	cfg = s.a.ioNight(cfg)
 	if cfg.Mode == iowatch.ModeLog {
 		s.letters.Go(func() {
 			defer s.a.recoverIOLetter()

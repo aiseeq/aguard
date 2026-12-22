@@ -229,8 +229,11 @@ func TestRemoteReusedPIDGivesNoRepo(t *testing.T) {
 	a := resourceApp(t)
 	root := t.TempDir()
 	repo := filepath.Join(root, "git/demo")
-	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o700); err != nil {
-		t.Fatal(err)
+	// .git в папке выше — чужой мусор (22.12 песочница оставила /tmp/.git): имя даёт ближайший репозиторий.
+	for _, dir := range []string{repo, root} {
+		if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	cpuWrite(t, filepath.Join(root, "proc/sys/kernel/random/boot_id"), "boot")
 	cpuWrite(t, filepath.Join(root, "proc/stat"), "cpu 10 0 0 99 3 0 0 0\n")

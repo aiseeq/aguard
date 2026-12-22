@@ -16,6 +16,9 @@ import (
 
 var errQuiet = errors.New("aguard тихий режим")
 
+// errOverloadQuiet — ночное окно [quiet] overload: письмо не откладывается, утром о ночном случае не пишется.
+var errOverloadQuiet = fmt.Errorf("%w: ночное окно", errQuiet)
+
 type quietState struct {
 	Until      time.Time `json:"until"`
 	Why        string    `json:"why"`
@@ -159,12 +162,16 @@ func (a *app) quietFailure(observer string, err error) bool {
 // sendSocket — письмо сессии to от aguard, в журнале она name; auth — с токеном peer первой строкой.
 func (a *app) sendSocket(to session.Info, name string, auth bool, kind guide.Kind, msg string) error {
 	a.warnOtherGuideKind(kind)
+	line, _, _ := strings.Cut(msg, "\n")
+	if letter, _ := guide.Lookup(kind); letter.Overload && a.overloadQuiet(a.currentTime()) {
+		a.log.Info("aguard ночное окно: не отправил", "kind", kind, "to", name, "msg", line, "window", a.overloadWindow())
+		return errOverloadQuiet
+	}
 	state, active, err := a.readQuiet()
 	if err != nil {
 		return err
 	}
 	if active {
-		line, _, _ := strings.Cut(msg, "\n")
 		a.log.Info("aguard тихо: не отправил", "kind", kind, "to", name, "msg", line, "until", state.Until, "why", state.Why)
 		return fmt.Errorf("%w: %s", errQuiet, state.Until.Format(time.RFC3339))
 	}
