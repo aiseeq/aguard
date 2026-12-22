@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/mounts"
 	"golang.org/x/sys/unix"
 )
 
@@ -377,27 +378,11 @@ func readMountDevices(ctx context.Context, path string, yield func(context.Conte
 		if err := Yield(ctx, yield); err != nil {
 			return nil, err
 		}
-		fields := strings.Fields(s.Text())
-		if len(fields) < 3 {
-			return nil, fmt.Errorf("malformed mountinfo line %q", s.Text())
-		}
-		mountID, err := strconv.ParseUint(fields[0], 10, 64)
+		m, err := mounts.Parse(s.Text())
 		if err != nil {
-			return nil, fmt.Errorf("parse mount ID %q: %w", fields[0], err)
+			return nil, err
 		}
-		majorText, minorText, ok := strings.Cut(fields[2], ":")
-		if !ok {
-			return nil, fmt.Errorf("parse mount device %q", fields[2])
-		}
-		major, err := strconv.ParseUint(majorText, 10, 32)
-		if err != nil {
-			return nil, fmt.Errorf("parse mount device major %q: %w", majorText, err)
-		}
-		minor, err := strconv.ParseUint(minorText, 10, 32)
-		if err != nil {
-			return nil, fmt.Errorf("parse mount device minor %q: %w", minorText, err)
-		}
-		devices[mountID] = unix.Mkdev(uint32(major), uint32(minor))
+		devices[m.ID] = m.Dev
 	}
 	if err := s.Err(); err != nil {
 		return nil, fmt.Errorf("read mountinfo %s: %w", path, err)

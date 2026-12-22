@@ -420,11 +420,16 @@ func (a *app) ioBench(ctx context.Context, args []string) error {
 		fmt.Fprintf(a.out, "aguard io bench: конфигурация: %v\n", err)
 		return exitCode(2)
 	}
-	b := a.benchIO
+	b, disk := a.benchIO, cfg.Device
 	if b == nil {
-		b = realBenchBackend{procRoot: "/proc", blockRoot: "/sys/block", cgroupRoot: "/sys/fs/cgroup"}
+		roots := iowatch.SystemRoots()
+		if disk, err = cfg.Disk(roots); err != nil {
+			fmt.Fprintf(a.out, "aguard io bench: %v\n", err)
+			return exitCode(2)
+		}
+		b = realBenchBackend{procRoot: roots.Proc, blockRoot: roots.Block, cgroupRoot: roots.Cgroup}
 	}
-	return runIOBench(ctx, a.out, b, o, filepath.Join(a.dir("io"), "bench.lock"), cfg.Device, os.Getpid())
+	return runIOBench(ctx, a.out, b, o, filepath.Join(a.dir("io"), "bench.lock"), disk, os.Getpid())
 }
 
 func runIOBench(ctx context.Context, out io.Writer, b benchBackend, o benchOptions, lockPath, device string, pid int) (retErr error) {

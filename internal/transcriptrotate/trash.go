@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/mounts"
 	"golang.org/x/sys/unix"
 )
 
@@ -141,7 +142,17 @@ func rename(from, to string) error {
 	if err := os.MkdirAll(filepath.Dir(to), 0o700); err != nil {
 		return fmt.Errorf("перенос: %w", err)
 	}
-	err := unix.Renameat2(unix.AT_FDCWD, from, unix.AT_FDCWD, to, unix.RENAME_NOREPLACE)
+	err := renameNew(from, to)
+	if errors.Is(err, unix.EXDEV) {
+		// The folders of the agents are bind mounts of one disk: the kernel renames only within a mount.
+		list, readErr := mounts.Read("/proc/self/mountinfo")
+		if readErr != nil {
+			return fmt.Errorf("перенос %s: %w", from, errors.Join(err, readErr))
+		}
+		if viaFrom, viaTo, ok := mounts.Common(list, from, to); ok {
+			err = renameNew(viaFrom, viaTo)
+		}
+	}
 	if errors.Is(err, unix.EEXIST) {
 		return fmt.Errorf("%w: %s", errTaken, to)
 	}
@@ -149,6 +160,10 @@ func rename(from, to string) error {
 		return fmt.Errorf("перенос %s: %w", from, err)
 	}
 	return nil
+}
+
+func renameNew(from, to string) error {
+	return unix.Renameat2(unix.AT_FDCWD, from, unix.AT_FDCWD, to, unix.RENAME_NOREPLACE)
 }
 
 // lockTrash keeps the daemon and `transcript-rotate -restore` out of each other's renames.
