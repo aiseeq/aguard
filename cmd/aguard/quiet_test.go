@@ -149,7 +149,7 @@ func TestQuietSendSocketAndExpiryWithoutReload(t *testing.T) {
 	a := quietTestApp(t)
 	sock, got := quietListener(t)
 	writeQuietState(t, a, time.Now().Add(time.Minute))
-	if err := a.sendSocket(0, "lead", sock, false, "tmp.summary", "строка письма\nтело"); !errors.Is(err, errQuiet) {
+	if err := a.sendSocket(session.Info{SocketPath: sock}, "lead", false, "tmp.summary", "строка письма\nтело"); !errors.Is(err, errQuiet) {
 		t.Fatalf("ошибка тихого режима: %v", err)
 	}
 	select {
@@ -160,11 +160,11 @@ func TestQuietSendSocketAndExpiryWithoutReload(t *testing.T) {
 	// срок истекает сам: файл тот же, его не переписываем и не перечитываем конфиг
 	until := time.Now().Add(300 * time.Millisecond)
 	writeQuietState(t, a, until)
-	if err := a.sendSocket(0, "lead", sock, false, "tmp.summary", "ещё тихо"); !errors.Is(err, errQuiet) {
+	if err := a.sendSocket(session.Info{SocketPath: sock}, "lead", false, "tmp.summary", "ещё тихо"); !errors.Is(err, errQuiet) {
 		t.Fatalf("до срока ожидался errQuiet: %v", err)
 	}
 	time.Sleep(time.Until(until) + 50*time.Millisecond)
-	if err := a.sendSocket(0, "lead", sock, false, "tmp.summary", "проверка доставки"); err != nil {
+	if err := a.sendSocket(session.Info{SocketPath: sock}, "lead", false, "tmp.summary", "проверка доставки"); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -181,7 +181,7 @@ func TestQuietSendMissingBrokenAndUnreadableState(t *testing.T) {
 	t.Run("нет файла", func(t *testing.T) {
 		a := quietTestApp(t)
 		sock, got := quietListener(t)
-		if err := a.sendSocket(0, "lead", sock, false, "tmp.summary", "без режима"); err != nil {
+		if err := a.sendSocket(session.Info{SocketPath: sock}, "lead", false, "tmp.summary", "без режима"); err != nil {
 			t.Fatal(err)
 		}
 		if msg := <-got; !strings.Contains(msg, "без режима") {
@@ -207,7 +207,7 @@ func TestQuietSendMissingBrokenAndUnreadableState(t *testing.T) {
 				}
 			}
 			sock, _ := quietListener(t)
-			err := a.sendSocket(0, "lead", sock, false, "tmp.summary", "не отправлять")
+			err := a.sendSocket(session.Info{SocketPath: sock}, "lead", false, "tmp.summary", "не отправлять")
 			if err == nil || errors.Is(err, errQuiet) || !strings.Contains(err.Error(), a.quietPath()) {
 				t.Fatalf("ожидалась ошибка чтения с путём, errQuiet=false: %v", err)
 			}
@@ -226,7 +226,7 @@ func TestQuietSendMissingBrokenAndUnreadableState(t *testing.T) {
 		if readErr == nil {
 			t.Skip("текущий пользователь может читать файл с mode 000")
 		}
-		err := a.sendSocket(0, "lead", "unused", false, "tmp.summary", "не отправлять")
+		err := a.sendSocket(session.Info{SocketPath: "unused"}, "lead", false, "tmp.summary", "не отправлять")
 		if err == nil || errors.Is(err, errQuiet) || !errors.Is(err, fs.ErrPermission) || !strings.Contains(err.Error(), a.quietPath()) {
 			t.Fatalf("ожидалась ошибка прав чтения с путём, errQuiet=false: %v", err)
 		}
@@ -543,7 +543,7 @@ func TestQuietBootReadErrorDoesNotBlockStatusOrSend(t *testing.T) {
 		t.Fatalf("status при boot ошибке: %q", out.String())
 	}
 	sock, got := quietListener(t)
-	if err := a.sendSocket(0, "lead", sock, false, "queue.crit", "письмо"); err != nil {
+	if err := a.sendSocket(session.Info{SocketPath: sock}, "lead", false, "queue.crit", "письмо"); err != nil {
 		t.Fatalf("boot ошибка остановила отправку: %v", err)
 	}
 	select {
@@ -581,7 +581,7 @@ func TestQuietConfigControlsCLIAndReloadedDaemonWindow(t *testing.T) {
 	if _, err := a.config(); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.sendSocket(0, "lead", sock, false, "queue.crit", "отправить при after_boot=0"); err != nil {
+	if err := a.sendSocket(session.Info{SocketPath: sock}, "lead", false, "queue.crit", "отправить при after_boot=0"); err != nil {
 		t.Fatalf("CLI после загрузки с after_boot=0: %v", err)
 	}
 	select {
@@ -593,7 +593,7 @@ func TestQuietConfigControlsCLIAndReloadedDaemonWindow(t *testing.T) {
 	if _, err := a.config(); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.sendSocket(0, "lead", sock, false, "queue.crit", "подавить при after_boot=2h"); !errors.Is(err, errQuiet) {
+	if err := a.sendSocket(session.Info{SocketPath: sock}, "lead", false, "queue.crit", "подавить при after_boot=2h"); !errors.Is(err, errQuiet) {
 		t.Fatalf("CLI не применил after_boot=2h после 50 минут: %v", err)
 	}
 	writeConfig("10m")
@@ -798,7 +798,7 @@ func TestQuietBadConfigDisablesWindowButKeepsQuietCommandsWorking(t *testing.T) 
 		t.Fatalf("нет предупреждения о конфиге: %s", logs.String())
 	}
 	sock, got := quietListener(t)
-	if err := a.sendSocket(0, "lead", sock, false, "queue.crit", "deliver"); err != nil {
+	if err := a.sendSocket(session.Info{SocketPath: sock}, "lead", false, "queue.crit", "deliver"); err != nil {
 		t.Fatalf("bad config blocked send: %v", err)
 	}
 	select {
@@ -1029,7 +1029,7 @@ func TestQuietUnixListenerReadsWholeFrame(t *testing.T) {
 	// Сохраняем покрытие простого пути записи полного кадра в настоящую папку сокета.
 	a := quietTestApp(t)
 	sock, got := quietListener(t)
-	if err := a.sendSocket(0, "lead", sock, false, "tmp.summary", "кадр"); err != nil {
+	if err := a.sendSocket(session.Info{SocketPath: sock}, "lead", false, "tmp.summary", "кадр"); err != nil {
 		t.Fatal(err)
 	}
 	frame := <-got
@@ -1073,7 +1073,7 @@ func TestQuietLogLineHasWholeFirstLine(t *testing.T) {
 	sock, _ := quietListener(t)
 	writeQuietState(t, a, time.Now().Add(time.Minute))
 	first := "aguard: " + strings.Repeat("длинная первая строка ", 20)
-	if err := a.sendSocket(0, "lead", sock, false, "tmp.summary", first+"\nтело письма"); !errors.Is(err, errQuiet) {
+	if err := a.sendSocket(session.Info{SocketPath: sock}, "lead", false, "tmp.summary", first+"\nтело письма"); !errors.Is(err, errQuiet) {
 		t.Fatalf("ошибка тихого режима: %v", err)
 	}
 	out := log.String()

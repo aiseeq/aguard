@@ -251,9 +251,9 @@ func TestLetterRegistryMatchesSendCalls(t *testing.T) {
 				idx := -1
 				switch name {
 				case "sendSocket":
-					idx = 4
+					idx = 3
 				case "deliverSocket":
-					idx = 4
+					idx = 3
 				case "sendAlive", "sendUrgent":
 					idx = 3
 				case "diskSend":
@@ -523,10 +523,10 @@ func TestOnlyApprovedDeliveryChannelsAndCommands(t *testing.T) {
 			if fn, ok := n.(*ast.FuncDecl); ok {
 				fnName = fn.Name.Name
 			}
-			if selector, ok := n.(*ast.SelectorExpr); ok && selector.Sel.Name == "Send" {
+			if selector, ok := n.(*ast.SelectorExpr); ok && (selector.Sel.Name == "Send" || selector.Sel.Name == "ToSession") {
 				if id, ok := selector.X.(*ast.Ident); ok && imports[id.Name] == "github.com/aiseeq/akit/v2/deliver" {
 					if filepath.ToSlash(rel) != "cmd/aguard/send.go" {
-						t.Errorf("%s: deliver.Send вне cmd/aguard/send.go", rel)
+						t.Errorf("%s: deliver.%s вне cmd/aguard/send.go", rel, selector.Sel.Name)
 					}
 					deliverCalls++
 				}
@@ -561,7 +561,7 @@ func TestOnlyApprovedDeliveryChannelsAndCommands(t *testing.T) {
 		})
 	}
 	if deliverCalls != 1 {
-		t.Errorf("deliver.Send: найдено %d вызовов, ожидался один в cmd/aguard/send.go", deliverCalls)
+		t.Errorf("deliver.Send и ToSession: найдено %d вызовов, ожидался один в cmd/aguard/send.go", deliverCalls)
 	}
 	for loc, reason := range variableCommands {
 		if !knownVariableCalls[loc] {

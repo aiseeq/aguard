@@ -2,7 +2,6 @@ package restart
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/screen"
+	"github.com/aiseeq/akit/v2/hookstate"
 	"github.com/aiseeq/akit/v2/session"
 )
 
@@ -240,58 +240,30 @@ type hookRecord struct {
 	written time.Time // время записи состояния
 }
 
-// hookBackground — <сессия>.tasks chooks (chooks internal/core/background.go, Background).
-type hookBackground struct {
-	Tasks []struct {
-		Type        string `json:"type"`
-		Description string `json:"description"`
-	} `json:"tasks"`
-	Crons     int `json:"crons"`
-	Schedules int `json:"schedules"`
-}
-
-// artifactMonitor — монитор комментариев Artifact, который Claude Code ставит сам при публикации.
-func artifactMonitor(typ, description string) bool {
-	return typ == "monitor" && strings.HasPrefix(description, "live updates for artifact ") &&
-		strings.HasSuffix(description, "(auto-armed on publish)")
-}
-
 // readHookState читает состояние chooks; записи нет — пустое состояние без ошибки (решение его не примет).
 func readHookState(p paths, sessionID string) (hookRecord, error) {
-	file := filepath.Join(p.hookStates, filepath.Base(sessionID))
-	info, err := os.Stat(file)
-	if errors.Is(err, fs.ErrNotExist) {
-		return hookRecord{}, nil
-	}
+	st, ok, err := hookstate.ReadState(p.hookStates, sessionID)
+	rec := hookRecord{state: st.Text, written: st.Written}
 	if err != nil {
-		return hookRecord{}, fmt.Errorf("состояние chooks: %w", err)
+		return rec, fmt.Errorf("состояние chooks: %w", err)
 	}
-	data, err := os.ReadFile(file)
-	if err != nil {
-		return hookRecord{}, fmt.Errorf("состояние chooks: %w", err)
-	}
-	rec := hookRecord{state: strings.TrimSpace(string(data)), written: info.ModTime()}
-	data, err = os.ReadFile(file + ".tasks")
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
+	if !ok {
 		return rec, nil
-	case err != nil:
-		return rec, fmt.Errorf("задачи chooks: %w", err)
 	}
-	var bg hookBackground
-	if err := json.Unmarshal(data, &bg); err != nil {
-		rec.tasks = true // не прочиталось — сомнение в пользу задач
-		return rec, fmt.Errorf("задачи chooks %s: %w", file+".tasks", err)
+	bg, ok, err := hookstate.ReadBackground(p.hookStates, sessionID)
+	if err != nil {
+		rec.tasks = ok // не разобралось — сомнение в пользу задач
+		return rec, fmt.Errorf("задачи chooks: %w", err)
 	}
 	rec.timers = bg.Crons+bg.Schedules > 0
 	rec.waits = rec.timers
 	for _, t := range bg.Tasks {
-		if artifactMonitor(t.Type, t.Description) {
+		if t.ArtifactMonitor() {
 			rec.waits = true
 			continue
 		}
 		rec.tasks = true
-		rec.agents = rec.agents || t.Type == "subagent" || t.Type == "workflow"
+		rec.agents = rec.agents || t.Agent()
 	}
 	return rec, nil
 }

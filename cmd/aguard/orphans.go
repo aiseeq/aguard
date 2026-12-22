@@ -259,7 +259,7 @@ func (a *app) orphansBusyAct(cfg *orphans.Config, trees []orphans.Tree, info map
 		if a.orphansBusySend != nil {
 			err = a.orphansBusySend(alive[to], cfg.SendAuth, msg)
 		} else {
-			err = a.sendSocket(alive[to].Pid, alive[to].Name, alive[to].SocketPath, cfg.SendAuth, "orphans.busy", msg)
+			err = a.sendSocket(alive[to], alive[to].Name, cfg.SendAuth, "orphans.busy", msg)
 		}
 		if err != nil {
 			if !a.quietFailure("orphans", err) {
@@ -382,7 +382,7 @@ func (a *app) orphansAct(ctx context.Context, cfg *orphans.Config, trees []orpha
 	}
 	a.appendJournal(lines)
 	for _, to := range slices.Sorted(maps.Keys(byTo)) {
-		if err := a.sendSocket(alive[to].Pid, alive[to].Name, alive[to].SocketPath, cfg.SendAuth, "orphans.summary", a.orphansMessage(cfg, byTo[to])); err != nil {
+		if err := a.sendSocket(alive[to], alive[to].Name, cfg.SendAuth, "orphans.summary", a.orphansMessage(cfg, byTo[to])); err != nil {
 			if a.quietFailure("orphans", err) {
 				continue
 			}

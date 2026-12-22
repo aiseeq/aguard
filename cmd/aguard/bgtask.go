@@ -186,7 +186,7 @@ func (a *app) bgtaskNotify(cfg *bgtask.Config, t *bgtask.Task, o *bgtask.Origin,
 	}
 	kind := bgtaskGuideKind(o.Auto, wait)
 	a.warnOtherGuideInput(kind, fmt.Sprintf("auto=%t wait=%q", o.Auto, wait))
-	if err := a.sendSocket(in.Pid, in.Name, in.SocketPath, cfg.SendAuth, kind, msg); err != nil {
+	if err := a.sendSocket(*in, in.Name, cfg.SendAuth, kind, msg); err != nil {
 		if a.quietFailure("bgtask", err) {
 			return
 		}

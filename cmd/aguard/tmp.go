@@ -1206,7 +1206,7 @@ func testLine(it *policy.Item) policy.Line {
 
 // tmpSend доставляет текст в сокет сессии; токен — только если включён send_auth.
 func (a *app) tmpSend(cfg *policy.Config, t policy.Target, kind guide.Kind, msg string) error {
-	return a.sendSocket(t.Pid, t.Key(), t.Socket, cfg.SendAuth, kind, msg)
+	return a.sendSocket(session.Info{Pid: t.Pid, SocketPath: t.Socket}, t.Key(), cfg.SendAuth, kind, msg)
 }
 
 // printDry печатает отправляемые сводки и причину, по которой строки отложены.

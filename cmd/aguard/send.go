@@ -156,8 +156,8 @@ func (a *app) quietFailure(observer string, err error) bool {
 	return true
 }
 
-// sendSocket — письмо сессии name (pid, сокет) от aguard; auth — с токеном peer первой строкой.
-func (a *app) sendSocket(pid int, name, socket string, auth bool, kind guide.Kind, msg string) error {
+// sendSocket — письмо сессии to от aguard, в журнале она name; auth — с токеном peer первой строкой.
+func (a *app) sendSocket(to session.Info, name string, auth bool, kind guide.Kind, msg string) error {
 	a.warnOtherGuideKind(kind)
 	state, active, err := a.readQuiet()
 	if err != nil {
@@ -168,7 +168,7 @@ func (a *app) sendSocket(pid int, name, socket string, auth bool, kind guide.Kin
 		a.log.Info("aguard тихо: не отправил", "kind", kind, "to", name, "msg", line, "until", state.Until, "why", state.Why)
 		return fmt.Errorf("%w: %s", errQuiet, state.Until.Format(time.RFC3339))
 	}
-	return a.deliverSocket(pid, name, socket, auth, kind, msg)
+	return a.deliverSocket(to, name, auth, kind, msg)
 }
 
 // sendUrgent — аварийное письмо живой сессии to (sigguard, потолок памяти): идёт сквозь тишину, иначе
@@ -185,24 +185,17 @@ func (a *app) sendUrgent(alive map[string]session.Info, to string, auth bool, ki
 		line, _, _ := strings.Cut(msg, "\n")
 		a.log.Info("aguard тихо: аварийное письмо сквозь тишину", "kind", kind, "to", to, "msg", line, "until", state.Until, "why", state.Why)
 	}
-	return a.deliverSocket(in.Pid, to, in.SocketPath, auth, kind, msg)
+	return a.deliverSocket(in, to, auth, kind, msg)
 }
 
 // deliverSocket — отправка без проверки тишины: её решают sendSocket и sendUrgent.
-func (a *app) deliverSocket(pid int, name, socket string, auth bool, kind guide.Kind, msg string) error {
+func (a *app) deliverSocket(to session.Info, name string, auth bool, kind guide.Kind, msg string) error {
 	_, ok := guide.Lookup(kind)
 	if !ok {
 		return fmt.Errorf("неизвестный вид письма %q", kind)
 	}
-	token := ""
-	if auth {
-		var err error
-		if token, err = a.reg.Token(pid); err != nil {
-			return fmt.Errorf("токен %s: %w", name, err)
-		}
-	}
-	if err := deliver.Send("aguard", socket, token, msg); err != nil {
-		return fmt.Errorf("сокет %s: %w", name, err)
+	if err := deliver.ToSession(a.reg, to, "aguard", msg, auth); err != nil {
+		return fmt.Errorf("письмо %s: %w", name, err)
 	}
 	a.log.Info("aguard: письмо доставлено", "kind", kind, "to", name)
 	return nil
@@ -226,7 +219,7 @@ func (a *app) sendAlive(alive map[string]session.Info, to string, auth bool, kin
 	if err != nil {
 		return err
 	}
-	return a.sendSocket(in.Pid, to, in.SocketPath, auth, kind, msg)
+	return a.sendSocket(in, to, auth, kind, msg)
 }
 
 // aliveSocket — живая сессия to с сокетом.
