@@ -1,0 +1,323 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/aiseeq/aguard/internal/config"
+	"github.com/aiseeq/aguard/internal/cpuwatch"
+	"github.com/aiseeq/aguard/internal/disk"
+	"github.com/aiseeq/aguard/internal/graftowner"
+	"github.com/aiseeq/aguard/internal/names"
+	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/aguard/internal/resourcedays"
+	"github.com/aiseeq/aguard/internal/worktree"
+	"github.com/aiseeq/akit/v2/proc"
+)
+
+type resourceMonitor struct {
+	mu    sync.Mutex // disk and cpu run in separate watcher loops
+	store resourcedays.Store
+
+	// Only the CPU loop touches the current round.
+	services map[string]string
+	pc       *resourcedays.Snapshot
+	hints    map[string]resourceHint
+}
+
+func (a *app) resourceCPURound(ctx context.Context, c *config.Config) error {
+	if m := a.resources; m != nil {
+		m.services = c.IO.Owners
+		m.pc, m.hints = nil, nil
+	}
+	return a.cpuRound(ctx, &c.Cpu)
+}
+
+func (a *app) resourceRound(cfg *cpuwatch.Config) {
+	m := a.resources
+	if m == nil {
+		return
+	}
+	snapshots := map[string]resourcedays.Snapshot{}
+	if m.pc != nil {
+		snapshots["pc"] = *m.pc
+	}
+	h := a.cpu[""]
+	mount := h.cpuUsage.MountRoot
+	block := filepath.Join(mount, "../../block")
+	local, err := resourcedays.Local(h.root, mount, block)
+	if err != nil {
+		a.warn("resources", "снимок ноута", "err", err)
+	}
+	if local.Boot != "" {
+		snapshots["laptop"] = local
+	}
+	p := a.resourceProjects()
+	p.resolver = a.cpuResolver(cfg)
+	p.hints, p.services = m.hints, m.services
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.store.Tick(a.currentTime().Round(0), snapshots, p.owner); err != nil {
+		a.warn("resources", "учёт суток", "err", err)
+	}
+	if err := errors.Join(p.err, p.resolver.Err()); err != nil {
+		a.warn("resources", "часть хозяев не определена", "err", err)
+	}
+}
+
+func (a *app) saveResources() {
+	if err := a.resources.store.Save(time.Now()); err != nil {
+		a.warn("resources", "сохранение при остановке", "err", err)
+	}
+}
+
+type resourceProjects struct {
+	liveJobs                   func() ([]*cpuwatch.Job, error)
+	home                       string
+	resolver                   *cpuwatch.Resolver
+	services, byName, sessions map[string]string
+	hints                      map[string]resourceHint
+	err                        error
+}
+
+func (p *resourceProjects) failed(err error) {
+	if err != nil && p.err == nil {
+		p.err = err
+	}
+}
+
+func (a *app) resourceProjects() *resourceProjects {
+	p := &resourceProjects{home: a.home, byName: map[string]string{}, sessions: map[string]string{}}
+	paths, err := knownProjectPaths(a.home)
+	p.failed(err)
+	table, err := a.namesTable("resources")
+	p.failed(err)
+	if err == nil {
+		for _, dir := range paths {
+			name := names.For(dir, a.home, table)
+			key := strings.TrimPrefix(dir, a.home+"/")
+			if existing, ok := p.byName[name]; ok && existing != key {
+				key = ""
+			}
+			p.byName[name] = key
+		}
+	}
+	alive, err := a.reg.Alive()
+	p.failed(err)
+	for name := range alive {
+		if project := p.folder(alive[name].Cwd); project != "" {
+			p.sessions[name] = project
+		}
+	}
+	return p
+}
+
+func (p *resourceProjects) checkout(dir string) string {
+	for _, root := range []string{"git", "work"} {
+		if rel, ok := strings.CutPrefix(dir, filepath.Join(p.home, root)+"/"); ok {
+			repo, _, _ := strings.Cut(rel, "/")
+			return root + "/" + repo
+		}
+	}
+	return ""
+}
+
+func (p *resourceProjects) folder(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	dir = filepath.Clean(dir)
+	for d := dir; d != p.home && d != filepath.Dir(d); d = filepath.Dir(d) {
+		repo, err := worktree.Repo(d)
+		p.failed(err)
+		if repo != "" {
+			return p.checkout(filepath.Clean(repo))
+		}
+		if key := p.checkout(d); key != "" {
+			return key
+		}
+	}
+	if name, ok, err := worktreeProject(p.home, dir); ok && err == nil {
+		return p.graft(name + ":")
+	}
+	return ""
+}
+
+func (p *resourceProjects) named(name string) string {
+	if key := p.sessions[name]; key != "" {
+		return key
+	}
+	return p.byName[name]
+}
+
+func (p *resourceProjects) graft(kind string) string {
+	repo, _, ok := strings.Cut(kind, ":")
+	if !ok || !filepath.IsLocal(repo) || repo == "." || filepath.Base(repo) != repo {
+		return ""
+	}
+	project, _, err := graftowner.Resolve(kind, p.home, func(dir string) (string, error) { return p.checkout(dir), nil })
+	p.failed(err)
+	return project
+}
+
+func (p *resourceProjects) testProject(host, path string) string {
+	if host == "pc" {
+		hint := p.hints[path]
+		if key := p.graft(hint.Kind); key != "" {
+			return key
+		}
+		return p.graft(hint.Repo + ":")
+	}
+	b, err := os.ReadFile(filepath.Join(p.resolver.GraftHeavyDir, filepath.Base(path)))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		p.failed(err)
+	}
+	if key := p.graft(strings.TrimSpace(string(b))); key != "" {
+		return key
+	}
+	pid, _ := graftowner.ScopePID(path)
+	return p.processProject(path, pid)
+}
+
+func (p *resourceProjects) processProject(path string, pid int) string {
+	dir := filepath.Join(p.resolver.ProcRoot, strconv.Itoa(pid))
+	b, err := os.ReadFile(filepath.Join(dir, "cgroup"))
+	if err != nil {
+		if !proc.Gone(err) {
+			p.failed(err)
+		}
+		return ""
+	}
+	if proc.ParseCgroup(string(b)) != path {
+		return ""
+	}
+	cwd, err := os.Readlink(filepath.Join(dir, "cwd"))
+	if err != nil {
+		if !proc.Gone(err) {
+			p.failed(err)
+		}
+		return ""
+	}
+	return p.folder(cwd)
+}
+
+// Without a job ID only an unambiguous checkout among live units is usable.
+// LiveJobs reads the jobs named by the units, not the worker history.
+func (p *resourceProjects) workerTree(unit string) string {
+	if p.liveJobs == nil {
+		p.liveJobs = sync.OnceValues(p.resolver.Jobs.LiveJobs)
+	}
+	jobs, err := p.liveJobs()
+	if err != nil {
+		p.failed(err)
+		return ""
+	}
+	var key string
+	for _, j := range cpuwatch.JobsForScope(unit, jobs) {
+		project := p.folder(j.Dir)
+		if project == "" || key != "" && project != key {
+			return ""
+		}
+		key = project
+	}
+	return key
+}
+
+func (p *resourceProjects) worker(host, path string) string {
+	unit := filepath.Base(path)
+	var job *cpuwatch.Job
+	var err error
+	if host == "pc" {
+		id, _, ok := cpuwatch.WorkerScopeJob(p.hints[path].Description)
+		if !ok {
+			return p.workerTree(unit)
+		}
+		job, err = p.resolver.Jobs.ByID(id)
+	} else if pid := policy.WorkerScopePid(unit); pid > 0 {
+		return p.processProject(path, pid)
+	} else {
+		job, err = p.resolver.Jobs.ByUnit(unit)
+	}
+	p.failed(err)
+	if job == nil {
+		return ""
+	}
+	return p.folder(job.Dir)
+}
+
+func (p *resourceProjects) owner(host, path string) resourcedays.Owner {
+	unit := filepath.Base(path)
+	if _, ok := graftowner.ScopePID(unit); ok {
+		return resourceOwner(p.testProject(host, path), "тесты")
+	}
+	if strings.HasPrefix(unit, "worker-") && (strings.HasSuffix(unit, ".scope") || len(cpuwatch.JobIDs(unit)) > 0) {
+		return resourceOwner(p.worker(host, path), "бойцы")
+	}
+	o := p.resolver.Owner(&cpuwatch.Task{Cgroup: unit})
+	switch o.Kind {
+	case cpuwatch.KindSession:
+		return resourceOwner(p.named(o.Master), "сессии")
+	case cpuwatch.KindFarm:
+		return resourceOwner(p.named(o.Master), "бойцы")
+	}
+	return resourceOwner(p.named(p.services[unit]), "служба")
+}
+
+func resourceOwner(project, part string) resourcedays.Owner {
+	if project == "" {
+		return resourcedays.Owner{}
+	}
+	return resourcedays.Owner{Project: project, Part: part}
+}
+
+// resourceWalk consumes the same entries as the accepted disk pass. It never
+// scans directories or treats the addressee of an escalation as a project.
+func (a *app) resourceWalk(owners *disk.Owners, usage map[string]disk.Usage) {
+	m := a.resources
+	if m == nil {
+		return
+	}
+	p := a.resourceProjects()
+	space := map[string]int64{}
+	for path, u := range usage {
+		if nestedEntry(path, usage) {
+			continue
+		}
+		name, why := owners.Of(path)
+		var project string
+		switch why {
+		case "config", "session", "project", "names", "worktree":
+			project = p.named(name)
+		}
+		if why != "config" && (project == "" || why == "worktree") {
+			if key := p.folder(path); key != "" {
+				project = key
+			}
+		}
+		space[project] += u.Bytes
+	}
+	if p.err != nil {
+		a.warn("resources", "хозяева папок", "err", p.err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// The walk may cross midnight: it belongs to the day on which it ended.
+	if err := m.store.Space(a.currentTime().Round(0), space); err != nil {
+		a.warn("resources", "место на диске", "err", err)
+	}
+}
+
+func nestedEntry(path string, usage map[string]disk.Usage) bool {
+	for d := filepath.Dir(path); d != filepath.Dir(d); d = filepath.Dir(d) {
+		if _, ok := usage[d]; ok {
+			return true
+		}
+	}
+	return false
+}

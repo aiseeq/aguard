@@ -163,7 +163,8 @@ func workerUnit(cgroup string) string {
 	return ""
 }
 
-func workerScopePid(cgroup string) int {
+// WorkerScopePid возвращает PID из имени worker-io-<pid>.scope или ноль для других unit.
+func WorkerScopePid(cgroup string) int {
 	unit := filepath.Base(cgroup)
 	if !strings.HasPrefix(unit, "worker-io-") || !strings.HasSuffix(unit, ".scope") {
 		return 0
@@ -192,7 +193,7 @@ func ResolveWorkerJobs(items []Item, live Live) error {
 			continue
 		}
 		unit := workerUnit(it.Entry.Owner.Proc.Cgroup)
-		pid := workerScopePid(it.Entry.Owner.Proc.Cgroup)
+		pid := WorkerScopePid(it.Entry.Owner.Proc.Cgroup)
 		if unit == "" && pid == 0 {
 			continue
 		}

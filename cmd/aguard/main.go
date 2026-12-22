@@ -90,6 +90,7 @@ import (
 const procRoot = "/proc"
 
 type app struct {
+	resources                  *resourceMonitor
 	forkguardExec              func(context.Context, string, ...string) error
 	forkguardDescForTest       func(context.Context, string) (string, error)
 	forkguardDescBudget        time.Duration
@@ -565,6 +566,9 @@ func (a *app) run(ctx context.Context) error {
 	if err := judge.LoadScanCache(filepath.Join(a.dir("restart"), "state.json"), time.Now()); err != nil {
 		a.log.Warn("aguard restart: кеш разбора не загружен", "err", err)
 	}
+	a.resources = &resourceMonitor{}
+	a.resources.store.Dir = a.dir("resources")
+	defer a.saveResources()
 	ws := a.watchers(mw, judge)
 	a.act = activity.New(a.dir("activity"), time.Now())
 	a.note("aguard", activity.KindStart, "", "", 0, "")
@@ -648,7 +652,7 @@ func (a *app) watchers(mw *memwatch.Watcher, judge *restart.Judge) []watcher {
 			func(c *config.Config) time.Duration { return c.Said.Interval.D() }},
 		{"bgtask", func(_ context.Context, c *config.Config) error { return a.bgtaskRound(&c.Bgtask, false) },
 			func(c *config.Config) time.Duration { return c.Bgtask.Interval.D() }},
-		{"cpu", func(ctx context.Context, c *config.Config) error { return a.cpuRound(ctx, &c.Cpu) },
+		{"cpu", a.resourceCPURound,
 			func(c *config.Config) time.Duration { return c.Cpu.Interval.D() }},
 		{"remote", func(_ context.Context, c *config.Config) error { return a.remoteRound(&c.Remote, false, "", false) },
 			func(c *config.Config) time.Duration { return c.Remote.Interval.D() }},

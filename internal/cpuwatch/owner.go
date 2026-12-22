@@ -595,13 +595,27 @@ func (j *Jobs) ByTree(tree string) ([]*Job, error) {
 		j.read = true
 		err = j.readLive()
 	}
+	return jobsByTree(j.all, tree), err
+}
+
+// JobsForScope matches a PC scope without a job ID against a caller-supplied
+// list of live jobs. Tree names need not be unique across checkouts.
+func JobsForScope(scope string, live []*Job) []*Job {
+	match := pcSpot.FindStringSubmatch(scope)
+	if match == nil {
+		return nil
+	}
+	return jobsByTree(live, match[1])
+}
+
+func jobsByTree(jobs []*Job, tree string) []*Job {
 	var out []*Job
-	for _, v := range j.all {
+	for _, v := range jobs {
 		if unsafeName.ReplaceAllString(filepath.Base(v.Dir), "_") == tree {
 			out = append(out, v)
 		}
 	}
-	return out, err
+	return out
 }
 
 // ByPath — самое новое задание, чьё дерево (база dir) — папка пути path, живое или завершённое: на PC дерево лежит по

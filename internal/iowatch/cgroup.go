@@ -483,7 +483,7 @@ func (r *cgroupReader) readGroup(rel string, g *cgroupEntry) (Cgroup, error) {
 	}
 	var cpuUS int64
 	if r.buf, data, err = g.cpuStat.read(r.buf); err == nil {
-		cpuUS, err = parseCPUStatUsage(data)
+		cpuUS, err = ParseCPUStatUsage(data)
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return item, fmt.Errorf("cpu.stat %s: %w", rel, err)
@@ -617,8 +617,8 @@ func parseMemStat(data []byte) (memStat, error) {
 	return m, err
 }
 
-// parseCPUStatUsage — usage_usec из cpu.stat листа, мкс; поля нет — ошибка.
-func parseCPUStatUsage(data []byte) (int64, error) {
+// ParseCPUStatUsage — usage_usec из cpu.stat листа, мкс; поля нет — ошибка.
+func ParseCPUStatUsage(data []byte) (int64, error) {
 	usage, seen := int64(0), false
 	err := cgroupstats.EachKeyed(data, func(key []byte, value int64) {
 		if bytes.Equal(key, []byte("usage_usec")) {

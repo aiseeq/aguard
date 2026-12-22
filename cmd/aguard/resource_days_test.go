@@ -1,0 +1,258 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aiseeq/aguard/internal/config"
+	"github.com/aiseeq/aguard/internal/cpuwatch"
+	"github.com/aiseeq/aguard/internal/disk"
+	"github.com/aiseeq/aguard/internal/resourcedays"
+)
+
+func resourceApp(t *testing.T) *app {
+	t.Helper()
+	a := cpuApp(t, new(strings.Builder))
+	a.resources = &resourceMonitor{}
+	a.resources.store.Dir = a.dir("resources")
+	return a
+}
+
+func resourceRows(t *testing.T, a *app, host string) map[string]resourcedays.Row {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(a.dir("resources"), "today.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]resourcedays.Row{}
+	for line := range bytes.Lines(b) {
+		var r resourcedays.Row
+		if err := json.Unmarshal(line, &r); err != nil {
+			t.Fatal(err)
+		}
+		if r.Host == host && r.Part == "" {
+			out[r.Project] = r
+		}
+	}
+	return out
+}
+
+func TestRemoteSnapshotCounted(t *testing.T) {
+	a := resourceApp(t)
+	var logs strings.Builder
+	a.log = slog.New(slog.NewTextHandler(&logs, nil))
+	m := a.resources
+	cfg := config.Default(a.home)
+	cfg.Cpu.Mode = cpuwatch.ModeLog
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.Local)
+	base := pcSnapshot(t, "empty", 1)
+	if a.cpuScript("pc", true) != cpuwatch.RemoteScript {
+		t.Fatal("second SSH call must not sample again")
+	}
+	root := t.TempDir()
+	cpuWrite(t, filepath.Join(root, "proc/sys/kernel/random/boot_id"), "boot")
+	cpuWrite(t, filepath.Join(root, "proc/stat"), "cpu 10 0 0 99 3 0 0 0\n")
+	cpuWrite(t, filepath.Join(root, "sys/fs/cgroup/one.service/memory.current"), "2500000000")
+	cpuWrite(t, filepath.Join(root, "sys/block/sda/dev"), "8:0")
+	cpuWrite(t, filepath.Join(root, "sys/block/sda/device/id"), "1")
+	if err := os.MkdirAll(filepath.Join(root, "sys/block/sda/holders"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cpuWrite(t, filepath.Join(a.home, "git/demo/README"), "")
+	cfg.IO.Owners = map[string]string{"one.service": "demo-master"}
+	a.cgroupDir = filepath.Join(root, "sys/fs/cgroup")
+	a.cpuHosts(&cfg.Cpu)[0].root = filepath.Join(root, "proc")
+	a.now = func() time.Time { return now }
+	a.cpuRoundNow = a.now
+	a.strayRead = func(context.Context, *cpuHost) ([]byte, error) { return []byte("##procs\n##strays\n##end\n"), nil }
+	a.cpuRoundSample = func(ctx context.Context, h *cpuHost, at time.Time, all bool) (*cpuwatch.Sample, error) {
+		s, err := a.cpuSample(ctx, h, at, all)
+		if h.ssh == "pc" && (err != nil || s.UnderloadErr != nil || s.Load.Avg1 != 1 || s.Threads != 32) {
+			t.Fatalf("regular sample: %+v %v", s, err)
+		}
+		return s, err
+	}
+	for i := range 3 {
+		cpuStatWrite(t, filepath.Join(root, "sys/fs/cgroup"), "", int64(i+1)*10e6)
+		cpuStatWrite(t, filepath.Join(root, "sys/fs/cgroup"), "one.service", int64(i+1)*8e6)
+		cpuWrite(t, filepath.Join(root, "sys/fs/cgroup/io.stat"), fmt.Sprintf("8:0 rbytes=%d wbytes=0", int64(i+1)*1e9))
+		script := strings.TrimPrefix(a.cpuScript("pc", false), cpuwatch.RemoteScript)
+		cmd := exec.Command("sh", "-s")
+		cmd.Dir = root
+		cmd.Stdin = strings.NewReader(strings.NewReplacer("/sys/fs/", "./sys/fs/", "/sys/block", "./sys/block", "/proc/", "./proc/").Replace(script))
+		section, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 1 {
+			section = bytes.TrimSuffix(section, []byte("##resources/end\n"))
+		}
+		a.cpuRemoteRead = func(context.Context, *cpuHost, bool) ([]byte, error) { return append([]byte(base), section...), nil }
+		if err := a.resourceCPURound(t.Context(), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if (m.pc == nil) != (i == 1) {
+			t.Fatalf("round %d: missing or accepted broken snapshot: %s", i, section)
+		}
+		now = now.Add(time.Minute)
+	}
+	a.saveResources()
+	if r := resourceRows(t, a, "laptop")["git/demo"]; r.CPU == nil || *r.CPU != 16./3600 {
+		t.Fatalf("local project: %+v %v %s", r, resourceRows(t, a, "laptop"), logs.String())
+	}
+	if r := resourceRows(t, a, "laptop")["*"]; r.Read == nil || *r.Read != 2 {
+		t.Fatalf("local disk: %+v", r)
+	}
+	got := resourceRows(t, a, "pc")
+	if r := got["git/demo"]; r.CPU == nil || *r.CPU != 16./3600 || r.Peak == nil || *r.Peak != 2.5 || r.Hours != 2./60 {
+		t.Fatalf("PC project: %+v", r)
+	}
+	if r := got["*"]; r.CPU == nil || *r.CPU != 20./3600 || r.Read == nil || *r.Read != 2 {
+		t.Fatalf("PC total: %+v", r)
+	}
+}
+
+func TestProjectOfTestWorkerSession(t *testing.T) {
+	a := resourceApp(t)
+	cfg := cpuwatch.Default(a.home)
+	cfg.Workers = filepath.Join(a.home, "jobs")
+	const id = "1221-2359-try"
+	tree := filepath.Join(a.home, ".cache/worktrees/alias/run")
+	cpuWrite(t, filepath.Join(tree, ".git"), "gitdir: "+a.home+"/work/A/.git/worktrees/run\n")
+	cpuWrite(t, filepath.Join(cfg.Workers, id, "job.json"), fmt.Sprintf(`{"id":%q,"dir":%q,"master":"misleading-master"}`, id, tree))
+	cpuWrite(t, filepath.Join(a.home, "git/B/README"), "")
+	cpuWrite(t, filepath.Join(a.home, "git/service/README"), "")
+	cpuWrite(t, filepath.Join(a.home, ".config/cl/names.tsv"), "~/git/service\tcustom\n")
+	cpuWrite(t, filepath.Join(a.reg.Dir, "22.json"), fmt.Sprintf(`{"pid":22,"procStart":"123","name":"operator","cwd":%q}`, filepath.Join(a.home, "work/C/src")))
+	cpuWrite(t, filepath.Join(a.reg.ProcRoot, "22/stat"), "22 (claude) S "+strings.Repeat("0 ", 18)+"123 0 0\n")
+	p := a.resourceProjects()
+	p.services = map[string]string{"daemon.service": "custom"}
+	p.resolver = a.cpuResolver(&cfg)
+	p.resolver.GraftHeavyDir = t.TempDir()
+	cpuWrite(t, filepath.Join(p.resolver.GraftHeavyDir, "graft-heavy-99.scope"), "B:test\n")
+	const worker = "/agent-operator-1.scope/worker-job-" + id + ".service"
+	p.hints = map[string]resourceHint{
+		"/worker-other.scope":   {Description: "worker job " + id + " command"},
+		"/graft-heavy-88.scope": {Kind: "B:test", Repo: "A"},
+	}
+	for _, tc := range []struct{ host, path, project, part string }{
+		{"laptop", worker + "/graft-heavy-99.scope", "git/B", "тесты"},
+		{"laptop", worker, "work/A", "бойцы"},
+		{"laptop", "/agent-operator-1.scope", "work/C", "сессии"},
+		{"laptop", "/daemon.service", "git/service", "служба"},
+		{"laptop", "/unknown.service", "", ""},
+		{"pc", "/worker-other.scope", "work/A", "бойцы"},
+		{"pc", "/graft-heavy-88.scope", "git/B", "тесты"},
+	} {
+		got := p.owner(tc.host, tc.path)
+		if got.Project != tc.project || got.Part != tc.part {
+			t.Errorf("%s: got %+v, want %s %s", tc.path, got, tc.project, tc.part)
+		}
+	}
+}
+
+func TestDiskSpaceFromWalk(t *testing.T) {
+	a := resourceApp(t)
+	cpuWrite(t, filepath.Join(a.home, "git/demo/README"), "")
+	tree := filepath.Join(a.home, ".cache/worktrees/demo/run")
+	cpuWrite(t, filepath.Join(tree, ".git"), "gitdir: "+a.home+"/git/demo/.git/worktrees/run\n")
+	owners := &disk.Owners{Table: map[string]string{"/cache/x": "demo-master"}, Lead: "demo-master"}
+	a.resourceWalk(owners, map[string]disk.Usage{
+		tree: {Bytes: 1e9}, "/cache/x": {Bytes: 25e8, Blocks: 99}, "/cache/x/nested": {Bytes: 1e9}, "/other": {Bytes: 2e9},
+	})
+	got := resourceRows(t, a, "laptop")
+	for key, want := range map[string]float64{"git/demo": 3.5, "": 2, "*": 5.5} {
+		if r := got[key]; r.Disk == nil || *r.Disk != want {
+			t.Errorf("disk %q: %+v, want %g", key, r, want)
+		}
+	}
+	if resourceRows(t, a, "pc")["*"].Disk != nil {
+		t.Fatal("PC did not have a walk")
+	}
+}
+
+func TestResourceWorkerTreeNeedsOneCheckout(t *testing.T) {
+	a := resourceApp(t)
+	cfg := cpuwatch.Default(a.home)
+	cfg.Workers = t.TempDir()
+	a.workerUnitsDir = t.TempDir()
+	const scope = "/agents.slice/worker-run.0123456789abcdef-command.scope"
+	for i, key := range []string{"git/A", "work/B"} {
+		id := fmt.Sprintf("1222-012%d-worker", i)
+		unit := "worker-job-" + id
+		cpuWrite(t, filepath.Join(a.workerUnitsDir, unit+".service", "cpu.stat"), "")
+		cpuWrite(t, filepath.Join(cfg.Workers, id, "job.json"), fmt.Sprintf(`{"id":%q,"dir":%q,"master":"same","unit":%q}`, id, filepath.Join(a.home, key, "run"), unit))
+		p := a.resourceProjects()
+		p.resolver = a.cpuResolver(&cfg)
+		want := "git/A"
+		if i > 0 {
+			want = ""
+		}
+		if got := p.owner("pc", scope); got.Project != want {
+			t.Fatalf("%d: got %+v, want %s", i, got, want)
+		}
+	}
+}
+
+// Обрыв ssh на секции ресурсов: готовый замер CPU цел, пропущены только ресурсы.
+func TestRemoteBrokenResourcesKeepCPU(t *testing.T) {
+	a := resourceApp(t)
+	bin := t.TempDir()
+	reply := filepath.Join(bin, "reply")
+	cpuWrite(t, reply, pcSnapshot(t, "empty", 1)+"##resources/v1\n{\"Boot\":")
+	cpuWrite(t, filepath.Join(bin, "ssh"), "#!/bin/sh\ncat '"+reply+"'\nexit 255\n")
+	if err := os.Chmod(filepath.Join(bin, "ssh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	s, err := a.cpuRemote(t.Context(), &cpuHost{ssh: "pc"}, time.Now(), false)
+	if err != nil || s.Load.Avg1 != 1 || s.Threads != 32 || a.resources.pc != nil {
+		t.Fatalf("замер %+v, ресурсы %v, ошибка %v", s, a.resources.pc, err)
+	}
+	cpuWrite(t, reply, "##load\n")
+	if s, err := a.cpuRemote(t.Context(), &cpuHost{ssh: "pc"}, time.Now(), false); err == nil {
+		t.Fatalf("обрыв до конца замера CPU принят: %+v", s)
+	}
+}
+
+// Номер процесса из имени scope занят другим процессом: его папка о проекте теста не говорит.
+func TestRemoteReusedPIDGivesNoRepo(t *testing.T) {
+	a := resourceApp(t)
+	root := t.TempDir()
+	repo := filepath.Join(root, "git/demo")
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cpuWrite(t, filepath.Join(root, "proc/sys/kernel/random/boot_id"), "boot")
+	cpuWrite(t, filepath.Join(root, "proc/stat"), "cpu 10 0 0 99 3 0 0 0\n")
+	cpuStatWrite(t, filepath.Join(root, "sys/fs/cgroup"), "", 1)
+	for pid, group := range map[string]string{"98": "/graft-heavy-98.scope", "99": "/other.scope"} {
+		cpuStatWrite(t, filepath.Join(root, "sys/fs/cgroup"), "graft-heavy-"+pid+".scope", 1)
+		cpuWrite(t, filepath.Join(root, "proc", pid, "cgroup"), "0::"+group+"\n")
+		if err := os.Symlink(repo, filepath.Join(root, "proc", pid, "cwd")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command("sh", "-s")
+	cmd.Dir = root
+	cmd.Stdin = strings.NewReader(strings.NewReplacer("/sys/fs/", "./sys/fs/", "/sys/block", "./sys/block", "/proc/", "./proc/").Replace(remoteResources))
+	section, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.resources.parsePC(bytes.TrimPrefix(section, []byte("\n"))); err != nil {
+		t.Fatal(err)
+	}
+	if h := a.resources.hints; h["/graft-heavy-98.scope"].Repo != "demo" || h["/graft-heavy-99.scope"].Repo != "" {
+		t.Fatalf("папки тестов: %+v", h)
+	}
+}

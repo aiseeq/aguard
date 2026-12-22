@@ -503,3 +503,34 @@ func (c *cachedFile) close() {
 		c.f = nil
 	}
 }
+
+// DiskIO stores the absolute io.stat counters in device order, one slice per physical disk.
+type DiskIO [][][ioFields]int64
+
+// ParseDiskIO keeps the layers separate until both ends of the interval are known.
+func ParseDiskIO(data []byte, disks [][]string) (DiskIO, error) {
+	out := make(DiskIO, len(disks))
+	for i, ids := range disks {
+		out[i] = make([][ioFields]int64, len(ids))
+		if err := parseIOStat(data, ids, out[i]); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// Delta sums independent disks, taking the larger increment within each stack.
+func (c DiskIO) Delta(prev DiskIO) (read, write int64) {
+	for i, disk := range c {
+		var before [][ioFields]int64
+		if i < len(prev) {
+			before = prev[i]
+		}
+		if len(before) != len(disk) {
+			before = make([][ioFields]int64, len(disk))
+		}
+		read += maxDelta(disk, before, ioReadBytes)
+		write += maxDelta(disk, before, ioWriteBytes)
+	}
+	return read, write
+}

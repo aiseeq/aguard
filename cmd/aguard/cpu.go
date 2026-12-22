@@ -306,15 +306,17 @@ func (a *app) cpuRemote(ctx context.Context, h *cpuHost, now time.Time, tasks bo
 		if tasks {
 			arg = "tasks"
 		}
-		out, err = a.cpuSSH(ctx, h, []string{"sh", "-s", arg}, []byte(cpuwatch.RemoteScript))
+		out, err = a.cpuSSH(ctx, h, []string{"sh", "-s", arg}, []byte(a.cpuScript(h.ssh, tasks)))
 	}
+	out, err = a.resourceResponse(h.ssh, tasks, out, err)
 	if err != nil {
 		return nil, err
 	}
 	return cpuwatch.ParseRemote(out, now)
 }
 
-// cpuSSH shares cpu's ControlPersist master for all remote observers.
+// cpuSSH shares cpu's ControlPersist master for all remote observers. On failure the output received so far is returned
+// with the error: a broken extra section must not lose the finished CPU sample.
 func (a *app) cpuSSH(parent context.Context, h *cpuHost, args []string, input []byte) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(parent, sshTimeout)
 	defer cancel()
@@ -331,10 +333,10 @@ func (a *app) cpuSSH(parent context.Context, h *cpuHost, args []string, input []
 		if forkguardDecisionsCommand(args) && (bytes.Contains(ee.Stderr, []byte("unknown command")) || bytes.Contains(ee.Stderr, []byte("decisions: not found")) || bytes.Contains(ee.Stderr, []byte("forkguard decisions не принимает аргументы"))) {
 			return nil, fmt.Errorf("ssh %s: %w: %w", h.ssh, errForkguardPCUnsupported, err)
 		}
-		return nil, fmt.Errorf("ssh %s: %w: %s", h.ssh, err, strings.TrimSpace(string(ee.Stderr)))
+		return out, fmt.Errorf("ssh %s: %w: %s", h.ssh, err, strings.TrimSpace(string(ee.Stderr)))
 	}
 	if err != nil {
-		return nil, fmt.Errorf("ssh %s: %w", h.ssh, err)
+		return out, fmt.Errorf("ssh %s: %w", h.ssh, err)
 	}
 	return out, nil
 }
@@ -376,6 +378,7 @@ func (a *app) cpuRound(ctx context.Context, cfg *cpuwatch.Config) error {
 	for _, h := range a.cpuHosts(cfg) {
 		a.cpuRoundHost(ctx, cfg, r, h)
 	}
+	a.resourceRound(cfg)
 	a.strayRound(ctx, cfg, r)
 	if err := r.Err(); err != nil { // поток без найденного владельца идёт без мастера: в сводке лиду он виден
 		a.warn("cpu", "владельцы найдены не все", "err", err)

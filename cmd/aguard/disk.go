@@ -232,6 +232,9 @@ func (a *app) diskRound(ctx context.Context, cfg *config.Config) error {
 			return err
 		}
 		a.diskWalkLoaded = true
+		if err == nil {
+			a.resourceWalk(owners, usage)
+		}
 	}
 	if err := a.saveDiskFrequentState(st, statePath); err != nil {
 		return err
