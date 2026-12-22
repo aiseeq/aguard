@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/akit/v2/oneshot"
 )
 
 // Prompt — инструкция модели; Schema — JSON Schema её ответа.
@@ -77,10 +78,8 @@ func (c *Config) Validate(home string) error {
 	default:
 		return fmt.Errorf("said.mode = %q: off, log или write", c.Mode)
 	}
-	switch c.Effort {
-	case "high", "xhigh":
-	default: // пусто — умолчание CLI, оно бывает ниже high
-		return fmt.Errorf("said.effort = %q: high или xhigh — усилие модели не ниже high (пользователь 22.11 23:39) и не выше xhigh", c.Effort)
+	if err := oneshot.CheckEffort(c.Effort); err != nil { // пусто — тоже отказ: умолчание CLI бывает ниже high
+		return fmt.Errorf("said.effort: %w", err)
 	}
 	if c.Interval.D() < 10*time.Second || c.Timeout.D() < 10*time.Second || c.Pause.D() < c.Interval.D() ||
 		c.Keep.D() < 24*time.Hour {

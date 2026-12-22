@@ -461,11 +461,12 @@ func TestReadHookTasks(t *testing.T) {
 		file                         string
 		tasks, timers, waits, agents bool
 	}{
-		"нет файла":         {"", false, false, false, false},
-		"монитор артефакта": {`{"tasks":[` + artifact + `],"crons":0}`, false, false, true, false},
-		"монитор и команда": {`{"tasks":[` + artifact + `,` + shell + `],"crons":0}`, true, false, true, false},
-		"только таймеры":    {`{"tasks":[],"crons":0,"schedules":2}`, false, true, true, false},
-		"суб-агент":         {`{"tasks":[` + shell + `,` + agent + `],"crons":0}`, true, false, false, true},
+		"нет файла":                        {"", false, false, false, false},
+		"монитор артефакта":                {`{"tasks":[` + artifact + `],"crons":0}`, false, false, true, false},
+		"монитор без пометки о публикации": {`{"tasks":[{"type":"monitor","description":"live updates for artifact example"}]}`, false, false, true, false},
+		"монитор и команда":                {`{"tasks":[` + artifact + `,` + shell + `],"crons":0}`, true, false, true, false},
+		"только таймеры":                   {`{"tasks":[],"crons":0,"schedules":2}`, false, true, true, false},
+		"суб-агент":                        {`{"tasks":[` + shell + `,` + agent + `],"crons":0}`, true, false, false, true},
 	} {
 		tasksFile := filepath.Join(dir, "s1.tasks")
 		if c.file != "" {
