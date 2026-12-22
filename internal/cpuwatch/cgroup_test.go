@@ -433,13 +433,15 @@ func TestCgroupCPUNestedSlicesCountOnce(t *testing.T) {
 	}
 }
 
+var ctrA, ctrB, ctrGone = strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
+
 // Контейнеры docker живут вне дерева пользователя: счёт идёт отдельно, занятые ядра — по корню cgroup. Контейнер,
 // ушедший между замерами, и служба docker ложных долей не дают.
 func TestCgroupCPUContainersAndBusyCores(t *testing.T) {
 	mount := t.TempDir()
 	user := filepath.Join(mount, "user.slice")
-	for rel, n := range map[string]int64{"": 1_000_000, "user.slice": 0, "system.slice/docker-aaaaaaaaaaaaaaaa.scope": 7_000_000,
-		"system.slice/docker-gone.scope": 1, "system.slice/docker.service": 0} {
+	for rel, n := range map[string]int64{"": 1_000_000, "user.slice": 0, "system.slice/docker-" + ctrA + ".scope": 7_000_000,
+		"system.slice/docker-" + ctrGone + ".scope": 1, "system.slice/docker.service": 0} {
 		cpuStat(t, mount, rel, n)
 	}
 	c := CgroupCPU{MountRoot: mount}
@@ -447,10 +449,10 @@ func TestCgroupCPUContainersAndBusyCores(t *testing.T) {
 	if _, ready, err := c.Sample(user, base, fakeCPUOwner, nil); err != nil || ready || c.BusyCores() != 0 {
 		t.Fatalf("база: ready=%v busy=%v err=%v", ready, c.BusyCores(), err)
 	}
-	if err := os.RemoveAll(filepath.Join(mount, "system.slice/docker-gone.scope")); err != nil {
+	if err := os.RemoveAll(filepath.Join(mount, "system.slice/docker-"+ctrGone+".scope")); err != nil {
 		t.Fatal(err)
 	}
-	for rel, n := range map[string]int64{"": 81_000_000, "system.slice/docker-aaaaaaaaaaaaaaaa.scope": 57_000_000,
+	for rel, n := range map[string]int64{"": 81_000_000, "system.slice/docker-" + ctrA + ".scope": 57_000_000,
 		"system.slice/docker.service": 9_000_000} {
 		cpuStat(t, mount, rel, n)
 	}
@@ -458,7 +460,7 @@ func TestCgroupCPUContainersAndBusyCores(t *testing.T) {
 	if err != nil || !ready {
 		t.Fatal(ready, err)
 	}
-	if want := (Owner{Kind: KindDocker, Label: "aaaaaaaaaaaaaaaa"}); len(loads) != 1 || loads[0].Owner != want || loads[0].CPU != 5 {
+	if want := (Owner{Kind: KindDocker, Label: ctrA}); len(loads) != 1 || loads[0].Owner != want || loads[0].CPU != 5 {
 		t.Fatalf("доли %+v, want только контейнер с 5 ядрами", loads)
 	}
 	if c.BusyCores() != 8 {
@@ -467,5 +469,153 @@ func TestCgroupCPUContainersAndBusyCores(t *testing.T) {
 	NameContainers(loads, nil)
 	if loads[0].Owner.Label != "aaaaaaaaaaaa" {
 		t.Fatalf("без имени — короткий id, получили %q", loads[0].Owner.Label)
+	}
+}
+
+// machineFixture — машина с сессией на 6 ядер, контейнерами A и B; step ставит счётчики k-й минуты.
+func machineFixture(t *testing.T) (mount, user string, step func(k int64)) {
+	t.Helper()
+	mount = t.TempDir()
+	user = filepath.Join(mount, "user.slice")
+	return mount, user, func(k int64) {
+		for rel, n := range map[string]int64{"": 60_000_000_000 + k*660_000_000, "user.slice": k * 360_000_000,
+			"system.slice/docker-" + ctrA + ".scope": 6_000_000_000 + k*300_000_000,
+			"system.slice/docker-" + ctrB + ".scope": 5_000_000_000 + k*60_000_000} {
+			cpuStat(t, mount, rel, n)
+		}
+	}
+}
+
+func coresOf(loads []Load) (session, a, b float64) {
+	for _, l := range loads {
+		switch l.Owner {
+		case Owner{Kind: KindDocker, Label: ctrA}:
+			a += l.CPU
+		case Owner{Kind: KindDocker, Label: ctrB}:
+			b += l.CPU
+		default:
+			session += l.CPU
+		}
+	}
+	return session, a, b
+}
+
+// Сбой чтения вне дерева пользователя не трогает доли сессий, а пропущенный счётчик после возврата начинает с новой
+// базы: накопленный за пропуск CPU в один интервал не попадает.
+func TestCgroupCPUMachineReadFailureKeepsSessions(t *testing.T) {
+	slice, scopeA := "system.slice", "system.slice/docker-"+ctrA+".scope/cpu.stat"
+	for _, tc := range []struct {
+		name, bad   string
+		err         error
+		a, b, busy  float64 // во время сбоя
+		a2, b2, bu2 float64 // первый замер после сбоя
+		warned      bool
+	}{
+		{"список контейнеров", slice, os.ErrPermission, 0, 0, 11, 0, 0, 11, true},
+		{"system.slice пропал", slice, os.ErrNotExist, 0, 0, 11, 0, 0, 11, false},
+		{"один контейнер", scopeA, os.ErrPermission, 0, 1, 11, 0, 1, 11, true},
+		{"счётчика контейнера нет", scopeA, os.ErrNotExist, 0, 1, 11, 0, 1, 11, false},
+		{"корень машины", "cpu.stat", os.ErrPermission, 5, 1, 0, 5, 1, 0, true},
+		{"счётчика корня нет", "cpu.stat", os.ErrNotExist, 5, 1, 0, 5, 1, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mount, user, step := machineFixture(t)
+			c := CgroupCPU{MountRoot: mount}
+			at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			fail := func(path string) error {
+				if path == filepath.Join(mount, tc.bad) {
+					return &os.PathError{Op: "open", Path: path, Err: tc.err}
+				}
+				return nil
+			}
+			for k := int64(0); k <= 4; k++ {
+				step(k)
+				broken := k == 2
+				loads, ready, err := c.sampleWith(user, at.Add(time.Duration(k)*time.Minute), fakeCPUOwner, nil,
+					func(p string) ([]os.DirEntry, error) {
+						if e := fail(p); broken && e != nil {
+							return nil, e
+						}
+						return os.ReadDir(p)
+					}, func(p string) ([]byte, error) {
+						if e := fail(p); broken && e != nil {
+							return nil, e
+						}
+						return os.ReadFile(p)
+					})
+				if err != nil || ready != (k > 0) {
+					t.Fatalf("минута %d: ready=%v err=%v", k, ready, err)
+				}
+				if k == 0 {
+					continue
+				}
+				want := [4]float64{6, 5, 1, 11}
+				switch k {
+				case 2:
+					want = [4]float64{6, tc.a, tc.b, tc.busy}
+				case 3:
+					want = [4]float64{6, tc.a2, tc.b2, tc.bu2}
+				}
+				s, a, b := coresOf(loads)
+				if got := [4]float64{s, a, b, c.BusyCores()}; got != want || c.IntervalSeconds() != 60 {
+					t.Fatalf("минута %d: сессия, A, B, машина = %v, ждал %v; интервал %v", k, got, want, c.IntervalSeconds())
+				}
+				if got := c.MachineErr() != nil; got != (broken && tc.warned) {
+					t.Fatalf("минута %d: ошибка машины %v", k, c.MachineErr())
+				}
+			}
+		})
+	}
+}
+
+// Контейнер, пересозданный во время чтения: чужой счётчик к новому inode не приклеивается.
+func TestCgroupCPUContainerRecreatedDuringRead(t *testing.T) {
+	mount, user, step := machineFixture(t)
+	scope := filepath.Join(mount, "system.slice", "docker-"+ctrA+".scope")
+	c := CgroupCPU{MountRoot: mount}
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	step(0)
+	if _, _, err := c.Sample(user, at, fakeCPUOwner, nil); err != nil {
+		t.Fatal(err)
+	}
+	step(1)
+	loads, _, err := c.sampleWith(user, at.Add(time.Minute), fakeCPUOwner, nil, os.ReadDir, func(p string) ([]byte, error) {
+		if p == filepath.Join(scope, "cpu.stat") {
+			// Прежняя папка остаётся рядом, поэтому её inode новой не достанется.
+			if err := os.Rename(scope, scope+".old"); err != nil {
+				t.Fatal(err)
+			}
+			cpuStat(t, mount, "system.slice/docker-"+ctrA+".scope", 60_000_000)
+		}
+		return os.ReadFile(p)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, a, b := coresOf(loads); a != 0 || b != 1 {
+		t.Fatalf("пересоздан во время чтения: A=%v, ждал 0; B=%v, ждал 1", a, b)
+	}
+	for k, want := range []float64{0, 5} { // сначала новая база, затем обычный счёт
+		cpuStat(t, mount, "system.slice/docker-"+ctrA+".scope", int64(k+1)*300_000_000)
+		if loads, _, err = c.Sample(user, at.Add(time.Duration(k+2)*time.Minute), fakeCPUOwner, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, a, _ := coresOf(loads); a != want {
+			t.Fatalf("замер %d после пересоздания: A=%v, ждал %v", k+1, a, want)
+		}
+	}
+}
+
+func TestContainerIDOnlyFullHex(t *testing.T) {
+	for name, want := range map[string]string{
+		"docker-" + ctrA + ".scope":                    ctrA,
+		"docker-backup.scope":                          "",
+		"docker-" + ctrA[:63] + ".scope":               "",
+		"docker-" + strings.Repeat("A", 64) + ".scope": "",
+		"docker.service":                               "",
+	} {
+		if got := containerID(name); got != want {
+			t.Errorf("%s: %q, ждал %q", name, got, want)
+		}
 	}
 }

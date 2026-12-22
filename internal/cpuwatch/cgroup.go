@@ -6,9 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,9 +21,9 @@ type CgroupCPU struct {
 	MountRoot string // корень cgroup машины; пуст — контейнеры и занятые ядра не читаются
 	lastAt    time.Time
 	interval  float64
-	busy      float64
 	last      map[string]int64
 	inodes    map[string]uint64
+	machine   machineCPU
 }
 
 type cpuNode struct {
@@ -51,31 +51,27 @@ func (c *CgroupCPU) sampleWith(root string, now time.Time, owner func(*Task) Own
 	if err != nil {
 		return nil, false, err
 	}
-	all, containers := maps.Clone(values), []string(nil)
+	base := c.lastAt.IsZero() || now.Sub(c.lastAt) <= 0
+	dt := now.Sub(c.lastAt).Seconds()
+	var containers map[string]int64
 	if c.MountRoot != "" {
-		if containers, err = readMachineCPU(c.MountRoot, all, inodes, readDir, readFile); err != nil {
-			return nil, false, err
-		}
+		containers = c.machine.sample(c.MountRoot, base, dt, readDir, readFile)
 	}
-	if c.lastAt.IsZero() || now.Sub(c.lastAt) <= 0 {
-		c.lastAt, c.last, c.inodes = now, all, inodes
+	if base {
+		c.lastAt, c.last, c.inodes = now, values, inodes
 		return nil, false, nil
 	}
-	dt := now.Sub(c.lastAt).Seconds()
-	deltas := cpuDeltas(all, c.last, inodes, c.inodes)
-	c.lastAt, c.last, c.inodes = now, all, inodes
-	c.interval, c.busy = dt, 0
-	if c.MountRoot != "" {
-		c.busy = float64(deltas[c.MountRoot]) / 1e6 / dt
-	}
+	deltas := cpuDeltas(values, c.last, inodes, c.inodes)
+	c.lastAt, c.last, c.inodes = now, values, inodes
+	c.interval = dt
 	mountRoot := c.MountRoot
 	if mountRoot == "" {
 		mountRoot = root
 	}
 	alloc := cpuAllocator{deltas: deltas, details: detailCPUOwners(mountRoot, values, details, owner), by: map[Owner]float64{}, seconds: dt, mountRoot: mountRoot, owner: owner}
 	alloc.add(tree)
-	for _, path := range containers {
-		alloc.by[Owner{Kind: KindDocker, Label: containerID(path)}] += float64(deltas[path]) / 1e6 / dt
+	for id, usec := range containers {
+		alloc.by[Owner{Kind: KindDocker, Label: id}] = float64(usec) / 1e6 / dt
 	}
 	var out []Load
 	for o, cpu := range alloc.by {
@@ -90,60 +86,105 @@ func (c *CgroupCPU) sampleWith(root string, now time.Time, owner func(*Task) Own
 func (c *CgroupCPU) IntervalSeconds() float64 { return c.interval }
 
 // BusyCores — занятые ядра всей машины за последний интервал; 0 — неизвестно.
-func (c *CgroupCPU) BusyCores() float64 { return c.busy }
+func (c *CgroupCPU) BusyCores() float64 { return c.machine.busy }
 
-// readMachineCPU добавляет к счётчикам корень cgroup (вся машина) и контейнеры docker, живущие вне дерева
-// пользователя; возвращает пути контейнеров.
-func readMachineCPU(mountRoot string, values map[string]int64, inodes map[string]uint64, readDir func(string) ([]os.DirEntry, error), readFile func(string) ([]byte, error)) ([]string, error) {
-	use, ok, err := readUsageWith(mountRoot, false, readFile)
+// MachineErr — что не прочиталось вне дерева пользователя в последнем замере; доли пользователя при этом верны.
+func (c *CgroupCPU) MachineErr() error { return c.machine.err }
+
+// machineCPU — счётчики вне дерева пользователя: вся машина и контейнеры docker. Это дополнение к долям сессий, поэтому
+// сбой чтения их не трогает, а пропущенный счётчик начинает с новой базы: иначе в один интервал попал бы весь прежний CPU.
+type machineCPU struct {
+	total      int64
+	totalKnown bool
+	containers map[string]containerCPU // по id; nil — список не прочитан, базы нет
+	busy       float64
+	err        error
+}
+
+type containerCPU struct {
+	usec  int64
+	inode uint64
+	known bool // false — контейнер есть, но счётчик не прочитался
+}
+
+// sample перечитывает счётчики и возвращает прирост CPU контейнеров по id; base — замер служит только базой.
+func (m *machineCPU) sample(mountRoot string, base bool, dt float64, readDir func(string) ([]os.DirEntry, error), readFile func(string) ([]byte, error)) map[string]int64 {
+	total, known, totalErr := readUsageWith(mountRoot, false, readFile)
+	m.busy = 0
+	if !base && known && m.totalKnown && total >= m.total {
+		m.busy = float64(total-m.total) / 1e6 / dt
+	}
+	m.total, m.totalKnown = total, known
+	now, listErr := readContainersCPU(filepath.Join(mountRoot, "system.slice"), readDir, readFile)
+	deltas := map[string]int64{}
+	for id, cur := range now {
+		if base || m.containers == nil || !cur.known {
+			continue
+		}
+		prev, seen := m.containers[id]
+		switch {
+		case !seen || prev.inode != cur.inode && prev.known: // создан после прошлого замера: весь его счётчик — этот интервал
+			deltas[id] = cur.usec
+		case prev.known && cur.usec >= prev.usec:
+			deltas[id] = cur.usec - prev.usec
+		}
+	}
+	m.containers, m.err = now, errors.Join(totalErr, listErr)
+	return deltas
+}
+
+// readContainersCPU — счётчики контейнеров docker из slice. Не прочитан список — nil и ошибка; не прочитан один
+// контейнер — он без счётчика, остальные целы. Slice нет — тоже nil, без ошибки.
+func readContainersCPU(slice string, readDir func(string) ([]os.DirEntry, error), readFile func(string) ([]byte, error)) (map[string]containerCPU, error) {
+	ents, err := readDir(slice)
+	if vanishedCgroup(err) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	if ok {
-		values[mountRoot] = use
-	}
-	slice := filepath.Join(mountRoot, "system.slice")
-	ents, err := readDir(slice)
-	if err != nil && !vanishedCgroup(err) {
-		return nil, err
-	}
-	var containers []string
+	out := map[string]containerCPU{}
+	var errs []error
 	for _, ent := range ents {
-		path := filepath.Join(slice, ent.Name())
-		if !ent.IsDir() || containerID(path) == "" {
+		id := containerID(ent.Name())
+		if !ent.IsDir() || id == "" {
 			continue
 		}
-		info, err := os.Stat(path)
+		path := filepath.Join(slice, ent.Name())
+		before, err := cgroupInode(path)
 		if vanishedCgroup(err) {
 			continue
 		}
-		if err != nil {
-			return nil, err
-		}
-		use, ok, err := readUsageWith(path, false, readFile)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
+		use, ok, useErr := readUsageWith(path, false, readFile)
+		after, afterErr := cgroupInode(path)
+		if vanishedCgroup(afterErr) {
 			continue
 		}
-		if st, ok := info.Sys().(*syscall.Stat_t); ok {
-			inodes[path] = st.Ino
+		if err = errors.Join(err, useErr, afterErr); err != nil {
+			errs = append(errs, err)
 		}
-		values[path] = use
-		containers = append(containers, path)
+		// Сменился inode — контейнер пересоздан во время чтения, и чей это счётчик, неизвестно.
+		out[id] = containerCPU{usec: use, inode: after, known: ok && err == nil && before == after}
 	}
-	return containers, nil
+	return out, errors.Join(errs...)
 }
 
-// containerID — полный id контейнера из docker-<id>.scope; пусто — не контейнер.
-func containerID(path string) string {
-	base, ok := strings.CutSuffix(filepath.Base(path), ".scope")
-	id, docker := strings.CutPrefix(base, "docker-")
-	if !ok || !docker {
-		return ""
+func cgroupInode(path string) (uint64, error) {
+	var st syscall.Stat_t
+	if err := syscall.Stat(path, &st); err != nil {
+		return 0, fmt.Errorf("stat %s: %w", path, err)
 	}
-	return id
+	return st.Ino, nil
+}
+
+var containerScope = regexp.MustCompile(`^docker-([0-9a-f]{64})\.scope$`)
+
+// containerID — полный id контейнера из docker-<id>.scope; пусто — не контейнер.
+func containerID(name string) string {
+	if m := containerScope.FindStringSubmatch(name); m != nil {
+		return m[1]
+	}
+	return ""
 }
 
 // NameContainers заменяет id контейнеров именами; контейнер без имени остаётся с коротким id.

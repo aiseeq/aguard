@@ -454,6 +454,9 @@ func (a *app) cpuCgroupLoads(h *cpuHost, s *cpuwatch.Sample, owner func(*cpuwatc
 		a.warn("cpu", "usage_usec cgroup не прочитан", "err", err)
 		return
 	}
+	if err := h.cpuUsage.MachineErr(); err != nil {
+		a.warn("cpu", "CPU машины или контейнеров docker прочитан не весь, доли сессий целы", "err", err)
+	}
 	s.CPULoads = loads
 	if ready {
 		s.CPUInterval, s.CPUBusy = h.cpuUsage.IntervalSeconds(), h.cpuUsage.BusyCores()
