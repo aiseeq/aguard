@@ -127,9 +127,34 @@ func TestScanTranscriptTaskStopMissingID(t *testing.T) {
 		"не снял по иному": {stop("agent-id", "Permission denied for agent-id"), true},
 	} {
 		f := scanLines(t, since, since.Add(time.Hour), tc.lines...)
-		if held := len(f.Tasks) != 0 && len(f.Agents) != 0; held != tc.holds {
+		if (len(f.Tasks) != 0) != tc.holds || (len(f.Agents) != 0) != tc.holds {
 			t.Errorf("%s: Tasks %q, Agents %q", name, f.Tasks, f.Agents)
 		}
+	}
+}
+
+// Законченного суб-агента SendMessage поднимает под тем же id: он снова держит перезапуск до своего уведомления.
+func TestScanTranscriptResumedAgent(t *testing.T) {
+	since := mustTime(t, tsNew)
+	lines := []string{
+		use(tsNew, "agent-call", "Agent", `{"description":"work"}`),
+		result(tsNew, "agent-call", "Async agent launched", `{"isAsync":true,"agentId":"agent-id"}`),
+		use(tsNew, "stop-call", "TaskStop", `{"task_id":"agent-id"}`),
+		result(tsNew, "stop-call", "<tool_use_error>No task found with ID: agent-id</tool_use_error>", `"Error: No task found with ID: agent-id"`),
+		use(tsNew, "send-call", "SendMessage", `{"to":"agent-id","summary":"ещё"}`),
+		result(tsNew, "send-call", "Resuming agent", `{"success":true,"resumedAgentId":"agent-id"}`),
+	}
+	want := []string{"Agent «work» agent-id"}
+	if f := scanLines(t, since, since.Add(time.Hour), lines...); !slices.Equal(f.Tasks, want) || !slices.Equal(f.Agents, want) {
+		t.Errorf("поднятый агент: Tasks %q, Agents %q", f.Tasks, f.Agents)
+	}
+	// Запуск прошлого процесса в разбор не попал, подъём — попал.
+	if f := scanLines(t, since, since.Add(time.Hour), lines[4:]...); !slices.Equal(f.Tasks, []string{"SendMessage «ещё» agent-id"}) {
+		t.Errorf("подъём без запуска: Tasks %q", f.Tasks)
+	}
+	done := notice(tsNew, "queue-operation", `<task-id>agent-id</task-id><status>completed</status>`)
+	if f := scanLines(t, since, since.Add(time.Hour), append(lines, done)...); len(f.Tasks) != 0 || len(f.Agents) != 0 {
+		t.Errorf("поднятый и законченный: Tasks %q, Agents %q", f.Tasks, f.Agents)
 	}
 }
 

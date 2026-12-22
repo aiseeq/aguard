@@ -203,6 +203,8 @@ func TestTrustWatchHomeUsesUnifiedScanner(t *testing.T) {
 		{"2.1.312", trustDialog, "/home/alice", 4096, false},
 		{"2.1.316 fragmented", "testdata/trust-dialog-2.1.316.raw", "/home/alice", 7, false},
 		{"screen reader", "testdata/trust-dialog-sr-2.1.322.raw", "/home/alice", 4096, true},
+		{"2.1.355", "testdata/trust-home-2.1.355.raw", "/home/alice", 4096, false},
+		{"2.1.355 узкий терминал", "testdata/trust-home-w60-2.1.355.raw", "/home/alice", 7, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := readTrust(t, tc.fixture)
@@ -825,6 +827,16 @@ func TestSecondTrustWindowNeedsNewSelection(t *testing.T) {
 }
 
 func TestConfirmTrustSelects(t *testing.T) {
+	for _, tc := range [][2]string{
+		{"testdata/trust-dialog-2.1.316.raw", "testdata/trust-down-2.1.316.raw"},
+		{"testdata/trust-home-2.1.355.raw", "testdata/trust-home-down-2.1.355.raw"},
+	} {
+		t.Run(filepath.Base(tc[0]), func(t *testing.T) { confirmTrustSelects(t, tc[0], tc[1]) })
+	}
+}
+
+func confirmTrustSelects(t *testing.T, window, selected string) {
+	t.Helper()
 	setTrustTiming(t, 2*time.Second, 20*time.Millisecond)
 	_, tty, shown := outerTerminal(t)
 	var mu sync.Mutex
@@ -832,7 +844,7 @@ func TestConfirmTrustSelects(t *testing.T) {
 	c := openConsole(tty, tty, func(s string) { mu.Lock(); notes = append(notes, s); mu.Unlock() })
 	cmd := exec.Command("sh", "-c",
 		`stty raw -echo; cat "$0"; dd bs=1 count=3 of=/dev/null 2>/dev/null; cat "$1"; y=$(dd bs=1 count=1 2>/dev/null | od -An -tu1 | tr -d ' '); [ "$y" = 13 ] && sleep 0.05 && echo ENTER-OK`,
-		"testdata/trust-dialog-2.1.316.raw", "testdata/trust-down-2.1.316.raw")
+		window, selected)
 	finish, err := c.start(cmd, "/home/alice", false)
 	if err != nil {
 		t.Fatal(err)

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -311,6 +312,12 @@ func enterEvent(compact, dir []byte) trustSelectionEvent {
 // (add-dir с 2.1.349).
 var trustNoChoices = [][]byte{compactText([]byte("❯No,exit")), compactText([]byte("❯No,start without it"))}
 
+// trustHeadings — заголовки окон доверия; «Trust this folder?» — окно рабочей папки с 2.1.355.
+var trustHeadings = [][]byte{
+	compactText([]byte("Adding a new directory:")), compactText([]byte("Quick safety check:")),
+	compactText([]byte("Accessing workspace:")), compactText([]byte("Trust this folder?")),
+}
+
 // trustNoFocusAt — где в тексте последний выделенный отрицательный пункт, -1 — нет.
 func trustNoFocusAt(compact []byte) int {
 	focus := -1
@@ -326,11 +333,7 @@ func trustNoFocus(compact []byte) bool {
 		return false
 	}
 	latestHeading := -1
-	for _, heading := range [][]byte{
-		compactText([]byte("Adding a new directory:")),
-		compactText([]byte("Quick safety check:")),
-		compactText([]byte("Accessing workspace:")),
-	} {
+	for _, heading := range trustHeadings {
 		if at := bytes.LastIndex(compact, heading); at > latestHeading {
 			latestHeading = at
 		}
@@ -351,9 +354,7 @@ func trustNoFocusForDir(compact, dir []byte) bool {
 }
 
 func trustWindowHeading(compact []byte) bool {
-	return bytes.Contains(compact, compactText([]byte("Adding a new directory:"))) ||
-		bytes.Contains(compact, compactText([]byte("Quick safety check:"))) ||
-		bytes.Contains(compact, compactText([]byte("Accessing workspace:")))
+	return slices.ContainsFunc(trustHeadings, func(heading []byte) bool { return bytes.Contains(compact, heading) })
 }
 
 func (w *trustWatch) queueWindows(windows []trustWindow) {
@@ -566,6 +567,7 @@ var trustLabels = []struct {
 	key    string
 }{
 	{[]byte("Accessingworkspace:"), []byte("Quicksafetycheck"), []byte("Yes,Itrustthisfolder"), "home"},
+	{[]byte("Trustthisfolder?"), []byte("Thisisyourhomefolder"), []byte("Yes,Itrustthisfolder"), "home"}, // с 2.1.355
 	{[]byte("Addinganewdirectory:"), []byte("Thissessionhasn'tworkedherebefore"), []byte("Yes,addit"), "add-dir"},
 }
 
@@ -672,8 +674,8 @@ func trustPathHasMultipleLines(path []byte) bool {
 
 func nextTrustLabel(lower []byte) int {
 	next := -1
-	for _, label := range [][]byte{bytes.ToLower(trustLabels[0].label), bytes.ToLower(trustLabels[1].label)} {
-		if at := bytes.Index(lower, label); at >= 0 && (next < 0 || at < next) {
+	for _, pattern := range trustLabels {
+		if at := bytes.Index(lower, bytes.ToLower(pattern.label)); at >= 0 && (next < 0 || at < next) {
 			next = at
 		}
 	}
