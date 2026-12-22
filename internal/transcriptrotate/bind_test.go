@@ -23,9 +23,6 @@ func TestRenameBetweenBindMountsOfOneDisk(t *testing.T) {
 	if err != nil {
 		t.Skipf("нет unshare: %v", err)
 	}
-	if out, err := exec.Command(unshare, "-rm", "true").CombinedOutput(); err != nil {
-		t.Skipf("нет своего пространства монтирований: %v %s", err, out)
-	}
 	cmd := exec.Command(unshare, "-rm", "--", os.Args[0], "-test.run=^TestRenameBetweenBindMountsOfOneDisk$", "-test.v")
 	cmd.Env = append(os.Environ(), bindHomeEnv+"="+t.TempDir())
 	out, err := cmd.CombinedOutput()

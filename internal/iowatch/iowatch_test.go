@@ -1831,14 +1831,14 @@ func benchRecorderStep(b *testing.B, r *Recorder) {
 }
 
 // Чтение быстрого шага и детального прохода с настоящих /proc и /sys машины: сколько стоит шаг
-// службы (fast), проход целиком (detail) и одни листья cgroup (cgroups). Не Linux или нет диска —
-// пропуск. Машина живая: цифры сравнивать прогонами подряд (benchstat), не с чужой машиной.
+// службы (fast), проход целиком (detail) и одни листья cgroup (cgroups).
+// Машина живая: цифры сравнивать прогонами подряд (benchstat), не с чужой машиной.
 func BenchmarkReadLive(b *testing.B) {
 	roots, cfg := SystemRoots(), Default()
 	cfg.Home = os.Getenv("HOME")
 	device, err := cfg.Disk(roots)
 	if err != nil {
-		b.Skip(err)
+		b.Fatal(err)
 	}
 	b.Run("fast", func(b *testing.B) {
 		r, err := NewFastReaderWithCgroup(roots.Proc, roots.Block, device, roots.Cgroup)
