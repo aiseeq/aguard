@@ -299,13 +299,14 @@ func enterEvent(compact, dir []byte) trustSelectionEvent {
 	if bytes.Contains(bytes.ToLower(compact), replBanner) {
 		return trustSelectionGone
 	}
-	window := compact[max(trustHeadingAt(compact), 0):]
+	heading := trustHeadingAt(compact)
+	window := compact[max(heading, 0):]
+	same, noFocus := heading < 0 || trustWindowOf(window, dir), trustNoFocusAt(window) >= 0
 	switch {
-	case trustNoFocusAt(window) >= 0:
-		if trustHeadingAt(window) < 0 || trustWindowOf(window, dir) {
-			return trustSelectionFocus
-		}
+	case !same && (noFocus || trustWindowOf(window, nil)): // «❯» в новом окне появляется позже самих пунктов
 		return trustSelectionGone
+	case same && noFocus:
+		return trustSelectionFocus
 	case trustRetryPrompt(compact):
 		return trustSelectionPrompt
 	}
@@ -313,7 +314,7 @@ func enterEvent(compact, dir []byte) trustSelectionEvent {
 }
 
 // trustWindowOf — в тексте окна спрашивают про папку dir: сразу за путём идёт пояснение окна. Одного пути мало:
-// «/home/alice» есть и в «/home/alice/.cache/worktrees» следующего окна.
+// «/home/alice» есть и в «/home/alice/.cache/worktrees» следующего окна. Пустой dir — про любую.
 func trustWindowOf(window, dir []byte) bool {
 	return slices.ContainsFunc(trustLabels, func(p trustLabel) bool {
 		return bytes.Contains(bytes.ToLower(window), bytes.ToLower(slices.Concat(dir, p.marker)))
@@ -796,7 +797,7 @@ const (
 // Экран смотрим и всю паузу до Enter: выбор вернулся на «No, exit» (человек нажал ↑, claude перерисовал окно) — Enter
 // закрыл бы Claude Code, окно сменилось — ушёл бы в следующее.
 func (c *console) enterTrust(win trustWindow, w *trustWatch, deadline *time.Timer) enterResult {
-	event := c.armTrustSelection(w, nil, false, true, compactText([]byte(win.dir)))
+	event := c.armTrustSelection(w, compactText([]byte("❯"+win.yes)), true, true, compactText([]byte(win.dir)))
 	pause := time.NewTimer(typePause)
 	defer pause.Stop()
 	select {
@@ -808,6 +809,10 @@ func (c *console) enterTrust(win trustWindow, w *trustWatch, deadline *time.Time
 		}
 		return enterRetry
 	case <-w.stop:
+		w.stopSelecting(event)
+		return enterDone
+	}
+	if w.repl.Load() {
 		w.stopSelecting(event)
 		return enterDone
 	}
@@ -839,20 +844,39 @@ func (c *console) enterTrust(win trustWindow, w *trustWatch, deadline *time.Time
 	return enterDone
 }
 
+// armTrustSelection — следить за выводом с этого места. seed — и за уже полученным: весь последний вывод, а перед Enter
+// (checkingEnter) — то, что пришло после выбора needle: возврат на «No» мог прийти одним куском с ним.
 func (c *console) armTrustSelection(w *trustWatch, needle []byte, seed, checkingEnter bool, dir []byte) chan trustSelectionEvent {
 	event := make(chan trustSelectionEvent, 1)
 	w.selectMu.Lock()
+	defer w.selectMu.Unlock()
 	w.selectionEvent = event
 	w.selectBuf = nil
-	if seed {
-		w.selectBuf = append(w.selectBuf, w.recentBuf...)
-	}
 	w.selecting = true
 	w.checkingEnter = checkingEnter
 	w.selectedDir = dir
 	w.selectedNeedle = needle
-	w.selectMu.Unlock()
+	switch {
+	case seed && checkingEnter:
+		if _, after, ok := cutLast(compactText(escSeq.ReplaceAll(w.recentBuf, nil)), needle); ok {
+			w.selectBuf = slices.Clone(after)
+		}
+		if got := w.classifySelection(); got != 0 {
+			w.selecting = false
+			event <- got
+		}
+	case seed:
+		w.selectBuf = append(w.selectBuf, w.recentBuf...)
+	}
 	return event
+}
+
+// cutLast — bytes.Cut по последнему sep.
+func cutLast(s, sep []byte) (before, after []byte, found bool) {
+	if i := bytes.LastIndex(s, sep); i >= 0 {
+		return s[:i], s[i+len(sep):], true
+	}
+	return s, nil, false
 }
 
 func (c *console) waitTrustFocus(w *trustWatch, dir string) bool {
