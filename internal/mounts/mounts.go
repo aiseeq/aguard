@@ -131,9 +131,12 @@ func Common(list []Mount, a, b string) (viaA, viaB string, ok bool) {
 	relB, _ := below(inB.Point, b)
 	fsA, fsB := filepath.Join(inA.Root, relA), filepath.Join(inB.Root, relB)
 	for _, m := range list {
+		if m.Dev != inA.Dev {
+			continue
+		}
 		pathA, okA := m.shows(list, fsA)
 		pathB, okB := m.shows(list, fsB)
-		if m.Dev == inA.Dev && okA && okB {
+		if okA && okB {
 			return pathA, pathB, true
 		}
 	}

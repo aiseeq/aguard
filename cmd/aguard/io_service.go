@@ -126,6 +126,13 @@ func runIOSampling(ctx context.Context, cfg iowatch.Config, roots iowatch.Roots,
 	if err != nil {
 		return err
 	}
+	if s, ok := sink.(ioDiskSink); ok {
+		devices, err := iowatch.BenchBlockDevices(roots.Block, disk)
+		if err != nil {
+			return err
+		}
+		s.disk(disk, devices)
+	}
 	fast, err := iowatch.NewFastReaderWithCgroup(roots.Proc, roots.Block, disk, roots.Cgroup)
 	if err != nil {
 		return err
@@ -140,13 +147,6 @@ func runIOSampling(ctx context.Context, cfg iowatch.Config, roots iowatch.Roots,
 	detail, err := iowatch.NewDetailReader(roots, disk)
 	if err != nil {
 		return err
-	}
-	if s, ok := sink.(ioDiskSink); ok {
-		devices, err := iowatch.BenchBlockDevices(roots.Block, disk)
-		if err != nil {
-			return err
-		}
-		s.disk(disk, devices)
 	}
 	detail.SetGraftHeavyDir(iowatch.GraftHeavyDir(record.RuntimeDir()))
 	detail.SetEvictorThresholds(cfg.EvictorSwapMin, cfg.EvictorAnonMin)
