@@ -274,3 +274,44 @@ func TestTrustNoConfirmWhenClaudeExitsAfterEnter(t *testing.T) {
 		t.Fatalf("claude вышел после Enter, а в журнале «подтвердил»: %q", notes)
 	}
 }
+
+// Пока cl ждёт перед своим Enter, решает экран: выбор вернулся на «No, exit» — снова стрелка, а не Enter (он закрыл бы
+// Claude Code); окно сменилось или поднялась беседа — клавиш нет; ответ терминала окна не меняет — Enter уходит
+// (ревью 1222-0746 и 1222-0821).
+func TestTrustEnterFollowsScreen(t *testing.T) {
+	banner := filepath.Join(t.TempDir(), "banner.raw")
+	if err := os.WriteFile(banner, []byte("\r\nClaude Code v2.1.355\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const selected = `cat "$0"; key 3 5 >/dev/null; cat "$1"; echo READY; `
+	for _, tc := range []struct{ name, script, human, want string }{
+		{"человек нажал ↑", selected + `key 3 2 >/dev/null; cat "$0"; echo "DONE-$(key 3 5)-"`, "\x1b[A", "DONE-1b5b42-"},
+		{"человек нажал Enter", selected + `key 1 2 >/dev/null; cat testdata/trust-adddir-2.1.349.raw; echo "DONE-$(key 1 2)-"`, "\r", "DONE--"},
+		{"возврат на No одним куском с Yes", `cat "$0"; key 3 5 >/dev/null; cat "$1" "$0"; echo READY; echo "DONE-$(key 3 5)-"`, "", "DONE-1b5b42-"},
+		{"баннер одним куском с Yes", `cat "$0"; key 3 5 >/dev/null; cat "$1" "$2"; echo READY; echo "DONE-$(key 1 2)-"`, "", "DONE--"},
+		{"следующее окно ещё без ❯", selected + `key 1 2 >/dev/null; sed 's/❯/ /g' testdata/trust-adddir-2.1.349.raw; echo "DONE-$(key 1 2)-"`, "\r", "DONE--"},
+		{"ответ терминала", selected + `key 12 2 >/dev/null; echo "DONE-$(key 1 5)-"`, "\x1b_Gi=31;OK\x1b\\", "DONE-0d-"},
+		{"беседа уже поднялась", `cat "$0" "$2"; echo READY; echo "DONE-$(key 3 2)-"`, "", "DONE--"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setTrustTiming(t, 5*time.Second, 20*time.Millisecond)
+			human, tty, shown := outerTerminal(t)
+			c := openConsole(tty, tty, nil)
+			cmd := exec.Command("sh", "-c", "stty raw -echo; "+readKey+tc.script, "testdata/trust-home-2.1.355.raw", "testdata/trust-home-down-2.1.355.raw", banner)
+			finish, err := c.start(cmd, "/home/alice", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			finish = trackTrustFinish(t, finish)
+			shown.wait(t, "READY")
+			if _, err := human.WriteString(tc.human); err != nil {
+				t.Fatal(err)
+			}
+			shown.wait(t, tc.want)
+			if err := cmd.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			finish()
+		})
+	}
+}

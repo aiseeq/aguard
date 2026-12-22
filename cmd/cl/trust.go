@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -76,6 +77,7 @@ type trustWatch struct {
 	accountBlocked   bool
 	accountSelecting bool
 	scanDone         bool
+	repl             atomic.Bool // баннер беседы уже был: окна запуска позади
 	homeDir          string
 	addDirs          map[string]bool
 	seen             map[string]bool
@@ -222,6 +224,7 @@ func (w *trustWatch) Write(p []byte) (int, error) {
 	limitReached := len(w.buf) >= trustScanMax
 	if complete || limitReached {
 		w.scanDone = true
+		w.repl.Store(complete)
 		w.buf = nil
 		if limitReached && !complete && w.scanLimit != nil {
 			w.scanLimit(trustScanMax)
@@ -289,18 +292,20 @@ func (w *trustWatch) classifySelection() trustSelectionEvent {
 	return 0
 }
 
-// enterEvent — вывод после Enter: баннер REPL или заголовок другого окна — окно ушло; «❯ No» без нового заголовка или подсказка —
-// Enter не принят; прочее (кадр REPL с курсором поля ввода) — не событие.
+// enterEvent — вывод после Enter: баннер REPL или меню другого окна — окно ушло; «❯ No» в том же окне или без нового
+// заголовка, подсказка — Enter не принят; прочее (кадр REPL с курсором поля ввода, недорисованное окно) — не событие.
 func enterEvent(compact, dir []byte) trustSelectionEvent {
 	// баннер REPL — окна позади; ниже него история беседы (--resume), где текст окна — не окно
-	if bytes.Contains(bytes.ToLower(compact), []byte("claudecodev")) {
+	if bytes.Contains(bytes.ToLower(compact), replBanner) {
 		return trustSelectionGone
 	}
-	heading := trustWindowHeading(compact)
+	heading := trustHeadingAt(compact)
+	window := compact[max(heading, 0):]
+	same, noFocus := heading < 0 || trustWindowOf(window, dir), trustNoFocusAt(window) >= 0
 	switch {
-	case heading && !bytes.Contains(compact, dir):
+	case !same && (noFocus || trustWindowOf(window, nil)): // «❯» в новом окне появляется позже самих пунктов
 		return trustSelectionGone
-	case !heading && trustNoFocus(compact):
+	case same && noFocus:
 		return trustSelectionFocus
 	case trustRetryPrompt(compact):
 		return trustSelectionPrompt
@@ -308,15 +313,20 @@ func enterEvent(compact, dir []byte) trustSelectionEvent {
 	return 0
 }
 
+// trustWindowOf — в тексте окна спрашивают про папку dir: сразу за путём идёт пояснение окна. Одного пути мало:
+// «/home/alice» есть и в «/home/alice/.cache/worktrees» следующего окна. Пустой dir — про любую.
+func trustWindowOf(window, dir []byte) bool {
+	return slices.ContainsFunc(trustLabels, func(p trustLabel) bool {
+		return bytes.Contains(bytes.ToLower(window), bytes.ToLower(slices.Concat(dir, p.marker)))
+	})
+}
+
+// replBanner — баннер беседы «Claude Code v…» строчными без пробелов.
+var replBanner = []byte("claudecodev")
+
 // trustNoChoices — отрицательный пункт окон: «No, exit» (окно рабочей папки и add-dir до 2.1.349) и «No, start without it»
 // (add-dir с 2.1.349).
 var trustNoChoices = [][]byte{compactText([]byte("❯No,exit")), compactText([]byte("❯No,start without it"))}
-
-// trustHeadings — заголовки окон доверия; «Trust this folder?» — окно рабочей папки с 2.1.355.
-var trustHeadings = [][]byte{
-	compactText([]byte("Adding a new directory:")), compactText([]byte("Quick safety check:")),
-	compactText([]byte("Accessing workspace:")), compactText([]byte("Trust this folder?")),
-}
 
 // trustNoFocusAt — где в тексте последний выделенный отрицательный пункт, -1 — нет.
 func trustNoFocusAt(compact []byte) int {
@@ -329,16 +339,16 @@ func trustNoFocusAt(compact []byte) int {
 
 func trustNoFocus(compact []byte) bool {
 	focus := trustNoFocusAt(compact)
-	if focus < 0 {
-		return false
+	return focus >= 0 && focus > trustHeadingAt(compact)
+}
+
+// trustHeadingAt — где в тексте последний заголовок окна доверия, -1 — нет.
+func trustHeadingAt(compact []byte) int {
+	at := -1
+	for _, p := range trustLabels {
+		at = max(at, bytes.LastIndex(compact, p.label))
 	}
-	latestHeading := -1
-	for _, heading := range trustHeadings {
-		if at := bytes.LastIndex(compact, heading); at > latestHeading {
-			latestHeading = at
-		}
-	}
-	return latestHeading < 0 || focus > latestHeading
+	return at
 }
 
 func trustNoFocusForDir(compact, dir []byte) bool {
@@ -351,10 +361,6 @@ func trustNoFocusForDir(compact, dir []byte) bool {
 	}
 	path := bytes.LastIndex(compact, dir)
 	return path >= 0 && focus > path
-}
-
-func trustWindowHeading(compact []byte) bool {
-	return slices.ContainsFunc(trustHeadings, func(heading []byte) bool { return bytes.Contains(compact, heading) })
 }
 
 func (w *trustWatch) queueWindows(windows []trustWindow) {
@@ -560,12 +566,15 @@ func appendCursorGap(text []byte) []byte {
 	return append(text, trustCursorGap)
 }
 
-var trustLabels = []struct {
+// trustLabel — вид окна доверия текстом без пробелов: заголовок, пояснение сразу за путём, пункт согласия.
+type trustLabel struct {
 	label  []byte
 	marker []byte
 	yes    []byte
 	key    string
-}{
+}
+
+var trustLabels = []trustLabel{
 	{[]byte("Accessingworkspace:"), []byte("Quicksafetycheck"), []byte("Yes,Itrustthisfolder"), "home"},
 	{[]byte("Trustthisfolder?"), []byte("Thisisyourhomefolder"), []byte("Yes,Itrustthisfolder"), "home"}, // с 2.1.355
 	{[]byte("Addinganewdirectory:"), []byte("Thissessionhasn'tworkedherebefore"), []byte("Yes,addit"), "add-dir"},
@@ -578,7 +587,7 @@ func scanTrustWindows(raw []byte, home string, addDirs map[string]bool, report .
 	lower := bytes.ToLower(compact)
 	end := len(compact)
 	complete := false
-	if banner := bytes.Index(lower, []byte("claudecodev")); banner >= 0 {
+	if banner := bytes.Index(lower, replBanner); banner >= 0 {
 		end, complete = banner, true
 	}
 	var out []trustWindow
@@ -735,6 +744,9 @@ func (c *console) confirmTrust(win trustWindow, w *trustWatch) {
 			default:
 			}
 		}
+		if w.repl.Load() { // пока cl ждал, окно ушло и беседа поднялась — клавиша попала бы в неё
+			return
+		}
 		event := c.armTrustSelection(w, compactText([]byte("❯"+win.yes)), false, false, nil)
 		if err := c.write(key); err != nil {
 			w.stopSelecting(event)
@@ -782,9 +794,28 @@ const (
 
 // enterTrust — Enter на выбранном «Yes» и проверка, что окно ушло: заголовок другого окна или тишина trustEnterWait
 // без «❯ No» и подсказки — «подтвердил»; выход claude (stop) — без строки: принятие не доказано.
+// Экран смотрим и всю паузу до Enter: выбор вернулся на «No, exit» (человек нажал ↑, claude перерисовал окно) — Enter
+// закрыл бы Claude Code, окно сменилось — ушёл бы в следующее.
 func (c *console) enterTrust(win trustWindow, w *trustWatch, deadline *time.Timer) enterResult {
-	time.Sleep(typePause)
-	event := c.armTrustSelection(w, nil, false, true, compactText([]byte(win.dir)))
+	event := c.armTrustSelection(w, compactText([]byte("❯"+win.yes)), true, true, compactText([]byte(win.dir)))
+	pause := time.NewTimer(typePause)
+	defer pause.Stop()
+	select {
+	case <-pause.C:
+	case result := <-event:
+		w.stopSelecting(event)
+		if result == trustSelectionGone {
+			return enterDone
+		}
+		return enterRetry
+	case <-w.stop:
+		w.stopSelecting(event)
+		return enterDone
+	}
+	if w.repl.Load() {
+		w.stopSelecting(event)
+		return enterDone
+	}
 	if err := c.write("\r"); err != nil {
 		w.stopSelecting(event)
 		c.say(cllog.TrustWriteFailed(win.dir, err))
@@ -813,20 +844,39 @@ func (c *console) enterTrust(win trustWindow, w *trustWatch, deadline *time.Time
 	return enterDone
 }
 
+// armTrustSelection — следить за выводом с этого места. seed — и за уже полученным: весь последний вывод, а перед Enter
+// (checkingEnter) — то, что пришло после выбора needle: возврат на «No» мог прийти одним куском с ним.
 func (c *console) armTrustSelection(w *trustWatch, needle []byte, seed, checkingEnter bool, dir []byte) chan trustSelectionEvent {
 	event := make(chan trustSelectionEvent, 1)
 	w.selectMu.Lock()
+	defer w.selectMu.Unlock()
 	w.selectionEvent = event
 	w.selectBuf = nil
-	if seed {
-		w.selectBuf = append(w.selectBuf, w.recentBuf...)
-	}
 	w.selecting = true
 	w.checkingEnter = checkingEnter
 	w.selectedDir = dir
 	w.selectedNeedle = needle
-	w.selectMu.Unlock()
+	switch {
+	case seed && checkingEnter:
+		if _, after, ok := cutLast(compactText(escSeq.ReplaceAll(w.recentBuf, nil)), needle); ok {
+			w.selectBuf = slices.Clone(after)
+		}
+		if got := w.classifySelection(); got != 0 {
+			w.selecting = false
+			event <- got
+		}
+	case seed:
+		w.selectBuf = append(w.selectBuf, w.recentBuf...)
+	}
 	return event
+}
+
+// cutLast — bytes.Cut по последнему sep.
+func cutLast(s, sep []byte) (before, after []byte, found bool) {
+	if i := bytes.LastIndex(s, sep); i >= 0 {
+		return s[:i], s[i+len(sep):], true
+	}
+	return s, nil, false
 }
 
 func (c *console) waitTrustFocus(w *trustWatch, dir string) bool {
