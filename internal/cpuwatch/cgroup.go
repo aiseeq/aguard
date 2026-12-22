@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,9 +18,10 @@ import (
 
 // CgroupCPU keeps only in-memory counters: after daemon start its first read is a baseline.
 type CgroupCPU struct {
-	MountRoot string
+	MountRoot string // корень cgroup машины; пуст — контейнеры и занятые ядра не читаются
 	lastAt    time.Time
 	interval  float64
+	busy      float64
 	last      map[string]int64
 	inodes    map[string]uint64
 }
@@ -49,20 +51,32 @@ func (c *CgroupCPU) sampleWith(root string, now time.Time, owner func(*Task) Own
 	if err != nil {
 		return nil, false, err
 	}
+	all, containers := maps.Clone(values), []string(nil)
+	if c.MountRoot != "" {
+		if containers, err = readMachineCPU(c.MountRoot, all, inodes, readDir, readFile); err != nil {
+			return nil, false, err
+		}
+	}
 	if c.lastAt.IsZero() || now.Sub(c.lastAt) <= 0 {
-		c.lastAt, c.last, c.inodes = now, values, inodes
+		c.lastAt, c.last, c.inodes = now, all, inodes
 		return nil, false, nil
 	}
 	dt := now.Sub(c.lastAt).Seconds()
-	deltas := cpuDeltas(values, c.last, inodes, c.inodes)
-	c.lastAt, c.last, c.inodes = now, values, inodes
-	c.interval = dt
+	deltas := cpuDeltas(all, c.last, inodes, c.inodes)
+	c.lastAt, c.last, c.inodes = now, all, inodes
+	c.interval, c.busy = dt, 0
+	if c.MountRoot != "" {
+		c.busy = float64(deltas[c.MountRoot]) / 1e6 / dt
+	}
 	mountRoot := c.MountRoot
 	if mountRoot == "" {
 		mountRoot = root
 	}
 	alloc := cpuAllocator{deltas: deltas, details: detailCPUOwners(mountRoot, values, details, owner), by: map[Owner]float64{}, seconds: dt, mountRoot: mountRoot, owner: owner}
 	alloc.add(tree)
+	for _, path := range containers {
+		alloc.by[Owner{Kind: KindDocker, Label: containerID(path)}] += float64(deltas[path]) / 1e6 / dt
+	}
 	var out []Load
 	for o, cpu := range alloc.by {
 		if cpu > 0 {
@@ -74,6 +88,78 @@ func (c *CgroupCPU) sampleWith(root string, now time.Time, owner func(*Task) Own
 }
 
 func (c *CgroupCPU) IntervalSeconds() float64 { return c.interval }
+
+// BusyCores — занятые ядра всей машины за последний интервал; 0 — неизвестно.
+func (c *CgroupCPU) BusyCores() float64 { return c.busy }
+
+// readMachineCPU добавляет к счётчикам корень cgroup (вся машина) и контейнеры docker, живущие вне дерева
+// пользователя; возвращает пути контейнеров.
+func readMachineCPU(mountRoot string, values map[string]int64, inodes map[string]uint64, readDir func(string) ([]os.DirEntry, error), readFile func(string) ([]byte, error)) ([]string, error) {
+	use, ok, err := readUsageWith(mountRoot, false, readFile)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		values[mountRoot] = use
+	}
+	slice := filepath.Join(mountRoot, "system.slice")
+	ents, err := readDir(slice)
+	if err != nil && !vanishedCgroup(err) {
+		return nil, err
+	}
+	var containers []string
+	for _, ent := range ents {
+		path := filepath.Join(slice, ent.Name())
+		if !ent.IsDir() || containerID(path) == "" {
+			continue
+		}
+		info, err := os.Stat(path)
+		if vanishedCgroup(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		use, ok, err := readUsageWith(path, false, readFile)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			inodes[path] = st.Ino
+		}
+		values[path] = use
+		containers = append(containers, path)
+	}
+	return containers, nil
+}
+
+// containerID — полный id контейнера из docker-<id>.scope; пусто — не контейнер.
+func containerID(path string) string {
+	base, ok := strings.CutSuffix(filepath.Base(path), ".scope")
+	id, docker := strings.CutPrefix(base, "docker-")
+	if !ok || !docker {
+		return ""
+	}
+	return id
+}
+
+// NameContainers заменяет id контейнеров именами; контейнер без имени остаётся с коротким id.
+func NameContainers(loads []Load, names map[string]string) {
+	for i := range loads {
+		o := &loads[i].Owner
+		if o.Kind != KindDocker {
+			continue
+		}
+		if name := names[o.Label]; name != "" {
+			o.Label = name
+		} else {
+			o.Label = o.Label[:min(12, len(o.Label))]
+		}
+	}
+}
 
 func cpuDeltas(values, last map[string]int64, inodes, oldInodes map[string]uint64) map[string]int64 {
 	deltas := make(map[string]int64, len(values))

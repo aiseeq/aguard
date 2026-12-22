@@ -112,6 +112,7 @@ type app struct {
 	home                       string
 	cpuDayOps                  *cpuDayOperations
 	cpuRoundNow                func() time.Time
+	dockerPS                   func() ([]byte, error) // nil — docker ps
 	cpuRoundSample             func(context.Context, *cpuHost, time.Time, bool) (*cpuwatch.Sample, error)
 	orphansNow                 func() time.Time
 	orphansAwake               func() time.Duration

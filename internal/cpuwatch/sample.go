@@ -266,7 +266,8 @@ type Sample struct {
 	CPULoads     []Load // доли владельцев по usage_usec за предыдущий фактический интервал
 	CPUTracking  bool
 	CPUInterval  float64
-	SnapshotErr  string // ошибка дополнительного снимка; первый load average остаётся решающим
+	CPUBusy      float64 // занятые ядра машины за тот же интервал; 0 — неизвестно
+	SnapshotErr  string  // ошибка дополнительного снимка; первый load average остаётся решающим
 }
 
 // Over — машина перегружена для наблюдения серии: load average за минуту выше числа потоков. Мгновенное число

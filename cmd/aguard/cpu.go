@@ -456,9 +456,43 @@ func (a *app) cpuCgroupLoads(h *cpuHost, s *cpuwatch.Sample, owner func(*cpuwatc
 	}
 	s.CPULoads = loads
 	if ready {
-		s.CPUInterval = h.cpuUsage.IntervalSeconds()
+		s.CPUInterval, s.CPUBusy = h.cpuUsage.IntervalSeconds(), h.cpuUsage.BusyCores()
+	}
+	if s.Over() && slices.ContainsFunc(loads, func(l cpuwatch.Load) bool { return l.Owner.Kind == cpuwatch.KindDocker }) {
+		names, err := a.dockerNames()
+		if err != nil {
+			a.warn("cpu", "имена контейнеров не получены, в долях — id", "err", err)
+		}
+		cpuwatch.NameContainers(loads, names)
 	}
 }
+
+// dockerNames — полный id работающего контейнера → имя.
+func (a *app) dockerNames() (map[string]string, error) {
+	if a.dockerPS == nil {
+		a.dockerPS = func() ([]byte, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), dockerTimeout)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "docker", "ps", "--no-trunc", "--format", "{{.ID}} {{.Names}}")
+			cmd.WaitDelay = queueExternalKillWait
+			return cmd.Output()
+		}
+	}
+	out, err := a.dockerPS()
+	if err != nil {
+		return nil, fmt.Errorf("docker ps: %w", err)
+	}
+	names := map[string]string{}
+	for line := range strings.Lines(string(out)) {
+		if id, name, ok := strings.Cut(strings.TrimSpace(line), " "); ok {
+			names[id] = name
+		}
+	}
+	return names, nil
+}
+
+// dockerTimeout — docker ps на перегруженной машине; дольше проход замера не ждёт.
+const dockerTimeout = 5 * time.Second
 
 func (a *app) cpuRoundUnderload(cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Sample, now time.Time) {
 	if err := s.UnderloadErr; err != nil {
@@ -548,7 +582,7 @@ func (a *app) cpuAct(cfg *cpuwatch.Config, h *cpuwatch.Host, v *cpuwatch.Verdict
 		return
 	}
 	if v.UseCPU {
-		a.log.Info("aguard cpu: доли CPU", "host", h.Name, "owners", cpuwatch.CPUShareSummary(v.Loads), "interval_s", fmt.Sprintf("%.3f", v.CPUInterval))
+		a.log.Info("aguard cpu: доли CPU", "host", h.Name, "owners", cpuwatch.CPUShareSummary(v.Loads, v.CPUBusy), "interval_s", fmt.Sprintf("%.3f", v.CPUInterval))
 	} else {
 		_, snapshotThreads := v.Masters()
 		a.log.Info("aguard cpu: доли CPU", "host", h.Name, "owners", "по снимку", "snapshot_threads", snapshotThreads, "runnable", v.Runnable)

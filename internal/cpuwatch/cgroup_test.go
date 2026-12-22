@@ -432,3 +432,40 @@ func TestCgroupCPUNestedSlicesCountOnce(t *testing.T) {
 		t.Fatalf("900 CPU-секунд = 15 ядро-секунд/сек: всего 15, известно 6, остаток graft 4, сосед 5; got total %.2f known %.2f unknown %.2f (%+v)", total, known, unknown, loads)
 	}
 }
+
+// Контейнеры docker живут вне дерева пользователя: счёт идёт отдельно, занятые ядра — по корню cgroup. Контейнер,
+// ушедший между замерами, и служба docker ложных долей не дают.
+func TestCgroupCPUContainersAndBusyCores(t *testing.T) {
+	mount := t.TempDir()
+	user := filepath.Join(mount, "user.slice")
+	for rel, n := range map[string]int64{"": 1_000_000, "user.slice": 0, "system.slice/docker-aaaaaaaaaaaaaaaa.scope": 7_000_000,
+		"system.slice/docker-gone.scope": 1, "system.slice/docker.service": 0} {
+		cpuStat(t, mount, rel, n)
+	}
+	c := CgroupCPU{MountRoot: mount}
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if _, ready, err := c.Sample(user, base, fakeCPUOwner, nil); err != nil || ready || c.BusyCores() != 0 {
+		t.Fatalf("база: ready=%v busy=%v err=%v", ready, c.BusyCores(), err)
+	}
+	if err := os.RemoveAll(filepath.Join(mount, "system.slice/docker-gone.scope")); err != nil {
+		t.Fatal(err)
+	}
+	for rel, n := range map[string]int64{"": 81_000_000, "system.slice/docker-aaaaaaaaaaaaaaaa.scope": 57_000_000,
+		"system.slice/docker.service": 9_000_000} {
+		cpuStat(t, mount, rel, n)
+	}
+	loads, ready, err := c.Sample(user, base.Add(10*time.Second), fakeCPUOwner, nil)
+	if err != nil || !ready {
+		t.Fatal(ready, err)
+	}
+	if want := (Owner{Kind: KindDocker, Label: "aaaaaaaaaaaaaaaa"}); len(loads) != 1 || loads[0].Owner != want || loads[0].CPU != 5 {
+		t.Fatalf("доли %+v, want только контейнер с 5 ядрами", loads)
+	}
+	if c.BusyCores() != 8 {
+		t.Fatalf("занято ядер %v, want 8", c.BusyCores())
+	}
+	NameContainers(loads, nil)
+	if loads[0].Owner.Label != "aaaaaaaaaaaa" {
+		t.Fatalf("без имени — короткий id, получили %q", loads[0].Owner.Label)
+	}
+}
