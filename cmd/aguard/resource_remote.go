@@ -56,7 +56,10 @@ def visit(path, key):
             if pid.isdigit() and optional(Path('/proc/'+pid+'/cgroup')) == '0::'+key+'\n':
                 cwd = Path(os.path.realpath('/proc/'+pid+'/cwd'))
                 for p in [cwd, *cwd.parents]:
-                    if p.parent == Path.home()/'.cache/worktrees' or (p/'.git').exists():
+                    if p.parent == Path.home()/'.cache/worktrees':
+                        repo = p.name
+                        break
+                    if not repo and (p/'.git').exists():
                         repo = p.name
             hints[key] = dict(Kind=kind.strip(), Repo=repo)
         if unit.startswith('worker-') and unit.endswith('.scope'):
