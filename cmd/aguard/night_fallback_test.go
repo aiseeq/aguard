@@ -47,7 +47,7 @@ func fallbackApp(t *testing.T, units *fakeUnits) (*app, *night.Config) {
 	a := &app{home: dir, stateDir: filepath.Join(dir, "state"), log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), units: units}
 	cfg := night.Default(dir)
 	cfg.Mode = night.ModeAlert
-	cfg.DreamTo = []string{"dream-master"}
+	cfg.Lead = "lead"
 	return a, &cfg
 }
 
@@ -59,38 +59,28 @@ func at(clock string) time.Time {
 	return t
 }
 
-// Запуск — раз за дату: ни до срока, ни при маркере, ни после окна; второй проход и новый демон (состояние с диска)
-// не запускают снова.
+// Запуск не зависит от маркера; в окне запускается один раз за дату, успешный проход не шлёт писем.
 func TestNightFallbackOnce(t *testing.T) {
 	units := &fakeUnits{st: unitStatus{Active: "active", Sub: "running"}}
 	a, cfg := fallbackApp(t, units)
-	for _, c := range []struct {
-		clock  string
-		marker bool
-	}{{"03:09", false}, {"03:20", true}, {"06:11", false}} {
-		if _, err := a.fallbackStep(cfg, at(c.clock), night.Facts{DreamMarker: c.marker}, false); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if len(units.started) != 0 {
-		t.Fatalf("запуск вне окна или при маркере: %v", units.started)
-	}
-	for _, clock := range []string{"03:10", "03:11"} {
+	for _, clock := range []string{"03:09", "03:10", "03:11", "06:09", "06:10"} {
 		signals, err := a.fallbackStep(cfg, at(clock), night.Facts{}, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(signals) != 1 || signals[0].Key != "dream-fallback:2026-10-31" || !strings.Contains(signals[0].Text, "запустил запасной") ||
-			signals[0].To[0] != "dream-master" {
-			t.Fatalf("сигнал запуска: %+v", signals)
+		if len(signals) != 0 {
+			t.Fatalf("успешный запуск прислал письмо: %+v", signals)
 		}
 	}
-	a.nightFb = nil
-	if _, err := a.fallbackStep(cfg, at("03:30"), night.Facts{}, false); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Join(units.started, ",") != "dream-terra-2026-10-31" {
+	if strings.Join(units.started, ",") != "dream-night-2026-10-31" {
 		t.Fatalf("запусков: %v", units.started)
+	}
+	a.nightFb = nil
+	if signals, err := a.fallbackStep(cfg, at("03:30"), night.Facts{}, false); err != nil || len(signals) != 0 {
+		t.Fatalf("повтор: %+v %v", signals, err)
+	}
+	if len(units.started) != 1 {
+		t.Fatalf("повторный запуск: %v", units.started)
 	}
 }
 
@@ -103,7 +93,8 @@ func TestNightFallbackStartFailed(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(signals) != 1 || !strings.Contains(signals[0].Text, "нет шины") || !strings.Contains(signals[0].Text, "запусти сам") {
+		if len(signals) != 1 || !strings.Contains(signals[0].Text, "нет шины") ||
+			strings.Join(signals[0].To, ",") != "lead" || signals[0].Key != "dream-night:2026-10-31" {
 			t.Fatalf("сигнал ошибки: %+v", signals)
 		}
 	}
@@ -120,15 +111,19 @@ func TestNightFallbackEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	units.st = unitStatus{Active: "failed", Sub: "failed", Result: "exit-code", Code: 3}
-	signals, err := a.fallbackStep(cfg, at("08:30"), night.Facts{DreamMarker: true}, false)
+	signals, err := a.fallbackStep(cfg, at("08:30"), night.Facts{}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(signals) != 2 || signals[1].Key != "dream-fallback-end:2026-10-31" || !strings.Contains(signals[1].Text, "код 3, exit-code") ||
-		!strings.Contains(signals[1].Text, "шаг 9: готово") {
+	if len(signals) != 1 {
 		t.Fatalf("сигнал конца: %+v", signals)
 	}
-	if strings.Join(units.cleaned, ",") != "dream-terra-2026-10-31" {
+	if signals[0].Key != "dream-night:2026-10-31" || strings.Join(signals[0].To, ",") != "lead" ||
+		!strings.Contains(signals[0].Text, "кодом 3 (exit-code)") {
+		t.Fatalf("сигнал конца: key=%q to=%q code=%v signal=%+v", signals[0].Key, strings.Join(signals[0].To, ","),
+			strings.Contains(signals[0].Text, "кодом 3 (exit-code)"), signals[0])
+	}
+	if strings.Join(units.cleaned, ",") != "dream-night-2026-10-31" {
 		t.Fatalf("снятые unit: %v", units.cleaned)
 	}
 	a.nightFb = nil
@@ -137,11 +132,6 @@ func TestNightFallbackEnd(t *testing.T) {
 	}
 	if len(units.cleaned) != 1 {
 		t.Fatalf("кончившийся снова снят: %v", units.cleaned)
-	}
-	for _, s := range signals {
-		if strings.Join(s.To, ",") != "dream-master" {
-			t.Fatalf("адресаты %s: %v", s.Key, s.To)
-		}
 	}
 }
 
@@ -158,8 +148,8 @@ func TestNightFallbackExitedLost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(signals) != 2 || !strings.Contains(signals[1].Text, "кончился в 08:30: код 0, success") {
-		t.Fatalf("конец с кодом 0: %+v", signals)
+	if len(signals) != 0 {
+		t.Fatalf("успешный конец прислал письмо: %+v", signals)
 	}
 	units = &fakeUnits{st: unitStatus{Load: "loaded", Active: "active", Sub: "running"}}
 	a, cfg = fallbackApp(t, units)
@@ -171,8 +161,8 @@ func TestNightFallbackExitedLost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(signals) != 2 || !strings.Contains(signals[1].Text, "пропал из systemd") || strings.Contains(signals[1].Text, "код 0") ||
-		strings.Join(signals[1].To, ",") != "dream-master" {
+	if len(signals) != 1 || signals[0].Key != "dream-night:2026-10-31" || !strings.Contains(signals[0].Text, "пропал из systemd") || strings.Contains(signals[0].Text, "код 0") ||
+		strings.Join(signals[0].To, ",") != "lead" {
 		t.Fatalf("пропавший unit: %+v", signals)
 	}
 	if len(units.cleaned) != 0 {
@@ -187,7 +177,7 @@ func TestNightFallbackSaveFirst(t *testing.T) {
 	path := filepath.Join(a.dir("night"), "fallback.json")
 	units.onStart = func() {
 		state, err := loadFallbackState(path)
-		if err != nil || state["2026-10-31"].Unit != "dream-terra-2026-10-31" {
+		if err != nil || state["2026-10-31"].Unit != "dream-night-2026-10-31" {
 			t.Errorf("до запуска на диске: %+v %v", state, err)
 		}
 	}
@@ -202,8 +192,8 @@ func TestNightFallbackSaveFirst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(units.started) != 0 || len(signals) != 1 || signals[0].Key != "dream-fallback-blocked:2026-10-31" ||
-		!strings.Contains(signals[0].Text, "запущу сам, как только запись пройдёт") || strings.Join(signals[0].To, ",") != "dream-master" {
+	if len(units.started) != 0 || len(signals) != 1 || signals[0].Key != "dream-night:2026-10-31" ||
+		!strings.Contains(signals[0].Text, "запуск заблокирован") || strings.Join(signals[0].To, ",") != "lead" {
 		t.Fatalf("запуск без записи: %v %+v", units.started, signals)
 	}
 	if tmp, err := filepath.Glob(path + ".*.tmp"); err != nil || len(tmp) != 0 {
@@ -219,7 +209,7 @@ func TestNightFallbackSaveFirst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(units.started) != 1 || len(signals) != 1 || !strings.Contains(signals[0].Text, "запустил запасной") {
+	if len(units.started) != 1 || len(signals) != 0 {
 		t.Fatalf("после починки: %v %+v", units.started, signals)
 	}
 }
@@ -239,8 +229,8 @@ func TestNightFallbackBrokenState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(units.started) != 0 || len(signals) != 1 || signals[0].Key != "dream-fallback-state:2026-10-31" ||
-		!strings.Contains(signals[0].Text, "выключен") || strings.Join(signals[0].To, ",") != "dream-master" {
+	if len(units.started) != 0 || len(signals) != 1 || signals[0].Key != "dream-night:2026-10-31" ||
+		!strings.Contains(signals[0].Text, "повторный запуск пока заблокирован") || strings.Join(signals[0].To, ",") != "lead" {
 		t.Fatalf("битое состояние: %v %+v", units.started, signals)
 	}
 }
@@ -248,14 +238,14 @@ func TestNightFallbackBrokenState(t *testing.T) {
 // Запись атомарна: файл меняется целиком через переименование временного, старое содержимое не обрезается на месте.
 func TestSaveFallbackStateAtomic(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "fallback.json")
-	if err := saveFallbackState(path, fallbackState{"2026-10-30": {Unit: "dream-terra-2026-10-30"}}); err != nil {
+	if err := saveFallbackState(path, fallbackState{"2026-10-30": {Unit: "dream-night-2026-10-30"}}); err != nil {
 		t.Fatal(err)
 	}
 	old, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := saveFallbackState(path, fallbackState{"2026-10-31": {Unit: "dream-terra-2026-10-31"}}); err != nil {
+	if err := saveFallbackState(path, fallbackState{"2026-10-31": {Unit: "dream-night-2026-10-31"}}); err != nil {
 		t.Fatal(err)
 	}
 	cur, err := os.Stat(path)
@@ -266,7 +256,7 @@ func TestSaveFallbackStateAtomic(t *testing.T) {
 		t.Fatal("файл переписан на месте, а не заменён")
 	}
 	state, err := loadFallbackState(path)
-	if err != nil || len(state) != 1 || state["2026-10-31"].Unit != "dream-terra-2026-10-31" {
+	if err != nil || len(state) != 1 || state["2026-10-31"].Unit != "dream-night-2026-10-31" {
 		t.Fatalf("прочитано: %+v %v", state, err)
 	}
 	if tmp, err := filepath.Glob(path + ".*.tmp"); err != nil || len(tmp) != 0 {
@@ -283,7 +273,7 @@ func TestNightFallbackLogOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.Mode = night.ModeAlert
-	cfg.DreamFallback = ""
+	cfg.DreamRun = ""
 	if _, err := a.fallbackStep(cfg, at("03:11"), night.Facts{}, false); err != nil {
 		t.Fatal(err)
 	}
@@ -349,7 +339,7 @@ func liveUnit(t *testing.T, code int) {
 	}
 }
 
-// Битый fallback.json после окна запасного Сна (06:10) — письма нет: о несостоявшемся Сне уже поздно.
+// Битый fallback.json после окна ночи Сна (06:10) — письма нет: о несостоявшемся Сне уже поздно.
 func TestNightFallbackBrokenStateAfterWindow(t *testing.T) {
 	units := &fakeUnits{}
 	a, cfg := fallbackApp(t, units)
@@ -406,7 +396,44 @@ func TestNightFallbackPausedNoSignals(t *testing.T) {
 	}
 }
 
-// Упавший в окне запасной запуск: «запусти сам» — только до конца окна (06:10), днём письма нет.
+// Сбой ночи, замеченный после полуночи и перезапуска, доходит лиду и при паузе следующих ночей.
+func TestNightFailureReportedUnderNextNightPause(t *testing.T) {
+	units := &fakeUnits{}
+	a, cfg := fallbackApp(t, units)
+	if _, err := a.fallbackStep(cfg, at("03:10"), night.Facts{}, false); err != nil {
+		t.Fatal(err)
+	}
+	units.st = unitStatus{Active: "failed", Sub: "failed", Result: "exit-code", Code: 3}
+	a.nightFb = nil // перезапуск демона
+	got := a.nightFallback(cfg, at("00:05").AddDate(0, 0, 1), night.Facts{DreamPaused: true}, false)
+	if len(got) != 1 || got[0].Key != "dream-night:2026-10-31" {
+		t.Fatalf("сбой прошлой ночи при паузе: %+v", got)
+	}
+}
+
+// Исход пишется на диск до снятия unit: иначе демон, упавший между ними, счёл бы удачную ночь пропавшей.
+func TestNightResultSavedBeforeClean(t *testing.T) {
+	units := &fakeUnits{st: unitStatus{Active: "active", Sub: "exited", Result: "success"}}
+	now := at("04:00")
+	state := fallbackState{"2026-10-31": {Unit: night.FallbackUnit(now), At: at("03:10")}}
+	cfg := night.Default(t.TempDir())
+	saved := false
+	save := func(s fallbackState) error {
+		if !saved && len(units.cleaned) > 0 {
+			t.Fatal("unit снят до записи исхода")
+		}
+		saved = s["2026-10-31"].Done
+		return nil
+	}
+	if signals, _ := fallbackRound(&cfg, now, night.Facts{}, state, units, "", save, false); len(signals) != 0 {
+		t.Fatalf("удачная ночь дала письмо: %+v", signals)
+	}
+	if !saved || len(units.cleaned) != 1 {
+		t.Fatalf("исход записан %v, снято %v", saved, units.cleaned)
+	}
+}
+
+// Сбой запуска даёт одно письмо за дату и после конца окна тоже.
 func TestNightFallbackFailedLaunchAfterWindow(t *testing.T) {
 	units := &fakeUnits{}
 	a, cfg := fallbackApp(t, units)
@@ -421,7 +448,7 @@ func TestNightFallbackFailedLaunchAfterWindow(t *testing.T) {
 	for _, c := range []struct {
 		clock string
 		want  int
-	}{{"06:09", 1}, {"06:10", 0}, {"10:34", 0}} {
+	}{{"06:09", 1}, {"06:10", 1}, {"10:34", 1}} {
 		a.nightFb = nil
 		signals, err := a.fallbackStep(cfg, at(c.clock), night.Facts{}, false)
 		if err != nil {

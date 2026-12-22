@@ -341,7 +341,7 @@ tk = "~/bin/tk"      # тикеты io-freeze-<класс> в проекты х�
 wrappers = ["codex", "claude", "bash", "sh", "node", "worker", "python3", "timeout", "conmon"] # имена сравниваются после нормализации регистра, точек и хвостов -N
 # Список заменяет умолчание целиком; [] выключает выбор листа и снова включает письмо io.cross по этим классам.
 # [io.owners]        # служба → сессия-хозяин; agent-*.scope, бойцы worker и временные scope с scratchpad сессии — сами
-# "adream.service" = "dream-master"
+# "adream.service" = "lead"
 quiet_bytes = 1048576  # обмен с диском за случай меньше — тихий (простой без трафика), не в письма
 cases_keep = "336h"  # срок сводок
 keep = "168h"        # срок ручных снимков
@@ -428,17 +428,15 @@ gate = "~/.local/state/queue/gate.json"
 history = "~/.local/state/chooks/limits-history.jsonl" # история лимитов Claude для aguard limit-reset-check; ворота её не читают
 tk = "~/bin/tk"
 
-# Сторож старта Сна и Дайджеста, а также зависшего окна доверия после перезапуска cl.
+# Ночь Сна: запуск команды и сторожа Дайджеста/окон доверия после перезапуска cl.
 # mode = log — только пишет «написал бы»; alert — письмо лиду и also_to (сигнал «лид не поднялся» лиду же не поможет).
 [night]
 mode = "alert"         # off | log | alert
 interval = "1m"
-dream_by = "02:50"
-dream_marker = "~/.claude/improve/runs/{date}/started"
 dream_paused = "~/.claude/improve/state/night-paused" # файл есть — статус ночи спрашивается у dream_pause_check
-dream_pause_check = ["~/.claude/improve/bin/dreamstats", "-improve", "~/.claude/improve", "-night", "{date}", "-pause-check"] # paused/legacy — Сон снят: нет письма и запасного запуска; outside/absent — как без файла; сбой — сигнал dream-pause:<дата>
-dream_fallback = "~/.claude/improve/run.sh terra"  # нет маркера к dream_fallback_by — раз за дату отдельным unit; "" — выключено
-dream_fallback_by = "03:10"
+dream_pause_check = ["~/.claude/improve/bin/dreamstats", "-improve", "~/.claude/improve", "-night", "{date}", "-pause-check"] # paused/legacy — Сон снят: нет письма и запуска; outside/absent — как без файла; сбой — сигнал dream-pause:<дата>
+dream_run = "~/.claude/improve/run.sh terra" # раз за дату в трёхчасовом окне; "" — выключено
+dream_run_by = "03:10"
 digest_by = "07:00"
 digest_marker = "~/.local/state/digest/started"
 trust_wait = "5m"

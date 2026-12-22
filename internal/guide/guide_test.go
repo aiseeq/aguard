@@ -605,7 +605,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		"forkguard.action": {"cmd/aguard/main.go:dispatch", "cmd/aguard/main.go:dispatchLate", "cmd/aguard/forkguard.go:forkguardCmd", "cmd/aguard/forkguard.go:forkguardRun", "cmd/aguard/forkguard.go:forkguardHandleResult", "cmd/aguard/forkguard.go:forkguardHandleDecision", "cmd/aguard/forkguard.go:forkguardAttempt", "cmd/aguard/forkguard.go:forkguardRunCommand", "cmd/aguard/forkguard.go:forkguardExecCommand", "cmd/aguard/forkguard_delivery.go:forkguardPCPoll", "cmd/aguard/forkguard_delivery.go:forkguardConsumePC", "cmd/aguard/forkguard_delivery.go:forkguardHandlePCEvent", "cmd/aguard/forkguard_delivery.go:forkguardStopPCWorker"},
 		"sigguard.deny":    {"cmd/aguard/sigguard.go:sigguardSend"}, "ceiling.oom": {"cmd/aguard/ceiling.go:ceilingGoneNotice"},
 		"io.bench.scope": {"cmd/aguard/io_bench.go:Stop", "cmd/aguard/io_bench.go:Signal", "cmd/aguard/io_bench.go:benchHold", "cmd/aguard/io_bench.go:runBenchHold", "cmd/aguard/io.go:ioCmd"},
-		"night.fallback": {"cmd/aguard/night_fallback.go:clean"}, "io.service": {"cmd/aguard/io_report.go:ioImport"},
+		"night.run":      {"cmd/aguard/night_fallback.go:clean"}, "io.service": {"cmd/aguard/io_report.go:ioImport"},
 		"io.dump_signal": {"cmd/aguard/io.go:ioSignal", "cmd/aguard/io.go:ioDump"}, "cl.supervise": {"cmd/cl/supervise.go:watch", "cmd/cl/supervise.go:compactSession", "cmd/cl/supervise.go:start"},
 		"cl.signal":  {"cmd/cl/supervise.go:watch", "cmd/cl/supervise.go:signalChild"},
 		"cl.console": {"cmd/cl/console.go:start", "cmd/cl/console.go:stopChild"}, "track.check.cleanup": {"internal/track/check.go:stopChild", "internal/track/check.go:Check"},

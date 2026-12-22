@@ -941,16 +941,19 @@ func TestQuietNightDoesNotWarnOrRecordEmailFailure(t *testing.T) {
 	a, log := quietObservedApp(t)
 	writeQuietState(t, a, time.Now().Add(time.Hour))
 	_ = liveLead(t, a)
+	a.units = &fakeUnits{startErr: errors.New("systemd-run: failed")}
 	if err := os.MkdirAll(a.dir("night"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	cfg := night.Default(a.home)
-	cfg.Lead, cfg.DreamBy, cfg.DreamFallback = "lead", "00:00", ""
-	cfg.DreamFallbackBy = "23:59" // окно письма о Сне — до 23:59+3 ч: тест не зависит от часа запуска
-	cfg.AlsoTo, cfg.DreamTo = nil, nil
-	cfg.DreamMarker = filepath.Join(a.home, "absent-dream-marker")
+	cfg.Lead = "lead"
+	cfg.DreamRunBy = pastFallbackBy()
+	cfg.AlsoTo = nil
 	cfg.DigestBy, cfg.DigestMarker = "23:59", filepath.Join(a.home, "digest-marker")
 	if err := os.WriteFile(cfg.DigestMarker, []byte(time.Now().Format("2006-01-02")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(a.dir("activity"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.nightRound(t.Context(), &cfg, false); err != nil {

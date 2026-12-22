@@ -111,22 +111,14 @@ func ioGuideKind(why ioroute.Why) guide.Kind {
 
 func nightGuideKind(key string) guide.Kind {
 	switch {
-	case strings.HasPrefix(key, "dream:"):
-		return "night.dream"
 	case strings.HasPrefix(key, "dream-pause:"):
 		return "night.dream_pause"
 	case strings.HasPrefix(key, "digest:"):
 		return "night.digest"
 	case strings.HasPrefix(key, "trust:"):
 		return "night.trust"
-	case strings.HasPrefix(key, "dream-fallback-blocked:"):
-		return "night.fallback_blocked"
-	case strings.HasPrefix(key, "dream-fallback-end:"):
-		return "night.fallback_end"
-	case strings.HasPrefix(key, "dream-fallback-state:"):
-		return "night.fallback_state"
-	case strings.HasPrefix(key, "dream-fallback:"):
-		return "night.fallback"
+	case strings.HasPrefix(key, "dream-night:"):
+		return "night.dream_run"
 	default:
 		return "night.other"
 	}

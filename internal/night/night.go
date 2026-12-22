@@ -17,8 +17,6 @@ import (
 type Config struct {
 	Mode        string          `toml:"mode"`
 	Interval    policy.Duration `toml:"interval"`
-	DreamBy     string          `toml:"dream_by"`
-	DreamMarker string          `toml:"dream_marker"`
 	DreamPaused string          `toml:"dream_paused"`
 	// DreamPauseCheck — статус паузы за ночь {date}: dreamstats -pause-check печатает одно из четырёх слов (PauseHolds),
 	// код 2 при битом файле (~/git/dream/docs/night-pause.md). Разбор дат один — в dream; зовётся, только если файл есть.
@@ -27,15 +25,11 @@ type Config struct {
 	DigestMarker    string          `toml:"digest_marker"`
 	TrustWait       policy.Duration `toml:"trust_wait"`
 	AlsoTo          []string        `toml:"also_to"` // кроме лида: сигнал «лид не поднялся» лиду же не поможет
-	// DreamTo — хозяева ночного прогона: сигнал о Сне идёт и им (лид только шлёт таймер; Сон ведёт dream-master,
-	// ~/git/dream/CLAUDE.md, «Хозяин»).
-	DreamTo []string `toml:"dream_to"`
-	// DreamFallback — запасной Сон без Claude (decisions.md more-terra, пользователь 30.10 10:44; тикет лида
-	// more-terra-1030): нет маркера к DreamFallbackBy — команда раз за дату в своём unit; пусто — выключено.
-	DreamFallback   string `toml:"dream_fallback"`
-	DreamFallbackBy string `toml:"dream_fallback_by"`
-	Lead            string `toml:"-"`
-	SendAuth        bool   `toml:"-"`
+	// DreamRun — команда ночи Сна; пусто — ночь не запускается.
+	DreamRun   string `toml:"dream_run"`
+	DreamRunBy string `toml:"dream_run_by"`
+	Lead       string `toml:"-"`
+	SendAuth   bool   `toml:"-"`
 }
 
 const (
@@ -46,60 +40,49 @@ const (
 
 // Default returns ночной сторож по умолчанию.
 func Default(home string) Config {
-	return Config{Mode: ModeAlert, Interval: policy.Duration(time.Minute), DreamBy: "02:50",
-		DreamMarker: filepath.Join(home, ".claude/improve/runs/{date}/started"), DreamPaused: filepath.Join(home, ".claude/improve/state/night-paused"), DigestBy: "07:00",
+	return Config{Mode: ModeAlert, Interval: policy.Duration(time.Minute),
+		DreamPaused: filepath.Join(home, ".claude/improve/state/night-paused"), DigestBy: "07:00",
 		DigestMarker: filepath.Join(home, ".local/state/digest/started"), TrustWait: policy.Duration(5 * time.Minute),
 		DreamPauseCheck: []string{"~/.claude/improve/bin/dreamstats", "-improve", "~/.claude/improve", "-night", "{date}", "-pause-check"},
-		AlsoTo:          []string{"git-admin"}, DreamTo: []string{"dream-master"},
-		DreamFallback: "~/.claude/improve/run.sh terra", DreamFallbackBy: "03:10"}
+		AlsoTo:          []string{"git-admin"},
+		DreamRun:        "~/.claude/improve/run.sh terra", DreamRunBy: "03:10"}
 }
 
-// FallbackWindow — сколько после dream_fallback_by ещё запускать запасной Сон: он идёт до ~08:30, позже ночи не
-// хватит, а демон, поднятый днём, не должен начинать ночь за дату без маркера.
+// FallbackWindow — окно после времени запуска ночи Сна, в котором разрешён запуск за местную дату.
 const FallbackWindow = 3 * time.Hour
 
-// PrevGrace — сколько после конца прошлой ночи её живой ведущий ещё успевает начать новую сам.
-const PrevGrace = 15 * time.Minute
-
-// UnledMarkers — файлы рядом со started: ночь начала Terra (`run.sh terra`, конец за ней никто не ставит) или её сняли.
-var UnledMarkers = []string{"started-by-terra.txt", "not-started.txt"}
-
-// FallbackDue — пора запускать запасной Сон: команда задана, маркера нет, прошлая ночь не идёт, срок прошёл не дальше
-// FallbackWindow. Прошлая ночь кончилась внутри окна — запасной Сон стартует через PrevGrace.
+// FallbackDue — пора запускать ночь Сна за дату. Маркеры Claude и предыдущих ночей не участвуют.
 func FallbackDue(now time.Time, cfg Config, facts Facts) bool {
-	if cfg.DreamFallback == "" || facts.DreamMarker || facts.DreamPaused || facts.DreamPrevRunning {
+	if cfg.DreamRun == "" || facts.DreamPaused {
 		return false
 	}
-	t := fallbackBy(cfg)
-	start := time.Date(now.Year(), now.Month(), now.Day(), t.Hour(), t.Minute(), 0, 0, now.Location())
-	return !now.Before(start) && now.Before(fallbackEnd(start))
+	end := FallbackEndAt(now, cfg)
+	return !now.Before(end.Add(-FallbackWindow)) && now.Before(end)
 }
 
-// FallbackDeadline — до какого времени суток запасной Сон ещё запускается («06:10»).
+// FallbackDeadline — до какого времени суток ночь Сна ещё запускается («06:10»).
 func FallbackDeadline(cfg Config) string {
 	return fallbackBy(cfg).Add(FallbackWindow).Format("15:04")
 }
 
-func fallbackEnd(start time.Time) time.Time { return start.Add(FallbackWindow) }
-
-// FallbackEndAt — конец окна запасного Сна за местную дату now: позже о несостоявшемся Сне не пишем.
+// FallbackEndAt — конец окна ночи Сна за местную дату now: позже о несостоявшемся Сне не пишем.
 func FallbackEndAt(now time.Time, cfg Config) time.Time {
 	t := fallbackBy(cfg)
 	start := time.Date(now.Year(), now.Month(), now.Day(), t.Hour(), t.Minute(), 0, 0, now.Location())
-	return fallbackEnd(start)
+	return start.Add(FallbackWindow)
 }
 
 func fallbackBy(cfg Config) time.Time {
-	t, err := time.Parse("15:04", cfg.DreamFallbackBy)
+	t, err := time.Parse("15:04", cfg.DreamRunBy)
 	if err != nil {
-		panic(fmt.Sprintf("night: время %q прошло Validate: %v", cfg.DreamFallbackBy, err))
+		panic(fmt.Sprintf("night: время %q прошло Validate: %v", cfg.DreamRunBy, err))
 	}
 	return t
 }
 
-// FallbackUnit — unit запасного Сна за местную дату now.
+// FallbackUnit — unit ночи Сна за местную дату now.
 func FallbackUnit(now time.Time) string {
-	return "dream-terra-" + now.Format("2006-01-02")
+	return "dream-night-" + now.Format("2006-01-02")
 }
 
 // Recipients — лид и also_to без повторов, лид первым.
@@ -121,16 +104,15 @@ func (c *Config) Validate(home string) error {
 	if c.Interval.D() < 10*time.Second || c.TrustWait.D() < 0 {
 		return fmt.Errorf("night.interval >= 10s, night.trust_wait >= 0")
 	}
-	if !validClock(c.DreamBy) || !validClock(c.DigestBy) {
-		return fmt.Errorf("night.dream_by и night.digest_by должны быть ЧЧ:ММ")
+	if !validClock(c.DigestBy) {
+		return fmt.Errorf("night.digest_by должно быть ЧЧ:ММ")
 	}
-	if !validClock(c.DreamFallbackBy) {
-		return fmt.Errorf("night.dream_fallback_by должно быть ЧЧ:ММ")
+	if !validClock(c.DreamRunBy) {
+		return fmt.Errorf("night.dream_run_by должно быть ЧЧ:ММ")
 	}
-	if slices.Contains(c.AlsoTo, "") || slices.Contains(c.DreamTo, "") {
-		return fmt.Errorf("night.also_to, night.dream_to: пустое имя сессии")
+	if slices.Contains(c.AlsoTo, "") {
+		return fmt.Errorf("night.also_to: пустое имя сессии")
 	}
-	c.DreamMarker = policy.ExpandHome(c.DreamMarker, home)
 	c.DreamPaused = policy.ExpandHome(c.DreamPaused, home)
 	if len(c.DreamPauseCheck) == 0 || !slices.Contains(c.DreamPauseCheck, "{date}") {
 		return fmt.Errorf("night.dream_pause_check: команда статуса паузы с {date}")
@@ -146,12 +128,8 @@ func validClock(s string) bool { _, err := time.Parse("15:04", s); return err ==
 
 // Facts — уже прочитанные наблюдателем данные, пригодные для чистой проверки.
 type Facts struct {
-	DreamMarker bool
-	// DreamPrevRunning — прошлую ночь ведёт живая сессия из dream_to (или кончила её меньше PrevGrace назад): она доведёт
-	// её и начнёт новую сама, запасной Сон поверх неё шёл бы вторым.
-	DreamPrevRunning bool
-	DreamPaused      bool
-	DreamPausedBy    string
+	DreamPaused   bool
+	DreamPausedBy string
 	// DreamPauseErr — файл паузы есть, а статус за ночь не получен (битый файл, сбой команды): ночь держится, как при
 	// паузе, сигнал — хозяевам Сна.
 	DreamPauseErr string
@@ -159,7 +137,7 @@ type Facts struct {
 	TrustEvents   []cllog.TrustEvent
 }
 
-// Signal — срабатывание с ключом дедупликации и текстом для человека; To — адресаты сверх Recipients.
+// Signal — срабатывание с ключом дедупликации и текстом для человека; To — свои адресаты вместо Recipients.
 type Signal struct {
 	Key, Text string
 	To        []string
@@ -169,30 +147,9 @@ type Signal struct {
 func Check(now time.Time, cfg Config, facts Facts) []Signal {
 	date := now.Format("2006-01-02")
 	var out []Signal
-	if due(now, cfg.DreamBy) && !facts.DreamMarker && !facts.DreamPaused && now.Before(FallbackEndAt(now, cfg)) {
-		fallback := ""
-		if cfg.DreamFallback != "" {
-			fallback = fmt.Sprintf(" В %s без маркера aguard сам запустит `%s` (unit %s).", cfg.DreamFallbackBy, cfg.DreamFallback, FallbackUnit(now))
-			if facts.DreamPrevRunning {
-				fallback = fmt.Sprintf(" Запасной Сон `%s` ждёт конца прошлой ночи: стартует через %d мин после него, если новой ночи нет, но не раньше %s и не позже %s.",
-					cfg.DreamFallback, int(PrevGrace.Minutes()), cfg.DreamFallbackBy, FallbackDeadline(cfg))
-			}
-		}
-		cause := ""
-		if facts.DreamPrevRunning {
-			prev := now.AddDate(0, 0, -1)
-			cause = fmt.Sprintf("Прошлая ночь %s ещё идёт или только что кончилась (конец — %s), её ведущий жив: вероятно, дело в ней. ",
-				prev.Format("2006-01-02"), DreamFinishedPath(cfg, prev))
-		}
-		out = append(out, Signal{Key: "dream:" + date, To: cfg.DreamTo, Text: fmt.Sprintf("Сон не стартовал к %s: нет %s. %s"+
-			"Звенья: таймер Сна у %s (CronList; окно доверия, лимит, упавшая консоль) и сессия %s. "+
-			"%s: сначала проверь, не идёт ли он уже (открытый тикет dream-run-%s в ~/git/dream, ход лида или мастера сна: маркер пишет только шаг 4), "+
-			"и только потом запусти Сон сам по скиллу dream.%s", cfg.DreamBy, DreamPath(cfg, now), cause, cfg.Lead, strings.Join(cfg.DreamTo, ", "),
-			strings.Join(cfg.DreamTo, ", "), now.Format("0102"), fallback)})
-	}
 	if facts.DreamPauseErr != "" {
-		out = append(out, Signal{Key: "dream-pause:" + date, To: cfg.DreamTo, Text: fmt.Sprintf("Файл паузы Сна %s не разобран за ночь %s: %s. "+
-			"aguard держит ночь как снятую: сигнала «Сон не стартовал» и запасного Сна нет. Поправь файл (формат — ~/git/dream/docs/night-pause.md) или удали его.",
+		out = append(out, Signal{Key: "dream-pause:" + date, To: []string{cfg.Lead}, Text: fmt.Sprintf("Файл паузы ночи Сна %s не разобран за ночь %s: %s. "+
+			"aguard держит ночь на паузе; поправь файл или удали его.",
 			cfg.DreamPaused, date, facts.DreamPauseErr)})
 	}
 	if due(now, cfg.DigestBy) && !strings.Contains(facts.DigestText, date) {
@@ -214,16 +171,6 @@ func Check(now time.Time, cfg Config, facts Facts) []Signal {
 		out = append(out, Signal{Key: key, Text: text})
 	}
 	return out
-}
-
-// DreamPath — маркер старта Сна за местную дату now.
-func DreamPath(cfg Config, now time.Time) string {
-	return strings.ReplaceAll(cfg.DreamMarker, "{date}", now.Format("2006-01-02"))
-}
-
-// DreamFinishedPath — маркер конца Сна за местную дату now: рядом с маркером старта.
-func DreamFinishedPath(cfg Config, now time.Time) string {
-	return filepath.Join(filepath.Dir(DreamPath(cfg, now)), "finished")
 }
 
 // due — местное время now не раньше clock (ЧЧ:ММ, проверено Validate) того же дня.

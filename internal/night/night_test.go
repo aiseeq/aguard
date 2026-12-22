@@ -43,63 +43,44 @@ func TestValidateExpandsDreamPausedHome(t *testing.T) {
 	}
 }
 
-func TestCheckMarkers(t *testing.T) {
-	cases := []struct {
-		name  string
-		now   time.Time
-		facts Facts
-		key   string
-	}{
-		{"до Сна", local(2, 49), Facts{}, ""},
-		{"Сон без маркера", local(2, 51), Facts{}, "dream:2026-10-28"},
-		{"Сон с маркером", local(2, 51), Facts{DreamMarker: true}, ""},
-		{"Сон снят", local(2, 51), Facts{DreamPaused: true}, ""},
-		{"Дайджест с датой вчера", local(7, 1), Facts{DreamMarker: true, DigestText: "2026-10-27"}, "digest:2026-10-28"},
-		{"Дайджест с сегодняшней датой", local(7, 1), Facts{DreamMarker: true, DigestText: "done 2026-10-28"}, ""},
-		{"Дайджест без файла", local(7, 1), Facts{DreamMarker: true}, "digest:2026-10-28"},
+func TestCheckDigestMarker(t *testing.T) {
+	cases := []struct{ name, text, key string }{
+		{"вчера", "2026-10-27", "digest:2026-10-28"},
+		{"сегодня", "done 2026-10-28", ""},
+		{"нет файла", "", "digest:2026-10-28"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := Check(tc.now, testConfig(), tc.facts)
-			if tc.key == "" && len(got) != 0 {
-				t.Fatalf("лишнее: %+v", got)
-			}
-			if tc.key != "" && (len(got) != 1 || got[0].Key != tc.key) {
-				t.Fatalf("получено %+v, ключ %s", got, tc.key)
+			got := Check(local(7, 1), testConfig(), Facts{DigestText: tc.text})
+			if tc.key == "" && len(got) != 0 || tc.key != "" && (len(got) != 1 || got[0].Key != tc.key) {
+				t.Fatalf("%+v", got)
 			}
 		})
 	}
 }
 
-func TestDreamSignalWindowAndFallbackPause(t *testing.T) {
+func TestFallbackWindowAndPause(t *testing.T) {
 	cfg := testConfig()
-	cfg.DreamBy = "02:50"
-	cfg.DreamFallbackBy = "03:10"
-	if got := Check(local(2, 51), cfg, Facts{}); len(got) != 1 || got[0].Key != "dream:2026-10-28" {
-		t.Fatalf("сигнал сразу после dream_by: %+v", got)
+	cfg.DreamRunBy = "03:10"
+	for _, tc := range []struct {
+		clock string
+		want  bool
+	}{{"03:09", false}, {"03:10", true}, {"06:09", true}, {"06:10", false}, {"06:11", false}} {
+		if got := FallbackDue(localClock(tc.clock), cfg, Facts{}); got != tc.want {
+			t.Errorf("%s: got %v want %v", tc.clock, got, tc.want)
+		}
 	}
-	if got := Check(local(6, 11), cfg, Facts{}); len(got) != 0 {
-		t.Fatalf("сигнал после окна запасного Сна: %+v", got)
+	if FallbackDue(localClock("03:11"), cfg, Facts{DreamPaused: true}) {
+		t.Fatal("ночь запустилась на паузе")
 	}
-	if got := Check(local(6, 9), cfg, Facts{}); len(got) != 1 {
-		t.Fatalf("нет сигнала за минуту до конца окна: %+v", got)
+}
+
+func localClock(clock string) time.Time {
+	t, err := time.ParseInLocation("15:04", clock, local(0, 0).Location())
+	if err != nil {
+		panic(err)
 	}
-	if got := Check(local(6, 10), cfg, Facts{}); len(got) != 0 {
-		t.Fatalf("сигнал ровно на конце окна: %+v", got)
-	}
-	if !FallbackDue(local(3, 11), cfg, Facts{}) {
-		t.Fatal("запасной Сон не наступил без паузы")
-	}
-	if !FallbackDue(local(6, 9), cfg, Facts{}) || FallbackDue(local(6, 10), cfg, Facts{}) {
-		t.Fatal("конец окна запасного Сна: 06:09 — да, 06:10 — нет")
-	}
-	facts := Facts{DreamPaused: true}
-	if FallbackDue(local(3, 11), cfg, facts) {
-		t.Fatal("запасной Сон наступил при паузе")
-	}
-	if got := Check(local(3, 11), cfg, facts); len(got) != 0 {
-		t.Fatalf("сигнал при паузе: %+v", got)
-	}
+	return time.Date(2026, 10, 28, t.Hour(), t.Minute(), 0, 0, local(0, 0).Location())
 }
 
 func TestCheckTrust(t *testing.T) {
@@ -118,7 +99,7 @@ func TestCheckTrust(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := Check(tc.now, testConfig(), Facts{DreamMarker: true, DigestText: "2026-10-28", TrustEvents: []cllog.TrustEvent{tc.event}})
+			got := Check(tc.now, testConfig(), Facts{DigestText: "2026-10-28", TrustEvents: []cllog.TrustEvent{tc.event}})
 			if (len(got) == 1) != tc.want {
 				t.Fatalf("сигналы %+v, ждали %v", got, tc.want)
 			}
@@ -140,7 +121,7 @@ func TestCheckTrustMessageDependsOnConfirmation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := event
 			e.Confirmed = tc.confirmed
-			signals := Check(local(0, 44), cfg, Facts{DreamMarker: true, DigestText: "2026-10-28", TrustEvents: []cllog.TrustEvent{e}})
+			signals := Check(local(0, 44), cfg, Facts{DigestText: "2026-10-28", TrustEvents: []cllog.TrustEvent{e}})
 			if len(signals) != 1 || !strings.Contains(signals[0].Text, tc.want) || strings.Contains(signals[0].Text, tc.absent) {
 				t.Fatalf("сигналы=%+v, ожидали %q без %q", signals, tc.want, tc.absent)
 			}
@@ -150,7 +131,7 @@ func TestCheckTrustMessageDependsOnConfirmation(t *testing.T) {
 
 func TestCheckAccountDialogStallUsesNightTrustRoute(t *testing.T) {
 	e := cllog.TrustEvent{At: local(0, 38), Name: "cl-test-session", Dir: "account dialog", AccountDialog: true}
-	signals := Check(local(0, 44), testConfig(), Facts{DreamMarker: true, DigestText: "2026-10-28", TrustEvents: []cllog.TrustEvent{e}})
+	signals := Check(local(0, 44), testConfig(), Facts{DigestText: "2026-10-28", TrustEvents: []cllog.TrustEvent{e}})
 	if len(signals) != 1 || !strings.Contains(signals[0].Text, "окно смены учётки") || !strings.Contains(signals[0].Text, "консоль cl") || !strings.Contains(signals[0].Text, e.Name) {
 		t.Fatalf("застой учётки не прошёл обычный ночной путь письма: %+v", signals)
 	}
@@ -166,31 +147,12 @@ func TestMachineMasterTrustEventsFromNovember17Log(t *testing.T) {
 		t.Fatalf("bad=%d err=%v", bad, err)
 	}
 	cfg := testConfig()
-	cfg.DreamBy, cfg.DigestBy = "23:59", "23:59"
+	cfg.DigestBy = "23:59"
 	now := time.Date(2026, 11, 17, 12, 2, 31, 0, time.FixedZone("CET", 3600))
-	signals := Check(now, cfg, Facts{DreamMarker: true, DigestText: "2026-11-17", TrustEvents: events})
+	signals := Check(now, cfg, Facts{DigestText: "2026-11-17", TrustEvents: events})
 	for _, signal := range signals {
 		if strings.HasPrefix(signal.Key, "trust:machine-master:") {
 			t.Fatalf("ложный сигнал trust по machine-master: %+v", signal)
 		}
-	}
-}
-
-// Прошлая ночь ещё идёт: письмо о нестартовавшем Сне называет её и не обещает запасной Сон в 03:10.
-func TestDreamSignalNamesPreviousNight(t *testing.T) {
-	cfg := Default("/home/u")
-	cfg.DigestBy = "23:59"
-	signals := Check(local(3, 0), cfg, Facts{DreamPrevRunning: true})
-	if len(signals) != 1 {
-		t.Fatalf("%+v", signals)
-	}
-	text := signals[0].Text
-	for _, want := range []string{"Прошлая ночь", "/finished", "ждёт конца прошлой ночи", "не позже 06:10"} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("нет %q в письме: %s", want, text)
-		}
-	}
-	if strings.Contains(text, "aguard сам запустит") {
-		t.Fatalf("письмо обещает запуск в срок: %s", text)
 	}
 }

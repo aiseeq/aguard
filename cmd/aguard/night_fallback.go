@@ -15,10 +15,10 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/night"
+	"github.com/aiseeq/aguard/internal/record"
 )
 
-// fallbackRun — запасной Сон за дату (night.dream_fallback): запускается один раз, даже если упал; конец unit —
-// второй сигнал с кодом и хвостом журнала.
+// fallbackRun — ночь Сна за дату; сохраняет исход для сообщения о сбое.
 type fallbackRun struct {
 	Unit    string    `json:"unit"`
 	At      time.Time `json:"at"`
@@ -128,10 +128,7 @@ func (systemdUnits) clean(unit string) error {
 	return nil
 }
 
-// fallbackRound — запустить запасной Сон, если пора, и проверить идущие; signals — по каждому запуску за сутки (доставку
-// и повтор неудачной ведёт dispatchNight по ключу). save — состояние на диск до запуска: упавший демон не запустит
-// второй раз; не записалось — запуска нет, письмо о том, что запускать руками. Запуск и конец unit — тоже на диск;
-// сбой этой записи — заметка: в памяти верно, а после перезапуска демона конец придёт снова под тем же ключом письма.
+// fallbackRound — запускает ночь Сна и сообщает только об ошибке запуска или ненулевом исходе unit.
 // log — mode=log: только «запустил бы».
 func fallbackRound(cfg *night.Config, now time.Time, facts night.Facts, state fallbackState, runner unitRunner, dir string,
 	save func(fallbackState) error, log bool) ([]night.Signal, []string) {
@@ -140,24 +137,21 @@ func fallbackRound(cfg *night.Config, now time.Time, facts night.Facts, state fa
 	if _, launched := state[date]; !launched && night.FallbackDue(now, *cfg, facts) {
 		unit := night.FallbackUnit(now)
 		if log {
-			return nil, []string{fmt.Sprintf("запустил бы %s: %s", unit, cfg.DreamFallback)}
+			return nil, []string{fmt.Sprintf("запустил бы %s: %s", unit, cfg.DreamRun)}
 		}
 		state[date] = fallbackRun{Unit: unit, At: now}
 		if err := save(state); err != nil {
 			delete(state, date)
-			return []night.Signal{{Key: "dream-fallback-blocked:" + date, To: cfg.DreamTo, Text: fmt.Sprintf(
-					"Сон не стартовал к %s (нет маркера), а запасной Сон я пока не запустил: не записывается состояние (%v) — без "+
-						"записи запуск мог бы повториться. Пробую каждую минуту и запущу сам, как только запись пройдёт (до %s); не ждёшь — "+
-						"запусти `%s` сам: при начатом Сне (started или тикет dream-run) он выходит, второго прогона не будет.",
-					cfg.DreamFallbackBy, err, night.FallbackDeadline(*cfg), cfg.DreamFallback)}},
+			return []night.Signal{{Key: "dream-night:" + date, To: []string{cfg.Lead}, Text: fmt.Sprintf(
+					"Ночь Сна не запущена: не удалось сохранить защиту от повтора (%v). Исправь файл состояния; запуск заблокирован.", err)}},
 				[]string{"не запустил " + unit + ": " + err.Error()}
 		}
 		rec := state[date]
-		if err := runner.start(unit, dir, cfg.DreamFallback); err != nil {
+		if err := runner.start(unit, dir, cfg.DreamRun); err != nil {
 			rec.Err = err.Error()
 		}
 		state[date] = rec
-		notes = append(notes, fmt.Sprintf("запустил %s: %s (%s)", unit, cfg.DreamFallback, orDash(rec.Err)))
+		notes = append(notes, fmt.Sprintf("запустил %s: %s %s", unit, cfg.DreamRun, rec.Err))
 	}
 	var signals []night.Signal
 	for _, d := range slices.Sorted(maps.Keys(state)) {
@@ -168,25 +162,25 @@ func fallbackRound(cfg *night.Config, now time.Time, facts night.Facts, state fa
 				notes = append(notes, err.Error())
 			} else if st.finished() {
 				rec.Done, rec.Lost, rec.Code, rec.Result, rec.EndedAt = true, st.lost(), st.Code, st.Result, now
-				rec.Tail = runner.tail(rec.Unit)
 				if rec.Lost {
 					rec.Code, rec.Result = 0, ""
-				} else if err := runner.clean(rec.Unit); err != nil {
-					notes = append(notes, err.Error())
+				}
+				if rec.Lost || rec.Code != 0 {
+					rec.Tail = runner.tail(rec.Unit)
 				}
 				state[d] = rec
+				// исход — на диск до снятия unit: демон, упавший между ними, принял бы снятый unit за пропавший
+				if err := save(state); err != nil {
+					notes = append(notes, "состояние не записано: "+err.Error())
+				} else if !rec.Lost {
+					if err := runner.clean(rec.Unit); err != nil {
+						notes = append(notes, err.Error())
+					}
+				}
 				notes = append(notes, fmt.Sprintf("%s кончился: код %d, %s, пропал %v", rec.Unit, rec.Code, rec.Result, rec.Lost))
 			}
 		}
-		if now.Sub(rec.At) <= 24*time.Hour {
-			for _, s := range fallbackSignals(cfg, d, rec) {
-				// «запуск не вышел, запусти сам» после окна уже ничего не спасёт; отчёты о прошедшем запуске — сутки
-				if rec.Err != "" && s.Key == "dream-fallback:"+d && !now.Before(night.FallbackEndAt(rec.At, *cfg)) {
-					continue
-				}
-				signals = append(signals, s)
-			}
-		}
+		signals = append(signals, fallbackSignals(cfg, d, rec)...)
 	}
 	if len(notes) > 0 {
 		if err := save(state); err != nil {
@@ -196,33 +190,19 @@ func fallbackRound(cfg *night.Config, now time.Time, facts night.Facts, state fa
 	return signals, notes
 }
 
-// fallbackSignals — «запасной Сон запущен» (или не запустился) и, когда кончился, — код и хвост журнала.
+// fallbackSignals — одно письмо лидеру только при сбое запуска или завершения.
 func fallbackSignals(cfg *night.Config, date string, rec fallbackRun) []night.Signal {
-	text := fmt.Sprintf("Сон не стартовал к %s (нет маркера) — запустил запасной: `%s`, unit %s. Смотреть: systemctl --user status %s; "+
-		"journalctl --user -u %s. Повторно за %s не запущу.", cfg.DreamFallbackBy, cfg.DreamFallback, rec.Unit, rec.Unit, rec.Unit, date)
+	var text string
 	if rec.Err != "" {
-		text = fmt.Sprintf("Сон не стартовал к %s (нет маркера), а запасной запуск не вышел: %s. Повторно за %s не запущу — "+
-			"запусти сам: `%s`.", cfg.DreamFallbackBy, rec.Err, date, cfg.DreamFallback)
+		text = fmt.Sprintf("Ночь Сна: запуск `%s` не вышел: %s. Повторно за %s не запущу.", cfg.DreamRun, rec.Err, date)
+	} else if rec.Lost {
+		text = fmt.Sprintf("Ночь Сна: unit %s пропал из systemd к %s. Хвост журнала:\n%s", rec.Unit, rec.EndedAt.Format("15:04"), rec.Tail)
+	} else if rec.Done && rec.Code != 0 {
+		text = fmt.Sprintf("Ночь Сна: unit %s завершился с кодом %d (%s). Хвост журнала:\n%s", rec.Unit, rec.Code, rec.Result, rec.Tail)
+	} else {
+		return nil
 	}
-	out := []night.Signal{{Key: "dream-fallback:" + date, To: cfg.DreamTo, Text: text}}
-	switch {
-	case rec.Lost:
-		out = append(out, night.Signal{Key: "dream-fallback-end:" + date, To: cfg.DreamTo, Text: fmt.Sprintf(
-			"Запасной Сон (%s) пропал из systemd к %s (перезагрузка или снят руками) — кода нет, кончился ли он, не знаю. "+
-				"Хвост журнала:\n%s", rec.Unit, rec.EndedAt.Format("15:04"), rec.Tail)})
-	case rec.Done:
-		out = append(out, night.Signal{Key: "dream-fallback-end:" + date, To: cfg.DreamTo, Text: fmt.Sprintf(
-			"Запасной Сон (%s) кончился в %s: код %d, %s. Хвост журнала:\n%s", rec.Unit, rec.EndedAt.Format("15:04"), rec.Code,
-			rec.Result, rec.Tail)})
-	}
-	return out
-}
-
-func orDash(s string) string {
-	if s == "" {
-		return "ok"
-	}
-	return s
+	return []night.Signal{{Key: "dream-night:" + date, To: []string{cfg.Lead}, Text: text}}
 }
 
 func loadFallbackState(path string) (fallbackState, error) {
@@ -231,11 +211,11 @@ func loadFallbackState(path string) (fallbackState, error) {
 		return fallbackState{}, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("запасной Сон: %w", err)
+		return nil, fmt.Errorf("ночь Сна: %w", err)
 	}
 	state := fallbackState{}
 	if err := json.Unmarshal(b, &state); err != nil {
-		return nil, fmt.Errorf("запасной Сон %s: %w", path, err)
+		return nil, fmt.Errorf("ночь Сна %s: %w", path, err)
 	}
 	return state, nil
 }
@@ -243,28 +223,14 @@ func loadFallbackState(path string) (fallbackState, error) {
 func saveFallbackState(path string, state fallbackState) error {
 	b, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
-		return fmt.Errorf("запасной Сон: %w", err)
+		return fmt.Errorf("ночь Сна: %w", err)
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("запасной Сон: %w", err)
+		return fmt.Errorf("ночь Сна: %w", err)
 	}
 	// атомарно: обрезанный при сбое файл не читается, а без чтения шаг не запускает ничего
-	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return fmt.Errorf("запасной Сон: %w", err)
-	}
-	_, werr := f.Write(append(b, '\n'))
-	if cerr := f.Close(); werr == nil {
-		werr = cerr
-	}
-	if werr == nil {
-		werr = os.Rename(f.Name(), path)
-	}
-	if werr != nil {
-		if rerr := os.Remove(f.Name()); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
-			werr = errors.Join(werr, rerr)
-		}
-		return fmt.Errorf("запасной Сон: %w", werr)
+	if err := record.WriteFileAtomic(path, append(b, '\n'), 0o600); err != nil {
+		return fmt.Errorf("ночь Сна: %w", err)
 	}
 	return nil
 }

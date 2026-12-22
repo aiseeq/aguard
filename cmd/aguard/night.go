@@ -37,7 +37,7 @@ type nightFailure struct {
 	Err          error
 }
 
-// dispatchNight шлёт каждый сигнал каждому адресату to и его собственным (Signal.To), которому он ещё не дошёл;
+// dispatchNight шлёт каждый сигнал каждому адресату to (или своим из Signal.To), которому он ещё не дошёл;
 // дошедшему не повторяется, неудачный — в следующий проход.
 func dispatchNight(state nightState, signals []night.Signal, to []string, now time.Time, send func(string, string, string) error) (nightState, []nightFailure) {
 	var failed []nightFailure
@@ -46,7 +46,11 @@ func dispatchNight(state nightState, signals []night.Signal, to []string, now ti
 		if rec.Channels == nil {
 			rec.Channels = map[string]time.Time{}
 		}
-		for _, channel := range nightAddressees(to, s.To) {
+		addressees := to
+		if len(s.To) > 0 {
+			addressees = s.To
+		}
+		for _, channel := range addressees {
 			if _, ok := rec.Channels[channel]; ok {
 				continue
 			}
@@ -178,7 +182,7 @@ func (a *app) nightPausedLine(now time.Time, facts night.Facts) error {
 	if strings.TrimSpace(string(b)) == date {
 		return nil
 	}
-	a.log.Info("aguard night: Сон снят, письма и запасного Сна нет", "by", facts.DreamPausedBy)
+	a.log.Info("aguard night: Сон снят, письма и ночи Сна нет", "by", facts.DreamPausedBy)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("night: отметка строки о снятом Сне: %w", err)
 	}
@@ -207,11 +211,11 @@ func (a *app) nightStateForRound(now time.Time) (string, nightState, error) {
 
 // nightDry — печать прохода без отправки.
 func (a *app) nightDry(cfg *night.Config, now time.Time, facts night.Facts, signals []night.Signal) {
-	fmt.Fprintf(a.out, "Сон %s: маркер %s; Дайджест %s: дата %s в %s; окон доверия за сутки %d\n", cfg.DreamBy,
-		map[bool]string{true: "есть", false: "нет"}[facts.DreamMarker], cfg.DigestBy,
+	fmt.Fprintf(a.out, "Ночь Сна: запуск %s, окно до %s; Дайджест %s: дата %s в %s; окон доверия за сутки %d\n", cfg.DreamRunBy,
+		night.FallbackDeadline(*cfg), cfg.DigestBy,
 		map[bool]string{true: "есть", false: "нет"}[strings.Contains(facts.DigestText, now.Format("2006-01-02"))],
 		cfg.DigestMarker, recentTrust(facts.TrustEvents, now))
-	fmt.Fprintf(a.out, "адресаты: %s; Сон — ещё %s\n", strings.Join(cfg.Recipients(), ", "), strings.Join(cfg.DreamTo, ", "))
+	fmt.Fprintf(a.out, "адресаты: %s\n", strings.Join(cfg.Recipients(), ", "))
 	for _, e := range facts.TrustEvents {
 		if now.Sub(e.At) <= 24*time.Hour {
 			fmt.Fprintf(a.out, "  %s %s %s подтверждено=%v поднялась=%s\n", e.At.Format("15:04:05"), e.Name, e.Dir, e.Confirmed,
@@ -223,22 +227,23 @@ func (a *app) nightDry(cfg *night.Config, now time.Time, facts night.Facts, sign
 	}
 }
 
-// nightFallback — запасной Сон (night.dream_fallback): запуск, если пора, наблюдение за unit и сигналы о нём. dry —
+// nightFallback — ночь Сна: запуск в окне, наблюдение за unit и сигналы только о сбое. dry —
 // только печать, mode=log — журнал «запустил бы» раз за дату. Сбой — в журнал aguard: сигналы о Сне идут и без него.
 func (a *app) nightFallback(cfg *night.Config, now time.Time, facts night.Facts, dry bool) []night.Signal {
 	signals, err := a.fallbackStep(cfg, now, facts, dry)
 	if err != nil {
-		a.log.Warn("aguard night: запасной Сон", "err", err)
-		a.nightNote("dream_fallback_failed", err.Error(), "", 0, "")
+		a.log.Warn("aguard night: ночь Сна", "err", err)
+		a.nightNote("dream_run_failed", err.Error(), "", 0, "")
 	}
-	if facts.DreamPaused { // Сон снят: ни запуска, ни писем о запасном Сне — учёт начатого unit идёт дальше
-		return nil
+	if facts.DreamPaused { // ночь снята: о ней не пишем; сбой прошлой ночи доходит и при паузе следующей
+		tonight := "dream-night:" + now.Format("2006-01-02")
+		signals = slices.DeleteFunc(signals, func(s night.Signal) bool { return s.Key == tonight })
 	}
 	return signals
 }
 
 func (a *app) fallbackStep(cfg *night.Config, now time.Time, facts night.Facts, dry bool) ([]night.Signal, error) {
-	if cfg.DreamFallback == "" {
+	if cfg.DreamRun == "" {
 		return nil, nil
 	}
 	path := filepath.Join(a.dir("night"), "fallback.json")
@@ -246,12 +251,11 @@ func (a *app) fallbackStep(cfg *night.Config, now time.Time, facts night.Facts, 
 	if a.nightFb == nil {
 		state, err := loadFallbackState(path)
 		if err != nil { // не знаю, запускал ли уже: не запускаю и пишу, раз за дату (ключ), читаю снова каждый проход
-			a.log.Warn("aguard night: запасной Сон", "err", err)
+			a.log.Warn("aguard night: ночь Сна", "err", err)
 			var signals []night.Signal
-			if now.Before(night.FallbackEndAt(now, *cfg)) { // после окна письмо уже ничего не спасёт: только журнал
-				signals = append(signals, night.Signal{Key: "dream-fallback-state:" + date, To: cfg.DreamTo, Text: fmt.Sprintf(
-					"Запасной Сон выключен: %v — не знаю, запускал ли я его уже. Почини или убери файл; до тех пор "+
-						"без маркера к %s Сон сам не начнётся.", err, cfg.DreamFallbackBy)})
+			if now.Before(night.FallbackEndAt(now, *cfg)) {
+				signals = append(signals, night.Signal{Key: "dream-night:" + date, To: []string{cfg.Lead}, Text: fmt.Sprintf(
+					"Ночь Сна не запущена: состояние запусков не читается (%v). Исправь файл состояния; повторный запуск пока заблокирован.", err)})
 			}
 			return signals, nil
 		}
@@ -259,18 +263,15 @@ func (a *app) fallbackStep(cfg *night.Config, now time.Time, facts night.Facts, 
 	}
 	if dry {
 		rec, launched := a.nightFb[date]
-		fmt.Fprintf(a.out, "запасной Сон: `%s` в %s без маркера, unit %s; за %s %s\n", cfg.DreamFallback, cfg.DreamFallbackBy,
+		fmt.Fprintf(a.out, "ночь Сна: `%s` в %s, unit %s; за %s %s\n", cfg.DreamRun, cfg.DreamRunBy,
 			night.FallbackUnit(now), date, map[bool]string{true: "запущен в " + rec.At.Format("15:04"), false: "не запускался"}[launched])
 		if !launched && night.FallbackDue(now, *cfg, facts) {
 			fmt.Fprintf(a.out, "  → запустил бы сейчас\n")
 		}
-		if !launched && facts.DreamPrevRunning && now.Before(night.FallbackEndAt(now, *cfg)) {
-			fmt.Fprintf(a.out, "  ждёт прошлую ночь: её ведущий жив\n")
-		}
 		return nil, nil
 	}
 	if a.units == nil {
-		return nil, errors.New("запасной Сон: нет запускателя unit")
+		return nil, errors.New("ночь Сна: нет запускателя unit")
 	}
 	for d, rec := range a.nightFb {
 		if now.Sub(rec.At) > 7*24*time.Hour {
@@ -284,13 +285,13 @@ func (a *app) fallbackStep(cfg *night.Config, now time.Time, facts night.Facts, 
 			if a.nightLogged == nil {
 				a.nightLogged = map[string]bool{}
 			}
-			if a.nightLogged["dream-fallback-would:"+date] {
+			if a.nightLogged["dream-run-would:"+date] {
 				continue
 			}
-			a.nightLogged["dream-fallback-would:"+date] = true
+			a.nightLogged["dream-run-would:"+date] = true
 		}
-		a.log.Info("aguard night: запасной Сон", "msg", n)
-		a.nightNote("dream_fallback", n, "", 0, "")
+		a.log.Info("aguard night: ночь Сна", "msg", n)
+		a.nightNote("dream_run", n, "", 0, "")
 	}
 	return signals, nil
 }
@@ -306,17 +307,10 @@ func recentTrust(events []cllog.TrustEvent, now time.Time) int {
 	return n
 }
 
-// nightFacts — маркеры Сна и Дайджеста и окна доверия из журнала cl; сбой чтения паузы прерывает проход.
+// nightFacts — пауза, маркер Дайджеста и окна доверия из журнала cl; сбой чтения паузы прерывает проход.
 func (a *app) nightFacts(ctx context.Context, cfg *night.Config, now time.Time) (night.Facts, error) {
 	facts := night.Facts{}
-	marker := night.DreamPath(*cfg, now)
-	_, err := os.Stat(marker)
-	facts.DreamMarker = err == nil
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		a.log.Warn("aguard night: маркер Сна", "path", marker, "err", err)
-	}
-	facts.DreamPrevRunning = !facts.DreamMarker && a.dreamPrevRunning(cfg, now)
-	_, err = os.Stat(cfg.DreamPaused)
+	_, err := os.Stat(cfg.DreamPaused)
 	if err == nil {
 		b, readErr := os.ReadFile(cfg.DreamPaused)
 		if readErr != nil {
@@ -346,69 +340,6 @@ func (a *app) nightFacts(ctx context.Context, cfg *night.Config, now time.Time) 
 		a.log.Warn("aguard night: журнал cl", "err", err)
 	}
 	return facts, nil
-}
-
-// dreamPrevRunning — ночь вчерашней даты ещё ведёт живая сессия из dream_to, или она кончила её только что
-// (night.PrevGrace) и новую начать не успела. Не узнал — false: запасной Сон стартует, как без этой проверки, —
-// пропущенная ночь хуже двойной.
-func (a *app) dreamPrevRunning(cfg *night.Config, now time.Time) bool {
-	prev := now.AddDate(0, 0, -1)
-	if !a.nightMarker(night.DreamPath(*cfg, prev)) {
-		return false
-	}
-	for _, name := range night.UnledMarkers { // ночь начала Terra или её сняли: вести её некому
-		if a.nightMarker(filepath.Join(filepath.Dir(night.DreamPath(*cfg, prev)), name)) {
-			return false
-		}
-	}
-	info, err := os.Stat(night.DreamFinishedPath(*cfg, prev))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		a.log.Warn("aguard night: маркер конца прошлой ночи", "err", err)
-		return false
-	}
-	if err == nil && now.Sub(info.ModTime()) >= night.PrevGrace {
-		return false
-	}
-	return a.dreamLeaderAlive(cfg)
-}
-
-// nightMarker — есть ли файл-признак ночи; сбой чтения — предупреждение и «нет».
-func (a *app) nightMarker(path string) bool {
-	_, err := os.Stat(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		a.log.Warn("aguard night: признак прошлой ночи", "err", err)
-	}
-	return err == nil
-}
-
-// registryTries, registryRetry — сколько раз и с каким шагом перечитывать реестр сессий с недописанной записью:
-// в журнале демона с 17.12.2026 она не читалась до 210 мс.
-const (
-	registryTries = 4
-	registryRetry = 200 * time.Millisecond
-)
-
-// dreamLeaderAlive — жива ли сессия из dream_to. Реестр отдаёт прочитанную часть вместе с ошибкой о записи, которую в
-// этот миг пишут: ведущего ищем в ней, не нашли — перечитываем, пока запись допишут.
-func (a *app) dreamLeaderAlive(cfg *night.Config) bool {
-	var err error
-	for try := range registryTries {
-		if try > 0 {
-			time.Sleep(registryRetry)
-		}
-		var infos []session.Info
-		infos, err = a.reg.List()
-		for i := range infos {
-			if slices.Contains(cfg.DreamTo, infos[i].Name) && a.reg.IsAlive(infos[i].Pid, infos[i].ProcStart) {
-				return true
-			}
-		}
-		if err == nil {
-			return false
-		}
-	}
-	a.log.Warn("aguard night: реестр сессий прочитан не весь, ведущего прошлой ночи в нём нет", "err", err)
-	return false
 }
 
 func (a *app) readNightTrustEvents(path string) ([]cllog.TrustEvent, error) {
@@ -479,7 +410,7 @@ func saveNightState(path string, state nightState) error {
 	if err != nil {
 		return fmt.Errorf("состояние night: кодирование: %w", err)
 	}
-	if err := os.WriteFile(path, append(b, '\n'), 0o600); err != nil {
+	if err := record.WriteFileAtomic(path, append(b, '\n'), 0o600); err != nil {
 		return fmt.Errorf("состояние night: %w", err)
 	}
 	return nil

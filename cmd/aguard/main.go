@@ -146,8 +146,8 @@ type app struct {
 	livenessSend               func(string, string, string) error
 	waveSent                   nightState      // письма о сломанной волне перезапусков; nil — ещё не прочитано из wave-letters.json
 	nightLogged                map[string]bool // mode=log: ключи, о которых уже написал «написал бы»
-	nightFb                    fallbackState   // запуски запасного Сна; nil — ещё не прочитано из fallback.json
-	units                      unitRunner      // запуск запасного Сна отдельным unit; nil — запасной Сон не запускается (ошибка)
+	nightFb                    fallbackState   // запуски ночи Сна; nil — ещё не прочитано из fallback.json
+	units                      unitRunner      // запуск ночи Сна отдельным unit; nil — ночь Сна не запускается (ошибка)
 	projects                   string
 	reg                        session.Registry
 	uid                        int
