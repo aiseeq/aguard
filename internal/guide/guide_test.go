@@ -229,7 +229,8 @@ func TestLetterRegistryMatchesSendCalls(t *testing.T) {
 	}
 	used := map[string]bool{}
 	calledMaps := map[string]bool{}
-	mapFns := map[string]bool{"queueGuideKind": true, "ioGuideKind": true, "nightGuideKind": true, "codexGuideKind": true, "remoteGuideKind": true, "bgtaskGuideKind": true, "sigguardGuideKind": true, "claudeTmpGuideKind": true, "btrfsGuideKind": true, "livenessGuideKind": true, "ticketNoteGuideKind": true}
+	mapFns := map[string]bool{"queueGuideKind": true, "ioGuideKind": true, "nightGuideKind": true, "codexGuideKind": true, "remoteGuideKind": true, "bgtaskGuideKind": true, "sigguardGuideKind": true, "claudeTmpGuideKind": true, "btrfsGuideKind": true, "livenessGuideKind": true, "ticketNoteGuideKind": true, "forkguardLetterKind": true}
+	named := namedKinds(t, fset, filepath.Join(root, "cmd", "aguard"))
 	for _, path := range goFiles(t, filepath.Join(root, "cmd", "aguard"), false) {
 		file := parseFile(t, fset, path)
 		enclosing := ""
@@ -264,7 +265,7 @@ func TestLetterRegistryMatchesSendCalls(t *testing.T) {
 					idx = 2
 				case "nightEmail":
 					idx = 3
-				case "codexSend":
+				case "codexSend", "forkguardSendLetter":
 					idx = 1
 				case "cpuSend":
 					idx = 3
@@ -316,7 +317,14 @@ func TestLetterRegistryMatchesSendCalls(t *testing.T) {
 						}
 					}
 				case *ast.Ident:
-					forwarded := v.Name == "kind" && (enclosing == "sendAlive" || enclosing == "sendUrgent" || enclosing == "sendSocket" || enclosing == "deliverSocket" || enclosing == "tmpSend" || enclosing == "nightEmail" || enclosing == "codexSend" || enclosing == "cpuSend" || enclosing == "nightRound")
+					if k, ok := named[v.Name]; ok {
+						if !known[k] {
+							t.Errorf("%s: нет вида письма %q в реестре", fset.Position(v.Pos()), k)
+						}
+						used[k] = true
+						return true
+					}
+					forwarded := v.Name == "kind" && (enclosing == "forkguardDeliver" || enclosing == "sendAlive" || enclosing == "sendUrgent" || enclosing == "sendSocket" || enclosing == "deliverSocket" || enclosing == "tmpSend" || enclosing == "nightEmail" || enclosing == "codexSend" || enclosing == "cpuSend" || enclosing == "nightRound")
 					forwarded = forwarded || v.Name == "guideKind" && (enclosing == "diskSend" || enclosing == "diskFreeLetter" || enclosing == "ioSend" || enclosing == "tmpSend" || enclosing == "nightEmail")
 					mappedAt := token.NoPos
 					if enclosingBody != nil {
@@ -398,14 +406,24 @@ func TestLetterRegistryMatchesSendCalls(t *testing.T) {
 			if !ok || len(r.Results) != 1 {
 				return true
 			}
-			lit, ok := r.Results[0].(*ast.BasicLit)
-			if !ok || lit.Kind != token.STRING {
+			var k string
+			var e error
+			switch lit := r.Results[0].(type) {
+			case *ast.BasicLit:
+				if lit.Kind != token.STRING {
+					return true
+				}
+				k, e = strconv.Unquote(lit.Value)
+			case *ast.Ident:
+				if k = named[lit.Name]; k == "" {
+					return true
+				}
+			default:
 				return true
 			}
-			k, e := strconv.Unquote(lit.Value)
 			if e == nil && mapFns[function] && calledMaps[function] {
 				if !known[k] {
-					t.Errorf("%s: отображение %s возвращает вид %q без записи guide", fset.Position(lit.Pos()), function, k)
+					t.Errorf("%s: отображение %s возвращает вид %q без записи guide", fset.Position(r.Pos()), function, k)
 				} else {
 					used[k] = true
 				}
@@ -420,6 +438,35 @@ func TestLetterRegistryMatchesSendCalls(t *testing.T) {
 			t.Errorf("мёртвый вид guide %q: нет вызова или отображения", k)
 		}
 	}
+}
+
+// namedKinds — виды писем, заведённые в папке константами типа guide.Kind.
+func namedKinds(t *testing.T, fset *token.FileSet, dir string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for _, path := range goFiles(t, dir, false) {
+		ast.Inspect(parseFile(t, fset, path), func(n ast.Node) bool {
+			spec, ok := n.(*ast.ValueSpec)
+			if !ok {
+				return true
+			}
+			kind, ok := spec.Type.(*ast.SelectorExpr)
+			if !ok || kind.Sel.Name != "Kind" || len(spec.Values) != len(spec.Names) {
+				return true
+			}
+			for i, name := range spec.Names {
+				if lit, ok := spec.Values[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					k, err := strconv.Unquote(lit.Value)
+					if err != nil {
+						t.Fatal(err)
+					}
+					out[name.Name] = k
+				}
+			}
+			return true
+		})
+	}
+	return out
 }
 
 func isSendFunction(name string) bool {
