@@ -1,10 +1,11 @@
 package meminfo
 
 import (
+	"bytes"
 	"fmt"
 	"os"
-	"strconv"
-	"strings"
+
+	"github.com/aiseeq/akit/v2/pressure"
 )
 
 // Parse returns selected /proc/meminfo fields in bytes; missing keys and malformed values are errors.
@@ -14,19 +15,27 @@ func Parse(data []byte, keys ...string) (map[string]int64, error) {
 		wanted[key] = true
 	}
 	values := make(map[string]int64, len(keys))
-	for line := range strings.SplitSeq(string(data), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 2 || !wanted[fields[0]] {
-			continue
+	var parseErr error
+	pressure.ScanMeminfo(data, func(record pressure.ProcRecord) {
+		if parseErr != nil {
+			return
 		}
-		n, err := strconv.ParseInt(fields[1], 10, 64)
-		if err != nil || n < 0 {
-			return nil, fmt.Errorf("%s: invalid value %q", fields[0], fields[1])
+		key := string(record.Key) + ":"
+		if !wanted[key] {
+			return
 		}
-		if len(fields) > 2 && fields[2] == "kB" {
+		if record.State != pressure.Valid || !record.IntOK || record.Int < 0 {
+			parseErr = fmt.Errorf("%s: invalid value %q", key, record.Raw)
+			return
+		}
+		n := record.Int
+		if bytes.Equal(record.Unit, []byte("kB")) {
 			n *= 1024
 		}
-		values[fields[0]] = n
+		values[key] = n
+	})
+	if parseErr != nil {
+		return nil, parseErr
 	}
 	missing := 0
 	for _, key := range keys {

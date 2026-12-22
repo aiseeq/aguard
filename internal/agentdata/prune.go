@@ -17,6 +17,7 @@ import (
 	"github.com/aiseeq/aguard/internal/policy"
 	cleanupprune "github.com/aiseeq/aguard/internal/prune"
 	akitagentdata "github.com/aiseeq/akit/v2/agentdata"
+	"github.com/aiseeq/akit/v2/taskstate"
 	"golang.org/x/sys/unix"
 )
 
@@ -332,10 +333,13 @@ func parseTrashDate(name string) (time.Time, error) {
 }
 
 func parseTicket(body string) (string, time.Time, error) {
+	head, _ := taskstate.Header(body)
+	status, err := taskstate.Status(head)
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("ticket status: %w", err)
+	}
 	lines := strings.Split(body, "\n")
-	status := ""
 	journal := false
-	headerDone := false
 	var closed time.Time
 	for _, line := range lines {
 		trim := strings.TrimSpace(line)
@@ -346,13 +350,9 @@ func parseTicket(body string) (string, time.Time, error) {
 			if strings.EqualFold(trim, "## Журнал") {
 				journal = true
 			}
-			headerDone = true
 			continue
 		}
-		if status == "" && !headerDone && strings.HasPrefix(trim, "Статус:") {
-			status = strings.TrimSpace(strings.TrimPrefix(trim, "Статус:"))
-		}
-		if journal && (status == "готово" || status == "отклонён") {
+		if journal && taskstate.ClosedStatus(status) {
 			if m := journalTime.FindStringSubmatch(line); len(m) == 3 && m[2] == status {
 				parsed, err := time.ParseInLocation("2006-01-02 15:04", m[1], time.Local)
 				if err != nil {

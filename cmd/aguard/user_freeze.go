@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/iowatch"
+	"github.com/aiseeq/akit/v2/pressure"
 	"golang.org/x/sys/unix"
 )
 
@@ -628,28 +629,32 @@ func readCPUPSI(path string) (int64, string, error) {
 func parseUserPressure(b []byte) (int64, int64, error) {
 	var some, full int64
 	seen := false
-	for line := range strings.SplitSeq(string(b), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
-		}
-		var value int64
-		for _, f := range fields[1:] {
-			if after, ok := strings.CutPrefix(f, "total="); ok {
-				n, err := strconv.ParseInt(after, 10, 64)
-				if err != nil {
-					return 0, 0, fmt.Errorf("parse PSI full total %q: %w", after, err)
-				}
-				value = n
+	rowOK := false
+	var parseErr error
+	pressure.ScanPSI(b, func(record pressure.ProcRecord) {
+		if record.Row {
+			rowOK = record.State == pressure.Valid
+			if string(record.Kind) == "full" {
+				seen = true
 			}
+			return
 		}
-		switch fields[0] {
+		if !rowOK || !record.HasValue || string(record.Key) != "total" {
+			return
+		}
+		if !record.IntOK {
+			parseErr = fmt.Errorf("parse PSI %s total %q: invalid number", record.Kind, record.Raw)
+			return
+		}
+		switch string(record.Kind) {
 		case "some":
-			some = value
+			some = record.Int
 		case "full":
-			full = value
-			seen = true
+			full = record.Int
 		}
+	})
+	if parseErr != nil {
+		return 0, 0, parseErr
 	}
 	if !seen {
 		return some, full, errPSIFullTotalMissing

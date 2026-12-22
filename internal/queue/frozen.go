@@ -1,7 +1,6 @@
 package queue
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -21,21 +20,16 @@ const frozenFields = 4 // путь, кто, дата, почему
 // проект замороженным. Жалоб на дату и пустые поля у akit нет, они свои.
 // Ошибка — только когда сам файл не прочитан; жалобы на строки — во втором значении.
 func ReadFrozen(path, home string) (map[string]bool, []string, error) {
-	f, err := os.Open(path)
+	content, err := os.ReadFile(path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("список замороженных %s: %w", path, err)
 	}
-	defer f.Close()
 	result := map[string]bool{}
 	var problems []string
-	scanner := bufio.NewScanner(f)
-	for line := 1; scanner.Scan(); line++ {
-		text := strings.TrimSpace(scanner.Text())
-		if text == "" || strings.HasPrefix(text, "#") {
-			continue
-		}
-		problem := frozenFieldsProblem(text)
-		dir, err := FrozenPath(akitfrozen.LinePath(text), home)
+	list := akitfrozen.NewList(string(content), home, path)
+	for _, row := range list.Rows() {
+		problem := frozenFieldsProblem(row.Text)
+		dir, err := FrozenPath(row.Path, home)
 		switch {
 		case dir == "":
 			problem = fmt.Sprintf("путь не разобран (%v), строка не учтена", err)
@@ -46,11 +40,8 @@ func ReadFrozen(path, home string) (map[string]bool, []string, error) {
 			result[dir] = true
 		}
 		if problem != "" {
-			problems = append(problems, fmt.Sprintf("%s:%d: %s", path, line, problem))
+			problems = append(problems, fmt.Sprintf("%s:%d: %s", path, row.Number, problem))
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, nil, fmt.Errorf("список замороженных %s: %w", path, err)
 	}
 	return result, problems, nil
 }

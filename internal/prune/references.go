@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/aiseeq/akit/v2/taskstate"
 )
 
 const transcriptOverlap = 512 // project component is capped by NAME_MAX; keeps full paths across read chunks.
@@ -340,24 +342,10 @@ func collectTicketFile(path string, ids map[string]bool) error {
 }
 
 func hasOpenStatus(content string) bool {
-	head := content
-	if len(head) > 8192 {
-		cut := 8192
-		for cut > 0 && cut < len(head) && !utf8RuneStart(head[cut]) {
-			cut--
-		}
-		head = head[:cut]
-	}
-	head = strings.ToLower(head)
-	for _, status := range []string{"Статус: открыт", "Статус: в работе", "Статус: ждёт", "Статус: ждет", "Статус: на проверке"} {
-		if strings.Contains(head, strings.ToLower(status)) {
-			return true
-		}
-	}
-	return false
+	head, _ := taskstate.Header(content)
+	status, err := taskstate.Status(head)
+	return err != nil || !taskstate.ClosedStatus(status)
 }
-
-func utf8RuneStart(b byte) bool { return b&0xC0 != 0x80 }
 
 func openTicketIDs(ctx context.Context, home string, yield func(context.Context) error) (map[string]bool, error) {
 	ids := map[string]bool{}
