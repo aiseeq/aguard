@@ -142,6 +142,29 @@ func (r *selinuxRig) sent(n int) []selinuxLetter {
 	return slices.Clone(r.letters)
 }
 
+// sentSeries — письма одной серии бойца job-7: одно, а если боец снят уже после него, то и второе, о снятии. Укладывается
+// ли серия в окно первого письма, зависит от скорости машины.
+func (r *selinuxRig) sentSeries(removed bool) []selinuxLetter {
+	r.t.Helper()
+	const stop = "worker stop job-7 --other-master"
+	r.wait("письма серии", func() bool {
+		return len(r.letters) > 0 && (!removed || strings.Contains(r.letters[len(r.letters)-1].msg, stop))
+	})
+	time.Sleep(2 * r.cfg.Window.D())
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	last := len(r.letters) - 1
+	if last > 1 || last == 1 && !removed {
+		r.t.Fatalf("писем %d, боец снят: %v: %+v", len(r.letters), removed, r.letters)
+	}
+	for i, l := range r.letters {
+		if strings.Contains(l.msg, stop) != (removed && i == last) {
+			r.t.Errorf("письмо %d из %d, боец снят: %v: %s", i+1, len(r.letters), removed, l.msg)
+		}
+	}
+	return slices.Clone(r.letters)
+}
+
 var selinuxPID = regexp.MustCompile(`pid=\d+`)
 
 // record — настоящая запись журнала о программе comm, перенесённая на процесс pid и момент at.
@@ -350,9 +373,9 @@ func TestSelinuxFighterSeries(t *testing.T) {
 		for range tc.denials {
 			r.deny("k.test", pid)
 		}
-		l := r.sent(1)[0]
-		if len(r.removed) != tc.removed || tc.removed > 0 != strings.Contains(l.msg, "worker stop job-7 --other-master") {
-			t.Errorf("отказов %d: снятий %v, письмо %s", tc.denials, r.removed, l.msg)
+		r.sentSeries(tc.removed > 0)
+		if len(r.removed) != tc.removed {
+			t.Errorf("отказов %d: снятий %v", tc.denials, r.removed)
 		}
 	}
 }
