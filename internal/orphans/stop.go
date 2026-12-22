@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -12,6 +11,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/aiseeq/aguard/internal/pidfd"
 	"github.com/aiseeq/akit/v2/proc"
 )
 
@@ -69,7 +69,7 @@ func Stop(ctx context.Context, trees []*Tree, wait time.Duration, procRoot strin
 		for _, m := range t.Members {
 			fd, err := term(m, procRoot)
 			switch {
-			case errors.Is(err, errGone):
+			case errors.Is(err, pidfd.ErrGone):
 				outs[i].Gone++
 			case err != nil:
 				outs[i].Errs = append(outs[i].Errs, err)
@@ -119,37 +119,20 @@ func Stop(ctx context.Context, trees []*Tree, wait time.Duration, procRoot strin
 	return outs
 }
 
-// errGone — процесса уже нет или pid занят другим процессом.
-var errGone = errors.New("процесса уже нет")
-
 // term открывает pidfd, сверяет старт и шлёт SIGTERM; возвращает открытый pidfd.
 func term(m *proc.Proc, procRoot string) (int, error) {
-	fd, err := unix.PidfdOpen(m.Pid, 0)
-	if errors.Is(err, unix.ESRCH) {
-		return -1, errGone
-	}
+	fd, err := pidfd.Open(procRoot, m.Pid, m.StartRaw)
 	if err != nil {
-		return -1, fmt.Errorf("pidfd pid %d: %w", m.Pid, err)
+		return -1, err
 	}
-	// pidfd держит именно этот процесс; сверка после открытия исключает гонку с переиспользованием
-	st, err := proc.ReadStat(procRoot, m.Pid)
-	switch {
-	case err != nil && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ESRCH)):
-		err = errGone
-	case err != nil:
-		err = fmt.Errorf("stat pid %d: %w", m.Pid, err)
-	case st.Start != m.StartRaw:
-		err = errGone
-	default:
-		err = unix.PidfdSendSignal(fd, unix.SIGTERM, nil, 0)
-		if errors.Is(err, unix.ESRCH) {
-			err = errGone
-		} else if err != nil {
-			err = fmt.Errorf("SIGTERM pid %d: %w", m.Pid, err)
-		}
-	}
+	err = unix.PidfdSendSignal(fd, unix.SIGTERM, nil, 0)
 	if err == nil {
 		return fd, nil
+	}
+	if errors.Is(err, unix.ESRCH) {
+		err = pidfd.ErrGone
+	} else {
+		err = fmt.Errorf("SIGTERM pid %d: %w", m.Pid, err)
 	}
 	if cerr := unix.Close(fd); cerr != nil {
 		err = errors.Join(err, fmt.Errorf("pidfd pid %d: %w", m.Pid, cerr))

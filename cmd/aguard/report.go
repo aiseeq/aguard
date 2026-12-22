@@ -19,6 +19,7 @@ import (
 	"github.com/aiseeq/aguard/internal/memwatch"
 	"github.com/aiseeq/aguard/internal/restart"
 	"github.com/aiseeq/aguard/internal/said"
+	"github.com/aiseeq/aguard/internal/selinux"
 	"github.com/aiseeq/aguard/internal/waits"
 )
 
@@ -135,6 +136,7 @@ func (a *app) reportSpecs(cfg *config.Config) []activity.Spec {
 		{Name: "night", Mode: cfg.Night.Mode, Looped: cfg.Night.Mode != "off"},
 		{Name: "liveness", Mode: cfg.Liveness.Mode, Looped: cfg.Liveness.Mode != "off"},
 		{Name: "sigguard", Mode: cfg.Sigguard.Mode, Looped: true},
+		{Name: "selinux", Mode: cfg.Selinux.Mode, Looped: cfg.Selinux.Mode != selinux.ModeOff},
 	}
 }
 

@@ -37,6 +37,7 @@ import (
 	"github.com/aiseeq/aguard/internal/remotebroken"
 	"github.com/aiseeq/aguard/internal/restart"
 	"github.com/aiseeq/aguard/internal/said"
+	"github.com/aiseeq/aguard/internal/selinux"
 	"github.com/aiseeq/aguard/internal/sigguard"
 	"github.com/aiseeq/aguard/internal/transcriptrotate"
 	"github.com/aiseeq/aguard/internal/waits"
@@ -75,6 +76,7 @@ type Config struct {
 	Night            night.Config            `toml:"night"` // Сон, Дайджест и окна доверия
 	Liveness         liveness.Config         `toml:"liveness"`
 	Sigguard         sigguard.Config         `toml:"sigguard"`
+	Selinux          selinux.Config          `toml:"selinux"`
 	Ceiling          ceilingwatch.Config     `toml:"ceiling"`
 	Quiet            QuietConfig             `toml:"quiet"`
 	Forkguard        ForkguardConfig         `toml:"forkguard"`
@@ -244,6 +246,7 @@ func Default(home string) Config {
 		Night:            night.Default(home),
 		Liveness:         liveness.Default(),
 		Sigguard:         sigguard.Default(),
+		Selinux:          selinux.Default(),
 		Ceiling:          ceilingwatch.Default(),
 		Quiet:            QuietConfig{AfterBoot: policy.Duration(45 * time.Minute), Overload: QuietOverload},
 		Forkguard:        ForkguardConfig{Mode: "log", Interval: policy.Duration(time.Second), Window: policy.Duration(10 * time.Second), Hard: 3500, Floor: 1500, Rise: 1000, Slice: "agents.slice", SliceWarn: 80},
@@ -316,6 +319,7 @@ func (c *Config) finish(home string, uid int) error {
 	c.Night.Lead, c.Night.SendAuth = c.Lead, c.SendAuth
 	c.Liveness.Lead, c.Liveness.SendAuth = c.Lead, c.SendAuth
 	c.Sigguard.Lead, c.Sigguard.SendAuth = c.Lead, c.SendAuth
+	c.Selinux.Lead, c.Selinux.SendAuth = c.Lead, c.SendAuth
 	if err := c.Orphans.Compile(home); err != nil {
 		return fmt.Errorf("orphans: %w", err)
 	}
@@ -410,6 +414,9 @@ func (c *Config) finishRemaining(home string) error {
 	}
 	if err := c.Liveness.Validate(home); err != nil {
 		return err
+	}
+	if err := c.Selinux.Validate(); err != nil {
+		return fmt.Errorf("selinux: %w", err)
 	}
 	if err := c.Sigguard.Validate(); err != nil {
 		return fmt.Errorf("sigguard: %w", err)
