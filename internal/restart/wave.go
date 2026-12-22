@@ -28,7 +28,7 @@ const (
 	waveProbeCode = "wave_probe"
 
 	// WaveClearHint — чем снимается остановка: для письма и вывода команды.
-	WaveClearHint = "исправить, установить, затем aguard restart wave -clear -why «что исправлено»"
+	WaveClearHint = "исправить, установить, затем aguard restart wave -clear [-why «что исправлено»]"
 )
 
 // WaveState — что известно о подъёме на установленную версию.
