@@ -559,6 +559,9 @@ func (s *transcriptScan) result(b block, raw json.RawMessage) error {
 		if id := res.str("task_id"); id != "" && strings.Contains(res.str("message"), "Successfully") {
 			s.closed[id] = true
 		}
+		if id := use.input.str("task_id"); taskGone(b.Content, id) {
+			s.closed[id] = true
+		}
 	case "CronCreate":
 		if id := res.str("id"); id != "" {
 			s.crons[id] = cronJob{ID: id, Cron: use.input.str("cron"), Prompt: use.input.str("prompt"), Recurring: res.flag("recurring"), Own: true}
@@ -574,6 +577,16 @@ func (s *transcriptScan) result(b block, raw json.RawMessage) error {
 		}
 	}
 	return nil
+}
+
+// taskGone — TaskStop ответил ошибкой, что задача id ему неизвестна или уже не идёт: завершение в транскрипт не попало.
+func taskGone(content json.RawMessage, id string) bool {
+	var text string
+	if id == "" || json.Unmarshal(content, &text) != nil {
+		return false
+	}
+	return text == "<tool_use_error>No task found with ID: "+id+"</tool_use_error>" ||
+		strings.HasPrefix(text, "<tool_use_error>Task "+id+" is not running (status: ")
 }
 
 // cronList — снимок таймеров целиком.

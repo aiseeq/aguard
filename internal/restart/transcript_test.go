@@ -105,6 +105,34 @@ func TestScanTranscriptWaitingAgent(t *testing.T) {
 	}
 }
 
+// Ответы TaskStop — как в транскрипте случая 22.12.2026: ошибка в обёртке, toolUseResult — строка.
+func TestScanTranscriptTaskStopMissingID(t *testing.T) {
+	since := mustTime(t, tsNew)
+	stop := func(id, answer string) []string {
+		return []string{
+			use(tsNew, "agent-call", "Agent", `{"description":"work"}`),
+			result(tsNew, "agent-call", "Async agent launched", `{"isAsync":true,"agentId":"agent-id"}`),
+			use(tsNew, "stop-call", "TaskStop", `{"task_id":"`+id+`"}`),
+			result(tsNew, "stop-call", "<tool_use_error>"+answer+"</tool_use_error>", `"Error: `+answer+`"`),
+		}
+	}
+	for name, tc := range map[string]struct {
+		lines []string
+		holds bool
+	}{
+		"неизвестна":       {stop("agent-id", "No task found with ID: agent-id"), false},
+		"уже не идёт":      {stop("agent-id", "Task agent-id is not running (status: killed)"), false},
+		"без TaskStop":     {stop("agent-id", "")[:2], true},
+		"ответ о другой":   {stop("other-id", "No task found with ID: other-id"), true},
+		"не снял по иному": {stop("agent-id", "Permission denied for agent-id"), true},
+	} {
+		f := scanLines(t, since, since.Add(time.Hour), tc.lines...)
+		if held := len(f.Tasks) != 0 && len(f.Agents) != 0; held != tc.holds {
+			t.Errorf("%s: Tasks %q, Agents %q", name, f.Tasks, f.Agents)
+		}
+	}
+}
+
 func TestScanTranscriptCrons(t *testing.T) {
 	since, _ := time.Parse(time.RFC3339, "2026-10-24T09:00:00Z")
 	now := since.Add(2 * time.Hour)

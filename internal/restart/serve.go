@@ -109,8 +109,8 @@ type Judge struct {
 // scanCacheVersion — версия сохранённого разбора транскриптов: другая версия в файле — разбор с нуля.
 // scanCacheLogicSHA256 — хеш файлов, от которых зависит состояние разбора (сейчас transcript.go): сторож
 // TestScanCacheLogicFingerprint краснеет при их правке, чтобы версию подняли вместе с логикой разбора.
-const scanCacheVersion = 7
-const scanCacheLogicSHA256 = "73d70715884dbe005e70883477956c140dcf23b2aca6892f0966accd90518d7e"
+const scanCacheVersion = 8
+const scanCacheLogicSHA256 = "70605de7bd8de2c4b3927cc1dacf30a57f3d662b882277d33211e48dd67f0f8b"
 
 type savedScanCache struct {
 	Version int                 `json:"version"`
