@@ -289,34 +289,37 @@ func (w *trustWatch) classifySelection() trustSelectionEvent {
 	return 0
 }
 
-// enterEvent — вывод после Enter: баннер REPL или заголовок другого окна — окно ушло; «❯ No» без нового заголовка или подсказка —
-// Enter не принят; прочее (кадр REPL с курсором поля ввода) — не событие.
+// enterEvent — вывод после Enter: баннер REPL или меню другого окна — окно ушло; «❯ No» в том же окне или без нового
+// заголовка, подсказка — Enter не принят; прочее (кадр REPL с курсором поля ввода, недорисованное окно) — не событие.
 func enterEvent(compact, dir []byte) trustSelectionEvent {
 	// баннер REPL — окна позади; ниже него история беседы (--resume), где текст окна — не окно
 	if bytes.Contains(bytes.ToLower(compact), []byte("claudecodev")) {
 		return trustSelectionGone
 	}
-	heading := trustWindowHeading(compact)
+	window := compact[max(trustHeadingAt(compact), 0):]
 	switch {
-	case heading && !bytes.Contains(compact, dir):
+	case trustNoFocusAt(window) >= 0:
+		if trustHeadingAt(window) < 0 || trustWindowOf(window, dir) {
+			return trustSelectionFocus
+		}
 		return trustSelectionGone
-	case !heading && trustNoFocus(compact):
-		return trustSelectionFocus
 	case trustRetryPrompt(compact):
 		return trustSelectionPrompt
 	}
 	return 0
 }
 
+// trustWindowOf — в тексте окна спрашивают про папку dir: сразу за путём идёт пояснение окна. Одного пути мало:
+// «/home/alice» есть и в «/home/alice/.cache/worktrees» следующего окна.
+func trustWindowOf(window, dir []byte) bool {
+	return slices.ContainsFunc(trustLabels, func(p trustLabel) bool {
+		return bytes.Contains(bytes.ToLower(window), bytes.ToLower(slices.Concat(dir, p.marker)))
+	})
+}
+
 // trustNoChoices — отрицательный пункт окон: «No, exit» (окно рабочей папки и add-dir до 2.1.349) и «No, start without it»
 // (add-dir с 2.1.349).
 var trustNoChoices = [][]byte{compactText([]byte("❯No,exit")), compactText([]byte("❯No,start without it"))}
-
-// trustHeadings — заголовки окон доверия; «Trust this folder?» — окно рабочей папки с 2.1.355.
-var trustHeadings = [][]byte{
-	compactText([]byte("Adding a new directory:")), compactText([]byte("Quick safety check:")),
-	compactText([]byte("Accessing workspace:")), compactText([]byte("Trust this folder?")),
-}
 
 // trustNoFocusAt — где в тексте последний выделенный отрицательный пункт, -1 — нет.
 func trustNoFocusAt(compact []byte) int {
@@ -329,16 +332,16 @@ func trustNoFocusAt(compact []byte) int {
 
 func trustNoFocus(compact []byte) bool {
 	focus := trustNoFocusAt(compact)
-	if focus < 0 {
-		return false
+	return focus >= 0 && focus > trustHeadingAt(compact)
+}
+
+// trustHeadingAt — где в тексте последний заголовок окна доверия, -1 — нет.
+func trustHeadingAt(compact []byte) int {
+	at := -1
+	for _, p := range trustLabels {
+		at = max(at, bytes.LastIndex(compact, p.label))
 	}
-	latestHeading := -1
-	for _, heading := range trustHeadings {
-		if at := bytes.LastIndex(compact, heading); at > latestHeading {
-			latestHeading = at
-		}
-	}
-	return latestHeading < 0 || focus > latestHeading
+	return at
 }
 
 func trustNoFocusForDir(compact, dir []byte) bool {
@@ -351,10 +354,6 @@ func trustNoFocusForDir(compact, dir []byte) bool {
 	}
 	path := bytes.LastIndex(compact, dir)
 	return path >= 0 && focus > path
-}
-
-func trustWindowHeading(compact []byte) bool {
-	return slices.ContainsFunc(trustHeadings, func(heading []byte) bool { return bytes.Contains(compact, heading) })
 }
 
 func (w *trustWatch) queueWindows(windows []trustWindow) {
@@ -560,12 +559,15 @@ func appendCursorGap(text []byte) []byte {
 	return append(text, trustCursorGap)
 }
 
-var trustLabels = []struct {
+// trustLabel — вид окна доверия текстом без пробелов: заголовок, пояснение сразу за путём, пункт согласия.
+type trustLabel struct {
 	label  []byte
 	marker []byte
 	yes    []byte
 	key    string
-}{
+}
+
+var trustLabels = []trustLabel{
 	{[]byte("Accessingworkspace:"), []byte("Quicksafetycheck"), []byte("Yes,Itrustthisfolder"), "home"},
 	{[]byte("Trustthisfolder?"), []byte("Thisisyourhomefolder"), []byte("Yes,Itrustthisfolder"), "home"}, // с 2.1.355
 	{[]byte("Addinganewdirectory:"), []byte("Thissessionhasn'tworkedherebefore"), []byte("Yes,addit"), "add-dir"},

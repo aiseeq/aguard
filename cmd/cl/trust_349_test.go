@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"os"
+	"slices"
 	"testing"
 )
 
@@ -38,5 +40,32 @@ func TestTrustNoFocus2_1_349StartWithoutIt(t *testing.T) {
 	frame := compactText([]byte("Adding a new directory:\r\n /var/tmp/cltrust-probe/sr-349\r\n ❯ No, start without it\r\n   Yes, add it\r\n"))
 	if !trustNoFocusForDir(frame, dir) {
 		t.Fatal("trustNoFocusForDir не видит выделенный «No, start without it» под путём")
+	}
+}
+
+// Окно целиком после Enter: то же — Enter не принят, следующее — прежнее ушло, недорисованное — ждать (ревью 1222-0731,
+// MED). Папка следующего окна лежит внутри домашней: общий путь — не то же окно.
+func TestEnterEventWholeWindow(t *testing.T) {
+	compact := func(file string) []byte {
+		return compactText(escSeq.ReplaceAll(readTrust(t, "testdata/"+file), nil))
+	}
+	home, old := compact("trust-home-2.1.355.raw"), compact("trust-workspace-2.1.349.raw")
+	addDir := compactText([]byte("Adding a new directory:\r\n /home/alice/.cache/worktrees\r\n This session hasn't worked here before.\r\n" +
+		" ❯ No, start without it\r\n   Yes, add it\r\n"))
+	for _, tc := range []struct {
+		name   string
+		screen []byte
+		want   trustSelectionEvent
+	}{
+		{"то же окно 2.1.355", home, trustSelectionFocus},
+		{"то же окно 2.1.349", bytes.ReplaceAll(old, []byte("/var/tmp/cltrust-probe/home-349"), []byte("/home/alice")), trustSelectionFocus},
+		{"следующее окно", addDir, trustSelectionGone},
+		{"то же, за ним следующее", slices.Concat(home, addDir), trustSelectionGone},
+		{"только заголовок", home[:bytes.Index(home, []byte("/home/"))], 0},
+		{"до пунктов", home[:bytes.Index(home, []byte("❯"))], 0},
+	} {
+		if got := enterEvent(tc.screen, []byte("/home/alice")); got != tc.want {
+			t.Errorf("%s: enterEvent = %v, ждали %v", tc.name, got, tc.want)
+		}
 	}
 }
