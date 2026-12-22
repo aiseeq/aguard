@@ -172,11 +172,6 @@ func TrustNotSelected(dir string, wait time.Duration) string {
 	return fmt.Sprintf(trustLeft+"%s: выбор не встал на «Yes» за %v, Enter не нажат", dir, wait)
 }
 
-// TrustLeftToHuman — между стрелкой cl и его Enter человек нажал клавишу сам: Enter не нажат, окно за человеком.
-func TrustLeftToHuman(dir string) string {
-	return fmt.Sprintf(trustLeft+"%s: человек нажимает сам, Enter не нажат", dir)
-}
-
 // TrustSelectionRetry — Claude Code показал подсказку после Down; cl повторяет его после паузы.
 func TrustSelectionRetry(dir string, attempt int) string {
 	return fmt.Sprintf(trustLeft+"%s: повтор Down %d/3 по подсказке Claude Code", dir, attempt)

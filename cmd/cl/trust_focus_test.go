@@ -275,19 +275,21 @@ func TestTrustNoConfirmWhenClaudeExitsAfterEnter(t *testing.T) {
 	}
 }
 
-// Между стрелкой cl и его Enter человек сам вернул выбор на «No, exit»: Enter закрыл бы Claude Code — cl его не жмёт.
-// Баннер беседы вслед за окном: окно позади, клавиш нет вовсе (ревью 1222-0746).
-func TestTrustYieldsToHumanAndRepl(t *testing.T) {
-	for _, tc := range []struct{ name, script, human, want, note string }{
-		{"человек нажал ↑", `cat "$0"; key 3 5 >/dev/null; cat "$1"; echo READY; echo "DONE-$(key 4 2)-"`, "\x1b[A", "DONE-1b5b41-", "человек нажимает сам"},
-		{"беседа уже поднялась", `cat "$0"; printf '\r\nClaude Code v2.1.355\r\n'; echo READY; echo "DONE-$(key 3 2)-"`, "", "DONE--", ""},
+// Пока cl ждёт перед своим Enter, решает экран: выбор вернулся на «No, exit» — снова стрелка, а не Enter (он закрыл бы
+// Claude Code); окно сменилось или поднялась беседа — клавиш нет; ответ терминала окна не меняет — Enter уходит
+// (ревью 1222-0746 и 1222-0821).
+func TestTrustEnterFollowsScreen(t *testing.T) {
+	const selected = `cat "$0"; key 3 5 >/dev/null; cat "$1"; echo READY; `
+	for _, tc := range []struct{ name, script, human, want string }{
+		{"человек нажал ↑", selected + `key 3 2 >/dev/null; cat "$0"; echo "DONE-$(key 3 5)-"`, "\x1b[A", "DONE-1b5b42-"},
+		{"человек нажал Enter", selected + `key 1 2 >/dev/null; cat testdata/trust-adddir-2.1.349.raw; echo "DONE-$(key 1 2)-"`, "\r", "DONE--"},
+		{"ответ терминала", selected + `key 12 2 >/dev/null; echo "DONE-$(key 1 5)-"`, "\x1b_Gi=31;OK\x1b\\", "DONE-0d-"},
+		{"беседа уже поднялась", `cat "$0"; printf '\r\nClaude Code v2.1.355\r\n'; echo READY; echo "DONE-$(key 3 2)-"`, "", "DONE--"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setTrustTiming(t, 5*time.Second, 20*time.Millisecond)
 			human, tty, shown := outerTerminal(t)
-			var mu sync.Mutex
-			var notes []string
-			c := openConsole(tty, tty, func(s string) { mu.Lock(); notes = append(notes, s); mu.Unlock() })
+			c := openConsole(tty, tty, nil)
 			cmd := exec.Command("sh", "-c", "stty raw -echo; "+readKey+tc.script, "testdata/trust-home-2.1.355.raw", "testdata/trust-home-down-2.1.355.raw")
 			finish, err := c.start(cmd, "/home/alice", false)
 			if err != nil {
@@ -303,11 +305,6 @@ func TestTrustYieldsToHumanAndRepl(t *testing.T) {
 				t.Fatal(err)
 			}
 			finish()
-			mu.Lock()
-			defer mu.Unlock()
-			if tc.note != "" && !hasNote(notes, tc.note) || hasNote(notes, "подтвердил") {
-				t.Fatalf("журнал: %q", notes)
-			}
 		})
 	}
 }

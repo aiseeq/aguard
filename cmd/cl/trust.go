@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -76,6 +77,7 @@ type trustWatch struct {
 	accountBlocked   bool
 	accountSelecting bool
 	scanDone         bool
+	repl             atomic.Bool // баннер беседы уже был: окна запуска позади
 	homeDir          string
 	addDirs          map[string]bool
 	seen             map[string]bool
@@ -222,6 +224,7 @@ func (w *trustWatch) Write(p []byte) (int, error) {
 	limitReached := len(w.buf) >= trustScanMax
 	if complete || limitReached {
 		w.scanDone = true
+		w.repl.Store(complete)
 		w.buf = nil
 		if limitReached && !complete && w.scanLimit != nil {
 			w.scanLimit(trustScanMax)
@@ -740,10 +743,9 @@ func (c *console) confirmTrust(win trustWindow, w *trustWatch) {
 			default:
 			}
 		}
-		if w.replShown() { // пока cl ждал, окно ушло и беседа поднялась — клавиша попала бы в неё
+		if w.repl.Load() { // пока cl ждал, окно ушло и беседа поднялась — клавиша попала бы в неё
 			return
 		}
-		keys := c.keys.Load()
 		event := c.armTrustSelection(w, compactText([]byte("❯"+win.yes)), false, false, nil)
 		if err := c.write(key); err != nil {
 			w.stopSelecting(event)
@@ -771,7 +773,7 @@ func (c *console) confirmTrust(win trustWindow, w *trustWatch) {
 			return
 		}
 
-		switch c.enterTrust(win, w, deadline, keys) {
+		switch c.enterTrust(win, w, deadline) {
 		case enterRetry:
 			if !c.retryTrustSelection(dir, w, deadline, &retries) {
 				return
@@ -790,18 +792,25 @@ const (
 )
 
 // enterTrust — Enter на выбранном «Yes» и проверка, что окно ушло: заголовок другого окна или тишина trustEnterWait
-// без «❯ No» и подсказки — «подтвердил»; выход claude (stop) — без строки: принятие не доказано. keys — c.keys перед
-// стрелкой cl: человек с тех пор нажимал сам — выбор мог смениться на «No, exit», окно его.
-func (c *console) enterTrust(win trustWindow, w *trustWatch, deadline *time.Timer, keys int64) enterResult {
-	time.Sleep(typePause)
-	if c.keys.Load() != keys {
-		c.say(cllog.TrustLeftToHuman(win.dir))
-		return enterDone
-	}
-	if w.replShown() {
-		return enterDone
-	}
+// без «❯ No» и подсказки — «подтвердил»; выход claude (stop) — без строки: принятие не доказано.
+// Экран смотрим и всю паузу до Enter: выбор вернулся на «No, exit» (человек нажал ↑, claude перерисовал окно) — Enter
+// закрыл бы Claude Code, окно сменилось — ушёл бы в следующее.
+func (c *console) enterTrust(win trustWindow, w *trustWatch, deadline *time.Timer) enterResult {
 	event := c.armTrustSelection(w, nil, false, true, compactText([]byte(win.dir)))
+	pause := time.NewTimer(typePause)
+	defer pause.Stop()
+	select {
+	case <-pause.C:
+	case result := <-event:
+		w.stopSelecting(event)
+		if result == trustSelectionGone {
+			return enterDone
+		}
+		return enterRetry
+	case <-w.stop:
+		w.stopSelecting(event)
+		return enterDone
+	}
 	if err := c.write("\r"); err != nil {
 		w.stopSelecting(event)
 		c.say(cllog.TrustWriteFailed(win.dir, err))
@@ -828,13 +837,6 @@ func (c *console) enterTrust(win trustWindow, w *trustWatch, deadline *time.Time
 		c.say(cllog.TrustConfirmed(win.dir))
 	}
 	return enterDone
-}
-
-// replShown — баннер беседы уже на экране: окна запуска позади.
-func (w *trustWatch) replShown() bool {
-	w.selectMu.Lock()
-	defer w.selectMu.Unlock()
-	return bytes.Contains(bytes.ToLower(compactText(escSeq.ReplaceAll(w.recentBuf, nil))), replBanner)
 }
 
 func (c *console) armTrustSelection(w *trustWatch, needle []byte, seed, checkingEnter bool, dir []byte) chan trustSelectionEvent {
