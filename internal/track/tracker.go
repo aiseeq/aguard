@@ -479,11 +479,9 @@ func (t *Tracker) closeGroups() {
 const fanReadBuf = 256 << 10
 
 func (t *Tracker) startGroupReader(g *fanGroup) {
-	t.readers.Add(1)
-	go func() {
-		defer t.readers.Done()
+	t.readers.Go(func() {
 		t.readLoop(g, t.evCh, t.readErr)
-	}()
+	})
 }
 
 // readLoop читает события fanotify до неустранимой ошибки чтения; её
