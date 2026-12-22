@@ -48,16 +48,17 @@ func TestApplyUsageIntegral(t *testing.T) {
 }
 
 func TestMarkRootsSkipsFailedRootAndWarnsOnce(t *testing.T) {
+	bad, good := t.TempDir(), t.TempDir()
 	var logs bytes.Buffer
 	tr := &Tracker{
-		cfg:     Config{Roots: []string{"/var/tmp", "/tmp"}},
+		cfg:     Config{Roots: []string{bad, good}},
 		log:     slog.New(slog.NewTextHandler(&logs, nil)),
 		watched: map[string]string{}, watchKey: map[string]string{},
 		openFan: unprivFan,
 	}
 	var marked []string
 	tr.markFn = func(_ int, root string) (string, error) {
-		if root == "/var/tmp" {
+		if root == bad {
 			return "", fmt.Errorf("fanotify_mark %s: %w", root, unix.EXDEV)
 		}
 		marked = append(marked, root)
@@ -66,20 +67,20 @@ func TestMarkRootsSkipsFailedRootAndWarnsOnce(t *testing.T) {
 	if err := tr.markRoots(); err != nil {
 		t.Fatalf("ошибка одного корня остановила сторож: %v", err)
 	}
-	if len(marked) != 1 || marked[0] != "/tmp" || !strings.HasSuffix(tr.watched["/tmp"], ":tmp-handle") {
+	if len(marked) != 1 || marked[0] != good || !strings.HasSuffix(tr.watched[good], ":tmp-handle") {
 		t.Fatalf("отмеченные корни = %v, watched = %v", marked, tr.watched)
 	}
-	if len(tr.unmarkedRoots) != 1 || tr.unmarkedRoots[0] != "/var/tmp" {
+	if len(tr.unmarkedRoots) != 1 || tr.unmarkedRoots[0] != bad {
 		t.Fatalf("неотмеченные корни = %v", tr.unmarkedRoots)
 	}
 	if got := strings.Count(logs.String(), "папка без метки"); got != 1 {
 		t.Fatalf("WARN о пропущенном корне = %d, лог: %s", got, logs.String())
 	}
-	tr2 := &Tracker{cfg: Config{Roots: []string{"/var/tmp", "/tmp"}},
+	tr2 := &Tracker{cfg: Config{Roots: []string{bad, good}},
 		log: slog.New(slog.NewTextHandler(&logs, nil)), watched: map[string]string{}, watchKey: map[string]string{},
 		openFan: unprivFan,
 		markFn: func(_ int, root string) (string, error) {
-			if root == "/var/tmp" {
+			if root == bad {
 				return "", fmt.Errorf("fanotify_mark %s: %w", root, unix.EXDEV)
 			}
 			return "tmp-handle", nil
@@ -137,7 +138,7 @@ func TestFanMarkCleanupFailureRequiresFreshGroup(t *testing.T) {
 }
 
 func TestMarkRootsReturnsErrorWhenAllRootsFail(t *testing.T) {
-	tr := &Tracker{cfg: Config{Roots: []string{"/var/tmp"}}, log: slog.New(slog.DiscardHandler),
+	tr := &Tracker{cfg: Config{Roots: []string{t.TempDir()}}, log: slog.New(slog.DiscardHandler),
 		watched: map[string]string{}, watchKey: map[string]string{},
 		markFn: func(int, string) (string, error) { return "", unix.EXDEV }}
 	if err := tr.markRoots(); !errors.Is(err, unix.EXDEV) {
