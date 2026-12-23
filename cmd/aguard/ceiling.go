@@ -447,7 +447,8 @@ func ceilingPause(interval time.Duration, near bool) time.Duration {
 
 // ceilingNear — сессии нужен быстрый цикл: занято больше половины потолка, письмо об OOM ждёт жертв или не отправлено.
 func (a *app) ceilingNear(st *ceiling.State, current, maxNow int64) bool {
-	return current > maxNow/ceilingFarDivisor || st.OOMPendingCount > 0 || st.OOM > max(st.OOMNotified, a.ceilingNotified[st.Unit])
+	// Отметка в памяти нужна, когда письмо ушло, а запись состояния сорвалась: на диске ожидание остаётся навсегда.
+	return current > maxNow/ceilingFarDivisor || st.OOMPendingCount > max(st.OOMNotified, a.ceilingNotified[st.Unit])
 }
 
 // ceilingRoundWithWatches — near: хоть одной сессии нужен быстрый цикл, в том числе если её scope пропал или не прочитан.

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/activity"
@@ -61,6 +62,7 @@ func TestParseCeilingOOMAttribution(t *testing.T) {
 		{name: "общий OOM снял своего", rows: []string{header(global, own, 42), victim(42)}, want: []int{42}},
 		{name: "чужая жертва без заголовка после своей", rows: []string{header(memcg, own, 42), victim(42), victim(77)}, want: []int{42}},
 		{name: "свой заголовок без жертвы, затем чужая", rows: []string{header(memcg, own, 42), victim(77)}},
+		{name: "PID выдан снова, второго заголовка нет", rows: []string{header(memcg, own, 42), victim(42), victim(42)}, want: []int{42}},
 		{name: "своя без заголовка", rows: []string{victim(42)}, pids: map[int]bool{42: true}, want: []int{42}},
 		{name: "заголовок сильнее старого PID", rows: []string{header(memcg, foreign, 42), victim(42)}, pids: map[int]bool{42: true}},
 		{name: "строки двух OOM вперемешку", rows: []string{header(memcg, own, 42), header(memcg, foreign, 77), "Tasks state (memory values in pages):", victim(77), victim(42)}, want: []int{42}},
@@ -90,7 +92,7 @@ func TestParseCeilingOOMAttribution(t *testing.T) {
 	}
 }
 
-// Пауза после настоящего прохода: рядом всегда есть вторая сессия, далёкая от потолка (memory.max 1 ГиБ).
+// Пауза после настоящего прохода: по обе стороны от проверяемой сессии — далёкие от потолка (memory.max 1 ГиБ).
 func TestCeilingPauseAfterRound(t *testing.T) {
 	const gib = int64(1 << 30)
 	const fast = 200 * time.Millisecond
@@ -104,6 +106,7 @@ func TestCeilingPauseAfterRound(t *testing.T) {
 		name     string
 		interval time.Duration
 		prepare  func(t *testing.T, a *app, root string, st *ceiling.State)
+		broken   func(t *testing.T, a *app, state string) // после записи состояний
 		want     time.Duration
 	}{
 		{name: "все далеко", interval: fast, want: time.Second},
@@ -115,10 +118,24 @@ func TestCeilingPauseAfterRound(t *testing.T) {
 		}},
 		{name: "настройка длиннее секунды", interval: 1500 * time.Millisecond, want: 1500 * time.Millisecond},
 		{name: "письмо ждёт жертв", interval: fast, want: fast, prepare: func(_ *testing.T, _ *app, _ string, st *ceiling.State) {
-			st.OOM, st.OOMNotified, st.OOMPendingCount, st.OOMPendingAt = 1, 1, 1, time.Now().Add(time.Hour)
+			st.OOMPendingCount, st.OOMPendingAt = 1, time.Now().Add(time.Hour)
 		}},
-		{name: "письмо не ушло", interval: fast, want: fast, prepare: func(t *testing.T, a *app, root string, _ *ceiling.State) {
+		{name: "письмо ушло, запись ожидания осталась", interval: fast, want: time.Second, prepare: func(_ *testing.T, _ *app, _ string, st *ceiling.State) {
+			st.OOM, st.OOMNotified, st.OOMPendingCount, st.OOMPendingAt = 1, 1, 1, time.Now().Add(-time.Hour)
+		}},
+		{name: "письмо ушло, записи о нём нет", interval: fast, want: time.Second, prepare: func(_ *testing.T, a *app, _ string, st *ceiling.State) {
+			st.OOMPendingCount, st.OOMPendingAt = 1, time.Now().Add(-time.Hour)
+			a.ceilingNotified = map[string]int64{st.Unit: 1}
+		}},
+		{name: "новый OOM", interval: fast, want: fast, prepare: func(t *testing.T, _ *app, root string, _ *ceiling.State) {
 			write(t, filepath.Join(root, "memory.events"), "oom_kill 1\n")
+		}},
+		{name: "письмо не ушло", interval: fast, want: fast, prepare: func(t *testing.T, a *app, root string, st *ceiling.State) {
+			write(t, filepath.Join(root, "memory.events"), "oom_kill 1\n")
+			st.OOMPendingCount, st.OOMPendingAt = 1, time.Now().Add(-time.Hour)
+			a.ceilingJournalSource = func(context.Context, string, time.Time) ([]oomVictim, time.Time, error) {
+				return []oomVictim{{PID: 42, Name: "worker"}}, time.Now(), nil
+			}
 			a.ceilingNoticeSend = func(ceiling.State, []oomVictim, int64, int64, int64, map[string]session.Info, error) error {
 				return errors.New("нет связи")
 			}
@@ -133,13 +150,35 @@ func TestCeilingPauseAfterRound(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
+		{name: "состояние не разобрано", interval: fast, want: fast, broken: func(t *testing.T, _ *app, state string) {
+			write(t, state, "{")
+		}},
+		{name: "файл состояния недоступен", interval: fast, want: fast, broken: func(t *testing.T, _ *app, state string) {
+			if err := os.Remove(state); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("no-such", state); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "scope не проверен", interval: fast, want: fast, prepare: func(t *testing.T, _ *app, root string, _ *ceiling.State) {
+			if err := os.RemoveAll(root); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Base(root), root); err != nil { // ссылка на себя: ELOOP
+				t.Fatal(err)
+			}
+		}},
+		{name: "реестр сессий не прочитан", interval: fast, want: fast, broken: func(_ *testing.T, a *app, _ string) {
+			a.ceilingAliveAt, a.ceilingAliveErr = time.Now().Add(time.Hour), errors.New("нет реестра")
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
 			slice := filepath.Join(home, "cg")
 			a := scenarioApp(home)
-			for _, unit := range []string{"agent-near-1.scope", "agent-far-2.scope"} {
+			for _, unit := range []string{"agent-far-2.scope", "agent-near-1.scope", "agent-zfar-3.scope"} {
 				reviewCeilingScope(t, slice, unit, "oom_kill 0\n")
 				st := ceiling.State{Unit: unit, Base: gib, By: "cl", OOMSeen: true}
 				if tc.prepare != nil && unit == "agent-near-1.scope" {
@@ -148,6 +187,9 @@ func TestCeilingPauseAfterRound(t *testing.T) {
 				if err := ceiling.Write(ceiling.StatePath(home, unit), st); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if tc.broken != nil {
+				tc.broken(t, a, ceiling.StatePath(home, "agent-near-1.scope"))
 			}
 			old := ceilingPoll
 			t.Cleanup(func() { ceilingPoll = old })
@@ -166,10 +208,22 @@ func TestCeilingPauseAfterRound(t *testing.T) {
 	}
 }
 
-func TestCeilingPauseAfterFailedPassAndWithoutWait(t *testing.T) {
-	if got := ceilingPause(200*time.Millisecond, true); got != 200*time.Millisecond {
-		t.Fatalf("после ошибки прохода пауза %s", got)
-	}
+// Каталог состояний не прочитан: следить не за чем, пауза короткая по часам.
+func TestCeilingPauseAfterFailedPass(t *testing.T) {
+	a := scenarioApp(t.TempDir())
+	old := ceilingReadDir
+	t.Cleanup(func() { ceilingReadDir = old })
+	ceilingReadDir = func(string) ([]os.DirEntry, error) { return nil, errors.New("нет чтения") }
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		err := a.ceilingIteration(t.Context(), t.Context(), "", 200*time.Millisecond, nil)
+		if took := time.Since(start); err == nil || took != 200*time.Millisecond {
+			t.Fatalf("пауза %s, ошибка %v", took, err)
+		}
+	})
+}
+
+func TestCeilingPauseWithoutWait(t *testing.T) {
 	if got := ceilingPause(0, false); got != 0 {
 		t.Fatalf("проход без сна получил паузу %s", got)
 	}
