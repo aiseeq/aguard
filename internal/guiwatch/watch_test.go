@@ -2032,7 +2032,7 @@ func TestTopScanAlsoDiscoversTargets(t *testing.T) {
 	rewrite(t, filepath.Join(root, fmt.Sprint(pid), "stat"), strings.Replace(statLine("S", 100), "(victim)", "(kwin_wayland)", 1))
 	w := New(root, dir, Default(), nil)
 	defer w.closeAll()
-	_, _, _, targets, err := w.readTopProcesses(true)
+	_, _, _, targets, err := w.readTopProcesses(true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
