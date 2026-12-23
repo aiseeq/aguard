@@ -90,6 +90,7 @@ type Facts struct {
 	Partial  bool               // не про все записи узнали, worktree ли они: вердикты известны не все
 	Unjudged map[string]bool    // worktree, про которые graft ответил без строки вердикта
 	Owned    map[string]bool    // папки s/<N>, чью сессию назвал индекс транскриптов; nil — индекса нет
+	Indexed  time.Time          // когда индекс записан
 	Born     func(path string) time.Time
 }
 
@@ -102,9 +103,10 @@ const (
 	slack = 24 * time.Hour
 )
 
-// AddScratchpads — живость и имена папок s/<N>: их имя — не id сессии, хозяев называют транскрипты («s/<N>» → id сессий).
-func (f *Facts) AddScratchpads(owners map[string]map[string]bool) {
-	f.Owned = map[string]bool{}
+// AddScratchpads — живость и имена папок s/<N>: их имя — не id сессии, хозяев называют транскрипты («s/<N>» → id сессий);
+// at — когда записан индекс.
+func (f *Facts) AddScratchpads(owners map[string]map[string]bool, at time.Time) {
+	f.Owned, f.Indexed = map[string]bool{}, at
 	for ref, sessions := range owners {
 		id := filepath.Base(ref)
 		f.Owned[id] = true
@@ -127,6 +129,11 @@ func isScratchpad(path string) bool {
 	parent := filepath.Dir(path)
 	return strings.HasPrefix(filepath.Base(filepath.Dir(parent)), "claude-") &&
 		filepath.Base(filepath.Dir(filepath.Dir(parent))) == "claude-tmp"
+}
+
+// isNumbered — scratchpad s/<N>: его хозяина знает только индекс транскриптов.
+func isNumbered(path string) bool {
+	return isScratchpad(path) && filepath.Base(filepath.Dir(path)) == "s"
 }
 
 // FindTraces — следы среди замеренных записей. Запись в работе (живая сессия без копий, worktree в работе и свежий)
@@ -171,9 +178,9 @@ func (c *Config) scratchTrace(t *Trace, now time.Time, f *Facts) bool {
 	} else if t.Producer == "" {
 		t.Producer = "сессия " + id[:min(8, len(id))]
 	}
-	// Хозяин s/<N> не назван: сессия началась после ночного индекса или индекс не прочитан. Умершей она считается, только
-	// когда индекс есть, а папка пережила срок.
-	nameless := filepath.Base(filepath.Dir(t.Path)) == "s" && !f.Owned[id]
+	// Хозяин s/<N> не назван: сессия началась после ночного индекса (в том числе в папке прежней) или индекс не прочитан.
+	// Умершей она считается, только когда индекс есть, а папка пережила срок.
+	nameless := isNumbered(t.Path) && (!f.Owned[id] || t.Changed.After(f.Indexed))
 	t.Outlived = !f.Live[id] && !t.Changed.IsZero() && now.Sub(t.Changed) > c.ScratchLife+slack && (!nameless || f.Owned != nil)
 	switch {
 	case t.Copies >= int64(c.TraceMin):

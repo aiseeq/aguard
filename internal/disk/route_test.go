@@ -455,6 +455,15 @@ func TestKnownTraces(t *testing.T) {
 	if _, ok := w.Current["/w/later"]; ok {
 		t.Fatal("знание обхода делит карту следов с состоянием")
 	}
+	const numbered, uuid = "/c/claude-tmp/claude-1000/s/12", "/c/claude-tmp/claude-1000/-x/11111111-1111-4111-8111-111111111111"
+	usage[numbered], usage[uuid] = Usage{}, Usage{}
+	if unknown := UnknownTo(true, usage, f); !unknown(numbered) || unknown(uuid) {
+		t.Error("без индекса транскриптов неизвестны s/<N> и только они")
+	}
+	f.Owned = map[string]bool{}
+	if UnknownTo(true, usage, f)(numbered) {
+		t.Error("индекс есть, а s/<N> неизвестен")
+	}
 	f.Partial = true
 	if !UnknownTo(true, usage, f)("/w/a") {
 		t.Error("неполные вердикты: путь считается известным")

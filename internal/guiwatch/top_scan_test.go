@@ -130,8 +130,9 @@ func TestTopScansPerEpisode(t *testing.T) {
 		{"предел исчерпан, фриз", never, 14, []float64{1, 6}, 0, 0, 0},
 		{"предел исчерпан, рывок", never, 14, []float64{1, 1.5}, 0, 0, 0},
 		{"место освободилось посреди фриза", 3, 16, []float64{1, 8}, 2, 1, 1000},
-		{"место освободилось под конец фриза", 4, 16, []float64{1, 4.9}, 2, 1, 5750},
+		{"место освободилось под конец фриза", 4, 16, []float64{1, 4.9}, 2, 1, 1500},
 		{"место освободилось в хвосте", 7, 16, []float64{1, 5}, 0, 1, 0},
+		{"место освободилось в последнюю секунду, рядом второй фриз", 4.25, 20, []float64{1, 5, 7, 12}, 2, 1, 1250},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := newTopRig(t)
@@ -142,6 +143,9 @@ func TestTopScansPerEpisode(t *testing.T) {
 			got := r.victims()
 			if r.scans != c.scans || len(got) != c.slices {
 				t.Fatalf("обходов %d, срезов %d; want %d и %d", r.scans, len(got), c.scans, c.slices)
+			}
+			if c.slices == 1 && got[0].Start.After(r.second(c.freezes[0])) {
+				t.Errorf("первый фриз не попал в срез: начало %v", got[0].Start)
 			}
 			if c.slices == 1 && r.hogMS(got[0]) != c.hogMS {
 				t.Errorf("hog в top %d мс, want %d: %v", r.hogMS(got[0]), c.hogMS, got[0].Top)
@@ -154,12 +158,55 @@ func TestTopScansPerEpisode(t *testing.T) {
 func TestTopSurvivesUpdateAndMerge(t *testing.T) {
 	r := newTopRig(t)
 	r.run(0, 12, 1, 4)
-	if got := r.victims(); len(got) != 1 || r.hogMS(got[0]) != 750 {
-		t.Fatalf("после обновлений: %+v", got)
+	if got := r.victims(); len(got) != 1 || r.hogMS(got[0]) != 750 || r.scans != 2 {
+		t.Fatalf("после обновлений: обходов %d, %+v", r.scans, got)
 	}
 	r.run(12, 25, 12, 14)
-	if got := r.victims(); len(got) != 1 || got[0].Merged != 1 || r.hogMS(got[0]) != 750 {
-		t.Fatalf("после слияния: %+v", got)
+	if got := r.victims(); len(got) != 1 || got[0].Merged != 1 || r.hogMS(got[0]) != 750 || r.scans != 3 {
+		t.Fatalf("после слияния: обходов %d, %+v", r.scans, got)
+	}
+	// предел исчерпан: слиянию место не нужно, а база ему ни к чему
+	r.w.Config.MaxPerHour = 1
+	r.run(25, 40, 25, 27)
+	if got := r.victims(); len(got) != 1 || got[0].Merged != 2 || r.scans != 3 {
+		t.Fatalf("после слияния при исчерпанном пределе: обходов %d, %+v", r.scans, got)
+	}
+}
+
+// Обход ради поиска целей счётчиков не хранит: эпизод сразу после него снимает свою базу, а не берёт прошлую.
+func TestTargetScanIsNotTopBase(t *testing.T) {
+	r := newTopRig(t)
+	r.run(0, 40, 1, 4)
+	if err := r.w.scanTop(true); err != nil {
+		t.Fatal(err)
+	}
+	r.run(40, 52, 40, 43)
+	if got := r.victims(); len(got) != 2 || r.hogMS(got[1]) != 750 {
+		t.Fatalf("срезы %+v", got)
+	}
+}
+
+// Фриз, ждавший места, пишется и при разрыве опроса, и при смерти цели.
+func TestWaitingEpisodeWrittenOnGapAndDeath(t *testing.T) {
+	for name, end := range map[string]func(r *topRig) error{
+		"разрыв опроса": func(r *topRig) error { return r.w.recordSamplerGap(r.at, 10*time.Second) },
+		"смерть цели":   func(r *topRig) error { return r.w.forget(r.pid) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newTopRig(t)
+			r.fill(6)
+			r.run(0, 5, 1, 99)
+			if len(r.victims()) != 0 {
+				t.Fatal("срез записан сверх предела")
+			}
+			r.at = r.second(15)
+			if err := end(r); err != nil {
+				t.Fatal(err)
+			}
+			if got := r.victims(); len(got) != 1 || !got[0].End.Equal(r.second(4.75)) {
+				t.Fatalf("срезы %+v", got)
+			}
+		})
 	}
 }
 

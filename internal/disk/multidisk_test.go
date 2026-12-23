@@ -134,6 +134,9 @@ func TestPassDisksDoesNotInventFreeForFailedFilesystem(t *testing.T) {
 			t.Fatalf("запись получила ноль или место другой ФС: %+v", rec)
 		}
 	}
+	if got := st.DiskFree["/mnt/agents"].LastWalkFree; got != 80<<30 {
+		t.Fatalf("место второго диска при обходе не запомнено: %d", got)
+	}
 	if st.LastWalkFree != 120<<30 {
 		t.Fatalf("недоступный /home изменил отметку системного обхода: %d", st.LastWalkFree)
 	}

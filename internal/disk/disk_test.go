@@ -788,6 +788,21 @@ func TestLowFreeMessage(t *testing.T) {
 	}
 }
 
+// Занятое — не весь диск; диск без замера — ошибка, а не число.
+func TestUsedIsNotWholeDisk(t *testing.T) {
+	dir := t.TempDir()
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		t.Fatal(err)
+	}
+	if used, err := Used(dir); err != nil || used < 0 || used >= int64(st.Blocks)*st.Bsize {
+		t.Errorf("занято %d из %d, %v", used, int64(st.Blocks)*st.Bsize, err)
+	}
+	if used, err := Used(filepath.Join(dir, "gone")); err == nil || used != 0 {
+		t.Errorf("диска нет: %d, %v", used, err)
+	}
+}
+
 // TestLowFreeMessageNearMin — у порога числа в письме различимы (01.12: «150 ГБ — меньше порога 150 ГБ»), а список
 // записей назван временем обхода.
 func TestLowFreeMessageNearMin(t *testing.T) {

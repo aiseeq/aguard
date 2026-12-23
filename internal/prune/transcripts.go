@@ -202,19 +202,30 @@ func (x *transcriptIndex) owners() map[string]map[string]bool {
 	return owners
 }
 
-// ScratchpadOwners — сессии, чьи транскрипты называют s/<N>, по сохранённому индексу ночной уборки: «s/<N>» → id сессий.
-func ScratchpadOwners(state string) (map[string]map[string]bool, error) {
+// maxIndexAge — индекс ночной уборки старше двух суток значит, что она не проходит: живых сессий последних дней в нём нет.
+const maxIndexAge = 48 * time.Hour
+
+// ScratchpadOwners — сессии, чьи транскрипты называют s/<N>, по сохранённому индексу ночной уборки: «s/<N>» → id сессий;
+// at — когда индекс записан.
+func ScratchpadOwners(state string, now time.Time) (owners map[string]map[string]bool, at time.Time, err error) {
 	index, err := loadTranscriptIndex(state)
 	if err != nil {
-		return nil, err
+		return nil, at, err
 	}
 	if index.dropped != "" {
-		return nil, fmt.Errorf("transcript index %s: %s", state, index.dropped)
+		return nil, at, fmt.Errorf("transcript index %s: %s", state, index.dropped)
 	}
 	if len(index.Files) == 0 {
-		return nil, fmt.Errorf("transcript index %s: нет ни одного транскрипта", state)
+		return nil, at, fmt.Errorf("transcript index %s: нет ни одного транскрипта", state)
 	}
-	return index.owners(), nil
+	info, err := os.Stat(state)
+	if err != nil {
+		return nil, at, fmt.Errorf("transcript index: %w", err)
+	}
+	if at = info.ModTime(); now.Sub(at) > maxIndexAge {
+		return nil, at, fmt.Errorf("transcript index %s: записан %s, старше двух суток", state, at.Format(time.RFC3339))
+	}
+	return index.owners(), at, nil
 }
 
 func fileIdentity(info fs.FileInfo) (dev, ino uint64) {
