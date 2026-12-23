@@ -61,10 +61,11 @@ func TestDayFileAllOrNothing(t *testing.T) {
 	retry := Store{Dir: s.Dir}
 	tick(t, &retry, 10, 220)
 	got := rows(t, path)
-	if len(got) != 3 {
+	if len(got) != 4 { // итоги двух машин, расход PC без хозяина и его часть «ядро»
 		t.Fatalf("rows: %+v", got)
 	}
 	row(t, got, "laptop", "*", "")
+	row(t, got, "pc", "", "ядро")
 	for _, project := range []string{"*", ""} {
 		check(t, row(t, got, "pc", project, "").CPU, 100./3600)
 	}
@@ -149,8 +150,12 @@ func TestMissingBlockTreeKeepsCPU(t *testing.T) {
 	root := filepath.Join(dir, "cgroup")
 	must(t, os.MkdirAll(root, 0700))
 	must(t, os.WriteFile(filepath.Join(root, "cpu.stat"), []byte("usage_usec 70000\n"), 0600))
-	s, err := Local(dir, root, filepath.Join(dir, "no-block"))
-	if !errors.Is(err, os.ErrNotExist) || s.Groups["/"].CPU != 70000 || s.Groups["/"].IO != nil {
+	s, err := Local(dir, root, filepath.Join(dir, "no-block"), func() string { // журнал спрашивают после обхода
+		must(t, os.MkdirAll(filepath.Join(root, "late.scope"), 0o700))
+		must(t, os.WriteFile(filepath.Join(root, "late.scope/cpu.stat"), []byte("usage_usec 1\n"), 0o600))
+		return ""
+	})
+	if !errors.Is(err, os.ErrNotExist) || len(s.Groups) != 1 || s.Groups["/"].CPU != 70000 || s.Groups["/"].IO != nil {
 		t.Fatalf("snapshot %+v, err %v", s, err)
 	}
 }

@@ -43,7 +43,7 @@ func TestKernelOverWithMainRoutesKernelWithoutOwnerTicket(t *testing.T) {
 	}
 	writer := iowatch.Case{DurMS: 3000, Culprits: &iowatch.Culprit{Main: "/user.slice/clickhouse.service", MainWrite: 1033 << 20,
 		KernelWrite: 1236 << 20}}
-	writerRoute, err := (&ioOwnerFinder{units: map[string]string{"clickhouse.service": "akit-master"}}).routeCase(&writer)
+	writerRoute, err := (&ioOwnerFinder{units: map[string]string{"clickhouse*": "akit-master"}}).routeCase(&writer)
 	if err != nil || writerRoute.Class != "clickhouse" || writerRoute.Owner != "akit-master" || writerRoute.NoTicket {
 		t.Fatalf("real kernel-over main writer lost its route: %+v, err=%v", writerRoute, err)
 	}
@@ -1015,6 +1015,9 @@ func TestMachineRouteDayThresholdAndNightSuppression(t *testing.T) {
 		t.Fatal("3-second night case must remain report-only")
 	}
 	day := time.Date(2026, 12, 9, 10, 0, 0, 0, time.Local)
+	if s.dayAlertable(&iowatch.Case{Start: day, DurMS: 5000, OtherDisk: true}, cfg) || alertable(&iowatch.Case{Start: day, DurMS: 60_000, OtherDisk: true}, cfg) {
+		t.Error("простой другого диска идёт в письма")
+	}
 	if !s.dayAlertable(&iowatch.Case{Start: day, DurMS: 5000}, cfg) {
 		t.Fatal("5-second day case must enter route")
 	}
@@ -2256,6 +2259,69 @@ func TestIOTicketKeepsEarlyCaseBounds(t *testing.T) {
 	saved := tkr.saved()
 	if len(saved) != 1 || saved[0].more != 3 || !saved[0].moreFrom.Equal(base) || !saved[0].moreTo.Equal(base.Add(2*time.Minute)) {
 		t.Fatalf("после файла: %+v", saved)
+	}
+}
+
+// Виновник фриза пользователя — настоящий фриз рядом: простой другого диска не берётся вовсе, учтённый отдельно
+// (тихий) — только без настоящих.
+func TestUserFreezeCulpritIsRealFreeze(t *testing.T) {
+	a, _ := testIOApp(t)
+	s := testIOService(t, a)
+	at := time.Now().Truncate(time.Second)
+	other := iowatch.Case{Start: at.Add(-9 * time.Second), End: at, DurMS: 9000, OtherDisk: true}
+	quiet := iowatch.Case{Start: at.Add(-4 * time.Second), End: at, DurMS: 4000, Quiet: true}
+	system := iowatch.Case{Start: at.Add(-2 * time.Second), End: at, DurMS: 2000}
+	for _, tc := range []struct {
+		name  string
+		cases []iowatch.Case
+		want  *iowatch.Case
+	}{
+		{"только другой диск", []iowatch.Case{other}, nil},
+		{"другой диск и системный", []iowatch.Case{other, system}, &system},
+		{"тихий раньше системного", []iowatch.Case{quiet, system}, &system},
+		{"системный раньше тихого", []iowatch.Case{system, quiet}, &system},
+		{"тихий один", []iowatch.Case{other, quiet}, &quiet},
+	} {
+		user := iowatch.Case{Start: at, End: at, UserFreeze: &iowatch.UserFreeze{}}
+		var all []time.Time
+		for i := range tc.cases {
+			all = append(all, tc.cases[i].Start)
+		}
+		user.UserFreeze.Overlaps = all
+		s.cases = tc.cases
+		overlaps, best := s.freezeOverlaps(&user)
+		routed := routedCulprit(overlaps, all)
+		if best != routed || (best >= 0) != (tc.want != nil) || best >= 0 && !overlaps[best].machine.Start.Equal(tc.want.Start) {
+			t.Errorf("%s: виновник %d (по письму %d) из %+v", tc.name, best, routed, overlaps)
+		}
+	}
+}
+
+// Простой другого диска назван своим именем в строке случая, в сводке и в журнале.
+func TestOtherDiskCaseLabels(t *testing.T) {
+	a, _ := testIOApp(t)
+	s := testIOService(t, a)
+	c := iowatch.Case{Start: time.Now().Add(-time.Second), End: time.Now(), DurMS: 1000, IdleMS: 900, Quiet: true, OtherDisk: true}
+	if line := ioCaseLine(&c); !strings.Contains(line, "простой другого диска, не фриз") {
+		t.Error(line)
+	}
+	var out strings.Builder
+	writeIOCategoryReport(&out, &iowatch.Summary{OtherDisk: 3, OtherDiskIdleMS: 900})
+	if !strings.Contains(out.String(), "на другом диске (системный простаивал, не фриз): 3") {
+		t.Error(out.String())
+	}
+	if kind := closedCaseKind(&c); kind != "другой диск" {
+		t.Error(kind)
+	}
+	dir := t.TempDir()
+	a.act = activity.New(dir, time.Now())
+	s.finishClosedCase(c)
+	if err := a.act.Flush(time.Now(), activityKeep); err != nil {
+		t.Fatal(err)
+	}
+	var kinds []string
+	if _, err := activity.NewStore(dir).Read(time.Time{}, func(r *activity.Record) { kinds = append(kinds, r.Kind) }); err != nil || len(kinds) != 1 || kinds[0] != "другой диск" {
+		t.Errorf("журнал activity: %v, %v", kinds, err)
 	}
 }
 

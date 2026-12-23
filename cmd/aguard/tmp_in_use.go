@@ -84,6 +84,71 @@ func findTmpHoldersDetailed(procRoot string, entries []policy.Item, varRoot stri
 	return holders, unknownHolders, hardlinkHolders, nil
 }
 
+// addGraftMergeHolders добавляет в holders папки graft-merge-<цифры> без известного создателя, чей graft жив: в очереди он
+// ничего внутри не держит. В ответе — путь папки → почему владелец не проверен.
+func addGraftMergeHolders(procRoot string, entries []policy.Item, holders map[string]tmpHolder) map[string]error {
+	failed := map[string]error{}
+	for i := range entries {
+		entry := &entries[i].Entry
+		path := filepath.Clean(entry.Path)
+		if _, held := holders[path]; held || entry.Owner != nil || !graftMergeName(filepath.Base(path)) {
+			continue
+		}
+		holder, alive, err := graftMergeHolder(procRoot, path)
+		if err != nil {
+			failed[path] = err
+		} else if alive {
+			holders[path] = holder
+		}
+	}
+	return failed
+}
+
+func graftMergeName(name string) bool {
+	digits, ok := strings.CutPrefix(name, "graft-merge-")
+	return ok && digits != "" && strings.Trim(digits, "0123456789") == ""
+}
+
+// graftMergeHolder — живой graft из .graft-merge-owner (pid и папка git), запущенный не позже записи этого файла: так
+// чужой процесс с тем же pid не примут за владельца. false — файла нет или владелец завершился.
+func graftMergeHolder(procRoot, dir string) (tmpHolder, bool, error) {
+	file := filepath.Join(dir, ".graft-merge-owner")
+	info, err := os.Lstat(file)
+	if errors.Is(err, fs.ErrNotExist) {
+		return tmpHolder{}, false, nil
+	}
+	if err != nil {
+		return tmpHolder{}, false, fmt.Errorf("владелец graft merge: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return tmpHolder{}, false, fmt.Errorf("%s: не обычный файл", file)
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return tmpHolder{}, false, fmt.Errorf("владелец graft merge: %w", err)
+	}
+	first, _, _ := strings.Cut(string(data), "\n")
+	pid, err := strconv.Atoi(first)
+	if err != nil {
+		return tmpHolder{}, false, fmt.Errorf("%s: pid: %w", file, err)
+	}
+	boot, err := proc.BootTime(procRoot)
+	if err != nil {
+		return tmpHolder{}, false, fmt.Errorf("владелец graft merge: %w", err)
+	}
+	p, err := proc.Read(procRoot, pid, -1, boot) // -1: окружение и cgroup не нужны
+	if proc.Gone(err) {
+		return tmpHolder{}, false, nil
+	}
+	if err != nil {
+		return tmpHolder{}, false, fmt.Errorf("владелец graft merge: %w", err)
+	}
+	if p.Comm != "graft" || p.StartAt.After(info.ModTime()) {
+		return tmpHolder{}, false, nil
+	}
+	return tmpHolder{command: p.Comm, pid: pid}, true, nil
+}
+
 func findTmpProcessHolders(procDir string, pid int, paths, tmpPaths, varTmpPaths []string,
 	socketPaths map[string]string) (map[string]tmpHolder, bool, map[tmpFileID]tmpHolder, error) {
 	uid, uidErr := tmpProcessUID(procDir)
@@ -344,5 +409,18 @@ func (a *app) markTmpHoldersExceptRoot(procRoot string, groups []policy.Group, e
 		a.warn("tmp", "занятость записей не проверена", "err", err)
 		return
 	}
+	a.warnMergeOwners(addGraftMergeHolders(procRoot, entries, holders))
 	markTmpHolders(groups, holders)
+}
+
+// warnMergeOwners — строка о непроверенном владельце при смене причины: проход частый.
+func (a *app) warnMergeOwners(failed map[string]error) {
+	now := make(map[string]string, len(failed))
+	for path, err := range failed {
+		now[path] = err.Error()
+		if a.mergeOwnerFailed[path] != now[path] {
+			a.warn("tmp", "владелец graft merge не проверен", "err", err)
+		}
+	}
+	a.mergeOwnerFailed = now
 }

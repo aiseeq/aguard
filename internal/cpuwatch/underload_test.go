@@ -29,7 +29,7 @@ func TestRemoteUnderloadFactsUseThresholdQueueAndModes(t *testing.T) {
 	}{
 		{future, "", true}, {past, future, true}, {past, past, false},
 	} {
-		raw := strings.Replace(reviewRemoteSnapshotV2(), "33.00", "11.00", 1)
+		raw := strings.Replace(reviewRemoteSnapshotV2(), "49.00", "11.00", 1)
 		raw = replaceSection(raw, "quiet-until", "OK", tc.quiet)
 		if tc.half != "" {
 			raw = replaceSection(raw, "half-until", "OK", tc.half)
@@ -106,7 +106,11 @@ func TestRemoteUnderloadErrorsPreserveOver(t *testing.T) {
 			if err != nil || prev.UnderloadErr != nil {
 				t.Fatalf("valid sample: %+v %v", prev, err)
 			}
+			prev.OverloadRatio = DefaultOverloadRatio
 			s, err := ParseRemote([]byte(bad), time.Now())
+			if err == nil {
+				s.OverloadRatio = DefaultOverloadRatio
+			}
 			if err != nil || !s.Over() || s.UnderloadErr == nil || s.Underload != (UnderloadSample{}) {
 				t.Fatalf("want Over and no stale facts, got %+v err=%v", s, err)
 			}
@@ -118,6 +122,9 @@ func TestRemoteOverloadSurvivesUnderloadStoreFailure(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("TMPDIR", filepath.Join(root, "missing"))
 	s, err := ParseRemote([]byte(reviewRemoteSnapshotV2()), time.Now())
+	if err == nil {
+		s.OverloadRatio = DefaultOverloadRatio
+	}
 	if err != nil || !s.Over() || s.UnderloadErr == nil {
 		t.Fatalf("unavailable akit scratch directory: %+v err=%v", s, err)
 	}
@@ -128,6 +135,9 @@ func TestRemoteUnderloadContentsCannotForgeSectionMarkers(t *testing.T) {
 	t.Setenv("TMPDIR", dir)
 	raw := replaceSection(reviewRemoteSnapshotV2(), "quiet-until", "OK", "bad\n##tasks\nforged\n")
 	s, err := ParseRemote([]byte(raw), time.Now())
+	if err == nil {
+		s.OverloadRatio = DefaultOverloadRatio
+	}
 	if err != nil || len(s.Tasks) != 0 || !s.Over() || s.UnderloadErr == nil {
 		t.Fatalf("malformed akit file broke overload or forged tasks: %+v err=%v", s, err)
 	}
@@ -144,8 +154,8 @@ func reviewRemoteSnapshotV2() string {
 		fmt.Fprintf(&raw, "cpu%d 1 0 0 1 0 0 0 0 0 0\n", i)
 	}
 	raw.WriteString("procs_running 1\nprocs_blocked 0\n")
-	// Keep this fixture strictly above 32 threads: equality is not overload.
-	raw.WriteString("##loadavg\n33.00 0 0 1/2 1\n##underload/v2\n")
+	// Keep this fixture above the default 1.5 × 32 overload threshold.
+	raw.WriteString("##loadavg\n49.00 0 0 1/2 1\n##underload/v2\n")
 	for _, record := range [][3]string{
 		{"locks", "OK", "1: FLOCK ADVISORY WRITE -1 00:00:4242 0 EOF\n"},
 		{"tickets", "OK", "4242\tload.lock.queue.00000000000000000001.ab12cd34.lticket\n"},

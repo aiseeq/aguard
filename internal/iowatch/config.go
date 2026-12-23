@@ -6,7 +6,9 @@ package iowatch
 import (
 	"errors"
 	"fmt"
+	"path"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/bgtask"
@@ -44,7 +46,7 @@ type Config struct {
 	MachineN      int               `toml:"machine_n"`      // столько случаев за series_window от machine_owners хозяев — письмо лиду
 	MachineOwners int               `toml:"machine_owners"` // 0 в machine_n — общий вред не сверяется
 	CrossWindow   policy.Duration   `toml:"cross_window"`   // класс у двух хозяев за столько — письмо лиду, раз за окно на класс
-	Owners        map[string]string `toml:"owners"`         // служба (unit) → сессия-хозяин; agent-*.scope и бойцы worker — сами
+	Owners        map[string]string `toml:"owners"`         // служба (unit) или контейнер docker (имя), можно с «*», → сессия-хозяин; agent-*.scope и бойцы worker — сами
 	Tools         map[string]string `toml:"tools"`          // имя процесса → сессия-хозяин инструмента; например tl = "akit-master"
 	Wrappers      []string          `toml:"wrappers"`       // имена обёрток; сравниваются после нормализации регистра, точек и хвостов -N
 	Tk            string            `toml:"tk"`             // путь к tk: тикеты хозяевам
@@ -165,6 +167,9 @@ func (c *Config) validateRoute() error {
 		if unit == "" || owner == "" {
 			return fmt.Errorf("owners: пустая служба или хозяин (%q = %q)", unit, owner)
 		}
+		if _, err := path.Match(unit, ""); err != nil {
+			return fmt.Errorf("owners: образец %q: %w", unit, err)
+		}
 	}
 	for tool, owner := range c.Tools {
 		if tool == "" || owner == "" {
@@ -211,4 +216,22 @@ func AwaitMS(ms, operations int64) int64 {
 		return 0
 	}
 	return ms / operations
+}
+
+// UnitOwner — хозяин службы или контейнера name из [io.owners]: точное имя, иначе самый длинный подходящий образец с «*».
+func UnitOwner(owners map[string]string, name string) string {
+	if owner := owners[name]; owner != "" {
+		return owner
+	}
+	best := ""
+	for pattern := range owners {
+		if !strings.Contains(pattern, "*") {
+			continue
+		}
+		ok, _ := path.Match(pattern, name) //nolint:ignored-error // единственная ошибка Match — ErrBadPattern, образцы проверены в Validate
+		if ok && (len(pattern) > len(best) || len(pattern) == len(best) && pattern < best) {
+			best = pattern
+		}
+	}
+	return owners[best]
 }

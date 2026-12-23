@@ -109,13 +109,13 @@ func holderNames(dir string) ([]string, error) {
 	return names, nil
 }
 
-// PhysicalDisks returns one stack per physical block device.
-func PhysicalDisks(root string) ([][]string, error) {
+// diskNames — физические диски машины.
+func diskNames(root string) ([]string, error) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil, fmt.Errorf("список дисков: %w", err)
 	}
-	var disks [][]string
+	var names []string
 	for _, entry := range entries {
 		_, err := os.Stat(filepath.Join(root, entry.Name(), "device"))
 		if errors.Is(err, os.ErrNotExist) {
@@ -124,7 +124,20 @@ func PhysicalDisks(root string) ([][]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("тип устройства: %w", err)
 		}
-		stack, err := blockDevices(root, entry.Name())
+		names = append(names, entry.Name())
+	}
+	return names, nil
+}
+
+// PhysicalDisks returns one stack per physical block device.
+func PhysicalDisks(root string) ([][]string, error) {
+	names, err := diskNames(root)
+	if err != nil {
+		return nil, err
+	}
+	var disks [][]string
+	for _, name := range names {
+		stack, err := blockDevices(root, name)
 		if err != nil {
 			return nil, err
 		}

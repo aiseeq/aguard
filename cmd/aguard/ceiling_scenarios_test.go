@@ -342,7 +342,7 @@ func TestCeilingRealKernelLinesVictimsByPID(t *testing.T) {
 		if strings.Contains(l, "Killed process") {
 			killed++
 		}
-		if m := oomMemcgRE.FindStringSubmatch(l); m != nil {
+		if m := oomTaskMemcgRE.FindStringSubmatch(l); m != nil {
 			units[filepath.Base(strings.TrimSuffix(m[1], `"`))] = true
 		}
 	}
@@ -354,7 +354,7 @@ func TestCeilingRealKernelLinesVictimsByPID(t *testing.T) {
 		}
 		total += len(v)
 	}
-	t.Logf("Killed process lines=%d, victims attributed by nearest header=%d (units %d)", killed, total, len(units))
+	t.Logf("Killed process lines=%d, victims attributed by header or remembered PID=%d (units %d)", killed, total, len(units))
 }
 
 // история pid scope ограничена, карты scope чистятся с его исчезновением

@@ -104,7 +104,7 @@ func TestWalkWindowReasonsAndClosure(t *testing.T) {
 	}
 	entries := func() ([]string, error) { return nil, nil }
 	measure := func([]string) map[string]Usage { return map[string]Usage{} }
-	if _, _, err := fastAtNight.Pass(&c, now, 4<<30, entries, measure, func(string) (string, string) { return "", "" }); err != nil {
+	if _, _, err := fastAtNight.Pass(&c, now, map[string]int64{"/home": 4 << 30}, nil, entries, measure, func(string) (string, string) { return "", "" }); err != nil {
 		t.Fatal(err)
 	}
 	if got := fastAtNight.WalkDue(&c, now.Add(5*time.Minute), 4<<30); got != "" {
@@ -121,7 +121,7 @@ func TestWalkWindowReasonsAndClosure(t *testing.T) {
 	measureCount := func([]string) map[string]Usage { walks++; return map[string]Usage{} }
 	noEntries := func() ([]string, error) { return nil, nil }
 	noOwner := func(string) (string, string) { return "", "" }
-	if _, _, err := missed.Pass(&c, time.Date(2026, 11, 3, 10, 0, 0, 0, time.Local), 100, noEntries, measureCount, noOwner); err != nil {
+	if _, _, err := missed.Pass(&c, time.Date(2026, 11, 3, 10, 0, 0, 0, time.Local), map[string]int64{"/home": 100}, nil, noEntries, measureCount, noOwner); err != nil {
 		t.Fatal(err)
 	}
 	if walks != 1 || missed.LastWindow != "" {
@@ -243,7 +243,7 @@ func TestWalkRecordsFreeAtWalk(t *testing.T) {
 	const free = int64(200 << 30)
 	entries := func() ([]string, error) { return nil, nil }
 	measure := func([]string) map[string]Usage { return map[string]Usage{} }
-	if _, _, err := s.Pass(&c, t0, free, entries, measure, func(string) (string, string) { return "", "" }); err != nil {
+	if _, _, err := s.Pass(&c, t0, map[string]int64{"/home": free}, nil, entries, measure, func(string) (string, string) { return "", "" }); err != nil {
 		t.Fatal(err)
 	}
 	if !s.LastWalk.Equal(t0) || s.LastWalkFree != free {

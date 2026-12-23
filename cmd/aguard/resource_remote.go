@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/resourcedays"
@@ -15,7 +18,7 @@ import (
 const remoteResources = `
 echo '##resources/v1'
 python3 -B - <<'PY' || :
-import json, os
+import json, os, subprocess
 from pathlib import Path
 
 root = Path('/sys/fs/cgroup')
@@ -42,7 +45,8 @@ try:
     disks = [stack(d) for d in sorted(block.iterdir()) if (d/'device').exists()]
 except OSError:
     disks = []
-groups, hints = {}, {}
+groups, hints, containers = {}, {}, {}
+known = set('KNOWN_CONTAINERS'.split())
 def visit(path, key):
     try:
         inode = path.stat().st_ino
@@ -62,11 +66,13 @@ def visit(path, key):
                     if not repo and (p/'.git').exists():
                         repo = p.name
             hints[key] = dict(Kind=kind.strip(), Repo=repo)
+        if unit.startswith('docker-') and unit.endswith('.scope'):
+            containers[unit[len('docker-'):-len('.scope')]] = ''
         if unit.startswith('worker-') and unit.endswith('.scope'):
             data = optional(runtime/'systemd/transient'/unit) or ''
             for line in data.splitlines():
-                if line.startswith('Description=worker job '):
-                    hints[key] = dict(Description=line.split('=',1)[1])
+                if line.startswith(('Description=worker job ', 'Description=worker pc tree=')):
+                    hints[key] = dict(Description=line.split('=',1)[1].replace('%%', '%')) # systemd удваивает % в файле unit
                     break
         if path.stat().st_ino != inode:
             return
@@ -83,7 +89,20 @@ boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
 with open('/proc/stat') as f:
     stat = f.readline()
 visit(root, '/')
-print(json.dumps(dict(Boot=boot,Stat=stat,Disks=disks,Groups=groups,Hints=hints),separators=(',',':')))
+if containers.keys() - known:
+    try:
+        ps = subprocess.run(['docker', 'ps', '--no-trunc', '--format', '{{.ID}} {{.Names}}'], capture_output=True, text=True, timeout=5, check=True)
+        containers = dict(line.split(' ', 1) for line in ps.stdout.splitlines())
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        containers = dict(error=type(e).__name__)
+else:
+    containers = {}
+ended, ended_error = '', ''
+try:
+    ended = subprocess.run(['journalctl', *'ENDED_ARGS'.split()], capture_output=True, text=True, timeout=5, check=True).stdout
+except (OSError, subprocess.SubprocessError, ValueError) as e:
+    ended_error = type(e).__name__
+print(json.dumps(dict(Boot=boot,Stat=stat,Disks=disks,Groups=groups,Hints=hints,Containers=containers,Ended=ended,EndedError=ended_error),separators=(',',':')))
 print('##resources/end')
 PY
 `
@@ -92,7 +111,9 @@ type resourceHint struct{ Kind, Repo, Description string }
 
 func (a *app) cpuScript(host string, tasks bool) string {
 	if a.resources != nil && host == "pc" && !tasks {
-		return cpuwatch.RemoteScript + remoteResources
+		known := slices.Sorted(maps.Keys(a.resources.containers[host]))
+		return cpuwatch.RemoteScript + strings.NewReplacer("KNOWN_CONTAINERS", strings.Join(known, " "),
+			"ENDED_ARGS", strings.Join(resourcedays.EndedArgs, " ")).Replace(remoteResources)
 	}
 	return cpuwatch.RemoteScript
 }
@@ -108,7 +129,7 @@ func (a *app) resourceResponse(host string, tasks bool, raw []byte, sshErr error
 	}
 	i += len(end)
 	if sshErr == nil {
-		sshErr = a.resources.parsePC(raw[i:])
+		sshErr = a.resources.parsePC(raw[i:], a.warnResources)
 		if sshErr == nil && len(a.resources.pc.Disks) == 0 {
 			a.warn("resources", "PC без счётчиков физических дисков")
 		}
@@ -119,7 +140,7 @@ func (a *app) resourceResponse(host string, tasks bool, raw []byte, sshErr error
 	return raw[:i], nil
 }
 
-func (m *resourceMonitor) parsePC(section []byte) error {
+func (m *resourceMonitor) parsePC(section []byte, warn func(string, error)) error {
 	body, ok := bytes.CutPrefix(section, []byte("##resources/v1\n"))
 	data, complete := bytes.CutSuffix(body, []byte("\n##resources/end\n"))
 	if !ok || !complete {
@@ -127,15 +148,32 @@ func (m *resourceMonitor) parsePC(section []byte) error {
 	}
 	var wire struct {
 		resourcedays.Raw
-		Hints map[string]resourceHint
+		Hints      map[string]resourceHint
+		Containers map[string]string // только если в снимке есть новый id
+		EndedError string
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return fmt.Errorf("ресурсы PC: %w", err)
+	}
+	if wire.EndedError != "" {
+		warn("итоги закрытых областей PC", errors.New(wire.EndedError))
 	}
 	s, err := wire.Parse()
 	if err != nil {
 		return err
 	}
+	if wire.Hints == nil {
+		wire.Hints = map[string]resourceHint{}
+	}
+	for unit, end := range s.Ended { // ключ без пути: области, прожившей меньше шага, в дереве не было
+		wire.Hints[unit] = resourceHint{Description: end.Description}
+	}
 	m.pc, m.hints = &s, wire.Hints
+	m.nameContainers("pc", s, func() (map[string]string, error) {
+		if e := wire.Containers["error"]; e != "" {
+			return nil, fmt.Errorf("docker ps: %s", e)
+		}
+		return wire.Containers, nil
+	}, warn)
 	return nil
 }

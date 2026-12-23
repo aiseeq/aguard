@@ -232,8 +232,8 @@ func markSentDiskTraces(ts *disk.TicketState, recs []disk.Record) {
 
 // diskForecast — точка ряда свободного места и прогноз запаса: строка журнала — при смене вывода, письмо одному
 // выбранному адресату раз в сутки, пока до free_min меньше forecast_within.
-func (a *app) diskForecast(cfg *disk.Config, now time.Time, free int64) error {
-	path := filepath.Join(a.dir("disk"), "forecast.json")
+func (a *app) diskForecast(cfg *disk.Config, now time.Time, free int64, diskName, stateName string, on func(path string) bool) error {
+	path := filepath.Join(a.dir("disk"), stateName)
 	fst, err := disk.LoadForecast(path)
 	if err != nil {
 		return err
@@ -242,7 +242,7 @@ func (a *app) diskForecast(cfg *disk.Config, now time.Time, free int64) error {
 	fc, ok := cfg.Predict(fst.Series, now, free)
 	if key := disk.ForecastKey(fc, ok); key != fst.Last {
 		fst.Last, changed = key, true
-		r := disk.Record{At: now, Kind: disk.KindForecast, Owner: cfg.Lead, Why: "lead", Free: free, Text: cfg.ForecastLine(fc, ok)}
+		r := disk.Record{At: now, Kind: disk.KindForecast, Disk: diskName, Owner: cfg.Lead, Why: "lead", Free: free, Text: cfg.ForecastLine(fc, ok)}
 		a.log.Info("aguard disk: " + r.Line(a.home))
 		if err := disk.NewStore(a.dir("disk")).Append([]disk.Record{r}); err != nil {
 			return err
@@ -252,13 +252,13 @@ func (a *app) diskForecast(cfg *disk.Config, now time.Time, free int64) error {
 		if fst.Told.Pending(now) {
 			var grew []disk.Record
 			if _, err := disk.NewStore(a.dir("disk")).Read(now.Add(-disk.ForecastGrew), func(r *disk.Record) {
-				if r.Kind == disk.KindGrew {
+				if r.Kind == disk.KindGrew && (on == nil || on(r.Path)) {
 					grew = append(grew, *r)
 				}
 			}); err != nil {
 				a.warn("disk", "журнал для письма прогноза", "err", err)
 			}
-			msg := cfg.ForecastMessage(fc, grew, a.home)
+			msg := cfg.ForecastMessage(fc, grew, a.home, diskName)
 			fst.Told.Mark(now, a.diskFreeLetter(cfg, cfg.Mode == disk.ModeAlert, "forecast", "disk.forecast", msg, free))
 			changed = true
 		}

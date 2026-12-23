@@ -86,7 +86,7 @@ func TestPass(t *testing.T) {
 	sizes := map[string]int64{farm: gb / 2, build: 100 * gb, pad: 3 * gb}
 	s := &State{Sizes: map[string][]Point{}, Told: map[string]time.Time{}}
 
-	recs, _, err := s.Pass(c, t0, 300*gb, list, fakeMeasure(sizes, old), owner)
+	recs, _, err := s.Pass(c, t0, map[string]int64{"/home": 300 * gb}, nil, list, fakeMeasure(sizes, old), owner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,38 +96,38 @@ func TestPass(t *testing.T) {
 	}
 
 	// через минуту: обход только раз в час
-	if recs, _, _ := s.Pass(c, t0.Add(time.Minute), 300*gb, list, fakeMeasure(sizes, old), owner); recs != nil {
+	if recs, _, _ := s.Pass(c, t0.Add(time.Minute), map[string]int64{"/home": 300 * gb}, nil, list, fakeMeasure(sizes, old), owner); recs != nil {
 		t.Fatalf("обход раньше срока: %+v", recs)
 	}
 
 	// за 20 часов farm-hard вырос на 6 ГБ, go-build на 4: рост — только farm-hard; остаток повторно не пишется
 	sizes[farm], sizes[build] = gb/2+6*gb, 104*gb
-	recs, _, _ = s.Pass(c, t0.Add(20*time.Hour), 290*gb, list, fakeMeasure(sizes, t0.Add(19*time.Hour)), owner)
+	recs, _, _ = s.Pass(c, t0.Add(20*time.Hour), map[string]int64{"/home": 290 * gb}, nil, list, fakeMeasure(sizes, t0.Add(19*time.Hour)), owner)
 	if len(recs) != 1 || recs[0].Kind != KindGrew || recs[0].Path != farm || recs[0].Delta != 6*gb || !recs[0].Since.Equal(t0) {
 		t.Fatalf("рост: %+v", recs)
 	}
 
 	// место тает: 6 ГБ за 2 минуты, обход по тревоге раньше часа; pad вырос на 5 ГБ с прошлого обхода
 	at := t0.Add(21 * time.Hour)
-	if recs, _, _ := s.Pass(c, at, 290*gb, list, fakeMeasure(sizes, at), owner); len(recs) != 0 {
+	if recs, _, _ := s.Pass(c, at, map[string]int64{"/home": 290 * gb}, nil, list, fakeMeasure(sizes, at), owner); len(recs) != 0 {
 		t.Fatalf("обычный обход: %+v", recs)
 	}
 	sizes[pad] = 8 * gb
-	recs, _, _ = s.Pass(c, at.Add(3*time.Minute), 284*gb, list, fakeMeasure(sizes, at), owner)
+	recs, _, _ = s.Pass(c, at.Add(3*time.Minute), map[string]int64{"/home": 284 * gb}, nil, list, fakeMeasure(sizes, at), owner)
 	// и за сутки он вырос на те же 5 ГБ — это и рост
 	if len(recs) != 2 || recs[0].Kind != KindFast || recs[0].Path != pad || recs[0].Delta != 5*gb || recs[1].Kind != KindGrew {
 		t.Fatalf("быстрое наполнение: %+v", recs)
 	}
 
 	// снова тает, но ни одна запись не выросла: fast без пути
-	recs, _, _ = s.Pass(c, at.Add(6*time.Minute), 278*gb, list, fakeMeasure(sizes, at), owner)
+	recs, _, _ = s.Pass(c, at.Add(6*time.Minute), map[string]int64{"/home": 278 * gb}, nil, list, fakeMeasure(sizes, at), owner)
 	if len(recs) != 1 || recs[0].Kind != KindFast || recs[0].Path != "" || recs[0].Delta != 12*gb {
 		t.Fatalf("убыль без записи: %+v", recs)
 	}
 
 	// запись исчезла — её замеры уходят из состояния
 	gone := func() ([]string, error) { return []string{build, farm}, nil }
-	if _, _, err := s.Pass(c, at.Add(7*time.Hour), 278*gb, gone, fakeMeasure(sizes, at), owner); err != nil {
+	if _, _, err := s.Pass(c, at.Add(7*time.Hour), map[string]int64{"/home": 278 * gb}, nil, gone, fakeMeasure(sizes, at), owner); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := s.Sizes[pad]; ok {
@@ -767,7 +767,7 @@ func TestLowFreeMessage(t *testing.T) {
 		paths[0]: {{Bytes: 300 << 30}}, paths[1]: {{Bytes: 5 << 30}},
 		paths[2]: {{Bytes: 1 << 30}}, paths[3]: {{Bytes: 1 << 20}},
 	}}
-	msg := s.LowFreeMessage(&c, 140<<30, home)
+	msg := s.LowFreeMessage(&c, 140<<30, 0, home, "/home")
 	for _, want := range []string{"свободно 140", "порога 150", "~/.cache/go-build 300", "~/.cache/glint 5", "~/.local/state/x 1"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("в письме нет %q: %s", want, msg)
@@ -776,8 +776,30 @@ func TestLowFreeMessage(t *testing.T) {
 	if strings.Contains(msg, "small") {
 		t.Fatalf("в письме больше трёх записей: %s", msg)
 	}
-	if msg := (&State{}).LowFreeMessage(&c, 140<<30, home); !strings.Contains(msg, "обхода записей ещё не было") {
+	s.LastWalk = time.Now()
+	for used, want := range map[int64]bool{0: false, 330 << 30: false, 900 << 30: true} { // обход видит 306 ГБ
+		msg := s.LowFreeMessage(&c, 140<<30, used, home, "/home")
+		if got := strings.Contains(msg, "обход видит 306 ГБ из занятых 900 ГБ"); got != want || !want && strings.Contains(msg, "обход видит") {
+			t.Fatalf("занято %d: %s", used, msg)
+		}
+	}
+	if msg := (&State{}).LowFreeMessage(&c, 140<<30, 900<<30, home, "/home"); !strings.Contains(msg, "обхода записей ещё не было") || strings.Contains(msg, "обход видит") {
 		t.Fatalf("письмо без обхода: %s", msg)
+	}
+}
+
+// Занятое — не весь диск; диск без замера — ошибка, а не число.
+func TestUsedIsNotWholeDisk(t *testing.T) {
+	dir := t.TempDir()
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		t.Fatal(err)
+	}
+	if used, err := Used(dir); err != nil || used < 0 || used >= int64(st.Blocks)*st.Bsize {
+		t.Errorf("занято %d из %d, %v", used, int64(st.Blocks)*st.Bsize, err)
+	}
+	if used, err := Used(filepath.Join(dir, "gone")); err == nil || used != 0 {
+		t.Errorf("диска нет: %d, %v", used, err)
 	}
 }
 
@@ -802,7 +824,7 @@ func TestLowFreeMessageNearMin(t *testing.T) {
 		{140 << 30, "свободно 140 ГБ — меньше порога 150 ГБ"},
 	}
 	for _, tc := range cases {
-		if msg := s.LowFreeMessage(&c, tc.free, home); !strings.Contains(msg, tc.want) || !strings.Contains(msg, "по обходу 01.12 15:40: ~/big 79 ГБ") ||
+		if msg := s.LowFreeMessage(&c, tc.free, 0, home, "/home"); !strings.Contains(msg, tc.want) || !strings.Contains(msg, "по обходу 01.12 15:40: ~/big 79 ГБ") ||
 			!strings.Contains(msg, "выше порога с запасом 5.0 ГБ непрерывно 2 ч") {
 			t.Errorf("свободно %d Б: ждал %q, время обхода и запас: %s", tc.free, tc.want, msg)
 		}
@@ -869,7 +891,7 @@ func TestLowFreeMessageSkipsRemovedEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	msg := s.LowFreeMessage(&c, 100<<30, home)
+	msg := s.LowFreeMessage(&c, 100<<30, 0, home, "/home")
 	if strings.Contains(msg, "largest") {
 		t.Fatalf("удалённая запись попала в письмо: %s", msg)
 	}
@@ -925,27 +947,27 @@ func TestPassGrewOnDailyWalk(t *testing.T) {
 	t0 := time.Date(2026, 10, 25, 4, 9, 0, 0, time.UTC)
 	sizes := map[string]int64{farm: gb}
 	s := &State{Sizes: map[string][]Point{}, Told: map[string]time.Time{}}
-	if recs, _, err := s.Pass(c, t0, 300*gb, list, fakeMeasure(sizes, t0), owner); err != nil || len(recs) != 0 {
+	if recs, _, err := s.Pass(c, t0, map[string]int64{"/home": 300 * gb}, nil, list, fakeMeasure(sizes, t0), owner); err != nil || len(recs) != 0 {
 		t.Fatalf("первый обход: %+v, %v", recs, err)
 	}
 	// обход на минуту позже суток: рост с прошлого обхода
 	sizes[farm] = 7 * gb
 	at := t0.Add(24*time.Hour + time.Minute)
-	recs, _, err := s.Pass(c, at, 300*gb, list, fakeMeasure(sizes, at), owner)
+	recs, _, err := s.Pass(c, at, map[string]int64{"/home": 300 * gb}, nil, list, fakeMeasure(sizes, at), owner)
 	if err != nil || len(recs) != 1 || recs[0].Kind != KindGrew || recs[0].Delta != 6*gb || !recs[0].Since.Equal(t0) {
 		t.Fatalf("рост за сутки: %+v, %v", recs, err)
 	}
 	// обход задержан дольше history (машина спала): база — всё тот же прошлый обход, срок виден в Since
 	sizes[farm] = 13 * gb
 	late := at.Add(30 * time.Hour)
-	recs, _, err = s.Pass(c, late, 300*gb, list, fakeMeasure(sizes, late), owner)
+	recs, _, err = s.Pass(c, late, map[string]int64{"/home": 300 * gb}, nil, list, fakeMeasure(sizes, late), owner)
 	if err != nil || len(recs) != 1 || recs[0].Kind != KindGrew || recs[0].Delta != 6*gb || !recs[0].Since.Equal(at) {
 		t.Fatalf("рост после задержки: %+v, %v", recs, err)
 	}
 	// ровно сутки спустя: повтор не глотается
 	sizes[farm] = 19 * gb
 	day := late.Add(24 * time.Hour)
-	recs, _, err = s.Pass(c, day, 300*gb, list, fakeMeasure(sizes, day), owner)
+	recs, _, err = s.Pass(c, day, map[string]int64{"/home": 300 * gb}, nil, list, fakeMeasure(sizes, day), owner)
 	if err != nil || len(recs) != 1 || recs[0].Kind != KindGrew || recs[0].Delta != 6*gb || !recs[0].Since.Equal(late) {
 		t.Fatalf("повтор через сутки: %+v, %v", recs, err)
 	}
@@ -954,7 +976,7 @@ func TestPassGrewOnDailyWalk(t *testing.T) {
 	sizes[farm] = 20 * gb
 	s.Told = map[string]time.Time{}
 	last := day.Add(25 * time.Hour)
-	if recs, _, err := s.Pass(c, last, 300*gb, list, fakeMeasure(sizes, last), owner); err != nil || len(recs) != 0 {
+	if recs, _, err := s.Pass(c, last, map[string]int64{"/home": 300 * gb}, nil, list, fakeMeasure(sizes, last), owner); err != nil || len(recs) != 0 {
 		t.Fatalf("новая запись: %+v, %v", recs, err)
 	}
 }
@@ -972,7 +994,7 @@ func TestPassGrewHourlyWalkWindow(t *testing.T) {
 	for h := range 30 { // запись растёт на 1 ГБ в час, свободное тает на 3 ГБ в час: обход идёт каждый час
 		at := t0.Add(time.Duration(h) * time.Hour)
 		sizes := map[string]int64{farm: int64(h) * gb}
-		recs, _, err := s.Pass(c, at, 300*gb-int64(h)*3*gb, list, fakeMeasure(sizes, at), owner)
+		recs, _, err := s.Pass(c, at, map[string]int64{"/home": 300*gb - int64(h)*3*gb}, nil, list, fakeMeasure(sizes, at), owner)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1000,6 +1022,32 @@ func TestDefaultExpandsTrackPaths(t *testing.T) {
 	want := filepath.Join(home, ".local/state/aguard/track-home/state.json")
 	if c.Track[1] != want {
 		t.Fatalf("persistent track path = %q, want %q", c.Track[1], want)
+	}
+}
+
+// Корни по умолчанию видят кэш модулей Go, транскрипты и данные программ; это не остатки. ClickHouse — одна запись: снимок
+// в shadow делит файлы со store, и порознь их размеры зависят от порядка обхода.
+func TestDefaultRootsCoverLastingData(t *testing.T) {
+	home := t.TempDir()
+	c := Default()
+	if err := c.Validate(home); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{filepath.Join(home, ".claude/projects/-x"), filepath.Join(home, ".local/share/clickhouse"), filepath.Join(home, "go/pkg/mod")}
+	for _, d := range append([]string{filepath.Join(want[1], "shadow"), filepath.Join(want[1], "store")}, want...) {
+		mkdir(t, d)
+	}
+	got, err := c.Entries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range want {
+		if !slices.Contains(got, path) || !c.IsLasting(path) {
+			t.Errorf("%s: в записях %v, долгоживущая %v", path, slices.Contains(got, path), c.IsLasting(path))
+		}
+	}
+	if slices.Contains(got, filepath.Join(want[1], "shadow")) {
+		t.Errorf("ClickHouse разбит на части: %v", got)
 	}
 }
 

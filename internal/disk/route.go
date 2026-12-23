@@ -31,6 +31,7 @@ type FastTold struct {
 // FastLetter — письмо о быстрой убыли за проход: все записи хозяина одним письмом (сценарий 8 противника 10.11).
 type FastLetter struct {
 	To, Owner string
+	Disk      string
 	Offline   bool // хозяин не в сети: письмо лиду
 	Recs      []Record
 	Free      int64
@@ -72,7 +73,10 @@ func (c *Config) letterKey(r *Record) string {
 	if owner == "" {
 		owner = c.Lead
 	}
-	return owner + " " + r.Path
+	if r.Disk == "" || r.Disk == "/home" {
+		return owner + " " + r.Path
+	}
+	return r.Disk + " " + owner + " " + r.Path
 }
 
 // fastLetterDue — пора ли письмо о fast-находке r с уже определённым хозяином (Pass: предел журнала не держит её).
@@ -105,14 +109,15 @@ func (s *State) FastLetters(c *Config, now time.Time, recs []Record, alive func(
 			continue
 		}
 		s.Letters[key] = c.told(prev, ok, r, now)
-		l := byOwner[owner]
+		letterKey := r.Disk + " " + owner
+		l := byOwner[letterKey]
 		if l == nil {
-			l = &FastLetter{Owner: owner, To: owner}
+			l = &FastLetter{Owner: owner, To: owner, Disk: r.Disk}
 			if owner != c.Lead && !alive(owner) {
 				l.To, l.Offline = c.Lead, true
 			}
-			byOwner[owner] = l
-			order = append(order, owner)
+			byOwner[letterKey] = l
+			order = append(order, letterKey)
 		}
 		l.Recs = append(l.Recs, *r)
 		l.Free = r.Free
@@ -126,8 +131,12 @@ func (s *State) FastLetters(c *Config, now time.Time, recs []Record, alive func(
 
 // Text — письмо: свободное место сейчас, записи с ростом и сумма; убыль без виновной записи — без выдуманной записи.
 func (l *FastLetter) Text(c *Config, home string) string {
+	diskName := l.Disk
+	if diskName == "" {
+		diskName = "/home"
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "aguard disk: место на /home тает быстро — свободно %s (free_min %s).", policy.HumanBytes(l.Free),
+	fmt.Fprintf(&b, "aguard disk: место на %s тает быстро — свободно %s (free_min %s).", diskName, policy.HumanBytes(l.Free),
 		policy.HumanBytes(int64(c.FreeMin)))
 	if l.Offline {
 		fmt.Fprintf(&b, " Хозяин %s не в сети — пишу лиду.", l.Owner)
@@ -346,11 +355,11 @@ func UnknownTo(listed bool, usage map[string]Usage, f *Facts) func(path string) 
 }
 
 // unknownPaths — записи без достоверного замера или вердикта: не прочиталось, graft не ответил или ответил без строки
-// об этом worktree.
+// об этом worktree; без индекса транскриптов — и все s/<N>.
 func unknownPaths(usage map[string]Usage, f *Facts) map[string]bool {
 	unknown := map[string]bool{}
 	for path, u := range usage {
-		if u.Unread > 0 || u.Err != nil {
+		if u.Unread > 0 || u.Err != nil || f.Owned == nil && isNumbered(path) {
 			unknown[path] = true
 		}
 	}

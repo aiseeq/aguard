@@ -2,6 +2,7 @@ package iowatch
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -540,19 +541,22 @@ func TestFinishResolvesKernelWritebackFromLiveDetails(t *testing.T) {
 
 func TestWaitingRequiresSameWindowLowMemoryAndUncappedCase(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		memFull int64
-		capped  bool
-		idle    int64
-		waiting bool
+		name      string
+		memFull   int64
+		capped    bool
+		dur, busy int64
+		idle      int64
+		waiting   bool
 	}{
+		{name: "фриз внутри долгого ожидания", dur: 9000, busy: 500, idle: 9000},
+		{name: "долгое ожидание без фриза", dur: 9000, busy: 499, idle: 9000, waiting: true},
 		{name: "same-window wait", idle: 9000, waiting: true},
 		{name: "memory pressure", memFull: 700, idle: 9000},
 		{name: "capped", capped: true, idle: 9000},
 		{name: "idle only in case-sized comparison", idle: 5500},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := Case{DurMS: 2200, BusyMS: 100, MemFullMS: tc.memFull, Capped: tc.capped}
+			c := Case{DurMS: cmp.Or(tc.dur, 2200), BusyMS: cmp.Or(tc.busy, 100), MemFullMS: tc.memFull, Capped: tc.capped}
 			c.Culprits = &Culprit{Main: "/user.slice/agent-lead.scope", MainValue: 1 << 20, IdleWindowMS: 10_000}
 			sum := Culprits{cgroupIdle: map[string]int64{"/system.slice/adream.service": tc.idle}, cgroupTotal: map[string]int64{},
 				cgroupWrite: map[string]int64{}, cgroupRead: map[string]int64{}, procCgroup: map[string]string{}, procIO: map[string]int64{},

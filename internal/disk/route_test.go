@@ -23,7 +23,7 @@ func routeConfig() Config {
 func allAlive(string) bool { return true }
 
 func fastRec(path, owner string, bytes, delta, free int64, since time.Time) Record {
-	return Record{Kind: KindFast, Path: path, Owner: owner, Why: "session", Bytes: bytes, Delta: delta, Free: free, Since: since, At: since}
+	return Record{Kind: KindFast, Disk: "/mnt/agents", Path: path, Owner: owner, Why: "session", Bytes: bytes, Delta: delta, Free: free, Since: since, At: since}
 }
 
 // Приёмка (1) тикета и сценарий 2 противника 10.11: запись выросла на 5 ГБ — письмо живому хозяину; через 10 мин ещё
@@ -44,6 +44,9 @@ func TestFastLetterOwnerAndEarlyRepeat(t *testing.T) {
 	}
 	if text := got[0].Text(&c, "/home/u"); !strings.Contains(text, "свободно 151 ГБ") || !strings.Contains(text, "+100 ГБ") {
 		t.Fatalf("во втором письме нет нынешнего остатка и роста:\n%s", text)
+	}
+	if text := got[0].Text(&c, "/home/u"); !strings.Contains(text, "место на /mnt/agents тает быстро") {
+		t.Fatalf("письмо о быстрой убыли не назвало файловую систему: %s", text)
 	}
 }
 
@@ -93,7 +96,7 @@ func TestFastDueBoundaries(t *testing.T) {
 		{"убыль без записи: удвоение не считается", 10 * time.Minute, 0, 199 << 30, "", false},
 	}
 	for _, tc := range cases {
-		r := Record{Kind: KindFast, Path: tc.path, Bytes: tc.bytes, Free: tc.free}
+		r := Record{Kind: KindFast, Disk: "/mnt/agents", Path: tc.path, Bytes: tc.bytes, Free: tc.free}
 		if got := c.fastDue(prev, true, &r, t0.Add(tc.at)); got != tc.want {
 			t.Errorf("%s: %v, ждал %v", tc.name, got, tc.want)
 		}
@@ -108,7 +111,7 @@ func TestFastDueBoundaries(t *testing.T) {
 			t.Errorf("убыль эпизода 8 ГБ, свободно %d: %v, ждал %v", tc.free, got, tc.want)
 		}
 	}
-	if !c.fastDue(FastTold{}, false, &Record{Kind: KindFast, Path: "/p"}, t0) {
+	if !c.fastDue(FastTold{}, false, &Record{Kind: KindFast, Disk: "/mnt/agents", Path: "/p"}, t0) {
 		t.Error("письма не было — должно идти")
 	}
 	// Пауза в FastLetters: та же пара через 10 мин с малым ростом — без письма; отметки старше fast_every снимаются.
@@ -200,7 +203,7 @@ func TestTicketBatchOncePerDay(t *testing.T) {
 		recs = append(recs, Record{Kind: KindStale, Path: fmt.Sprintf("/home/u/.cache/s%02d", i), Owner: "dream-master",
 			Bytes: 2 << 30, Since: t0.Add(-72 * time.Hour), At: t0})
 	}
-	recs = append(recs, Record{Kind: KindFast, Path: "/f", Owner: "dream-master"}) // fast — письмом, не тикетом
+	recs = append(recs, Record{Kind: KindFast, Disk: "/mnt/agents", Path: "/f", Owner: "dream-master"}) // fast — письмом, не тикетом
 	if !ts.Add(&c, recs) {
 		t.Fatal("находки не добавились")
 	}
@@ -452,6 +455,15 @@ func TestKnownTraces(t *testing.T) {
 	if _, ok := w.Current["/w/later"]; ok {
 		t.Fatal("знание обхода делит карту следов с состоянием")
 	}
+	const numbered, uuid = "/c/claude-tmp/claude-1000/s/12", "/c/claude-tmp/claude-1000/-x/11111111-1111-4111-8111-111111111111"
+	usage[numbered], usage[uuid] = Usage{}, Usage{}
+	if unknown := UnknownTo(true, usage, f); !unknown(numbered) || unknown(uuid) {
+		t.Error("без индекса транскриптов неизвестны s/<N> и только они")
+	}
+	f.Owned = map[string]bool{}
+	if UnknownTo(true, usage, f)(numbered) {
+		t.Error("индекс есть, а s/<N> неизвестен")
+	}
 	f.Partial = true
 	if !UnknownTo(true, usage, f)("/w/a") {
 		t.Error("неполные вердикты: путь считается известным")
@@ -493,7 +505,7 @@ func passLetters(t *testing.T, s *State, c *Config, now time.Time, free int64, s
 		}
 		return "life-master", "session"
 	}
-	recs, _, err := s.Pass(c, now, free, list, fakeMeasure(sizes, now), owner)
+	recs, _, err := s.Pass(c, now, map[string]int64{"/home": free}, nil, list, fakeMeasure(sizes, now), owner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -628,13 +640,13 @@ func TestFastSteadyGrowthLetterCount(t *testing.T) {
 func TestFastToldEpisode(t *testing.T) {
 	c := routeConfig()
 	t0 := time.Date(2026, 11, 10, 12, 0, 0, 0, time.Local)
-	first := c.told(FastTold{}, false, &Record{Kind: KindFast, Path: "/p", Bytes: 20 << 30, Delta: 12 << 30, Free: 160 << 30}, t0)
+	first := c.told(FastTold{}, false, &Record{Kind: KindFast, Disk: "/mnt/agents", Path: "/p", Bytes: 20 << 30, Delta: 12 << 30, Free: 160 << 30}, t0)
 	at := t0.Add(5 * time.Minute)
-	if c.fastDue(first, true, &Record{Kind: KindFast, Path: "/p", Bytes: 32<<30 - 1, Free: 156 << 30}, at) {
+	if c.fastDue(first, true, &Record{Kind: KindFast, Disk: "/mnt/agents", Path: "/p", Bytes: 32<<30 - 1, Free: 156 << 30}, at) {
 		t.Error("рост на байт меньше первого роста 12 ГБ — письмо раньше удвоения")
 	}
 	// рост записи на 12 ГБ — письмо, хотя свободное выросло (очистка рядом) до 200 ГБ
-	grown := &Record{Kind: KindFast, Path: "/p", Bytes: 32 << 30, Free: 200 << 30}
+	grown := &Record{Kind: KindFast, Disk: "/mnt/agents", Path: "/p", Bytes: 32 << 30, Free: 200 << 30}
 	if !c.fastDue(first, true, grown, at) {
 		t.Fatal("рост ровно на первый рост — удвоение, письмо")
 	}
@@ -642,7 +654,7 @@ func TestFastToldEpisode(t *testing.T) {
 	if second.Grown != 24<<30 || second.Drop != first.Drop {
 		t.Fatalf("эпизод после очистки: рост %d, убыль %d (ждали 24 ГиБ и прежнюю %d)", second.Grown, second.Drop, first.Drop)
 	}
-	shrunk := c.told(second, true, &Record{Kind: KindFast, Path: "/p", Bytes: 10 << 30, Free: 150 << 30}, at.Add(time.Minute))
+	shrunk := c.told(second, true, &Record{Kind: KindFast, Disk: "/mnt/agents", Path: "/p", Bytes: 10 << 30, Free: 150 << 30}, at.Add(time.Minute))
 	if shrunk.Grown != second.Grown {
 		t.Fatalf("запись уменьшилась — рост эпизода %d, ждали прежний %d", shrunk.Grown, second.Grown)
 	}

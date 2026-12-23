@@ -88,7 +88,7 @@ func TestOverloadWindowKeepsNightOutOfDayLetter(t *testing.T) {
 	a, _ := overloadApp(t, &at)
 	h := &cpuHost{win: cpuwatch.Host{Name: "local"}}
 	var letters []string
-	ops := dayOps(time.Time{}, 12, map[string]session.Info{"lead": {SocketPath: "l"}, "night": {SocketPath: "n"}, "day": {SocketPath: "d"}},
+	ops := dayOps(map[string]session.Info{"lead": {SocketPath: "l"}, "night": {SocketPath: "n"}, "day": {SocketPath: "d"}},
 		func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
 			return pastLoadResult{}, nil
 		},
@@ -96,7 +96,7 @@ func TestOverloadWindowKeepsNightOutOfDayLetter(t *testing.T) {
 	round := func(minutes int, owner string) {
 		t.Helper()
 		for range minutes {
-			s := &cpuwatch.Sample{Threads: 12, CPULoads: dayLoads(owner)}
+			s := &cpuwatch.Sample{Threads: 12, OverloadRatio: cpuwatch.DefaultOverloadRatio, CPULoads: dayLoads(owner)}
 			s.Load.Avg1 = 99
 			if err := a.cpuLoadLimitDayWithOps(&cpuwatch.Config{Mode: cpuwatch.ModeAlert, Lead: "lead"}, h, s, at, ops); err != nil {
 				t.Fatal(err)

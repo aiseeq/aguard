@@ -38,6 +38,7 @@ type Config struct {
 	walkWindowStart int
 	walkWindowEnd   int
 	Roots           []string        `toml:"roots"`       // их дети — записи
+	Disks           []string        `toml:"disks"`       // дополнительные файловые системы для контроля свободного места
 	Containers      []string        `toml:"containers"`  // шаблоны glob: дети совпавших папок — записи, предки — нет
 	Grow            policy.Size     `toml:"grow"`        // рост записи за сутки
 	Fast            policy.Size     `toml:"fast"`        // убыль свободного места за fast_window
@@ -56,12 +57,14 @@ type Config struct {
 	Traces []TraceClass `toml:"traces"`
 	// TraceMin — scratchpad умершей сессии и копии транскриптов — следы от этого размера; worktree check/in work — исключение.
 	TraceMin policy.Size `toml:"trace_min"`
+	// ScratchLife — дольше этого уборка aguard scratchpad не хранит: 2 × [claude_tmp].age (раздаёт config).
+	ScratchLife time.Duration `toml:"-"`
 	// TraceMode — отдельный режим тикетов следов; alert отправляет их даже при mode=log.
 	TraceMode string `toml:"trace_mode"`
 	// Track — снимки слежения aguard по ~/.cache и ~/.local/state (экземпляр track-home): кто создал запись.
 	// Первый свежий из списка; нет ни одного — создатель неизвестен.
 	Track []string `toml:"track"`
-	// FreeMin — нижняя граница свободного места на /home (задание git-admin 28.10: go-build растёт до полки 300–500 ГБ,
+	// FreeMin — нижняя граница свободного места на /home и на каждом из Disks (задание git-admin 28.10: go-build растёт до полки 300–500 ГБ,
 	// по сигналу — go clean -cache). Ниже неё раз в сутки сразу пишем первому живому из FreeTell, иначе лиду; отметка
 	// снимается после непрерывного подъёма выше порога с запасом freeRearm. Свой режим FreeMode: mode наблюдателя — log, а этот
 	// сигнал шлётся.
@@ -81,7 +84,7 @@ type Config struct {
 	Tk             string          `toml:"-"` // tk для тикетов хозяевам — [io] tk: один на демон
 }
 
-// defaultFreeMin — 150 ГБ: стоп-линия свободного места на /home (backlog.md, go-build до полки 300–500 ГБ).
+// defaultFreeMin — 150 ГБ: стоп-линия свободного места на диске (backlog.md, go-build до полки 300–500 ГБ).
 const defaultFreeMin = 150 << 30
 
 // Режимы сигнала о свободном месте.
@@ -101,7 +104,9 @@ func Default() Config {
 	return Config{
 		Mode: ModeLog, Interval: policy.Duration(time.Minute), Walk: policy.Duration(time.Hour),
 		WalkChange: 2 << 30, WalkMax: policy.Duration(6 * time.Hour),
-		Roots:      []string{"~/.cache", "~/.local/state", "/var/tmp"},
+		Roots: []string{"~/.cache", "~/.local/state", "/var/tmp", "~/go/pkg", "~/.claude/projects",
+			"~/.local/share"}, // ClickHouse — одной записью: его shadow и store делят файлы жёсткими ссылками
+		Disks:      []string{"/mnt/agents"},
 		Containers: []string{"~/.cache/claude-tmp/claude-*/*", "~/.cache/worktrees/*"},
 		Grow:       5 << 30, Fast: 5 << 30, FastWindow: policy.Duration(10 * time.Minute),
 		Stale: policy.Duration(48 * time.Hour), StaleMin: 1 << 30,
@@ -109,7 +114,8 @@ func Default() Config {
 			"~/.cache/golangci-lint", "~/.cache/glint", "~/.cache/graft", "~/.cache/google-chrome*",
 			"~/.cache/mesa_shader_cache*", "~/.cache/ms-playwright", "~/.cache/puppeteer", "~/.cache/pip",
 			"~/.cache/uv", "~/.cache/node-gyp", "~/.cache/trivy", "~/.cache/libdnf5", "~/.cache/fontconfig",
-			"~/.cache/typescript", "~/.cache/JetBrains", "~/.cache/mozilla"},
+			"~/.cache/typescript", "~/.cache/JetBrains", "~/.cache/mozilla",
+			"~/go/pkg/*", "~/.claude/projects/*", "~/.local/share/*"},
 		Keep:     policy.Duration(60 * 24 * time.Hour),
 		TraceMin: 1 << 30,
 		Track:    []string{filepath.Join(record.TrackRunDir("track-home"), record.StateFile), filepath.Join("~/.local/state/aguard/track-home", record.StateFile)},
@@ -132,6 +138,7 @@ func (c *Config) Validate(home string) error {
 		}
 	}
 	expand(c.Roots)
+	expand(c.Disks)
 	expand(c.Containers)
 	expand(c.Lasting)
 	expand(c.Track)
@@ -259,6 +266,7 @@ func (c *Config) Entries() ([]string, error) {
 // его не скрыть копированием с сохранением mtime). Unread — сколько папок и файлов не прочиталось, Err — первые из них.
 type Usage struct {
 	Bytes        int64
+	Dev          uint64
 	EncodedBytes int64 // часть Bytes с FIEMAP_EXTENT_ENCODED, до сжатия
 	Blocks       int64
 	Files        int64
@@ -369,6 +377,9 @@ func measure(ctx context.Context, path string, seen map[inode]bool, buf *fiemapB
 	var u Usage
 	space := fileSpace{exact: exact, min: fiemapMin, buf: buf}
 	u.Unread, u.Err = walkEntry(ctx, path, func(dirfd int, parent string, name []byte, typeID uint8, st *unix.Stat_t) error {
+		if parent == "" {
+			u.Dev = st.Dev
+		}
 		if tick != nil {
 			tick()
 		}
@@ -409,6 +420,15 @@ func Free(path string) (int64, error) {
 		return 0, fmt.Errorf("свободное место %s: %w", path, err)
 	}
 	return int64(st.Bavail) * st.Bsize, nil
+}
+
+// Used — занятое место на файловой системе path.
+func Used(path string) (int64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return 0, fmt.Errorf("занятое место %s: %w", path, err)
+	}
+	return int64(st.Blocks-st.Bfree) * st.Bsize, nil
 }
 
 // ByDay — место записи по местным дням последнего изменения файлов (ctime; ключ — полночь дня): прикидка роста

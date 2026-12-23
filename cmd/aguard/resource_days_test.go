@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +27,7 @@ func resourceApp(t *testing.T) *app {
 	t.Helper()
 	a := cpuApp(t, new(strings.Builder))
 	a.resources = &resourceMonitor{}
+	a.resourceEnded = func() (string, error) { return "", nil }
 	a.resources.store.Dir = a.dir("resources")
 	return a
 }
@@ -44,6 +49,153 @@ func resourceRows(t *testing.T, a *app, host string) map[string]resourcedays.Row
 		}
 	}
 	return out
+}
+
+// pcSection — ответ сценария PC над деревом root; journalctl отвечает файлом bin/ended (нет файла — пусто).
+func pcSection(t *testing.T, a *app, root, bin string) []byte {
+	t.Helper()
+	journal := "#!/bin/sh\n[ \"$*\" = '" + strings.Join(resourcedays.EndedArgs, " ") + "' ] || exit 2\n[ ! -e '" + bin + "/ended' ] || cat '" + bin + "/ended'\n"
+	if err := os.WriteFile(filepath.Join(bin, "journalctl"), []byte(journal), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := strings.TrimPrefix(a.cpuScript("pc", false), cpuwatch.RemoteScript)
+	cmd := exec.Command("sh", "-s")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
+	cmd.Stdin = strings.NewReader(strings.NewReplacer("/sys/fs/", "./sys/fs/", "/sys/block", "./sys/block", "/proc/", "./proc/").Replace(script))
+	section, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return section
+}
+
+// Итоги закрытых областей доходят из журнала PC до снимка; сбой журнала виден предупреждением и снимок не роняет.
+func TestRemoteScriptReadsEndedScopes(t *testing.T) {
+	a := resourceApp(t)
+	root, bin := t.TempDir(), t.TempDir()
+	cpuWrite(t, filepath.Join(root, "proc/sys/kernel/random/boot_id"), "boot")
+	cpuWrite(t, filepath.Join(root, "proc/stat"), "cpu 10 0 0 99 3 0 0 0\n")
+	cpuStatWrite(t, filepath.Join(root, "sys/fs/cgroup"), "", 2e6)
+	if err := os.MkdirAll(filepath.Join(root, "sys/block"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cpuWrite(t, filepath.Join(bin, "ended"), `{"MESSAGE_ID":"ae8f7b866b0347b9af31fe1c80b127c0","USER_UNIT":"a.scope","CPU_USAGE_NSEC":"3000000000","MESSAGE":"a.scope: Consumed 3s CPU time."}`+"\n")
+	round := func() (warned []string) {
+		t.Helper()
+		if err := a.resources.parsePC(bytes.TrimPrefix(pcSection(t, a, root, bin), []byte("\n")), func(key string, err error) {
+			if err != nil {
+				warned = append(warned, fmt.Sprintf("%s: %v", key, err))
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return warned
+	}
+	if warned := round(); len(warned) != 0 || a.resources.pc.Ended["a.scope"].CPU != 3e6 {
+		t.Fatalf("итоги %+v, предупреждения %q", a.resources.pc.Ended, warned)
+	}
+	if err := os.Remove(filepath.Join(bin, "ended")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(bin, "ended"), 0o700); err != nil { // cat папки — ошибка
+		t.Fatal(err)
+	}
+	if warned := round(); len(warned) != 1 || len(a.resources.pc.Ended) != 0 || len(a.resources.pc.Groups) == 0 {
+		t.Fatalf("сбой журнала: итоги %+v, предупреждения %q", a.resources.pc.Ended, warned)
+	}
+}
+
+// Итог закрытой области доходит из журнала до строки проекта на обеих машинах: у виденной — хвост, у прожившей меньше
+// шага — весь расход по подписи. Без журнала проход идёт дальше. Контейнер узнаётся по имени от docker своей машины.
+func TestEndedScopeReachesProjectDay(t *testing.T) {
+	a := resourceApp(t)
+	var logs strings.Builder
+	a.log = slog.New(slog.NewTextHandler(&logs, nil))
+	cfg := config.Default(a.home)
+	cfg.Cpu.Mode = cpuwatch.ModeLog
+	cfg.IO.Owners = map[string]string{"one.service": "demo-master"}
+	tree := filepath.Join(a.home, ".cache/worktrees/demo/run")
+	cpuWrite(t, filepath.Join(a.home, "git/demo/README"), "")
+	cpuWrite(t, filepath.Join(tree, ".git"), "gitdir: "+a.home+"/git/demo/.git/worktrees/run\n")
+	base, root, bin := pcSnapshot(t, "empty", 1), t.TempDir(), t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(root, "runtime"))
+	groups := filepath.Join(root, "sys/fs/cgroup")
+	cpuWrite(t, filepath.Join(root, "proc/sys/kernel/random/boot_id"), "boot")
+	cpuWrite(t, filepath.Join(root, "proc/stat"), "cpu 10 0 0 99 3 0 0 0\n")
+	if err := os.MkdirAll(filepath.Join(root, "sys/block"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cpuWrite(t, filepath.Join(root, "runtime/systemd/transient/worker-live.scope"), "[Unit]\nDescription=worker pc tree="+tree+" go\n")
+	a.cgroupDir = groups
+	a.cpuHosts(&cfg.Cpu)[0].root = filepath.Join(root, "proc")
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.Local)
+	a.now = func() time.Time { return now }
+	a.cpuRoundNow = a.now
+	a.strayRead = func(context.Context, *cpuHost) ([]byte, error) { return []byte("##procs\n##strays\n##end\n"), nil }
+	laptopID, pcID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	cpuWrite(t, filepath.Join(a.home, "git/shelf/README"), "")
+	a.dockerPS = func() ([]byte, error) { return []byte(laptopID + " shelf-pg\n"), nil }
+	docker := "#!/bin/sh\n[ \"$*\" = 'ps --no-trunc --format {{.ID}} {{.Names}}' ] || exit 2\necho " + pcID + " shelf-cache\n"
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(docker), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	journal, broken := "", error(nil)
+	a.resourceEnded = func() (string, error) { return journal, broken }
+	a.cpuRemoteRead = func(context.Context, *cpuHost, bool) ([]byte, error) {
+		return append([]byte(base), pcSection(t, a, root, bin)...), nil
+	}
+	round := func() {
+		t.Helper()
+		cpuWrite(t, filepath.Join(bin, "ended"), journal)
+		if err := a.resourceCPURound(t.Context(), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(time.Minute)
+	}
+	started := func(unit, what string) string {
+		return `{"MESSAGE_ID":"39f53479d3a045ac8e11786248231fbf","USER_UNIT":"` + unit + `","MESSAGE":"Started ` + unit + ` - ` + what + `."}` + "\n"
+	}
+	consumed := func(unit string, seconds int) string {
+		return fmt.Sprintf(`{"MESSAGE_ID":"ae8f7b866b0347b9af31fe1c80b127c0","USER_UNIT":%q,"CPU_USAGE_NSEC":"%d000000000"}`+"\n", unit, seconds)
+	}
+	journal = started("other.service", "x")
+	cpuStatWrite(t, groups, "", 100e6)
+	cpuStatWrite(t, groups, "agents.slice", 50e6)
+	cpuStatWrite(t, groups, "agents.slice/worker-live.scope", 1e6)
+	cpuStatWrite(t, groups, "one.service", 8e6)
+	cpuStatWrite(t, groups, "docker-"+laptopID+".scope", 1e6)
+	cpuStatWrite(t, groups, "docker-"+pcID+".scope", 1e6)
+	round()
+	if err := os.RemoveAll(filepath.Join(groups, "one.service")); err != nil {
+		t.Fatal(err)
+	}
+	cpuStatWrite(t, groups, "", 140e6)
+	cpuStatWrite(t, groups, "agents.slice", 70e6)
+	cpuStatWrite(t, groups, "agents.slice/worker-live.scope", 3e6)
+	cpuStatWrite(t, groups, "docker-"+laptopID+".scope", 6e6)
+	cpuStatWrite(t, groups, "docker-"+pcID+".scope", 4e6)
+	journal += consumed("one.service", 15) + started("worker-short.scope", "worker pc tree="+tree+" go") + consumed("worker-short.scope", 4)
+	round()
+	a.saveResources()
+	// хвост службы 7 с и короткая область 4 с; на PC ещё 2 с живой области, которую называет её описание
+	for host, want := range map[string]float64{"laptop": 7, "pc": 13} {
+		if r := resourceRows(t, a, host)["git/demo"]; r.CPU == nil || math.Abs(*r.CPU-want/3600) > 1e-9 {
+			t.Errorf("%s: %+v, want %g с\n%s", host, r, want, logs.String())
+		}
+	}
+	for host, want := range map[string]float64{"laptop": 5, "pc": 3} {
+		if r := resourceRows(t, a, host)["git/shelf"]; r.CPU == nil || math.Abs(*r.CPU-want/3600) > 1e-9 {
+			t.Errorf("контейнеры %s: %+v, want %g с\n%s", host, r, want, logs.String())
+		}
+	}
+	broken = errors.New("журнал недоступен")
+	cpuStatWrite(t, groups, "", 150e6)
+	round()
+	a.saveResources()
+	if r := resourceRows(t, a, "laptop")["*"]; r.CPU == nil || math.Abs(*r.CPU-50./3600) > 1e-9 || !strings.Contains(logs.String(), "итоги закрытых областей") {
+		t.Errorf("проход без журнала: %+v\n%s", r, logs.String())
+	}
 }
 
 func TestRemoteSnapshotCounted(t *testing.T) {
@@ -74,25 +226,19 @@ func TestRemoteSnapshotCounted(t *testing.T) {
 	a.now = func() time.Time { return now }
 	a.cpuRoundNow = a.now
 	a.strayRead = func(context.Context, *cpuHost) ([]byte, error) { return []byte("##procs\n##strays\n##end\n"), nil }
-	a.cpuRoundSample = func(ctx context.Context, h *cpuHost, at time.Time, all bool) (*cpuwatch.Sample, error) {
-		s, err := a.cpuSample(ctx, h, at, all)
+	a.cpuRoundSample = func(ctx context.Context, h *cpuHost, at time.Time, all bool, cfg *cpuwatch.Config) (*cpuwatch.Sample, error) {
+		s, err := a.cpuSample(ctx, h, at, all, cfg)
 		if h.ssh == "pc" && (err != nil || s.UnderloadErr != nil || s.Load.Avg1 != 1 || s.Threads != 32) {
 			t.Fatalf("regular sample: %+v %v", s, err)
 		}
 		return s, err
 	}
+	bin := t.TempDir()
 	for i := range 3 {
 		cpuStatWrite(t, filepath.Join(root, "sys/fs/cgroup"), "", int64(i+1)*10e6)
 		cpuStatWrite(t, filepath.Join(root, "sys/fs/cgroup"), "one.service", int64(i+1)*8e6)
 		cpuWrite(t, filepath.Join(root, "sys/fs/cgroup/io.stat"), fmt.Sprintf("8:0 rbytes=%d wbytes=0", int64(i+1)*1e9))
-		script := strings.TrimPrefix(a.cpuScript("pc", false), cpuwatch.RemoteScript)
-		cmd := exec.Command("sh", "-s")
-		cmd.Dir = root
-		cmd.Stdin = strings.NewReader(strings.NewReplacer("/sys/fs/", "./sys/fs/", "/sys/block", "./sys/block", "/proc/", "./proc/").Replace(script))
-		section, err := cmd.Output()
-		if err != nil {
-			t.Fatal(err)
-		}
+		section := pcSection(t, a, root, bin)
 		if i == 1 {
 			section = bytes.TrimSuffix(section, []byte("##resources/end\n"))
 		}
@@ -125,6 +271,7 @@ func TestProjectOfTestWorkerSession(t *testing.T) {
 	a := resourceApp(t)
 	cfg := cpuwatch.Default(a.home)
 	cfg.Workers = filepath.Join(a.home, "jobs")
+	a.workerUnitsDir = t.TempDir() // на PC папок бойцов ноутбука нет
 	const id = "1221-2359-try"
 	tree := filepath.Join(a.home, ".cache/worktrees/alias/run")
 	cpuWrite(t, filepath.Join(tree, ".git"), "gitdir: "+a.home+"/work/A/.git/worktrees/run\n")
@@ -134,29 +281,74 @@ func TestProjectOfTestWorkerSession(t *testing.T) {
 	cpuWrite(t, filepath.Join(a.home, ".config/cl/names.tsv"), "~/git/service\tcustom\n")
 	cpuWrite(t, filepath.Join(a.reg.Dir, "22.json"), fmt.Sprintf(`{"pid":22,"procStart":"123","name":"operator","cwd":%q}`, filepath.Join(a.home, "work/C/src")))
 	cpuWrite(t, filepath.Join(a.reg.ProcRoot, "22/stat"), "22 (claude) S "+strings.Repeat("0 ", 18)+"123 0 0\n")
+	cpuWrite(t, filepath.Join(a.reg.Dir, "23.json"), fmt.Sprintf(`{"pid":23,"procStart":"123","name":"git-admin","cwd":%q}`, filepath.Join(a.home, "git")))
+	cpuWrite(t, filepath.Join(a.reg.ProcRoot, "23/stat"), "23 (claude) S "+strings.Repeat("0 ", 18)+"123 0 0\n")
 	p := a.resourceProjects()
-	p.services = map[string]string{"daemon.service": "custom"}
+	p.services = map[string]string{"daemon.service": "custom", "match-*": "A-master", "match-b-*": "custom", "lane-*.service": "custom"}
+	id64 := func(c string) string { return strings.Repeat(c, 64) }
+	p.containers = map[string]map[string]string{
+		"laptop": {id64("a"): "b-test-pg", id64("b"): "match-b-1", id64("c"): "wolf", id64("d"): ""},
+		"pc":     {id64("a"): "b"},
+	}
 	p.resolver = a.cpuResolver(&cfg)
 	p.resolver.GraftHeavyDir = t.TempDir()
 	cpuWrite(t, filepath.Join(p.resolver.GraftHeavyDir, "graft-heavy-99.scope"), "B:test\n")
 	const worker = "/agent-operator-1.scope/worker-job-" + id + ".service"
 	p.hints = map[string]resourceHint{
 		"/worker-other.scope":   {Description: "worker job " + id + " command"},
+		"/worker-tree.scope":    {Description: "worker pc tree=" + tree + " command"},
+		"/worker-bare.scope":    {Description: "worker pc command"},
+		"worker-short.scope":    {Description: "worker pc tree=" + tree},
 		"/graft-heavy-88.scope": {Kind: "B:test", Repo: "A"},
 	}
+	// Тесты в копии репозитория: папка проекта не даёт, решает запустивший — сессия, боец или (терминал) никто.
+	clone := t.TempDir()
+	p.resolver.ProcRoot = t.TempDir()
+	for i, launcher := range []string{"/agents.slice/agent-operator-1.scope", "/agents.slice/worker-job-" + id + ".service", "/app.slice/konsole.scope"} {
+		pid, parent := strconv.Itoa(70+i), strconv.Itoa(80+i)
+		procDir := filepath.Join(p.resolver.ProcRoot, pid)
+		cpuWrite(t, filepath.Join(procDir, "stat"), pid+" (graft) S "+parent+" "+strings.Repeat("0 ", 17)+"123 0 0\n")
+		cpuWrite(t, filepath.Join(procDir, "cgroup"), "0::/graft-heavy-"+pid+".scope\n")
+		if err := os.Symlink(clone, filepath.Join(procDir, "cwd")); err != nil {
+			t.Fatal(err)
+		}
+		cpuWrite(t, filepath.Join(p.resolver.ProcRoot, parent, "stat"), parent+" (bash) S 1 "+strings.Repeat("0 ", 17)+"123 0 0\n")
+		cpuWrite(t, filepath.Join(p.resolver.ProcRoot, parent, "cgroup"), "0::"+launcher+"\n")
+	}
 	for _, tc := range []struct{ host, path, project, part string }{
+		{"laptop", "/graft-heavy-70.scope", "work/C", "тесты"},
+		{"laptop", "/graft-heavy-71.scope", "work/A", "тесты"},
+		{"laptop", "/graft-heavy-72.scope", "", ""},
 		{"laptop", worker + "/graft-heavy-99.scope", "git/B", "тесты"},
 		{"laptop", worker, "work/A", "бойцы"},
 		{"laptop", "/agent-operator-1.scope", "work/C", "сессии"},
 		{"laptop", "/daemon.service", "git/service", "служба"},
 		{"laptop", "/unknown.service", "", ""},
+		{"laptop", "/agents.slice/agent-git-admin-1.scope", "git-admin", "сессии"},
+		{"laptop", "/app.slice/lane-night.service", "git/service", "служба"},
+		{"laptop", "/system.slice/docker-" + id64("a") + ".scope", "git/B", "контейнеры"},
+		{"pc", "/system.slice/docker-" + id64("a") + ".scope", "git/B", "контейнеры"},
+		{"laptop", "/system.slice/docker-" + id64("b") + ".scope", "git/service", "контейнеры"},
+		{"laptop", "/system.slice/docker-" + id64("c") + ".scope", "", ""},
+		{"laptop", "/system.slice/docker-" + id64("d") + ".scope", "", ""},
+		{"laptop", "/system.slice/sshd.service", "", "система"},
+		{"laptop", "/user.slice/user@1000.service/init.scope", "", "система"},
+		{"laptop", "/user.slice/user@1000.service/session.slice/plasma.service", "", "программы"},
+		{"laptop", "/user.slice/user@1000.service/app.slice/app-chrome-1.scope", "", "программы"},
+		{"pc", "/user.slice/user@1000.service/app.slice/app-graft.slice/x.scope", "", ""},
 		{"pc", "/worker-other.scope", "work/A", "бойцы"},
+		{"pc", "/worker-tree.scope", "work/A", "бойцы"},
+		{"pc", "/worker-bare.scope", "", ""},
+		{"pc", "/agents.slice/worker-short.scope", "work/A", "бойцы"},
 		{"pc", "/graft-heavy-88.scope", "git/B", "тесты"},
 	} {
 		got := p.owner(tc.host, tc.path)
 		if got.Project != tc.project || got.Part != tc.part {
 			t.Errorf("%s: got %+v, want %s %s", tc.path, got, tc.project, tc.part)
 		}
+	}
+	if p.err != nil {
+		t.Fatal(p.err)
 	}
 }
 
@@ -245,17 +437,90 @@ func TestRemoteReusedPIDGivesNoRepo(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	cmd := exec.Command("sh", "-s")
-	cmd.Dir = root
-	cmd.Stdin = strings.NewReader(strings.NewReplacer("/sys/fs/", "./sys/fs/", "/sys/block", "./sys/block", "/proc/", "./proc/").Replace(remoteResources))
-	section, err := cmd.Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := a.resources.parsePC(bytes.TrimPrefix(section, []byte("\n"))); err != nil {
+	section := pcSection(t, a, root, t.TempDir())
+	if err := a.resources.parsePC(bytes.TrimPrefix(section, []byte("\n")), a.warnResources); err != nil {
 		t.Fatal(err)
 	}
 	if h := a.resources.hints; h["/graft-heavy-98.scope"].Repo != "demo" || h["/graft-heavy-99.scope"].Repo != "" {
 		t.Fatalf("папки тестов: %+v", h)
 	}
+}
+
+// docker спрашивается только о новом id; сбой не запоминается, исчезнувший контейнер забывается.
+func TestContainerNamesAskedOncePerContainer(t *testing.T) {
+	m := &resourceMonitor{}
+	snap := func(ids ...string) resourcedays.Snapshot {
+		s := resourcedays.Snapshot{Groups: map[string]resourcedays.Group{"/": {}, "/system.slice/sshd.service": {}}}
+		for _, id := range ids {
+			s.Groups["/system.slice/docker-"+strings.Repeat(id, 64)+".scope"] = resourcedays.Group{}
+		}
+		return s
+	}
+	asked, warned := 0, 0
+	var fail error
+	round := func(s resourcedays.Snapshot) {
+		m.nameContainers("pc", s, func() (map[string]string, error) {
+			asked++
+			return map[string]string{strings.Repeat("a", 64): "shop"}, fail
+		}, func(string, error) { warned++ })
+	}
+	want := func(step string, calls, warns int, names map[string]string) {
+		t.Helper()
+		if asked != calls || warned != warns || !maps.Equal(m.containers["pc"], names) {
+			t.Fatalf("%s: запросов %d, предупреждений %d, имена %v", step, asked, warned, m.containers["pc"])
+		}
+	}
+	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	round(snap())
+	want("без контейнеров", 0, 0, nil)
+	fail = errors.New("нет демона")
+	round(snap("a"))
+	want("сбой", 1, 1, nil)
+	fail = nil
+	round(snap("a", "b"))
+	want("новые", 2, 1, map[string]string{a: "shop", b: ""})
+	round(snap("a", "b"))
+	want("те же", 2, 1, map[string]string{a: "shop", b: ""})
+	round(snap("b"))
+	want("ушёл", 2, 1, map[string]string{b: ""})
+}
+
+// Скрипт PC зовёт docker, только когда в снимке есть id, которого aguard ещё не знает.
+func TestRemoteScriptAsksDockerForNewContainers(t *testing.T) {
+	a := resourceApp(t)
+	root, bin, id := t.TempDir(), t.TempDir(), strings.Repeat("a", 64)
+	cpuWrite(t, filepath.Join(root, "proc/sys/kernel/random/boot_id"), "boot")
+	cpuWrite(t, filepath.Join(root, "proc/stat"), "cpu 10 0 0 99 3 0 0 0\n")
+	cpuStatWrite(t, filepath.Join(root, "sys/fs/cgroup"), "", 2e6)
+	cpuStatWrite(t, filepath.Join(root, "sys/fs/cgroup"), "docker-"+id+".scope", 1e6)
+	if err := os.MkdirAll(filepath.Join(root, "sys/block"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	calls := filepath.Join(bin, "calls")
+	docker := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(bin, "docker"), []byte("#!/bin/sh\necho x >> "+calls+"\n"+body+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	round := func(wantName string, wantKnown bool, wantCalls int) {
+		t.Helper()
+		section := pcSection(t, a, root, bin)
+		if err := a.resources.parsePC(bytes.TrimPrefix(section, []byte("\n")), func(string, error) {}); err != nil {
+			t.Fatalf("%v: %s", err, section)
+		}
+		name, known := a.resources.containers["pc"][id]
+		b, err := os.ReadFile(calls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := bytes.Count(b, []byte("x")); name != wantName || known != wantKnown || n != wantCalls {
+			t.Fatalf("имя %q (известен %v), вызовов docker %d", name, known, n)
+		}
+	}
+	docker("exit 1")
+	round("", false, 1) // сбой docker не роняет снимок и не запоминается
+	docker("echo " + id + " shop-test-pg")
+	round("shop-test-pg", true, 2)
+	round("shop-test-pg", true, 2)
 }

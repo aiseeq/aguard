@@ -151,10 +151,10 @@ func (c *Config) ForecastLine(fc Forecast, ok bool) string {
 }
 
 // ForecastMessage — письмо прогноза: темп, часы или сутки до порога и до нуля, grew-находки последних обходов с временем.
-func (c *Config) ForecastMessage(fc Forecast, grew []Record, home string) string {
+func (c *Config) ForecastMessage(fc Forecast, grew []Record, home, diskName string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "aguard disk: на /home свободно %s и убывает %s (за %s, убыль идёт и в последний %s): %s до %s (free_min), "+
-		"кончится примерно через %s.", policy.HumanBytes(fc.Free), rateText(fc.Rate), policy.HumanAge(fc.Span),
+	fmt.Fprintf(&b, "aguard disk: на %s свободно %s и убывает %s (за %s, убыль идёт и в последний %s): %s до %s (free_min), "+
+		"кончится примерно через %s.", diskName, policy.HumanBytes(fc.Free), rateText(fc.Rate), policy.HumanAge(fc.Span),
 		policy.HumanAge(c.ForecastRecent.D()), about(fc.ToMin), policy.HumanBytes(int64(c.FreeMin)), about(fc.ToZero))
 	grew = slices.Clone(grew)
 	sort.Slice(grew, func(i, j int) bool {

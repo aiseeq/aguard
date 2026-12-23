@@ -3,6 +3,7 @@ package disk
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -88,18 +89,37 @@ type Facts struct {
 	Verdicts map[string]Verdict // путь worktree -> вердикт graft
 	Partial  bool               // не про все записи узнали, worktree ли они: вердикты известны не все
 	Unjudged map[string]bool    // worktree, про которые graft ответил без строки вердикта
+	Owned    map[string]bool    // папки s/<N>, чью сессию назвал индекс транскриптов; nil — индекса нет
+	Indexed  time.Time          // когда индекс записан
 	Born     func(path string) time.Time
 }
 
-// scratchCleanup — уборка scratchpad: user tmpfiles (~/.config/user-tmpfiles.d, «D ~/.cache/claude-tmp 0700 alice
-// alice 7d»), таймер systemd-tmpfiles-clean раз в сутки.
+// scratchCleanup — ночная уборка aguard (internal/prune): [claude_tmp].age, scratchpad из свежего транскрипта — вдвое
+// дольше, запись живой сессии — без срока.
 const (
-	scratchCleanup = "systemd-tmpfiles-clean: D ~/.cache/claude-tmp 7d"
-	scratchLife    = 7 * 24 * time.Hour
+	scratchCleanup = "aguard claude-tmp: [claude_tmp].age, из свежего транскрипта — до 2 × age"
 	worktreeClean  = "graft-worktree-clean.timer (ежедневно в 04:45)"
 	// slack — запас к сроку уборки: таймер раз в сутки.
 	slack = 24 * time.Hour
 )
+
+// AddScratchpads — живость и имена папок s/<N>: их имя — не id сессии, хозяев называют транскрипты («s/<N>» → id сессий);
+// at — когда записан индекс.
+func (f *Facts) AddScratchpads(owners map[string]map[string]bool, at time.Time) {
+	f.Owned, f.Indexed = map[string]bool{}, at
+	for ref, sessions := range owners {
+		id := filepath.Base(ref)
+		f.Owned[id] = true
+		for _, session := range slices.Sorted(maps.Keys(sessions)) {
+			if f.Live[session] {
+				f.Live[id] = true
+			}
+			if name := f.Names[session]; name != "" && (f.Names[id] == "" || f.Live[session]) {
+				f.Names[id] = name
+			}
+		}
+	}
+}
 
 // copyName — имя файла транскрипта Claude Code: сессия (uuid) или суб-агент.
 var copyName = regexp.MustCompile(`^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|agent-[0-9a-f]+)\.jsonl$`)
@@ -109,6 +129,11 @@ func isScratchpad(path string) bool {
 	parent := filepath.Dir(path)
 	return strings.HasPrefix(filepath.Base(filepath.Dir(parent)), "claude-") &&
 		filepath.Base(filepath.Dir(filepath.Dir(parent))) == "claude-tmp"
+}
+
+// isNumbered — scratchpad s/<N>: его хозяина знает только индекс транскриптов.
+func isNumbered(path string) bool {
+	return isScratchpad(path) && filepath.Base(filepath.Dir(path)) == "s"
 }
 
 // FindTraces — следы среди замеренных записей. Запись в работе (живая сессия без копий, worktree в работе и свежий)
@@ -147,21 +172,24 @@ func (c *Config) FindTraces(now time.Time, list []string, usage map[string]Usage
 
 func (c *Config) scratchTrace(t *Trace, now time.Time, f *Facts) bool {
 	id := filepath.Base(t.Path)
-	t.Class, t.Cleanup, t.Lifetime = ClassScratchpad, scratchCleanup, scratchLife
+	t.Class, t.Cleanup, t.Lifetime = ClassScratchpad, scratchCleanup, c.ScratchLife
 	if name := f.Names[id]; name != "" {
 		t.Producer = name
 	} else if t.Producer == "" {
 		t.Producer = "сессия " + id[:min(8, len(id))]
 	}
+	// Хозяин s/<N> не назван: сессия началась после ночного индекса (в том числе в папке прежней) или индекс не прочитан.
+	// Умершей она считается, только когда индекс есть, а папка пережила срок.
+	nameless := isNumbered(t.Path) && (!f.Owned[id] || t.Changed.After(f.Indexed))
+	t.Outlived = !f.Live[id] && !t.Changed.IsZero() && now.Sub(t.Changed) > c.ScratchLife+slack && (!nameless || f.Owned != nil)
 	switch {
 	case t.Copies >= int64(c.TraceMin):
 		t.Kind = TraceCopy
-	case f.Live[id] || t.Bytes < int64(c.TraceMin):
+	case f.Live[id] || t.Bytes < int64(c.TraceMin) || nameless && !t.Outlived:
 		return false
 	default:
 		t.Kind = TraceLeft
 	}
-	t.Outlived = !f.Live[id] && !t.Changed.IsZero() && now.Sub(t.Changed) > scratchLife+slack
 	return true
 }
 
@@ -313,8 +341,8 @@ func (g *Finding) Text(home string) string {
 	case g.Cleanup == "":
 		b.WriteString("; своей уборки нет")
 	case g.Outlived > 0:
-		fmt.Fprintf(&b, "; уборка «%s» не сработала: %d старше срока, %s", g.Cleanup, g.Outlived,
-			FormatBytes(g.OutlivedBytes, g.OutlivedEncodedBytes))
+		fmt.Fprintf(&b, "; уборка «%s» не сработала: %d старше срока (%s), %s", g.Cleanup, g.Outlived,
+			policy.HumanAge(g.Lifetime), FormatBytes(g.OutlivedBytes, g.OutlivedEncodedBytes))
 	default:
 		fmt.Fprintf(&b, "; уборка: %s", g.Cleanup)
 	}
