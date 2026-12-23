@@ -40,7 +40,7 @@ type Config struct {
 	// Names — сессии, чьи реплики размечаются (шаблоны path.Match по имени сессии).
 	Names   []string        `toml:"names"`
 	Model   string          `toml:"model"`  // имя из ~/.config/models/approved
-	Effort  string          `toml:"effort"` // усилие рассуждения: high или xhigh — ниже high нельзя (общий CLAUDE.md, пользователь 22.11 23:39), выше xhigh тоже (worker-model/opencode.md)
+	Effort  string          `toml:"effort"` // усилие рассуждения: high или xhigh, иное не принимается (общий CLAUDE.md, пользователь 22.11 23:39)
 	Timeout policy.Duration `toml:"timeout"`
 	File    string          `toml:"file"` // указатель сказанного
 	// Context — сколько знаков конца сообщения агента дать модели как «в ответ на».
