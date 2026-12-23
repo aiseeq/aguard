@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -329,7 +330,7 @@ func collectTicketFile(path string, ids map[string]bool) error {
 		return fmt.Errorf("read ticket %s: %w", path, err)
 	}
 	content := string(body)
-	if !hasOpenStatus(content) {
+	if !openTicket(path, content) {
 		return nil
 	}
 	for _, id := range uuidInTextRE.FindAllString(content, -1) {
@@ -341,10 +342,22 @@ func collectTicketFile(path string, ids map[string]bool) error {
 	return nil
 }
 
-func hasOpenStatus(content string) bool {
+// openTicket reports whether what the file names is still in use. A ticket without a status is open, as it is for tk;
+// a brief, a review, a journal and a file of an archive are no open tickets unless they say so.
+func openTicket(path, content string) bool {
 	head, _ := taskstate.Header(content)
+	if _, _, ok := taskstate.StatusLine(head); !ok {
+		return taskstate.FilenameParts(filepath.Base(path)) != nil && !archived(path)
+	}
 	status, err := taskstate.Status(head)
 	return err != nil || !taskstate.ClosedStatus(status)
+}
+
+// archived reports whether the file lies in an archive of tickets: docs/tasks-archive or tasks/<project>/archive.
+func archived(path string) bool {
+	return slices.ContainsFunc(strings.Split(filepath.Dir(path), string(filepath.Separator)), func(dir string) bool {
+		return strings.HasSuffix(dir, "archive")
+	})
 }
 
 func openTicketIDs(ctx context.Context, home string, yield func(context.Context) error) (map[string]bool, error) {

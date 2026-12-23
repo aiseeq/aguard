@@ -343,6 +343,41 @@ func TestTicketStatusesProtectOnlyOpenCandidates(t *testing.T) {
 	}
 }
 
+func TestTicketWithoutKnownStatusProtects(t *testing.T) {
+	const ticket = "20261223-1500-MED-DO-x.md"
+	for name, tc := range map[string]struct {
+		path, body string
+		want       bool
+	}{
+		"без статуса":            {"docs/tasks/" + ticket, "# x\n", true},
+		"неизвестный статус":     {"docs/tasks/" + ticket, "# x\nСтатус: отложен\n", true},
+		"статус ниже шапки":      {"docs/tasks/" + ticket, "# x\n\n## Журнал\nСтатус: готово\n", true},
+		"закрыт":                 {"docs/tasks/" + ticket, "# x\nСтатус: готово\n", false},
+		"архив без статуса":      {"docs/tasks-archive/" + ticket, "# x\n", false},
+		"общий архив":            {"git/tasks/p/archive/" + ticket, "# x\n", false},
+		"архив, открыт":          {"docs/tasks-archive/" + ticket, "# x\nСтатус: ждёт\n", true},
+		"журнал без статуса":     {"docs/tasks/journals/x.md", "# x\n", false},
+		"не тикет, но с работой": {"docs/tasks/x.md", "# x\nСтатус: в работе\n", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tc.path)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(tc.body+oldID+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ids := map[string]bool{}
+			if err := collectTicketFile(path, ids); err != nil {
+				t.Fatal(err)
+			}
+			if ids[oldID] != tc.want {
+				t.Fatalf("ссылка защищена: %v, нужно %v", ids[oldID], tc.want)
+			}
+		})
+	}
+}
+
 func TestOldTranscriptDoesNotProtectSession(t *testing.T) {
 	c, now := world(t)
 	path := filepath.Join(c.Projects, "p", "old.jsonl")

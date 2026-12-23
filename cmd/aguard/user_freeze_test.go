@@ -292,6 +292,11 @@ func TestUserFreezePSIRequiresFullTotal(t *testing.T) {
 	if err != nil || some != 900000 || full != 2500000 {
 		t.Fatalf("parseUserPressure() = %d, %d, %v", some, full, err)
 	}
+	for _, damaged := range []string{"some avg10=0 total=5\nfull\ttotal=x\n", "some avg10=0 total=5\n full total=x\n", "some\ttotal=5\nfull avg10=0 total=6\n"} {
+		if some, full, err := parseUserPressure([]byte(damaged)); err == nil {
+			t.Errorf("испорченная строка %q прочитана как %d, %d", damaged, some, full)
+		}
+	}
 	if _, _, err := parseUserPressure([]byte("some avg10=0 total=2000000\n")); err == nil {
 		t.Fatal("accepted PSI without full total")
 	}

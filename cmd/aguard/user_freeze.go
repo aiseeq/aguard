@@ -637,6 +637,9 @@ func parseUserPressure(b []byte) (int64, int64, error) {
 			if string(record.Kind) == "full" {
 				seen = true
 			}
+			if !rowOK && (string(record.Kind) == "some" || string(record.Kind) == "full") {
+				parseErr = fmt.Errorf("parse PSI: invalid %s row", record.Kind)
+			}
 			return
 		}
 		if !rowOK || !record.HasValue || string(record.Key) != "total" {
