@@ -96,6 +96,28 @@ func TestTicketRootsFollowAndDeduplicateSymlinks(t *testing.T) {
 	}
 }
 
+// Тикет, которого больше нет, папку не держит: тот же читатель помнит прежние файлы между проходами.
+func TestRemovedTicketIsForgotten(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, "docs", "tasks")
+	writeTicket(t, root, oldID, "открыт")
+	gone := filepath.Join(root, "20261201-1200-LOW-DO-gone.md")
+	if err := os.WriteFile(gone, []byte("Статус: открыт\n"+otherID), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refs := NewReferences(home)
+	yield := func(context.Context) error { return nil }
+	if ids, err := refs.Links(t.Context(), yield); err != nil || !ids[oldID] || !ids[otherID] {
+		t.Fatalf("%v, %v", ids, err)
+	}
+	if err := os.Remove(gone); err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := refs.Links(t.Context(), yield); err != nil || !ids[oldID] || ids[otherID] {
+		t.Fatalf("удалённый тикет помнится: %v, %v", ids, err)
+	}
+}
+
 func TestTicketWalkSkipsVanishedFileButFailsOnBadRoot(t *testing.T) {
 	home := t.TempDir()
 	root := filepath.Join(home, "docs", "tasks")

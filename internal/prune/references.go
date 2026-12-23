@@ -20,7 +20,7 @@ type referenceFile struct {
 	info  os.FileInfo
 }
 
-// References holds the open-ticket view. Refresh stats paths and rereads only changed tickets.
+// References holds the open-ticket view. Links stats paths and rereads only changed tickets.
 type References struct {
 	home         string
 	ticketFiles  map[string]referenceFile

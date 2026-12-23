@@ -367,13 +367,6 @@ func (r *Recorder) Attach(series *Series, live *Live) {
 // Pressure reports whether a fast step currently belongs to an open case.
 func (r *Recorder) Pressure() bool { return r.open != nil }
 
-// FreezeEvidence sums the same detail deltas as a machine case, without picking a culprit.
-// An empty ring (for example after restart) is distinct from a measured quiet window.
-
-// ExtendFreezeEvidence recomputes an expanding window while the original
-// samples are available. After a restart or ring eviction, only add deltas
-// outside the saved sample range. The saved rankings may already be capped.
-
 // Step кладёт быстрый шаг; готовые случаи (с виновниками) возвращаются.
 func (r *Recorder) Step(s Step) []Case {
 	r.ring.Add(Record{Kind: KindStep, Step: s})
