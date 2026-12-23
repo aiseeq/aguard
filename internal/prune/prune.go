@@ -675,7 +675,7 @@ func (p *scanPass) nextReason(item Candidate, tree outsideTree) string {
 		if err != nil {
 			return "сомнение: " + err.Error()
 		}
-		if false {
+		if fresh {
 			return "свежий транскрипт хозяина"
 		}
 	} else {
