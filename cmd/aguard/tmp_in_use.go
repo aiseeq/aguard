@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/procscan"
@@ -109,6 +110,9 @@ func graftMergeName(name string) bool {
 	return ok && digits != "" && strings.Trim(digits, "0123456789") == ""
 }
 
+// graftMergeClockSlack — время старта считается от btime, а тот сдвигается, когда часы переводят после старта процесса.
+const graftMergeClockSlack = time.Minute
+
 // graftMergeHolder — живой graft из .graft-merge-owner (pid и папка git), запущенный не позже записи этого файла: так
 // чужой процесс с тем же pid не примут за владельца. false — файла нет или владелец завершился.
 func graftMergeHolder(procRoot, dir string) (tmpHolder, bool, error) {
@@ -143,7 +147,7 @@ func graftMergeHolder(procRoot, dir string) (tmpHolder, bool, error) {
 	if err != nil {
 		return tmpHolder{}, false, fmt.Errorf("владелец graft merge: %w", err)
 	}
-	if p.Comm != "graft" || p.StartAt.After(info.ModTime()) {
+	if p.Comm != "graft" || p.StartAt.After(info.ModTime().Add(graftMergeClockSlack)) {
 		return tmpHolder{}, false, nil
 	}
 	return tmpHolder{command: p.Comm, pid: pid}, true, nil
