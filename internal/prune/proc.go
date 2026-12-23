@@ -33,6 +33,10 @@ var errMountIDUnknown = errors.New("mount ID is absent from mountinfo")
 type procTargets struct {
 	Inodes       map[inodeKey]struct{}
 	MountDevices map[uint64]uint64
+	// Unmapped — номера inode, чьё устройство неизвестно: раздел отцеплен и ни в одном mountinfo его нет (pasta от
+	// podman отцепляет корень и держит так свой exe). Запись с таким номером занята на любом устройстве: случайное
+	// совпадение лишь оставит её до следующего прохода.
+	Unmapped map[uint64]struct{}
 }
 
 func statxInode(path string) (Inode, error) {
@@ -93,7 +97,7 @@ func collectProcTargets(ctx context.Context, procRoot, scopeRoot string, uid int
 	if procRoot == "" {
 		procRoot = "/proc"
 	}
-	targets := procTargets{Inodes: map[inodeKey]struct{}{}, MountDevices: map[uint64]uint64{}}
+	targets := procTargets{Inodes: map[inodeKey]struct{}{}, MountDevices: map[uint64]uint64{}, Unmapped: map[uint64]struct{}{}}
 	selfMountInfo := filepath.Join(procRoot, "self", "mountinfo")
 	devices, err := readMountDevices(ctx, selfMountInfo, yield)
 	if err != nil {
@@ -283,7 +287,8 @@ func addProcTarget(ctx context.Context, procPath string, targets procTargets, pr
 		dev, ok = selfDevices[id.MountID]
 	}
 	if !ok {
-		return fmt.Errorf("mount ID %d for process target %s is absent from process and self mountinfo: %w", id.MountID, procPath, errMountIDUnknown)
+		targets.Unmapped[id.Ino] = struct{}{}
+		return nil
 	}
 	targets.Inodes[inodeKey{Dev: dev, Ino: id.Ino}] = struct{}{}
 	return nil
@@ -329,6 +334,9 @@ func collectFDTargets(ctx context.Context, base, scopeRoot string, processDevice
 				return fmt.Errorf("resolve process fd path %s: %w", fdPath, err)
 			}
 			if !within {
+				if strings.HasPrefix(target, "/") { // у отцепленного раздела путь начинается с его корня, а не с "/" хоста
+					targets.Unmapped[inode] = struct{}{}
+				}
 				continue
 			}
 			return fmt.Errorf("mount ID %d for process fd %s (%s) is absent from process and self mountinfo: %w", mountID, fdPath, target, errMountIDUnknown)

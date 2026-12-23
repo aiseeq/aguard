@@ -1361,8 +1361,58 @@ func TestOutsideEmptyMountDevicesAreUncertain(t *testing.T) {
 	}
 }
 
+// Раздел отцеплен (pasta от podman, 23.12: её exe остановил всю уборку) — устройство неизвестно, запись держит номер inode.
+func TestOutsideDetachedMountComparesInode(t *testing.T) {
+	const detached = 999999
+	for _, link := range []string{"exe", "cwd", "task/7923/cwd", "fd/3"} {
+		for _, inside := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s в записи %t", link, inside), func(t *testing.T) {
+				c, now := world(t)
+				c.Mode, c.OutsideMode = ModeAct, ModeAct
+				path := makeOutside(t, c, "detached", now.Add(-10*24*time.Hour))
+				held := filepath.Join(path, "data")
+				if !inside {
+					held = filepath.Join(t.TempDir(), "other")
+					if err := os.WriteFile(held, nil, 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				id, err := statxInode(held)
+				if err != nil {
+					t.Fatal(err)
+				}
+				proc := emptyProcRoot(t)
+				base := addTestProc(t, proc, "7923", os.Getuid())
+				if err := os.MkdirAll(filepath.Join(base, "task", "7923"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("/data", filepath.Join(base, link)); err != nil { // путь от корня отцепленного раздела
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(base, "fdinfo", "3"), fmt.Appendf(nil, "mnt_id:\t%d\nino:\t%d\n", detached, id.Ino), 0600); err != nil {
+					t.Fatal(err)
+				}
+				old := openProcTarget
+				openProcTarget = func(p string) (Inode, error) {
+					if p == filepath.Join(base, link) {
+						return Inode{Ino: id.Ino, MountID: detached}, nil
+					}
+					return old(p)
+				}
+				t.Cleanup(func() { openProcTarget = old })
+				h := outsideHooks(baseHooks(t, now), now)
+				h.ProcRoot = proc
+				r := Run(context.Background(), c, h)
+				if r.Err != nil || exists(t, path) != inside {
+					t.Fatalf("осталась %t: %q %v", exists(t, path), outsideReasonFor(r.Outside, path), r.Err)
+				}
+			})
+		}
+	}
+}
+
 func TestOutsideProcFailureBranchesFailClosed(t *testing.T) {
-	for _, name := range []string{"unknown-cwd-mount", "mountinfo-eio", "self-fdinfo-eio", "scoped-path-unknown-mount", "malformed-fdinfo", "malformed-mountinfo"} {
+	for _, name := range []string{"mountinfo-eio", "self-fdinfo-eio", "scoped-path-unknown-mount", "malformed-fdinfo", "malformed-mountinfo"} {
 		t.Run(name, func(t *testing.T) {
 			c, now := world(t)
 			c.Mode, c.OutsideMode = ModeAct, ModeAct
@@ -1372,18 +1422,6 @@ func TestOutsideProcFailureBranchesFailClosed(t *testing.T) {
 			target := filepath.Join(path, "data")
 			restore := func() {}
 			switch name {
-			case "unknown-cwd-mount":
-				if err := os.Symlink(path, filepath.Join(base, "cwd")); err != nil {
-					t.Fatal(err)
-				}
-				old := openProcTarget
-				openProcTarget = func(p string) (Inode, error) {
-					if strings.HasSuffix(p, "/cwd") {
-						return Inode{Ino: 99, MountID: 999999}, nil
-					}
-					return old(p)
-				}
-				restore = func() { openProcTarget = old }
 			case "mountinfo-eio":
 				old := openMountInfo
 				openMountInfo = func(p string) (*os.File, error) {
