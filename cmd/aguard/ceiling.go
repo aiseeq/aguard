@@ -30,16 +30,28 @@ import (
 
 type ceilingState = ceiling.State
 
-var oomMemcgRE = regexp.MustCompile(`oom_memcg=([^ ,]+)`)
+var oomTaskMemcgRE = regexp.MustCompile(`task_memcg=([^ ,]+)`)
+var oomHeaderPIDRE = regexp.MustCompile(`(?:^|,)pid=([0-9]+)(?:,|$)`)
 var oomVictimRE = regexp.MustCompile(`Killed process ([0-9]+) \(([^)]+)\).*anon-rss:\s*([0-9]+)kB`)
 var ceilingReadDir = noatime.ReadDir
 var ceilingOpenEvents = os.Open
 var ceilingReadEventValues = readCeilingValuesFrom
 var ceilingReadStat = readCeilingValues
 var ceilingNow = time.Now
+var ceilingPoll = unix.Poll
 
 const ceilingStatRefreshDelta = int64(1 << 20)
 const ceilingStatRefreshInterval = 5 * time.Second
+
+// ceilingFarDivisor — занято не больше memory.max/2: сессия далеко от потолка. При потолке 10,5 ГиБ остаётся не меньше
+// 5,25 ГиБ; за ceilingFarPause их проходит только запись быстрее 5,1 ГиБ/с, самый быстрый рост shmem 22.12 — 168 МиБ/с.
+const ceilingFarDivisor = 2
+
+// ceilingFarPause — пауза цикла, когда все сессии далеко от потолка; max и OOM в memory.events будят раньше.
+const ceilingFarPause = time.Second
+
+// ceilingDefaultPause — пауза, когда настройки нет или она не прочиталась.
+const ceilingDefaultPause = 200 * time.Millisecond
 
 // ceilingStatNearMax — current ближе этого к memory.max: кеш memory.stat не берётся (квант потолка, ceiling.Target).
 // Замер 28.11 в scope с MemoryMax=300M: shmem +150 МиБ, current гулял в пределах 1,2 МиБ — file-кеш уступал место.
@@ -91,7 +103,7 @@ func parseCeilingOOMJSON(raw, unit string, after time.Time) ([]oomVictim, time.T
 
 func parseCeilingOOMJSONForPIDs(raw, unit string, after time.Time, pids map[int]bool) ([]oomVictim, time.Time, error) {
 	var victims []oomVictim
-	var matched bool
+	headers := map[int]bool{} // PID из заголовка oom-kill -> жертва этого scope
 	var latest time.Time
 	rows, err := parseJournalJSON(raw)
 	if err != nil {
@@ -102,8 +114,17 @@ func parseCeilingOOMJSONForPIDs(raw, unit string, after time.Time, pids map[int]
 		if err != nil {
 			return nil, latest, err
 		}
-		if m := oomMemcgRE.FindStringSubmatch(row.Message); m != nil {
-			matched = strings.HasSuffix(m[1], "/"+unit)
+		if strings.Contains(row.Message, "oom-kill:") {
+			memcg := oomTaskMemcgRE.FindStringSubmatch(row.Message)
+			header := oomHeaderPIDRE.FindStringSubmatch(row.Message)
+			if memcg == nil || header == nil {
+				continue
+			}
+			pid, err := strconv.Atoi(header[1])
+			if err != nil {
+				return nil, latest, fmt.Errorf("journal header pid: %w", err)
+			}
+			headers[pid] = strings.Contains(memcg[1]+"/", "/"+unit+"/") // вложенная cgroup scope — тоже его
 			continue
 		}
 		m := oomVictimRE.FindStringSubmatch(row.Message)
@@ -118,7 +139,12 @@ func parseCeilingOOMJSONForPIDs(raw, unit string, after time.Time, pids map[int]
 		if pidErr != nil || rssErr != nil {
 			return nil, latest, fmt.Errorf("journal victim fields: %w", errors.Join(pidErr, rssErr))
 		}
-		if at.After(after) && (matched || pids[pid]) {
+		ours, known := headers[pid]
+		delete(headers, pid) // PID могут выдать снова
+		if !known {          // ядро прореживает заголовки, строку жертвы — нет
+			ours = pids[pid]
+		}
+		if at.After(after) && ours {
 			victims = append(victims, oomVictim{PID: pid, Name: m[2], RSS: rss * 1024})
 			if at.After(latest) {
 				latest = at
@@ -370,11 +396,11 @@ func (a *app) ceilingLoop(ctx context.Context) {
 				cfgValid = true
 			}
 		}
-		pause := 200 * time.Millisecond
+		pause := ceilingDefaultPause
 		if cfgValid {
 			pause = cfg.Ceiling.Interval.D()
 			if pause <= 0 {
-				pause = 200 * time.Millisecond
+				pause = ceilingDefaultPause
 			}
 		}
 		var due bool
@@ -397,31 +423,46 @@ func (a *app) ceilingLoop(ctx context.Context) {
 	}
 }
 
-func (a *app) ceilingIteration(waitCtx, roundCtx context.Context, slice string, pause time.Duration, afterRound func()) error {
-	watches, err := a.ceilingRoundWithWatches(roundCtx, slice)
+// ceilingIteration — проход и сон до следующего: interval — пауза, когда хоть одной сессии нужен быстрый цикл.
+func (a *app) ceilingIteration(waitCtx, roundCtx context.Context, slice string, interval time.Duration, afterRound func()) error {
+	watches, near, err := a.ceilingRoundWithWatches(roundCtx, slice)
 	if afterRound != nil {
 		afterRound()
 	}
-	if err != nil && waitCtx.Err() == nil {
+	if err != nil && !errors.Is(err, context.Canceled) {
 		a.log.Error("aguard ceiling: проход", "err", err)
 		a.note("ceiling", activity.KindPassFailed, "", "", 0, "")
 	}
-	a.waitCeiling(waitCtx, pause, watches)
+	a.waitCeiling(waitCtx, ceilingPause(interval, near || err != nil), watches)
 	return err
 }
 
-func (a *app) ceilingRoundWithWatches(ctx context.Context, slice string) ([]*os.File, error) {
+// ceilingPause — сон цикла: interval или, если всем далеко до потолка, не меньше ceilingFarPause; 0 — без сна.
+func ceilingPause(interval time.Duration, near bool) time.Duration {
+	if near || interval <= 0 {
+		return interval
+	}
+	return max(interval, ceilingFarPause)
+}
+
+// ceilingNear — сессии нужен быстрый цикл: занято больше половины потолка, письмо об OOM ждёт жертв или не отправлено.
+func (a *app) ceilingNear(st *ceiling.State, current, maxNow int64) bool {
+	return current > maxNow/ceilingFarDivisor || st.OOMPendingCount > 0 || st.OOM > max(st.OOMNotified, a.ceilingNotified[st.Unit])
+}
+
+// ceilingRoundWithWatches — near: хоть одной сессии нужен быстрый цикл, в том числе если её scope пропал или не прочитан.
+func (a *app) ceilingRoundWithWatches(ctx context.Context, slice string) (watches []*os.File, near bool, err error) {
 	dir := filepath.Dir(a.ceilingStatePath("x"))
 	entries, err := ceilingReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read ceiling states %s: %w", dir, err)
+		return nil, true, fmt.Errorf("read ceiling states %s: %w", dir, err)
 	}
-	var watches []*os.File
 	alive, aliveErr := a.ceilingSessions(time.Now())
 	if aliveErr != nil {
+		near = true
 		a.ceilingFailure("registry_read_failed", "", aliveErr)
 	}
 	for _, entry := range entries {
@@ -430,38 +471,43 @@ func (a *app) ceilingRoundWithWatches(ctx context.Context, slice string) ([]*os.
 		}
 		select {
 		case <-ctx.Done():
-			return watches, ctx.Err()
+			return watches, near, ctx.Err()
 		default:
 		}
-		if e := a.ceilingRoundEntry(ctx, dir, slice, entry.Name(), alive, aliveErr, &watches); e != nil {
-			return watches, e
+		if e := a.ceilingRoundEntry(ctx, dir, slice, entry.Name(), alive, aliveErr, &watches, &near); e != nil {
+			return watches, near, e
 		}
 	}
-	return watches, nil
+	return watches, near, nil
 }
 
-func (a *app) ceilingRoundEntry(ctx context.Context, dir, slice, name string, alive map[string]session.Info, aliveErr error, watches *[]*os.File) error {
+func (a *app) ceilingRoundEntry(ctx context.Context, dir, slice, name string, alive map[string]session.Info, aliveErr error, watches *[]*os.File, near *bool) error {
 	path := filepath.Join(dir, name)
 	info, err := os.Stat(path)
 	if err != nil {
+		*near = true
 		a.ceilingFailure("read_failed", name, err)
 		return nil
 	}
 	st, err := a.ceilingState(path, name, info)
 	if err != nil {
+		*near = true
 		a.ceilingFailure("read_failed", name, err)
 		return nil
 	}
 	root := filepath.Join(slice, st.Unit)
 	if _, err = os.Stat(root); errors.Is(err, os.ErrNotExist) {
+		*near = true
 		delete(a.ceilingStateCache, name)
 		a.ceilingGone(ctx, path, st)
 		return nil
 	} else if err != nil {
+		*near = true
 		a.ceilingFailure("read_failed", st.Unit, err)
 		return nil
 	}
-	if err = a.ceilingScope(ctx, path, root, &st, alive, aliveErr, watches); err != nil {
+	if err = a.ceilingScope(ctx, path, root, &st, alive, aliveErr, watches, near); err != nil {
+		*near = true
 		kind := "read_failed"
 		var op *ceilingOpError
 		if errors.As(err, &op) {
@@ -503,7 +549,7 @@ func clearCeilingMissing(path string, st *ceiling.State) error {
 	return err
 }
 
-func (a *app) ceilingScope(ctx context.Context, statePath, root string, st *ceiling.State, alive map[string]session.Info, aliveErr error, watches *[]*os.File) error {
+func (a *app) ceilingScope(ctx context.Context, statePath, root string, st *ceiling.State, alive map[string]session.Info, aliveErr error, watches *[]*os.File, near *bool) error {
 	if err := clearCeilingMissing(statePath, st); err != nil {
 		return &ceilingOpError{kind: "state_write_failed", err: err}
 	}
@@ -532,6 +578,7 @@ func (a *app) ceilingScope(ctx context.Context, statePath, root string, st *ceil
 		return err
 	}
 	observed := a.ceilingObserveOOM(ctx, statePath, root, st, maxNow, stat["shmem"], alive, aliveErr, watches)
+	*near = *near || a.ceilingNear(st, current, maxNow)
 	if observed.err != nil {
 		return observed.err
 	}
@@ -981,7 +1028,7 @@ func (a *app) waitCeiling(ctx context.Context, pause time.Duration, watches []*o
 	}
 	ms := max(int(math.Ceil(float64(pause)/float64(time.Millisecond))), 1)
 	for ctx.Err() == nil {
-		_, err := unix.Poll(polls, ms)
+		_, err := ceilingPoll(polls, ms)
 		if err == unix.EINTR {
 			continue
 		}

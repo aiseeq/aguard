@@ -3,11 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -16,11 +19,12 @@ import (
 	"github.com/aiseeq/aguard/internal/activity"
 	"github.com/aiseeq/aguard/internal/ceiling"
 	"github.com/aiseeq/akit/v2/session"
+	"golang.org/x/sys/unix"
 )
 
 func TestParseCeilingOOM(t *testing.T) {
 	log := strings.Join([]string{
-		`{"MESSAGE":"oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg=/user.slice/agents.slice/agent-demo-42.scope,task_memcg=/x","__REALTIME_TIMESTAMP":"1000000000"}`,
+		`{"MESSAGE":"oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg=/user.slice/agents.slice/agent-demo-42.scope,task_memcg=/user.slice/agents.slice/agent-demo-42.scope,task=cc1,pid=99,uid=1000","__REALTIME_TIMESTAMP":"1000000000"}`,
 		`{"MESSAGE":"Memory cgroup out of memory: Killed process 99 (cc1) total-vm:100kB, anon-rss: 2048kB, file-rss:0kB","__REALTIME_TIMESTAMP":"1001000000"}`,
 	}, "\n")
 	got, _, err := parseCeilingOOMJSON(log, "agent-demo-42.scope", time.Time{})
@@ -33,11 +37,167 @@ func TestParseCeilingOOM(t *testing.T) {
 	}
 }
 
+// Жертва принадлежит cgroup из своего заголовка; без заголовка решает множество PID scope.
+func TestParseCeilingOOMAttribution(t *testing.T) {
+	const own, foreign = "/agents.slice/agent-demo-1.scope", "/agents.slice/agent-other-2.scope"
+	header := func(kind, cgroup string, pid int) string {
+		return fmt.Sprintf("oom-kill:constraint=%s,task_memcg=%s,task=worker,pid=%d,uid=1000", kind, cgroup, pid)
+	}
+	memcg := "CONSTRAINT_MEMCG,nodemask=(null),cpuset=user.slice,mems_allowed=0,oom_memcg=" + own
+	global := "CONSTRAINT_NONE,nodemask=(null),cpuset=user.slice,mems_allowed=0,global_oom"
+	victim := func(pid int) string {
+		return fmt.Sprintf("Memory cgroup out of memory: Killed process %d (worker) total-vm:1kB, anon-rss:4096kB, file-rss:0kB", pid)
+	}
+	cases := []struct {
+		name string
+		rows []string
+		pids map[int]bool
+		want []int
+	}{
+		{name: "свой OOM", rows: []string{header(memcg, own, 42), victim(42)}, want: []int{42}},
+		{name: "вложенная cgroup своей сессии", rows: []string{header(memcg, own+"/child", 42), victim(42)}, want: []int{42}},
+		{name: "похожее имя", rows: []string{header(memcg, own+"x", 42), victim(42)}},
+		{name: "общий OOM после своего", rows: []string{header(memcg, own, 42), victim(42), header(global, foreign, 77), victim(77)}, want: []int{42}},
+		{name: "общий OOM снял своего", rows: []string{header(global, own, 42), victim(42)}, want: []int{42}},
+		{name: "чужая жертва без заголовка после своей", rows: []string{header(memcg, own, 42), victim(42), victim(77)}, want: []int{42}},
+		{name: "свой заголовок без жертвы, затем чужая", rows: []string{header(memcg, own, 42), victim(77)}},
+		{name: "своя без заголовка", rows: []string{victim(42)}, pids: map[int]bool{42: true}, want: []int{42}},
+		{name: "заголовок сильнее старого PID", rows: []string{header(memcg, foreign, 42), victim(42)}, pids: map[int]bool{42: true}},
+		{name: "строки двух OOM вперемешку", rows: []string{header(memcg, own, 42), header(memcg, foreign, 77), "Tasks state (memory values in pages):", victim(77), victim(42)}, want: []int{42}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var raw []string
+			for i, message := range tc.rows {
+				b, err := json.Marshal(map[string]string{"MESSAGE": message, "__REALTIME_TIMESTAMP": strconv.Itoa(2000000000 + i)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw = append(raw, string(b))
+			}
+			victims, _, err := parseCeilingOOMJSONForPIDs(strings.Join(raw, "\n"), "agent-demo-1.scope", time.Time{}, tc.pids)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []int
+			for _, v := range victims {
+				got = append(got, v.PID)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("жертвы %v, нужны %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Пауза после настоящего прохода: рядом всегда есть вторая сессия, далёкая от потолка (memory.max 1 ГиБ).
+func TestCeilingPauseAfterRound(t *testing.T) {
+	const gib = int64(1 << 30)
+	const fast = 200 * time.Millisecond
+	write := func(t *testing.T, path, text string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cases := []struct {
+		name     string
+		interval time.Duration
+		prepare  func(t *testing.T, a *app, root string, st *ceiling.State)
+		want     time.Duration
+	}{
+		{name: "все далеко", interval: fast, want: time.Second},
+		{name: "ровно половина", interval: fast, want: time.Second, prepare: func(t *testing.T, _ *app, root string, _ *ceiling.State) {
+			write(t, filepath.Join(root, "memory.current"), strconv.FormatInt(gib/2, 10))
+		}},
+		{name: "одна выше половины", interval: fast, want: fast, prepare: func(t *testing.T, _ *app, root string, _ *ceiling.State) {
+			write(t, filepath.Join(root, "memory.current"), strconv.FormatInt(gib/2+1, 10))
+		}},
+		{name: "настройка длиннее секунды", interval: 1500 * time.Millisecond, want: 1500 * time.Millisecond},
+		{name: "письмо ждёт жертв", interval: fast, want: fast, prepare: func(_ *testing.T, _ *app, _ string, st *ceiling.State) {
+			st.OOM, st.OOMNotified, st.OOMPendingCount, st.OOMPendingAt = 1, 1, 1, time.Now().Add(time.Hour)
+		}},
+		{name: "письмо не ушло", interval: fast, want: fast, prepare: func(t *testing.T, a *app, root string, _ *ceiling.State) {
+			write(t, filepath.Join(root, "memory.events"), "oom_kill 1\n")
+			a.ceilingNoticeSend = func(ceiling.State, []oomVictim, int64, int64, int64, map[string]session.Info, error) error {
+				return errors.New("нет связи")
+			}
+		}},
+		{name: "scope пропал", interval: fast, want: fast, prepare: func(t *testing.T, _ *app, root string, _ *ceiling.State) {
+			if err := os.RemoveAll(root); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "замер не прочитан", interval: fast, want: fast, prepare: func(t *testing.T, _ *app, root string, _ *ceiling.State) {
+			if err := os.Remove(filepath.Join(root, "memory.current")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			slice := filepath.Join(home, "cg")
+			a := scenarioApp(home)
+			for _, unit := range []string{"agent-near-1.scope", "agent-far-2.scope"} {
+				reviewCeilingScope(t, slice, unit, "oom_kill 0\n")
+				st := ceiling.State{Unit: unit, Base: gib, By: "cl", OOMSeen: true}
+				if tc.prepare != nil && unit == "agent-near-1.scope" {
+					tc.prepare(t, a, filepath.Join(slice, unit), &st)
+				}
+				if err := ceiling.Write(ceiling.StatePath(home, unit), st); err != nil {
+					t.Fatal(err)
+				}
+			}
+			old := ceilingPoll
+			t.Cleanup(func() { ceilingPoll = old })
+			got := time.Duration(-1)
+			ceilingPoll = func(_ []unix.PollFd, ms int) (int, error) {
+				got = time.Duration(ms) * time.Millisecond
+				return 0, nil
+			}
+			if err := a.ceilingIteration(context.Background(), context.Background(), slice, tc.interval, nil); err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Fatalf("пауза %s, нужна %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCeilingPauseAfterFailedPassAndWithoutWait(t *testing.T) {
+	if got := ceilingPause(200*time.Millisecond, true); got != 200*time.Millisecond {
+		t.Fatalf("после ошибки прохода пауза %s", got)
+	}
+	if got := ceilingPause(0, false); got != 0 {
+		t.Fatalf("проход без сна получил паузу %s", got)
+	}
+}
+
+// Событие memory.events (POLLPRI) прерывает и длинную паузу.
+func TestCeilingEventWakesLongPause(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Close(fds[1]) })
+	if err := unix.Sendto(fds[1], []byte{1}, unix.MSG_OOB, nil); err != nil {
+		t.Fatal(err)
+	}
+	a := scenarioApp(t.TempDir())
+	start := time.Now()
+	a.waitCeiling(context.Background(), 30*time.Second, []*os.File{os.NewFile(uintptr(fds[0]), "events")})
+	if took := time.Since(start); took > 10*time.Second {
+		t.Fatalf("событие не разбудило цикл: ждал %s", took)
+	}
+}
+
 func TestCeilingJournalTimestampFiltering(t *testing.T) {
 	log := strings.Join([]string{
-		`{"MESSAGE":"oom-kill: oom_memcg=/agents.slice/agent-demo-1.scope","__REALTIME_TIMESTAMP":"999000000"}`,
+		`{"MESSAGE":"oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg=/agents.slice/agent-demo-1.scope,task_memcg=/agents.slice/agent-demo-1.scope,task=old,pid=10,uid=1000","__REALTIME_TIMESTAMP":"999000000"}`,
 		`{"MESSAGE":"Memory cgroup out of memory: Killed process 10 (old) total-vm:1kB, anon-rss: 1kB","__REALTIME_TIMESTAMP":"999100000"}`,
-		`{"MESSAGE":"oom-kill: oom_memcg=/agents.slice/agent-demo-1.scope","__REALTIME_TIMESTAMP":"1001000000"}`,
+		`{"MESSAGE":"oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg=/agents.slice/agent-demo-1.scope,task_memcg=/agents.slice/agent-demo-1.scope,task=new,pid=11,uid=1000","__REALTIME_TIMESTAMP":"1001000000"}`,
 		`{"MESSAGE":"Memory cgroup out of memory: Killed process 11 (new) total-vm:1kB, anon-rss: 2kB","__REALTIME_TIMESTAMP":"1002000000"}`,
 	}, "\n")
 	victims, latest, err := parseCeilingOOMJSON(log, "agent-demo-1.scope", time.Unix(1000, 0))
