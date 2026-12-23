@@ -74,9 +74,8 @@ tasks:
     run:
       - glint check .
 
-# Гейт: go vet (graft сам, первым шагом), gofmt, тесты и glint без находок high.
+# Гейт: go vet и gofmt (graft сам, до очереди тяжёлых задач), тесты и glint без находок high.
 gate:
-  - sh: 'test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }'
   - task: test
   - task: glint
 
