@@ -230,7 +230,11 @@ func (f *Finder) past(o *Origin, d Denial) error {
 			pid, until = p.Ppid, p.Exited
 			continue
 		}
-		if clients[parent.Comm] {
+		client, err := f.isClient(p.Ppid, parent.Comm)
+		if err != nil {
+			return err
+		}
+		if client {
 			err = f.ended(o, pid, p, Process{PID: p.Ppid, Start: parent.Start}, parent.Comm)
 		} else {
 			err = f.live(o, Process{PID: p.Ppid, Start: parent.Start})
@@ -264,9 +268,9 @@ func (f *Finder) exited(d Denial, pid int, until time.Time) (track.Past, error) 
 		return track.Past{}, lost(true, ", время выхода pid %d неизвестно", pid)
 	case p.Born.IsZero() || p.Born.After(d.At.Add(bornSlack)) || p.Exited.Before(until.Add(-bornSlack)):
 		return track.Past{}, lost(false, ", а по слежению pid %d в момент отказа мог занимать другой процесс", pid)
-	case pid == d.PID && p.Comm != "" && p.Comm != d.Comm:
-		return track.Past{}, lost(false, ", а по слежению pid %d занимала программа %s", pid, p.Comm)
 	}
+	// Имя с отказом не сверяется: переход метки запрещают внутри exec, и отказ назван прежней программой (bash),
+	// а в слежении уже новая (docker).
 	return p, nil
 }
 
@@ -350,6 +354,7 @@ func (f *Finder) same(p Process, gone string) (proc.Stat, error) {
 const (
 	whyChanged  = "предки процесса сменились при чтении"
 	whyOrphaned = "процесс оторван от клиента агента: родитель завершился"
+	whyStray    = "клиент %s не в cgroup агента или бойца, а выше него клиента агента нет"
 )
 
 // chain поднимается от from к клиенту агента.
@@ -358,7 +363,15 @@ func (f *Finder) chain(o *Origin, from Process) error {
 	if err != nil {
 		return err
 	}
-	if protected[st.Comm] {
+	client, err := f.isClient(from.PID, st.Comm)
+	if err != nil {
+		return err
+	}
+	stray := "" // клиент вне cgroup сессий и бойцов: настоящий выше, а этот — его потомок или подделка в песочнице
+	if clients[st.Comm] && !client {
+		stray = f.stray(o, from.PID, st.Comm)
+	}
+	if protected[st.Comm] && stray == "" {
 		o.Chain = append(o.Chain, from.PID)
 		if o.Gone() {
 			return refuse("между процессом и клиентом агента работает %s", st.Comm)
@@ -371,7 +384,7 @@ func (f *Finder) chain(o *Origin, from Process) error {
 		o.Chain = append(o.Chain, child.PID)
 		parentPID := childStat.Ppid
 		if parentPID <= 1 {
-			return refuse(whyOrphaned)
+			return orphaned(stray)
 		}
 		parent, err := proc.ReadStat(f.Root, parentPID)
 		if proc.Gone(err) {
@@ -380,7 +393,11 @@ func (f *Finder) chain(o *Origin, from Process) error {
 		if err != nil {
 			return &refusal{why: fmt.Sprintf("stat pid %d", parentPID), err: err, retry: true}
 		}
-		if clients[parent.Comm] {
+		client, err := f.isClient(parentPID, parent.Comm)
+		if err != nil {
+			return err
+		}
+		if client {
 			o.Chain = append(o.Chain, parentPID)
 			for _, p := range seen {
 				if _, err := f.same(p, whyChanged); err != nil {
@@ -390,9 +407,14 @@ func (f *Finder) chain(o *Origin, from Process) error {
 			return f.command(o, child, childStat, Process{PID: parentPID, Start: parent.Start}, parent)
 		}
 		if parent.Comm == "systemd" {
-			return refuse(whyOrphaned)
+			return orphaned(stray)
 		}
-		if protected[parent.Comm] {
+		switch {
+		case clients[parent.Comm]:
+			stray = f.stray(o, parentPID, parent.Comm)
+		case protected[parent.Comm] && stray != "":
+			return refuse(whyStray, stray)
+		case protected[parent.Comm]:
 			return refuse("между процессом и клиентом агента работает %s", parent.Comm)
 		}
 		child, childStat = Process{PID: parentPID, Start: parent.Start}, parent
@@ -401,18 +423,51 @@ func (f *Finder) chain(o *Origin, from Process) error {
 	return refuse("слишком длинная цепочка предков")
 }
 
-// client проверяет, что клиент агента работает в unit сессии или бойца, и записывает этот unit.
-func (f *Finder) client(o *Origin, client Process, comm string) error {
-	cg, err := f.cgroup(client.PID)
+// orphaned — предки кончились; stray — клиент, который встретился по пути вне cgroup агентов.
+func orphaned(stray string) error {
+	if stray != "" {
+		return refuse(whyStray, stray)
+	}
+	return refuse(whyOrphaned)
+}
+
+// stray запоминает, где работает клиент вне cgroup агентов: письму и серии это место заменит unit хозяина.
+func (f *Finder) stray(o *Origin, pid int, comm string) string {
+	if cg, err := f.cgroup(pid); err == nil {
+		o.Place = filepath.Base(cg)
+	}
+	return comm
+}
+
+// isClient — процесс с именем клиента работает в unit сессии или бойца. Одного имени мало: песочницы запускают
+// подставной claude внутри graft-heavy (отказ 23.12.2026 14:29).
+func (f *Finder) isClient(pid int, comm string) (bool, error) {
+	if !clients[comm] {
+		return false, nil
+	}
+	_, kind, err := f.clientUnit(pid)
+	return kind == unitSession || kind == unitFighter, err
+}
+
+func (f *Finder) clientUnit(pid int) (string, unitKind, error) {
+	cg, err := f.cgroup(pid)
 	if err != nil {
-		return &refusal{why: "cgroup клиента агента не прочитана", err: err}
+		return "", unitOther, &refusal{why: "cgroup клиента агента не прочитана", err: err, retry: proc.Gone(err)}
 	}
 	unit, kind := agentUnit(cg)
-	if kind != unitSession && kind != unitFighter {
-		o.Place = filepath.Base(cg)
-		return refuse("клиент %s не в cgroup агента или бойца", comm)
+	return unit, kind, nil
+}
+
+// client записывает unit клиента агента, найденного isClient.
+func (f *Finder) client(o *Origin, client Process, comm string) error {
+	unit, kind, err := f.clientUnit(client.PID)
+	if err != nil {
+		return err
 	}
-	o.Unit = unit
+	if kind != unitSession && kind != unitFighter {
+		return &refusal{why: fmt.Sprintf(whyStray, comm), retry: true}
+	}
+	o.Unit, o.Place = unit, ""
 	return nil
 }
 

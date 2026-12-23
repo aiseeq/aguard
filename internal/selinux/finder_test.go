@@ -65,6 +65,9 @@ func session(extra ...fakeProc) []fakeProc {
 	}, extra...)
 }
 
+// strayClaude — подставной claude песочницы внутри graft-heavy команды 101.
+var strayClaude = fakeProc{pid: 105, ppid: 102, sid: 101, start: 1003, comm: "claude", cgroup: agents + "agents-graft.slice/graft-heavy-102.scope", args: "/tmp/decoy/claude"}
+
 func fighter(extra ...fakeProc) []fakeProc {
 	cg := agents + fighterUnit
 	return append([]fakeProc{
@@ -110,6 +113,12 @@ func TestInspectOrigin(t *testing.T) {
 		{name: "системная служба", procs: session(fakeProc{pid: 1404, ppid: 1, sid: 1404, start: 40, comm: "dbus-broker", cgroup: "/system.slice/dbus-broker.service"}), pid: 1404, at: 2000, why: "не из cgroup агентов"},
 		{name: "программа пользователя", procs: session(fakeProc{pid: 1500, ppid: 50, sid: 1500, start: 40, comm: "rg", cgroup: "/user.slice/user-1000.slice/user@1000.service/app.slice/tab(2).scope"}), pid: 1500, at: 2000, why: "не из cgroup агентов"},
 		{name: "claude в терминале пользователя", procs: session(
+			fakeProc{pid: 300, ppid: 90, sid: 300, start: 40, comm: "claude", cgroup: "/user.slice/app.slice/tab(3).scope"},
+			fakeProc{pid: 301, ppid: 300, sid: 301, start: 41, comm: "bash", cgroup: agents + "agents-graft.slice/graft-heavy-301.scope", args: bashArgs}), pid: 301, at: 2000, why: "не в cgroup агента"},
+		{name: "под подставным claude в graft-heavy", procs: session(strayClaude,
+			fakeProc{pid: 106, ppid: 105, sid: 106, start: 1004, comm: "bash", cgroup: agents + "agents-graft.slice/graft-heavy-102.scope", args: bashArgs}), pid: 106, at: 2000, unit: sessionUnit, command: 101},
+		{name: "сам подставной claude", procs: session(strayClaude), pid: 105, at: 2000, unit: sessionUnit, command: 101},
+		{name: "claude без клиента над ним", procs: session(
 			fakeProc{pid: 300, ppid: 50, sid: 300, start: 40, comm: "claude", cgroup: "/user.slice/app.slice/tab(3).scope"},
 			fakeProc{pid: 301, ppid: 300, sid: 301, start: 41, comm: "bash", cgroup: agents + "agents-graft.slice/graft-heavy-301.scope", args: bashArgs}), pid: 301, at: 2000, why: "не в cgroup агента"},
 	} {
