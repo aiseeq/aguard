@@ -9,32 +9,6 @@ import (
 	"github.com/aiseeq/aguard/internal/policy"
 )
 
-func TestAdaptiveDetailRatesUseFiveSecondDelta(t *testing.T) {
-	base := time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)
-	path := "/user.slice/agent-test.scope"
-	profiles, live := NewProfiles(), NewLive()
-	r := NewRecorder(Default())
-	r.Attach(nil, profiles, live)
-	live.step(&Step{At: base}, 0, time.Second, time.Time{}, liveCase{})
-	r.Detail(Step{At: base}) // establishes the prior detail timestamp without a cgroup sample
-	r.Detail(Step{At: base.Add(5 * time.Second), Cgroups: []Cgroup{{Path: path, WriteBytes: 50 << 20}}})
-	if got := profiles.open[path].peakWr; got != 10<<20 {
-		t.Fatalf("profile peak write = %d B/s, ожидалось %d", got, int64(10<<20))
-	}
-	now, ok := live.Now()
-	if !ok || len(now.Writers) != 1 || now.Writers[0].WriteBps != 10<<20 {
-		t.Fatalf("live writer rate: %+v (ok=%v), ожидалось 10 MiB/s", now.Writers, ok)
-	}
-	r.Detail(Step{At: base.Add(6 * time.Second), Cgroups: []Cgroup{{Path: path, WriteBytes: 10 << 20}}})
-	if got := profiles.open[path].peakWr; got != 10<<20 {
-		t.Fatalf("mixed idle/active profile peak = %d B/s, ожидалось %d", got, int64(10<<20))
-	}
-	ended := profiles.End(map[string]string{path: "service"}, time.Second)
-	if len(ended) != 1 || !ended[0].Start.Equal(base) {
-		t.Fatalf("profile start должен использовать интервал первой записи cgroup: %+v", ended)
-	}
-}
-
 func TestCappedWaitMixedFiveAndOneSecondIntervals(t *testing.T) {
 	base := time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)
 	cap := Cap{Path: "/agents.slice", RBps: 10_000_000}
@@ -301,7 +275,7 @@ func TestOpenCaseUsesStoredLongDetailIntervalForCapRate(t *testing.T) {
 	cfg := Default()
 	r := NewRecorder(cfg)
 	live := NewLive()
-	r.Attach(nil, nil, live)
+	r.Attach(nil, live)
 	base := time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)
 	r.Detail(Step{At: base})
 	for i := 0; i <= 3600; i++ {
@@ -329,7 +303,7 @@ func TestOpenCaseUsesNonemptyIdleDetailAcrossFiveSecondGap(t *testing.T) {
 	verdict := func(includeCgroups bool) bool {
 		r := NewRecorder(cfg)
 		live := NewLive()
-		r.Attach(nil, nil, live)
+		r.Attach(nil, live)
 		r.Detail(Step{At: base.Add(-4 * time.Second)})
 		r.Step(Step{At: base})
 		r.Step(Step{At: base.Add(100 * time.Millisecond), IOFullUS: 80_000}) // case starts at base
@@ -361,7 +335,7 @@ func TestOpenCaseUsesStoredIntervalAfterPriorDetailEviction(t *testing.T) {
 	cfg.Ring = policy.Duration(time.Minute)
 	r := NewRecorder(cfg)
 	live := NewLive()
-	r.Attach(nil, nil, live)
+	r.Attach(nil, live)
 	base := time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC)
 	r.Detail(Step{At: base.Add(-6 * time.Minute)})
 	for i := 0; i <= 60; i++ {

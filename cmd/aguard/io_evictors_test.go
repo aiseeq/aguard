@@ -118,10 +118,10 @@ func TestIOServiceSaveStopWaitsForFinalEvictorWrite(t *testing.T) {
 	service := ioService{
 		a:    &app{stateDir: dir, log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))},
 		path: filepath.Join(dir, "cases.jsonl"), coverPath: filepath.Join(dir, "coverage.json"),
-		seriesPath: filepath.Join(dir, "series.jsonl"), profilesPath: filepath.Join(dir, "profiles.json"),
-		series: iowatch.NewSeries(iowatch.Default().SeriesKeep.D()), profiles: iowatch.NewProfiles(),
-		cover:    iowatch.NewCoverer(iowatch.CoverRecord{}, time.Now()),
-		evictors: evictors.NewAggregate(), evictorPath: path,
+		seriesPath: filepath.Join(dir, "series.jsonl"),
+		series:     iowatch.NewSeries(iowatch.Default().SeriesKeep.D()),
+		cover:      iowatch.NewCoverer(iowatch.CoverRecord{}, time.Now()),
+		evictors:   evictors.NewAggregate(), evictorPath: path,
 	}
 	at := time.Date(2026, 11, 15, 1, 0, 0, 0, time.UTC)
 	service.evictors.Add(&evictors.Interval{At: at, Changes: []evictors.Change{{Path: "/app.slice/final.service", Anon: 2 << 20, OtherSwap: 2 << 20, Candidate: true}}})

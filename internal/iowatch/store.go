@@ -19,12 +19,11 @@ import (
 
 // Сводки случаев живут в памяти службы; файл — их копия при остановке, по запросу сводки и раз в час.
 
-// Копии в папке состояния io: сводки случаев, посекундный ряд машины, профили cgroup — строка JSON на
-// запись, файл пишется целиком.
+// Копии в папке состояния io: сводки случаев и посекундный ряд машины — строка JSON на запись, файл
+// пишется целиком.
 const (
-	whatCases    = "сводки случаев"
-	whatSeries   = "ряд машины"
-	whatProfiles = "профили cgroup"
+	whatCases  = "сводки случаев"
+	whatSeries = "ряд машины"
 )
 
 type machineSecondFileFields MachineSecond
@@ -70,11 +69,6 @@ func SaveSeries(path string, seconds []MachineSecond) error {
 		}
 		return nil
 	})
-}
-
-// SaveProfiles пишет профили в path целиком.
-func SaveProfiles(path string, profiles []Profile) error {
-	return saveLines(path, whatProfiles, profiles)
 }
 
 // saveLines пишет записи строками JSON в path целиком (через path.*.part и переименование).
@@ -200,12 +194,6 @@ func LoadSeriesForRanges(path string, ranges [][2]time.Time) ([]MachineSecond, e
 		return nil, fmt.Errorf("%s %s: %w", whatSeries, path, err)
 	}
 	return out, nil
-}
-
-// LoadProfiles читает профили с концом не раньше since, как LoadCases.
-func LoadProfiles(path string, since time.Time) ([]Profile, error) {
-	profiles, err := loadLines[Profile](path, whatProfiles)
-	return keepSince(profiles, func(p *Profile) time.Time { return p.End }, since), err
 }
 
 // keepSince — записи с временем at не раньше since, на месте.

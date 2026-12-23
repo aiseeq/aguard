@@ -373,7 +373,7 @@ func usage() {
   aguard io report [-since 24h] [-until время] [-who подстрока] [-min 0] [-json] [-file сводки]   прошлые фризы: случаи, виновники
   aguard io journal-lag -from RFC3339 -to RFC3339 [-json]   задержки строк журнала
   aguard io route [-since 168h] [-v] [-file сводки]   маршрут случаев: письма хозяевам и лиду, тикеты; рядом — прежняя рассылка
-  aguard io now [-json] | series [-since 1h] [-json] | profiles [-kind вид] [-since 7d] [-json]   из службы: сейчас, посекундный ряд, профили задач
+  aguard io now [-json] | series [-since 1h] [-json]   из службы: сейчас, посекундный ряд
   aguard io bench --variant 'A: <команда>' --variant 'B: <команда>' [--file <проба>] [--runs 3] [--cap 30M] [--dirty-floor 4M] [--unthrottled] [--run-timeout 60s] [--prep-timeout 60s] [--prep-stall 1s] [--wait 0]   сравнение IO в чистом старте
   aguard io record [-for 30s] [-dir папка] | dump | at время [-window 2m] [-dir папка]   ручные снимки: at читает только их — прошлый фриз смотреть через io report и io series
   aguard gui watch -for 10s [-dir папка] [-pid имя=PID]… | report [-since 24h] [-json] [-dir папка]
