@@ -394,6 +394,106 @@ func TestTmpMarkHoldersCountsLiveCreator(t *testing.T) {
 	}
 }
 
+func TestTmpMarkHoldersCountsLiveGraftMergeWithoutCreator(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		pid       int
+		comm      string
+		start     uint64
+		ownerFile bool
+		ownerLink bool
+		ownerBad  bool
+		creator   bool
+		wantBusy  bool
+	}{
+		{name: "live graft", pid: 4243, comm: "graft", start: 100, ownerFile: true, wantBusy: true},
+		{name: "dead pid", pid: 4244, comm: "graft", start: 100, ownerFile: true},
+		{name: "other program", pid: 4245, comm: "make", start: 100, ownerFile: true},
+		{name: "process younger than folder", pid: 4246, comm: "graft", start: 730000, ownerFile: true},
+		{name: "owner file absent", pid: 4247, comm: "graft", start: 100},
+		{name: "owner file symlink", pid: 4248, comm: "graft", start: 100, ownerFile: true, ownerLink: true},
+		{name: "owner file garbage", pid: 4249, comm: "graft", start: 100, ownerFile: true, ownerBad: true},
+		{name: "known creator keeps old behavior", pid: 4242, comm: "graft", start: 100, ownerFile: true, creator: true, wantBusy: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			procRoot := t.TempDir()
+			entryPath := filepath.Join(t.TempDir(), "graft-merge-123")
+			if err := os.Mkdir(entryPath, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			base := time.Now().Add(-time.Hour).Truncate(time.Second)
+			if err := os.Chtimes(entryPath, base, base); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name != "dead pid" {
+				procDir := fakeTmpProc(t, procRoot, tc.pid)
+				if err := os.WriteFile(filepath.Join(procDir, "comm"), []byte(tc.comm+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(procDir, "cmdline"), []byte(tc.comm+"\x00"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(procDir, "stat"), fakeTmpStat(tc.pid, tc.start), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(procRoot, "stat"), fmt.Appendf(nil, "btime %d\n", time.Now().Unix()-7200), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.ownerFile {
+				ownerPath := filepath.Join(entryPath, ".graft-merge-owner")
+				data := fmt.Appendf(nil, "%d\n/home/test/repo/.git\n", tc.pid)
+				if tc.ownerBad {
+					data = []byte("garbage\n")
+				}
+				if err := os.WriteFile(ownerPath, data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if tc.ownerLink {
+					if err := os.Remove(ownerPath); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink("missing", ownerPath); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			owner := (*record.Owner)(nil)
+			live := policy.Live(tmpInUseLive{})
+			if tc.creator {
+				owner = &record.Owner{Proc: record.Proc{Pid: tc.pid, Start: "777", Comm: "graft"}}
+				live = tmpCreatorLive{}
+			}
+			groups := []policy.Group{{Items: []policy.Item{{Entry: record.Entry{Path: entryPath, Owner: owner}}}}}
+			a, _ := quietObservedApp(t)
+			cfg := policy.Default(t.TempDir())
+			a.markTmpHolders(procRoot, &cfg, groups, live)
+			it := groups[0].Items[0]
+			if it.Busy != tc.wantBusy {
+				t.Fatalf("Busy=%v, ожидалось %v (item=%+v)", it.Busy, tc.wantBusy, it)
+			}
+			if tc.wantBusy && (it.BusyCommand != "graft" || it.BusyPid != tc.pid) {
+				t.Fatalf("держатель = %s pid %d, ожидался graft pid %d", it.BusyCommand, it.BusyPid, tc.pid)
+			}
+			if tc.name == "live graft" {
+				msg := cfg.Message(&policy.Summary{Lines: []policy.Line{{Item: it}}}, time.Now(), false)
+				if strings.Contains(msg, "rm -rf") || !strings.Contains(msg, "не удалять, пока занята") {
+					t.Fatalf("сводка не защищает занятую запись: %s", msg)
+				}
+			}
+		})
+	}
+}
+
+func fakeTmpStat(pid int, start uint64) []byte {
+	fields := make([]string, 20)
+	for i := range fields {
+		fields[i] = "0"
+	}
+	fields[0], fields[1], fields[2], fields[3], fields[19] = "S", "1", "1", "1", fmt.Sprint(start)
+	return fmt.Appendf(nil, "%d (graft) %s\n", pid, strings.Join(fields, " "))
+}
+
 type tmpCreatorLive struct{ tmpInUseLive }
 
 func (tmpCreatorLive) ProcAlive(pid int, start string) bool { return pid == 4242 && start == "777" }
