@@ -799,6 +799,55 @@ func TestUnchangedSessionIsNotReadAgain(t *testing.T) {
 			t.Fatalf("чтений %d: %s", *reads, res.Act)
 		}
 	})
+	// У всех файлов сменилось ctime (переезд папки, chmod): предел держит их, как любые непрочитанные.
+	t.Run("изменённые ждут предела", func(t *testing.T) {
+		w, _ := two(t)
+		reads := reading(w)
+		chmod := func(paths ...string) {
+			for _, path := range paths {
+				w.ok(os.Chmod(path, 0o400))
+			}
+		}
+		chmod(w.files()...)
+		if res := w.mustPass(3 * time.Hour); res.Act.Moved != 1 || res.Act.Stays[stayBudget] != 1 || *reads != 1 {
+			t.Fatalf("чтений %d: %s", *reads, res.Act)
+		}
+		*reads = 0
+		if res := w.mustPass(3 * time.Hour); res.Act.Moved != 1 || *reads != 4 {
+			t.Fatalf("чтений %d: %s", *reads, res.Act)
+		}
+		chmod(slices.Collect(maps.Values(w.trashed()))...)
+		*reads = 0
+		if res := w.mustPass(10 * time.Hour); res.Act.Deleted != 1 || len(res.Errors) != 0 || *reads != 1 {
+			t.Fatalf("чтений %d: %s %v", *reads, res.Act, res.Errors)
+		}
+	})
+	// После остановки процесса аренды нет: завершённый разбором перенос содержимого не подтверждает.
+	t.Run("подмена после прерванного переноса", func(t *testing.T) {
+		w := newActWorld(t)
+		w.verified()
+		if !w.killAt(6, func() { w.mustPass(3 * time.Hour) }) || len(w.trashed()) != 4 { // mkdir, manifest, 4 rename
+			t.Fatal("перенос не прерван после последнего rename")
+		}
+		swap(w, w.trashed()[w.sub])
+		w.mustPass(3 * time.Hour)
+		if res := w.mustPass(10 * time.Hour); res.Act.Deleted != 0 || res.Act.Returned != 4 {
+			t.Fatalf("%s %v", res.Act, res.Errors)
+		}
+	})
+	t.Run("подмена в корзине, путь занят", func(t *testing.T) {
+		w := newActWorld(t)
+		w.moved()
+		swap(w, w.trashed()[w.sub])
+		for _, path := range w.files() {
+			w.write(path, "другой файл")
+		}
+		for range 2 {
+			if res := w.mustPass(10 * time.Hour); res.Act.Deleted != 0 || len(w.trashed()) != 4 {
+				t.Fatalf("%s %v", res.Act, res.Errors)
+			}
+		}
+	})
 	t.Run("удаление прервано", func(t *testing.T) {
 		w := newActWorld(t)
 		w.moved()
@@ -992,5 +1041,33 @@ func TestParseStored(t *testing.T) {
 		if list, err := ParseStored(out); err == nil {
 			t.Errorf("%s: принято %v", name, list)
 		}
+	}
+}
+
+// Время спрашивают у файла под арендой, а не до неё, и сравнивают у каждого.
+func TestChangeTimes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l, err := takeLease(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.release() //nolint:errcheck // чтение окончено
+	before := changeTimes([]*lease{l})
+	if err := os.Chmod(path, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if now := changeTimes([]*lease{l}); !sameTimes(before, before) || sameTimes(before, now) {
+		t.Fatalf("было %v, стало %v", before, now)
+	}
+	for _, other := range [][]int64{nil, {1}, {2, 5}, {1, 5, 5}, {5, 1}} {
+		if sameTimes([]int64{1, 5}, other) {
+			t.Errorf("%v принято за прежнее", other)
+		}
+	}
+	if sameTimes(nil, nil) || sameTimes([]int64{0}, []int64{0}) {
+		t.Error("неизвестное время принято за прежнее")
 	}
 }
