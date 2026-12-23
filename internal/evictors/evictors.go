@@ -25,7 +25,7 @@ import (
 const (
 	DefaultSwapMin = 1 << 20
 	DefaultAnonMin = 1 << 20
-	Keep           = 60 * 24 * time.Hour
+	Keep           = 14 * 24 * time.Hour // история целиком в памяти: 38 дней занимали 41 МиБ кучи, отчёт смотрит сутки
 )
 
 // Group is a cgroup memory snapshot from one existing iowatch detail pass.
