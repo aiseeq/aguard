@@ -28,12 +28,10 @@ func dayLoads(names ...string) []cpuwatch.Load {
 	return out
 }
 
-func dayOps(half time.Time, limit float64, alive map[string]session.Info, past func(string, string, string, time.Time, time.Time) (pastLoadResult, error), send func(string, string) error, persist func(*cpuHost) error) *cpuDayOperations {
+func dayOps(alive map[string]session.Info, past func(string, string, string, time.Time, time.Time) (pastLoadResult, error), send func(string, string) error, persist func(*cpuHost) error) *cpuDayOperations {
 	return &cpuDayOperations{
-		halfUntil: func() (time.Time, error) { return half, nil },
-		limit:     func(_ int, _ time.Time) (float64, error) { return limit, nil },
-		alive:     func() (map[string]session.Info, error) { return alive, nil },
-		past:      past,
+		alive: func() (map[string]session.Info, error) { return alive, nil },
+		past:  past,
 		send: func(_ *cpuwatch.Config, _ map[string]session.Info, to, msg string, _ int64) error {
 			return send(to, msg)
 		},
@@ -43,7 +41,7 @@ func dayOps(half time.Time, limit float64, alive map[string]session.Info, past f
 
 func runDay(t *testing.T, a *app, h *cpuHost, at time.Time, la1 float64, loads []cpuwatch.Load) error {
 	t.Helper()
-	s := &cpuwatch.Sample{Threads: 12, Load: pressure.LoadAvg{Avg1: la1}, CPULoads: loads}
+	s := &cpuwatch.Sample{Threads: 12, Load: pressure.LoadAvg{Avg1: la1}, OverloadRatio: cpuwatch.DefaultOverloadRatio, CPULoads: loads}
 	return a.cpuLoadLimitDay(&cpuwatch.Config{Mode: cpuwatch.ModeAlert, Lead: "lead"}, h, s, at)
 }
 
@@ -58,7 +56,7 @@ func TestLoadLimitDaySummary(t *testing.T) {
 		msg string
 	}
 	var sent []notice
-	ops := dayOps(time.Time{}, 12, alive, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+	ops := dayOps(alive, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
 		return pastLoadResult{}, nil
 	}, func(to, msg string) error {
 		sent = append(sent, notice{to, start.Add(time.Duration(h.day.LastRound.Sub(start).Minutes()) * time.Minute), msg})
@@ -70,15 +68,15 @@ func TestLoadLimitDaySummary(t *testing.T) {
 	}
 	a.cpuDayOps = ops
 	for minute := 0; h.day.Minutes < 60; minute++ {
-		la := 15.0
+		la := 20.0
 		if minute%5 == 4 {
-			la = 14
+			la = 18
 		}
 		if err := runDay(t, a, h, start.Add(time.Duration(minute)*time.Minute), la, dayLoads("A", "B", "C", "D")); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if h.day.Minutes != 60 || h.day.Threshold != 15 || h.day.Episodes < 12 || h.day.Longest > 4 || strings.Join(h.day.topOwners(), ",") != "A,B,C" {
+	if h.day.Minutes != 60 || h.day.Threshold != 18 || h.day.Episodes < 12 || h.day.Longest > 4 || strings.Join(h.day.topOwners(), ",") != "A,B,C" {
 		t.Fatalf("wrong daily accumulation: %+v", h.day)
 	}
 	var recipients []string
@@ -94,7 +92,7 @@ func TestLoadLimitDaySummary(t *testing.T) {
 		}
 	}
 	msg := sent[0].msg
-	for _, want := range []string{"30 минут", "15.00", "A", "B", "C"} {
+	for _, want := range []string{"30 минут", "18.00", "A", "B", "C"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("summary misses %q: %s", want, msg)
 		}
@@ -105,7 +103,7 @@ func TestLoadLimitQuietDay(t *testing.T) {
 	at := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
 	a := &app{home: t.TempDir(), stateDir: t.TempDir()}
 	var aliveCalls, pastCalls, sends int
-	ops := dayOps(time.Time{}, 12, nil, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+	ops := dayOps(nil, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
 		pastCalls++
 		return pastLoadResult{}, nil
 	}, func(string, string) error { sends++; return nil }, func(*cpuHost) error { return nil })
@@ -128,7 +126,7 @@ func TestLoadLimitOncePerDay(t *testing.T) {
 	at := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
 	var sent []time.Time
 	var roundAt time.Time
-	ops := dayOps(time.Time{}, 12, map[string]session.Info{"lead": {SocketPath: "sock"}}, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+	ops := dayOps(map[string]session.Info{"lead": {SocketPath: "sock"}}, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
 		return pastLoadResult{}, nil
 	}, func(string, string) error { sent = append(sent, h.day.LastRound); return nil }, func(*cpuHost) error { return nil })
 	ops.send = func(_ *cpuwatch.Config, _ map[string]session.Info, _ string, _ string, _ int64) error {
@@ -138,13 +136,13 @@ func TestLoadLimitOncePerDay(t *testing.T) {
 	a.cpuDayOps = ops
 	for i := range 30 {
 		roundAt = at.Add(time.Duration(i) * time.Minute)
-		if err := runDay(t, a, h, roundAt, 15, nil); err != nil {
+		if err := runDay(t, a, h, roundAt, 20, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for i := 30; i < 130; i++ {
 		roundAt = at.Add(time.Duration(i) * time.Minute)
-		if err := runDay(t, a, h, roundAt, 15, nil); err != nil {
+		if err := runDay(t, a, h, roundAt, 20, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -154,7 +152,7 @@ func TestLoadLimitOncePerDay(t *testing.T) {
 	next := at.AddDate(0, 0, 1)
 	for i := range 30 {
 		roundAt = next.Add(time.Duration(i) * time.Minute)
-		if err := runDay(t, a, h, roundAt, 15, nil); err != nil {
+		if err := runDay(t, a, h, roundAt, 20, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -170,7 +168,7 @@ func TestLoadLimitStateSurvivesRestart(t *testing.T) {
 	h := &cpuHost{state: path, win: cpuwatch.Host{Name: cpuwatch.HostLocal}}
 	var sends []time.Time
 	var roundAt time.Time
-	ops := dayOps(time.Time{}, 12, map[string]session.Info{"lead": {SocketPath: "sock"}, "A": {SocketPath: "sock"}}, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+	ops := dayOps(map[string]session.Info{"lead": {SocketPath: "sock"}, "A": {SocketPath: "sock"}}, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
 		return pastLoadResult{}, nil
 	}, func(string, string) error { sends = append(sends, h.day.LastRound); return nil }, func(host *cpuHost) error { return saveCPUStateWithDay(path, &host.win, host.day) })
 	ops.send = func(_ *cpuwatch.Config, _ map[string]session.Info, _ string, _ string, _ int64) error {
@@ -180,7 +178,7 @@ func TestLoadLimitStateSurvivesRestart(t *testing.T) {
 	a.cpuDayOps = ops
 	for i := range 20 {
 		roundAt = at.Add(time.Duration(i) * time.Minute)
-		if err := runDay(t, a, h, roundAt, 15, dayLoads("A")); err != nil {
+		if err := runDay(t, a, h, roundAt, 20, dayLoads("A")); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -195,7 +193,7 @@ func TestLoadLimitStateSurvivesRestart(t *testing.T) {
 	h2 := &cpuHost{state: path, win: next, day: loaded}
 	for i := 20; i < 30; i++ {
 		roundAt = at.Add(time.Duration(i) * time.Minute)
-		if err := runDay(t, a, h2, roundAt, 15, dayLoads("A")); err != nil {
+		if err := runDay(t, a, h2, roundAt, 20, dayLoads("A")); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -209,7 +207,7 @@ func TestLoadLimitStateSurvivesRestart(t *testing.T) {
 	}
 	h3 := &cpuHost{state: path, win: next, day: again}
 	roundAt = at.Add(30 * time.Minute)
-	if err := runDay(t, a, h3, roundAt, 15, dayLoads("A")); err != nil {
+	if err := runDay(t, a, h3, roundAt, 20, dayLoads("A")); err != nil {
 		t.Fatal(err)
 	}
 	if len(sends) != 2 {
@@ -224,80 +222,35 @@ func TestLoadLimitStateSurvivesRestart(t *testing.T) {
 	}
 }
 
-func TestLoadLimitModeChange(t *testing.T) {
-	var h cpuHost
-	var thresholds []float64
-	var sawExpiredReset, sawActiveHalf bool
+// Сутки считают минуты по порогу сигнала перегрузки: 12 потоков × 1,5 = 18, ровно на пороге минуты нет.
+func TestLoadLimitCountsMinutesAboveOverloadThreshold(t *testing.T) {
 	at := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
 	a := &app{home: t.TempDir(), stateDir: t.TempDir()}
-	var sends []time.Time
-	var roundAt time.Time
-	ops := dayOps(at.Add(-time.Hour), 12, map[string]session.Info{"lead": {SocketPath: "sock"}}, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+	var letters []string
+	a.cpuDayOps = dayOps(map[string]session.Info{"lead": {SocketPath: "sock"}}, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
 		return pastLoadResult{}, nil
-	}, func(string, string) error { sends = append(sends, roundAt); return nil }, func(*cpuHost) error { return nil })
-	ops.alive = func() (map[string]session.Info, error) {
-		return map[string]session.Info{"lead": {SocketPath: "sock"}}, nil
-	}
-	ops.limit = func(_ int, half time.Time) (float64, error) {
-		if half.IsZero() {
-			sawExpiredReset = true
-		} else {
-			sawActiveHalf = true
-		}
-		v := 12.0
-		if !half.IsZero() {
-			v = 6
-		}
-		thresholds = append(thresholds, loadLimitThreshold(v))
-		return v, nil
-	}
-	a.cpuDayOps = ops
-	for i := range 20 {
-		roundAt = at.Add(time.Duration(i) * time.Minute)
-		if err := runDay(t, a, &h, roundAt, 10, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if h.day.Minutes != 0 {
-		t.Fatalf("full limit counted LA1=10: %+v", h.day)
-	}
-	ops.halfUntil = func() (time.Time, error) { return at.Add(24 * time.Hour), nil }
-	for i := range 29 {
-		roundAt = at.Add(time.Duration(20+i) * time.Minute)
-		if err := runDay(t, a, &h, roundAt, 10, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if h.day.Minutes != 29 {
-		t.Fatalf("threshold fired early: %+v", h.day)
-	}
-	roundAt = at.Add(49 * time.Minute)
-	if err := runDay(t, a, &h, roundAt, 10, nil); err != nil {
-		t.Fatal(err)
-	}
-	if h.day.Minutes != 30 || h.day.Threshold != 7.5 || !sawExpiredReset || !sawActiveHalf || len(thresholds) < 1 || len(sends) != 1 || !sends[0].Equal(at.Add(49*time.Minute)) {
-		t.Fatalf("new limit / expired mode not applied: day=%+v reset=%v active=%v thresholds=%v sends=%v", h.day, sawExpiredReset, sawActiveHalf, thresholds, sends)
-	}
-}
-
-func TestLoadLimitRoundThreshold(t *testing.T) {
-	at := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
-	a := &app{home: t.TempDir(), stateDir: t.TempDir()}
-	a.cpuDayOps = dayOps(time.Time{}, 12, map[string]session.Info{"lead": {SocketPath: "sock"}}, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
-		return pastLoadResult{}, nil
-	}, func(string, string) error { return nil }, func(*cpuHost) error { return nil })
+	}, func(_, msg string) error { letters = append(letters, msg); return nil }, func(*cpuHost) error { return nil })
 	h := &cpuHost{}
-	if err := runDay(t, a, h, at, 14.9, nil); err != nil {
-		t.Fatal(err)
+	run := func(minutes int, la1 float64) {
+		t.Helper()
+		for range minutes {
+			if err := runDay(t, a, h, at, la1, nil); err != nil {
+				t.Fatal(err)
+			}
+			at = at.Add(time.Minute)
+		}
 	}
-	if h.day.Minutes != 0 {
-		t.Fatalf("LA1 below 1.25×12 counted: %+v", h.day)
+	run(loadLimitMinutes, 15)
+	run(loadLimitMinutes, 18)
+	if h.day.Minutes != 0 || len(letters) != 0 {
+		t.Fatalf("LA1 не выше порога сигнала: %+v, писем %d", h.day, len(letters))
 	}
-	if err := runDay(t, a, h, at.Add(time.Minute), 15, nil); err != nil {
-		t.Fatal(err)
+	run(loadLimitMinutes, 18.1)
+	if h.day.Minutes != loadLimitMinutes || len(letters) != 1 {
+		t.Fatalf("30 минут выше порога: %+v, писем %d", h.day, len(letters))
 	}
-	if h.day.Minutes != 1 {
-		t.Fatalf("LA1 at 1.25×12 not counted: %+v", h.day)
+	if !strings.Contains(letters[0], "LA1 выше порога перегрузки 18.00 держался 30 минут") {
+		t.Fatalf("письмо не называет порог: %q", letters[0])
 	}
 }
 
@@ -369,11 +322,11 @@ func TestLoadLimitEmptyStateDirDoesNotWriteRelativePath(t *testing.T) {
 	a := &app{home: t.TempDir(), stateDir: ""}
 	a.log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	h := &cpuHost{win: cpuwatch.Host{Name: "local"}, day: loadLimitDay{Date: "2026-11-27", Minutes: 1}}
-	ops := dayOps(time.Time{}, 12, nil, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+	ops := dayOps(nil, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
 		return pastLoadResult{}, nil
 	}, func(string, string) error { return nil }, func(*cpuHost) error { return nil })
 	if err := a.cpuLoadLimitDayWithOps(&cpuwatch.Config{Mode: cpuwatch.ModeLog, Lead: "lead"}, h,
-		&cpuwatch.Sample{Threads: 12, Load: pressure.LoadAvg{Avg1: 15}}, time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC), ops); err != nil {
+		&cpuwatch.Sample{Threads: 12, Load: pressure.LoadAvg{Avg1: 20}, OverloadRatio: cpuwatch.DefaultOverloadRatio}, time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC), ops); err != nil {
 		t.Fatal(err)
 	}
 	if h.day.Date != "2026-11-28" || len(h.pendingDays) != 1 {
@@ -403,13 +356,13 @@ func TestLoadLimitPendingArchiveSurvivesRestartAndRetries(t *testing.T) {
 	a.log = slog.New(slog.NewTextHandler(&logs, nil))
 	h := &cpuHost{state: state, win: cpuwatch.Host{Name: "local"}, day: loadLimitDay{Date: "2026-11-27", Minutes: 30, Episodes: 2, Longest: 20, Threshold: 15, Owners: map[string]float64{"A": 3}, Unowned: 1}}
 	sends := 0
-	ops := dayOps(time.Time{}, 12, nil, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+	ops := dayOps(nil, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
 		return pastLoadResult{}, nil
 	}, func(string, string) error { sends++; return nil }, func(host *cpuHost) error { return saveCPUHostState(state, host) })
 	at := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
 	for i := range 30 {
 		if err := a.cpuLoadLimitDayWithOps(&cpuwatch.Config{Mode: cpuwatch.ModeLog, Lead: "lead"}, h,
-			&cpuwatch.Sample{Threads: 12, Load: pressure.LoadAvg{Avg1: 15}, CPULoads: dayLoads("A")}, at.Add(time.Duration(i)*time.Minute), ops); err != nil {
+			&cpuwatch.Sample{Threads: 12, Load: pressure.LoadAvg{Avg1: 20}, OverloadRatio: cpuwatch.DefaultOverloadRatio, CPULoads: dayLoads("A")}, at.Add(time.Duration(i)*time.Minute), ops); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -475,7 +428,7 @@ func TestLoadLimitRestartEmptyOwners(t *testing.T) {
 	if err := loadCPUStateWithDay(path, &h, &loaded); err != nil {
 		t.Fatal(err)
 	}
-	loaded.add(at.Add(time.Minute), 15, 15, dayLoads("A"))
+	loaded.add(at.Add(time.Minute), 15, 20, dayLoads("A"))
 	if loaded.Minutes != 1 || loaded.Owners["A"] != 1 {
 		t.Fatalf("restart count failed: %+v", loaded)
 	}
@@ -485,10 +438,10 @@ func TestLoadLimitEpisodeBreaksOnGap(t *testing.T) {
 	at := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
 	var d loadLimitDay
 	for i := range 5 {
-		d.add(at.Add(time.Duration(i)*time.Minute), 15, 15, nil)
+		d.add(at.Add(time.Duration(i)*time.Minute), 15, 20, nil)
 	}
 	for i := range 5 {
-		d.add(at.Add(3*time.Hour+time.Duration(i)*time.Minute), 15, 15, nil)
+		d.add(at.Add(3*time.Hour+time.Duration(i)*time.Minute), 15, 20, nil)
 	}
 	if d.Minutes != 10 || d.Episodes != 2 || d.Longest != 5 {
 		t.Fatalf("gap did not split episode: %+v", d)
@@ -502,7 +455,7 @@ func TestLoadLimitQuietRetry(t *testing.T) {
 	app := &app{home: t.TempDir(), stateDir: t.TempDir()}
 	var sent int
 	quiet := true
-	ops := dayOps(time.Time{}, 12, map[string]session.Info{"lead": {SocketPath: "sock"}}, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+	ops := dayOps(map[string]session.Info{"lead": {SocketPath: "sock"}}, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
 		return pastLoadResult{}, nil
 	}, func(string, string) error {
 		sent++
@@ -521,7 +474,7 @@ func TestLoadLimitQuietRetry(t *testing.T) {
 	app.cpuDayOps = ops
 	var err error
 	for i := range 30 {
-		err = runDay(t, app, h, at.Add(time.Duration(i)*time.Minute), 15, nil)
+		err = runDay(t, app, h, at.Add(time.Duration(i)*time.Minute), 20, nil)
 	}
 	if !errors.Is(err, errQuiet) {
 		t.Fatalf("quiet error not returned: %v", err)
@@ -531,7 +484,7 @@ func TestLoadLimitQuietRetry(t *testing.T) {
 	}
 	quiet = false
 	for i := 30; i < 40; i++ {
-		if err := runDay(t, app, h, at.Add(time.Duration(i)*time.Minute), 15, nil); err != nil {
+		if err := runDay(t, app, h, at.Add(time.Duration(i)*time.Minute), 20, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -543,7 +496,7 @@ func TestLoadLimitQuietRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.day = restored
-	if err := runDay(t, app, h, at.Add(40*time.Minute), 15, nil); err != nil {
+	if err := runDay(t, app, h, at.Add(40*time.Minute), 20, nil); err != nil {
 		t.Fatal(err)
 	}
 	if sent != 2 {
@@ -565,14 +518,14 @@ func TestLoadLimitLateOwner(t *testing.T) {
 	}
 	var sent []notice
 	var now time.Time
-	ops := dayOps(time.Time{}, 12, alive, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+	ops := dayOps(alive, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
 		return pastLoadResult{}, nil
 	}, func(to, _ string) error { sent = append(sent, notice{to, now}); return nil }, func(*cpuHost) error { return nil })
 	a.cpuDayOps = ops
 	loads := []cpuwatch.Load{{Owner: cpuwatch.Owner{Master: "A"}, CPU: 10}, {Owner: cpuwatch.Owner{Master: "B"}, CPU: 9}, {Owner: cpuwatch.Owner{Master: "C"}, CPU: 8}}
 	for i := range 30 {
 		now = start.Add(time.Duration(i) * time.Minute)
-		if err := runDay(t, a, h, now, 15, loads); err != nil {
+		if err := runDay(t, a, h, now, 20, loads); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -587,7 +540,7 @@ func TestLoadLimitLateOwner(t *testing.T) {
 	loads = []cpuwatch.Load{{Owner: cpuwatch.Owner{Master: "A"}, CPU: 10}, {Owner: cpuwatch.Owner{Master: "B"}, CPU: 9}, {Owner: cpuwatch.Owner{Master: "C"}, CPU: 8}, {Owner: cpuwatch.Owner{Master: "D"}, CPU: 250}}
 	for i := 30; i < 31; i++ {
 		now = start.Add(time.Duration(i) * time.Minute)
-		if err := runDay(t, a, h, now, 15, loads); err != nil {
+		if err := runDay(t, a, h, now, 20, loads); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -819,7 +772,7 @@ func TestLoadLimitRetryThrottle(t *testing.T) {
 	var alive bool
 	var builds, sends int
 	sendErr := error(nil)
-	ops := dayOps(time.Time{}, 12, nil, func(adm, stats, home string, since, until time.Time) (pastLoadResult, error) {
+	ops := dayOps(nil, func(adm, stats, home string, since, until time.Time) (pastLoadResult, error) {
 		builds++
 		return pastLoadSummary(adm, stats, home, since, until)
 	}, func(string, string) error { sends++; return sendErr }, func(host *cpuHost) error { return saveCPUStateWithDay(path, &host.win, host.day) })
@@ -830,7 +783,7 @@ func TestLoadLimitRetryThrottle(t *testing.T) {
 		return map[string]session.Info{}, nil
 	}
 	a.cpuDayOps = ops
-	if err := runDay(t, a, h, at, 15, nil); err != nil {
+	if err := runDay(t, a, h, at, 20, nil); err != nil {
 		t.Fatal(err)
 	}
 	if builds != 0 || sends != 0 {
@@ -838,7 +791,7 @@ func TestLoadLimitRetryThrottle(t *testing.T) {
 	}
 	alive = true
 	sendErr = errors.New("offline")
-	if err := runDay(t, a, h, at.Add(time.Minute), 15, nil); err == nil {
+	if err := runDay(t, a, h, at.Add(time.Minute), 20, nil); err == nil {
 		t.Fatal("expected failed delivery")
 	}
 	if builds != 1 || sends != 1 {
@@ -853,7 +806,7 @@ func TestLoadLimitRetryThrottle(t *testing.T) {
 	}
 	h.day = loaded
 	for i := 2; i <= 10; i++ {
-		if err := runDay(t, a, h, at.Add(time.Duration(i)*time.Minute), 15, nil); err != nil {
+		if err := runDay(t, a, h, at.Add(time.Duration(i)*time.Minute), 20, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -861,7 +814,7 @@ func TestLoadLimitRetryThrottle(t *testing.T) {
 		t.Fatalf("pastLoadSummary called during throttle: %d", builds)
 	}
 	sendErr = nil
-	if err := runDay(t, a, h, at.Add(11*time.Minute), 15, nil); err != nil {
+	if err := runDay(t, a, h, at.Add(11*time.Minute), 20, nil); err != nil {
 		t.Fatal(err)
 	}
 	if builds != 2 {
@@ -931,17 +884,17 @@ func TestLoadLimitCpuRoundTracksOnlyLocalHost(t *testing.T) {
 		h.day = loadLimitDay{Date: at.Format(time.DateOnly), Minutes: 29, Owners: map[string]float64{}, Sent: map[string]bool{}}
 	}
 	var sent []string
-	ops := dayOps(time.Time{}, 12, nil, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+	ops := dayOps(nil, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
 		return pastLoadResult{}, nil
 	}, func(to, _ string) error { sent = append(sent, to); return nil }, func(h *cpuHost) error { return saveCPUStateWithDay(h.state, &h.win, h.day) })
 	a.cpuDayOps = ops
 	a.cpuRoundNow = func() time.Time { return at }
-	a.cpuRoundSample = func(_ context.Context, h *cpuHost, now time.Time, _ bool) (*cpuwatch.Sample, error) {
+	a.cpuRoundSample = func(_ context.Context, h *cpuHost, now time.Time, _ bool, cfg *cpuwatch.Config) (*cpuwatch.Sample, error) {
 		owner := "local-owner"
 		if h.ssh != "" {
 			owner = "ssh-owner"
 		}
-		return &cpuwatch.Sample{At: now, Threads: 12, Load: pressure.LoadAvg{Avg1: 15}, CPULoads: dayLoads(owner)}, nil
+		return &cpuwatch.Sample{At: now, Threads: 12, Load: pressure.LoadAvg{Avg1: 20}, OverloadRatio: cfg.OverloadRatio, CPULoads: dayLoads(owner)}, nil
 	}
 	if err := a.cpuRound(context.Background(), &cfg); err != nil {
 		t.Fatal(err)
@@ -972,12 +925,12 @@ func TestLoadLimitDoesNotCheckAliveAfterSent(t *testing.T) {
 	a := &app{home: t.TempDir(), stateDir: t.TempDir()}
 	h := &cpuHost{day: loadLimitDay{Date: at.Format(time.DateOnly), Minutes: 30, Sent: map[string]bool{"lead": true}}}
 	aliveCalls := 0
-	ops := dayOps(time.Time{}, 12, nil, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+	ops := dayOps(nil, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
 		return pastLoadResult{}, nil
 	}, func(string, string) error { return nil }, func(*cpuHost) error { return nil })
 	ops.alive = func() (map[string]session.Info, error) { aliveCalls++; return nil, nil }
 	a.cpuDayOps = ops
-	if err := runDay(t, a, h, at, 15, nil); err != nil {
+	if err := runDay(t, a, h, at, 20, nil); err != nil {
 		t.Fatal(err)
 	}
 	if aliveCalls != 0 {
@@ -991,7 +944,7 @@ func TestLoadLimitLiveRecipientsAndPastWindow(t *testing.T) {
 	h := &cpuHost{day: loadLimitDay{Date: at.Format(time.DateOnly), Minutes: 29, Owners: map[string]float64{"A": 3}}}
 	var pastCalls int
 	var recipients []string
-	ops := dayOps(time.Time{}, 12, map[string]session.Info{"A": {SocketPath: "sock"}}, func(_ string, _ string, _ string, since, until time.Time) (pastLoadResult, error) {
+	ops := dayOps(map[string]session.Info{"A": {SocketPath: "sock"}}, func(_ string, _ string, _ string, since, until time.Time) (pastLoadResult, error) {
 		pastCalls++
 		if !since.Equal(time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)) || !until.Equal(at.Add(time.Nanosecond)) {
 			t.Fatalf("past-load window: %v .. %v", since, until)
@@ -999,7 +952,7 @@ func TestLoadLimitLiveRecipientsAndPastWindow(t *testing.T) {
 		return pastLoadResult{}, nil
 	}, func(to, _ string) error { recipients = append(recipients, to); return nil }, func(*cpuHost) error { return nil })
 	a.cpuDayOps = ops
-	if err := runDay(t, a, h, at, 15, nil); err != nil {
+	if err := runDay(t, a, h, at, 20, nil); err != nil {
 		t.Fatal(err)
 	}
 	if pastCalls != 1 || strings.Join(recipients, ",") != "A" {

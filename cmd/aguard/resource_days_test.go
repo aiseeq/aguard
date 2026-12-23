@@ -74,8 +74,8 @@ func TestRemoteSnapshotCounted(t *testing.T) {
 	a.now = func() time.Time { return now }
 	a.cpuRoundNow = a.now
 	a.strayRead = func(context.Context, *cpuHost) ([]byte, error) { return []byte("##procs\n##strays\n##end\n"), nil }
-	a.cpuRoundSample = func(ctx context.Context, h *cpuHost, at time.Time, all bool) (*cpuwatch.Sample, error) {
-		s, err := a.cpuSample(ctx, h, at, all)
+	a.cpuRoundSample = func(ctx context.Context, h *cpuHost, at time.Time, all bool, cfg *cpuwatch.Config) (*cpuwatch.Sample, error) {
+		s, err := a.cpuSample(ctx, h, at, all, cfg)
 		if h.ssh == "pc" && (err != nil || s.UnderloadErr != nil || s.Load.Avg1 != 1 || s.Threads != 32) {
 			t.Fatalf("regular sample: %+v %v", s, err)
 		}

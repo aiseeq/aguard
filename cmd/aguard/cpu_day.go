@@ -20,7 +20,6 @@ import (
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/aguard/internal/record"
-	"github.com/aiseeq/akit/v2/pressure"
 	"github.com/aiseeq/akit/v2/session"
 )
 
@@ -101,7 +100,7 @@ func (d *loadLimitDay) add(at time.Time, threshold float64, la1 float64, loads [
 		d.Sent = map[string]bool{}
 	}
 	d.Threshold = threshold
-	if la1 < threshold {
+	if la1 <= threshold {
 		d.CurrentEpisode = 0
 		return
 	}
@@ -155,20 +154,6 @@ func (a *app) cpuLoadLimitDay(cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Samp
 	ops := a.cpuDayOps
 	if ops == nil {
 		ops = &cpuDayOperations{
-			halfUntil: func() (time.Time, error) {
-				p, err := pressure.HalfPath()
-				if err != nil {
-					return time.Time{}, err
-				}
-				return pressure.ReadQuiet(p)
-			},
-			limit: func(threads int, half time.Time) (float64, error) {
-				limits, err := pressure.UserLimits()
-				if err != nil {
-					return 0, err
-				}
-				return limits.RunnableLimit(pressure.Load{Threads: threads, HalfUntil: half}), nil
-			},
 			alive: a.reg.Alive,
 			past:  pastLoadSummary,
 			send: func(cfg *cpuwatch.Config, alive map[string]session.Info, to string, msg string, value int64) error {
@@ -181,12 +166,10 @@ func (a *app) cpuLoadLimitDay(cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Samp
 }
 
 type cpuDayOperations struct {
-	halfUntil func() (time.Time, error)
-	limit     func(int, time.Time) (float64, error)
-	alive     func() (map[string]session.Info, error)
-	past      func(string, string, string, time.Time, time.Time) (pastLoadResult, error)
-	send      func(*cpuwatch.Config, map[string]session.Info, string, string, int64) error
-	persist   func(*cpuHost) error
+	alive   func() (map[string]session.Info, error)
+	past    func(string, string, string, time.Time, time.Time) (pastLoadResult, error)
+	send    func(*cpuwatch.Config, map[string]session.Info, string, string, int64) error
+	persist func(*cpuHost) error
 }
 
 func (a *app) cpuLoadLimitDayWithOps(cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Sample, now time.Time, ops *cpuDayOperations) error {
@@ -197,18 +180,7 @@ func (a *app) cpuLoadLimitDayWithOps(cfg *cpuwatch.Config, h *cpuHost, s *cpuwat
 	if err := a.archivePendingCPUDays(h); err != nil {
 		a.warn("cpu", "итог суток не сохранён; повторю на следующем проходе", "host", h.win.Name, "err", err)
 	}
-	halfUntil, err := ops.halfUntil()
-	if err != nil {
-		return fmt.Errorf("режим половины машины: %w", err)
-	}
-	if !halfUntil.After(now) {
-		halfUntil = time.Time{}
-	}
-	limit, err := ops.limit(s.Threads, halfUntil)
-	if err != nil {
-		return fmt.Errorf("лимиты нагрузки: %w", err)
-	}
-	threshold := loadLimitThreshold(limit)
+	threshold := s.OverloadThreshold()
 	if a.overloadQuiet(now) {
 		h.day.addNight(now, threshold, s.Load.Avg1, s.CPULoads)
 		return nil
@@ -224,6 +196,7 @@ func (a *app) cpuLoadLimitDayWithOps(cfg *cpuwatch.Config, h *cpuHost, s *cpuwat
 	}
 	var alive map[string]session.Info
 	if cfg.Mode == cpuwatch.ModeAlert {
+		var err error
 		alive, err = ops.alive()
 		if err != nil {
 			return fmt.Errorf("живые сессии: %w", err)
@@ -357,8 +330,6 @@ func quietOnly(err error) bool {
 	return err == errQuiet
 }
 
-func loadLimitThreshold(limit float64) float64 { return 1.25 * limit }
-
 func loadLimitReady(day loadLimitDay) bool { return day.Minutes >= loadLimitMinutes }
 
 func liveLoadLimitRecipients(recipients []string, alive map[string]session.Info) []string {
@@ -433,7 +404,7 @@ func dispatchLoadLimitRecipientsAt(day *loadLimitDay, recipients []string, messa
 
 func (d loadLimitDay) message(past []pastLoadRow, skipped int) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "За %s LA1 не ниже порога %.2f держался %d %s; эпизодов: %d, самый долгий: %d %s.\n", d.Date, d.Threshold, d.Minutes, russianMinutes(d.Minutes), d.Episodes, d.Longest, russianMinutes(d.Longest))
+	fmt.Fprintf(&b, "За %s LA1 выше порога перегрузки %.2f держался %d %s; эпизодов: %d, самый долгий: %d %s.\n", d.Date, d.Threshold, d.Minutes, russianMinutes(d.Minutes), d.Episodes, d.Longest, russianMinutes(d.Longest))
 	if d.Night != nil {
 		b.WriteString("Минуты ночного окна [quiet] overload сюда не входят; окно --past-load считается от полуночи.\n")
 	}

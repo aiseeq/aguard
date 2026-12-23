@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -139,7 +143,7 @@ func TestDiskFreeOneRecipientAndDailyMark(t *testing.T) {
 	cfg := disk.Default()
 	cfg.Lead, cfg.FreeTell, cfg.FreeMode, cfg.FreeMin = "lead", []string{"git-admin"}, disk.FreeAlert, 150<<30
 	now := time.Date(2026, 10, 31, 12, 0, 0, 0, time.Local)
-	if err := a.diskFree(&cfg, &disk.State{}, now, 140<<30); err != nil {
+	if err := a.diskFree(&cfg, &disk.State{}, now, 140<<30, "/home", "free.json", true, nil); err != nil {
 		t.Fatal(err)
 	}
 	letter(t, got["git-admin"], "единственное письмо git-admin")
@@ -175,10 +179,162 @@ func TestDiskFreeOneRecipientAndDailyMark(t *testing.T) {
 	if removed != 1 {
 		t.Fatalf("из реестра удалено записей git-admin: %d, ждали 1", removed)
 	}
-	if err := a.diskFree(&cfg, &disk.State{}, now.Add(time.Hour), 140<<30); err != nil {
+	if err := a.diskFree(&cfg, &disk.State{}, now.Add(time.Hour), 140<<30, "/home", "free.json", true, nil); err != nil {
 		t.Fatal(err)
 	}
 	noLetter(t, got["lead"], "лиду после смены адресата в течение суток")
+}
+
+func TestDiskFreeNewFilesystemSeedsWithoutLetter(t *testing.T) {
+	a, _ := diskRouteApp(t)
+	got := liveNamed(t, a, "lead")
+	cfg := disk.Default()
+	cfg.Lead, cfg.FreeMode, cfg.FreeMin = "lead", disk.FreeAlert, 150<<30
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.Local)
+	if err := a.diskFree(&cfg, &disk.State{}, now, 140<<30, "/mnt/agents", "fs-agents-free.json", false,
+		nil); err != nil {
+		t.Fatal(err)
+	}
+	noLetter(t, got["lead"], "первый замер новой файловой системы")
+	told, err := disk.LoadFreeTold(filepath.Join(a.dir("disk"), "fs-agents-free.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(told) != 0 {
+		t.Fatalf("новое состояние должно только запомнить диск: %v", told)
+	}
+}
+
+func TestDiskFilesystemSignalsAlertsAfterNewDiskWasSeeded(t *testing.T) {
+	a, _ := diskRouteApp(t)
+	got := liveNamed(t, a, "lead")
+	cfg := config.Default(a.home)
+	cfg.Disk.Lead, cfg.Disk.FreeMode, cfg.Disk.FreeMin = "lead", disk.FreeAlert, 150<<30
+	measurements := diskMeasurements{FreeByDisk: map[string]int64{"/mnt/agents": 140 << 30}}
+	a.diskFilesystemSignals(&cfg, &disk.State{}, time.Now(), measurements)
+	noLetter(t, got["lead"], "первый проход нового диска")
+	a.diskFilesystemSignals(&cfg, &disk.State{}, time.Now().Add(time.Minute), measurements)
+	if msg := letter(t, got["lead"], "сигнал для уже засвеченного диска"); !strings.Contains(msg, "/mnt/agents") {
+		t.Fatalf("сигнал не назвал диск: %s", msg)
+	}
+}
+
+func TestDiskFreeSignalsAreIndependentByFilesystem(t *testing.T) {
+	for _, tc := range []struct {
+		name, lowDisk, quietDisk string
+	}{
+		{name: "agents low", lowDisk: "/mnt/agents", quietDisk: "/home"},
+		{name: "system low", lowDisk: "/home", quietDisk: "/mnt/agents"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _ := diskRouteApp(t)
+			got := liveNamed(t, a, "lead")
+			cfg := disk.Default()
+			cfg.Lead, cfg.FreeMode, cfg.FreeMin = "lead", disk.FreeAlert, 150<<30
+			now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.Local)
+			stateName := func(name string) string {
+				if name == "/home" {
+					return "free.json"
+				}
+				return "fs-mnt-agents-free.json"
+			}
+			if err := a.diskFree(&cfg, &disk.State{}, now, 200<<30, tc.quietDisk, stateName(tc.quietDisk), true, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.diskFree(&cfg, &disk.State{}, now, 140<<30, tc.lowDisk, stateName(tc.lowDisk), true, nil); err != nil {
+				t.Fatal(err)
+			}
+			msg := letter(t, got["lead"], "сигнал низкого места")
+			if !strings.Contains(msg, "на "+tc.lowDisk+" свободно") || strings.Contains(msg, "на "+tc.quietDisk+" свободно") {
+				t.Fatalf("письмо не привязано к нужной ФС: %s", msg)
+			}
+			noLetter(t, got["lead"], "повтор или сигнал тихой ФС")
+		})
+	}
+}
+
+type diskDevInfo struct {
+	os.FileInfo
+	dev uint64
+}
+
+func (i diskDevInfo) Sys() any { return &syscall.Stat_t{Dev: i.dev} }
+
+func TestMeasureDiskPointsSkipsDetachedAndFailedExtraDisk(t *testing.T) {
+	base, err := os.Stat(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	devs := map[string]uint64{"/home": 1, "/agents": 2, "/": 1}
+	stat := func(path string) (os.FileInfo, error) { return diskDevInfo{FileInfo: base, dev: devs[path]}, nil }
+	free := func(path string) (int64, error) {
+		if path == "/agents" {
+			return 0, errors.New("statfs denied")
+		}
+		return 123, nil
+	}
+	got, err := measureDiskPointsWith("/home", []string{"/agents"}, stat, free)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.FreeByDisk["/home"] != 123 || len(got.FreeByDisk) != 1 || len(got.Failures) != 1 || got.Failures[0].Name != "/agents" {
+		t.Fatalf("сбой дополнительного диска затронул /home или дал ноль: %+v", got)
+	}
+	if got.DiskByDev[2] != "/agents" || got.onDisk("/home", stat)("/agents") {
+		t.Fatalf("записи отказавшего диска стали записями /home: %v", got.DiskByDev)
+	}
+	devs["/agents"] = 1
+	calledAgent := false
+	got, err = measureDiskPointsWith("/home", []string{"/agents"}, stat, func(path string) (int64, error) {
+		calledAgent = calledAgent || path == "/agents"
+		return 0, nil
+	})
+	if err != nil || calledAgent || len(got.FreeByDisk) != 1 {
+		t.Fatalf("неподключённая точка принята за отдельный диск: got=%+v calledAgent=%v err=%v", got, calledAgent, err)
+	}
+	if _, err := measureDiskPointsWith("/home", nil, func(string) (os.FileInfo, error) { return nil, errors.New("home statfs denied") }, free); err == nil {
+		t.Fatal("сбой системного диска не вернул ошибку")
+	}
+}
+
+// Записи письма отбираются по диску; соседний подтом (/var/tmp) делит место с /home и относится к нему, как в обходе.
+func TestDiskLetterNamesOnlyRecordsOfItsDisk(t *testing.T) {
+	base, err := os.Stat(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	devs := map[string]uint64{"home-record": 1, "agents-record": 2, "var-tmp-record": 3}
+	lstat := func(path string) (os.FileInfo, error) {
+		dev, ok := devs[path]
+		if !ok {
+			return nil, fs.ErrNotExist
+		}
+		return diskDevInfo{FileInfo: base, dev: dev}, nil
+	}
+	m := diskMeasurements{DiskByDev: map[uint64]string{1: "/home", 2: "/mnt/agents"}}
+	st := &disk.State{Sizes: map[string][]disk.Point{"home-record": {{Bytes: 1}}, "agents-record": {{Bytes: 2}},
+		"var-tmp-record": {{Bytes: 3}}, "gone": {{Bytes: 4}}}}
+	for name, want := range map[string][]string{"/home": {"home-record", "var-tmp-record"}, "/mnt/agents": {"agents-record"}, "/mnt/other": nil} {
+		if got := slices.Sorted(maps.Keys(diskStateOn(st, m.onDisk(name, lstat)).Sizes)); !slices.Equal(got, want) {
+			t.Errorf("%s: записи %v, want %v", name, got, want)
+		}
+	}
+}
+
+// Отключённый диск — одна строка, пока причина та же; после возврата новая поломка пишется снова.
+func TestDiskFailureWarnsOnChange(t *testing.T) {
+	var logs strings.Builder
+	a := cpuApp(t, &logs)
+	broken := []diskFreeFailure{{Name: "/mnt/agents", Err: errors.New("точка не подключена")}}
+	for i, step := range []struct {
+		failures []diskFreeFailure
+		want     int
+	}{{broken, 1}, {broken, 1}, {nil, 1}, {broken, 2}, {[]diskFreeFailure{{Name: "/mnt/agents", Err: errors.New("statfs denied")}}, 3}} {
+		a.warnDiskFailures(step.failures)
+		if got := strings.Count(logs.String(), "свободное место на /mnt/agents"); got != step.want {
+			t.Fatalf("шаг %d: строк %d, want %d\n%s", i, got, step.want, logs.String())
+		}
+	}
 }
 
 func TestDiskFreeEmptyTellGoesToLead(t *testing.T) {
@@ -186,7 +342,7 @@ func TestDiskFreeEmptyTellGoesToLead(t *testing.T) {
 	got := liveNamed(t, a, "lead")
 	cfg := disk.Default()
 	cfg.Lead, cfg.FreeTell, cfg.FreeMode, cfg.FreeMin = "lead", nil, disk.FreeAlert, 150<<30
-	if err := a.diskFree(&cfg, &disk.State{}, time.Now(), 140<<30); err != nil {
+	if err := a.diskFree(&cfg, &disk.State{}, time.Now(), 140<<30, "/home", "free.json", true, nil); err != nil {
 		t.Fatal(err)
 	}
 	letter(t, got["lead"], "лиду при пустом free_tell")
@@ -196,6 +352,7 @@ func TestDiskFreeTestPrintsChosenRecipient(t *testing.T) {
 	a, out := testIOApp(t)
 	liveNamed(t, a, "lead", "git-admin")
 	cfg := disk.Default()
+	cfg.Disks = nil
 	cfg.Lead, cfg.FreeTell, cfg.FreeMin = "lead", []string{"git-admin"}, 100<<50
 	if err := os.MkdirAll(a.dir("disk"), 0o700); err != nil {
 		t.Fatal(err)
@@ -222,6 +379,7 @@ func TestDiskFreeTestPrintsOfflineReason(t *testing.T) {
 		t.Fatal("git-admin неожиданно остался в реестре")
 	}
 	cfg := disk.Default()
+	cfg.Disks = nil
 	cfg.Lead, cfg.FreeTell, cfg.FreeMin = "lead", []string{"git-admin"}, 100<<50
 	if err := os.MkdirAll(a.dir("disk"), 0o700); err != nil {
 		t.Fatal(err)
@@ -242,6 +400,7 @@ func TestDiskFreeTestLeadAlreadyListedHasNoOfflineReason(t *testing.T) {
 	a, out := testIOApp(t)
 	liveNamed(t, a, "some-other-session")
 	cfg := disk.Default()
+	cfg.Disks = nil
 	cfg.Lead, cfg.FreeTell, cfg.FreeMin = "lead", []string{"lead"}, 100<<50
 	if err := os.MkdirAll(a.dir("disk"), 0o700); err != nil {
 		t.Fatal(err)
@@ -290,6 +449,30 @@ func TestDiskRoundRestartPreservesFreeAndTold(t *testing.T) {
 	}
 	if len(got.Free) != 3 || !got.Told["grew /entry"].Equal(now) || len(got.Sizes["/entry"]) != 1 || got.Sizes["/entry"][0].Bytes != 123 {
 		t.Fatalf("после перезапуска free=%v told=%v sizes=%v", got.Free, got.Told, got.Sizes)
+	}
+}
+
+func TestDiskRoundStateLoadsSizesForLowAdditionalFilesystem(t *testing.T) {
+	a, _ := testIOApp(t)
+	if err := os.MkdirAll(a.dir("disk"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(a.dir("disk"), "state.json")
+	full := &disk.State{Sizes: map[string][]disk.Point{"/mnt/agents/cache": {{At: time.Now(), Bytes: 123}}}}
+	if err := full.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	a.diskLoadRound = func(string) (*disk.State, bool, error) {
+		return &disk.State{Sizes: map[string][]disk.Point{}}, false, nil
+	}
+	cfg := config.Default(a.home)
+	cfg.Disk.FreeMode, cfg.Disk.FreeMin = disk.FreeAlert, 100
+	got, err := a.diskRoundState(path, &cfg, time.Now(), map[string]int64{"/home": 200, "/mnt/agents": 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Sizes["/mnt/agents/cache"][0].Bytes != 123 {
+		t.Fatalf("низкое место на второй ФС не загрузило размеры: %+v", got.Sizes)
 	}
 }
 
@@ -358,7 +541,7 @@ func TestDiskRoundReloadsExternalWalkState(t *testing.T) {
 	if err := initial.Save(statePath); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.diskRoundState(statePath, &cfg, now, 100); err != nil {
+	if _, err := a.diskRoundState(statePath, &cfg, now, map[string]int64{"/home": 100}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -368,7 +551,7 @@ func TestDiskRoundReloadsExternalWalkState(t *testing.T) {
 		t.Fatal(err)
 	}
 	setDiskMtime(t, statePath, now.Add(time.Minute))
-	if _, err := a.diskRoundState(statePath, &cfg, now, 100); err != nil {
+	if _, err := a.diskRoundState(statePath, &cfg, now, map[string]int64{"/home": 100}); err != nil {
 		t.Fatal(err)
 	}
 	if got := a.diskState.Sizes["/external"]; len(got) != 1 || got[0].Bytes != 321 {
@@ -828,7 +1011,7 @@ func TestDiskFreeLetterKindAndAccounting(t *testing.T) {
 	got := liveNamed(t, a, "lead")
 	cfg := disk.Default()
 	cfg.Lead, cfg.FreeTell, cfg.FreeMode, cfg.FreeMin = "lead", nil, disk.FreeAlert, 150<<30
-	if err := a.diskFree(&cfg, &disk.State{}, time.Now(), 140<<30); err != nil {
+	if err := a.diskFree(&cfg, &disk.State{}, time.Now(), 140<<30, "/home", "free.json", true, nil); err != nil {
 		t.Fatal(err)
 	}
 	letter(t, got["lead"], "о месте")
@@ -849,6 +1032,7 @@ func TestDiskFreeTestExplicitRecipient(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir()) // нет тихого режима
 	got := liveNamed(t, a, "lead", "other")
 	cfg := disk.Default()
+	cfg.Disks = nil
 	cfg.Lead, cfg.FreeTell, cfg.FreeMin = "lead", []string{"git-admin"}, 100<<50
 	if err := os.MkdirAll(a.dir("disk"), 0o700); err != nil {
 		t.Fatal(err)

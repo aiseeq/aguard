@@ -970,7 +970,7 @@ func TestQuietDiskDoesNotWarnOrRecordFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := disk.Config{FreeMode: disk.FreeAlert, FreeMin: 1, Lead: "lead"}
-	if err := a.diskFree(&cfg, &disk.State{}, time.Now(), 0); err != nil {
+	if err := a.diskFree(&cfg, &disk.State{}, time.Now(), 0, "/home", "free.json", true, nil); err != nil {
 		t.Fatal(err)
 	}
 	assertQuietAccounting(t, a, log, "disk")
