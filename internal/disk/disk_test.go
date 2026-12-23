@@ -1010,6 +1010,32 @@ func TestDefaultExpandsTrackPaths(t *testing.T) {
 	}
 }
 
+// Корни по умолчанию видят кэш модулей Go, транскрипты и данные программ; это не остатки. ClickHouse — одна запись: снимок
+// в shadow делит файлы со store, и порознь их размеры зависят от порядка обхода.
+func TestDefaultRootsCoverLastingData(t *testing.T) {
+	home := t.TempDir()
+	c := Default()
+	if err := c.Validate(home); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{filepath.Join(home, ".claude/projects/-x"), filepath.Join(home, ".local/share/clickhouse"), filepath.Join(home, "go/pkg/mod")}
+	for _, d := range append([]string{filepath.Join(want[1], "shadow"), filepath.Join(want[1], "store")}, want...) {
+		mkdir(t, d)
+	}
+	got, err := c.Entries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range want {
+		if !slices.Contains(got, path) || !c.IsLasting(path) {
+			t.Errorf("%s: в записях %v, долгоживущая %v", path, slices.Contains(got, path), c.IsLasting(path))
+		}
+	}
+	if slices.Contains(got, filepath.Join(want[1], "shadow")) {
+		t.Errorf("ClickHouse разбит на части: %v", got)
+	}
+}
+
 // TestEntriesHeldBoundary — запись, которая держит контейнер на любой глубине, не мерится; соседи с тем же началом
 // имени («a-b», «ab» рядом с «a») — отдельные записи.
 func TestEntriesHeldBoundary(t *testing.T) {

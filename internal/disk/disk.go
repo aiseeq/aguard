@@ -105,7 +105,7 @@ func Default() Config {
 		Mode: ModeLog, Interval: policy.Duration(time.Minute), Walk: policy.Duration(time.Hour),
 		WalkChange: 2 << 30, WalkMax: policy.Duration(6 * time.Hour),
 		Roots: []string{"~/.cache", "~/.local/state", "/var/tmp", "~/go/pkg", "~/.claude/projects",
-			"~/.local/share/clickhouse"},
+			"~/.local/share"}, // ClickHouse — одной записью: его shadow и store делят файлы жёсткими ссылками
 		Disks:      []string{"/mnt/agents"},
 		Containers: []string{"~/.cache/claude-tmp/claude-*/*", "~/.cache/worktrees/*"},
 		Grow:       5 << 30, Fast: 5 << 30, FastWindow: policy.Duration(10 * time.Minute),
@@ -115,7 +115,7 @@ func Default() Config {
 			"~/.cache/mesa_shader_cache*", "~/.cache/ms-playwright", "~/.cache/puppeteer", "~/.cache/pip",
 			"~/.cache/uv", "~/.cache/node-gyp", "~/.cache/trivy", "~/.cache/libdnf5", "~/.cache/fontconfig",
 			"~/.cache/typescript", "~/.cache/JetBrains", "~/.cache/mozilla",
-			"~/go/pkg/*", "~/.claude/projects/*", "~/.local/share/clickhouse/*"},
+			"~/go/pkg/*", "~/.claude/projects/*", "~/.local/share/*"},
 		Keep:     policy.Duration(60 * 24 * time.Hour),
 		TraceMin: 1 << 30,
 		Track:    []string{filepath.Join(record.TrackRunDir("track-home"), record.StateFile), filepath.Join("~/.local/state/aguard/track-home", record.StateFile)},
