@@ -75,7 +75,7 @@ func TestOutsideProcCwdInOtherMountNamespace(t *testing.T) {
 	var ready string
 	for time.Now().Before(deadline) {
 		data, readErr := os.ReadFile(readyFile)
-		if readErr == nil {
+		if readErr == nil && len(data) > 0 { // created but not yet written
 			ready = strings.TrimSpace(string(data))
 			break
 		}
