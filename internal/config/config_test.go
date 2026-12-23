@@ -104,6 +104,9 @@ func TestClaudeTmpAcceptsModesAndAge(t *testing.T) {
 	if c.ClaudeTmp.Mode != "act" || c.ClaudeTmp.OutsideMode != "log" || c.ClaudeTmp.Age.D() != 48*time.Hour || c.ClaudeTmp.Window != "02:00-05:00" {
 		t.Fatalf("claude_tmp keys/default window: %+v", c.ClaudeTmp)
 	}
+	if c.Disk.ScratchLife != 96*time.Hour {
+		t.Fatalf("срок scratchpad в следах диска = %s, ожидался двойной claude_tmp.age", c.Disk.ScratchLife)
+	}
 	if _, err := Load(write(t, "[claude_tmp]\nwindow = \"01:00-02:00\"\n"), home, 1000); err == nil {
 		t.Fatal("unexpected claude_tmp.window key was accepted")
 	}

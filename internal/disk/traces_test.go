@@ -132,6 +132,7 @@ func TestReferenceTraceOnWalkRootGivesNoTraces(t *testing.T) {
 func TestFindTraces(t *testing.T) {
 	home := "/home/u"
 	c := traceConfig(t, home)
+	c.ScratchLife = 96 * time.Hour
 	now := time.Date(2026, 10, 26, 12, 0, 0, 0, time.UTC)
 	pads := home + "/.cache/claude-tmp/claude-1000/-home-u-git-x/"
 	live, dead, small, copies := pads+"live", pads+"dead", pads+"small", pads+"copies"
@@ -171,6 +172,8 @@ func TestFindTraces(t *testing.T) {
 	}
 	if tr := got[dead]; tr.Producer != "x-master" || !tr.Outlived || tr.Owner != "x-master" {
 		t.Errorf("scratchpad умершей сессии: %+v", tr)
+	} else if tr.Lifetime != 96*time.Hour {
+		t.Errorf("срок scratchpad = %s, want ScratchLife", tr.Lifetime)
 	}
 	if tr := got[fresh]; tr.Producer != "боец w/x" || tr.Command == "" || tr.Owner != "sc2go-master" || tr.Why != "config" || tr.Outlived {
 		t.Errorf("свежая неудача: %+v", tr)
@@ -495,5 +498,26 @@ func TestAdminOf(t *testing.T) {
 		if got := o.AdminOf(owner); got != want {
 			t.Errorf("AdminOf(%s) = %q, want %q", owner, got, want)
 		}
+	}
+}
+
+// Папку s/<N> транскрипты связывают с сессией: у живой она не «старше срока», а имя производителя — имя сессии.
+func TestScratchpadOfLiveSessionIsNotOutlived(t *testing.T) {
+	home := t.TempDir()
+	c := traceConfig(t, home)
+	c.ScratchLife = 14 * 24 * time.Hour
+	now := time.Now()
+	live, dead := filepath.Join(home, "claude-tmp/claude-1000/s/111111111111"), filepath.Join(home, "claude-tmp/claude-1000/s/222222222222")
+	old := Usage{Bytes: 2 * gb, Changed: now.Add(-16 * 24 * time.Hour)}
+	f := &Facts{Live: map[string]bool{"id-live": true}, Names: map[string]string{"id-live": "alpha", "id-dead": "beta"}}
+	f.AddScratchpads(map[string]map[string]bool{"claude-1000/s/111111111111": {"id-dead": true, "id-live": true},
+		"claude-1000/s/222222222222": {"id-dead": true}})
+	owner := func(string) (string, string) { return "owner", "test" }
+	traces := c.FindTraces(now, []string{live, dead}, map[string]Usage{live: old, dead: old}, f, owner)
+	if len(traces) != 1 || traces[0].Path != dead || !traces[0].Outlived || traces[0].Producer != "beta" {
+		t.Fatalf("следы %+v, want только папка умершей сессии", traces)
+	}
+	if f.Names["111111111111"] != "alpha" {
+		t.Fatalf("имя папки живой сессии %q, want alpha", f.Names["111111111111"])
 	}
 }

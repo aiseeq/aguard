@@ -305,6 +305,7 @@ func (c *Config) finish(home string, uid int) error {
 	c.Bgtask.SendAuth = c.SendAuth
 	c.Cpu.Lead, c.Cpu.SendAuth = c.Lead, c.SendAuth
 	c.Disk.Lead, c.Disk.SendAuth = c.Lead, c.SendAuth
+	c.Disk.ScratchLife = 2 * c.ClaudeTmp.Age.D()
 	c.Btrfs.Lead, c.Btrfs.SendAuth = c.Lead, c.SendAuth
 	c.IO.Lead, c.IO.SendAuth = c.Lead, c.SendAuth
 	c.IO.BtrfsSysfsRoot, c.IO.Home = c.Btrfs.SysfsRoot, home
