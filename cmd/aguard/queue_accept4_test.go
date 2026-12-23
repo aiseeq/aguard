@@ -33,7 +33,7 @@ func (b *queueBench) captureLog() *strings.Builder {
 
 func (b *queueBench) ageGate(t *testing.T) {
 	t.Helper()
-	stale := time.Now().Add(-2 * time.Hour) // без смены open и lane файл обновляется раз в час
+	stale := time.Now().Add(-2 * time.Hour) // без смены open файл обновляется раз в час
 	if err := os.Chtimes(b.c.Queue.Gate, stale, stale); err != nil {
 		t.Fatal(err)
 	}

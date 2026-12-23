@@ -324,7 +324,7 @@ func TestQueuePreviousGateOldFormat(t *testing.T) {
 	}
 }
 
-// Смена только карты видна в журнале: иначе строка «ворота изменились» с теми же open и lane ничего не объясняет.
+// Смена только карты видна в журнале: иначе строка «ворота изменились» с тем же open ничего не объясняет.
 func TestQueueGateJournalNamesRoots(t *testing.T) {
 	got := formatOpenByRoot(map[string][]string{"/h/b": {"MED-DO", "LOW-DO"}, "/h/a": {}})
 	if got != "; по корням: /h/a=-, /h/b=MED-DO,LOW-DO" {
