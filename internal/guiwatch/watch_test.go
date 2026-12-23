@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -118,8 +119,12 @@ func rewrite(t *testing.T, path, value string) {
 }
 
 func statLine(state string, start int) string {
+	return statLineCPU(state, start, 0)
+}
+
+func statLineCPU(state string, start, cpu int) string {
 	f := make([]string, 20)
-	f[0], f[1], f[9], f[19] = state, "1", "0", fmt.Sprint(start)
+	f[0], f[1], f[11], f[19] = state, "1", fmt.Sprint(cpu), fmt.Sprint(start)
 	for i := range f {
 		if f[i] == "" {
 			f[i] = "0"
@@ -780,21 +785,200 @@ func TestSnapshotCapturesPSIErrors(t *testing.T) {
 	}
 }
 
-func TestTopBaselineRejectsReusedPID(t *testing.T) {
-	root, dir, _, at := fixture(t)
-	w := New(root, dir, Default(), nil)
+// Виновник рывка часто рождается уже после базы: его время — целиком внутри эпизода. Занятый заново PID — тоже новый.
+func TestSliceTopCountsProcessesBornAfterBaseline(t *testing.T) {
+	root, dir, pid, at := fixture(t)
+	w, s := setupState(t, root, dir, pid)
+	defer w.closeAll()
+	idle, reused, born := filepath.Join(root, "50", "stat"), filepath.Join(root, "51", "stat"), filepath.Join(root, "52", "stat")
+	write(t, idle, statLineCPU("S", 10, 9000))
+	write(t, reused, statLineCPU("R", 11, 9000))
 	w.now = func() time.Time { return at }
-	if err := w.updateTop(); err != nil {
+	if err := w.judgeFromSample(s, "D", at, at); err != nil {
 		t.Fatal(err)
 	}
-	p := filepath.Join(root, "4321", "stat")
-	rewrite(t, p, statLine("S", 101))
+	rewrite(t, reused, statLineCPU("R", 500, 7))
+	write(t, born, statLineCPU("R", 501, 30))
 	w.now = func() time.Time { return at.Add(time.Second) }
-	if err := w.updateTop(); err != nil {
+	if err := w.judgeFromSample(s, "D", at.Add(time.Second), at); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := w.topDelta[4321]; ok {
-		t.Fatal("reused PID contributed CPU delta")
+	if len(w.document.Slices) != 1 {
+		t.Fatalf("срезов %d, want 1", len(w.document.Slices))
+	}
+	got := map[int]uint64{}
+	for _, p := range w.document.Slices[0].Top {
+		got[p.PID] = p.CPUMS
+	}
+	if want := map[int]uint64{51: 70, 52: 300}; !maps.Equal(got, want) {
+		t.Fatalf("top = %v, want %v", got, want)
+	}
+}
+
+// Обход ради поиска целей счётчиков не хранит; фриз, начавшийся сразу после него, всё равно получает полную базу.
+func TestEpisodeRightAfterDiscoveryScanGetsBaseline(t *testing.T) {
+	root, dir, pid, at := fixture(t)
+	w, s := setupState(t, root, dir, pid)
+	defer w.closeAll()
+	w.PIDs = nil
+	rewrite(t, filepath.Join(root, fmt.Sprint(pid), "stat"), statLineCPU("D", 100, 40))
+	w.now = func() time.Time { return at }
+	if err := w.scanTop(false); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.top) != 0 {
+		t.Fatalf("обход поиска целей сохранил счётчики: %v", w.top)
+	}
+	if err := w.judgeFromSample(s, "D", at, at); err != nil {
+		t.Fatal(err)
+	}
+	if base, ok := s.episode.topBase[pid]; !ok || base.ticks != 40 {
+		t.Fatalf("база эпизода %v, want pid %d с 40 тиками", s.episode.topBase, pid)
+	}
+}
+
+func TestSliceTopContainsCPUBetweenEpisodeBaselineAndSlice(t *testing.T) {
+	root, dir, pid, at := fixture(t)
+	w, s := setupState(t, root, dir, pid)
+	defer w.closeAll()
+	w.now = func() time.Time { return at }
+	if err := w.judgeFromSample(s, "D", at, at); err != nil {
+		t.Fatal(err)
+	}
+	rewrite(t, filepath.Join(root, fmt.Sprint(pid), "stat"), statLineCPU("D", 100, 20))
+	w.now = func() time.Time { return at.Add(time.Second) }
+	if err := w.judgeFromSample(s, "D", at.Add(time.Second), at); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.document.Slices) != 1 || len(w.document.Slices[0].Top) == 0 || w.document.Slices[0].Top[0].PID != pid {
+		t.Fatalf("slice top missed process CPU since baseline: %#v", w.document.Slices)
+	}
+}
+
+func TestSliceTopAtExactMinStallDoesNotMissSecondScan(t *testing.T) {
+	root, dir, pid, at := fixture(t)
+	w, s := setupState(t, root, dir, pid)
+	defer w.closeAll()
+	baseAt := at.Add(250 * time.Millisecond)
+	w.now = func() time.Time { return at }
+	if err := w.judgeFromSample(s, "D", at, at); err != nil {
+		t.Fatal(err)
+	}
+	// A later start baseline near the one second detection boundary used to be suppressed by the one second scan cap.
+	w.now = func() time.Time { return baseAt }
+	if err := w.scanTop(true); err != nil {
+		t.Fatal(err)
+	}
+	rewrite(t, filepath.Join(root, fmt.Sprint(pid), "stat"), statLineCPU("D", 100, 30))
+	// Simulate a periodic scan after the episode baseline; slice creation must bypass this one second gate.
+	w.lastTop = at.Add(750 * time.Millisecond)
+	w.now = func() time.Time { return at.Add(time.Second) }
+	if err := w.judgeFromSample(s, "D", at.Add(time.Second), at); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.document.Slices) != 1 || len(w.document.Slices[0].Top) == 0 {
+		t.Fatalf("exact-min-stall slice has empty top: %#v", w.document.Slices)
+	}
+}
+
+func TestTopStopsAfterSliceAndDuringEpisodeTail(t *testing.T) {
+	root, dir, pid, at := fixture(t)
+	w, s := setupState(t, root, dir, pid)
+	defer w.closeAll()
+	w.now = func() time.Time { return at }
+	if err := w.judgeFromSample(s, "D", at, at); err != nil {
+		t.Fatal(err)
+	}
+	w.now = func() time.Time { return at.Add(time.Second) }
+	if err := w.judgeFromSample(s, "D", at.Add(time.Second), at); err != nil {
+		t.Fatal(err)
+	}
+	if w.hasEpisode() {
+		t.Fatal("episode with a recorded slice still keeps top tracking active")
+	}
+	last := w.lastTop
+	w.topTracking = true // step carries this value from the preceding active episode.
+	w.now = func() time.Time { return at.Add(2 * time.Second) }
+	if err := w.judgeFromSample(s, "D", at.Add(2*time.Second), at); err != nil {
+		t.Fatal(err)
+	}
+	if !w.lastTop.Equal(last) {
+		t.Fatalf("top scan continued after slice: got %v, want %v", w.lastTop, last)
+	}
+	w.topTracking = w.hasEpisode()
+	if err := w.judgeFromSample(s, "", at.Add(2500*time.Millisecond), at); err != nil {
+		t.Fatal(err)
+	}
+	if !w.lastTop.Equal(last) {
+		t.Fatalf("episode tail triggered top scan: got %v, want %v", w.lastTop, last)
+	}
+}
+
+func TestConcurrentEpisodeGetsIndependentTopWindow(t *testing.T) {
+	root, dir, pid, at := fixture(t)
+	w, first := setupState(t, root, dir, pid)
+	defer w.closeAll()
+	second := &targetState{Target: Target{Name: "victim2", PID: pid, Start: 100}}
+	w.now = func() time.Time { return at }
+	if err := w.judgeFromSample(first, "D", at, at); err != nil {
+		t.Fatal(err)
+	}
+	rewrite(t, filepath.Join(root, fmt.Sprint(pid), "stat"), statLineCPU("D", 100, 40))
+	w.now = func() time.Time { return at.Add(time.Second) }
+	if err := w.judgeFromSample(first, "D", at.Add(time.Second), at); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.judgeFromSample(second, "D", at.Add(2*time.Second), at.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if second.episode == nil || second.episode.topBase[pid].ticks != 40 {
+		t.Fatalf("second episode did not capture its own baseline: %#v", second.episode)
+	}
+	rewrite(t, filepath.Join(root, fmt.Sprint(pid), "stat"), statLineCPU("D", 100, 55))
+	w.now = func() time.Time { return at.Add(3 * time.Second) }
+	if err := w.judgeFromSample(second, "D", at.Add(3*time.Second), at.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var secondSlice *Slice
+	for i := range w.document.Slices {
+		if w.document.Slices[i].Target == "victim2" {
+			secondSlice = &w.document.Slices[i]
+		}
+	}
+	if secondSlice == nil || len(secondSlice.Top) == 0 || secondSlice.Top[0].CPUMS == 0 {
+		t.Fatalf("second episode top includes another episode's baseline: %#v", w.document.Slices)
+	}
+}
+
+func TestSuppressedEpisodeDoesNotScanAndRetriesAfterLimit(t *testing.T) {
+	root, dir, pid, at := fixture(t)
+	w, s := setupState(t, root, dir, pid)
+	defer w.closeAll()
+	w.Config.MaxPerHour = 1
+	w.document.Slices = []Slice{{ID: "full", Target: "other", PID: 7, Start: at, End: at}}
+	w.now = func() time.Time { return at }
+	if err := w.judgeFromSample(s, "D", at, at); err != nil {
+		t.Fatal(err)
+	}
+	w.now = func() time.Time { return at.Add(time.Second) }
+	if err := w.judgeFromSample(s, "D", at.Add(time.Second), at); err != nil {
+		t.Fatal(err)
+	}
+	if !w.lastTop.IsZero() {
+		t.Fatalf("suppressed episode scanned processes at %v", w.lastTop)
+	}
+	w.document.Slices[0].End = at.Add(-time.Hour)
+	w.now = func() time.Time { return at.Add(2 * time.Second) }
+	if err := w.judgeFromSample(s, "D", at.Add(2*time.Second), at); err != nil {
+		t.Fatal(err)
+	}
+	rewrite(t, filepath.Join(root, fmt.Sprint(pid), "stat"), statLineCPU("D", 100, 20))
+	w.now = func() time.Time { return at.Add(3 * time.Second) }
+	if err := w.judgeFromSample(s, "D", at.Add(3*time.Second), at); err != nil {
+		t.Fatal(err)
+	}
+	if w.lastTop.IsZero() || len(w.document.Slices) < 2 || len(w.document.Slices[len(w.document.Slices)-1].Top) == 0 {
+		t.Fatalf("episode did not take baseline then save top after limit cleared: lastTop=%v slices=%#v", w.lastTop, w.document.Slices)
 	}
 }
 
