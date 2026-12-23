@@ -11,6 +11,7 @@ import (
 
 	"github.com/aiseeq/akit/v2/transcript"
 
+	"github.com/aiseeq/aguard/internal/restart"
 	"github.com/aiseeq/aguard/internal/statefile"
 	"github.com/aiseeq/aguard/internal/tail"
 )
@@ -317,7 +318,7 @@ func (c *Config) Collect(st *State, evs []Event) {
 				st.Questions[ev.Session] = st.Questions[ev.Session][len(st.Questions[ev.Session])-maxQuestionBlocks:]
 			}
 		case evUser:
-			if c.Watched(ev.Name) {
+			if c.Watched(ev.Name) && !restart.OnlyCLLine(ev.Text) {
 				st.touchSession(ev.Session)
 				inReply := st.Last[ev.Session]
 				extra := citedQuestionBlocks(ev.Text, inReply, st.Questions[ev.Session])

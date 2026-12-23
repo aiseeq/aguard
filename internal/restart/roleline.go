@@ -21,7 +21,13 @@ func RoleWhy(reset bool, version string, at time.Time) string {
 	return "старт cl на Claude Code " + version
 }
 
-var roleWhy = regexp.MustCompile(`cl начал новую беседу в \d\d:\d\d вместо простаивавшей; Claude Code \d|cl поднял сессию заново в \d\d:\d\d на Claude Code \d|старт cl на Claude Code \d`)
+const roleWhyForms = `cl начал новую беседу в \d\d:\d\d вместо простаивавшей; Claude Code \d|cl поднял сессию заново в \d\d:\d\d на Claude Code \d|старт cl на Claude Code \d`
+
+var (
+	roleWhy = regexp.MustCompile(roleWhyForms)
+	// clOnly — вся реплика — строка роли. Вопрос после скобки человек дописал сам.
+	clOnly = regexp.MustCompile(`^Ты [^\n]*\((?:` + roleWhyForms + `)[^)\n]*\)[^?\n]*$`)
+)
 
 // PauseResume — первая реплика cl после перезапуска, ради которого он просил сессию о паузе.
 const PauseResume = "Перезапуск сделан, продолжай работу с места паузы."
@@ -32,4 +38,10 @@ const pauseResumeOld = "Перезапуск на новую версию Claude
 // IsCLLine — реплику подал cl (строка роли или PauseResume): Claude Code пишет её в транскрипт как набранную человеком.
 func IsCLLine(text string) bool {
 	return roleWhy.MatchString(text) || strings.Contains(text, PauseResume) || strings.Contains(text, pauseResumeOld)
+}
+
+// OnlyCLLine — в реплике нет ничего, кроме строки cl. IsCLLine шире: узнаёт строку cl и внутри слов человека.
+func OnlyCLLine(text string) bool {
+	text = strings.TrimSpace(text)
+	return text == PauseResume || text == pauseResumeOld || clOnly.MatchString(text)
 }
