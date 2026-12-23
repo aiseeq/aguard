@@ -1,9 +1,12 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -55,7 +58,15 @@ func (a *app) resourceRound(cfg *cpuwatch.Config) {
 	h := a.cpu[""]
 	mount := h.cpuUsage.MountRoot
 	block := filepath.Join(mount, "../../block")
-	local, err := resourcedays.Local(h.root, mount, block)
+	journal := a.resourceEnded
+	if journal == nil {
+		journal = resourceEnded
+	}
+	ended, err := journal()
+	if err != nil { // без итогов хвосты закрытых областей остаются у родителя, как и были
+		a.warn("resources", "итоги закрытых областей", "err", err)
+	}
+	local, err := resourcedays.Local(h.root, mount, block, ended)
 	if err != nil {
 		a.warn("resources", "снимок ноута", "err", err)
 	}
@@ -74,6 +85,18 @@ func (a *app) resourceRound(cfg *cpuwatch.Config) {
 	if err := errors.Join(p.err, p.resolver.Err()); err != nil {
 		a.warn("resources", "часть хозяев не определена", "err", err)
 	}
+}
+
+func resourceEnded() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), dockerTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "journalctl", resourcedays.EndedArgs...)
+	cmd.WaitDelay = queueExternalKillWait
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("journalctl: %w", err)
+	}
+	return string(out), nil
 }
 
 func (a *app) saveResources() {
@@ -190,7 +213,21 @@ func (p *resourceProjects) testProject(host, path string) string {
 		return key
 	}
 	pid, _ := graftowner.ScopePID(path)
-	return p.processProject(path, pid)
+	return cmp.Or(p.processProject(path, pid), p.parentProject(path))
+}
+
+// parentProject — проект сессии или бойца, запустивших graft: тесты в копии репозитория (/tmp, scratchpad) папка не относит.
+func (p *resourceProjects) parentProject(path string) string {
+	chain, err := graftowner.ParentChain(p.resolver.ProcRoot, path)
+	p.failed(err)
+	parent, _, err := graftowner.ResolveParentOwner(chain, func(unit string) (string, string, error) {
+		return p.worker("laptop", unit), "", nil
+	})
+	p.failed(err)
+	if parent.Worker {
+		return parent.Master
+	}
+	return p.named(parent.Master)
 }
 
 func (p *resourceProjects) processProject(path string, pid int) string {
@@ -242,7 +279,11 @@ func (p *resourceProjects) worker(host, path string) string {
 	var job *cpuwatch.Job
 	var err error
 	if host == "pc" {
-		id, _, ok := cpuwatch.WorkerScopeJob(p.hints[path].Description)
+		description := cmp.Or(p.hints[path].Description, p.hints[unit].Description)
+		if tree := cpuwatch.WorkerScopeTree(description); tree != "" {
+			return p.folder(tree)
+		}
+		id, _, ok := cpuwatch.WorkerScopeJob(description)
 		if !ok {
 			return p.workerTree(unit)
 		}

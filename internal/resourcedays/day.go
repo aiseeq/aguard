@@ -49,7 +49,7 @@ func (d *Day) Sample(now time.Time, host string, cur Snapshot, resolve Resolve) 
 	if old.At.IsZero() || dt <= 0 || old.Snapshot.Boot != cur.Boot || (dt > 5*time.Minute && old.At.In(now.Location()).Format(time.DateOnly) != d.Date) {
 		return
 	}
-	d.Hosts[host].add(old.Snapshot, cur, dt)
+	d.Hosts[host].add(old.Snapshot, cur.withEnded(old.Snapshot, host, resolve), dt)
 }
 
 func (d *Day) disk(space map[string]int64) {
