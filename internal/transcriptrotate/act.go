@@ -324,7 +324,7 @@ func (p *pass) unready(u *unit, backup time.Time) (string, error) {
 		return stayBackup, nil
 	case record.ready(backup) && p.out.Act.Moved >= maxUnits, p.h.Limit > 0 && p.unitsRead >= p.h.Limit:
 		return stayLimit, nil
-	case p.bytesRead > 0 && u.size() > p.h.Budget-p.bytesRead:
+	case p.spent():
 		return stayBudget, nil
 	}
 	return "", nil

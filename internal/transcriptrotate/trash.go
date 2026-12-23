@@ -467,14 +467,12 @@ func (p *pass) sweep(ctx context.Context, dir string, age time.Duration) error {
 		p.keep(dir, len(m.Files), err)
 		return nil
 	}
-	var size int64
-	for _, f := range left {
-		size += f.Size
-	}
-	if p.bytesRead > 0 && size > p.h.Budget-p.bytesRead {
+	if p.spent() {
 		return nil
 	}
-	p.bytesRead += size
+	for _, f := range left {
+		p.bytesRead += f.Size
+	}
 	stored, err := a.List(ctx, m.Unit)
 	if err == nil && len(stored) == 0 {
 		err = errors.New("the list of the database is empty")

@@ -438,6 +438,7 @@ func TestTmpMarkHoldersCountsLiveGraftMerge(t *testing.T) {
 		{name: "graft жив", owner: "4243\n/repo/.git\n", comm: "graft", afterBoot: 3500, busy: true},
 		{name: "graft завершился", owner: "4243\n/repo/.git\n"},
 		{name: "pid у другой программы", owner: "4243\n/repo/.git\n", comm: "make", afterBoot: 3500},
+		{name: "часы перевели вперёд на полминуты", owner: "4243\n/repo/.git\n", comm: "graft", afterBoot: 3630, busy: true},
 		{name: "pid достался позднему graft", owner: "4243\n/repo/.git\n", comm: "graft", afterBoot: 3700},
 		{name: "файла владельца нет", comm: "graft", afterBoot: 3500},
 		{name: "создатель известен и завершился", owner: "4243\n/repo/.git\n", comm: "graft", afterBoot: 3500, creator: true},
