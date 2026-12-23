@@ -35,7 +35,8 @@ type Snapshot struct {
 	Busy   int64
 	Disks  [][]string
 	Groups map[string]Group
-	Ended  map[string]End `json:"-"` // закрытые unit за окно журнала; nil — журнал не прочитан
+	//nolint:json-ignored-field-lost-in-roundtrip Итоги каждый проход читаются из журнала заново, сохранённые дали бы двойной счёт.
+	Ended map[string]End `json:"-"` // закрытые unit за окно журнала; nil — журнал не прочитан
 }
 
 // End — итог закрытого unit: весь его CPU за жизнь, мкс, и подпись при запуске.

@@ -228,8 +228,8 @@ func UnitOwner(owners map[string]string, name string) string {
 		if !strings.Contains(pattern, "*") {
 			continue
 		}
-		ok, err := path.Match(pattern, name)
-		if err == nil && ok && (len(pattern) > len(best) || len(pattern) == len(best) && pattern < best) {
+		ok, _ := path.Match(pattern, name) //nolint:ignored-error // единственная ошибка Match — ErrBadPattern, образцы проверены в Validate
+		if ok && (len(pattern) > len(best) || len(pattern) == len(best) && pattern < best) {
 			best = pattern
 		}
 	}

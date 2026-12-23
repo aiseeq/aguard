@@ -350,7 +350,7 @@ const freezeBusyMS = 500
 // otherDiskCase — простой дал не системный диск: он занят меньше waitDiskBusyPercent длительности случая и меньше
 // freezeBusyMS, а другой — не меньше половины случая.
 func otherDiskCase(c *Case) bool {
-	return c.BusyMS*100 < c.DurMS*waitDiskBusyPercent && c.BusyMS < freezeBusyMS && c.OtherBusyMS*2 >= c.DurMS && c.MemFullMS*100 < c.DurMS*waitMemoryFullPercent
+	return c.DurMS > 0 && c.BusyMS*100 < c.DurMS*waitDiskBusyPercent && c.BusyMS < freezeBusyMS && c.OtherBusyMS*2 >= c.DurMS && c.MemFullMS*100 < c.DurMS*waitMemoryFullPercent
 }
 
 // Dur — длительность случая.

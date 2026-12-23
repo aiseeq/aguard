@@ -119,7 +119,7 @@ func varTmpGroupsWithKeys(ctx context.Context, root string, items []policy.Item,
 	if len(candidates) == 0 {
 		return nil, entryErrors, seeds, nil
 	}
-	holders, unknownHolders, hardlinkHolders, _, err := findTmpHoldersDetailed(procRoot, candidates, root)
+	holders, unknownHolders, hardlinkHolders, err := findTmpHoldersDetailed(procRoot, candidates, root)
 	if err != nil {
 		return nil, entryErrors, nil, err
 	}

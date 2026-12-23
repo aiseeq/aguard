@@ -175,6 +175,7 @@ type app struct {
 	diskUsedAt                 func(path string) (int64, error)                            // nil — disk.Used
 	diskDevs                   map[uint64]string                                           // устройство → диск по последнему замеру
 	diskFailed                 map[string]string                                           // незамеренный диск → причина в последней строке журнала
+	mergeOwnerFailed           map[string]string                                           // папка graft merge → почему её владелец не проверен, последняя строка журнала
 	diskWalkLoaded             bool                                                        // sizes и traces загружены до первого обхода
 	diskStateMtimes            diskStateMtimes                                             // версии state.json и round.json, принятые кешем
 	diskLoadRound              func(string) (*disk.State, bool, error)                     // подмена загрузчика в тестах
