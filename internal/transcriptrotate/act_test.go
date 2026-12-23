@@ -672,6 +672,26 @@ func TestLargeSessionGoesAfterSmall(t *testing.T) {
 	}
 }
 
+// Прочитанное в корзине идёт в счёт предела: на вторую сессию его не осталось, она ждёт следующего прохода.
+func TestTrashReadsCountAgainstBudget(t *testing.T) {
+	w := newActWorld(t)
+	w.transcript(filepath.Join(filepath.Dir(w.main), "ffffffff-ffff-4fff-8fff-ffffffffffff.jsonl"), "claude", "-p", "last\n")
+	w.mustPass(0)
+	w.backup(w.start.Add(time.Hour))
+	if res := w.mustPass(3 * time.Hour); res.Act.Moved != 2 {
+		t.Fatalf("%s", res.Act)
+	}
+	w.hooks.Budget = 9 // ровно файлы первой сессии
+	for _, at := range []struct {
+		pass    time.Duration
+		deleted int
+	}{{11 * time.Hour, len(w.files())}, {12 * time.Hour, 1}} {
+		if res := w.mustPass(at.pass); res.Act.Deleted != at.deleted {
+			t.Fatalf("%v: %s", at.pass, res.Act)
+		}
+	}
+}
+
 // Хвост непроверенных файлов длиннее предела чтения: готовая сессия переносится, срок корзины действует, сверка идёт дальше.
 func TestUncheckedTailDoesNotStopRemoval(t *testing.T) {
 	w := newActWorld(t)

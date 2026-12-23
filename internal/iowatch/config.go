@@ -56,8 +56,7 @@ type Config struct {
 	Device        string            `toml:"device"`         // диск в /proc/diskstats и /sys/block; пусто — диск под Home, как бы он ни назывался (Config.Disk)
 	Home          string            `toml:"-"`
 	// Посекундный ряд машины — в памяти службы; файл — его копия при остановке.
-	SeriesKeep policy.Duration `toml:"series_keep"` // срок посекундного ряда в памяти
-
+	SeriesKeep          policy.Duration `toml:"series_keep"`      // срок посекундного ряда в памяти
 	EvictorSwapMin      int64           `toml:"evictor_swap_min"` // минимум прироста свопа других групп пользователя для интервала
 	EvictorAnonMin      int64           `toml:"evictor_anon_min"` // минимум прироста anon кандидата для зачёта
 	BtrfsSysfsRoot      string          `toml:"-"`
@@ -78,34 +77,33 @@ func (c *Config) Route() ioroute.Config {
 
 func Default() Config {
 	return Config{
-		Mode:          ModeAlert,
-		Step:          policy.Duration(100 * time.Millisecond),
-		Detail:        policy.Duration(time.Second),
-		DetailIdle:    policy.Duration(5 * time.Second),
-		Ring:          policy.Duration(5 * time.Minute),
-		Trigger:       .5,
-		Gap:           policy.Duration(300 * time.Millisecond),
-		CaseMin:       policy.Duration(500 * time.Millisecond),
-		Context:       policy.Duration(5 * time.Second),
-		AlertMin:      policy.Duration(2 * time.Second),
-		DayAlertMin:   policy.Duration(5 * time.Second),
-		DayStartHour:  9, // в 00 ч сообщения были в 5 из 15 дней, в 01 ч — в 2; ночная работа агентов объясняет эти редкие записи
-		DayEndHour:    24,
-		WeeklyGrowth:  1.0,
-		AlertEvery:    policy.Duration(time.Hour),
-		UrgentMin:     policy.Duration(10 * time.Second),
-		SeriesN:       3,
-		SeriesWindow:  policy.Duration(15 * time.Minute),
-		MachineN:      6,
-		MachineOwners: 3,
-		CrossWindow:   policy.Duration(24 * time.Hour),
-		Tk:            "~/bin/tk",
-		QuietBytes:    1 << 20,
-		CasesKeep:     policy.Duration(14 * 24 * time.Hour),
-		Keep:          policy.Duration(7 * 24 * time.Hour),
-		Wrappers:      []string{"codex", "claude", "bash", "sh", "node", "worker", "python3", "timeout", "conmon"},
-		SeriesKeep:    policy.Duration(24 * time.Hour),
-
+		Mode:                ModeAlert,
+		Step:                policy.Duration(100 * time.Millisecond),
+		Detail:              policy.Duration(time.Second),
+		DetailIdle:          policy.Duration(5 * time.Second),
+		Ring:                policy.Duration(5 * time.Minute),
+		Trigger:             .5,
+		Gap:                 policy.Duration(300 * time.Millisecond),
+		CaseMin:             policy.Duration(500 * time.Millisecond),
+		Context:             policy.Duration(5 * time.Second),
+		AlertMin:            policy.Duration(2 * time.Second),
+		DayAlertMin:         policy.Duration(5 * time.Second),
+		DayStartHour:        9, // в 00 ч сообщения были в 5 из 15 дней, в 01 ч — в 2; ночная работа агентов объясняет эти редкие записи
+		DayEndHour:          24,
+		WeeklyGrowth:        1.0,
+		AlertEvery:          policy.Duration(time.Hour),
+		UrgentMin:           policy.Duration(10 * time.Second),
+		SeriesN:             3,
+		SeriesWindow:        policy.Duration(15 * time.Minute),
+		MachineN:            6,
+		MachineOwners:       3,
+		CrossWindow:         policy.Duration(24 * time.Hour),
+		Tk:                  "~/bin/tk",
+		QuietBytes:          1 << 20,
+		CasesKeep:           policy.Duration(14 * 24 * time.Hour),
+		Keep:                policy.Duration(7 * 24 * time.Hour),
+		Wrappers:            []string{"codex", "claude", "bash", "sh", "node", "worker", "python3", "timeout", "conmon"},
+		SeriesKeep:          policy.Duration(24 * time.Hour),
 		EvictorSwapMin:      1 << 20,
 		EvictorAnonMin:      1 << 20,
 		BtrfsCommitReportMS: 2000,

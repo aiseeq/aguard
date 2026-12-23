@@ -17,10 +17,9 @@ const ProtoVersion = 1
 
 // Запросы.
 const (
-	QueryNow    = "now"    // моментальное состояние (Now); kind от старых клиентов не читается
+	QueryNow    = "now"    // моментальное состояние (Now)
 	QuerySeries = "series" // посекундный ряд с since
-
-	QueryCases = "cases" // сводки случаев с концом не раньше since и учёт покрытия замера
+	QueryCases  = "cases"  // сводки случаев с концом не раньше since и учёт покрытия замера
 )
 
 // Request — запрос: `now`, `series` или `cases`; для последних двух поддерживается `since` в RFC3339.
@@ -28,7 +27,6 @@ type Request struct {
 	V     int    `json:"v"`
 	Q     string `json:"q"`
 	Since string `json:"since,omitempty"` // RFC3339; пусто — всё, что есть
-	Kind  string `json:"kind,omitempty"`
 }
 
 // Answer — ответ: версия, Error или данные запроса. Поля Now — в корне ответа; нет поля series или cases — пусто.

@@ -105,7 +105,7 @@ func TestDiskFactsNamesFromSaid(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.Tail.Started = true // не первый проход: новый файл читается с начала
-	if _, err := said.NewTail(a.projects).Pass(st.Tail, time.Now()); err != nil {
+	if _, err := said.NewTail(a.projects).Pass(st.Tail); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(a.dir("said"), 0o700); err != nil {

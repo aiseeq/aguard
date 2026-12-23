@@ -183,7 +183,6 @@ type app struct {
 	graftIdentities            []orphans.GraftIdentity
 	varTmpLastScan             time.Time // последний редкий обход /var/tmp
 	varTmpRootDir              string    // подменяется в тестах; пусто — /var/tmp
-	agentWritesTmpRootDir      string    // подменяется в тестах; пусто — /tmp
 	varTmpStateLoaded          bool
 	varTmpStateMissing         bool
 	varTmpState                varTmpPersistentState

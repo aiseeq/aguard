@@ -96,7 +96,6 @@ max = "1G"
 clean_older = "72h"
 clean = true
 
-
 # ── memory: пики памяти сессий ───────────────────────────────────────────────
 # Пики сессий: ~/.local/state/aguard/memory/<день>.jsonl,
 # сводка — aguard memory report. Настройка потолка сессии — в конфиге cl.
@@ -118,10 +117,6 @@ scan_cache_interval = "5m" # интервал сохранения; statefile н
 # socket = "/run/user/1000/aguard/aguard.sock"
 # claude = "~/.local/bin/claude"
 # hook_states = "/run/user/1000/chooks/sessions"
-
-
-
-
 
 # Своё сжатие бесед в простое, пока кэш подсказки жив (час от начала запроса). mode = "log" — aguard решает и отвечает
 # cl; "off" — выключено. Отправляет /compact не aguard, а cl (compact_mode, reset_mode в ~/.config/cl/config.json).
@@ -350,7 +345,6 @@ user_freeze_threshold = "2s" # PSI io/memory full или cpu full (some при �
 
 [io.tools]             # имя процесса → хозяин тикета инструмента; письма о вреде идут хозяину его cgroup
 tl = "akit-master"
-
 
 # Сломанный путь graft на PC: событие из jsonl, письмо мастеру-владельцу и сводка лиду при нескольких мастерах.
 # Старый файл при первом проходе только отмечается; новые строки читаются с сохранённого смещения.

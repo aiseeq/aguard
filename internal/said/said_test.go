@@ -75,7 +75,7 @@ func TestTailAndCollect(t *testing.T) {
 	if err := fh.Close(); err != nil {
 		t.Fatal(err)
 	}
-	evs, err := tl.Pass(st.Tail, time.Now())
+	evs, err := tl.Pass(st.Tail)
 	if err != nil {
 		t.Fatal(err)
 	}

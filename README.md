@@ -1,6 +1,6 @@
 # aguard
 
-`aguard` is a per-user daemon that watches Claude Code sessions and their child processes, along with the machine they run on. It records resource use and pressure, orphaned processes, `/tmp` usage, memory and disk growth, I/O stalls, forgotten background commands, agent waits and failures, context compaction, and scheduled overnight runs. It is designed to observe and report by default; it does not impose memory limits or routinely stop work. Alerts are sent as messages to agent sessions.
+`aguard` is a per-user daemon that watches Claude Code sessions and their child processes, along with the machine they run on. It records resource use and pressure, orphaned processes, `/tmp` usage, memory and disk growth, I/O stalls, forgotten background commands, and scheduled overnight runs. It is designed to observe and report by default; it does not impose memory limits or routinely stop work. Alerts are sent as messages to agent sessions.
 
 The daemon runs as a [systemd user service](deploy/aguard.service). Shared session and process handling uses [`github.com/aiseeq/akit`](go.mod). The design and implementation notes are in [docs/design.md](docs/design.md) and [docs/spec.md](docs/spec.md) (in Russian).
 
