@@ -141,11 +141,8 @@ func parseLoadavgRunnable(data []byte) (int64, error) {
 
 // parseVMStat — pswpin, pswpout, pgmajfault из /proc/vmstat.
 func parseVMStat(data []byte) (in, out, maj int64, err error) {
-	var parseErr error
+	var badKey, badRaw []byte
 	pressure.ScanVMStat(data, func(record pressure.ProcRecord) {
-		if parseErr != nil {
-			return
-		}
 		var dst *int64
 		switch {
 		case bytes.Equal(record.Key, []byte("pswpin")):
@@ -158,13 +155,15 @@ func parseVMStat(data []byte) (in, out, maj int64, err error) {
 			return
 		}
 		if record.State != pressure.Valid || !record.IntOK {
-			parseErr = fmt.Errorf("vmstat %s: неверное число %q", record.Key, record.Raw)
+			if badKey == nil {
+				badKey, badRaw = record.Key, record.Raw
+			}
 			return
 		}
 		*dst = record.Int
 	})
-	if parseErr != nil {
-		return 0, 0, 0, parseErr
+	if badKey != nil {
+		return 0, 0, 0, fmt.Errorf("vmstat %s: неверное число %q", badKey, badRaw)
 	}
 	return in, out, maj, nil
 }

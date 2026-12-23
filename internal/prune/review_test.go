@@ -320,7 +320,7 @@ func TestTicketStatusesProtectOnlyOpenCandidates(t *testing.T) {
 	open := []struct{ id, status string }{
 		{oldID, "открыт"}, {otherID, "в работе"}, {thirdID, "ждёт"}, {fourthID, "на проверке"},
 	}
-	for _, item := range append(open, struct{ id, status string }{fifthID, "закрыт"}) {
+	for _, item := range append(open, struct{ id, status string }{fifthID, "готово"}) {
 		if item.id != oldID && item.id != otherID {
 			makeOldSession(t, c.Root, item.id, now)
 		}
@@ -492,7 +492,7 @@ func TestReferencesRefreshDropsClosedTicketReference(t *testing.T) {
 	if !refs.TicketIDs()[oldID] {
 		t.Fatal("initial open ticket reference missing")
 	}
-	if err := os.WriteFile(ticket, []byte("Статус: закрыт\n"+oldID), 0o600); err != nil {
+	if err := os.WriteFile(ticket, []byte("Статус: готово\n"+oldID), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	newer := now.Add(time.Second)

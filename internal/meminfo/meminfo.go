@@ -15,17 +15,16 @@ func Parse(data []byte, keys ...string) (map[string]int64, error) {
 		wanted[key] = true
 	}
 	values := make(map[string]int64, len(keys))
-	var parseErr error
+	var badKey, badRaw []byte
 	pressure.ScanMeminfo(data, func(record pressure.ProcRecord) {
-		if parseErr != nil {
-			return
-		}
 		key := string(record.Key) + ":"
 		if !wanted[key] {
 			return
 		}
 		if record.State != pressure.Valid || !record.IntOK || record.Int < 0 {
-			parseErr = fmt.Errorf("%s: invalid value %q", key, record.Raw)
+			if badKey == nil {
+				badKey, badRaw = record.Key, record.Raw
+			}
 			return
 		}
 		n := record.Int
@@ -34,8 +33,8 @@ func Parse(data []byte, keys ...string) (map[string]int64, error) {
 		}
 		values[key] = n
 	})
-	if parseErr != nil {
-		return nil, parseErr
+	if badKey != nil {
+		return nil, fmt.Errorf("%s: invalid value %q", string(badKey)+":", badRaw)
 	}
 	missing := 0
 	for _, key := range keys {
