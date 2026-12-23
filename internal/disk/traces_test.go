@@ -514,7 +514,7 @@ func TestScratchpadOfLiveSessionIsNotOutlived(t *testing.T) {
 	old := Usage{Bytes: 2 * gb, Changed: now.Add(-16 * 24 * time.Hour)}
 	f := &Facts{Live: map[string]bool{"id-live": true}, Names: map[string]string{"id-live": "alpha", "id-dead": "beta"}}
 	f.AddScratchpads(map[string]map[string]bool{"claude-1000/s/111111111111": {"id-dead": true, "id-live": true},
-		"claude-1000/s/222222222222": {"id-dead": true}}, now)
+		"claude-1000/s/222222222222": {"id-dead": true}})
 	owner := func(string) (string, string) { return "owner", "test" }
 	traces := c.FindTraces(now, []string{live, dead}, map[string]Usage{live: old, dead: old}, f, owner)
 	if len(traces) != 1 || traces[0].Path != dead || !traces[0].Outlived || traces[0].Producer != "beta" {
@@ -525,8 +525,8 @@ func TestScratchpadOfLiveSessionIsNotOutlived(t *testing.T) {
 	}
 }
 
-// Просрочка scratchpad — старше ScratchLife и суточного запаса. Папка s/<N>, которую индекс не назвал, может быть у живой
-// сессии: до срока она не след, без индекса — тоже.
+// Просрочка scratchpad — старше ScratchLife и суточного запаса. Папка s/<N> без хозяина может быть у живой
+// сессии: до срока она не след, а если папки сессий не прочитаны — никогда.
 func TestScratchpadOutlivesConfiguredLife(t *testing.T) {
 	const day = 24 * time.Hour
 	owned := map[string]map[string]bool{"claude-1000/s/333333333333": {"id-dead": true}}
@@ -534,18 +534,16 @@ func TestScratchpadOutlivesConfiguredLife(t *testing.T) {
 		name            string
 		dir             string
 		age             time.Duration
-		owners          map[string]map[string]bool // nil — индекса нет
+		owners          map[string]map[string]bool // nil — папки сессий не прочитаны
 		trace, outlived bool
 	}{
 		{"старше 7 суток, срок не вышел", "s/333333333333", 10 * day, owned, true, false},
 		{"внутри запаса", "s/333333333333", 14*day + 12*time.Hour, owned, true, false},
 		{"срок и запас вышли", "s/333333333333", 15*day + time.Hour, owned, true, true},
-		{"менялась до записи индекса", "s/333333333333", day + time.Hour, owned, true, false},
-		{"менялась после записи индекса: в ней новая сессия", "s/333333333333", day - time.Hour, owned, false, false},
 		{"хозяин не назван, срок не вышел", "s/444444444444", 10 * day, owned, false, false},
 		{"хозяин не назван, срок вышел", "s/444444444444", 16 * day, owned, true, true},
-		{"индекса нет", "s/444444444444", 16 * day, nil, false, false},
-		{"имя папки — id сессии, индекса нет", "-home-x/55555555-5555-4555-8555-555555555555", 16 * day, nil, true, true},
+		{"папки сессий не прочитаны", "s/444444444444", 16 * day, nil, false, false},
+		{"имя папки — id сессии, папки сессий не прочитаны", "-home-x/55555555-5555-4555-8555-555555555555", 16 * day, nil, true, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			home := t.TempDir()
@@ -555,7 +553,7 @@ func TestScratchpadOutlivesConfiguredLife(t *testing.T) {
 			path := filepath.Join(home, "claude-tmp/claude-1000", c.dir)
 			f := &Facts{Live: map[string]bool{}, Names: map[string]string{}}
 			if c.owners != nil {
-				f.AddScratchpads(c.owners, now.Add(-day))
+				f.AddScratchpads(c.owners)
 			}
 			traces := cfg.FindTraces(now, []string{path}, map[string]Usage{path: {Bytes: 2 * gb, Changed: now.Add(-c.age)}}, f,
 				func(string) (string, string) { return "owner", "test" })

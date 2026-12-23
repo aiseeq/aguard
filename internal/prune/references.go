@@ -1,14 +1,12 @@
 package prune
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -16,55 +14,29 @@ import (
 	"github.com/aiseeq/akit/v2/taskstate"
 )
 
-const transcriptOverlap = 512 // project component is capped by NAME_MAX; keeps full paths across read chunks.
-
-var scratchpadIDRE = regexp.MustCompile(`(?i)claude-tmp/claude-1000/[^/\\\s"'<>]+/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:/|["'<>!#\\\s,})\x60.:;\]|&*?])`)
-
 type referenceFile struct {
 	mtime time.Time
 	size  int64
 	info  os.FileInfo
 }
 
-// References holds the open-ticket view and the transcript index. Refresh stats paths, rereads only tickets
-// changed since their last indexed version and reads only what was appended to transcripts.
+// References holds the open-ticket view. Refresh stats paths and rereads only changed tickets.
 type References struct {
-	home, projects, state string
-	since                 time.Time
-	ticketFiles           map[string]referenceFile
-	ticketByFile          map[string]map[string]bool
-	ticketIDs             map[string]bool
-	transcriptIDs         map[string]bool
-	owners                map[string]map[string]bool
-	index                 *transcriptIndex
+	home         string
+	ticketFiles  map[string]referenceFile
+	ticketByFile map[string]map[string]bool
+	ticketIDs    map[string]bool
 }
 
-// NewReferencesState reads open tickets and transcripts; the transcript index is kept in the file state
-// between passes ("" keeps it in memory only).
-// The index is saved even when the pass stops early, so a long first read goes on from where it stopped.
-func NewReferencesState(ctx context.Context, home, projects, state string, since time.Time, yield func(context.Context) error) (*References, error) {
-	index, err := loadTranscriptIndex(state)
-	if err != nil {
-		return nil, err
-	}
-	index.tmp = filepath.Join(home, ".cache", "claude-tmp") // as config sets prune.Config.Root
+// NewReferences reads open tickets.
+func NewReferences(ctx context.Context, home string, yield func(context.Context) error) (*References, error) {
 	r := &References{
-		home: home, projects: projects, state: state, since: since,
+		home:        home,
 		ticketFiles: map[string]referenceFile{}, ticketByFile: map[string]map[string]bool{},
-		ticketIDs: map[string]bool{}, transcriptIDs: map[string]bool{}, owners: map[string]map[string]bool{},
-		index: index,
+		ticketIDs: map[string]bool{},
 	}
 	if err := r.scanTickets(ctx, yield); err != nil {
 		return nil, err
-	}
-	scanErr := r.scanTranscripts(ctx, yield)
-	if state != "" {
-		if err := index.save(state); err != nil {
-			return nil, errors.Join(scanErr, err)
-		}
-	}
-	if scanErr != nil {
-		return nil, scanErr
 	}
 	return r, nil
 }
@@ -90,22 +62,8 @@ func OpenTicketAgentDataReferences(ctx context.Context, home string, yield func(
 	return refs, err
 }
 
-func (r *References) TranscriptIDs() map[string]bool { return r.transcriptIDs }
-
-// ScratchpadOwners maps "claude-1000/s/<N>" to the sessions whose main or subagent transcripts name it.
-func (r *References) ScratchpadOwners() map[string]map[string]bool { return r.owners }
-
-// IndexDropped says why the saved transcript index was not used and every transcript was read again ("" if it was used).
-func (r *References) IndexDropped() string { return r.index.dropped }
-
-// TranscriptBytesRead counts transcript bytes read since the snapshot was made, refreshes included.
-func (r *References) TranscriptBytesRead() int64 { return r.index.bytesRead }
-
 func (r *References) Refresh(ctx context.Context, yield func(context.Context) error) error {
-	if err := r.scanTickets(ctx, yield); err != nil {
-		return err
-	}
-	return r.scanTranscripts(ctx, yield)
+	return r.scanTickets(ctx, yield)
 }
 
 func (r *References) scanTickets(ctx context.Context, yield func(context.Context) error) error {
@@ -140,28 +98,12 @@ func (r *References) scanTickets(ctx context.Context, yield func(context.Context
 	return nil
 }
 
-func (r *References) scanTranscripts(ctx context.Context, yield func(context.Context) error) error {
-	if err := r.index.update(ctx, r.projects, yield); err != nil {
-		return err
-	}
-	r.transcriptIDs, r.owners = r.index.mentions(r.since), r.index.owners()
-	return nil
-}
-
 func newReferenceFile(info os.FileInfo) referenceFile {
 	return referenceFile{mtime: info.ModTime(), size: info.Size(), info: info}
 }
 
 func referenceFileChanged(old referenceFile, current os.FileInfo) bool {
 	return !old.mtime.Equal(current.ModTime()) || old.size != current.Size() || !os.SameFile(old.info, current)
-}
-
-func transcriptFilenameID(path string) string {
-	name := strings.TrimSuffix(filepath.Base(path), ".jsonl")
-	if !uuidRE.MatchString(name) {
-		return ""
-	}
-	return strings.ToLower(name)
 }
 
 func unionReferenceIDs(files map[string]map[string]bool) map[string]bool {
@@ -286,42 +228,6 @@ func walkTicketTree(ctx context.Context, root string, yield func(context.Context
 		return fmt.Errorf("scan tickets under %s: %w", root, err)
 	}
 	return nil
-}
-
-// scanFreshTranscript adds to ids what one whole transcript names: session UUIDs of claude-1000 paths and
-// claude-1000/s/<N> scratchpads.
-func scanFreshTranscript(ctx context.Context, path string, yield func(context.Context) error, ids map[string]bool) (retErr error) {
-	in, err := os.Open(path)
-	if err != nil {
-		return fmt.Errorf("open transcript %s: %w", path, err)
-	}
-	defer func() {
-		if err := in.Close(); err != nil {
-			retErr = errors.Join(retErr, fmt.Errorf("close transcript %s: %w", path, err))
-		}
-	}()
-	return scanTranscriptStream(ctx, path, in, yield, func(buffer []byte, _ int64) {
-		collectTranscriptRefs(buffer, ids, map[string]bool{})
-	})
-}
-
-// collectTranscriptRefs adds to mentions every claude-1000/s/<N> scratchpad the text names by the rule of
-// eachScratchpadMention and the session UUIDs of claude-1000 paths, and to scratchpads every claude-1000/s/<N>
-// named as "scratchpadDirectory". The last two need "-1000/" in the text.
-func collectTranscriptRefs(buffer []byte, mentions, scratchpads map[string]bool) {
-	eachScratchpadMention(buffer, func(name []byte) bool {
-		mentions[scratchpadRefPrefix+string(name)] = true
-		return true
-	})
-	if !bytes.Contains(buffer, []byte("-1000/")) {
-		return
-	}
-	for _, match := range scratchpadIDRE.FindAllSubmatchIndex(buffer, -1) {
-		mentions[strings.ToLower(string(buffer[match[2]:match[3]]))] = true
-	}
-	for _, match := range scratchpadDirectoryRE.FindAllSubmatchIndex(buffer, -1) {
-		scratchpads[scratchpadRefPrefix+string(buffer[match[2]:match[3]])] = true
-	}
 }
 
 func collectTicketFile(path string, ids map[string]bool) error {

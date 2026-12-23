@@ -37,6 +37,7 @@ Run `aguard` without arguments to print the full usage, flags, and subcommands.
 - `aguard restart wave` shows how the first restart on the installed Claude Code version went; after a failed one all restarts stop until `aguard restart wave -clear [-why TEXT]`.
 - `aguard transcript-rotate -dry-run` compares closed transcripts with their copies in ClickHouse and, in the mode `act` or with `-act`, shows what would move to the trash; `-restore ID` takes a session out of the trash.
 - `aguard disk tick`, `retro`, `traces`, and `report` inspect disk growth and retained work traces, including historical estimates.
+- The nightly `claude-tmp` pass applies the session cleanup rule to `claude-1000/s/<12 digits>` and project UUID folders: no owner process or live registry entry, no live session naming the folder, an owner transcript older than the configured age when present, no open file or process cwd, no open ticket link, and tree mtime older than the age (future file mtimes use ctime). It rechecks all five conditions before deletion.
 - `aguard said tick` classifies configured session messages; `report` summarizes classifications and usage.
 - `aguard bgtask tick` checks for forgotten background commands.
 - `aguard cpu tick` samples CPU pressure and runnable work on configured hosts.
