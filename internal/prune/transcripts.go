@@ -202,6 +202,21 @@ func (x *transcriptIndex) owners() map[string]map[string]bool {
 	return owners
 }
 
+// ScratchpadOwners — сессии, чьи транскрипты называют s/<N>, по сохранённому индексу ночной уборки: «s/<N>» → id сессий.
+func ScratchpadOwners(state string) (map[string]map[string]bool, error) {
+	index, err := loadTranscriptIndex(state)
+	if err != nil {
+		return nil, err
+	}
+	if index.dropped != "" {
+		return nil, fmt.Errorf("transcript index %s: %s", state, index.dropped)
+	}
+	if len(index.Files) == 0 {
+		return nil, fmt.Errorf("transcript index %s: нет ни одного транскрипта", state)
+	}
+	return index.owners(), nil
+}
+
 func fileIdentity(info fs.FileInfo) (dev, ino uint64) {
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		return st.Dev, st.Ino
