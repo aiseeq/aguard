@@ -756,6 +756,9 @@ func (w *selinuxWatch) recipient(l *selinux.Letter, lead string, alive map[strin
 	return name
 }
 
+// sessionTmp — временная папка сессии по прежнему пути, с UUID.
+var sessionTmp = regexp.MustCompile(`/claude-tmp/claude-\d+/(-[^/ ]+)/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:/|$| )`)
+
 // scratchNumber — временная папка сессии: …/claude-tmp/claude-<uid>/s/<номер>/.
 var scratchNumber = regexp.MustCompile(`/claude-tmp/claude-\d+/s/(\d{12})(?:/|$)`)
 
@@ -792,7 +795,6 @@ func (w *selinuxWatch) hint(target string, alive map[string]session.Info) string
 		return "файл сессии " + name
 	}
 	if m := sessionTmp.FindStringSubmatch(target); m != nil {
-
 		return "файл сессии " + m[2] + " проекта " + m[1] + ", среди живых её нет"
 	}
 	jobs := w.a.workerJobs()

@@ -74,23 +74,3 @@ func StateBudget[T any](t testing.TB, cycles int, budget int64, path string, wan
 		return update(state, cycle)
 	})
 }
-
-// ThreeKeys выбирает три циклически сменяемых ключа для тестов смещений.
-func ThreeKeys(cycle int, keys []string, update func(string)) {
-	for i := range 3 {
-		update(keys[(cycle*7+i)%len(keys)])
-	}
-}
-
-// CheckCount загружает состояние и проверяет ожидаемое число записей.
-func CheckCount[T any](t testing.TB, path string, load func(string) (*T, error), count func(*T) int, want int) *T {
-	t.Helper()
-	state, err := load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := count(state); got != want {
-		t.Fatalf("записей %d, ждали %d", got, want)
-	}
-	return state
-}

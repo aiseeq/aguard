@@ -31,14 +31,6 @@ func (b *queueBench) captureLog() *strings.Builder {
 	return &log
 }
 
-func (b *queueBench) ageGate(t *testing.T) {
-	t.Helper()
-	stale := time.Now().Add(-2 * time.Hour) // без смены open файл обновляется раз в час
-	if err := os.Chtimes(b.c.Queue.Gate, stale, stale); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func (b *queueBench) statePath() string { return filepath.Join(b.a.dir("queue"), "state.json") }
 
 // Битый state.json не останавливает CRIT: файл отложен для разбора, проход идёт с пустого состояния, предупреждение в журнале.

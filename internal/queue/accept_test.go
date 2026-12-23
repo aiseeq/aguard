@@ -10,8 +10,6 @@ import (
 
 // Приёмка тикета queue-order-guard: написана мастером до кода, боец её не правит.
 
-var plus2 = time.FixedZone("+02", 2*3600)
-
 func at(s string) time.Time {
 	t, err := time.Parse(time.RFC3339, s)
 	if err != nil {

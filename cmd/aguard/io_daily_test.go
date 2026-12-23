@@ -126,7 +126,6 @@ func TestIODailySaveStopWaitsForPreviousDayFile(t *testing.T) {
 	s.coverPath = filepath.Join(dir, "coverage.json")
 	s.seriesPath = filepath.Join(dir, "series.jsonl")
 	s.dailyPath = filepath.Join(dir, "graft-mem-daily.jsonl")
-	s.evictorPath = filepath.Join(dir, "evictors.jsonl")
 	date := "2026-11-14"
 	at := time.Date(2026, 11, 14, 23, 59, 59, 0, time.Local)
 	s.dailySamples = append(s.dailySamples, iowatch.DailySample{At: at, AvailablePlusGraft: 2<<30 + 10<<20, GraftSliceMem: 10 << 20})

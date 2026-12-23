@@ -4,7 +4,6 @@ import (
 	"strings"
 
 	"github.com/aiseeq/aguard/internal/guide"
-	"github.com/aiseeq/aguard/internal/ioroute"
 	"github.com/aiseeq/aguard/internal/queue"
 	"github.com/aiseeq/aguard/internal/remotebroken"
 )
@@ -68,13 +67,6 @@ func codexGuideKind() guide.Kind {
 	return "codex.rejected"
 }
 
-func ticketNoteGuideKind(watcher string) guide.Kind {
-	if watcher == "io" {
-		return "io.ticket_note"
-	}
-	return "disk.ticket_note"
-}
-
 func remoteGuideKind(n remotebroken.Notice) guide.Kind {
 	switch {
 	case n.Summary:
@@ -85,27 +77,6 @@ func remoteGuideKind(n remotebroken.Notice) guide.Kind {
 		return "remote.owner"
 	default:
 		return "remote.other"
-	}
-}
-
-func ioGuideKind(why ioroute.Why) guide.Kind {
-	switch why {
-	case ioroute.WhyUrgent:
-		return "io.urgent"
-	case ioroute.WhyOffline:
-		return "io.offline"
-	case ioroute.WhyVictim:
-		return "io.victim"
-	case ioroute.WhyNoOwner:
-		return "io.no_owner"
-	case ioroute.WhyMachine:
-		return "io.machine"
-	case ioroute.WhyCross:
-		return "io.cross"
-	case ioroute.WhyAfter:
-		return "io.after_pause"
-	default:
-		return "io.other"
 	}
 }
 

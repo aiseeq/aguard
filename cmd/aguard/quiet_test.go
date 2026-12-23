@@ -19,7 +19,6 @@ import (
 	"github.com/aiseeq/aguard/internal/activity"
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/disk"
-	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/night"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/queue"
@@ -980,16 +979,6 @@ func TestQuietDiskDoesNotWarnOrRecordFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertQuietAccounting(t, a, log, "disk")
-}
-
-func TestQuietIOAlertDoneDoesNotWarnOrRecordFailure(t *testing.T) {
-	a, log := quietObservedApp(t)
-	writeQuietState(t, a, time.Now().Add(time.Hour))
-	_ = liveLead(t, a)
-	cfg := iowatch.Default()
-	cfg.Mode, cfg.Lead = iowatch.ModeAlert, "lead"
-	a.ioSend(cfg, "lead", "io.urgent", "срочно", "aguard io: фриз", 2500)
-	assertQuietAccounting(t, a, log, "io")
 }
 
 func TestQuietTmpDoesNotWarnOrRecordSendFailure(t *testing.T) {

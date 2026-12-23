@@ -32,7 +32,7 @@ Run `aguard` without arguments to print the full usage, flags, and subcommands.
 - `aguard orphans tick` checks for processes left by ended Claude Code sessions. Run with `-dry-run` to inspect a pass.
 - `aguard tmp tick`, `report`, and `send-test` check `/tmp`, summarize recorded usage, or verify message delivery.
 - `aguard rm [--batch N] [--dirty BYTES] [--psi PERCENT] [--wait DURATION] PATH...` removes only the named paths in batches and waits for IO pressure; it refuses `/`, `$HOME` and its ancestors, paths outside `$HOME`, `/tmp`, and `/var/tmp`, and requires every entry to belong to the current uid. Defaults come from `[remove]` (2000 files, 64 MiB Dirty+Writeback, PSI io full avg10 below 1%, at most 30 s per wait).
-- `aguard memory tick` samples session memory; `report` reviews the recorded peaks; `evictors [-since 24h] [-top 15] [-json]` ranks anon-growth candidates during intervals when other cgroups in the user's slice gained swap.
+- `aguard memory tick` samples session memory; `report` reviews the recorded peaks.
 - `aguard restart ask -pid N` asks whether `cl` may restart a session; useful for inspecting one decision.
 - `aguard restart wave` shows how the first restart on the installed Claude Code version went; after a failed one all restarts stop until `aguard restart wave -clear [-why TEXT]`.
 - `aguard transcript-rotate -dry-run` compares closed transcripts with their copies in ClickHouse and, in the mode `act` or with `-act`, shows what would move to the trash; `-restore ID` takes a session out of the trash.
@@ -64,7 +64,7 @@ The daemon reads `~/.config/aguard/config.toml` and reloads it on each observer 
 - `[disk]`: disk growth, free-space, and trace observation; record walks run after a notable free-space change, with a maximum interval; decisions are logged by default.
 - `[bgtask]`: detection thresholds for forgotten background commands; alerts are enabled by default.
 - `[cpu]`: CPU pressure sampling and alert routing; alerts are enabled by default.
-- `[io]`: I/O and memory pressure stall sampling; freezes are routed to the culprit's owner (letter when harm is ongoing, otherwise a `tk` ticket in its project); `aguard io route` replays the routing over saved cases.
+- `[io]`: I/O and memory pressure stall sampling; cases and their culprits are kept for `aguard io report`, no letters or tickets are sent.
 - `[remove]`: shared batch size and Dirty+Writeback, PSI io full avg10, and wait limits used by automated and manual bulk deletion.
 - `[remote]`: detection of remote graft failures; alerts are enabled by default.
 - `[codex]`: Codex weekly limit forecast; notices the lead before an early 100% and at 100%; alerts are enabled by default.

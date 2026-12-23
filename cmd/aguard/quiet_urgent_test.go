@@ -12,7 +12,6 @@ import (
 	"github.com/aiseeq/aguard/internal/activity"
 	"github.com/aiseeq/aguard/internal/ceiling"
 	"github.com/aiseeq/aguard/internal/cpuwatch"
-	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/sigguard"
 	"github.com/aiseeq/akit/v2/session"
 )
@@ -122,17 +121,6 @@ func TestQuietCpuLetterWaitsForEnd(t *testing.T) {
 	if msg := letter(t, got, "перегрузка после тишины"); !strings.Contains(msg, "aguard: ноут перегружен") {
 		t.Fatalf("письмо о перегрузке: %q", msg)
 	}
-}
-
-// Письмо io в тишине не уходит.
-func TestQuietIOLetterDropped(t *testing.T) {
-	a, _ := quietObservedApp(t)
-	writeQuietState(t, a, time.Now().Add(time.Hour))
-	got := liveLead(t, a)
-	cfg := iowatch.Default()
-	cfg.Mode, cfg.Lead = iowatch.ModeAlert, "lead"
-	a.ioSend(cfg, "lead", "io.urgent", "срочно", "aguard io: фриз", 2500)
-	noLetter(t, got, "io в тишине")
 }
 
 // aguard quiet -h — справка с тремя группами писем и строкой о busy --quiet, без ошибки.

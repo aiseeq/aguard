@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -13,11 +12,7 @@ import (
 
 func TestIOReportWindowCountersAndJSONContract(t *testing.T) {
 	a, out := testIOApp(t)
-	a.sudoJournalSource = func(context.Context, string, string, ...string) ([]journalRecord, error) {
-		return nil, nil
-	}
 	base := time.Now().Round(0).Truncate(time.Second)
-	outsideStart, outsideEnd := base.Add(-5*time.Hour), base.Add(-4*time.Hour)
 	insideStart, insideEnd := base.Add(-2*time.Hour), base.Add(-time.Hour)
 	cases := []iowatch.Case{
 		{Start: base.Add(-6 * time.Hour), DurMS: 3000, Culprits: &iowatch.Culprit{Main: "session-c101.scope"}},
@@ -31,14 +26,6 @@ func TestIOReportWindowCountersAndJSONContract(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := a.ioReport(context.Background(), path, false, outsideStart, outsideEnd, 0, "", false); err != nil {
-		t.Fatal(err)
-	}
-	if got := out.String(); !strings.Contains(got, "root session-c*: сопоставлено 0 из 0 случаев") {
-		t.Fatalf("пустое окно не обнулило счётчики:\n%s", got)
-	}
-
-	out.Reset()
 	if err := a.ioReport(context.Background(), path, false, insideStart, insideEnd, 0, "", true); err != nil {
 		t.Fatal(err)
 	}

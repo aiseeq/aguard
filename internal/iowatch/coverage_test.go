@@ -34,41 +34,41 @@ func coverSum(t *testing.T, c Coverage) {
 // Служба стояла час в середине окна: пробел not_running ровно на этот час, остальное покрыто.
 func TestCoverServiceStoppedPart(t *testing.T) {
 	c := NewCoverer(CoverRecord{}, coverT0)
-	coverMarks(c, coverT0, coverT0.Add(time.Hour), 10*time.Second, ModeAlert)
+	coverMarks(c, coverT0, coverT0.Add(time.Hour), 10*time.Second, ModeLog)
 	c.Break() // остановка службы
-	coverMarks(c, coverT0.Add(2*time.Hour), coverT0.Add(3*time.Hour), 10*time.Second, ModeAlert)
+	coverMarks(c, coverT0.Add(2*time.Hour), coverT0.Add(3*time.Hour), 10*time.Second, ModeLog)
 	got := Cover(c.Record(coverT0.Add(3*time.Hour)), CoverService, coverT0, coverT0.Add(3*time.Hour), coverT0.Add(-14*24*time.Hour))
 	coverSum(t, got)
 	want := []Gap{{From: coverT0.Add(time.Hour), To: coverT0.Add(2 * time.Hour), Why: GapNotRunning}}
-	if !reflect.DeepEqual(got.Gaps, want) || got.CoveredMS != (2*time.Hour).Milliseconds() || !reflect.DeepEqual(got.Modes, []string{ModeAlert}) {
+	if !reflect.DeepEqual(got.Gaps, want) || got.CoveredMS != (2*time.Hour).Milliseconds() || !reflect.DeepEqual(got.Modes, []string{ModeLog}) {
 		t.Fatalf("покрытие: %+v", got)
 	}
 }
 
 // Порог разрыва — CoverGapMax по стенным часам: шаг через него ровно — тот же интервал, дальше — новый с
-// пробелом; перезапуск цикла (Break) — новый интервал и без паузы; смена режима без паузы — новый
-// интервал встык.
+// пробелом; перезапуск цикла (Break) — новый интервал и без паузы; смена режима без паузы —
+// новый интервал.
 func TestCoverGapThresholdBreakAndMode(t *testing.T) {
 	c := NewCoverer(CoverRecord{}, coverT0)
-	c.Mark(coverT0, ModeAlert)
-	c.Mark(coverT0.Add(CoverGapMax), ModeAlert)
+	c.Mark(coverT0, ModeLog)
+	c.Mark(coverT0.Add(CoverGapMax), ModeLog)
 	if r := c.Record(coverT0.Add(time.Hour)); len(r.Spans) != 1 || !r.Spans[0].To.Equal(coverT0.Add(CoverGapMax)) {
 		t.Fatalf("шаг через порог ровно: %+v", r.Spans)
 	}
 	far := coverT0.Add(2*CoverGapMax + time.Millisecond)
-	c.Mark(far, ModeAlert)
+	c.Mark(far, ModeLog)
 	if r := c.Record(coverT0.Add(time.Hour)); len(r.Spans) != 2 || !r.Spans[1].From.Equal(far) {
 		t.Fatalf("шаг дальше порога: %+v", r.Spans)
 	}
 	c.Break()
-	c.Mark(far.Add(100*time.Millisecond), ModeAlert)
+	c.Mark(far.Add(100*time.Millisecond), ModeLog)
 	if r := c.Record(coverT0.Add(time.Hour)); len(r.Spans) != 3 || !r.Spans[2].From.Equal(far.Add(100*time.Millisecond)) {
 		t.Fatalf("перезапуск цикла: %+v", r.Spans)
 	}
 	at := far.Add(200 * time.Millisecond)
-	c.Mark(at, ModeLog)
+	c.Mark(at, ModeOff)
 	r := c.Record(coverT0.Add(time.Hour))
-	if len(r.Spans) != 4 || r.Spans[3].Mode != ModeLog || !r.Spans[3].From.Equal(far.Add(100*time.Millisecond)) || !r.Spans[2].To.Equal(r.Spans[3].From) {
+	if len(r.Spans) != 4 || r.Spans[3].Mode != ModeOff || !r.Spans[3].From.Equal(at) {
 		t.Fatalf("смена режима: %+v", r.Spans)
 	}
 }
@@ -86,7 +86,7 @@ func TestCoverModeOff(t *testing.T) {
 	}
 	// между off и замером — не встык: замер с первого шага, off — с первого прохода
 	c.Mark(coverT0.Add(2*time.Hour+5*time.Second), ModeOff)
-	c.Mark(coverT0.Add(2*time.Hour+15*time.Second), ModeAlert)
+	c.Mark(coverT0.Add(2*time.Hour+15*time.Second), ModeLog)
 	if r := c.Record(coverT0.Add(3 * time.Hour)); len(r.Spans) != 4 || !r.Spans[2].From.Equal(coverT0.Add(2*time.Hour+5*time.Second)) ||
 		!r.Spans[3].From.Equal(coverT0.Add(2*time.Hour+15*time.Second)) {
 		t.Fatalf("off ↔ замер: %+v", r.Spans)
@@ -104,7 +104,7 @@ const ioReloadTestEvery = 10 * time.Second
 // интервалы старше ещё не срезаны.
 func TestCoverBeforeKeep(t *testing.T) {
 	c := NewCoverer(CoverRecord{}, coverT0)
-	coverMarks(c, coverT0, coverT0.Add(3*time.Hour), 30*time.Second, ModeAlert)
+	coverMarks(c, coverT0, coverT0.Add(3*time.Hour), 30*time.Second, ModeLog)
 	keepFrom := coverT0.Add(time.Hour)
 	got := Cover(c.Record(coverT0.Add(3*time.Hour)), CoverFile, coverT0, coverT0.Add(3*time.Hour), keepFrom)
 	coverSum(t, got)
@@ -119,7 +119,7 @@ func TestCoverBeforeKeep(t *testing.T) {
 		t.Fatalf("окно глубже границы: %+v", deep)
 	}
 	// срез в памяти: интервалы целиком до границы уходят, задевшие — обрезаются, начало учёта — не раньше границы
-	old := NewCoverer(CoverRecord{Start: coverT0.Add(-time.Hour), Spans: []Span{{From: coverT0.Add(-time.Hour), To: coverT0.Add(-30 * time.Minute), Mode: ModeAlert}}}, coverT0)
+	old := NewCoverer(CoverRecord{Start: coverT0.Add(-time.Hour), Spans: []Span{{From: coverT0.Add(-time.Hour), To: coverT0.Add(-30 * time.Minute), Mode: ModeLog}}}, coverT0)
 	old.Trim(keepFrom)
 	if r := old.Record(coverT0); len(r.Spans) != 0 {
 		t.Fatalf("интервал целиком до границы остался: %+v", r.Spans)
@@ -140,8 +140,8 @@ func TestCoverNoRecord(t *testing.T) {
 		t.Fatalf("без учёта: %+v", none)
 	}
 	c := NewCoverer(CoverRecord{}, coverT0.Add(30*time.Minute))
-	c.Mark(coverT0.Add(40*time.Minute), ModeAlert)
-	c.Mark(coverT0.Add(time.Hour), ModeAlert) // разрыв: интервал с 40-й минуты
+	c.Mark(coverT0.Add(40*time.Minute), ModeLog)
+	c.Mark(coverT0.Add(time.Hour), ModeLog) // разрыв: интервал с 40-й минуты
 	got := Cover(c.Record(coverT0.Add(time.Hour)), CoverService, coverT0, coverT0.Add(time.Hour), coverT0.Add(-24*time.Hour))
 	coverSum(t, got)
 	want := []Gap{
@@ -177,7 +177,7 @@ func TestCoverNestedAndOffAfterGap(t *testing.T) {
 		f, e := m(from, to)
 		return Gap{From: f, To: e, Why: why}
 	}
-	rec := CoverRecord{Start: coverT0, Spans: []Span{span(0, 10, ModeAlert), span(2, 5, ModeAlert), span(20, 30, ModeAlert), span(40, 50, ModeOff)}}
+	rec := CoverRecord{Start: coverT0, Spans: []Span{span(0, 10, ModeLog), span(2, 5, ModeLog), span(20, 30, ModeLog), span(40, 50, ModeOff)}}
 	got := Cover(rec, CoverService, coverT0, coverT0.Add(time.Hour), coverT0.Add(-24*time.Hour))
 	coverSum(t, got)
 	want := []Gap{gap(10, 20, GapNotRunning), gap(30, 40, GapNotRunning), gap(40, 50, GapModeOff), gap(50, 60, GapNotRunning)}
@@ -191,7 +191,7 @@ func TestCoverNestedAndOffAfterGap(t *testing.T) {
 // до сейчас, только если шаг свежий (не дальше CoverGapMax) и цикл не перезапущен.
 func TestCoverCrashTailAndOpenSpan(t *testing.T) {
 	c := NewCoverer(CoverRecord{}, coverT0)
-	coverMarks(c, coverT0, coverT0.Add(time.Hour), time.Second, ModeAlert)
+	coverMarks(c, coverT0, coverT0.Add(time.Hour), time.Second, ModeLog)
 	copyAt := coverT0.Add(time.Hour)
 	saved := c.Record(copyAt)
 	now := coverT0.Add(90 * time.Minute)
@@ -217,9 +217,9 @@ func TestCoverCrashTailAndOpenSpan(t *testing.T) {
 // по стенным часам не считается дважды.
 func TestCoverClockJump(t *testing.T) {
 	c := NewCoverer(CoverRecord{}, coverT0)
-	coverMarks(c, coverT0, coverT0.Add(10*time.Minute), time.Second, ModeAlert)
-	coverMarks(c, coverT0.Add(time.Hour), coverT0.Add(70*time.Minute), time.Second, ModeAlert)      // вперёд на 50 мин
-	coverMarks(c, coverT0.Add(65*time.Minute), coverT0.Add(80*time.Minute), time.Second, ModeAlert) // назад на 5 мин
+	coverMarks(c, coverT0, coverT0.Add(10*time.Minute), time.Second, ModeLog)
+	coverMarks(c, coverT0.Add(time.Hour), coverT0.Add(70*time.Minute), time.Second, ModeLog)      // вперёд на 50 мин
+	coverMarks(c, coverT0.Add(65*time.Minute), coverT0.Add(80*time.Minute), time.Second, ModeLog) // назад на 5 мин
 	r := c.Record(coverT0.Add(80 * time.Minute))
 	if len(r.Spans) != 3 {
 		t.Fatalf("интервалы при прыжках часов: %+v", r.Spans)
@@ -264,7 +264,7 @@ func TestCoverageFile(t *testing.T) {
 	if r, err := LoadCoverage(path); err != nil || !r.Start.IsZero() || len(r.Spans) != 0 {
 		t.Fatalf("нет файла: %+v %v", r, err)
 	}
-	rec := CoverRecord{Start: coverT0, Spans: []Span{{From: coverT0, To: coverT0.Add(time.Hour), Mode: ModeAlert}, {From: coverT0.Add(2 * time.Hour), To: coverT0.Add(3 * time.Hour), Mode: ModeOff}}}
+	rec := CoverRecord{Start: coverT0, Spans: []Span{{From: coverT0, To: coverT0.Add(time.Hour), Mode: ModeLog}, {From: coverT0.Add(2 * time.Hour), To: coverT0.Add(3 * time.Hour), Mode: ModeOff}}}
 	if err := SaveCoverage(path, rec); err != nil {
 		t.Fatal(err)
 	}

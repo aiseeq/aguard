@@ -49,8 +49,8 @@ func TestOverloadWindowMutesOnlyOverloadLetters(t *testing.T) {
 		muted        bool
 	}{
 		{1, 59, "cpu.summary", false}, {2, 0, "cpu.summary", true}, {8, 59, "cpu.owner", true}, {9, 0, "cpu.summary", false},
-		{4, 0, "cpu.day", true}, {4, 0, "cpu.stray", true}, {4, 0, "cpu.stray_copy", true}, {4, 0, "io.urgent", true},
-		{4, 0, "io.machine", true}, {4, 0, "forkguard.warned", true}, {4, 0, "forkguard.stopped", false}, {4, 0, "btrfs.threshold", false},
+		{4, 0, "cpu.day", true}, {4, 0, "cpu.stray", true}, {4, 0, "cpu.stray_copy", true},
+		{4, 0, "forkguard.warned", true}, {4, 0, "forkguard.stopped", false}, {4, 0, "btrfs.threshold", false},
 		{4, 0, "cpu.underload", false}, {4, 0, "queue.wake", false}, {4, 0, "night.digest", false},
 		{4, 0, "liveness.stuck", false}, {4, 0, "disk.low_free", false}, {4, 0, "pressure.failure", false},
 	} {
