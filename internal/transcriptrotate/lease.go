@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -23,6 +24,7 @@ type lease struct {
 	path string
 	id   identity
 	key  string
+	ctim int64 // time of the last change of the inode: no program can set it back
 }
 
 func takeLease(path string) (*lease, error) {
@@ -42,8 +44,31 @@ func takeLease(path string) (*lease, error) {
 	if err != nil {
 		return nil, errors.Join(err, f.Close())
 	}
-	return &lease{file: f, path: path, id: fileIdentity(st), key: fileInodeKey(st)}, nil
+	return &lease{file: f, path: path, id: fileIdentity(st), key: fileInodeKey(st), ctim: changeTime(st)}, nil
 }
+
+func changeTime(st os.FileInfo) int64 {
+	if s, ok := st.Sys().(*syscall.Stat_t); ok {
+		return s.Ctim.Nano()
+	}
+	return 0
+}
+
+// changeTimes are the last changes of the held files, nil when one is unknown. While each is the same, every byte is the
+// same: the kernel gives a changed file another time than the one that has been asked for. The newest of them would not
+// do: a file may get the time of its neighbour.
+func changeTimes(leases []*lease) []int64 {
+	times := make([]int64, 0, len(leases))
+	for _, l := range leases {
+		if l.ctim == 0 {
+			return nil
+		}
+		times = append(times, l.ctim)
+	}
+	return times
+}
+
+func sameTimes(a, b []int64) bool { return len(a) > 0 && slices.Equal(a, b) }
 
 // whole reports whether nobody has tried to open the file since the lease was taken.
 func (l *lease) whole() bool {

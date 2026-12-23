@@ -37,6 +37,7 @@ type manifest struct {
 	Way     string    `json:"way"`
 	Done    bool      `json:"done"`
 	Files   []Stored  `json:"files"`
+	Changed []int64   `json:"changed_ns,omitempty"` // changeTimes of the files after the last rename
 }
 
 // The way the files of an entry go. A cut move is finished when all files are in the trash, else it turns into a way
@@ -222,7 +223,7 @@ func (a *Act) move(ctx context.Context, u *unit, leases []*lease, sums []Stored,
 	a.at("manifest")
 	reason, err = a.renameAll(dir, leases)
 	if reason == "" {
-		m.Done = true
+		m.Done, m.Changed = true, a.changedIn(dir, sums)
 		if err = writeManifest(dir, m); err == nil {
 			a.at("done")
 			return "", nil
@@ -231,6 +232,23 @@ func (a *Act) move(ctx context.Context, u *unit, leases []*lease, sums []Stored,
 	}
 	_, backErr := a.back(dir, m, wayBack, out)
 	return reason, errors.Join(err, backErr)
+}
+
+// changedIn is changeTimes of files that lie in the entry.
+func (a *Act) changedIn(dir string, files []Stored) []int64 {
+	times := make([]int64, 0, len(files))
+	for _, f := range files {
+		place, err := a.inTrash(dir, f.Path)
+		if err != nil {
+			return nil
+		}
+		st, err := os.Lstat(place)
+		if err != nil || changeTime(st) == 0 {
+			return nil
+		}
+		times = append(times, changeTime(st))
+	}
+	return times
 }
 
 func (a *Act) renameAll(dir string, leases []*lease) (reason string, err error) {
@@ -467,11 +485,8 @@ func (p *pass) sweep(ctx context.Context, dir string, age time.Duration) error {
 		p.keep(dir, len(m.Files), err)
 		return nil
 	}
-	if p.spent() {
+	if p.spent() && len(m.Changed) == 0 {
 		return nil
-	}
-	for _, f := range left {
-		p.bytesRead += f.Size
 	}
 	stored, err := a.List(ctx, m.Unit)
 	if err == nil && len(stored) == 0 {
@@ -526,7 +541,7 @@ func (p *pass) sweepLocked(dir string, stored []Stored) {
 		p.keep(dir, len(left), err)
 		return
 	}
-	same, err := a.same(left, leases, stored)
+	same, err := p.same(left, leases, stored, m)
 	switch {
 	case err != nil:
 		p.keep(dir, len(left), err)
@@ -552,15 +567,20 @@ func (a *Act) holdEntry(dir string, left []Stored) (leases []*lease, err error) 
 	return leases, nil
 }
 
-// same reports whether the held files are those of the manifest and of the list of the database.
-func (a *Act) same(left []Stored, leases []*lease, stored []Stored) (bool, error) {
+// same reports whether the held files are those of the manifest and of the list of the database. An entry that is whole
+// and unchanged since the move is not read: its sums were compared then.
+func (p *pass) same(left []Stored, leases []*lease, stored []Stored, m *manifest) (bool, error) {
 	for i, f := range left {
 		if leases[i].id.Size != f.Size || !slices.Contains(stored, f) {
 			return false, nil
 		}
 	}
+	if sameTimes(m.Changed, changeTimes(leases)) {
+		return true, nil
+	}
 	for i, f := range left {
-		sum, err := a.sum(leases[i], leases)
+		p.bytesRead += f.Size
+		sum, err := p.h.Act.sum(leases[i], leases)
 		if err != nil {
 			return false, fmt.Errorf("%s: %w", f.Path, err)
 		}

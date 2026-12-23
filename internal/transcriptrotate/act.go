@@ -17,8 +17,9 @@ import (
 	"github.com/aiseeq/akit/v2/transcriptdb"
 )
 
-// maxUnits — sessions moved in one pass: the first passes go in portions, so a fault shows early.
-const maxUnits = 200
+// maxUnits — sessions moved in one pass: an unchanged session is moved without a reading, so the read budget does not
+// hold it, while the list of the database costs about half a second each.
+const maxUnits = 500
 
 // unlistedWait — a session with a file that the database does not hold as it is on disk is not read again sooner.
 const unlistedWait = 24 * time.Hour
@@ -117,6 +118,7 @@ func (s *Result) stay(u *unit, reason string) {
 type unitRecord struct {
 	At       time.Time `json:"at,omitzero"`
 	Sum      string    `json:"sum,omitempty"`
+	Changed  []int64   `json:"changed_ns,omitempty"` // changeTimes of the files then
 	Failed   time.Time `json:"failed,omitzero"`
 	Unlisted time.Time `json:"unlisted,omitzero"` // when a file was not in the list of the database, or had another sum there
 }
@@ -324,7 +326,7 @@ func (p *pass) unready(u *unit, backup time.Time) (string, error) {
 		return stayBackup, nil
 	case record.ready(backup) && p.out.Act.Moved >= maxUnits, p.h.Limit > 0 && p.unitsRead >= p.h.Limit:
 		return stayLimit, nil
-	case p.spent():
+	case p.spent() && (!record.ready(backup) || len(record.Changed) == 0):
 		return stayBudget, nil
 	}
 	return "", nil
@@ -440,12 +442,11 @@ func listBeside(dir string, add func(string, bool) error) error {
 	return nil
 }
 
-// moveUnit compares every byte of a session with the list of the database and, when a backup has been made since the
-// first time they were equal, moves it to the trash. From the reading to the last rename it holds leases: nobody else
+// moveUnit compares a session with the list of the database and, when a backup has been made since the first time they
+// were equal, moves it to the trash. From the comparison to the last rename it holds leases: nobody else
 // has the files open, and whoever opens one meanwhile waits and makes the move go back.
 func (p *pass) moveUnit(ctx context.Context, u *unit, backup time.Time) (reason string, err error) {
 	p.unitsRead++
-	p.bytesRead += u.size()
 	stored, err := p.h.Act.List(ctx, u.path)
 	if err != nil {
 		return "", err
@@ -472,7 +473,7 @@ func (p *pass) moveUnit(ctx context.Context, u *unit, backup time.Time) (reason 
 	}
 	sum, record := unitSum(sums), p.state.Units[u.path]
 	if record.Sum != sum || !record.ready(backup) {
-		p.setUnit(u.path, unitRecord{At: p.h.Now(), Sum: sum})
+		p.setUnit(u.path, unitRecord{At: p.h.Now(), Sum: sum, Changed: changeTimes(leases)})
 		p.out.Act.Verified++
 		return stayBackup, nil
 	}
@@ -536,12 +537,29 @@ func (a *Act) sum(l *lease, all []*lease) (string, error) {
 	})
 }
 
-// compare reads the held files and looks each up in the list of the database.
+// known gives the sums of the held files without a reading: nothing has changed them since they were compared, and the
+// database still lists the same content.
+func (r unitRecord) known(leases []*lease, want map[string]Stored) ([]Stored, bool) {
+	if !sameTimes(r.Changed, changeTimes(leases)) {
+		return nil, false
+	}
+	sums := make([]Stored, 0, len(leases))
+	for _, l := range leases {
+		sums = append(sums, want[l.path])
+	}
+	return sums, unitSum(sums) == r.Sum
+}
+
+// compare looks the held files up in the list of the database; it reads them unless their sums are known.
 func (p *pass) compare(u *unit, leases []*lease, stored []Stored) (sums []Stored, reason string) {
 	want := make(map[string]Stored, len(stored))
 	for _, s := range stored {
 		want[s.Path] = s
 	}
+	if sums, ok := p.state.Units[u.path].known(leases, want); ok {
+		return sums, ""
+	}
+	p.bytesRead += u.size()
 	for _, l := range leases {
 		sum, err := p.h.Act.sum(l, leases)
 		if errors.Is(err, errHeld) {

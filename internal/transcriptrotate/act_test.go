@@ -1,7 +1,9 @@
 package transcriptrotate
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -633,7 +635,7 @@ func TestFailingTrashEntryDoesNotStopPass(t *testing.T) {
 	})
 }
 
-// Предел в 200 сессий — только на переносы, сверку держит бюджет чтения.
+// Предел maxUnits — только на переносы, сверку держит бюджет чтения.
 func TestPassLimitAndBudget(t *testing.T) {
 	w := newActWorld(t)
 	for i := range maxUnits {
@@ -672,16 +674,154 @@ func TestLargeSessionGoesAfterSmall(t *testing.T) {
 	}
 }
 
+// forgetChanges убирает из состояния и манифестов время изменения файлов сессий: так их писала прежняя версия.
+func (w *actWorld) forgetChanges(units ...string) {
+	w.t.Helper()
+	done := map[string]bool{}
+	forget := func(path string, record func(doc map[string]any, unit string) map[string]any) {
+		var doc map[string]any
+		d := json.NewDecoder(bytes.NewReader(diskBytes(w.t, path)))
+		d.UseNumber() // наносекунды в float64 не помещаются
+		w.ok(d.Decode(&doc))
+		for _, unit := range units {
+			if r := record(doc, unit); r["changed_ns"] != nil {
+				delete(r, "changed_ns")
+				done[unit] = true
+			}
+		}
+		b, err := json.Marshal(doc)
+		w.ok(err)
+		w.ok(os.WriteFile(path, b, 0o600))
+	}
+	forget(w.hooks.StatePath, func(doc map[string]any, unit string) map[string]any {
+		all, _ := doc["units"].(map[string]any)
+		r, _ := all[unit].(map[string]any)
+		return r
+	})
+	manifests, err := filepath.Glob(filepath.Join(w.hooks.Act.trashDir(), "*", manifestName))
+	w.ok(err)
+	for _, path := range manifests {
+		forget(path, func(doc map[string]any, unit string) map[string]any {
+			if doc["unit"] != unit {
+				return nil
+			}
+			return doc
+		})
+	}
+	if len(done) != len(units) {
+		w.t.Fatalf("время изменения убрано у %d из %d сессий", len(done), len(units))
+	}
+}
+
+// Сверенная сессия читается заново, только если её файл или сумма в базе с тех пор изменились.
+func TestUnchangedSessionIsNotReadAgain(t *testing.T) {
+	// swap меняет содержимое, сохраняя размер, mtime и inode.
+	swap := func(w *actWorld, path string) {
+		st, err := os.Stat(path)
+		w.ok(err)
+		w.ok(os.WriteFile(path, []byte(strings.Repeat("#", int(st.Size()))), 0o600))
+		w.ok(os.Chtimes(path, st.ModTime(), st.ModTime()))
+	}
+	reading := func(w *actWorld) *int {
+		reads := new(int)
+		w.hooks.Act.step = func(step string) {
+			if step == "read" {
+				*reads++
+			}
+		}
+		return reads
+	}
+	// two — две сверенные сессии: первая по порядку с записью прежней версии, она читается и тратит весь предел.
+	two := func(t *testing.T) (w *actWorld, first string) {
+		w = newActWorld(t)
+		first = filepath.Join(filepath.Dir(w.main), "00000000-3333-4333-8333-000000000000.jsonl")
+		w.transcript(first, "claude", "-p", "first\n")
+		if res := w.mustPass(0); res.Act.Verified != 2 {
+			t.Fatalf("%s", res.Act)
+		}
+		w.backup(w.start.Add(time.Hour))
+		w.forgetChanges(first)
+		w.hooks.Budget = 1
+		return w, first
+	}
+	t.Run("ничего не менялось", func(t *testing.T) {
+		w, first := two(t)
+		reads := reading(w)
+		if res := w.mustPass(3 * time.Hour); res.Act.Moved != 2 || *reads != 1 {
+			t.Fatalf("чтений %d: %s", *reads, res.Act)
+		}
+		w.forgetChanges(first)
+		if res := w.mustPass(10 * time.Hour); res.Act.Deleted != 5 || *reads != 2 {
+			t.Fatalf("чтений %d: %s", *reads, res.Act)
+		}
+	})
+	t.Run("запись прежней версии ждёт предела", func(t *testing.T) {
+		w, _ := two(t)
+		w.forgetChanges(w.main)
+		if res := w.mustPass(3 * time.Hour); res.Act.Moved != 1 || res.Act.Stays[stayBudget] != 1 {
+			t.Fatalf("%s", res.Act)
+		}
+	})
+	t.Run("подмена до переноса", func(t *testing.T) {
+		w := newActWorld(t)
+		w.verified()
+		reads := reading(w)
+		swap(w, w.tool)
+		w.stays(w.mustPass(3*time.Hour), stayList)
+		if *reads == 0 {
+			t.Fatal("изменённый файл не прочитан")
+		}
+	})
+	t.Run("подмена в корзине", func(t *testing.T) {
+		w := newActWorld(t)
+		w.moved()
+		swap(w, w.trashed()[w.sub])
+		if res := w.mustPass(10 * time.Hour); res.Act.Deleted != 0 || res.Act.Returned != 4 || w.inPlace() != 4 {
+			t.Fatalf("%s %v", res.Act, res.Errors)
+		}
+	})
+	t.Run("другая сумма в базе", func(t *testing.T) {
+		w := newActWorld(t)
+		w.verified()
+		reads := reading(w)
+		w.db.blobs[w.tool] = "TOOL OUTPUT"
+		w.stays(w.mustPass(3*time.Hour), stayList)
+		if *reads == 0 {
+			t.Fatal("сессия с другой суммой в базе не прочитана")
+		}
+	})
+	t.Run("сменились только права", func(t *testing.T) {
+		w := newActWorld(t)
+		w.verified()
+		reads := reading(w)
+		w.ok(os.Chmod(w.main, 0o400))
+		if res := w.mustPass(3 * time.Hour); res.Act.Moved != 1 || *reads == 0 {
+			t.Fatalf("чтений %d: %s", *reads, res.Act)
+		}
+	})
+	t.Run("удаление прервано", func(t *testing.T) {
+		w := newActWorld(t)
+		w.moved()
+		w.ok(os.Remove(w.trashed()[w.tool]))
+		reads := reading(w)
+		if res := w.mustPass(10 * time.Hour); res.Act.Deleted != 3 || *reads == 0 {
+			t.Fatalf("чтений %d: %s", *reads, res.Act)
+		}
+	})
+}
+
 // Прочитанное в корзине идёт в счёт предела: на вторую сессию его не осталось, она ждёт следующего прохода.
 func TestTrashReadsCountAgainstBudget(t *testing.T) {
 	w := newActWorld(t)
-	w.transcript(filepath.Join(filepath.Dir(w.main), "ffffffff-ffff-4fff-8fff-ffffffffffff.jsonl"), "claude", "-p", "last\n")
+	last := filepath.Join(filepath.Dir(w.main), "ffffffff-ffff-4fff-8fff-ffffffffffff.jsonl")
+	w.transcript(last, "claude", "-p", "last\n")
 	w.mustPass(0)
 	w.backup(w.start.Add(time.Hour))
 	if res := w.mustPass(3 * time.Hour); res.Act.Moved != 2 {
 		t.Fatalf("%s", res.Act)
 	}
-	w.hooks.Budget = 9 // ровно файлы первой сессии
+	w.forgetChanges(w.main, last) // запись прежней версии: файлы читаются
+	w.hooks.Budget = 9            // ровно файлы первой сессии
 	for _, at := range []struct {
 		pass    time.Duration
 		deleted int
@@ -720,6 +860,7 @@ func TestReadySessionGoesFirst(t *testing.T) {
 	for i := range maxUnits {
 		w.transcript(filepath.Join(filepath.Dir(w.main), fmt.Sprintf("33333333-3333-4333-8333-%012d.jsonl", i)), "claude", "-p", "x\n")
 	}
+	w.forgetChanges(ready)        // запись прежней версии: готовая сессия читается
 	w.hooks.Budget = 4 * maxUnits // половина — сверке новых файлов, вторая — 6 байт готовой сессии и новые, кроме трёх
 	res := w.mustPass(3 * time.Hour)
 	if w.trashed()[ready] == "" || res.Act.Moved != 1 || res.Act.Verified != maxUnits-3 {
