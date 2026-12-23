@@ -151,51 +151,6 @@ func LoadSeries(path string, since time.Time) ([]MachineSecond, error) {
 	return keepSince(seconds, func(s *MachineSecond) time.Time { return s.At }, since), nil
 }
 
-// LoadSeriesForRanges streams series.jsonl and keeps only rows whose btrfs commit overlaps a range.
-// Long journal replays can cover days while their events occupy only a few seconds each.
-func LoadSeriesForRanges(path string, ranges [][2]time.Time) ([]MachineSecond, error) {
-	f, err := os.Open(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", whatSeries, err)
-	}
-	defer f.Close()
-	scan := bufio.NewScanner(f)
-	scan.Buffer(make([]byte, 64*1024), 2*1024*1024)
-	var out []MachineSecond
-	for line := 1; scan.Scan(); line++ {
-		var row MachineSecondFileRow
-		if err := json.Unmarshal(scan.Bytes(), &row); err != nil {
-			return nil, fmt.Errorf("%s %s, запись %d: %w", whatSeries, path, line, err)
-		}
-		sec := row.MachineSecond()
-		keep := false
-		for _, duration := range []int64{sec.BtrfsCommitCurMS, sec.BtrfsCommitLastMS} {
-			if duration <= 0 {
-				continue
-			}
-			for _, span := range ranges {
-				if BtrfsCommitOverlaps(sec.At, duration, span[0], span[1]) {
-					keep = true
-					break
-				}
-			}
-			if keep {
-				break
-			}
-		}
-		if keep {
-			out = append(out, sec)
-		}
-	}
-	if err := scan.Err(); err != nil {
-		return nil, fmt.Errorf("%s %s: %w", whatSeries, path, err)
-	}
-	return out, nil
-}
-
 // keepSince — записи с временем at не раньше since, на месте.
 func keepSince[T any](items []T, at func(*T) time.Time, since time.Time) []T {
 	n := 0
@@ -208,15 +163,7 @@ func keepSince[T any](items []T, at func(*T) time.Time, since time.Time) []T {
 	return items[:n]
 }
 
-// loadLines читает записи строками JSON из path; файла нет — пусто, битая запись — ошибка.
-func loadLines[T any](path, what string) ([]T, error) {
-	return loadLinesMap[T](path, what, false, func(dec *json.Decoder) (T, error) {
-		var item T
-		err := dec.Decode(&item)
-		return item, err
-	})
-}
-
+// loadLinesMap читает записи строками JSON из path; файла нет — пусто, битая запись — ошибка.
 func loadLinesMap[T any](path, what string, countFirst bool, decode func(*json.Decoder) (T, error)) ([]T, error) {
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {

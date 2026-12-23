@@ -115,7 +115,6 @@ func (a *app) ioCmd(ctx context.Context, args []string) error {
 		asJSON := fl.Bool("json", false, "ответ службы JSON как есть")
 		parse(fl, rest)
 		return a.ioLiveSince(iowatch.Request{Q: iowatch.QuerySeries}, *since, *asJSON)
-
 	case "bench":
 		return a.ioBench(ctx, rest)
 	}

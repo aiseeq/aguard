@@ -639,7 +639,6 @@ func (r *Recorder) Step(s Step) []Case {
 	if r.series != nil {
 		r.series.step(&s, stallUS, interval)
 	}
-
 	if r.live != nil {
 		var open time.Time
 		if r.open != nil {
@@ -665,7 +664,6 @@ func (r *Recorder) Detail(s Step) {
 	if r.series != nil {
 		r.series.detail(&s)
 	}
-
 	if r.live != nil {
 		r.live.detail(&s, interval)
 		if o := r.open; o != nil {

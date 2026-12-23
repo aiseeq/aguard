@@ -292,7 +292,6 @@ const (
 	ioWarnEvery        = time.Minute    // одно и то же предупреждение — не чаще
 	ioPassEvery        = time.Minute    // цикл 100 мс — не safePass: проход в учёт отмечает сам, не чаще
 	ioNoDeviceEvery    = 24 * time.Hour // нет диска из device — напоминание раз в сутки
-
 )
 
 // errIORestart — изменились параметры замера (mode, step, detail, ring, device): цикл строится заново.
@@ -526,7 +525,6 @@ func (s *ioService) saveStop(now time.Time) {
 	if err := iowatch.SaveCoverage(s.coverPath, s.keptCover(now)); err != nil {
 		s.a.warn("io", "учёт покрытия при остановке", "err", err)
 	}
-
 	if err := iowatch.SaveSeries(s.seriesPath, s.series.Rows(time.Time{}).Seconds()); err != nil {
 		s.a.warn("io", "ряд машины при остановке", "err", err)
 	}
@@ -560,7 +558,6 @@ func (s *ioService) load() {
 	loadIOFile(s, s.dailyPath, "суточные свёртки памяти", iowatch.LoadDaily)
 	s.seedDailyDate(now)
 	s.loadCover(seconds, now)
-
 	s.loadEvictors(now)
 	s.seedRoute(cfg, now)
 	s.leadLetters.alert.Store(cfgErr == nil && cfg.Mode == iowatch.ModeAlert)
@@ -692,7 +689,6 @@ func (s *ioService) save() {
 			s.saveKwinCursorAfterCases(cursor)
 		}
 		s.postWarn(s.ctx, time.Now(), "save-coverage", "учёт покрытия", iowatch.SaveCoverage(s.coverPath, cover))
-
 	}()
 }
 
@@ -1024,7 +1020,6 @@ func (s *ioService) housekeep(ctx context.Context, gen int, keep time.Duration) 
 			saveAt = now.Add(ioSaveEvery)
 			s.post(ctx, s.save)
 		}
-
 		if now.After(evictorSaveAt) {
 			evictorSaveAt = now.Add(ioEvictorSaveEvery)
 			saveAt := now

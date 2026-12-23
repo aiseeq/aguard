@@ -125,7 +125,6 @@ func TestIODailySaveStopWaitsForPreviousDayFile(t *testing.T) {
 	s.path = filepath.Join(dir, "cases.jsonl")
 	s.coverPath = filepath.Join(dir, "coverage.json")
 	s.seriesPath = filepath.Join(dir, "series.jsonl")
-
 	s.dailyPath = filepath.Join(dir, "graft-mem-daily.jsonl")
 	s.evictorPath = filepath.Join(dir, "evictors.jsonl")
 	date := "2026-11-14"

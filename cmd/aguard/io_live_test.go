@@ -51,7 +51,6 @@ func TestIOSocketNowAndSeries(t *testing.T) {
 		}
 		s.rec.Step(iowatch.Step{At: at, WriteBytes: 1 << 20, WIOS: 1, WMS: 3, CPUSomeUS: 12_000, Runnable: 18, SwapIn: 128})
 	}
-
 	go s.serve()
 	go s.wait(time.Minute) // горутина цикла: исполняет extra
 	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {

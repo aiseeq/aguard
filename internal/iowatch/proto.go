@@ -92,7 +92,6 @@ func (a Answer) StreamJSON(w io.Writer) error {
 		}
 		sw.Raw([]byte("]"))
 	}
-
 	if err := streamList(sw, "cases", cases); err != nil {
 		return err
 	}
