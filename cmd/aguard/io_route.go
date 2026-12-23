@@ -996,7 +996,7 @@ func ioTicketRecipient(c ioroute.Case) string {
 
 // alertable — случай идёт в маршрут: от alert_min, не тихий и не под потолком.
 func alertable(c *iowatch.Case, cfg iowatch.Config) bool {
-	return c.UserFreeze == nil && c.Dur() >= cfg.AlertMin.D() && !c.Quiet && !c.Capped && !c.Waiting
+	return c.UserFreeze == nil && c.Dur() >= cfg.AlertMin.D() && !c.NotFreeze()
 }
 
 // setRoute — пороги маршрута и поиск хозяев по конфигу цикла; состояние маршрута сохраняется.
@@ -1073,7 +1073,7 @@ func (s *ioService) dayAlertable(c *iowatch.Case, cfg iowatch.Config) bool {
 }
 
 func dayAlertable(c *iowatch.Case, cfg iowatch.Config) bool {
-	if c == nil || c.UserFreeze != nil || c.Quiet || c.Capped || c.Waiting || c.Dur() < cfg.DayAlertMin.D() {
+	if c == nil || c.UserFreeze != nil || c.NotFreeze() || c.Dur() < cfg.DayAlertMin.D() {
 		return false
 	}
 	hour := c.Start.In(time.Local).Hour()

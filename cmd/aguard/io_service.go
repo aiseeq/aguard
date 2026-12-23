@@ -1266,6 +1266,8 @@ func (s *ioService) finishClosedCase(value iowatch.Case) {
 		kind = "тихий"
 	case c.Capped:
 		kind = "под потолком"
+	case c.OtherDisk:
+		kind = "другой диск"
 	}
 	s.a.note("io", kind, c.Start.Format(time.RFC3339), "", c.DurMS, "ms")
 	s.checkWeeklyGrowth(c, s.cfg, time.Now())

@@ -93,6 +93,9 @@ func formatIOVRate(value float64) string {
 
 // ioCaseAttribution — одна подпись виновника для заголовка и кратких списков случаев.
 func ioCaseAttribution(c *iowatch.Case) string {
+	if c.OtherDisk {
+		return "простой другого диска, не фриз"
+	}
 	if c.Culprits == nil {
 		return ""
 	}
@@ -1041,6 +1044,9 @@ func writeIOCategoryReport(w io.Writer, s *iowatch.Summary) {
 	if s.Capped > 0 {
 		fmt.Fprintf(w, "под потолком io.max (ждали придержанный потолком IO, остальные — нет; не фриз): %d, простой %s; чей потолок: %s\n",
 			s.Capped, ioSeconds(s.CappedIdleMS), ioRankedCases(s.CappedWho, -1))
+	}
+	if s.OtherDisk > 0 {
+		fmt.Fprintf(w, "на другом диске (системный простаивал, не фриз): %d, простой %s\n", s.OtherDisk, ioSeconds(s.OtherDiskIdleMS))
 	}
 	if s.Waiting > 0 {
 		fmt.Fprintf(w, "ожидание cgroup при малой занятости диска (не фриз машины): %d, простой %s; кто ждал: %s\n",

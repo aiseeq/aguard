@@ -1015,6 +1015,9 @@ func TestMachineRouteDayThresholdAndNightSuppression(t *testing.T) {
 		t.Fatal("3-second night case must remain report-only")
 	}
 	day := time.Date(2026, 12, 9, 10, 0, 0, 0, time.Local)
+	if s.dayAlertable(&iowatch.Case{Start: day, DurMS: 5000, OtherDisk: true}, cfg) || alertable(&iowatch.Case{Start: day, DurMS: 60_000, OtherDisk: true}, cfg) {
+		t.Error("простой другого диска идёт в письма")
+	}
 	if !s.dayAlertable(&iowatch.Case{Start: day, DurMS: 5000}, cfg) {
 		t.Fatal("5-second day case must enter route")
 	}
