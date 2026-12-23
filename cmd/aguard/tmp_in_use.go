@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/procscan"
@@ -30,15 +32,16 @@ type tmpFileID struct {
 // findTmpHolders проверяет только переданные записи и делает один проход по
 // списку процессов. Сокетные inode сопоставляются с /proc/net/unix.
 func findTmpHolders(procRoot string, entries []policy.Item, varRoot string) (map[string]tmpHolder, bool, error) {
-	holders, unknown, _, err := findTmpHoldersDetailed(procRoot, entries, varRoot)
+	holders, unknown, _, _, err := findTmpHoldersDetailed(procRoot, entries, varRoot)
 	return holders, unknown > 0, err
 }
 
-func findTmpHoldersDetailed(procRoot string, entries []policy.Item, varRoot string) (map[string]tmpHolder, int, map[tmpFileID]tmpHolder, error) {
+func findTmpHoldersDetailed(procRoot string, entries []policy.Item, varRoot string) (map[string]tmpHolder, int, map[tmpFileID]tmpHolder, []error, error) {
 	holders := make(map[string]tmpHolder)
 	if len(entries) == 0 {
-		return holders, 0, nil, nil
+		return holders, 0, nil, nil, nil
 	}
+	mergeOwners, ownerWarnings := readGraftMergeOwners(entries)
 	paths := tmpEntryPaths(entries)
 	var tmpPaths, varTmpPaths []string
 	for _, path := range paths {
@@ -50,22 +53,31 @@ func findTmpHoldersDetailed(procRoot string, entries []policy.Item, varRoot stri
 	}
 	socketPaths, err := readTmpUnixSockets(procRoot, paths)
 	if err != nil {
-		return nil, 0, nil, err
+		return nil, 0, nil, ownerWarnings, err
 	}
 	procs, err := os.ReadDir(procRoot)
 	if err != nil {
-		return nil, 0, nil, fmt.Errorf("список процессов: %w", err)
+		return nil, 0, nil, ownerWarnings, fmt.Errorf("список процессов: %w", err)
 	}
 	unknownHolders := 0
 	hardlinkHolders := make(map[tmpFileID]tmpHolder)
+	bootTime, bootErr := tmpBootTime(procRoot)
 	for _, ent := range procs {
 		pid, err := strconv.Atoi(ent.Name())
 		if err != nil || !ent.IsDir() {
 			continue
 		}
-		processHolders, unknown, processLinks, err := findTmpProcessHolders(filepath.Join(procRoot, ent.Name()), pid, paths, tmpPaths, varTmpPaths, socketPaths)
+		procDir := filepath.Join(procRoot, ent.Name())
+		if owner, ok := mergeOwners[pid]; ok && bootErr == nil {
+			if holder, valid := liveGraftMergeOwner(procRoot, procDir, pid, owner, bootTime); valid {
+				if _, exists := holders[owner.path]; !exists {
+					holders[owner.path] = holder
+				}
+			}
+		}
+		processHolders, unknown, processLinks, err := findTmpProcessHolders(procDir, pid, paths, tmpPaths, varTmpPaths, socketPaths)
 		if err != nil {
-			return nil, 0, nil, err
+			return nil, 0, nil, ownerWarnings, err
 		}
 		if unknown {
 			unknownHolders++
@@ -81,7 +93,118 @@ func findTmpHoldersDetailed(procRoot string, entries []policy.Item, varRoot stri
 			}
 		}
 	}
-	return holders, unknownHolders, hardlinkHolders, nil
+	return holders, unknownHolders, hardlinkHolders, ownerWarnings, nil
+}
+
+const graftMergeOwnerMax = 4096
+
+type graftMergeOwner struct {
+	path  string
+	pid   int
+	mtime time.Time
+}
+
+func readGraftMergeOwners(entries []policy.Item) (map[int]graftMergeOwner, []error) {
+	owners := make(map[int]graftMergeOwner)
+	var warnings []error
+	for i := range entries {
+		item := &entries[i]
+		if item.Entry.Owner != nil || !graftMergeName(filepath.Base(item.Entry.Path)) {
+			continue
+		}
+		info, err := os.Lstat(item.Entry.Path)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || int(stat.Uid) != os.Getuid() {
+			continue
+		}
+		ownerPath := filepath.Join(item.Entry.Path, ".graft-merge-owner")
+		fd, err := syscall.Open(ownerPath, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			if !errors.Is(err, syscall.ENOENT) {
+				warnings = append(warnings, fmt.Errorf("%s: %w", ownerPath, err))
+			}
+			continue
+		}
+		f := os.NewFile(uintptr(fd), ownerPath)
+		data, readErr := io.ReadAll(io.LimitReader(f, graftMergeOwnerMax+1))
+		fileInfo, statErr := f.Stat()
+		closeErr := f.Close()
+		if readErr == nil && statErr == nil && closeErr == nil && (!fileInfo.Mode().IsRegular() || fileInfo.Size() > graftMergeOwnerMax || len(data) > graftMergeOwnerMax) {
+			readErr = fmt.Errorf("необычный тип или размер файла владельца")
+		}
+		if readErr != nil || statErr != nil || closeErr != nil {
+			cause := errors.Join(readErr, statErr, closeErr)
+			warnings = append(warnings, fmt.Errorf("%s: %w", ownerPath, cause))
+			continue
+		}
+		lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+		pid, parseErr := strconv.Atoi(lines[0])
+		if len(lines) != 2 || parseErr != nil || pid <= 1 || strings.TrimSpace(lines[1]) == "" {
+			warnings = append(warnings, fmt.Errorf("%s: неверный формат", ownerPath))
+			continue
+		}
+		ownerInfo, err := os.Stat(ownerPath)
+		if err != nil {
+			warnings = append(warnings, fmt.Errorf("%s: %w", ownerPath, err))
+			continue
+		}
+		owners[pid] = graftMergeOwner{path: filepath.Clean(item.Entry.Path), pid: pid, mtime: ownerInfo.ModTime()}
+	}
+	return owners, warnings
+}
+
+func graftMergeName(name string) bool {
+	text, ok := strings.CutPrefix(name, "graft-merge-")
+	if !ok || text == "" {
+		return false
+	}
+	for _, r := range text {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func tmpBootTime(procRoot string) (time.Time, error) {
+	data, err := os.ReadFile(filepath.Join(procRoot, "stat"))
+	if err != nil {
+		return time.Time{}, err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[0] == "btime" {
+			seconds, err := strconv.ParseInt(fields[1], 10, 64)
+			if err != nil {
+				return time.Time{}, err
+			}
+			return time.Unix(seconds, 0), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("/proc/stat без btime")
+}
+
+func liveGraftMergeOwner(procRoot, procDir string, pid int, owner graftMergeOwner, boot time.Time) (tmpHolder, bool) {
+	uid, err := tmpProcessUID(procDir)
+	if err != nil || uid != os.Getuid() {
+		return tmpHolder{}, false
+	}
+	stat, err := proc.ReadStat(procRoot, pid)
+	if err != nil || stat.State == "Z" || stat.State == "X" {
+		return tmpHolder{}, false
+	}
+	startTicks, err := strconv.ParseInt(stat.Start, 10, 64)
+	if err != nil || boot.Add(time.Duration(startTicks)*time.Second/100).After(owner.mtime) {
+		return tmpHolder{}, false
+	}
+	command, err := tmpProcessCommand(procDir)
+	if err != nil || command != "graft" {
+		return tmpHolder{}, false
+	}
+	return tmpHolder{command: command, pid: pid}, true
 }
 
 func findTmpProcessHolders(procDir string, pid int, paths, tmpPaths, varTmpPaths []string,
@@ -339,7 +462,10 @@ func (a *app) markTmpHoldersExceptRoot(procRoot string, groups []policy.Group, e
 	if len(entries) == 0 {
 		return
 	}
-	holders, _, err := findTmpHolders(procRoot, entries, "")
+	holders, _, _, warnings, err := findTmpHoldersDetailed(procRoot, entries, "")
+	for _, warning := range warnings {
+		a.warn("tmp", "файл владельца graft merge не прочитан", "err", warning)
+	}
 	if err != nil {
 		a.warn("tmp", "занятость записей не проверена", "err", err)
 		return
