@@ -124,7 +124,7 @@ func (l Level) Pairs() []string {
 }
 
 // UserGate — ворота по слову пользователя: open — ступень вне корней, open_by_root — ступень каждого корня (HIGH тоже:
-// tk видит, что планка посчитана), lane пуст всегда — поле читает lane llmark. В день отдыха корни rest и все корни
+// tk видит, что планка посчитана). В день отдыха корни rest и все корни
 // spaces внутри них — в crit_only с причиной и без открытых пар: tk берёт самый длинный корень проекта, и вложенный
 // корень не должен открыть то, что закрыл внешний.
 func UserGate(level Level, spaces map[string]Level, rest Rest, now time.Time) Gate {
@@ -143,15 +143,13 @@ func UserGate(level Level, spaces map[string]Level, rest Rest, now time.Time) Ga
 			}
 		}
 	}
-	return Gate{Open: level.Pairs(), Lane: []string{}, OpenByRoot: byRoot, CritOnly: critOnly}
+	return Gate{Open: level.Pairs(), OpenByRoot: byRoot, CritOnly: critOnly}
 }
 
 type Gate struct {
 	At   time.Time `json:"at"`
 	Live []string  `json:"live"`
 	Open []string  `json:"open"`
-	// Lane — пары DO для lane llmark: пуст всегда, пока ворота — только слово пользователя.
-	Lane []string `json:"lane"`
 	// OpenByRoot — планка папок пространства: tk берёт самый длинный корень, куда входит проект, иначе Open.
 	OpenByRoot map[string][]string `json:"open_by_root"`
 	// CritOnly — корни в день отдыха и причина (суббота, воскресенье, праздник): новая работа там — только CRIT,
@@ -177,9 +175,6 @@ func (g Gate) Write(path string) error {
 	}
 	if g.Open == nil {
 		g.Open = []string{}
-	}
-	if g.Lane == nil {
-		g.Lane = []string{}
 	}
 	if g.OpenByRoot == nil {
 		g.OpenByRoot = map[string][]string{}
