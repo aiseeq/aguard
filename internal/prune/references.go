@@ -9,8 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/aiseeq/akit/v2/taskstate"
 )
 
 const transcriptOverlap = 512 // project component is capped by NAME_MAX; keeps full paths across read chunks.
@@ -327,7 +330,7 @@ func collectTicketFile(path string, ids map[string]bool) error {
 		return fmt.Errorf("read ticket %s: %w", path, err)
 	}
 	content := string(body)
-	if !hasOpenStatus(content) {
+	if !openTicket(path, content) {
 		return nil
 	}
 	for _, id := range uuidInTextRE.FindAllString(content, -1) {
@@ -339,25 +342,23 @@ func collectTicketFile(path string, ids map[string]bool) error {
 	return nil
 }
 
-func hasOpenStatus(content string) bool {
-	head := content
-	if len(head) > 8192 {
-		cut := 8192
-		for cut > 0 && cut < len(head) && !utf8RuneStart(head[cut]) {
-			cut--
-		}
-		head = head[:cut]
+// openTicket reports whether what the file names is still in use. A ticket without a status is open, as it is for tk;
+// a brief, a review, a journal and a file of an archive are no open tickets unless they say so.
+func openTicket(path, content string) bool {
+	head, _ := taskstate.Header(content)
+	if _, _, ok := taskstate.StatusLine(head); !ok {
+		return taskstate.FilenameParts(filepath.Base(path)) != nil && !archived(path)
 	}
-	head = strings.ToLower(head)
-	for _, status := range []string{"Статус: открыт", "Статус: в работе", "Статус: ждёт", "Статус: ждет", "Статус: на проверке"} {
-		if strings.Contains(head, strings.ToLower(status)) {
-			return true
-		}
-	}
-	return false
+	status, err := taskstate.Status(head)
+	return err != nil || !taskstate.ClosedStatus(status)
 }
 
-func utf8RuneStart(b byte) bool { return b&0xC0 != 0x80 }
+// archived reports whether the file lies in an archive of tickets: docs/tasks-archive or tasks/<project>/archive.
+func archived(path string) bool {
+	return slices.ContainsFunc(strings.Split(filepath.Dir(path), string(filepath.Separator)), func(dir string) bool {
+		return strings.HasSuffix(dir, "archive")
+	})
+}
 
 func openTicketIDs(ctx context.Context, home string, yield func(context.Context) error) (map[string]bool, error) {
 	ids := map[string]bool{}

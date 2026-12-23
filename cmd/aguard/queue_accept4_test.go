@@ -560,6 +560,15 @@ func TestQueueLiveAllReachesNotices(t *testing.T) {
 	}
 }
 
+// Отсутствующий корень передаётся чтению задач, чтобы оно сообщило о его отсутствии.
+func TestQueueTaskReposMissingRoot(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "missing")
+	got, err := queueTaskRepos(root)
+	if err != nil || !slices.Equal(got, []string{root}) {
+		t.Fatalf("корень задач %v, ошибка %v; ждали [%s]", got, err, root)
+	}
+}
+
 // Находка проектов для «*»: обычный файл docs/tasks или docs — не проект и не сбой; нечитаемый корень или папка docs —
 // ошибка прохода, а не молча урезанный live.
 func TestQueueLiveAllFindErrors(t *testing.T) {
