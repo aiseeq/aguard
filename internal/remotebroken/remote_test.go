@@ -282,6 +282,22 @@ func TestReadNewWaitsForLineEnd(t *testing.T) {
 	}
 }
 
+// graft с 2.172.0 пишет код tree вместе с текстом отказа: go.work вне дерева — штатный отказ, остальное — поломка.
+func TestExpectedTreeRefusalText(t *testing.T) {
+	for reason, want := range map[string]bool{
+		"tree (go.work /var/tmp/x/go.work вне дерева: на PC не переносится)":              true,
+		"tree (go.work /var/tmp/x y/go.work вне дерева: на PC не переносится)":            true,
+		"tree (go.work /var/tmp/x/go.work: permission denied)":                            false,
+		"tree (список деревьев: go.work /x/go.work вне дерева: на PC не переносится)":     false,
+		"tree (go.work /x/go.work вне дерева: на PC не переносится; отправка: status 24)": false,
+		"tree": false,
+	} {
+		if got := Expected(Event{Reason: reason}); got != want {
+			t.Errorf("%q: штатный %v, нужно %v", reason, got, want)
+		}
+	}
+}
+
 // Штатные переходы на ноут не входят в письма и сводки; настоящие сбои остаются.
 func TestSplitExpectedKeepsOnlyBroken(t *testing.T) {
 	at := time.Date(2026, 11, 2, 3, 24, 45, 0, time.Local)
