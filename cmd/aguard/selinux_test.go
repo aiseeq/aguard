@@ -363,6 +363,45 @@ func TestSelinuxGoneOrReusedPID(t *testing.T) {
 	}
 }
 
+// Процесс исчез, но цель отказа лежит во временной папке живой сессии: письмо ей (отказ pasta 23.12.2026 14:48).
+func TestSelinuxGoneNamesScratchpadSession(t *testing.T) {
+	r := newSelinuxRig(t, selinuxSession, nil)
+	r.start()
+	const number = "295765928301" // sha256 от id machine-master, посчитано отдельно
+	record := r.record("pasta", 1<<30, time.Now())
+	r.write(strings.Replace(record, "/s/877991833950/", "/s/"+number+"/", 1))
+	l := r.sent(1)[0]
+	if l.to != "machine-master" {
+		t.Errorf("письмо %s", l.to)
+	}
+	has(t, l.msg, "Хозяин не найден", "файл сессии machine-master", "Ничего не остановлено", "найдите у себя")
+}
+
+// Отказы одной программы в папках двух сессий — два письма; исчезнувшая системная служба — письмо лиду.
+func TestSelinuxGoneLettersPerSession(t *testing.T) {
+	r := newSelinuxRig(t, selinuxSession, nil)
+	alive := r.w.a.sigAlive
+	r.w.a.sigAlive = func() (map[string]session.Info, error) {
+		m, err := alive()
+		m["demo-master"] = session.Info{Name: "demo-master", SessionID: "0a1b2c3d-0000-4000-8000-000000000001"}
+		return m, err
+	}
+	r.start()
+	for i, number := range []string{"295765928301", "693341847950"} {
+		record := r.record("pasta", 1<<30+i, time.Now())
+		r.write(strings.Replace(record, "/s/877991833950/", "/s/"+number+"/", 1))
+	}
+	r.deny("dbus-broker", 1<<30+2)
+	var to []string
+	for _, l := range r.sent(3) {
+		to = append(to, l.to)
+	}
+	slices.Sort(to)
+	if !slices.Equal(to, []string{"demo-master", "lead", "machine-master"}) {
+		t.Errorf("письма: %v", to)
+	}
+}
+
 // Серия бойца: на пороге он снимается целиком, один раз и одним письмом.
 func TestSelinuxFighterSeries(t *testing.T) {
 	for _, tc := range []struct{ denials, removed int }{{19, 0}, {20, 1}, {200, 1}} {

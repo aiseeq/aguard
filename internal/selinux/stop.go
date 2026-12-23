@@ -105,6 +105,7 @@ func (h *hold) freeze(roots []Process) error {
 	if limit <= 0 {
 		limit = defaultFreeze
 	}
+	late := false // срок вышел: дерево сверяется последний раз, уже после SIGSTOP
 	for deadline := time.Now().Add(limit); ; {
 		tree, err := h.f.tree(roots...)
 		if err != nil {
@@ -119,10 +120,14 @@ func (h *hold) freeze(roots []Process) error {
 		if err := h.f.stoppable(tree); err != nil {
 			return fmt.Errorf("%w: %w", errRefused, errors.Join(err, h.sendAll(unix.SIGCONT)))
 		}
-		fresh, moving := h.round(tree)
-		if !fresh && !moving || time.Now().After(deadline) {
+		if late {
 			return nil
 		}
+		fresh, moving := h.round(tree)
+		if !fresh && !moving {
+			return nil
+		}
+		late = time.Now().After(deadline)
 		if !fresh {
 			time.Sleep(freezePoll)
 		}
@@ -280,7 +285,7 @@ func (f *Finder) tree(roots ...Process) (map[int]proc.Stat, error) {
 func (f *Finder) stoppable(tree map[int]proc.Stat) error {
 	for _, pid := range slices.Sorted(maps.Keys(tree)) { // по порядку: в письмо идёт первая причина
 		st := tree[pid]
-		if protected[st.Comm] {
+		if protected[st.Comm] { // и подставной claude: от настоящего вложенного его не отличить
 			return fmt.Errorf("в дереве команды работает %s (pid %d)", st.Comm, pid)
 		}
 		err := f.own(pid)
