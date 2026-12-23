@@ -43,7 +43,7 @@ Run `aguard` without arguments to print the full usage, flags, and subcommands.
 - `aguard bgtask tick` checks for forgotten background commands.
 - `aguard agentwaits tick` processes agent-created waits; `report` summarizes them.
 - `aguard cpu tick` samples CPU pressure and runnable work on configured hosts.
-- `aguard io report`, `now`, `series`, and `profiles` inspect I/O stall cases and service data; `record`, `dump`, and `at` capture or inspect manual samples; `import` imports older observer data.
+- `aguard io report`, `now`, and `series` inspect I/O stall cases and service data; `record`, `dump`, and `at` capture or inspect manual samples; `import` imports older observer data.
 - `aguard gui watch` samples GUI responsiveness for a bounded period; `report` reviews saved samples.
 - `aguard remote tick` processes remote graft failure events.
 - `aguard night tick` checks the configured overnight run and digest markers.

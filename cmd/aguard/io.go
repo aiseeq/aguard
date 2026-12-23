@@ -23,7 +23,7 @@ import (
 // Команды наблюдателя io: запись в переднем плане, итог случаев, ручной снимок службы и окно по нему,
 // перевод старых снимков событий в случаи.
 
-// ioCmd — aguard io report | record | dump | at | import | now | series | profiles.
+// ioCmd — aguard io report | record | dump | at | import | now | series.
 //
 //nolint:cyclomatic-complexity // The switch is the established io command router.
 func (a *app) ioCmd(ctx context.Context, args []string) error {
@@ -117,17 +117,11 @@ func (a *app) ioCmd(ctx context.Context, args []string) error {
 		asJSON := fl.Bool("json", false, "ответ службы JSON как есть")
 		parse(fl, rest)
 		return a.ioLiveSince(iowatch.Request{Q: iowatch.QuerySeries}, *since, *asJSON)
-	case "profiles":
-		fl := flag.NewFlagSet("io profiles", flag.ContinueOnError)
-		kind := fl.String("kind", "", "вид: worker:<класс>, agent, service:<unit>; пусто — все")
-		since := fl.String("since", "7d", "конец профиля не раньше: 30m, 2h, 3d, ЧЧ:ММ, RFC3339")
-		asJSON := fl.Bool("json", false, "ответ службы JSON как есть")
-		parse(fl, rest)
-		return a.ioLiveSince(iowatch.Request{Q: iowatch.QueryProfiles, Kind: *kind}, *since, *asJSON)
+
 	case "bench":
 		return a.ioBench(ctx, rest)
 	}
-	return fmt.Errorf("aguard io: неизвестная команда %s (report, now, series, profiles, bench, record, dump, at, import; справка — aguard -h)", cmd)
+	return fmt.Errorf("aguard io: неизвестная команда %s (report, now, series, bench, record, dump, at, import; справка — aguard -h)", cmd)
 }
 
 // ioConfig — раздел [io] конфига; конфиг не прочитался — ошибка, по неизвестным правилам не пишем.

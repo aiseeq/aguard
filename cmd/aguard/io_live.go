@@ -13,7 +13,7 @@ import (
 	"github.com/aiseeq/aguard/internal/linesock"
 )
 
-// Живые запросы к службе через сокет [io] socket: `aguard io now | series | profiles`. Службы нет —
+// Живые запросы к службе через сокет [io] socket: `aguard io now | series`. Службы нет —
 // ошибка, файлы не читаются.
 
 // ioLiveTimeout — срок обмена: ряд за сутки — около 10 МБ JSON; больше срока службы, чтобы ошибку назвала она.
@@ -48,8 +48,6 @@ func (a *app) ioLive(req iowatch.Request, asJSON bool) error {
 		writeIONow(a.out, ans.Now)
 	case iowatch.QuerySeries:
 		writeIOSeries(a.out, ans.Series)
-	default:
-		writeIOProfiles(a.out, ans.Profiles)
 	}
 	return nil
 }
@@ -126,31 +124,5 @@ func writeIOSeries(w io.Writer, rows []iowatch.MachineSecondFileRow) {
 		fmt.Fprintf(w, "%s  io full %d мс  mem full %d мс  простой %d мс  R/W %.0f/%.0f МБ  ожид W %d мс  очередь %d  flush %d  dirty %.0f МБ  writeback %.0f МБ  swapin %d  cpu some %d мс  runnable %d  avail %.0f МБ  vrate min/last %s\n",
 			s.At.Format("02.01 15:04:05"), s.IOFullMS, s.MemFullMS, s.StallMS, megabytes(s.ReadB), megabytes(s.WriteB), s.WAwaitMS,
 			s.InFlightMax, s.Flushes, megabytes(s.Dirty), megabytes(s.Writeback), s.SwapIn, s.CPUSomeMS, s.RunnableMax, megabytes(s.MemAvail), vrate)
-	}
-}
-
-// writeIOProfiles — строка на профиль.
-func writeIOProfiles(w io.Writer, profiles []iowatch.Profile) {
-	if len(profiles) == 0 {
-		fmt.Fprintln(w, "профилей нет")
-		return
-	}
-	for i := range profiles {
-		p := &profiles[i]
-		rw := "IO не мерено (нет io.stat)"
-		if !p.NoIO {
-			rw = fmt.Sprintf("W %.0f МБ (пик %.0f МБ/с)  R %.0f МБ (пик %.0f МБ/с)", megabytes(p.WriteB), megabytes(p.PeakWriteBps), megabytes(p.ReadB), megabytes(p.PeakReadBps))
-		}
-		line := fmt.Sprintf("%s  %s  %s  %s  %s  простой IO %d мс  swapin %d  CPU %s мин (пик %s ядра)",
-			p.End.Format("02.01 15:04"), ioSeconds(p.DurMS), p.Kind, p.Name, rw, p.IOFullMS, p.SwapIn,
-			ioDecimal(float64(p.CPUMS)/float64(time.Minute.Milliseconds())), ioDecimal(float64(p.PeakCPUMilli)/1000))
-		if len(p.Procs) > 0 {
-			procs := make([]string, len(p.Procs))
-			for j, r := range p.Procs {
-				procs[j] = ioValue(r.Name, r.Value, ioBytes)
-			}
-			line += "; процессы: " + strings.Join(procs, ", ")
-		}
-		fmt.Fprintln(w, line)
 	}
 }

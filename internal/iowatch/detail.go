@@ -52,6 +52,9 @@ func NewDetailReader(roots Roots, device string) (*DetailReader, error) {
 // SetGraftHeavyDir sets the location of graft's per-scope kind files.
 func (r *DetailReader) SetGraftHeavyDir(dir string) { r.graftDir = dir }
 
+// GraftHeavyDir returns the location where graft writes the kind of its heavy scopes.
+func GraftHeavyDir(runtime string) string { return filepath.Join(runtime, "graft", "heavy") }
+
 // SetEvictorThresholds configures the two minimum deltas before the first Read.
 func (r *DetailReader) SetEvictorThresholds(swapMin, anonMin int64) {
 	r.evictors = evictors.NewTracker(swapMin, anonMin)
@@ -142,6 +145,19 @@ func graftScopePath(path string) string {
 		}
 	}
 	return ""
+}
+
+// graftKind reads graft's one-line task kind for a heavy scope.
+func graftKind(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("вид задачи graft: %w", err)
+	}
+	kind := strings.TrimSpace(string(b))
+	if kind == "" || strings.ContainsAny(kind, " \t\n") {
+		return "", fmt.Errorf("вид задачи graft %s: ждали одну строку без пробелов, а там %q", path, kind)
+	}
+	return kind, nil
 }
 
 func (r *DetailReader) readGraftScope(path string) (GraftScope, error) {

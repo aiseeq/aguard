@@ -463,9 +463,8 @@ type Recorder struct {
 	lastAt  time.Time
 	hasStep bool
 	waiting []Case // закрыты, ждут детальной записи за свой конец
-	// Ряд, профили и живое состояние службы (Attach); у `aguard io record` и import их нет.
+	// Ряд и живое состояние службы (Attach); у `aguard io record` и import их нет.
 	series     *Series
-	profiles   *Profiles
 	live       *Live
 	lastDetail time.Time
 }
@@ -477,10 +476,10 @@ func NewRecorder(cfg Config) *Recorder {
 // SetConfig меняет пороги на ходу; размер буфера — с новым Recorder.
 func (r *Recorder) SetConfig(cfg Config) { r.cfg = cfg }
 
-// Attach — посекундный ряд, профили cgroup и живое состояние службы: они живут дольше цикла замера,
-// каждый новый Recorder получает те же. nil — не копить.
-func (r *Recorder) Attach(series *Series, profiles *Profiles, live *Live) {
-	r.series, r.profiles, r.live = series, profiles, live
+// Attach — посекундный ряд и живое состояние службы: они живут дольше цикла замера, каждый новый
+// Recorder получает те же. nil — не копить.
+func (r *Recorder) Attach(series *Series, live *Live) {
+	r.series, r.live = series, live
 }
 
 // Pressure reports whether a fast step currently belongs to an open case.
@@ -640,9 +639,7 @@ func (r *Recorder) Step(s Step) []Case {
 	if r.series != nil {
 		r.series.step(&s, stallUS, interval)
 	}
-	if r.profiles != nil {
-		r.profiles.step(&s)
-	}
+
 	if r.live != nil {
 		var open time.Time
 		if r.open != nil {
@@ -657,7 +654,7 @@ func (r *Recorder) Step(s Step) []Case {
 	return r.ready(covered)
 }
 
-// Detail кладёт детальную запись в буфер, в ряд (Dirty, Writeback, память), профили и живое состояние.
+// Detail кладёт детальную запись в буфер, в ряд (Dirty, Writeback, память) и живое состояние.
 func (r *Recorder) Detail(s Step) {
 	interval := r.cfg.Detail.D()
 	if !r.lastDetail.IsZero() {
@@ -668,9 +665,7 @@ func (r *Recorder) Detail(s Step) {
 	if r.series != nil {
 		r.series.detail(&s)
 	}
-	if r.profiles != nil {
-		r.profiles.detail(&s, interval)
-	}
+
 	if r.live != nil {
 		r.live.detail(&s, interval)
 		if o := r.open; o != nil {
