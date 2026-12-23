@@ -426,7 +426,7 @@ func readMountDevices(ctx context.Context, path string, yield func(context.Conte
 // collectMapPaths — отображённые файлы: пути внутри scopeRoot, а при unmapped не nil — номера inode всех файлов.
 func collectMapPaths(ctx context.Context, mapsPath, scopeRoot string, paths map[string]struct{}, unmapped map[uint64]struct{}, yield func(context.Context) error) error {
 	f, err := os.Open(mapsPath)
-	if errors.Is(err, fs.ErrNotExist) || isProcInvisible(err) {
+	if errors.Is(err, fs.ErrNotExist) || unmapped == nil && isProcInvisible(err) {
 		return nil
 	}
 	if err != nil {
@@ -464,7 +464,7 @@ func collectMapPaths(ctx context.Context, mapsPath, scopeRoot string, paths map[
 		}
 	}
 	if err := s.Err(); err != nil {
-		if isProcInvisible(err) {
+		if unmapped == nil && isProcInvisible(err) {
 			return nil
 		}
 		return fmt.Errorf("read process maps %s: %w", mapsPath, err)

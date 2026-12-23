@@ -1416,30 +1416,49 @@ func TestOutsideDetachedMountComparesInode(t *testing.T) {
 func TestOutsideDetachedProcessMapsAndSockets(t *testing.T) {
 	const detached = 999999
 	for _, tc := range []struct {
-		name  string
-		setup func(t *testing.T, base, path string, data Inode)
-		kept  bool
+		name   string
+		setup  func(t *testing.T, base, path string, data Inode)
+		kept   bool
+		thread bool
 	}{
 		{"отображённый файл папки", func(t *testing.T, base, _ string, data Inode) {
 			writeTestFile(t, filepath.Join(base, "maps"), fmt.Sprintf("1000-2000 r-xp 00000000 fd:01 %d   /work/data\n", data.Ino))
-		}, true},
+		}, true, false},
+		{"на отцепленном разделе только cwd потока", func(t *testing.T, base, _ string, data Inode) {
+			writeTestFile(t, filepath.Join(base, "maps"), fmt.Sprintf("1000-2000 r-xp 00000000 fd:01 %d   /work/data\n", data.Ino))
+		}, true, true},
 		{"отображённый чужой файл", func(t *testing.T, base, _ string, data Inode) {
 			writeTestFile(t, filepath.Join(base, "maps"), fmt.Sprintf("1000-2000 r-xp 00000000 fd:01 %d   /work/data\n", data.Ino+1<<40))
-		}, false},
+		}, false, false},
 		{"отображённый memfd с тем же номером", func(t *testing.T, base, _ string, data Inode) {
 			writeTestFile(t, filepath.Join(base, "maps"), fmt.Sprintf("1000-2000 rw-s 00000000 00:01 %d   /memfd:x (deleted)\n", data.Ino))
-		}, false},
-		{"сокет папки", func(t *testing.T, base, path string, _ Inode) { testSocket(t, base, path, "/work/s", "7001") }, true},
-		{"сокет с другим именем", func(t *testing.T, base, path string, _ Inode) { testSocket(t, base, path, "/work/other", "7001") }, false},
-		{"сокет другого процесса", func(t *testing.T, base, path string, _ Inode) { testSocket(t, base, path, "/work/s", "7002") }, false},
+		}, false, false},
+		{"сокет папки", func(t *testing.T, base, path string, _ Inode) { testSocket(t, base, path, "/work/s", "7001") }, true, false},
+		{"сокет с другим именем", func(t *testing.T, base, path string, _ Inode) { testSocket(t, base, path, "/work/other", "7001") }, false, false},
+		{"сокет другого процесса", func(t *testing.T, base, path string, _ Inode) { testSocket(t, base, path, "/work/s", "7002") }, false, false},
+		{"обычный файл с именем чужого сокета", func(t *testing.T, base, path string, _ Inode) {
+			testSocket(t, base, path, "/work/data", "7001")
+		}, false, false},
+		{"таблица сокетов не читается", func(t *testing.T, base, path string, _ Inode) {
+			testSocket(t, base, path, "/work/other", "7001")
+			if err := os.Chmod(filepath.Join(base, "net", "unix"), 0); err != nil {
+				t.Fatal(err)
+			}
+		}, true, false},
+		{"отображения не читаются", func(t *testing.T, base, _ string, _ Inode) {
+			writeTestFile(t, filepath.Join(base, "maps"), "")
+			if err := os.Chmod(filepath.Join(base, "maps"), 0); err != nil {
+				t.Fatal(err)
+			}
+		}, true, false},
 		{"открытый memfd с тем же номером", func(t *testing.T, base, _ string, data Inode) {
 			testLink(t, "/memfd:x (deleted)", filepath.Join(base, "fd", "3"))
 			writeTestFile(t, filepath.Join(base, "fdinfo", "3"), fmt.Sprintf("mnt_id:\t%d\nino:\t%d\n", detached, data.Ino))
-		}, false},
+		}, false, false},
 		{"открытый dmabuf с тем же номером", func(t *testing.T, base, _ string, data Inode) {
 			testLink(t, "/dmabuf:", filepath.Join(base, "fd", "3"))
 			writeTestFile(t, filepath.Join(base, "fdinfo", "3"), fmt.Sprintf("mnt_id:\t%d\nino:\t%d\n", detached, data.Ino))
-		}, false},
+		}, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, now := world(t)
@@ -1451,7 +1470,14 @@ func TestOutsideDetachedProcessMapsAndSockets(t *testing.T) {
 			}
 			proc := emptyProcRoot(t)
 			base := addTestProc(t, proc, "7924", os.Getuid())
-			testLink(t, "/", filepath.Join(base, "exe"))
+			link := filepath.Join(base, "exe")
+			if tc.thread {
+				link = filepath.Join(base, "task", "7924", "cwd")
+				if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			testLink(t, "/", link)
 			tc.setup(t, base, path, data)
 			for _, p := range []string{filepath.Join(path, "s"), path} {
 				if err := os.Chtimes(p, now.Add(-10*24*time.Hour), now.Add(-10*24*time.Hour)); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -1460,7 +1486,7 @@ func TestOutsideDetachedProcessMapsAndSockets(t *testing.T) {
 			}
 			old := openProcTarget
 			openProcTarget = func(p string) (Inode, error) {
-				if p == filepath.Join(base, "exe") {
+				if p == link {
 					return Inode{Ino: 1 << 50, MountID: detached}, nil
 				}
 				return old(p)
