@@ -16,9 +16,6 @@ func TestFixedWaitDefaults(t *testing.T) {
 	if ioAskTimeout != 1500*time.Millisecond {
 		t.Errorf("ioAskTimeout = %v, want 1.5s", ioAskTimeout)
 	}
-	if journalLagWaitDelay != 2*time.Second {
-		t.Errorf("journalLagWaitDelay = %v, want 2s", journalLagWaitDelay)
-	}
 	if queueExternalKillWait != 2*time.Second {
 		t.Errorf("queueExternalKillWait = %v, want 2s", queueExternalKillWait)
 	}
@@ -83,7 +80,7 @@ func TestIOReportSocketAccept(t *testing.T) {
 	if string(before) != string(after) {
 		t.Fatal("отчёт заставил службу переписать файл сводок")
 	}
-	for _, path := range []string{s.seriesPath, s.profilesPath} {
+	for _, path := range []string{s.seriesPath} {
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("отчёт заставил службу записать %s: %v", filepath.Base(path), err)
 		}

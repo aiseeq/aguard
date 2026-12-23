@@ -112,7 +112,7 @@ func TestBtrfsCommitOverlappingCaseUsesMaximum(t *testing.T) {
 		series.Add(MachineSecond{At: start.Add(time.Duration(i) * time.Second), BtrfsCommitCurMS: cur, BtrfsCommitLastMS: last})
 	}
 	r := NewRecorder(Default())
-	r.Attach(series, nil, nil)
+	r.Attach(series, nil)
 	c := Case{Start: start.Add(1500 * time.Millisecond), End: start.Add(4500 * time.Millisecond)}
 	r.finish(&c)
 	if c.BtrfsCommitMaxMS != 7200 {
@@ -124,7 +124,7 @@ func TestBtrfsCommitSeriesKeepsMaximumWithinSecond(t *testing.T) {
 	base := time.Unix(200, 0)
 	series := NewSeries(time.Minute)
 	r := NewRecorder(Default())
-	r.Attach(series, nil, nil)
+	r.Attach(series, nil)
 	for i, cur := range []int64{3500, 7000, 1000} {
 		commitCount, last := int64(0), int64(0)
 		if i == 0 {
@@ -157,7 +157,7 @@ func TestBtrfsCommitLiveCaseProbe(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			series := NewSeries(time.Hour)
 			r := NewRecorder(Default())
-			r.Attach(series, nil, nil)
+			r.Attach(series, nil)
 			sec := func(f float64) time.Time { return time.Unix(0, int64(f*1e9)) }
 			var pendCur, pendN, pendLast int64
 			nextTick, nextDetail := 100+tc.tickOff, 100.3
@@ -207,7 +207,7 @@ func TestBtrfsCommitCloseFinishesWaitingAndOpenCases(t *testing.T) {
 	series.Add(MachineSecond{At: base.Add(-10 * time.Second), BtrfsCommitCurMS: 4500})
 	series.Add(MachineSecond{At: base.Add(3 * time.Second), BtrfsCommitLastMS: 7200})
 	r := NewRecorder(Default())
-	r.Attach(series, nil, nil)
+	r.Attach(series, nil)
 	r.waiting = []Case{{Start: base.Add(-10 * time.Second), End: base.Add(-9500 * time.Millisecond), DurMS: 500}}
 	r.open = &openCase{start: base.Add(3200 * time.Millisecond), last: base.Add(3500 * time.Millisecond)}
 
@@ -224,7 +224,7 @@ func TestBtrfsCommitCloseProbe(t *testing.T) {
 	for _, attach := range []bool{false, true} {
 		r := NewRecorder(Default())
 		if attach {
-			r.Attach(NewSeries(time.Hour), nil, nil)
+			r.Attach(NewSeries(time.Hour), nil)
 		}
 		base := time.Unix(1000, 0)
 		var got []Case

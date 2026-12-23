@@ -1,6 +1,7 @@
 package iowatch
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -23,7 +24,7 @@ func TestLoadCasesInternsAndKeepsValue(t *testing.T) {
 	if err := SaveCases(path, in); err != nil {
 		t.Fatal(err)
 	}
-	plain, err := loadLines[Case](path, whatCases)
+	plain, err := loadLinesMap(path, whatCases, false, func(dec *json.Decoder) (item Case, err error) { err = dec.Decode(&item); return })
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -55,16 +55,15 @@ type Config struct {
 	Keep          policy.Duration   `toml:"keep"`           // срок файлов ручных снимков буфера
 	Device        string            `toml:"device"`         // диск в /proc/diskstats и /sys/block; пусто — диск под Home, как бы он ни назывался (Config.Disk)
 	Home          string            `toml:"-"`
-	// Посекундный ряд машины и профили завершившихся cgroup — в памяти службы; файлы — их копия при
-	// остановке (профили — и раз в час, как сводки).
-	SeriesKeep          policy.Duration `toml:"series_keep"`      // срок посекундного ряда в памяти
-	ProfilesKeep        policy.Duration `toml:"profiles_keep"`    // срок профилей cgroup
+	// Посекундный ряд машины — в памяти службы; файл — его копия при остановке.
+	SeriesKeep policy.Duration `toml:"series_keep"` // срок посекундного ряда в памяти
+
 	EvictorSwapMin      int64           `toml:"evictor_swap_min"` // минимум прироста свопа других групп пользователя для интервала
 	EvictorAnonMin      int64           `toml:"evictor_anon_min"` // минимум прироста anon кандидата для зачёта
 	BtrfsSysfsRoot      string          `toml:"-"`
 	BtrfsCommitReportMS int64           `toml:"btrfs_commit_report_ms"`
 	UserFreezeThreshold policy.Duration `toml:"user_freeze_threshold"` // PSI full в одной сессионной cgroup за окно 5 с
-	// Socket — сокет моментального состояния диска (запросы now, series, profiles, cases); смена — с перезапуском
+	// Socket — сокет моментального состояния диска (запросы now, series, cases); смена — с перезапуском
 	// службы. По умолчанию $XDG_RUNTIME_DIR/io-state.sock (DefaultSocket).
 	Socket   string `toml:"socket"`
 	Lead     string `toml:"-"`
@@ -79,34 +78,34 @@ func (c *Config) Route() ioroute.Config {
 
 func Default() Config {
 	return Config{
-		Mode:                ModeAlert,
-		Step:                policy.Duration(100 * time.Millisecond),
-		Detail:              policy.Duration(time.Second),
-		DetailIdle:          policy.Duration(5 * time.Second),
-		Ring:                policy.Duration(5 * time.Minute),
-		Trigger:             .5,
-		Gap:                 policy.Duration(300 * time.Millisecond),
-		CaseMin:             policy.Duration(500 * time.Millisecond),
-		Context:             policy.Duration(5 * time.Second),
-		AlertMin:            policy.Duration(2 * time.Second),
-		DayAlertMin:         policy.Duration(5 * time.Second),
-		DayStartHour:        9, // в 00 ч сообщения были в 5 из 15 дней, в 01 ч — в 2; ночная работа агентов объясняет эти редкие записи
-		DayEndHour:          24,
-		WeeklyGrowth:        1.0,
-		AlertEvery:          policy.Duration(time.Hour),
-		UrgentMin:           policy.Duration(10 * time.Second),
-		SeriesN:             3,
-		SeriesWindow:        policy.Duration(15 * time.Minute),
-		MachineN:            6,
-		MachineOwners:       3,
-		CrossWindow:         policy.Duration(24 * time.Hour),
-		Tk:                  "~/bin/tk",
-		QuietBytes:          1 << 20,
-		CasesKeep:           policy.Duration(14 * 24 * time.Hour),
-		Keep:                policy.Duration(7 * 24 * time.Hour),
-		Wrappers:            []string{"codex", "claude", "bash", "sh", "node", "worker", "python3", "timeout", "conmon"},
-		SeriesKeep:          policy.Duration(24 * time.Hour),
-		ProfilesKeep:        policy.Duration(30 * 24 * time.Hour),
+		Mode:          ModeAlert,
+		Step:          policy.Duration(100 * time.Millisecond),
+		Detail:        policy.Duration(time.Second),
+		DetailIdle:    policy.Duration(5 * time.Second),
+		Ring:          policy.Duration(5 * time.Minute),
+		Trigger:       .5,
+		Gap:           policy.Duration(300 * time.Millisecond),
+		CaseMin:       policy.Duration(500 * time.Millisecond),
+		Context:       policy.Duration(5 * time.Second),
+		AlertMin:      policy.Duration(2 * time.Second),
+		DayAlertMin:   policy.Duration(5 * time.Second),
+		DayStartHour:  9, // в 00 ч сообщения были в 5 из 15 дней, в 01 ч — в 2; ночная работа агентов объясняет эти редкие записи
+		DayEndHour:    24,
+		WeeklyGrowth:  1.0,
+		AlertEvery:    policy.Duration(time.Hour),
+		UrgentMin:     policy.Duration(10 * time.Second),
+		SeriesN:       3,
+		SeriesWindow:  policy.Duration(15 * time.Minute),
+		MachineN:      6,
+		MachineOwners: 3,
+		CrossWindow:   policy.Duration(24 * time.Hour),
+		Tk:            "~/bin/tk",
+		QuietBytes:    1 << 20,
+		CasesKeep:     policy.Duration(14 * 24 * time.Hour),
+		Keep:          policy.Duration(7 * 24 * time.Hour),
+		Wrappers:      []string{"codex", "claude", "bash", "sh", "node", "worker", "python3", "timeout", "conmon"},
+		SeriesKeep:    policy.Duration(24 * time.Hour),
+
 		EvictorSwapMin:      1 << 20,
 		EvictorAnonMin:      1 << 20,
 		BtrfsCommitReportMS: 2000,
@@ -189,10 +188,10 @@ func (c *Config) validateAlertWindow() error {
 	return nil
 }
 
-// validateLive — ряд, профили и сокет моментального состояния.
+// validateLive — ряд и сокет моментального состояния.
 func (c *Config) validateLive() error {
-	if c.SeriesKeep.D() < time.Minute || c.SeriesKeep.D() > 7*24*time.Hour || c.ProfilesKeep.D() <= 0 {
-		return errors.New("series_keep от 1m до 168h (ряд держится в памяти), profiles_keep положителен")
+	if c.SeriesKeep.D() < time.Minute || c.SeriesKeep.D() > 7*24*time.Hour {
+		return errors.New("series_keep от 1m до 168h (ряд держится в памяти)")
 	}
 	if c.Socket == "" {
 		return errors.New("socket не должен быть пустым")

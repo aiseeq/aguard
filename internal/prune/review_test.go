@@ -320,7 +320,7 @@ func TestTicketStatusesProtectOnlyOpenCandidates(t *testing.T) {
 	open := []struct{ id, status string }{
 		{oldID, "открыт"}, {otherID, "в работе"}, {thirdID, "ждёт"}, {fourthID, "на проверке"},
 	}
-	for _, item := range append(open, struct{ id, status string }{fifthID, "закрыт"}) {
+	for _, item := range append(open, struct{ id, status string }{fifthID, "готово"}) {
 		if item.id != oldID && item.id != otherID {
 			makeOldSession(t, c.Root, item.id, now)
 		}
@@ -340,6 +340,41 @@ func TestTicketStatusesProtectOnlyOpenCandidates(t *testing.T) {
 	}
 	if exists(t, filepath.Join(c.Root, "-project", fifthID)) {
 		t.Fatal("closed ticket protected its UUID")
+	}
+}
+
+func TestTicketWithoutKnownStatusProtects(t *testing.T) {
+	const ticket = "20261223-1500-MED-DO-x.md"
+	for name, tc := range map[string]struct {
+		path, body string
+		want       bool
+	}{
+		"без статуса":            {"docs/tasks/" + ticket, "# x\n", true},
+		"неизвестный статус":     {"docs/tasks/" + ticket, "# x\nСтатус: отложен\n", true},
+		"статус ниже шапки":      {"docs/tasks/" + ticket, "# x\n\n## Журнал\nСтатус: готово\n", true},
+		"закрыт":                 {"docs/tasks/" + ticket, "# x\nСтатус: готово\n", false},
+		"архив без статуса":      {"docs/tasks-archive/" + ticket, "# x\n", false},
+		"общий архив":            {"git/tasks/p/archive/" + ticket, "# x\n", false},
+		"архив, открыт":          {"docs/tasks-archive/" + ticket, "# x\nСтатус: ждёт\n", true},
+		"журнал без статуса":     {"docs/tasks/journals/x.md", "# x\n", false},
+		"не тикет, но с работой": {"docs/tasks/x.md", "# x\nСтатус: в работе\n", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tc.path)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(tc.body+oldID+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ids := map[string]bool{}
+			if err := collectTicketFile(path, ids); err != nil {
+				t.Fatal(err)
+			}
+			if ids[oldID] != tc.want {
+				t.Fatalf("ссылка защищена: %v, нужно %v", ids[oldID], tc.want)
+			}
+		})
 	}
 }
 
@@ -492,7 +527,7 @@ func TestReferencesRefreshDropsClosedTicketReference(t *testing.T) {
 	if !refs.TicketIDs()[oldID] {
 		t.Fatal("initial open ticket reference missing")
 	}
-	if err := os.WriteFile(ticket, []byte("Статус: закрыт\n"+oldID), 0o600); err != nil {
+	if err := os.WriteFile(ticket, []byte("Статус: готово\n"+oldID), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	newer := now.Add(time.Second)

@@ -292,6 +292,11 @@ func TestUserFreezePSIRequiresFullTotal(t *testing.T) {
 	if err != nil || some != 900000 || full != 2500000 {
 		t.Fatalf("parseUserPressure() = %d, %d, %v", some, full, err)
 	}
+	for _, damaged := range []string{"some avg10=0 total=5\nfull\ttotal=x\n", "some avg10=0 total=5\n full total=x\n", "some\ttotal=5\nfull avg10=0 total=6\n"} {
+		if some, full, err := parseUserPressure([]byte(damaged)); err == nil {
+			t.Errorf("испорченная строка %q прочитана как %d, %d", damaged, some, full)
+		}
+	}
 	if _, _, err := parseUserPressure([]byte("some avg10=0 total=2000000\n")); err == nil {
 		t.Fatal("accepted PSI without full total")
 	}
@@ -478,7 +483,7 @@ func TestUserFreezeSwapReportAndLeadLetter(t *testing.T) {
 	s.cfg = cfg
 	s.setRoute(cfg)
 	s.rec = iowatch.NewRecorder(cfg)
-	s.rec.Attach(s.series, nil, nil)
+	s.rec.Attach(s.series, nil)
 	at := time.Date(2026, 12, 12, 19, 56, 8, 0, time.Local)
 	age := int64(5500)
 	s.cases = []iowatch.Case{{Start: at, End: at, UserFreeze: &iowatch.UserFreeze{
@@ -727,7 +732,7 @@ func TestUserFreezeBackgroundCgroupsDoNotProduceCase(t *testing.T) {
 		t.Fatalf("background-only cgroup tree selected %v, err=%v", paths, err)
 	}
 	sources := make(chan iowatch.UserFreezeSource, 1)
-	s := &ioService{cgroupRoot: root}
+	s := &ioService{}
 	s.observeSessionPSI(context.Background(), iowatch.Default(), time.Now(), paths, map[string]*sessionPSIState{}, newInputObserver(), sources)
 	if len(sources) != 0 {
 		t.Fatalf("background cgroup caused %d user-freeze source(s)", len(sources))
@@ -748,7 +753,7 @@ func TestUserFreezePSIGapDoesNotCreateSingleLargeDelta(t *testing.T) {
 	old := time.Now().Add(-3 * time.Second)
 	states := map[string]*sessionPSIState{path: {totals: psiTotals{at: old, io: 0, mem: 0}, history: []psiPoint{{from: old.Add(-time.Second), to: old, io: 0, mem: 0}}}}
 	sources := make(chan iowatch.UserFreezeSource, 1)
-	s := &ioService{a: &app{log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}, cgroupRoot: root}
+	s := &ioService{a: &app{log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}}
 	inputs := newInputObserver()
 	inputs.devices["test"] = -1
 	inputs.last = time.Now()
@@ -858,7 +863,7 @@ func newCalibrationObserverFixture(t *testing.T) (*ioService, string, *inputObse
 		}
 	}
 	var log bytes.Buffer
-	s := &ioService{a: &app{log: slog.New(slog.NewTextHandler(&log, nil))}, cgroupRoot: root, extra: make(chan func(), 4)}
+	s := &ioService{a: &app{log: slog.New(slog.NewTextHandler(&log, nil))}, extra: make(chan func(), 4)}
 	inputs := newInputObserver()
 	inputs.devices["test"] = -1
 	inputs.last = time.Now().Add(-4 * time.Second)
@@ -979,7 +984,7 @@ func TestUserFreezePSIStartupSeedsExistingTotalsWithoutBackdatedFreeze(t *testin
 	}
 	states := map[string]*sessionPSIState{}
 	sources := make(chan iowatch.UserFreezeSource, 1)
-	s := &ioService{a: &app{log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}, cgroupRoot: root}
+	s := &ioService{a: &app{log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}}
 	s.observeSessionCgroup(context.Background(), iowatch.Default(), time.Now(), path, states, newInputObserver(), sources)
 	if len(sources) != 0 || len(states[path].history) != 0 {
 		t.Fatalf("startup PSI totals produced a historical freeze: sources=%d state=%+v", len(sources), states[path])
@@ -1003,7 +1008,7 @@ func TestUserFreezeIOPressureSurvivesMissingCPUPressure(t *testing.T) {
 		from: at.Add(-5 * time.Second), to: old, io: 0, mem: 0,
 	}}}}
 	sources := make(chan iowatch.UserFreezeSource, 1)
-	s := &ioService{a: &app{log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}, cgroupRoot: root, extra: make(chan func(), 3)}
+	s := &ioService{a: &app{log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}, extra: make(chan func(), 3)}
 	inputs := newInputObserver()
 	inputs.devices["test"] = -1
 	inputs.last = at
@@ -1143,8 +1148,8 @@ func TestSaveStopWaitsForPeriodicSaveLock(t *testing.T) {
 	dir := t.TempDir()
 	s := &ioService{
 		path: filepath.Join(dir, "cases.jsonl"), coverPath: filepath.Join(dir, "coverage.json"),
-		profilesPath: filepath.Join(dir, "profiles.jsonl"), seriesPath: filepath.Join(dir, "series.jsonl"),
-		series: iowatch.NewSeries(time.Minute), cover: iowatch.NewCoverer(iowatch.CoverRecord{}, time.Now()),
+		seriesPath: filepath.Join(dir, "series.jsonl"),
+		series:     iowatch.NewSeries(time.Minute), cover: iowatch.NewCoverer(iowatch.CoverRecord{}, time.Now()),
 	}
 	s.saveMu.Lock()
 	done := make(chan struct{})
@@ -1207,14 +1212,14 @@ func TestUserFreezeEventsCreateAndMergeCasesByInputConfidence(t *testing.T) {
 	dir := t.TempDir()
 	ctx := t.Context()
 	s := &ioService{
-		a:            &app{log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))},
-		ctx:          ctx,
-		path:         filepath.Join(dir, "cases.jsonl"),
-		coverPath:    filepath.Join(dir, "coverage.json"),
-		profilesPath: filepath.Join(dir, "profiles.json"),
-		series:       iowatch.NewSeries(time.Minute),
-		cover:        iowatch.NewCoverer(iowatch.CoverRecord{}, time.Now()),
-		extra:        make(chan func(), 32),
+		a:         &app{log: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))},
+		ctx:       ctx,
+		path:      filepath.Join(dir, "cases.jsonl"),
+		coverPath: filepath.Join(dir, "coverage.json"),
+
+		series: iowatch.NewSeries(time.Minute),
+		cover:  iowatch.NewCoverer(iowatch.CoverRecord{}, time.Now()),
+		extra:  make(chan func(), 32),
 	}
 	base := time.Now().Truncate(time.Second)
 	for _, offset := range []time.Duration{-21, -20, 0, 20, 21} {
@@ -1462,8 +1467,8 @@ func TestKwinCursorWaitsForCases(t *testing.T) {
 		return &ioService{
 			ctx: t.Context(), extra: make(chan func(), 4), cases: cases, cfg: iowatch.Default(), bootID: "boot",
 			path: filepath.Join(dir, "cases.jsonl"), coverPath: filepath.Join(dir, "coverage.json"),
-			profilesPath: filepath.Join(dir, "profiles.jsonl"), seriesPath: filepath.Join(dir, "series.jsonl"),
-			series: iowatch.NewSeries(time.Minute), cover: iowatch.NewCoverer(iowatch.CoverRecord{}, time.Now()),
+			seriesPath: filepath.Join(dir, "series.jsonl"),
+			series:     iowatch.NewSeries(time.Minute), cover: iowatch.NewCoverer(iowatch.CoverRecord{}, time.Now()),
 			a: &app{log: slog.New(slog.DiscardHandler)},
 		}, inputs
 	}
@@ -1547,8 +1552,8 @@ func TestKwinJournalRereadAfterCrash(t *testing.T) {
 		s := &ioService{
 			ctx: t.Context(), extra: make(chan func(), 4), cases: cases, cfg: iowatch.Default(), bootID: "boot",
 			path: filepath.Join(dir, "cases.jsonl"), coverPath: filepath.Join(dir, "coverage.json"),
-			profilesPath: filepath.Join(dir, "profiles.jsonl"), seriesPath: filepath.Join(dir, "series.jsonl"),
-			series: iowatch.NewSeries(time.Minute), cover: iowatch.NewCoverer(iowatch.CoverRecord{}, time.Now()),
+			seriesPath: filepath.Join(dir, "series.jsonl"),
+			series:     iowatch.NewSeries(time.Minute), cover: iowatch.NewCoverer(iowatch.CoverRecord{}, time.Now()),
 			a: &app{log: slog.New(slog.DiscardHandler)},
 		}
 		ctx, cancel := context.WithCancel(t.Context())
@@ -1611,8 +1616,8 @@ func TestQueuedSaveSkippedAfterStop(t *testing.T) {
 	s := &ioService{
 		ctx: t.Context(), extra: make(chan func(), 4), cfg: iowatch.Default(), a: &app{log: slog.New(slog.DiscardHandler)},
 		path: filepath.Join(dir, "cases.jsonl"), coverPath: filepath.Join(dir, "coverage.json"),
-		profilesPath: filepath.Join(dir, "profiles.jsonl"), seriesPath: filepath.Join(dir, "series.jsonl"),
-		series: iowatch.NewSeries(time.Minute), cover: iowatch.NewCoverer(iowatch.CoverRecord{}, time.Now()),
+		seriesPath: filepath.Join(dir, "series.jsonl"),
+		series:     iowatch.NewSeries(time.Minute), cover: iowatch.NewCoverer(iowatch.CoverRecord{}, time.Now()),
 	}
 	seq := s.saveSeq.Load()
 	s.saveStop(time.Now())

@@ -299,7 +299,7 @@ func overlapShare(from, at, start, end int64) float64 {
 //
 // Не видит (известные пределы): потолок на самом интерфейсе (его ожидание — тоже «под потолком»; на 08.11 число в
 // io.max есть только у agents-evals.slice) и ожидание блокировки ФС, которую держит придержанный писатель, — оно не
-// в PSI io full ждущего. Срезы интерфейса (guiwatch) детектор не сверяет.
+// в PSI io full ждущего.
 func cappedWait(details []Step, start, end time.Time, detail time.Duration, durMS, busyMS int64) capVerdict {
 	return cappedWaitFirstInterval(details, start, end, detail, durMS, busyMS)
 }

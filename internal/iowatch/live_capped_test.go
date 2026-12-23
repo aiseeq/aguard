@@ -13,7 +13,7 @@ func liveRun(t *testing.T, step func(s *Step), cgroups func(sec int) []Cgroup) N
 	t.Helper()
 	r := NewRecorder(Default())
 	live := NewLive()
-	r.Attach(nil, nil, live)
+	r.Attach(nil, live)
 	base := time.Date(2026, 11, 8, 14, 0, 0, 0, time.Local)
 	for i := 1; i <= 85; i++ {
 		at := base.Add(time.Duration(i) * 100 * time.Millisecond)
@@ -90,7 +90,7 @@ func TestLiveCappedWindowAndOpenCase(t *testing.T) {
 func TestLiveCappedFieldsPresentWithoutDetails(t *testing.T) {
 	live := NewLive()
 	r := NewRecorder(Default())
-	r.Attach(nil, nil, live)
+	r.Attach(nil, live)
 	r.Step(Step{At: time.Now()})
 	now, ok := live.Now()
 	if !ok {
@@ -130,7 +130,7 @@ func TestLiveCappedBusyTail(t *testing.T) {
 func TestLiveOpenCappedResetOnNewCase(t *testing.T) {
 	r := NewRecorder(Default())
 	live := NewLive()
-	r.Attach(nil, nil, live)
+	r.Attach(nil, live)
 	base := time.Date(2026, 11, 8, 14, 0, 0, 0, time.Local)
 	probe := Cap{Path: "/app.slice/run-p1-i2.scope", RBps: 30_000_000}
 	for i := 1; i <= 35; i++ {
@@ -159,7 +159,7 @@ func TestLiveOpenCappedResetOnNewCase(t *testing.T) {
 func TestLiveCappedLateRecordInterval(t *testing.T) {
 	r := NewRecorder(Default())
 	live := NewLive()
-	r.Attach(nil, nil, live)
+	r.Attach(nil, live)
 	base := time.Date(2026, 11, 8, 14, 0, 0, 0, time.Local)
 	evals := Cap{Path: "/agents.slice/agents-evals.slice", RBps: 80_000_000}
 	for i := 1; i <= 45; i++ {

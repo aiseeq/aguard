@@ -13,7 +13,6 @@ import (
 
 	"github.com/aiseeq/akit/v2/price"
 
-	"github.com/aiseeq/aguard/internal/compact"
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/said"
 )
@@ -92,21 +91,6 @@ func TestLimitResetCheckSubscriptionRateAndMissingRates(t *testing.T) {
 			t.Fatalf("result=%v stdout=%s stderr=%s", result, out, stderr)
 		}
 	})
-}
-
-func TestCompactReportUsesAnthropicRate(t *testing.T) {
-	a, out, home := newRatesTestApp(t, true)
-	at := time.Now()
-	store := compact.NewStore(filepath.Join(home, ".local", "state", "aguard", "compact"))
-	if err := store.Append([]compact.Record{{At: at, Kind: compact.KindWouldReset, Tokens: 1200, RewriteMicroUSD: 7_695_000}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.compactCmd([]string{"report", "-since", "168h"}); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(out.String(), "запись заново 1.00 % недели $100 Claude") {
-		t.Fatalf("compact output:\n%s", out.String())
-	}
 }
 
 func TestSaidReportUsesProviderRatesSeparately(t *testing.T) {

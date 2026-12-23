@@ -18,6 +18,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/aguard/internal/prune"
 	"github.com/aiseeq/aguard/internal/selinux"
 	"github.com/aiseeq/aguard/internal/testutil"
 	"github.com/aiseeq/akit/v2/proc"
@@ -361,6 +362,19 @@ func TestSelinuxGoneOrReusedPID(t *testing.T) {
 	if !selinuxRunning(tree.Commands[0], root.Start) || !selinuxRunning(pid, child.Start) {
 		t.Error("остановлена чужая команда")
 	}
+}
+
+// Процесс исчез, но цель отказа лежит во временной папке живой сессии: письмо ей (отказ pasta 23.12.2026 14:48).
+func TestSelinuxGoneNamesScratchpadSession(t *testing.T) {
+	r := newSelinuxRig(t, selinuxSession, nil)
+	r.start()
+	number := prune.ScratchpadNumber("d87b1de5-9368-446c-91d4-910b27a264f2")
+	r.write(strings.Replace(r.record("pasta", 1<<30, time.Now()), "/s/877991833950/", "/s/"+number+"/", 1))
+	l := r.sent(1)[0]
+	if l.to != "machine-master" {
+		t.Errorf("письмо %s", l.to)
+	}
+	has(t, l.msg, "Хозяин: по пути цели — сессия machine-master", "файл сессии machine-master", "Ничего не остановлено", "найдите у себя")
 }
 
 // Серия бойца: на пороге он снимается целиком, один раз и одним письмом.

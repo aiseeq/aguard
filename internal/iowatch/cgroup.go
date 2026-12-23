@@ -218,7 +218,7 @@ func (r *cgroupReader) readEmptyPages(s *Step, totals *CgroupPageTotals) (comple
 	return complete, failed, first
 }
 
-// cgroupActive — прежнее правило попадания листа в детали и профили по дельтам.
+// cgroupActive — правило попадания листа в детальный проход по дельтам.
 func cgroupActive(g Cgroup) bool {
 	return g.ReadBytes|g.WriteBytes|g.ReadOps|g.WriteOps|g.SwapIn|g.SwapOut|g.Majflt|g.IOFullUS|g.MemFullUS|g.CPUUS != 0
 }

@@ -12,12 +12,6 @@
 //
 //   - restart — ответ cl в сокет, можно ли перезапустить сессию на новую версию Claude Code;
 //
-//   - waits — отказы и ожидания агентов по транскриптам: таймауты хуков, ошибки API, сжатия;
-//
-//   - agentwaits — ожидания, которые агенты заводят сами: чего ждали, сколько, во сколько вызовов и токенов;
-//
-//   - compact — своё сжатие сессий в простое, пока кэш подсказки жив: пока только журнал «сжал бы» и сверка;
-//
 //   - disk — рост папок кэшей и состояний за сутки, остатки временного, быстрое наполнение: журнал, кому сообщил бы;
 //
 //   - said — реплики пользователя лиду, админам и мастерам: правила, решения и обещания — в ~/.claude/said.tsv;
@@ -36,12 +30,9 @@
 //     aguard memory ceiling [размер] | --default
 //     aguard restart ask -pid N [-name имя]              вопрос, как его задаёт cl
 //     aguard restart wave [-clear [-why TEXT]]            волна перезапусков на новую версию; -clear — снять остановку после исправления
-//     aguard waits tick [-dry-run] | report [-since 24h]
-//     aguard compact tick [-dry-run] | report [-since 168h] [-json] [-at время]
 //     aguard disk tick [-dry-run] | retro [-days 7] | traces [-all] | report [-since 168h]
 //     aguard said supersede -ref REF [-why TEXT] | tick [-dry-run] | report [-since 168h] | status [-max 30m] [-json]  разметка реплик, расход по суткам, отставание
 //     aguard bgtask tick [-dry-run]                     забытые фоновые задачи: письмо владельцу
-//     aguard agentwaits tick [-dry-run] | report [-json] [-window week]  ожидания, которые агенты заводят сами
 //     aguard cpu tick [-dry-run]                        замер ноута и PC: готовые задачи по владельцам
 //     aguard remote tick [-dry-run] [-file путь] [-from-start]  события сломанного пути graft
 //     aguard codex tick [-dry-run]                      замер лимита Codex: темп, прогноз 100%, взвод сброса
@@ -142,9 +133,10 @@ type app struct {
 	ceilingUnpersisted         map[string]bool
 	ceilingSeedRetries         map[string]ceilingSeedRetry
 	ceilingJournalSource       func(context.Context, string, time.Time) ([]oomVictim, time.Time, error)
-	journalLagSave             func(string, journalLagState) error
 	ceilingNoticeSend          func(ceiling.State, []oomVictim, int64, int64, int64, map[string]session.Info, error) error
 	cfgPath                    string
+	configKept                 *configKept // последняя годная настройка службы; у команд nil — негодная для них ошибка
+	configNoticeSend           func(to, message string) error
 	stateDir                   string     // ~/.local/state/aguard: у каждого наблюдателя своя подпапка
 	nightSent                  nightState // отправленное ночным сторожем; nil — ещё не прочитано из state.json
 	livenessSend               func(string, string, string) error
@@ -292,30 +284,24 @@ func (a *app) dispatch(ctx context.Context, cmd string, args []string) error {
 		return a.memoryCmd(args)
 	case "restart":
 		return a.restartCmd(args)
-	case "waits":
-		return a.waitsCmd(args)
-	case "compact":
-		return a.compactCmd(args)
 	case "disk":
 		return a.diskCmd(ctx, args)
 	case "said":
 		return a.saidCmd(ctx, args)
 	case "bgtask":
 		return a.bgtaskCmd(args)
-	case "agentwaits":
-		return a.agentwaitsCmd(args)
 	case "cpu":
 		return a.cpuCmd(ctx, args)
 	case "io":
 		return a.ioCmd(ctx, args)
-	case "gui":
-		return a.guiCmd(ctx, args)
 	case "remote":
 		return a.remoteCmd(args)
 	case "codex":
 		return a.codexCmd(ctx, args)
 	case "quiet":
 		return a.quietCmd(args)
+	case "config":
+		return a.configCmd(args)
 	case "guide":
 		return a.guideCmd(args)
 	default:
@@ -360,29 +346,25 @@ func usage() {
   aguard memory ceiling [размер] | --default
   aguard restart ask -pid N [-name имя]
   aguard restart wave [-clear [-why TEXT]]              волна перезапусков на новую версию Claude Code; -clear — снять остановку, когда исправление установлено
-  aguard waits tick [-dry-run] | report [-since 24h]
-  aguard compact tick [-dry-run] | report [-since 168h] [-json] [-at время RFC3339]   цена — % недели $100 Claude
   aguard disk tick [-dry-run] | retro [-days 7] | traces [-all] | report [-since 168h]
   aguard said supersede -ref REF [-why TEXT] | tick [-dry-run] | report [-since 168h]   цена — % недели $100 по каждому поставщику
   aguard said status [-max 30m] [-json]                 отставание said.tsv; код 3 — проход старше max или не было, режим не write, реплика ждёт дольше max, транскрипт не прочитан
   aguard bgtask tick [-dry-run]
-  aguard agentwaits tick [-dry-run] | report [-json] [-window week]
   aguard cpu tick [-dry-run]
   aguard cpu underload                              один замер недогрузки каждой машины: порог, живые талоны graft, решение; ничего не слать
   aguard cpu past-load [-admissions F] [-stats F] [-since T] [-until T]
   aguard io report [-since 24h] [-until время] [-who подстрока] [-min 0] [-json] [-file сводки]   прошлые фризы: случаи, виновники
-  aguard io journal-lag -from RFC3339 -to RFC3339 [-json]   задержки строк журнала
   aguard io route [-since 168h] [-v] [-file сводки]   маршрут случаев: письма хозяевам и лиду, тикеты; рядом — прежняя рассылка
-  aguard io now [-json] | series [-since 1h] [-json] | profiles [-kind вид] [-since 7d] [-json]   из службы: сейчас, посекундный ряд, профили задач
+  aguard io now [-json] | series [-since 1h] [-json]   из службы: сейчас, посекундный ряд
   aguard io bench --variant 'A: <команда>' --variant 'B: <команда>' [--file <проба>] [--runs 3] [--cap 30M] [--dirty-floor 4M] [--unthrottled] [--run-timeout 60s] [--prep-timeout 60s] [--prep-stall 1s] [--wait 0]   сравнение IO в чистом старте
   aguard io record [-for 30s] [-dir папка] | dump | at время [-window 2m] [-dir папка]   ручные снимки: at читает только их — прошлый фриз смотреть через io report и io series
-  aguard gui watch -for 10s [-dir папка] [-pid имя=PID]… | report [-since 24h] [-json] [-dir папка]
   aguard io import [-dir папка] [-remove] [-out файл]   снимки событий прежнего наблюдателя — в сводки, при остановленной службе
   aguard night tick [-dry-run]
   aguard liveness tick [-dry-run]
   aguard codex tick [-dry-run] | approve --account work|personal --said '<реплика>'
   aguard transcript-rotate -dry-run [-act] [-n N]      отчёт о совпадении закрытых транскриптов с базой; с -act или при mode = "act" — что ушло бы в корзину и почему остальное осталось
   aguard transcript-rotate -restore <id или путь>      вернуть сессию из корзины на прежнее место
+  aguard config check [-file путь]                 проверка настройки
   aguard quiet [on --until время [--why текст] [--by имя] | off]
   aguard queue tick [-dry-run] | report [-since 168h] [-json]
   aguard queue pause --by имя [--reason "слова пользователя"] [--until срок] | resume --by имя | paused   без срока — до конца начатого; --until — только срок из слов пользователя
@@ -421,16 +403,25 @@ func (a *app) closeWatcher(mw *memwatch.Watcher) {
 	}
 }
 
+// config — настройка с диска. Негодная службу не останавливает: действует последняя годная, об ошибке пишется письмо.
 func (a *app) config() (config.Config, error) {
 	c, err := config.Load(a.cfgPath, a.home, a.uid)
-	if err != nil {
-		a.setQuietWindow(0)
-		a.quietBootWarning("config", fmt.Errorf("конфиг: %w", err))
-	} else {
+	if err == nil {
+		a.configKept.set(&c)
 		a.setQuietWindow(c.Quiet.AfterBoot.D())
 		a.setOverloadWindow(c.Quiet.Overload)
+		return c, nil
 	}
-	return c, err
+	good, report := a.configKept.instead(err.Error(), a.currentTime())
+	if good == nil {
+		a.setQuietWindow(0)
+		a.quietBootWarning("config", fmt.Errorf("конфиг: %w", err))
+		return c, err
+	}
+	if report {
+		a.reportConfigFailure(good, err)
+	}
+	return *good, nil
 }
 
 // setQuietWindow запоминает окно тишины после загрузки. quietRuntime создаёт
@@ -569,10 +560,11 @@ func startWatcherLoops(wg *sync.WaitGroup, ctx context.Context, a *app, watchers
 }
 
 // run — демон: наблюдатели в своих горутинах. Конфиг перечитывается каждый
-// проход; не прочитался — проход пропускается (по неизвестным правилам ничего
-// не делаем), пауза — по умолчанию.
+// проход; негодный заменяет последний годный. Не было и годного — проход
+// пропускается, пауза — по умолчанию.
 func (a *app) run(ctx context.Context) error {
 	started := time.Now()
+	a.configKept = &configKept{}
 	// SIGUSR2 делает ручной снимок буфера; подписка до старта наблюдателей. SIGUSR1 пишет профиль кучи
 	// (heapLoop); подписка, а не signal.Ignore — игнор унаследовали бы дочерние процессы.
 	usr1, usr2 := make(chan os.Signal, 1), make(chan os.Signal, 1)
@@ -580,7 +572,7 @@ func (a *app) run(ctx context.Context) error {
 	defer signal.Stop(usr1)
 	signal.Notify(usr2, syscall.SIGUSR2)
 	defer signal.Stop(usr2)
-	for _, n := range []string{"orphans", "tmp", "memory", "ceiling", "waits", "agentwaits", "compact", "disk", "claude-tmp", "said", "bgtask", "cpu", "io", "gui", "remote", "codex", "transcript-rotate", "queue", "night", "liveness", "sigguard", "activity", "restart"} {
+	for _, n := range []string{"orphans", "tmp", "memory", "ceiling", "disk", "claude-tmp", "said", "bgtask", "cpu", "io", "remote", "codex", "transcript-rotate", "queue", "night", "liveness", "sigguard", "activity", "restart"} {
 		if err := os.MkdirAll(a.dir(n), 0o700); err != nil {
 			return fmt.Errorf("папка состояния: %w", err)
 		}
@@ -616,7 +608,6 @@ func (a *app) run(ctx context.Context) error {
 	wg.Go(func() { a.ioLoop(ctx, usr2) })
 	wg.Go(func() { a.heapLoop(ctx, usr1) })
 	wg.Go(func() { a.hwmLoop(ctx, filepath.Join(procRoot, "self", "status")) })
-	wg.Go(func() { a.guiLoop(ctx) })
 	wg.Go(func() { a.sigguardLoop(ctx) })
 	wg.Go(func() { a.ceilingLoop(ctx) })
 	insts := a.trackInstances()
@@ -661,18 +652,8 @@ func (a *app) watchers(mw *memwatch.Watcher, judge *restart.Judge) []watcher {
 			func(c *config.Config) time.Duration { return c.Orphans.Interval.D() }},
 		{"tmp", func(ctx context.Context, c *config.Config) error { return a.tmpRoundContext(ctx, &c.Tmp, false) },
 			func(c *config.Config) time.Duration { return c.Tmp.Interval.D() }},
-		{"agent-writes", func(_ context.Context, c *config.Config) error {
-			return a.agentWritesRound(a.currentTime(), c.AgentWrites, c.Disk.Traces)
-		},
-			func(c *config.Config) time.Duration { return c.AgentWrites.Interval.D() }},
 		{"memory", func(_ context.Context, c *config.Config) error { return a.memoryRound(mw, &c.Memory, false) },
 			func(c *config.Config) time.Duration { return c.Memory.Interval.D() }},
-		{"waits", func(_ context.Context, c *config.Config) error { return a.waitsRound(&c.Waits, false) },
-			func(c *config.Config) time.Duration { return c.Waits.Interval.D() }},
-		{"agentwaits", func(_ context.Context, c *config.Config) error { return a.agentwaitsRound(&c.Agentwaits, false) },
-			func(c *config.Config) time.Duration { return c.Agentwaits.Interval.D() }},
-		{"compact", func(_ context.Context, c *config.Config) error { return a.compactRound(judge, c, false) },
-			func(c *config.Config) time.Duration { return c.Compact.Interval.D() }},
 		{"disk", func(ctx context.Context, c *config.Config) error { return a.diskRound(ctx, c) },
 			func(c *config.Config) time.Duration { return c.Disk.Interval.D() }},
 		{"btrfs", func(ctx context.Context, c *config.Config) error { return a.btrfsRound(ctx, c) },

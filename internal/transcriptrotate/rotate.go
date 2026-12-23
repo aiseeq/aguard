@@ -175,9 +175,10 @@ func Run(ctx context.Context, c Config, h Hooks) (out Result, err error) {
 	}
 	out.Summary.Hidden = hidden
 	p := &pass{h: h, age: c.Age.D(), now: now, live: live, opened: opened, state: state, dirty: dirty, lastSave: time.Now(), out: out}
-	err = p.walk(ctx, files)
-	if err == nil && c.Mode == modeAct {
-		err = p.rotate(ctx, files, c.TrashAge.D())
+	if c.Mode == modeAct {
+		err = p.act(ctx, files, c.TrashAge.D())
+	} else {
+		err = p.walk(ctx, files)
 	}
 	h.Act.at("state")
 	err = errors.Join(err, p.flush(true))
@@ -231,6 +232,22 @@ type pass struct {
 	unitsRead    int
 	out          Result
 }
+
+// act gives the comparison at most half of the budget: a long tail of unchecked files must not stop the removal.
+func (p *pass) act(ctx context.Context, files []transcriptdb.File, trashAge time.Duration) error {
+	budget := p.h.Budget
+	p.h.Budget = budget / 2
+	if err := p.walk(ctx, files); err != nil {
+		return err
+	}
+	p.h.Budget = max(budget/2, budget-p.bytesRead)
+	p.bytesRead = 0
+	return p.rotate(ctx, files, trashAge)
+}
+
+// spent reports that the pass has read enough. What begins below the budget goes at any size: otherwise a session larger
+// than what the others leave would wait forever.
+func (p *pass) spent() bool { return p.bytesRead >= p.h.Budget }
 
 func (p *pass) walk(ctx context.Context, files []transcriptdb.File) error {
 	for i := range files {
@@ -299,7 +316,7 @@ func (p *pass) deferred(f *transcriptdb.File, session, inode string, id identity
 		return &sum.Cached
 	case f.Kind == "codex" && !workerDone(p.h.WorkerState, f.Project):
 		return &sum.Worker
-	case p.bytesRead > 0 && id.Size > p.h.Budget-p.bytesRead: // A file above the whole budget still goes, as the first of a pass.
+	case p.spent():
 		return &sum.Budget
 	}
 	return nil

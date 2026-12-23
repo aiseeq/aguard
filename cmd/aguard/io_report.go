@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aiseeq/aguard/internal/guiwatch"
 	"github.com/aiseeq/aguard/internal/ioroute"
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/noatime"
@@ -378,13 +377,7 @@ func (a *app) ioReportKind(ctx context.Context, path string, live bool, since, u
 	}
 	cover := iowatch.Cover(got.cover, got.source, since, until, time.Now().Add(-cfg.CasesKeep.D()))
 	sum.Coverage = &cover
-	sum.JournalLagEvents = []iowatch.JournalLagSummary{}
 	ioReportTiming(trace, "aggregate", stage, "")
-	stage = time.Now()
-	if err := a.ioReportJournalLag(&sum, series, since, until); err != nil {
-		return err
-	}
-	ioReportTiming(trace, "journal-lag", stage, "")
 	if asJSON {
 		stage = time.Now()
 		enc := json.NewEncoder(a.out)
@@ -400,13 +393,6 @@ func (a *app) ioReportKind(ctx context.Context, path string, live bool, since, u
 		fmt.Fprintf(a.out, "не сопоставлено из-за ошибки журнала: %d (первая ошибка: %s)\n", sudoStats.journalErrorCases, sudoStats.firstJournalError)
 	}
 	ioReportTiming(trace, "write-text", stage, "")
-	stage = time.Now()
-	gui, guiErr := guiwatch.ReadReportWindow(a.dir("gui"), since, until)
-	ioReportTiming(trace, "gui", stage, fmt.Sprintf("slices=%d", len(gui.Slices)))
-	if guiErr != nil {
-		return fmt.Errorf("прочитать отчёт gui: %w", guiErr)
-	}
-	fmt.Fprintf(a.out, "срезов интерфейса: %d, самый длинный S по wchan: %s\n", len(gui.Slices), guiwatch.LongestSleep(gui))
 	return nil
 }
 
@@ -419,53 +405,6 @@ func ioReportTiming(enabled bool, stage string, started time.Time, detail string
 		return
 	}
 	fmt.Fprintf(os.Stderr, "aguard io report timing: %s=%s %s\n", stage, time.Since(started).Round(time.Millisecond), detail)
-}
-
-func journalLagCoverage(lag journalLagState, since, until time.Time) float64 {
-	lastMinute := until.Add(-time.Nanosecond).Truncate(time.Minute)
-	minutes := int(lastMinute.Sub(since.Truncate(time.Minute))/time.Minute) + 1
-	if minutes <= 0 {
-		return 0
-	}
-	seen := map[time.Time]bool{}
-	mark := func(at time.Time) {
-		minute := at.Truncate(time.Minute)
-		if minute.Add(time.Minute).After(since) && minute.Before(until) {
-			seen[minute] = true
-		}
-	}
-	for _, at := range lag.Covered {
-		mark(at)
-	}
-	for _, span := range lag.Coverage {
-		for minute := span.From.Truncate(time.Minute); !minute.After(span.To); minute = minute.Add(time.Minute) {
-			mark(minute)
-		}
-	}
-	return float64(len(seen)) / float64(minutes)
-}
-
-func journalLagCommitMax(ev journalLagEvent, series []iowatch.MachineSecond) *int64 {
-	var maxCommit int64
-	hasRow := false
-	if ev.BtrfsCommitMaxMS != nil {
-		maxCommit = *ev.BtrfsCommitMaxMS
-	}
-	for i := range series {
-		sec := &series[i]
-		if !sec.At.Before(ev.Start) && !sec.At.After(ev.End) {
-			hasRow = true
-		}
-		for _, duration := range []int64{sec.BtrfsCommitCurMS, sec.BtrfsCommitLastMS} {
-			if duration > maxCommit && iowatch.BtrfsCommitOverlaps(sec.At, duration, ev.Start, ev.End) {
-				maxCommit = duration
-			}
-		}
-	}
-	if !hasRow && maxCommit == 0 {
-		return nil
-	}
-	return &maxCommit
 }
 
 func ioReportSeriesWindow(since, until time.Time, keep time.Duration) (time.Time, bool) {
@@ -607,7 +546,6 @@ func writeIOReport(w io.Writer, s *iowatch.Summary) {
 		stallPercent = 100 * float64(s.DeviceStalls) / float64(s.Total)
 	}
 	fmt.Fprintf(w, "остановка устройства: %d из %d случаев за окно (%.1f%%)\n", s.DeviceStalls, s.Total, stallPercent)
-	writeJournalLagReport(w, s)
 	writeBtrfsReport(w, s)
 	writeIOCategoryReport(w, s)
 	if s.Total == 0 {
@@ -984,37 +922,6 @@ func timeLabels(times []time.Time) []string {
 	return labels
 }
 
-func writeJournalLagReport(w io.Writer, s *iowatch.Summary) {
-	if s.JournalLagEvents != nil || s.JournalLagCoverage != 0 || s.JournalLagNegative != 0 || s.JournalLagRestarts != 0 || len(s.JournalLagGaps) != 0 {
-		var ordinary, single, jumped int
-		var longest int64
-		var longestAt time.Time
-		for _, e := range s.JournalLagEvents {
-			if e.SingleSource {
-				single++
-			}
-			if e.ClockJump {
-				jumped++
-			}
-			if e.SingleSource || e.ClockJump {
-				continue
-			}
-			ordinary++
-			if e.MaxLagMS > longest {
-				longest, longestAt = e.MaxLagMS, e.End
-			}
-		}
-		if ordinary > 0 {
-			fmt.Fprintf(w, "журнал запаздывал: %d раз (ещё %d с одним источником), самое долгое %s в %s; скачков часов %d; отрицательных задержек %d; покрытие %.1f%%; перезапусков читателя %d\n", ordinary, single, ioMillisSeconds(longest), longestAt.Local().Format("15:04:05"), jumped, s.JournalLagNegative, s.JournalLagCoverage*100, s.JournalLagRestarts)
-		} else {
-			fmt.Fprintf(w, "журнал запаздывал: %d раз (ещё %d с одним источником); скачков часов %d; отрицательных задержек %d; покрытие %.1f%%; перезапусков читателя %d\n", ordinary, single, jumped, s.JournalLagNegative, s.JournalLagCoverage*100, s.JournalLagRestarts)
-		}
-		for _, gap := range s.JournalLagGaps {
-			fmt.Fprintf(w, "не покрыто: %s — %s (%s)\n", gap.From.Local().Format("02.01 15:04:05"), gap.To.Local().Format("02.01 15:04:05"), gap.Why)
-		}
-	}
-}
-
 func writeBtrfsReport(w io.Writer, s *iowatch.Summary) {
 	if s.BtrfsUnavailable != "" {
 		line := "коммиты btrfs: ряд недоступен: " + s.BtrfsUnavailable
@@ -1240,43 +1147,4 @@ func ioReplay(file string, rec *iowatch.Recorder, found *[]iowatch.Case, warn fu
 		}
 		*found = append(*found, rec.Step(r.Step)...)
 	}, warn)
-}
-
-// ioReportJournalLag добавляет в сводку отчёта события и покрытие сторожа журнала из journal-lag.json; нет файла — сводка без них.
-func (a *app) ioReportJournalLag(sum *iowatch.Summary, series []iowatch.MachineSecond, since, until time.Time) error {
-	raw, err := os.ReadFile(filepath.Join(a.dir("io"), "journal-lag.json"))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("прочитать состояние journal-lag: %w", err)
-	}
-	var lag journalLagState
-	if err := json.Unmarshal(raw, &lag); err != nil {
-		return fmt.Errorf("разобрать состояние journal-lag: %w", err)
-	}
-	for _, at := range lag.NegativeAt {
-		if !at.Before(since) && !at.After(until) {
-			sum.JournalLagNegative++
-		}
-	}
-	sum.JournalLagRestarts = lag.Restarts
-	for _, gap := range lag.Gaps {
-		end := gap[1]
-		if end.IsZero() {
-			end = until
-		}
-		if end.After(since) && gap[0].Before(until) {
-			sum.JournalLagGaps = append(sum.JournalLagGaps, iowatch.JournalLagGap{From: gap[0], To: end, Why: "reader_restart_or_cursor"})
-		}
-	}
-	sum.JournalLagCoverage = journalLagCoverage(lag, since, until)
-	for i := range lag.Events {
-		ev := &lag.Events[i]
-		if !ev.End.Before(since) && ev.Start.Before(until) {
-			commit := journalLagCommitMax(*ev, series)
-			sum.JournalLagEvents = append(sum.JournalLagEvents, iowatch.JournalLagSummary{Start: ev.Start, End: ev.End, MaxLagMS: ev.MaxLagMS, Lines: ev.Lines, Senders: ev.Senders, SingleSource: ev.SingleSource, BtrfsCommitMaxMS: commit, ClockJump: ev.ClockJump})
-		}
-	}
-	return nil
 }

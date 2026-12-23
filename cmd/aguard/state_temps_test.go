@@ -16,8 +16,8 @@ import (
 func TestSweepStateTemps(t *testing.T) {
 	root, now := t.TempDir(), time.Now()
 	for name, stays := range map[string]bool{
-		"track/.state.json.123": false, "sigguard/.cursor-9": false, "io/.journal-lag-77": false, "io/kwin.cursor.5.tmp": false,
-		"gui/slices/x.json-42.tmp": false, "gui/journal-0291bad6-tmp.json": false, "gui/journal-0291bad6.json": true, "forkguard/decision-state-1.tmp": false, "io/cases.jsonl.8.part": false,
+		"track/.state.json.123": false, "sigguard/.cursor-9": false, "io/kwin.cursor.5.tmp": false,
+		"forkguard/decision-state-1.tmp": false, "io/cases.jsonl.8.part": false,
 		"forkguard/.decisions.lock": true, "ceiling/.ceiling.lock": true, "io/cases.jsonl": true, "memory/2026-12-01.jsonl.gz": true,
 		"agent-data/2026-12-01.txt": true, "debug/hwm-20261211-12": true, "orphans/journal.log.1": true, "io/series.jsonl.tmp": true,
 		"io/fresh/.state.json.4": true,

@@ -7,6 +7,7 @@ import (
 	"io"
 
 	"github.com/aiseeq/aguard/internal/meminfo"
+	"github.com/aiseeq/akit/v2/pressure"
 	"math"
 	"os"
 	"path/filepath"
@@ -77,31 +78,26 @@ func delta(cur, prev int64) int64 {
 // Строки full может не быть (/proc/pressure/cpu до 5.13) — тогда full 0; без total в some — ошибка.
 func parsePressureTotals(data []byte) (some, full int64, err error) {
 	seenSome := false
-	for len(data) > 0 {
-		var line []byte
-		line, data = nextLine(data)
-		kind, rest := nextField(line)
-		isSome, isFull := bytes.Equal(kind, []byte("some")), bytes.Equal(kind, []byte("full"))
+	pressure.ScanPSI(data, func(record pressure.ProcRecord) {
+		if err != nil || !record.HasValue || !bytes.Equal(record.Key, []byte("total")) {
+			return
+		}
+		isSome, isFull := bytes.Equal(record.Kind, []byte("some")), bytes.Equal(record.Kind, []byte("full"))
 		if !isSome && !isFull {
-			continue
+			return
 		}
-		for len(rest) > 0 {
-			var field []byte
-			field, rest = nextField(rest)
-			value, ok := bytes.CutPrefix(field, []byte("total="))
-			if !ok {
-				continue
-			}
-			n, err := parseIntBytes(value)
-			if err != nil {
-				return 0, 0, fmt.Errorf("%s total: %w", kind, err)
-			}
-			if isSome {
-				some, seenSome = n, true
-			} else {
-				full = n
-			}
+		if record.State != pressure.Valid || !record.IntOK {
+			err = fmt.Errorf("%s total: неверное число %q", record.Kind, record.Raw)
+			return
 		}
+		if isSome {
+			some, seenSome = record.Int, true
+		} else {
+			full = record.Int
+		}
+	})
+	if err != nil {
+		return 0, 0, err
 	}
 	if !seenSome {
 		return 0, 0, errors.New("нет строки some с total")
@@ -118,18 +114,24 @@ func BenchPressureTotals(data []byte) (some, full int64, err error) {
 // «выполняются/всего» до косой черты без читающего потока, которого ядро считает тоже (`8/5201` → 7):
 // тот же смысл, что у Runnable в akit/pressure (procs_running − 1).
 func parseLoadavgRunnable(data []byte) (int64, error) {
-	var field []byte
-	rest := data
-	for range 4 {
-		field, rest = nextField(rest)
-	}
-	running, _, ok := bytes.Cut(field, []byte{'/'})
-	if !ok {
-		return 0, fmt.Errorf("loadavg: нет поля выполняются/всего в %.60q", data)
-	}
-	n, err := parseIntBytes(running)
+	var n int64
+	seen := false
+	var err error
+	pressure.ScanLoadAvg(data, func(record pressure.ProcRecord) {
+		if err != nil || !bytes.Equal(record.Key, []byte("running")) {
+			return
+		}
+		if record.State != pressure.Valid || !record.IntOK {
+			err = fmt.Errorf("loadavg выполняются: неверное число %q", record.Raw)
+			return
+		}
+		n, seen = record.Int, true
+	})
 	if err != nil {
-		return 0, fmt.Errorf("loadavg выполняются: %w", err)
+		return 0, err
+	}
+	if !seen {
+		return 0, fmt.Errorf("loadavg: нет поля выполняются/всего в %.60q", data)
 	}
 	if n < 1 {
 		return 0, fmt.Errorf("loadavg: выполняются %d — нет даже читающего потока", n)
@@ -139,25 +141,29 @@ func parseLoadavgRunnable(data []byte) (int64, error) {
 
 // parseVMStat — pswpin, pswpout, pgmajfault из /proc/vmstat.
 func parseVMStat(data []byte) (in, out, maj int64, err error) {
-	for len(data) > 0 {
-		var line []byte
-		line, data = nextLine(data)
-		key, rest := nextField(line)
+	var badKey, badRaw []byte
+	pressure.ScanVMStat(data, func(record pressure.ProcRecord) {
 		var dst *int64
 		switch {
-		case bytes.Equal(key, []byte("pswpin")):
+		case bytes.Equal(record.Key, []byte("pswpin")):
 			dst = &in
-		case bytes.Equal(key, []byte("pswpout")):
+		case bytes.Equal(record.Key, []byte("pswpout")):
 			dst = &out
-		case bytes.Equal(key, []byte("pgmajfault")):
+		case bytes.Equal(record.Key, []byte("pgmajfault")):
 			dst = &maj
 		default:
-			continue
+			return
 		}
-		value, _ := nextField(rest)
-		if *dst, err = parseIntBytes(value); err != nil {
-			return 0, 0, 0, fmt.Errorf("vmstat %s: %w", key, err)
+		if record.State != pressure.Valid || !record.IntOK {
+			if badKey == nil {
+				badKey, badRaw = record.Key, record.Raw
+			}
+			return
 		}
+		*dst = record.Int
+	})
+	if badKey != nil {
+		return 0, 0, 0, fmt.Errorf("vmstat %s: неверное число %q", badKey, badRaw)
 	}
 	return in, out, maj, nil
 }

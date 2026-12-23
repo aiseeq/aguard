@@ -81,8 +81,6 @@ func TestCompactConfigValidate(t *testing.T) {
 		"сброс":    func(c *CompactConfig) { c.ResetMinTokens = 0 },
 		"окно":     func(c *CompactConfig) { c.After = c.Before },
 		"за часом": func(c *CompactConfig) { c.Before = 61 * 60 * 1e9 },
-		"интервал": func(c *CompactConfig) { c.Interval = 10 * 60 * 1e9 },
-		"хранение": func(c *CompactConfig) { c.Keep = 0 },
 	} {
 		c := DefaultCompact()
 		spoil(&c)

@@ -318,6 +318,9 @@ func TestParsePressureVMStatMemInfo(t *testing.T) {
 	if err != nil || in != 5 || out != 6 || maj != 7 {
 		t.Fatalf("vmstat: %d %d %d %v", in, out, maj, err)
 	}
+	if _, _, _, err := parseVMStat([]byte("pswpin 5\npswpout x6\npgmajfault 7\n")); err == nil || !strings.Contains(err.Error(), "pswpout") {
+		t.Fatalf("испорченный счётчик vmstat принят: %v", err)
+	}
 	mem, err := parseMemInfo([]byte("MemTotal:  10 kB\nMemAvailable:  6 kB\nSwapTotal:  9 kB\nSwapFree:  4 kB\nDirty:   2 kB\nWriteback:   3 kB\n"))
 	if err != nil || mem != (memInfo{dirty: 2048, writeback: 3072, available: 6144, swapTotal: 9216, swapFree: 4096}) || mem.swapUsed() != 5120 {
 		t.Fatalf("meminfo: %+v %v", mem, err)
@@ -1437,7 +1440,7 @@ func TestRecorderUsesWallClockStepIntervals(t *testing.T) {
 	t.Run("delayed stalled interval", func(t *testing.T) {
 		r := newRecorder()
 		series, live := NewSeries(time.Hour), NewLive()
-		r.Attach(series, nil, live)
+		r.Attach(series, live)
 		r.Step(Step{At: base.Add(3200 * time.Millisecond), IOFullUS: 2_900_000, ReadBytes: 600, WriteBytes: 300, WMS: 3000, WIOS: 30, FIOS: 3, SwapIn: 9, Majflt: 6})
 		if now, ok := live.Now(); !ok || now.W1s.StallMS != 1000 || now.W1s.IOFullMS != 966 || now.W1s.ReadBps != 200 || now.W1s.WriteBps != 100 || now.W1s.Flushes != 1 || now.W1s.SwapIn != 3 || now.W1s.Majflt != 2 || now.W5s.StallMS != 3000 || now.W5s.ReadBps != 120 || !now.Open.Open || now.Open.MS != 3000 {
 			t.Fatalf("live после опоздавшего шага: %+v, есть=%t", now, ok)
@@ -1798,13 +1801,13 @@ func TestDeltaCgroupErrorSkipsOnlyIt(t *testing.T) {
 }
 
 // Быстрый шаг Recorder, как в цикле службы: шаг 100 мс, детальная запись раз в секунду, каждые
-// 3 с — простой на 200 мс (случай открывается и закрывается); ряд, профили и живое состояние —
+// 3 с — простой на 200 мс (случай открывается и закрывается); ряд и живое состояние —
 // как у службы (service) и без них (bare: `aguard io record`, прежний путь). Горячий путь: без аллокаций.
 func BenchmarkRecorderStep(b *testing.B) {
 	b.Run("bare", func(b *testing.B) { benchRecorderStep(b, NewRecorder(Default())) })
 	b.Run("service", func(b *testing.B) {
 		r := NewRecorder(Default())
-		r.Attach(NewSeries(24*time.Hour), NewProfiles(), NewLive())
+		r.Attach(NewSeries(24*time.Hour), NewLive())
 		benchRecorderStep(b, r)
 	})
 }

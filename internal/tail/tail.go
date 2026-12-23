@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,8 +16,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/aiseeq/aguard/internal/statefile"
 )
 
 // File — что известно о транскрипте между проходами.
@@ -62,34 +59,6 @@ type Tail[E any] struct {
 	Backfill time.Duration
 	// BackfillBytes — сколько байт догрузки читать за проход: старые транскрипты — гигабайты, машину не грузим.
 	BackfillBytes int64
-}
-
-// LoadState — состояние из файла; нет файла — пустое (первый проход).
-func LoadState(path string) (*State, error) {
-	st := &State{Files: map[string]*File{}}
-	b, err := statefile.Load(path)
-	if err != nil {
-		return nil, fmt.Errorf("смещения транскриптов: %w", err)
-	}
-	if err := json.Unmarshal(b, st); err != nil {
-		return nil, fmt.Errorf("смещения транскриптов %s: %w", path, err)
-	}
-	if st.Files == nil {
-		st.Files = map[string]*File{}
-	}
-	return st, nil
-}
-
-// Save пишет состояние атомарно.
-func (st *State) Save(path string) error {
-	b, err := json.Marshal(st)
-	if err != nil {
-		return fmt.Errorf("смещения транскриптов: %w", err)
-	}
-	if err := statefile.Save(path, b); err != nil {
-		return fmt.Errorf("смещения транскриптов: %w", err)
-	}
-	return nil
 }
 
 // Pass читает дописанное с прошлого прохода и кусок догрузки. Ошибки отдельных файлов возвращаются вместе с

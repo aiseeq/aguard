@@ -1,7 +1,6 @@
 package iowatch
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -176,40 +175,6 @@ func TestDirtyPagesSkippedLeavesAndNoWarnings(t *testing.T) {
 		if err = json.Unmarshal(b, &got); err != nil || got.Skipped != 2 {
 			t.Fatalf("skipped leaf count: %s, %v", b, err)
 		}
-	}
-}
-
-func TestDirtyPagesDoNotExtendOrCreateProfiles(t *testing.T) {
-	at := time.Unix(1800000000, 0)
-	build := func(withPages bool) []Profile {
-		p := NewProfiles()
-		p.detail(&Step{At: at, Cgroups: []Cgroup{{Path: "/active.service", WriteBytes: 64 << 20}}}, time.Second)
-		if withPages {
-			p.detail(&Step{At: at.Add(40 * time.Second), Cgroups: []Cgroup{{Path: "/active.service", FileDirty: 2 << 20}, {Path: "/empty.service", FileWriteback: 2 << 20}}}, time.Second)
-		}
-		return p.End(map[string]string{"/active.service": "service:active", "/empty.service": "service:empty"}, time.Second)
-	}
-	got, want := build(true), build(false)
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("profiles changed from page-only records: got %+v want %+v", got, want)
-	}
-	dir := t.TempDir()
-	paths := []string{filepath.Join(dir, "tree.jsonl"), filepath.Join(dir, "main.jsonl")}
-	for i, rows := range [][]Profile{got, want} {
-		if err := SaveProfiles(paths[i], rows); err != nil {
-			t.Fatal(err)
-		}
-	}
-	a, err := os.ReadFile(paths[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := os.ReadFile(paths[1])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(a, b) {
-		t.Fatalf("profiles.jsonl changed: %s / %s", a, b)
 	}
 }
 

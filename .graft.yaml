@@ -37,6 +37,7 @@ tasks:
     heavy: true # с зависимостями 22–39 мин (graft stats 12.12): ждёт очереди тяжёлых, как просит graft
     deps: [race, build]
     run:
+      - sh: bin/aguard config check
       - {install: bin/aguard, to: ~/.local/bin}
       - {install: bin/cl}
       - sh: ln -sfn ~/bin/cl ~/bin/cl-oom-prefix

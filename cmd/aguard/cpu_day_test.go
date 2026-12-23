@@ -222,7 +222,6 @@ func TestLoadLimitStateSurvivesRestart(t *testing.T) {
 	}
 }
 
-// Сутки считают минуты по порогу сигнала перегрузки: 12 потоков × 1,5 = 18, ровно на пороге минуты нет.
 // Порог сменили среди суток: минуты по прежнему порогу не выдаются за минуты по новому, отметки о письмах остаются.
 func TestLoadLimitDayRestartsOnThresholdChange(t *testing.T) {
 	at := time.Date(2026, 12, 23, 1, 0, 0, 0, time.Local)
@@ -245,6 +244,36 @@ func TestLoadLimitDayRestartsOnThresholdChange(t *testing.T) {
 	}
 }
 
+// Порог сменили посреди ночи: утренний счёт начинается заново, а ночь по новому порогу и срок повтора письма остаются.
+func TestLoadLimitNightThresholdChangeKeepsNight(t *testing.T) {
+	at := time.Date(2026, 12, 23, 1, 0, 0, 0, time.Local)
+	retry := at.Add(20 * time.Hour)
+	var d loadLimitDay
+	d.add(at, 15, 20, nil)
+	d.RetryAfter = map[string]time.Time{"A": retry}
+	d.addNight(at.Add(2*time.Hour), 15, 20, nil)
+	d.addNight(at.Add(3*time.Hour), 33, 40, nil)
+	d.addNight(at.Add(3*time.Hour+time.Minute), 33, 40, nil)
+	d.add(at.Add(9*time.Hour), 33, 40, nil)
+	if got := d.total(); got.Minutes != 3 || got.Episodes != 2 || got.Longest != 2 || got.Threshold != 33 {
+		t.Fatalf("сутки после смены порога ночью: %+v", got)
+	}
+	if !d.RetryAfter["A"].Equal(retry) {
+		t.Fatalf("срок повтора письма потерян: %v", d.RetryAfter)
+	}
+}
+
+// Сутки, где перегрузка была только ночью, приходят в архив со своими минутами и порогом.
+func TestLoadLimitNightOnlyDayTotal(t *testing.T) {
+	at := time.Date(2026, 12, 23, 3, 0, 0, 0, time.Local)
+	var d loadLimitDay
+	d.addNight(at, 33, 40, []cpuwatch.Load{{CPU: 3, Owner: cpuwatch.Owner{Master: "B"}}})
+	if got := d.total(); got.Minutes != 1 || got.Episodes != 1 || got.Longest != 1 || got.Threshold != 33 || got.Owners["B"] != 3 {
+		t.Fatalf("сутки из одной ночи: %+v", got)
+	}
+}
+
+// Сутки считают минуты по порогу сигнала перегрузки: 12 потоков × 1,5 = 18, ровно на пороге минуты нет.
 func TestLoadLimitCountsMinutesAboveOverloadThreshold(t *testing.T) {
 	at := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
 	a := &app{home: t.TempDir(), stateDir: t.TempDir()}
