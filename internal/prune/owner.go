@@ -1,8 +1,6 @@
 package prune
 
 import (
-	"crypto/sha256"
-	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
@@ -11,12 +9,6 @@ import (
 )
 
 const ownerTranscriptLimit = 1 << 20
-
-// ScratchpadNumber is the decimal scratchpad directory name for a Claude session ID.
-func ScratchpadNumber(id string) string {
-	sum := sha256.Sum256([]byte(id))
-	return fmt.Sprintf("%012d", binary.BigEndian.Uint64(sum[:8])%1_000_000_000_000)
-}
 
 // liveScratchpadKeys includes the session IDs, their derived scratchpad names, and names
 // explicitly recorded by live main or subagent transcript headers.
