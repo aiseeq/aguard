@@ -1257,19 +1257,23 @@ func (s *ioService) findCase(key iowatch.Case) int {
 	return -1
 }
 
+// closedCaseKind — вид закрытого случая для журнала activity.
+func closedCaseKind(c *iowatch.Case) string {
+	switch {
+	case c.OtherDisk:
+		return "другой диск"
+	case c.Quiet:
+		return "тихий"
+	case c.Capped:
+		return "под потолком"
+	}
+	return "фриз"
+}
+
 func (s *ioService) finishClosedCase(value iowatch.Case) {
 	c := &value
 	s.a.log.Info("aguard io: " + ioCaseLine(c))
-	kind := "фриз"
-	switch {
-	case c.Quiet:
-		kind = "тихий"
-	case c.Capped:
-		kind = "под потолком"
-	case c.OtherDisk:
-		kind = "другой диск"
-	}
-	s.a.note("io", kind, c.Start.Format(time.RFC3339), "", c.DurMS, "ms")
+	s.a.note("io", closedCaseKind(c), c.Start.Format(time.RFC3339), "", c.DurMS, "ms")
 	s.checkWeeklyGrowth(c, s.cfg, time.Now())
 }
 

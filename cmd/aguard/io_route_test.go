@@ -2262,6 +2262,60 @@ func TestIOTicketKeepsEarlyCaseBounds(t *testing.T) {
 	}
 }
 
+// Виновник фриза пользователя — настоящий фриз рядом: простой другого диска не берётся вовсе, учтённый отдельно
+// (тихий) — только без настоящих.
+func TestUserFreezeCulpritIsRealFreeze(t *testing.T) {
+	a, _ := testIOApp(t)
+	s := testIOService(t, a)
+	at := time.Now().Truncate(time.Second)
+	other := iowatch.Case{Start: at.Add(-9 * time.Second), End: at, DurMS: 9000, OtherDisk: true}
+	quiet := iowatch.Case{Start: at.Add(-4 * time.Second), End: at, DurMS: 4000, Quiet: true}
+	system := iowatch.Case{Start: at.Add(-2 * time.Second), End: at, DurMS: 2000}
+	for _, tc := range []struct {
+		name  string
+		cases []iowatch.Case
+		want  *iowatch.Case
+	}{
+		{"только другой диск", []iowatch.Case{other}, nil},
+		{"другой диск и системный", []iowatch.Case{other, system}, &system},
+		{"тихий раньше системного", []iowatch.Case{quiet, system}, &system},
+		{"системный раньше тихого", []iowatch.Case{system, quiet}, &system},
+		{"тихий один", []iowatch.Case{other, quiet}, &quiet},
+	} {
+		user := iowatch.Case{Start: at, End: at, UserFreeze: &iowatch.UserFreeze{}}
+		var all []time.Time
+		for i := range tc.cases {
+			all = append(all, tc.cases[i].Start)
+		}
+		user.UserFreeze.Overlaps = all
+		s.cases = tc.cases
+		overlaps, best := s.freezeOverlaps(&user)
+		routed := routedCulprit(overlaps, all)
+		if best != routed || (best >= 0) != (tc.want != nil) || best >= 0 && !overlaps[best].machine.Start.Equal(tc.want.Start) {
+			t.Errorf("%s: виновник %d (по письму %d) из %+v", tc.name, best, routed, overlaps)
+		}
+	}
+}
+
+// Простой другого диска назван своим именем в строке случая, в сводке и в журнале.
+func TestOtherDiskCaseLabels(t *testing.T) {
+	a, _ := testIOApp(t)
+	s := testIOService(t, a)
+	c := iowatch.Case{Start: time.Now().Add(-time.Second), End: time.Now(), DurMS: 1000, IdleMS: 900, Quiet: true, OtherDisk: true}
+	if line := ioCaseLine(&c); !strings.Contains(line, "простой другого диска, не фриз") {
+		t.Error(line)
+	}
+	var out strings.Builder
+	writeIOCategoryReport(&out, &iowatch.Summary{OtherDisk: 3, OtherDiskIdleMS: 900})
+	if !strings.Contains(out.String(), "на другом диске (системный простаивал, не фриз): 3") {
+		t.Error(out.String())
+	}
+	if kind := closedCaseKind(&c); kind != "другой диск" {
+		t.Error(kind)
+	}
+	s.finishClosedCase(c)
+}
+
 // TestUserFreezeLetterSummarisesCulpritNotFreeze: the letter about a user freeze carries the summaries of the machine
 // cases it took at routing, not the zero summary of the freeze case itself (letters to lead 10.12 19:26 and 11.12 23:18,
 // freeze-letter-empty-part); a longer overlap found after routing does not change it, and a case in both is summarised once.

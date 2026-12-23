@@ -60,7 +60,7 @@ type Case struct {
 	// Waiting — диск занят малую долю случая, а cgroup провела в PSI full io не менее 60% окна деталей.
 	// Это локальное ожидание cgroup, не фриз машины.
 	Waiting bool `json:"waiting,omitempty"`
-	// OtherBusyMS — занятость самого занятого из остальных дисков. OtherDisk — системный диск простаивал, а другой
+	// OtherBusyMS — занятость остальных дисков: сумма по шагам, на шаге — самый занятый. OtherDisk — системный диск простаивал, а другой
 	// работал: /proc/pressure/io общий на машину, а фризы на диске агентов пользователю не мешают (его слово 22.12.2026).
 	OtherBusyMS int64     `json:"other_busy_ms,omitempty"`
 	OtherDisk   bool      `json:"other_disk,omitempty"`
@@ -344,9 +344,13 @@ const caseTop = 5
 // NotFreeze — случай учтён отдельно и в письма не идёт: тихий, под потолком, на другом диске или ожидание одной cgroup.
 func (c *Case) NotFreeze() bool { return c.Quiet || c.Capped || c.OtherDisk || c.Waiting }
 
-// otherDiskCase — простой дал не системный диск: он занят меньше waitDiskBusyPercent случая, а другой — не меньше половины.
+// otherDiskMaxBusyMS — столько занятости системного диска уже могло быть фризом: доля одна прятала бы его в длинном случае.
+const otherDiskMaxBusyMS = 500
+
+// otherDiskCase — простой дал не системный диск: он занят меньше waitDiskBusyPercent длительности случая и меньше
+// otherDiskMaxBusyMS, а другой — не меньше половины случая.
 func otherDiskCase(c *Case) bool {
-	return c.BusyMS*100 < c.DurMS*waitDiskBusyPercent && c.OtherBusyMS*2 >= c.DurMS && c.MemFullMS*100 < c.DurMS*waitMemoryFullPercent
+	return c.BusyMS*100 < c.DurMS*waitDiskBusyPercent && c.BusyMS < otherDiskMaxBusyMS && c.OtherBusyMS*2 >= c.DurMS && c.MemFullMS*100 < c.DurMS*waitMemoryFullPercent
 }
 
 // Dur — длительность случая.

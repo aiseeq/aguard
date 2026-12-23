@@ -550,6 +550,9 @@ func InWindow(at, since, until time.Time) bool {
 // notFreeze — тихий случай, ожидание под потолком или локальное ожидание cgroup: учтён отдельно, во фризы не идёт.
 func (s *Summary) notFreeze(c *Case, quiet, capped, waiting map[string]*RankedCases) bool {
 	switch {
+	case c.OtherDisk:
+		s.OtherDisk++
+		s.OtherDiskIdleMS += c.IdleMS
 	case c.Quiet:
 		s.Quiet++
 		s.QuietIdleMS += c.IdleMS
@@ -562,9 +565,6 @@ func (s *Summary) notFreeze(c *Case, quiet, capped, waiting map[string]*RankedCa
 		if c.Culprits != nil && len(c.Culprits.CappedIdle) > 0 {
 			countCase(capped, c.Culprits.CappedIdle[0].Name, c.DurMS)
 		}
-	case c.OtherDisk:
-		s.OtherDisk++
-		s.OtherDiskIdleMS += c.IdleMS
 	case c.Waiting:
 		s.Waiting++
 		s.WaitingIdleMS += c.IdleMS
