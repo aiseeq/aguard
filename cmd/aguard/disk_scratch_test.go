@@ -87,6 +87,7 @@ func TestDiskFactsTakesScratchpadOwnersFromIndex(t *testing.T) {
 func TestDiskFactsNamesFromSaid(t *testing.T) {
 	const id = "33333333-3333-4333-8333-333333333333"
 	a, log := quietObservedApp(t)
+	a.projects = filepath.Join(a.home, ".claude", "projects")
 	cfg, err := config.Load(filepath.Join(a.home, "none.toml"), a.home, os.Getuid())
 	if err != nil {
 		t.Fatal(err)
@@ -103,6 +104,7 @@ func TestDiskFactsNamesFromSaid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	st.Tail.Started = true // не первый проход: новый файл читается с начала
 	if _, err := said.NewTail(a.projects).Pass(st.Tail, time.Now()); err != nil {
 		t.Fatal(err)
 	}
