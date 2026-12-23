@@ -8,6 +8,7 @@ func TestLongestPrefix(t *testing.T) {
 		path, key, value string
 	}{
 		{path: "/work", key: "/work", value: "lead"},
+		{path: "/work/shop", key: "/work/shop/", value: "shop"},
 		{path: "/work/shop/repo", key: "/work/shop/", value: "shop"},
 		{path: "/workshop", key: "", value: ""},
 	} {
