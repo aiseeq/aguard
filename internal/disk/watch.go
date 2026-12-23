@@ -244,6 +244,9 @@ func (s *State) LowFreeMessage(c *Config, free int64, home, diskName string) str
 		parts = append(parts, short(b.path, home)+" "+b.size)
 	}
 	biggest := "обхода записей ещё не было"
+	if !s.LastWalk.IsZero() {
+		biggest = "записей наблюдения на этом диске нет"
+	}
 	if len(parts) > 0 {
 		when := "последнему обходу"
 		if !walked.IsZero() {
@@ -713,7 +716,7 @@ func (s *State) diskRecords(c *Config, now time.Time, free map[string]int64, dis
 			if r.Kind == KindFast && r.Path != "" {
 				foundFastByDisk[name] = true
 			}
-			s.tellDiskRecord(c, now, free, diskByPath, r, every, owner, foundFastByDisk, &out)
+			s.tellDiskRecord(c, now, free, r, every, owner, &out)
 		})
 	}
 	for name, drop := range fastByDisk {
@@ -726,26 +729,22 @@ func (s *State) diskRecords(c *Config, now time.Time, free map[string]int64, dis
 			if len(series) > 0 {
 				since = series[0].At
 			}
-			s.tellDiskRecord(c, now, free, diskByPath, Record{Kind: KindFast, Disk: name, Delta: drop,
-				Since: since}, c.FastWindow.D(), owner, foundFastByDisk, &out)
+			s.tellDiskRecord(c, now, free, Record{Kind: KindFast, Disk: name, Delta: drop, Since: since}, c.FastWindow.D(), owner, &out)
 		}
 	}
 	return out
 }
 
-func (s *State) tellDiskRecord(c *Config, now time.Time, free map[string]int64, diskByPath map[string]string,
-	r Record, every time.Duration, owner func(string) (string, string), foundFastByDisk map[string]bool, out *[]Record) {
-	if r.Disk == "" {
-		r.Disk = diskByPath[r.Path]
-		if r.Disk == "" {
-			r.Disk = "/home"
-		}
-	}
+func (s *State) tellDiskRecord(c *Config, now time.Time, free map[string]int64, r Record, every time.Duration,
+	owner func(string) (string, string), out *[]Record) {
 	currentFree, available := free[r.Disk]
 	if !available {
 		return // без замера ФС нельзя записывать нулевой остаток как реальный
 	}
 	key := r.Kind + " " + r.Path
+	if r.Path == "" && r.Disk != "/home" { // убыль без виновника: у каждого диска своя отметка
+		key += r.Disk
+	}
 	r.At, r.Free = now, currentFree
 	t, ok := s.Told[key]
 	if ok && now.Sub(t) < every {
@@ -762,9 +761,6 @@ func (s *State) tellDiskRecord(c *Config, now time.Time, free map[string]int64, 
 	s.Told[key] = now
 	r.Owner, r.Why = owner(r.Path)
 	*out = append(*out, r)
-	if r.Kind == KindFast {
-		foundFastByDisk[r.Disk] = true
-	}
 }
 
 func (s *State) deleteMissingDiskSizes(usage map[string]Usage) {

@@ -165,7 +165,7 @@ func (a *app) diskProjects() (map[string]string, error) {
 // Остановка демона посреди обхода — проход бросается без записи: неполный замер дал бы ложные сигналы и следы.
 func (a *app) diskRound(ctx context.Context, cfg *config.Config) error {
 	now := time.Now()
-	measurements, err := measureDiskPoints(a.home, cfg.Disk.Disks)
+	measurements, err := a.measureDisks(&cfg.Disk)
 	if err != nil {
 		return err
 	}
@@ -287,6 +287,28 @@ func (a *app) warnDiskFailures(failures []diskFreeFailure) {
 	a.diskFailed = now
 }
 
+// measureDisks — замер точек конфига. У отказавшего диска остаётся прежнее устройство: точку отключили, а его папки,
+// примонтированные в домашние, живы.
+func (a *app) measureDisks(cfg *disk.Config) (diskMeasurements, error) {
+	measure := a.diskPoints
+	if measure == nil {
+		measure = measureDiskPoints
+	}
+	m, err := measure(a.home, cfg.Disks)
+	if err != nil {
+		return m, err
+	}
+	for _, f := range m.Failures {
+		for dev, name := range a.diskDevs {
+			if name == f.Name && m.DiskByDev[dev] == "" {
+				m.DiskByDev[dev] = name
+			}
+		}
+	}
+	a.diskDevs = m.DiskByDev
+	return m, nil
+}
+
 // measureDiskPoints замеряет заданные точки; дополнительные точки без отдельного устройства пропускает.
 func measureDiskPoints(home string, disks []string) (diskMeasurements, error) {
 	return measureDiskPointsWith(home, disks, os.Stat, disk.Free)
@@ -316,10 +338,11 @@ func measureDiskPointsWith(home string, disks []string, stat func(string) (os.Fi
 			}
 		}
 		if err == nil {
+			// Чьё устройство — известно и без замера места: записи отказавшего диска не должны стать записями /home.
+			result.DiskByDev[dev] = name
 			var free int64
-			free, err = freeAt(point)
-			if err == nil {
-				result.FreeByDisk[name], result.DiskByDev[dev] = free, name
+			if free, err = freeAt(point); err == nil {
+				result.FreeByDisk[name] = free
 				return nil
 			}
 		}
@@ -862,7 +885,7 @@ func diskStateOn(st *disk.State, on func(path string) bool) *disk.State {
 	if on == nil {
 		return st
 	}
-	filtered := &disk.State{Sizes: map[string][]disk.Point{}}
+	filtered := &disk.State{Sizes: map[string][]disk.Point{}, LastWalk: st.LastWalk}
 	for path, points := range st.Sizes {
 		if on(path) {
 			filtered.Sizes[path] = points
@@ -911,16 +934,26 @@ func (a *app) diskFreeTest(cfg *disk.Config, minFree, to string) error {
 		}
 		cfg.FreeMin = policy.Size(n)
 	}
-	free, err := disk.Free(a.home)
+	measurements, err := a.measureDisks(cfg)
 	if err != nil {
 		return err
+	}
+	for _, f := range measurements.Failures {
+		fmt.Fprintf(a.out, "%s: не замерен: %v\n", f.Name, f.Err)
 	}
 	st, err := disk.Load(filepath.Join(a.dir("disk"), "state.json"))
 	if err != nil {
 		return err
 	}
-	if !(disk.FreeTold{}).Due(cfg, time.Now(), free) {
-		fmt.Fprintf(a.out, "свободно %s не меньше порога %s — письма не было бы\n", policy.HumanBytes(free), policy.HumanBytes(int64(cfg.FreeMin)))
+	var low []string
+	for _, name := range slices.Sorted(maps.Keys(measurements.FreeByDisk)) {
+		if free := measurements.FreeByDisk[name]; (disk.FreeTold{}).Due(cfg, time.Now(), free) {
+			low = append(low, name)
+		} else {
+			fmt.Fprintf(a.out, "%s: свободно %s не меньше порога %s — письма не было бы\n", name, policy.HumanBytes(free), policy.HumanBytes(int64(cfg.FreeMin)))
+		}
+	}
+	if len(low) == 0 {
 		return nil
 	}
 	recipient, offline := a.diskFreeRecipient(cfg)
@@ -932,11 +965,17 @@ func (a *app) diskFreeTest(cfg *disk.Config, minFree, to string) error {
 	} else {
 		fmt.Fprintf(a.out, "кому: %s\n", recipient)
 	}
-	msg := st.LowFreeMessage(cfg, free, a.home, "/home")
-	fmt.Fprintln(a.out, msg)
-	if to == "" {
-		return nil
-	}
 	cfg.FreeMode = disk.FreeAlert
-	return a.diskLowFree(cfg, recipient, msg, free)
+	for _, name := range low {
+		free := measurements.FreeByDisk[name]
+		msg := diskStateOn(st, measurements.onDisk(name, os.Lstat)).LowFreeMessage(cfg, free, a.home, name)
+		fmt.Fprintln(a.out, msg)
+		if to == "" {
+			continue
+		}
+		if err := a.diskLowFree(cfg, recipient, msg, free); err != nil {
+			return err
+		}
+	}
+	return nil
 }

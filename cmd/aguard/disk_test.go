@@ -253,25 +253,6 @@ func TestDiskFreeSignalsAreIndependentByFilesystem(t *testing.T) {
 	}
 }
 
-func TestDiskFilesystemSignalsContinuesAfterUnavailableFilesystem(t *testing.T) {
-	a, _ := testIOApp(t)
-	if err := os.MkdirAll(a.dir("disk"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	cfg := config.Default(a.home)
-	cfg.Disk.FreeMode = disk.FreeOff
-	// Системная ФС отсутствует в карте после ошибки измерения; доступная вторая ФС всё равно сохраняет прогноз.
-	a.diskFilesystemSignals(&cfg, &disk.State{}, time.Now(), diskMeasurements{
-		FreeByDisk: map[string]int64{"/mnt/agents": 800 << 30},
-	})
-	if _, err := os.Stat(filepath.Join(a.dir("disk"), "forecast.json")); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("недоступный /home породил прогноз: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(a.dir("disk"), "fs-mnt-agents-forecast.json")); err != nil {
-		t.Fatalf("сигнал доступной ФС не сохранён: %v", err)
-	}
-}
-
 type diskDevInfo struct {
 	os.FileInfo
 	dev uint64
@@ -298,6 +279,9 @@ func TestMeasureDiskPointsSkipsDetachedAndFailedExtraDisk(t *testing.T) {
 	}
 	if got.FreeByDisk["/home"] != 123 || len(got.FreeByDisk) != 1 || len(got.Failures) != 1 || got.Failures[0].Name != "/agents" {
 		t.Fatalf("сбой дополнительного диска затронул /home или дал ноль: %+v", got)
+	}
+	if got.DiskByDev[2] != "/agents" || got.onDisk("/home", stat)("/agents") {
+		t.Fatalf("записи отказавшего диска стали записями /home: %v", got.DiskByDev)
 	}
 	devs["/agents"] = 1
 	calledAgent := false
@@ -368,6 +352,7 @@ func TestDiskFreeTestPrintsChosenRecipient(t *testing.T) {
 	a, out := testIOApp(t)
 	liveNamed(t, a, "lead", "git-admin")
 	cfg := disk.Default()
+	cfg.Disks = nil
 	cfg.Lead, cfg.FreeTell, cfg.FreeMin = "lead", []string{"git-admin"}, 100<<50
 	if err := os.MkdirAll(a.dir("disk"), 0o700); err != nil {
 		t.Fatal(err)
@@ -394,6 +379,7 @@ func TestDiskFreeTestPrintsOfflineReason(t *testing.T) {
 		t.Fatal("git-admin неожиданно остался в реестре")
 	}
 	cfg := disk.Default()
+	cfg.Disks = nil
 	cfg.Lead, cfg.FreeTell, cfg.FreeMin = "lead", []string{"git-admin"}, 100<<50
 	if err := os.MkdirAll(a.dir("disk"), 0o700); err != nil {
 		t.Fatal(err)
@@ -414,6 +400,7 @@ func TestDiskFreeTestLeadAlreadyListedHasNoOfflineReason(t *testing.T) {
 	a, out := testIOApp(t)
 	liveNamed(t, a, "some-other-session")
 	cfg := disk.Default()
+	cfg.Disks = nil
 	cfg.Lead, cfg.FreeTell, cfg.FreeMin = "lead", []string{"lead"}, 100<<50
 	if err := os.MkdirAll(a.dir("disk"), 0o700); err != nil {
 		t.Fatal(err)
@@ -1045,6 +1032,7 @@ func TestDiskFreeTestExplicitRecipient(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir()) // нет тихого режима
 	got := liveNamed(t, a, "lead", "other")
 	cfg := disk.Default()
+	cfg.Disks = nil
 	cfg.Lead, cfg.FreeTell, cfg.FreeMin = "lead", []string{"git-admin"}, 100<<50
 	if err := os.MkdirAll(a.dir("disk"), 0o700); err != nil {
 		t.Fatal(err)

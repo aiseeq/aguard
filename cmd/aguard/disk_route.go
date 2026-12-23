@@ -242,7 +242,7 @@ func (a *app) diskForecast(cfg *disk.Config, now time.Time, free int64, diskName
 	fc, ok := cfg.Predict(fst.Series, now, free)
 	if key := disk.ForecastKey(fc, ok); key != fst.Last {
 		fst.Last, changed = key, true
-		r := disk.Record{At: now, Kind: disk.KindForecast, Owner: cfg.Lead, Why: "lead", Free: free, Text: cfg.ForecastLine(fc, ok)}
+		r := disk.Record{At: now, Kind: disk.KindForecast, Disk: diskName, Owner: cfg.Lead, Why: "lead", Free: free, Text: cfg.ForecastLine(fc, ok)}
 		a.log.Info("aguard disk: " + r.Line(a.home))
 		if err := disk.NewStore(a.dir("disk")).Append([]disk.Record{r}); err != nil {
 			return err
