@@ -1048,3 +1048,10 @@ func TestLoadLimitMessageSaysNoPastLoad(t *testing.T) {
 		t.Fatalf("строки допусков изменились:\n%s", got)
 	}
 }
+
+func TestLoadLimitMessageExplainsPastLoadWindowDuringQuietOverload(t *testing.T) {
+	day := loadLimitDay{Date: "2026-12-17", Threshold: 12, Minutes: 5, Episodes: 1, Longest: 5, Night: &loadLimitDay{}}
+	if got := day.message(nil, 0); !strings.Contains(got, "окно --past-load считается от полуночи") {
+		t.Fatalf("письмо не объясняет границу --past-load:\n%s", got)
+	}
+}

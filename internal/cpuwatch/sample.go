@@ -269,7 +269,8 @@ type Sample struct {
 	OverloadRatio float64 // множитель порога из настройки cpu
 	CPUTracking   bool
 	CPUInterval   float64
-	SnapshotErr   string // ошибка дополнительного снимка; первый load average остаётся решающим
+	CPUBusy       float64 // занятые ядра машины за тот же интервал; 0 — неизвестно
+	SnapshotErr   string  // ошибка дополнительного снимка; первый load average остаётся решающим
 }
 
 // Over — машина перегружена для наблюдения серии: load average за минуту выше числа потоков,

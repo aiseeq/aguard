@@ -12,6 +12,7 @@ import (
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/queue"
 	"github.com/aiseeq/aguard/internal/restart"
+	"github.com/aiseeq/aguard/internal/selinux"
 	"github.com/aiseeq/aguard/internal/sigguard"
 )
 
@@ -278,6 +279,29 @@ func TestSigguardConfig(t *testing.T) {
 	}
 }
 
+func TestSelinuxConfig(t *testing.T) {
+	c, err := Load(write(t, "[selinux]\nmode = \"alert\"\nwindow = \"7s\"\nfighter_denials = 50\n"), home, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Selinux.Mode != selinux.ModeAlert || c.Selinux.Window.D() != 7*time.Second || c.Selinux.FighterDenials != 50 || c.Selinux.Lead != c.Lead {
+		t.Fatalf("selinux config: %+v", c.Selinux)
+	}
+	defaults, err := Load(filepath.Join(t.TempDir(), "absent"), home, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defaults.Selinux.Mode != selinux.ModeAct || defaults.Selinux.FighterDenials != 20 || defaults.Selinux.FighterRepeat.D() != time.Hour {
+		t.Fatalf("selinux defaults: %+v", defaults.Selinux)
+	}
+	// Порог 1–2 снимал бы бойца за одиночный отказ.
+	for _, bad := range []string{"mode = \"kill\"", "fighter_denials = 2"} {
+		if _, err := Load(write(t, "[selinux]\n"+bad+"\n"), home, 1000); err == nil {
+			t.Errorf("принят конфиг %s", bad)
+		}
+	}
+}
+
 func TestLoadQueueBootGrace(t *testing.T) {
 	c, err := Load(write(t, "[queue]\nboot_grace = \"45m\"\n"), home, 1000)
 	if err != nil {
@@ -326,7 +350,7 @@ func TestCPUUnderloadBelow(t *testing.T) {
 			t.Errorf("%q: underload_below = %v, want %v, err=%v", body, c.Cpu.UnderloadBelow, want, err)
 		}
 	}
-	for _, bad := range []string{"0", "-1"} {
+	for _, bad := range []string{"0", "-1", "nan", "inf"} {
 		if _, err := Load(write(t, "[cpu]\nunderload_below = "+bad+"\n"), home, 1000); err == nil {
 			t.Errorf("underload_below = %s accepted", bad)
 		}

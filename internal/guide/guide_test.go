@@ -229,7 +229,8 @@ func TestLetterRegistryMatchesSendCalls(t *testing.T) {
 	}
 	used := map[string]bool{}
 	calledMaps := map[string]bool{}
-	mapFns := map[string]bool{"queueGuideKind": true, "ioGuideKind": true, "nightGuideKind": true, "codexGuideKind": true, "remoteGuideKind": true, "bgtaskGuideKind": true, "sigguardGuideKind": true, "claudeTmpGuideKind": true, "btrfsGuideKind": true, "livenessGuideKind": true, "ticketNoteGuideKind": true}
+	mapFns := map[string]bool{"queueGuideKind": true, "ioGuideKind": true, "nightGuideKind": true, "codexGuideKind": true, "remoteGuideKind": true, "bgtaskGuideKind": true, "sigguardGuideKind": true, "claudeTmpGuideKind": true, "btrfsGuideKind": true, "livenessGuideKind": true, "ticketNoteGuideKind": true, "forkguardLetterKind": true}
+	named := namedKinds(t, fset, filepath.Join(root, "cmd", "aguard"))
 	for _, path := range goFiles(t, filepath.Join(root, "cmd", "aguard"), false) {
 		file := parseFile(t, fset, path)
 		enclosing := ""
@@ -264,7 +265,7 @@ func TestLetterRegistryMatchesSendCalls(t *testing.T) {
 					idx = 2
 				case "nightEmail":
 					idx = 3
-				case "codexSend":
+				case "codexSend", "forkguardSendLetter":
 					idx = 1
 				case "cpuSend":
 					idx = 3
@@ -316,7 +317,14 @@ func TestLetterRegistryMatchesSendCalls(t *testing.T) {
 						}
 					}
 				case *ast.Ident:
-					forwarded := v.Name == "kind" && (enclosing == "sendAlive" || enclosing == "sendUrgent" || enclosing == "sendSocket" || enclosing == "deliverSocket" || enclosing == "tmpSend" || enclosing == "nightEmail" || enclosing == "codexSend" || enclosing == "cpuSend" || enclosing == "nightRound")
+					if k, ok := named[v.Name]; ok {
+						if !known[k] {
+							t.Errorf("%s: нет вида письма %q в реестре", fset.Position(v.Pos()), k)
+						}
+						used[k] = true
+						return true
+					}
+					forwarded := v.Name == "kind" && (enclosing == "forkguardDeliver" || enclosing == "sendAlive" || enclosing == "sendUrgent" || enclosing == "sendSocket" || enclosing == "deliverSocket" || enclosing == "tmpSend" || enclosing == "nightEmail" || enclosing == "codexSend" || enclosing == "cpuSend" || enclosing == "nightRound")
 					forwarded = forwarded || v.Name == "guideKind" && (enclosing == "diskSend" || enclosing == "diskFreeLetter" || enclosing == "ioSend" || enclosing == "tmpSend" || enclosing == "nightEmail")
 					mappedAt := token.NoPos
 					if enclosingBody != nil {
@@ -398,14 +406,24 @@ func TestLetterRegistryMatchesSendCalls(t *testing.T) {
 			if !ok || len(r.Results) != 1 {
 				return true
 			}
-			lit, ok := r.Results[0].(*ast.BasicLit)
-			if !ok || lit.Kind != token.STRING {
+			var k string
+			var e error
+			switch lit := r.Results[0].(type) {
+			case *ast.BasicLit:
+				if lit.Kind != token.STRING {
+					return true
+				}
+				k, e = strconv.Unquote(lit.Value)
+			case *ast.Ident:
+				if k = named[lit.Name]; k == "" {
+					return true
+				}
+			default:
 				return true
 			}
-			k, e := strconv.Unquote(lit.Value)
 			if e == nil && mapFns[function] && calledMaps[function] {
 				if !known[k] {
-					t.Errorf("%s: отображение %s возвращает вид %q без записи guide", fset.Position(lit.Pos()), function, k)
+					t.Errorf("%s: отображение %s возвращает вид %q без записи guide", fset.Position(r.Pos()), function, k)
 				} else {
 					used[k] = true
 				}
@@ -422,6 +440,35 @@ func TestLetterRegistryMatchesSendCalls(t *testing.T) {
 	}
 }
 
+// namedKinds — виды писем, заведённые в папке константами типа guide.Kind.
+func namedKinds(t *testing.T, fset *token.FileSet, dir string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for _, path := range goFiles(t, dir, false) {
+		ast.Inspect(parseFile(t, fset, path), func(n ast.Node) bool {
+			spec, ok := n.(*ast.ValueSpec)
+			if !ok {
+				return true
+			}
+			kind, ok := spec.Type.(*ast.SelectorExpr)
+			if !ok || kind.Sel.Name != "Kind" || len(spec.Values) != len(spec.Names) {
+				return true
+			}
+			for i, name := range spec.Names {
+				if lit, ok := spec.Values[i].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					k, err := strconv.Unquote(lit.Value)
+					if err != nil {
+						t.Fatal(err)
+					}
+					out[name.Name] = k
+				}
+			}
+			return true
+		})
+	}
+	return out
+}
+
 func isSendFunction(name string) bool {
 	switch name {
 	case "sendSocket", "sendAlive", "sendUrgent", "deliverSocket", "diskSend", "ioSend", "tmpSend", "nightEmail", "codexSend", "cpuSend":
@@ -432,7 +479,7 @@ func isSendFunction(name string) bool {
 }
 
 func TestGuideHasAllObserverSections(t *testing.T) {
-	want := []string{"bgtask", "remote", "orphans", "night", "disk", "disk, track", "names_table", "io_route", "codex", "tmp", "cpu", "ceiling", "sigguard", "said", "queue", "claude-tmp", "btrfs", "liveness", "forkguard", "restart"}
+	want := []string{"bgtask", "remote", "orphans", "night", "disk", "disk, track", "names_table", "io_route", "codex", "tmp", "cpu", "ceiling", "sigguard", "selinux", "said", "queue", "claude-tmp", "btrfs", "liveness", "forkguard", "restart"}
 	seen := map[string]bool{}
 	for _, x := range Letters() {
 		seen[x.Observer] = true
@@ -466,7 +513,7 @@ func TestLettersUseOnlyThreeQuietOutcomes(t *testing.T) {
 			t.Errorf("%s: неизвестное значение тишины %q", letter.Kind, letter.Quiet)
 		}
 	}
-	for _, kind := range []Kind{"ceiling.oom", "sigguard.denied", "sigguard.unparsed"} {
+	for _, kind := range []Kind{"ceiling.oom", "selinux.denied", "sigguard.denied", "sigguard.unparsed"} {
 		letter, ok := Lookup(kind)
 		if !ok || letter.Quiet != QuietPass {
 			t.Errorf("%s: аварийное письмо должно проходить сквозь тишину", kind)
@@ -477,24 +524,25 @@ func TestLettersUseOnlyThreeQuietOutcomes(t *testing.T) {
 func TestOnlyApprovedDeliveryChannelsAndCommands(t *testing.T) {
 	root := moduleRoot(t)
 	allowedNet := map[string]bool{"internal/restart/serve.go": true, "internal/linesock/linesock.go": true, "internal/trackfd/trackfd.go": true, "cmd/aguard/forkguard.go": true, "cmd/aguard/main.go": true}
-	commands := map[string]bool{"sh": true, "systemctl": true, "journalctl": true, "ssh": true, "git": true, "tmux": true, "systemd-run": true, "podman": true, "graft": true, "tl": true, "worker": true}
+	commands := map[string]bool{"sh": true, "systemctl": true, "journalctl": true, "ssh": true, "git": true, "tmux": true, "systemd-run": true, "podman": true, "graft": true, "tl": true, "worker": true, "docker": true}
 	variableCommands := map[string]string{
-		"cmd/cl/supervise.go:compactSession":             "configured systemd-run command",
-		"cmd/cl/supervise.go:start":                      "configured systemd-run command",
-		"cmd/aguard/ticket.go:findClassTicket":           "configured tk executable",
-		"cmd/aguard/ticket.go:tkRun":                     "configured tk executable",
-		"cmd/aguard/queue.go:writeQueueTicketNote":       "configured tk executable",
-		"cmd/aguard/queue.go:queueTicketsWithTable":      "configured tk executable",
-		"cmd/aguard/queue.go:queueTicketsProject":        "configured tk executable",
-		"cmd/aguard/queue_wake.go:nextForQueue":          "configured tk executable",
-		"cmd/aguard/queue_wake.go:wakeCandidates":        "configured tk executable",
-		"cmd/aguard/queue_external.go:readQueueExternal": "configured tk executable",
-		"cmd/aguard/codex.go:appServer":                  "configured codex executable",
-		"cmd/aguard/codex.go:noteTicket":                 "configured tk executable",
-		"cmd/aguard/said.go:saidWorkerPick":              "configured worker executable: worker account pick",
-		"cmd/aguard/night.go:nightPauseHolds":            "configured night command",
-		"cmd/aguard/io_bench.go:startBenchChild":         "fixed sh -c command from io bench variant",
-		"cmd/aguard/forkguard.go:forkguardExecCommand":   "fixed worker stop or systemctl stop action selected from a cgroup unit name",
+		"internal/testutil/agent_tree.go:StartAgentTreeOutput": "тестовый помощник: bash под именем claude",
+		"cmd/cl/supervise.go:compactSession":                   "configured systemd-run command",
+		"cmd/cl/supervise.go:start":                            "configured systemd-run command",
+		"cmd/aguard/ticket.go:findClassTicket":                 "configured tk executable",
+		"cmd/aguard/ticket.go:tkRun":                           "configured tk executable",
+		"cmd/aguard/queue.go:writeQueueTicketNote":             "configured tk executable",
+		"cmd/aguard/queue.go:queueTicketsWithTable":            "configured tk executable",
+		"cmd/aguard/queue.go:queueTicketsProject":              "configured tk executable",
+		"cmd/aguard/queue_wake.go:nextForQueue":                "configured tk executable",
+		"cmd/aguard/queue_wake.go:wakeCandidates":              "configured tk executable",
+		"cmd/aguard/queue_external.go:readQueueExternal":       "configured tk executable",
+		"cmd/aguard/codex.go:appServer":                        "configured codex executable",
+		"cmd/aguard/codex.go:noteTicket":                       "configured tk executable",
+		"cmd/aguard/said.go:saidWorkerPick":                    "configured worker executable: worker account pick",
+		"cmd/aguard/night.go:nightPauseHolds":                  "configured night command",
+		"cmd/aguard/io_bench.go:startBenchChild":               "fixed sh -c command from io bench variant",
+		"cmd/aguard/forkguard.go:forkguardExecCommand":         "fixed worker stop or systemctl stop action selected from a cgroup unit name",
 	}
 	deliverCalls := 0
 	knownVariableCalls := map[string]bool{}
@@ -604,6 +652,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		"orphans.kill": {"internal/orphans/stop.go:Stop"}, "orphans.container": {"internal/orphans/stop.go:podmanStop"},
 		"forkguard.action": {"cmd/aguard/main.go:dispatch", "cmd/aguard/main.go:dispatchLate", "cmd/aguard/forkguard.go:forkguardCmd", "cmd/aguard/forkguard.go:forkguardRun", "cmd/aguard/forkguard.go:forkguardHandleResult", "cmd/aguard/forkguard.go:forkguardHandleDecision", "cmd/aguard/forkguard.go:forkguardAttempt", "cmd/aguard/forkguard.go:forkguardRunCommand", "cmd/aguard/forkguard.go:forkguardExecCommand", "cmd/aguard/forkguard_delivery.go:forkguardPCPoll", "cmd/aguard/forkguard_delivery.go:forkguardConsumePC", "cmd/aguard/forkguard_delivery.go:forkguardHandlePCEvent", "cmd/aguard/forkguard_delivery.go:forkguardStopPCWorker"},
 		"sigguard.deny":    {"cmd/aguard/sigguard.go:sigguardSend"}, "ceiling.oom": {"cmd/aguard/ceiling.go:ceilingGoneNotice"},
+		"selinux.stop":   {"internal/selinux/stop.go:Stop", "internal/selinux/stop.go:freeze", "internal/selinux/stop.go:round", "internal/selinux/stop.go:sendAll", "internal/selinux/stop.go:send", "cmd/aguard/selinux.go:selinuxLoop", "cmd/aguard/selinux.go:newSelinuxWatch"},
 		"io.bench.scope": {"cmd/aguard/io_bench.go:Stop", "cmd/aguard/io_bench.go:Signal", "cmd/aguard/io_bench.go:benchHold", "cmd/aguard/io_bench.go:runBenchHold", "cmd/aguard/io.go:ioCmd"},
 		"night.run":      {"cmd/aguard/night_fallback.go:clean"}, "io.service": {"cmd/aguard/io_report.go:ioImport"},
 		"io.dump_signal": {"cmd/aguard/io.go:ioSignal", "cmd/aguard/io.go:ioDump"}, "cl.supervise": {"cmd/cl/supervise.go:watch", "cmd/cl/supervise.go:compactSession", "cmd/cl/supervise.go:start"},
@@ -613,7 +662,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 			"internal/guiwatch/watch.go:journalWindow", "internal/guiwatch/watch.go:kernelJournalWindow", "cmd/aguard/disk.go:diskFacts",
 			"cmd/aguard/ticket.go:findClassTicket", "cmd/aguard/ticket.go:tkRun", "cmd/aguard/codex.go:appServer",
 			"cmd/aguard/codex.go:noteTicket", "cmd/aguard/said.go:saidWorkerPick", "cmd/aguard/codex_userref.go:tlUserRef", "cmd/aguard/transcript_rotate.go:storedTranscript", "cmd/aguard/sigguard.go:startJournal", "cmd/aguard/ceiling.go:ceilingJournalCursor",
-			"cmd/aguard/cpu.go:cpuRemote", "cmd/aguard/cpu.go:cpuSSH", "cmd/aguard/queue.go:writeQueueTicketNote", "cmd/aguard/queue.go:ticketFileTracked", "cmd/aguard/queue.go:queueTicketsWithTable", "cmd/aguard/queue.go:queueTicketsProject",
+			"cmd/aguard/cpu.go:cpuRemote", "cmd/aguard/cpu.go:cpuSSH", "cmd/aguard/cpu.go:dockerNames", "cmd/aguard/queue.go:writeQueueTicketNote", "cmd/aguard/queue.go:ticketFileTracked", "cmd/aguard/queue.go:queueTicketsWithTable", "cmd/aguard/queue.go:queueTicketsProject",
 			"cmd/aguard/queue_wake.go:nextForQueue", "cmd/aguard/queue_wake.go:wakeCandidates", "cmd/aguard/queue_wake.go:workerOwners", "cmd/aguard/queue_external.go:readQueueExternal",
 			"cmd/aguard/cpu_stray.go:readStrays", "internal/orphans/stop.go:podmanStop",
 			"cmd/aguard/night.go:nightPauseHolds", "cmd/aguard/io_sudo.go:readJournal",
@@ -664,7 +713,13 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		"cmd/aguard/main.go:watchers":                             {"cmd/aguard/orphans.go:orphansRound"},
 		"cmd/aguard/io.go:ioCmd":                                  {"cmd/aguard/io.go:ioDump", "cmd/aguard/io_report.go:ioImport", "cmd/aguard/io_bench.go:ioBench", "cmd/aguard/io_bench.go:benchHold", "cmd/aguard/journal_lag.go:ioJournalLag"},
 		"cmd/aguard/orphans.go:orphansCmd":                        {"cmd/aguard/orphans.go:orphansRound"},
-		"cmd/aguard/main.go:run":                                  {"cmd/aguard/main.go:watchers", "cmd/aguard/io_service.go:ioLoop"},
+		"cmd/aguard/main.go:run":                                  {"cmd/aguard/main.go:watchers", "cmd/aguard/io_service.go:ioLoop", "cmd/aguard/selinux.go:selinuxLoop"},
+		"cmd/aguard/selinux.go:selinuxLoop":                       {"cmd/aguard/selinux.go:newSelinuxWatch"},
+		"cmd/aguard/selinux.go:newSelinuxWatch":                   {"cmd/aguard/forkguard.go:forkguardExecCommand"},
+		"internal/selinux/stop.go:Stop":                           {"internal/selinux/stop.go:freeze", "internal/selinux/stop.go:sendAll"},
+		"internal/selinux/stop.go:freeze":                         {"internal/selinux/stop.go:round", "internal/selinux/stop.go:sendAll"},
+		"internal/selinux/stop.go:round":                          {"internal/selinux/stop.go:send"},
+		"internal/selinux/stop.go:sendAll":                        {"internal/selinux/stop.go:send"},
 		"cmd/aguard/io_service.go:ioLoop":                         {"cmd/aguard/journal_lag.go:journalLagLoop"},
 		"cmd/aguard/journal_lag.go:journalLagLoop":                {"cmd/aguard/journal_lag.go:consumeJournalLagChild"},
 		"cmd/aguard/journal_lag.go:consumeJournalLagChild":        {"cmd/aguard/journal_lag.go:stopJournalChild"},

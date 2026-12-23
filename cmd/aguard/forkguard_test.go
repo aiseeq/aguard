@@ -177,13 +177,13 @@ func TestForkguardLettersUseWorkerMasterAndAgentSession(t *testing.T) {
 		sent = append(sent, letter{to: to, kind: string(kind), msg: msg})
 		return nil
 	}
-	d := forkguard.Decision{Unit: forkguard.Unit{Name: "worker-job-42.service", Current: 4096, Max: 4096}, Reason: "pids.events max increased", Growth: 1429}
+	d := forkguard.Decision{Unit: forkguard.Unit{Name: "worker-job-42.service", Current: 4096, Max: 4096}, Reason: "pids.events max increased", Growth: 1429, Stopping: true}
 	a.forkguardLetter(d, "действие выполнено: worker stop 42 --other-master", "")
-	d.Unit.Name = "agent-demo-123.scope"
+	d.Unit.Name, d.Stopping = "agent-demo-123.scope", false
 	a.forkguardLetter(d, "в сессии лавина процессов, снимать её — решение сессии; диагностика: systemd-cgls agent-demo-123.scope", "")
 	d.Unit.Name = "graft-heavy-test.scope"
 	a.forkguardLetter(d, "действие выполнено: systemctl --user stop graft-heavy-test.scope", "")
-	if len(sent) != 2 || sent[0].to != "master" || sent[1].to != "demo" || sent[0].kind != "forkguard.stopped" || sent[1].kind != "forkguard.stopped" {
+	if len(sent) != 2 || sent[0].to != "master" || sent[1].to != "demo" || sent[0].kind != "forkguard.stopped" || sent[1].kind != "forkguard.warned" {
 		t.Fatalf("letters=%+v", sent)
 	}
 	for _, want := range []string{"worker-job-42.service", "pids.events max increased", "current=4096", "max=4096", "рост=1429", "worker stop 42", "Перезапуск:"} {
@@ -571,7 +571,7 @@ func TestForkguardRunDisappearedWorkerNotifiesOnlyInAct(t *testing.T) {
 			}
 			letters := 0
 			a.forkguardSend = func(_ map[string]session.Info, to string, _ bool, kind guide.Kind, _ string) error {
-				if to != "master" || kind != "forkguard.stopped" {
+				if to != "master" || kind != "forkguard.warned" {
 					t.Errorf("letter recipient=%q kind=%q", to, kind)
 				}
 				letters++
@@ -683,7 +683,7 @@ func TestForkguardRunAgentScopeOnlyWarnsForAllReasons(t *testing.T) {
 				lettersMu.Lock()
 				defer lettersMu.Unlock()
 				letters++
-				if to != "demo" || kind != "forkguard.stopped" || !strings.Contains(msg, "снимать её — решение сессии") || !strings.Contains(msg, "systemd-cgls "+unit) {
+				if to != "demo" || kind != "forkguard.warned" || !strings.Contains(msg, "снимать её — решение сессии") || !strings.Contains(msg, "systemd-cgls "+unit) {
 					t.Errorf("letter to=%q kind=%q msg=%q", to, kind, msg)
 				}
 				return nil

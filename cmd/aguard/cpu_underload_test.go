@@ -128,7 +128,7 @@ func TestCPUUnderloadReview(t *testing.T) {
 	}{
 		{"positive", 7, 1, 0}, {"settle-only", 7, 0, 0}, {"mixed", 7, 1, 0},
 		{"empty", 7, 0, 0}, {"dead", 7, 0, 0}, {"quiet", 7, 0, 0}, {"half", 7, 0, 0},
-		{"expired", 7, 1, 0}, {"quiet_read_failure", 13, 0, 0}, {"empty_quiet", 7, 0, 0},
+		{"expired", 7, 1, 0}, {"quiet_read_failure", 7, 0, 0}, {"empty_quiet", 7, 0, 0},
 		{"empty_half", 7, 0, 0}, {"missing_sections", 7, 0, 0}, {"missing_middle", 7, 0, 0},
 		{"ssh_error", 7, 0, 0}, {"restore", 7, 1, 0}, {"python_dies", 7, 0, 0},
 		{"below_cores_only", 15, 0, 0}, {"off", 7, 0, 0}, {"equality", 8, 0, 0}, {"over", 49, 0, 1},

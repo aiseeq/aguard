@@ -52,12 +52,18 @@ func TestCpuRoundCgroupDetailOwnerLetter(t *testing.T) {
 	writeCPUProc(t, proc, "/user.slice/user-1000.slice/user@1000.service/app.slice/worker-short.service")
 	cpuStatWrite(t, h.cgroup, "", 0)
 	cpuStatWrite(t, h.cgroup, "app.slice", 0)
+	pg := filepath.Join(fs, "system.slice", "docker-"+strings.Repeat("a1", 32)+".scope")
+	cpuStatWrite(t, fs, "", 0)
+	cpuStatWrite(t, pg, "", 0)
+	a.dockerPS = func() ([]byte, error) { return []byte(strings.Repeat("a1", 32) + " shop-test-pg\n"), nil }
 	base := time.Now().Add(-time.Minute).Truncate(time.Second)
 	owner := func(*cpuwatch.Task) cpuwatch.Owner { return cpuwatch.Owner{} }
 	if _, ready, err := h.cpuUsage.Sample(h.cgroup, base, owner, nil); err != nil || ready {
 		t.Fatalf("CPU base: ready=%v err=%v", ready, err)
 	}
 	h.cpuDetailAt = base
+	cpuStatWrite(t, fs, "", 1_100_000_000)
+	cpuStatWrite(t, pg, "", 500_000_000)
 	cpuStatWrite(t, h.cgroup, "", 400_000_000)
 	cpuStatWrite(t, h.cgroup, "app.slice", 400_000_000)
 	io := testIOService(t, a)
@@ -81,6 +87,16 @@ func TestCpuRoundCgroupDetailOwnerLetter(t *testing.T) {
 	wantCPU := fmt.Sprintf("%.2f", 400/interval)
 	if !strings.Contains(logs.String(), "session=worker-master") || !strings.Contains(logs.String(), "по CPU за интервал замера "+wantCPU) || !strings.Contains(logs.String(), fmt.Sprintf("interval_s=%.3f", interval)) || !strings.Contains(logs.String(), "worker-master/short="+wantCPU) {
 		t.Fatalf("10 мин перегрузки по коротким процессам должны написать мастеру, снимок из 4 потоков — пояснение:\n%s", logs.String())
+	}
+	for _, want := range []string{
+		fmt.Sprintf(`owners="shop-test-pg=%.2f,worker-master/short=`, 500/interval),
+		fmt.Sprintf("не приписано=%.2f", 200/interval),
+		fmt.Sprintf("Чьи: контейнер shop-test-pg %.2f ядра, worker-master ", 500/interval),
+		fmt.Sprintf("не приписано %.2f ядра", 200/interval),
+	} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("контейнер и неприписанный остаток: нет %q в\n%s", want, logs.String())
+		}
 	}
 }
 
@@ -128,7 +144,7 @@ func TestCPUShareLogTopEightAndRemainder(t *testing.T) {
 	for i := range loads {
 		loads[i] = cpuwatch.Load{Owner: cpuwatch.Owner{Master: fmt.Sprintf("m%d", i), Kind: cpuwatch.KindSession, Label: fmt.Sprintf("scope-%d", i)}, CPU: float64(10 - i)}
 	}
-	got := cpuwatch.CPUShareSummary(loads)
+	got := cpuwatch.CPUShareSummary(loads, 0)
 	if strings.Count(got, "=") != 9 || !strings.Contains(got, "m0/scope-0=10.00") || !strings.Contains(got, "прочие=3.00") {
 		t.Fatalf("top 8 с метками и сумма остальных: %s", got)
 	}

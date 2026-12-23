@@ -27,6 +27,7 @@ const (
 	KindWorker  = "боец"   // боец worker: unit worker-* на ноуте, scope worker-* на PC
 	KindFarm    = "ферма"  // ферма llmark: scope farm-*
 	KindSystem  = "система"
+	KindDocker  = "контейнер" // контейнер docker: system.slice/docker-<id>.scope
 	KindOther   = "прочее"
 )
 

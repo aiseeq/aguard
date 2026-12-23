@@ -110,32 +110,52 @@ func (a *app) sigguardLoop(ctx context.Context) {
 			return startJournal(ctx, journalArgs(cursor, initial)...)
 		}
 	}
-	delay := time.Second
-	for ctx.Err() == nil {
+	a.followJournal(ctx, "sigguard", func(onRead func()) error {
 		cfg, err := a.config()
 		if err != nil {
 			a.warn("sigguard", "конфиг", "err", err)
-			if !a.pauseSigguard(ctx, delay) {
-				return
-			}
-			delay = nextSigguardPause(delay)
-			continue
+			return nil
 		}
-		err = a.sigguardReadStream(ctx, &cfg.Sigguard, source, func() { delay = time.Second })
+		err = a.sigguardReadStream(ctx, &cfg.Sigguard, source, onRead)
+		if err != nil && ctx.Err() == nil && resetSigguardCursor(a.sigguardCursorPath(), err) {
+			a.warn("sigguard", "сброс неверного курсора", "err", err)
+		}
+		return err
+	})
+}
+
+// followJournal держит чтение журнала наблюдателем watcher: read читает поток до обрыва, пауза перед новым запуском
+// растёт до минуты и сбрасывается первой прочитанной строкой (onRead).
+func (a *app) followJournal(ctx context.Context, watcher string, read func(onRead func()) error) {
+	delay := time.Second
+	for ctx.Err() == nil {
+		err := read(func() { delay = time.Second })
 		if ctx.Err() != nil {
 			return
 		}
 		if err != nil {
-			if resetSigguardCursor(a.sigguardCursorPath(), err) {
-				a.warn("sigguard", "сброс неверного курсора", "err", err)
-			}
-			a.warn("sigguard", "журнал завершился", "err", err)
+			a.warn(watcher, "журнал завершился", "err", err)
 		}
 		if !a.pauseSigguard(ctx, delay) {
 			return
 		}
 		delay = nextSigguardPause(delay)
 	}
+}
+
+// scanJournal читает строки r в канал; конец чтения — во втором канале, после последней строки.
+func scanJournal(r io.Reader) (<-chan string, <-chan error) {
+	lines := make(chan string, 32)
+	scanErr := make(chan error, 1)
+	go func() {
+		s := bufio.NewScanner(r)
+		s.Buffer(make([]byte, 4096), 1024*1024)
+		for s.Scan() {
+			lines <- s.Text()
+		}
+		scanErr <- s.Err()
+	}()
+	return lines, scanErr
 }
 
 func nextSigguardPause(d time.Duration) time.Duration {
@@ -193,16 +213,7 @@ func (a *app) sigguardReadStream(ctx context.Context, cfg *sigguard.Config, sour
 	passAt := time.Now()
 	a.note("sigguard", activity.KindPass, "", "", 0, "")
 	passAt = passAt.Add(10 * time.Minute)
-	lines := make(chan string, 32)
-	scanErr := make(chan error, 1)
-	go func() {
-		s := bufio.NewScanner(r)
-		s.Buffer(make([]byte, 4096), 1024*1024)
-		for s.Scan() {
-			lines <- s.Text()
-		}
-		scanErr <- s.Err()
-	}()
+	lines, scanErr := scanJournal(r)
 	for {
 		timer.Reset(max(0, time.Until(sigguardDeadline(passAt, b))))
 		select {

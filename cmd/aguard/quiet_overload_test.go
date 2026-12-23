@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -15,7 +16,6 @@ import (
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/forkguard"
 	"github.com/aiseeq/aguard/internal/guide"
-	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/akit/v2/session"
 )
 
@@ -50,7 +50,7 @@ func TestOverloadWindowMutesOnlyOverloadLetters(t *testing.T) {
 	}{
 		{1, 59, "cpu.summary", false}, {2, 0, "cpu.summary", true}, {8, 59, "cpu.owner", true}, {9, 0, "cpu.summary", false},
 		{4, 0, "cpu.day", true}, {4, 0, "cpu.stray", true}, {4, 0, "cpu.stray_copy", true}, {4, 0, "io.urgent", true},
-		{4, 0, "io.machine", true}, {4, 0, "forkguard.stopped", true}, {4, 0, "btrfs.threshold", true},
+		{4, 0, "io.machine", true}, {4, 0, "forkguard.warned", true}, {4, 0, "forkguard.stopped", false}, {4, 0, "btrfs.threshold", false},
 		{4, 0, "cpu.underload", false}, {4, 0, "queue.wake", false}, {4, 0, "night.digest", false},
 		{4, 0, "liveness.stuck", false}, {4, 0, "disk.low_free", false}, {4, 0, "pressure.failure", false},
 	} {
@@ -161,21 +161,155 @@ func TestOverloadWindowDropsForkguardLetter(t *testing.T) {
 	}
 }
 
-func TestOverloadWindowTurnsIOLettersIntoLog(t *testing.T) {
-	at := overloadClock(8, 59)
+func TestOverloadWindowSkipsHeldForkguardFlush(t *testing.T) {
+	at := overloadClock(1, 55)
+	a, log := overloadApp(t, &at)
+	a.forkguardAlive = a.reg.Alive
+	if err := os.MkdirAll(a.dir("quiet"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	state, err := json.Marshal(quietState{Until: overloadClock(2, 5), Why: "x", By: "y", At: at})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(a.quietPath(), state, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.forkguardHold(forkguardWarned, "lead", "отложенная лавина")
+	if got := len(a.forkguardHeldQueue().letters); got != 1 {
+		t.Fatalf("письмо до окна не отложено: %d", got)
+	}
+	attempts := 0
+	a.forkguardSend = func(map[string]session.Info, string, bool, guide.Kind, string) error {
+		attempts++
+		return errOverloadQuiet
+	}
+	log.Reset()
+	at = overloadClock(2, 10)
+	for range 12 {
+		a.forkguardFlushHeld("lead")
+	}
+	if log.Len() != 0 {
+		t.Fatalf("в окне flush пишет в журнал: %s", log.String())
+	}
+	if attempts != 0 {
+		t.Fatalf("flush пробовал доставить письмо %d раз в окне", attempts)
+	}
+	if got := len(a.forkguardHeldQueue().letters); got != 1 {
+		t.Fatalf("письмо снято с паузы в окне: %d", got)
+	}
+}
+
+// Об остановке задачи пишут и ночью: своей, на PC и отложенной тишиной; предупреждение рядом ждёт конца окна.
+func TestOverloadWindowPassesForkguardStop(t *testing.T) {
+	at := overloadClock(4, 0)
 	a, _ := overloadApp(t, &at)
-	cfg := iowatch.Config{Mode: iowatch.ModeAlert}
-	if got := a.ioNight(cfg).Mode; got != iowatch.ModeLog {
-		t.Fatalf("ночью режим io %q", got)
+	received := liveNamed(t, a, "lead")["lead"]
+	a.forkguardAlive = a.reg.Alive
+	a.workerJobsDir = t.TempDir()
+	expect := func(want string) {
+		t.Helper()
+		select {
+		case msg := <-received:
+			if !strings.Contains(msg, want) {
+				t.Fatalf("письмо %q, нужно %q", msg, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("письмо %q ночью не пришло", want)
+		}
 	}
-	at = overloadClock(9, 0)
-	if got := a.ioNight(cfg).Mode; got != iowatch.ModeAlert {
-		t.Fatalf("днём режим io %q", got)
+	a.forkguardLetter(forkguard.Decision{Unit: forkguard.Unit{Name: "worker-x-command.scope"}, Stopping: true}, "действие выполнено", "lead")
+	expect("действие выполнено")
+	a.forkguardExec = func(context.Context, string, ...string) error { return nil }
+	stop := forkguardEvent{TaskID: "1222-1801-x", Decision: forkguard.Decision{Unit: forkguard.Unit{Name: "worker-proj.0123456789abcdef.scope"}, Reason: "лавина PC"}}
+	if err := a.forkguardHandlePCEvent(&config.ForkguardConfig{Mode: "act", Lead: "lead"}, stop, false); err != nil {
+		t.Fatal(err)
 	}
-	cfg.Mode = iowatch.ModeOff
-	at = overloadClock(4, 0)
-	if got := a.ioNight(cfg).Mode; got != iowatch.ModeOff {
-		t.Fatalf("выключенный io включился: %q", got)
+	expect("worker stop 1222-1801-x")
+	a.forkguardHold(forkguardWarned, "lead", "отложенное предупреждение")
+	a.forkguardHold(forkguardStopped, "lead", "отложенная остановка")
+	a.forkguardFlushHeld("lead")
+	expect("отложенная остановка")
+	if held := a.forkguardHeldQueue().letters; len(held) != 1 || held[0].Kind != forkguardWarned {
+		t.Fatalf("в окне должно остаться одно предупреждение: %+v", held)
+	}
+	at = overloadClock(9, 1)
+	a.forkguardFlushHeld("lead")
+	expect("отложенное предупреждение")
+}
+
+// Файл отложенных писем прежней версии не хранил вид: письмо доходит настоящей доставкой.
+func TestForkguardHeldLetterWithoutKindIsDelivered(t *testing.T) {
+	at := overloadClock(4, 0)
+	a, _ := overloadApp(t, &at)
+	received := liveNamed(t, a, "lead")["lead"]
+	a.forkguardAlive = a.reg.Alive
+	if err := os.MkdirAll(filepath.Dir(a.forkguardHeldPath()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(a.forkguardHeldPath(), []byte(`[{"to":"lead","message":"старое письмо"}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.forkguardLoadHeld()
+	a.forkguardFlushHeld("lead")
+	select {
+	case msg := <-received:
+		if !strings.Contains(msg, "старое письмо") {
+			t.Fatalf("пришло другое: %s", msg)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("письмо без вида потеряно")
+	}
+}
+
+// Виды писем PC: пропуск решений — предупреждение, остановка остаётся остановкой и в запасном письме лиду.
+func TestForkguardPCLetterKinds(t *testing.T) {
+	at := overloadClock(4, 0)
+	a, _ := overloadApp(t, &at)
+	a.workerJobsDir = t.TempDir()
+	job := filepath.Join(a.workerJobsDir, "1222-1801-x")
+	if err := os.MkdirAll(job, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(job, "job.json"), []byte(`{"id":"1222-1801-x","master":"master"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.forkguardAlive = func() (map[string]session.Info, error) {
+		return map[string]session.Info{"master": {Name: "master"}, "lead": {Name: "lead"}}, nil
+	}
+	var sent []string
+	a.forkguardSend = func(_ map[string]session.Info, to string, _ bool, kind guide.Kind, _ string) error {
+		sent = append(sent, to+" "+string(kind))
+		if to == "master" {
+			return errors.New("сокет закрыт")
+		}
+		return nil
+	}
+	if err := a.forkguardSendPCGap(&config.ForkguardConfig{Lead: "lead"}, 3, 7); err != nil {
+		t.Fatal(err)
+	}
+	a.forkguardPCWorkerLetter(forkguard.Decision{Unit: forkguard.Unit{Name: "worker-proj.0123456789abcdef.scope"}, Stopping: true}, "1222-1801-x", "действие выполнено", "lead")
+	if got, want := strings.Join(sent, ", "), "lead forkguard.warned, master forkguard.stopped, lead forkguard.stopped"; got != want {
+		t.Fatalf("письма: %s; нужно: %s", got, want)
+	}
+}
+
+// В режиме log ночная перегрузка не пишет «написал бы», а дневная пишет.
+func TestOverloadWindowMutesCPUJournalLetters(t *testing.T) {
+	var at time.Time
+	a, log := overloadApp(t, &at)
+	for _, tc := range []struct {
+		hour int
+		want bool
+	}{{4, false}, {12, true}} {
+		at = overloadClock(tc.hour, 0)
+		log.Reset()
+		host := &cpuwatch.Host{Name: cpuwatch.HostLocal}
+		v := host.Judge(cpuSample(at, 99, 30, nil), cpuOwner)
+		a.cpuAct(&cpuwatch.Config{Mode: cpuwatch.ModeLog, Lead: "lead"}, host, &v, at)
+		if got := strings.Contains(log.String(), "написал бы"); got != tc.want {
+			t.Errorf("%02d:00: «написал бы» = %v, нужно %v: %s", tc.hour, got, tc.want, log)
+		}
 	}
 }
 

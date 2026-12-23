@@ -344,6 +344,20 @@ func TestCpuDryShowsSpinnerFromFirstPass(t *testing.T) {
 	}
 }
 
+// Проба без писем судит по порогу из настройки и называет его.
+func TestCpuDryUsesConfiguredOverloadRatio(t *testing.T) {
+	for ratio, want := range map[float64]string{0.01: "перегружена: true", 1000: "перегружена: false"} {
+		a, _, cfg, _, out, _ := spinnerMachine(t)
+		cfg.OverloadRatio = ratio
+		if err := a.cpuDry(context.Background(), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), "при пороге ") || !strings.Contains(out.String(), want) {
+			t.Errorf("множитель %g: want «%s»\n%s", ratio, want, out.String())
+		}
+	}
+}
+
 func TestRemoteSpinnerFixtureEndToEnd(t *testing.T) {
 	cfg := cpuwatch.Default("")
 	now := time.Date(2026, 11, 12, 5, 0, 0, 0, time.UTC)

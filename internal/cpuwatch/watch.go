@@ -72,8 +72,8 @@ func (c *Config) Validate(home string) error {
 	if c.Interval.D() < 10*time.Second || c.Repeat.D() <= 0 || c.After.D() < 0 || c.UnderloadAfter.D() < 0 || c.UnderloadRepeat.D() <= 0 {
 		return errors.New("cpu.interval >= 10s, cpu.repeat и cpu.underload_repeat > 0, cpu.after и cpu.underload_after >= 0")
 	}
-	if c.UnderloadBelow <= 0 {
-		return errors.New("cpu.underload_below должен быть положительным; выключить тревогу — cpu.underload = false")
+	if c.UnderloadBelow <= 0 || math.IsNaN(c.UnderloadBelow) || math.IsInf(c.UnderloadBelow, 0) {
+		return errors.New("cpu.underload_below должен быть положительным конечным числом; выключить тревогу — cpu.underload = false")
 	}
 	if c.OverloadRatio <= 0 || math.IsNaN(c.OverloadRatio) || math.IsInf(c.OverloadRatio, 0) {
 		return errors.New("cpu.overload_ratio должен быть положительным конечным числом")
@@ -233,6 +233,7 @@ type Verdict struct {
 	Loads       []Load  // снимок по владельцам, больше — раньше
 	UseCPU      bool    // локальная машина: доля адресата считается по CPU, снимок остаётся пояснением
 	CPUInterval float64
+	CPUBusy     float64 // занятые ядра машины за интервал; 0 — неизвестно
 	Spinners    []Spinner
 	SnapshotErr string
 }
@@ -262,7 +263,7 @@ func (h *Host) Judge(s *Sample, owner func(*Task) Owner) Verdict {
 	v.Since, v.Loads = h.since, Owners(s.Tasks, owner)
 	if s.CPUTracking {
 		v.UseCPU = true
-		v.Loads = mergeCPULoads(v.Loads, s.CPULoads)
+		v.Loads, v.CPUBusy = mergeCPULoads(v.Loads, s.CPULoads), s.CPUBusy
 	}
 	return v
 }
@@ -571,14 +572,25 @@ func cpuLeadSummary(v *Verdict, masters []Master) string {
 	if remainder := total - listed; remainder > 0 {
 		parts = append(parts, fmt.Sprintf("остальные %.2f ядра", remainder))
 	}
+	if missing := unattributed(v.CPUBusy, total); missing > 0 {
+		parts = append(parts, fmt.Sprintf("не приписано %.2f ядра", missing))
+	}
 	if len(parts) == 0 {
 		return "долей CPU нет"
 	}
 	return strings.Join(parts, ", ")
 }
 
+// unattributed — занятые ядра машины сверх суммы долей; меньше одного ядра — расхождение счёта, не потребитель.
+func unattributed(busy, total float64) float64 {
+	if busy-total < 1 {
+		return 0
+	}
+	return busy - total
+}
+
 // CPUShareSummary formats the largest eight CPU owners and combines the rest.
-func CPUShareSummary(loads []Load) string {
+func CPUShareSummary(loads []Load, busy float64) string {
 	ordered := append([]Load(nil), loads...)
 	slices.SortFunc(ordered, func(a, b Load) int { return cmp.Or(cmp.Compare(b.CPU, a.CPU), ownerCmp(a.Owner, b.Owner)) })
 	shown := min(len(ordered), 8)
@@ -603,6 +615,9 @@ func CPUShareSummary(loads []Load) string {
 	}
 	if total > named {
 		parts = append(parts, fmt.Sprintf("прочие=%.2f", total-named))
+	}
+	if missing := unattributed(busy, total); missing > 0 {
+		parts = append(parts, fmt.Sprintf("не приписано=%.2f", missing))
 	}
 	return strings.Join(parts, ",")
 }

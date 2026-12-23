@@ -458,11 +458,48 @@ func (a *app) cpuCgroupLoads(h *cpuHost, s *cpuwatch.Sample, owner func(*cpuwatc
 		a.warn("cpu", "usage_usec cgroup не прочитан", "err", err)
 		return
 	}
+	if err := h.cpuUsage.MachineErr(); err != nil {
+		a.warn("cpu", "CPU машины или контейнеров docker прочитан не весь, доли сессий целы", "err", err)
+	}
 	s.CPULoads = loads
 	if ready {
-		s.CPUInterval = h.cpuUsage.IntervalSeconds()
+		s.CPUInterval, s.CPUBusy = h.cpuUsage.IntervalSeconds(), h.cpuUsage.BusyCores()
+	}
+	if s.Over() && slices.ContainsFunc(loads, func(l cpuwatch.Load) bool { return l.Owner.Kind == cpuwatch.KindDocker }) {
+		names, err := a.dockerNames()
+		if err != nil {
+			a.warn("cpu", "имена контейнеров не получены, в долях — id", "err", err)
+		}
+		cpuwatch.NameContainers(loads, names)
 	}
 }
+
+// dockerNames — полный id работающего контейнера → имя.
+func (a *app) dockerNames() (map[string]string, error) {
+	if a.dockerPS == nil {
+		a.dockerPS = func() ([]byte, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), dockerTimeout)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "docker", "ps", "--no-trunc", "--format", "{{.ID}} {{.Names}}")
+			cmd.WaitDelay = queueExternalKillWait
+			return cmd.Output()
+		}
+	}
+	out, err := a.dockerPS()
+	if err != nil {
+		return nil, fmt.Errorf("docker ps: %w", err)
+	}
+	names := map[string]string{}
+	for line := range strings.Lines(string(out)) {
+		if id, name, ok := strings.Cut(strings.TrimSpace(line), " "); ok {
+			names[id] = name
+		}
+	}
+	return names, nil
+}
+
+// dockerTimeout — docker ps на перегруженной машине; дольше проход замера не ждёт.
+const dockerTimeout = 5 * time.Second
 
 func (a *app) cpuRoundUnderload(cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Sample, now time.Time) {
 	if err := s.UnderloadErr; err != nil {
@@ -552,13 +589,13 @@ func (a *app) cpuAct(cfg *cpuwatch.Config, h *cpuwatch.Host, v *cpuwatch.Verdict
 		return
 	}
 	if v.UseCPU {
-		a.log.Info("aguard cpu: доли CPU", "host", h.Name, "owners", cpuwatch.CPUShareSummary(v.Loads), "interval_s", fmt.Sprintf("%.3f", v.CPUInterval))
+		a.log.Info("aguard cpu: доли CPU", "host", h.Name, "owners", cpuwatch.CPUShareSummary(v.Loads, v.CPUBusy), "interval_s", fmt.Sprintf("%.3f", v.CPUInterval))
 	} else {
 		_, snapshotThreads := v.Masters()
 		a.log.Info("aguard cpu: доли CPU", "host", h.Name, "owners", "по снимку", "snapshot_threads", snapshotThreads, "runnable", v.Runnable)
 	}
 	if v.Started {
-		a.log.Info("aguard cpu: перегрузка", "host", h.Name, "load1", v.Avg1, "runnable", v.Runnable, "threads", v.Threads)
+		a.log.Info("aguard cpu: перегрузка", "host", h.Name, "load1", v.Avg1, "threshold", v.Threshold, "runnable", v.Runnable, "threads", v.Threads)
 		a.note("cpu", "overload", h.Name, "", int64(v.Runnable), "runnable")
 	}
 	if a.overloadQuiet(now) {
@@ -709,8 +746,8 @@ func (a *app) cpuDry(ctx context.Context, cfg *cpuwatch.Config) error {
 		if e != nil {
 			a.warn("cpu", "часть кандидатов долгой загрузки не прочиталась", "err", e)
 		}
-		fmt.Fprintf(a.out, "%s: load average за минуту %.2f, готовых сейчас %d при %d потоках, перегружена: %v\n",
-			h.win.Name, s.Load.Avg1, s.Runnable, s.Threads, s.Over())
+		fmt.Fprintf(a.out, "%s: load average за минуту %.2f при пороге %.1f, готовых сейчас %d при %d потоках, перегружена: %v\n",
+			h.win.Name, s.Load.Avg1, s.OverloadThreshold(), s.Runnable, s.Threads, s.Over())
 		a.strayDry(ctx, cfg, r, h)
 		for _, l := range cpuwatch.Owners(s.Tasks, owner) { // владельцы готовых потоков и у свободной машины
 			fmt.Fprintf(a.out, "  %-20s %-8s %-40s %d %v\n", l.Owner.Master, l.Owner.Kind, l.Owner.Label, l.N, l.Comms)

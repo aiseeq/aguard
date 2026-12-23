@@ -113,6 +113,7 @@ type app struct {
 	home                       string
 	cpuDayOps                  *cpuDayOperations
 	cpuRoundNow                func() time.Time
+	dockerPS                   func() ([]byte, error) // nil — docker ps
 	cpuRoundSample             func(context.Context, *cpuHost, time.Time, bool, *cpuwatch.Config) (*cpuwatch.Sample, error)
 	orphansNow                 func() time.Time
 	orphansAwake               func() time.Duration
@@ -615,6 +616,7 @@ func (a *app) run(ctx context.Context) error {
 	insts := a.trackInstances()
 	a.trackMode = &trackModeState{}
 	a.trackShared = track.NewSharedTombs(2*time.Minute, a.log, a.openTrackConnector)
+	wg.Go(func() { a.selinuxLoop(ctx) }) // после trackShared: вышедшего виновника он ищет там
 	startTrackLoops(&wg, ctx, a, insts)
 	startWatcherLoops(&wg, ctx, a, ws)
 	wg.Go(func() { a.flushLoop(ctx) })
