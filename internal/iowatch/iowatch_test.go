@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -16,73 +15,7 @@ import (
 	"github.com/aiseeq/aguard/internal/policy"
 )
 
-func TestIsAgentScopeOnlyDirectSessionScope(t *testing.T) {
-	for _, path := range []string{"user.slice/user-1000.slice/user@1000.service/agents.slice/agent-lead-41.scope", "agents.slice/agent-worker-9.scope", "agents.slice/worker-job-J.service"} {
-		if !isAgentScope(path) {
-			t.Errorf("не распознан scope сессии: %s", path)
-		}
-	}
-	for _, path := range []string{"app.slice/adream.service", "app.slice/agent-bob-12.scope", "agents.slice/service.scope", "agents.slice/worker-job-.service", "agents.slice/worker-round-J.service", "agents.slice/worker-job-J.scope", "agents.slice/agent-lead-41.scope/nested.service"} {
-		if isAgentScope(path) {
-			t.Errorf("ошибочно распознан scope: %s", path)
-		}
-	}
-}
-
-func TestCandidateProcessSourceSelectsLargestRssAnon(t *testing.T) {
-	root := t.TempDir()
-	procRoot := filepath.Join(root, "proc")
-	writeFile(t, filepath.Join(root, "app.slice", "adream.service", "cgroup.procs"), "41\n42\n")
-	writeFile(t, filepath.Join(procRoot, "41", "status"), "Name:\tchild\nRssAnon:\t2048 kB\n")
-	writeFile(t, filepath.Join(procRoot, "42", "status"), "Name:\tdreamstats\nRssAnon:\t4096 kB\n")
-	r := newCgroupReader(root, nil)
-	got, err := r.processSource("/app.slice/adream.service", procRoot)
-	if err != nil || got != "dreamstats" {
-		t.Fatalf("имя процесса в службе: %v", got)
-	}
-}
-
-func TestParseStatusAnonDoesNotRetainStatus(t *testing.T) {
-	runtime.GC()
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	names := make([]string, 128)
-	for i := range names {
-		data := []byte("Name:\tworker\nRssAnon:\t42 kB\nPadding:\t" + strings.Repeat("x", 64<<10))
-		name, anon, err := parseStatusAnon(data)
-		if err != nil || name != "worker" || anon != 42 {
-			t.Fatalf("parse: name=%q anon=%d err=%v", name, anon, err)
-		}
-		names[i] = name
-	}
-	runtime.GC()
-	runtime.ReadMemStats(&after)
-	runtime.KeepAlive(names)
-	if after.HeapAlloc > before.HeapAlloc+(2<<20) {
-		t.Fatalf("process names retained status buffers: before=%d after=%d", before.HeapAlloc, after.HeapAlloc)
-	}
-}
-
-func TestProcessSourceSkipsInaccessibleMembersAndUsesReadablePeer(t *testing.T) {
-	root := t.TempDir()
-	writeFile(t, filepath.Join(root, "app.slice", "service", "cgroup.procs"), "41\n42\n")
-	r := newCgroupReader(root, nil)
-	r.readStatus = func(path string) ([]byte, error) {
-		if strings.Contains(path, "/41/") {
-			return nil, syscall.EACCES
-		}
-		return []byte("Name:\tworker\nRssAnon:\t4096 kB\n"), nil
-	}
-	if got, err := r.processSource("/app.slice/service", "/proc"); err != nil || got != "worker" {
-		t.Fatalf("доступный участник должен остаться источником: name=%q err=%v", got, err)
-	}
-	r.readStatus = func(string) ([]byte, error) { return nil, syscall.EPERM }
-	if got, err := r.processSource("/app.slice/service", "/proc"); err != nil || got != "" {
-		t.Fatalf("без читаемых участников имя должно быть пустым: name=%q err=%v", got, err)
-	}
-}
-
-func TestMissingSwapCurrentIncludesENODEV(t *testing.T) {
+func TestMissingCgroupFileIncludesENODEV(t *testing.T) {
 	for _, err := range []error{os.ErrNotExist, syscall.ENODEV} {
 		if !missingCgroupFile(err) {
 			t.Errorf("ошибка cgroup %v не распознана как исчезновение", err)

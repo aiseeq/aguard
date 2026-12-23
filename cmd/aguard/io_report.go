@@ -183,8 +183,7 @@ type ioCasesLoad struct {
 
 // ioLoadCases — сводки случаев и учёт покрытия: у службы (live), не запущена — из файлов как есть (учёт — рядом
 // со сводками, ioCoverageFile). Служба без учёта в ответе (старее его) — пустой учёт: no_record на всё окно.
-// withCover — читать ли учёт покрытия из файла: replay маршрута (io route) его не смотрит и на битом учёте не падает.
-func (a *app) ioLoadCases(cfg *iowatch.Config, path string, live, withCover bool, since time.Time) (ioCasesLoad, error) {
+func (a *app) ioLoadCases(cfg *iowatch.Config, path string, live bool, since time.Time) (ioCasesLoad, error) {
 	if live {
 		ans, err := askIO(cfg.Socket, iowatch.Request{Q: iowatch.QueryCases, Since: since.Format(time.RFC3339)})
 		if err == nil {
@@ -206,9 +205,6 @@ func (a *app) ioLoadCases(cfg *iowatch.Config, path string, live, withCover bool
 	}
 	out := ioCasesLoad{cases: cases, source: iowatch.CoverFile}
 	iowatch.ReattributeCases(out.cases)
-	if !withCover {
-		return out, nil
-	}
 	if out.cover, err = iowatch.LoadCoverage(filepath.Join(filepath.Dir(path), ioCoverageFile)); err != nil {
 		return ioCasesLoad{}, err
 	}
@@ -233,7 +229,7 @@ func (a *app) ioReport(ctx context.Context, path string, live bool, since, until
 		minDur = cfg.CaseMin.D()
 	}
 	stage = time.Now()
-	got, err := a.ioLoadCases(&cfg, path, live, true, since)
+	got, err := a.ioLoadCases(&cfg, path, live, since)
 	ioReportTiming(trace, "cases", stage, fmt.Sprintf("count=%d source=%s", len(got.cases), got.source))
 	if err != nil {
 		return err

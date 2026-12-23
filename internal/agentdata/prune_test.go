@@ -191,7 +191,10 @@ func TestRunPrunesProjectFilesAndUndatedClosedTickets(t *testing.T) {
 	closedFresh := filepath.Join(data, "ticket", "demo", "fresh-undated")
 	openOld := filepath.Join(data, "ticket", "demo", "open-ticket")
 	closedDated := filepath.Join(data, "ticket", "demo", "closed-dated")
-	for _, dir := range []string{closedOld, closedFresh, openOld, closedDated} {
+	closedDue := filepath.Join(data, "ticket", "demo", "due-undated") // старше срока тикета, моложе срока месяца
+	reopened := filepath.Join(data, "ticket", "demo", "reopened")
+	reclosed := filepath.Join(data, "ticket", "demo", "reclosed") // второе закрытие без даты: срок — по правке папки
+	for _, dir := range []string{closedOld, closedFresh, openOld, closedDated, closedDue, reopened, reclosed} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -200,8 +203,11 @@ func TestRunPrunesProjectFilesAndUndatedClosedTickets(t *testing.T) {
 			t.Fatal(err)
 		}
 		stamp := now.Add(-oldAge)
-		if dir == closedFresh {
+		if dir == closedFresh || dir == reclosed {
 			stamp = now.Add(-24 * time.Hour)
+		}
+		if dir == closedDue {
+			stamp = now.Add(-15 * 24 * time.Hour)
 		}
 		if err := os.Chtimes(file, stamp, stamp); err != nil {
 			t.Fatal(err)
@@ -222,6 +228,11 @@ func TestRunPrunesProjectFilesAndUndatedClosedTickets(t *testing.T) {
 	writeTicket("fresh-undated", "отклонён", "")
 	writeTicket("open-ticket", "в работе", "")
 	writeTicket("closed-dated", "готово", "## Журнал\n- 2026-11-01 10:00 готово — закрыт\n")
+	writeTicket("due-undated", "готово", "")
+	writeTicket("20261101-1000-LOW-DO-reopened", "готово", "")
+	writeTicket("20261201-1000-LOW-DO-reopened", "открыт", "")
+	writeTicket("20261101-1000-LOW-DO-reclosed", "готово", "## Журнал\n- 2026-11-01 10:00 готово — закрыт\n")
+	writeTicket("20261201-1000-LOW-DO-reclosed", "готово", "")
 
 	c := Config{
 		Root: data, Home: home, Mode: ModeAct,
@@ -247,7 +258,7 @@ func TestRunPrunesProjectFilesAndUndatedClosedTickets(t *testing.T) {
 	if r.Err != nil {
 		t.Fatal(r.Err)
 	}
-	for _, path := range []string{oldMonthFile, oldTicketFile, closedOld, closedDated} {
+	for _, path := range []string{oldMonthFile, oldTicketFile, closedOld, closedDated, closedDue} {
 		if _, err := os.Lstat(path); !os.IsNotExist(err) {
 			t.Errorf("expired entry remains at source %s: %v", path, err)
 		}
@@ -260,7 +271,7 @@ func TestRunPrunesProjectFilesAndUndatedClosedTickets(t *testing.T) {
 			t.Errorf("expired entry not moved to trash %s: %v", moved, err)
 		}
 	}
-	for _, path := range []string{recentFile, linkedFile, closedFresh, openOld} {
+	for _, path := range []string{recentFile, linkedFile, closedFresh, openOld, reopened, reclosed} {
 		if _, err := os.Lstat(path); err != nil {
 			t.Errorf("protected or fresh entry removed %s: %v", path, err)
 		}

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aiseeq/akit/v2/proc"
 	"golang.org/x/sys/unix"
 )
 
@@ -197,6 +198,19 @@ func TestStopRefusesUnsafeTree(t *testing.T) {
 	}
 	if r := f.Stop("", Process{PID: 101, Start: "999"}); r.Err == nil {
 		t.Errorf("переиспользованный pid: %+v", r)
+	}
+}
+
+// Процесс другого пользователя в дереве команды: остановки нет, даже если его cgroup — агента.
+func TestStoppableRefusesForeignProcess(t *testing.T) {
+	f := fakeFinder(t, session()...)
+	tree := map[int]proc.Stat{103: {Comm: "k.test"}}
+	if err := f.stoppable(tree); err != nil {
+		t.Fatalf("свой процесс: %v", err)
+	}
+	f.UID++
+	if err := f.stoppable(tree); err == nil || !strings.Contains(err.Error(), "другого пользователя") {
+		t.Fatalf("чужой процесс: %v", err)
 	}
 }
 

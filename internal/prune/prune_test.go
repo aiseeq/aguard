@@ -604,9 +604,7 @@ func TestOutsideModeAgeTicketAndExactName(t *testing.T) {
 	}
 	h := outsideHooks(baseHooks(t, now), now)
 	h.ProcRoot = emptyProcRoot(t)
-	h.References = func(ctx context.Context, since time.Time, y func(context.Context) error) (*References, error) {
-		return NewReferences(ctx, c.Home, y)
-	}
+	h.Tickets = NewReferences(c.Home).Links
 	r := Run(context.Background(), c, h)
 	if r.Err != nil {
 		t.Fatal(r.Err)
@@ -639,9 +637,7 @@ func TestOutsideTicketPunctuationAndWildcardProtectNames(t *testing.T) {
 	probeTickets(t, c, "`claude-tmp/rev` **claude-tmp/kgx** «claude-tmp/acc» |claude-tmp/pipe| )claude-tmp/paren): claude-tmp/colon: *claude-tmp/single* См. claude-tmp/dot-fin2. claude-tmp/aguard-test-*\n")
 	h := outsideHooks(baseHooks(t, now), now)
 	h.ProcRoot = emptyProcRoot(t)
-	h.References = func(ctx context.Context, since time.Time, y func(context.Context) error) (*References, error) {
-		return NewReferences(ctx, c.Home, y)
-	}
+	h.Tickets = NewReferences(c.Home).Links
 	r := Run(context.Background(), c, h)
 	if r.Err != nil {
 		t.Fatal(r.Err)
@@ -668,9 +664,7 @@ func TestOutsideLogReportsTicketAndProcessProtections(t *testing.T) {
 	}
 	h := outsideHooks(baseHooks(t, now), now)
 	h.ProcRoot = proc
-	h.References = func(ctx context.Context, since time.Time, yield func(context.Context) error) (*References, error) {
-		return NewReferences(ctx, c.Home, yield)
-	}
+	h.Tickets = NewReferences(c.Home).Links
 	c.Mode, c.OutsideMode = ModeAct, ModeLog
 	r := Run(context.Background(), c, h)
 	if r.Err != nil || !exists(t, linked) || !exists(t, busy) {
@@ -1058,7 +1052,7 @@ func TestOutsideSameNamespaceFDUsesMountIDAndInode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tree, err := measureOutside(path, targets, nil, context.Background())
+	tree, err := measureOutside(path, targets, nil, context.Background(), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1255,7 +1249,7 @@ func TestOutsideBtrfsChildOpenFDProtectsRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tree, err := measureOutside(path, targets, nil, context.Background())
+	tree, err := measureOutside(path, targets, nil, context.Background(), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1283,7 +1277,7 @@ func TestOutsideUnmappedFDMountIDsAreIgnored(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unmapped pipe/socket mount IDs caused uncertainty: %v", err)
 	}
-	tree, err := measureOutside(path, targets, nil, context.Background())
+	tree, err := measureOutside(path, targets, nil, context.Background(), time.Now())
 	if err != nil || tree.Busy {
 		t.Fatalf("unmapped fd targets should not protect or fail scan: tree=%+v err=%v", tree, err)
 	}
@@ -1361,7 +1355,7 @@ func TestOutsideUnknownFDMountIDNeedsScopedLink(t *testing.T) {
 func TestOutsideEmptyMountDevicesAreUncertain(t *testing.T) {
 	c, now := world(t)
 	path := makeOutside(t, c, "empty-mount-devices", now.Add(-10*24*time.Hour))
-	_, err := measureOutside(path, procTargets{Inodes: map[inodeKey]struct{}{}, MountDevices: map[uint64]uint64{}}, nil, context.Background())
+	_, err := measureOutside(path, procTargets{Inodes: map[inodeKey]struct{}{}, MountDevices: map[uint64]uint64{}}, nil, context.Background(), time.Now())
 	if err == nil || !strings.Contains(err.Error(), "absent from self mountinfo") {
 		t.Fatalf("empty mount device map must make tree measurement uncertain, got %v", err)
 	}
@@ -1525,7 +1519,7 @@ func TestOutsideTicketLinkIsRecheckedBeforeDeletion(t *testing.T) {
 	calls := 0
 	h := outsideHooks(baseHooks(t, now), now)
 	h.ProcRoot = emptyProcRoot(t)
-	h.Tickets = func(context.Context) (map[string]bool, error) {
+	h.Tickets = func(context.Context, func(context.Context) error) (map[string]bool, error) {
 		calls++
 		if calls < 2 {
 			return map[string]bool{}, nil
@@ -1791,7 +1785,7 @@ func TestOutsideProcessChildCwdAndOpenFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tree, err := measureOutside(target, targets, nil, context.Background())
+	tree, err := measureOutside(target, targets, nil, context.Background(), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1863,9 +1857,7 @@ func TestGlintProbesNestedTicketProtectsOnlyLinkedChildAndRootFilesAge(t *testin
 	c.Mode, c.OutsideMode, c.Window = ModeLog, ModeAct, windowAround(future)
 	probeTickets(t, c, "claude-tmp/glint-probes/needed\n")
 	h := baseHooks(t, future)
-	h.Tickets = func(context.Context) (map[string]bool, error) {
-		return openTicketIDs(context.Background(), c.Home, nil)
-	}
+	h.Tickets = NewReferences(c.Home).Links
 	r := Run(context.Background(), c, h)
 	if r.Err != nil {
 		t.Fatal(r.Err)
@@ -1965,7 +1957,8 @@ func TestLiveForkScratchpadAfterOneMiBIsRecheckedInAct(t *testing.T) {
 	forkID := "00000000-0000-4000-8000-000000000002"
 	forkScratchpad := filepath.Join(c.Root, "s", ScratchpadNumber(forkID))
 	unrelated := filepath.Join(c.Root, "s", "210987654321")
-	for _, path := range []string{parentScratchpad, forkScratchpad, unrelated} {
+	projectParent := filepath.Join(c.Root, "-project", oldID)
+	for _, path := range []string{parentScratchpad, forkScratchpad, unrelated, projectParent} {
 		makeProbe(t, path, old)
 	}
 	transcript := filepath.Join(c.Projects, "-project", forkID+".jsonl")
@@ -1976,7 +1969,8 @@ func TestLiveForkScratchpadAfterOneMiBIsRecheckedInAct(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.WriteString(strings.Repeat("x", 1<<20+32) + `{"scratchpadDirectory":"/cache/claude-1000/s/123456789012/scratchpad"}`); err != nil {
+	if _, err := f.WriteString(strings.Repeat("x", 1<<20+32) + `{"scratchpadDirectory":"/cache/claude-1000/s/123456789012/scratchpad"}` + "\n" +
+		`{"scratchpadDirectory":"` + projectParent + `/scratchpad"}`); err != nil {
 		_ = f.Close()
 		t.Fatal(err)
 	}
@@ -1992,6 +1986,9 @@ func TestLiveForkScratchpadAfterOneMiBIsRecheckedInAct(t *testing.T) {
 	r := Run(context.Background(), c, h)
 	if r.Err != nil {
 		t.Fatal(r.Err)
+	}
+	if !exists(t, projectParent) {
+		t.Fatalf("live fork lost its parent's project folder: %+v", r.Items)
 	}
 	if !exists(t, parentScratchpad) || !exists(t, forkScratchpad) || exists(t, unrelated) {
 		t.Fatalf("live fork protection mismatch: parent=%v fork=%v unrelated=%v items=%+v", exists(t, parentScratchpad), exists(t, forkScratchpad), exists(t, unrelated), r.Items)
@@ -2049,7 +2046,7 @@ func makeProbe(t *testing.T, dir string, mtime time.Time) {
 
 func ticketHooks(t *testing.T, c Config, now time.Time) Hooks {
 	h := baseHooks(t, now)
-	h.Tickets = func(ctx context.Context) (map[string]bool, error) { return openTicketIDs(ctx, c.Home, nil) }
+	h.Tickets = NewReferences(c.Home).Links
 	return h
 }
 
@@ -2131,12 +2128,10 @@ func TestGlintProbesRootFileAgesByMtimeNotCtime(t *testing.T) {
 // daemon (cmd/aguard claudeTmpHooks): open tickets and fresh transcripts under c.Home and c.Projects.
 func dryRunHooks(c Config, procRoot string, now time.Time) Hooks {
 	return Hooks{
-		Now:     nowFunc(now),
-		SetIdle: func() (func() error, error) { return func() error { return nil }, nil },
-		Live:    func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil },
-		References: func(ctx context.Context, since time.Time, pause func(context.Context) error) (*References, error) {
-			return NewReferences(ctx, c.Home, pause)
-		},
+		Now:      nowFunc(now),
+		SetIdle:  func() (func() error, error) { return func() error { return nil }, nil },
+		Live:     func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil },
+		Tickets:  NewReferences(c.Home).Links,
 		ProcRoot: procRoot,
 	}
 }
@@ -2616,7 +2611,9 @@ func windowAround(now time.Time) string {
 	return fmt.Sprintf("%02d:%02d-%02d:%02d", start/60, start%60, end/60, end%60)
 }
 func baseHooks(t *testing.T, now time.Time) Hooks {
-	return Hooks{Now: func() time.Time { return now }, SetIdle: func() (func() error, error) { return func() error { return nil }, nil }, Live: func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }, Tickets: func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }, ProcRoot: emptyProcRoot(t)}
+	return Hooks{Now: func() time.Time { return now }, SetIdle: func() (func() error, error) { return func() error { return nil }, nil }, Live: func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }, Tickets: func(context.Context, func(context.Context) error) (map[string]bool, error) {
+		return map[string]bool{}, nil
+	}, ProcRoot: emptyProcRoot(t)}
 }
 func exists(t *testing.T, p string) bool { t.Helper(); _, e := os.Stat(p); return e == nil }
 
@@ -2627,7 +2624,9 @@ func TestPruneSyntheticTreeSafety(t *testing.T) {
 	linked := filepath.Join(c.Root, "-project", otherID)
 	h := baseHooks(t, now)
 	h.Live = func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }
-	h.Tickets = func(context.Context) (map[string]bool, error) { return map[string]bool{otherID: true}, nil }
+	h.Tickets = func(context.Context, func(context.Context) error) (map[string]bool, error) {
+		return map[string]bool{otherID: true}, nil
+	}
 	r := Run(context.Background(), c, h)
 	if r.Err != nil {
 		t.Fatal(r.Err)
@@ -2640,7 +2639,9 @@ func TestPruneSyntheticTreeSafety(t *testing.T) {
 	}
 	c.Mode = ModeAct
 	h.Live = func(context.Context) (map[string]bool, error) { return map[string]bool{oldID: true}, nil }
-	h.Tickets = func(context.Context) (map[string]bool, error) { return map[string]bool{otherID: true}, nil }
+	h.Tickets = func(context.Context, func(context.Context) error) (map[string]bool, error) {
+		return map[string]bool{otherID: true}, nil
+	}
 	// One unrelated old UUID is deleted, and entries outside session UUID slots remain.
 	extra := filepath.Join(c.Root, "bundled-skills")
 	if e := os.MkdirAll(extra, 0700); e != nil {
@@ -2703,7 +2704,9 @@ func TestRunMeasuresAndDeletesOnPinnedIdleThread(t *testing.T) {
 	c, now := world(t)
 	h := baseHooks(t, now)
 	h.Live = func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }
-	h.Tickets = func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }
+	h.Tickets = func(context.Context, func(context.Context) error) (map[string]bool, error) {
+		return map[string]bool{}, nil
+	}
 	setThread := 0
 	h.SetIdle = func() (func() error, error) {
 		restore, err := SetThreadIdle()
@@ -2847,7 +2850,7 @@ func TestPruneTicketMatchesUUIDAndNotNeighbor(t *testing.T) {
 	}
 	h := baseHooks(t, now)
 	h.Live = func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }
-	h.Tickets = func(ctx context.Context) (map[string]bool, error) { return openTicketIDs(ctx, c.Home, nil) }
+	h.Tickets = NewReferences(c.Home).Links
 	r := Run(context.Background(), c, h)
 	if r.Err != nil {
 		t.Fatal(r.Err)
@@ -2901,7 +2904,7 @@ func TestPruneTicketRecheck(t *testing.T) {
 	c, now := world(t)
 	h := baseHooks(t, now)
 	calls := 0
-	h.Tickets = func(context.Context) (map[string]bool, error) {
+	h.Tickets = func(context.Context, func(context.Context) error) (map[string]bool, error) {
 		calls++
 		if calls > 1 {
 			return map[string]bool{oldID: true}, nil

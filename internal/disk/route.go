@@ -355,7 +355,7 @@ func UnknownTo(listed bool, usage map[string]Usage, f *Facts) func(path string) 
 }
 
 // unknownPaths — записи без достоверного замера или вердикта: не прочиталось, graft не ответил или ответил без строки
-// об этом worktree; без индекса транскриптов — и все s/<N>.
+// об этом worktree; хозяева s/<N> не прочитаны — и все они.
 func unknownPaths(usage map[string]Usage, f *Facts) map[string]bool {
 	unknown := map[string]bool{}
 	for path, u := range usage {

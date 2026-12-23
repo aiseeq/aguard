@@ -25,23 +25,19 @@ type References struct {
 	home         string
 	ticketFiles  map[string]referenceFile
 	ticketByFile map[string]map[string]bool
-	ticketIDs    map[string]bool
 }
 
-// NewReferences reads open tickets.
-func NewReferences(ctx context.Context, home string, yield func(context.Context) error) (*References, error) {
-	r := &References{
-		home:        home,
-		ticketFiles: map[string]referenceFile{}, ticketByFile: map[string]map[string]bool{},
-		ticketIDs: map[string]bool{},
-	}
+func NewReferences(home string) *References {
+	return &References{home: home, ticketFiles: map[string]referenceFile{}, ticketByFile: map[string]map[string]bool{}}
+}
+
+// Links returns the names open tickets mention; a repeated call rereads only changed tickets.
+func (r *References) Links(ctx context.Context, yield func(context.Context) error) (map[string]bool, error) {
 	if err := r.scanTickets(ctx, yield); err != nil {
 		return nil, err
 	}
-	return r, nil
+	return unionReferenceIDs(r.ticketByFile), nil
 }
-
-func (r *References) TicketIDs() map[string]bool { return r.ticketIDs }
 
 // OpenTicketAgentDataReferences indexes agent-data entry paths named by open tickets.
 func OpenTicketAgentDataReferences(ctx context.Context, home string, yield func(context.Context) error) (map[string]bool, error) {
@@ -60,10 +56,6 @@ func OpenTicketAgentDataReferences(ctx context.Context, home string, yield func(
 		return nil
 	})
 	return refs, err
-}
-
-func (r *References) Refresh(ctx context.Context, yield func(context.Context) error) error {
-	return r.scanTickets(ctx, yield)
 }
 
 func (r *References) scanTickets(ctx context.Context, yield func(context.Context) error) error {
@@ -94,7 +86,6 @@ func (r *References) scanTickets(ctx context.Context, yield func(context.Context
 			delete(r.ticketByFile, path)
 		}
 	}
-	r.ticketIDs = unionReferenceIDs(r.ticketByFile)
 	return nil
 }
 
@@ -264,16 +255,4 @@ func archived(path string) bool {
 	return slices.ContainsFunc(strings.Split(filepath.Dir(path), string(filepath.Separator)), func(dir string) bool {
 		return strings.HasSuffix(dir, "archive")
 	})
-}
-
-func openTicketIDs(ctx context.Context, home string, yield func(context.Context) error) (map[string]bool, error) {
-	ids := map[string]bool{}
-	err := walkTicketFiles(ctx, home, yield, func(path string, _ fs.FileInfo) error {
-		if err := collectTicketFile(path, ids); errors.Is(err, fs.ErrNotExist) {
-			return nil
-		} else {
-			return err
-		}
-	})
-	return ids, err
 }

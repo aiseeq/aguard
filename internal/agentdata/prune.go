@@ -283,7 +283,7 @@ func ticketRoots(c Config, project string) []string {
 func ticketStatus(c Config, project, slug string) (string, time.Time, bool, error) {
 	var found bool
 	var latest time.Time
-	latestStatus := ""
+	latestStatus, undated := "", false
 	for _, root := range ticketRoots(c, project) {
 		entries, err := os.ReadDir(root)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -309,13 +309,17 @@ func ticketStatus(c Config, project, slug string) (string, time.Time, bool, erro
 			if err != nil {
 				return "", time.Time{}, false, fmt.Errorf("parse ticket %s: %w", e.Name(), err)
 			}
-			if (status != "готово" && status != "отклонён") || closed.IsZero() {
-				return status, time.Time{}, true, nil
+			if status != "готово" && status != "отклонён" {
+				return status, time.Time{}, true, nil // открытый главнее закрытых с тем же slug
 			}
-			if closed.After(latest) {
+			undated = undated || closed.IsZero()
+			if latestStatus == "" || closed.After(latest) {
 				latest, latestStatus = closed, status
 			}
 		}
+	}
+	if undated { // дата последнего закрытия неизвестна
+		latest = time.Time{}
 	}
 	return latestStatus, latest, found, nil
 }

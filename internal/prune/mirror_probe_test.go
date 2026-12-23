@@ -27,8 +27,10 @@ func TestProbe3LiveMirrorLog(t *testing.T) {
 	targets, err := collectProcTargets(context.Background(), filepath.Join(base, "proc"), filepath.Dir(c.Root), os.Getuid(), nil)
 	t.Logf("collect synthetic mirror: %v targets=%d err=%v", time.Since(start), len(targets.Inodes), err)
 	h := Hooks{Now: func() time.Time { return now }, SetIdle: func() (func() error, error) { return func() error { return nil }, nil },
-		Live:    func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil },
-		Tickets: func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }, ProcRoot: filepath.Join(base, "proc")}
+		Live: func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil },
+		Tickets: func(context.Context, func(context.Context) error) (map[string]bool, error) {
+			return map[string]bool{}, nil
+		}, ProcRoot: filepath.Join(base, "proc")}
 	start = time.Now()
 	r := Run(context.Background(), c, h)
 	t.Logf("synthetic mirror run: %v err=%v", time.Since(start), r.Err)
@@ -44,7 +46,7 @@ func TestProbe3LiveMirrorLog(t *testing.T) {
 	}
 	busyPaths := map[string]bool{}
 	for _, item := range r.Outside {
-		tree, measureErr := measureOutside(item.Path, targets, nil, context.Background())
+		tree, measureErr := measureOutside(item.Path, targets, nil, context.Background(), time.Now())
 		if measureErr != nil {
 			t.Errorf("measure mirror candidate %s: %v", item.ID, measureErr)
 			continue

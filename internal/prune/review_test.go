@@ -82,7 +82,7 @@ func TestTicketRootsFollowAndDeduplicateSymlinks(t *testing.T) {
 		t.Fatalf("task roots were not canonicalized/deduplicated: %v", roots)
 	}
 	reads := 0
-	ids, err := openTicketIDs(t.Context(), home, func(context.Context) error { reads++; return nil })
+	ids, err := NewReferences(home).Links(t.Context(), func(context.Context) error { reads++; return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestTicketWalkSkipsVanishedFileButFailsOnBadRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	visits := 0
-	ids, err := openTicketIDs(t.Context(), home, func(context.Context) error {
+	ids, err := NewReferences(home).Links(t.Context(), func(context.Context) error {
 		visits++
 		if visits == 1 {
 			return os.Remove(last)
@@ -121,7 +121,7 @@ func TestTicketWalkSkipsVanishedFileButFailsOnBadRoot(t *testing.T) {
 	if err := os.WriteFile(root, []byte("not a directory"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openTicketIDs(t.Context(), home, nil); err == nil {
+	if _, err := NewReferences(home).Links(t.Context(), nil); err == nil {
 		t.Fatal("invalid task root was silently treated as an absent root")
 	}
 	c, now := world(t)
@@ -133,9 +133,7 @@ func TestTicketWalkSkipsVanishedFileButFailsOnBadRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := baseHooks(t, now)
-	h.References = func(ctx context.Context, since time.Time, y func(context.Context) error) (*References, error) {
-		return NewReferences(ctx, c.Home, y)
-	}
+	h.Tickets = NewReferences(c.Home).Links
 	r := Run(context.Background(), c, h)
 	if r.Err == nil || !exists(t, filepath.Join(c.Root, "-project", oldID)) {
 		t.Fatalf("task root error did not fail closed: report=%+v", r)
@@ -151,7 +149,7 @@ func TestDanglingSymlinkTicketRootFailsClosed(t *testing.T) {
 	if err := os.Symlink(filepath.Join(home, "work", "tasks", "repo"), link); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openTicketIDs(t.Context(), home, nil); err == nil {
+	if _, err := NewReferences(home).Links(t.Context(), nil); err == nil {
 		t.Fatal("dangling task-root symlink was treated as an absent root")
 	}
 }
@@ -284,7 +282,7 @@ func TestLiveCheckIsLastCandidateRevalidation(t *testing.T) {
 		}
 		return map[string]bool{}, nil
 	}
-	h.Tickets = func(context.Context) (map[string]bool, error) {
+	h.Tickets = func(context.Context, func(context.Context) error) (map[string]bool, error) {
 		calls = append(calls, "tickets")
 		return map[string]bool{}, nil
 	}
@@ -325,7 +323,7 @@ func TestTicketStatusesProtectOnlyOpenCandidates(t *testing.T) {
 	}
 	h := baseHooks(t, now)
 	h.Live = func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }
-	h.Tickets = func(ctx context.Context) (map[string]bool, error) { return openTicketIDs(ctx, c.Home, nil) }
+	h.Tickets = NewReferences(c.Home).Links
 	r := Run(context.Background(), c, h)
 	if r.Err != nil {
 		t.Fatal(r.Err)
@@ -390,9 +388,7 @@ func TestOldTranscriptDoesNotProtectSession(t *testing.T) {
 	}
 	h := baseHooks(t, now)
 	h.Live = func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }
-	h.References = func(ctx context.Context, since time.Time, y func(context.Context) error) (*References, error) {
-		return NewReferences(ctx, c.Home, y)
-	}
+	h.Tickets = NewReferences(c.Home).Links
 	r := Run(context.Background(), c, h)
 	if r.Err != nil {
 		t.Fatal(r.Err)
@@ -440,11 +436,12 @@ func TestReferencesRefreshDropsClosedTicketReference(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	refs, err := NewReferences(t.Context(), c, nil)
+	refs := NewReferences(c)
+	links, err := refs.Links(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !refs.TicketIDs()[oldID] {
+	if !links[oldID] {
 		t.Fatal("initial open ticket reference missing")
 	}
 	if err := os.WriteFile(ticket, []byte("Статус: готово\n"+oldID), 0o600); err != nil {
@@ -454,10 +451,10 @@ func TestReferencesRefreshDropsClosedTicketReference(t *testing.T) {
 	if err := os.Chtimes(ticket, newer, newer); err != nil {
 		t.Fatal(err)
 	}
-	if err := refs.Refresh(t.Context(), nil); err != nil {
+	if links, err = refs.Links(t.Context(), nil); err != nil {
 		t.Fatal(err)
 	}
-	if refs.TicketIDs()[oldID] {
+	if links[oldID] {
 		t.Fatal("closed ticket retained stale protection after refresh")
 	}
 }
@@ -475,9 +472,7 @@ func TestFreshOwnTranscriptFilenameProtectsSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := baseHooks(t, now)
-	h.References = func(ctx context.Context, since time.Time, y func(context.Context) error) (*References, error) {
-		return NewReferences(ctx, c.Home, y)
-	}
+	h.Tickets = NewReferences(c.Home).Links
 	r := Run(context.Background(), c, h)
 	if r.Err != nil {
 		t.Fatal(r.Err)
@@ -497,8 +492,8 @@ func TestReferencesRefreshDetectsOlderMtimeReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	refs, err := NewReferences(t.Context(), home, nil)
-	if err != nil {
+	refs := NewReferences(home)
+	if _, err := refs.Links(t.Context(), nil); err != nil {
 		t.Fatal(err)
 	}
 	tmp := filepath.Join(home, "prepared.md")
@@ -512,10 +507,11 @@ func TestReferencesRefreshDetectsOlderMtimeReplacement(t *testing.T) {
 	if err := os.Rename(tmp, ticket); err != nil {
 		t.Fatal(err)
 	}
-	if err := refs.Refresh(t.Context(), nil); err != nil {
+	links, err := refs.Links(t.Context(), nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if !refs.TicketIDs()[oldID] {
+	if !links[oldID] {
 		t.Fatal("replacement ticket with older mtime was not re-read")
 	}
 }

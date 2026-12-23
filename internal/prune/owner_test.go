@@ -78,7 +78,9 @@ func TestLiveScratchpadKeysReadOwnerOfLiveFork(t *testing.T) {
 	if err := os.MkdirAll(subs, 0700); err != nil {
 		t.Fatal(err)
 	}
-	body := `{"scratchpadDirectory":"/cache/claude-1000/s/123456789012/scratchpad"}`
+	const parent = "00000000-0000-4000-8000-0000000000AB"
+	body := `{"scratchpadDirectory":"/cache/claude-1000/s/123456789012/scratchpad"}` + "\n" +
+		`{"scratchpadDirectory":"/cache/claude-1000/-home-u/` + parent + `/scratchpad"}`
 	if err := os.WriteFile(filepath.Join(subs, "agent.jsonl"), []byte(body), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -88,6 +90,9 @@ func TestLiveScratchpadKeysReadOwnerOfLiveFork(t *testing.T) {
 	}
 	if !keys["claude-1000/s/123456789012"] {
 		t.Fatal("live fork's recorded parent scratchpad was not protected")
+	}
+	if !keys[strings.ToLower(parent)] {
+		t.Fatal("live fork's parent folder of the project layout was not protected")
 	}
 	if !keys["claude-1000/s/"+ScratchpadNumber(id)] {
 		t.Fatal("live fork's derived scratchpad was not protected")

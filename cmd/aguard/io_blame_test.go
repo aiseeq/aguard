@@ -42,7 +42,7 @@ func TestIOLoadCasesReattributesFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := iowatch.Default()
-	got, err := a.ioLoadCases(&cfg, path, false, false, now.Add(-time.Hour))
+	got, err := a.ioLoadCases(&cfg, path, false, now.Add(-time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func TestIOLoadCasesReattributesLiveService(t *testing.T) {
 	acceptWaitSocket(t, socket)
 	cfg := s.cfg
 	cfg.Socket = socket
-	got, err := s.a.ioLoadCases(&cfg, s.path, true, false, now.Add(-time.Hour))
+	got, err := s.a.ioLoadCases(&cfg, s.path, true, now.Add(-time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}

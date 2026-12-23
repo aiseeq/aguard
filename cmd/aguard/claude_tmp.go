@@ -74,11 +74,9 @@ func (a *app) claudeTmpHooks(cfg *config.Config) prune.Hooks {
 	yielder := yield.New(procRoot, func(err error) { a.warn("claude-tmp", "замер занятости", "err", err) })
 	return prune.Hooks{
 		Now: time.Now, SetIdle: prune.SetThreadIdle,
-		Yield: func(ctx context.Context) error { return yielder.WaitSafe(ctx) },
-		Live:  func(context.Context) (map[string]bool, error) { return a.claudeTmpLive(cfg) },
-		References: func(ctx context.Context, since time.Time, pause func(context.Context) error) (*prune.References, error) {
-			return prune.NewReferences(ctx, c.Home, pause)
-		},
+		Yield:   func(ctx context.Context) error { return yielder.WaitSafe(ctx) },
+		Live:    func(context.Context) (map[string]bool, error) { return a.claudeTmpLive(cfg) },
+		Tickets: prune.NewReferences(c.Home).Links,
 	}
 }
 

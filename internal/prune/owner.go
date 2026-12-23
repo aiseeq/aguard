@@ -11,7 +11,9 @@ import (
 	"strings"
 )
 
-var scratchpadDirectoryRE = regexp.MustCompile(`"scratchpadDirectory"\s*:\s*"[^"\n]*/` + regexp.QuoteMeta(scratchpadRefPrefix) + `([0-9]{12})(?:/[^"\n]*)?"`)
+// scratchpadDirectoryRE: a session folder is <root>/s/<number> or, in the older layout, <root>/-<project>/<UUID>.
+var scratchpadDirectoryRE = regexp.MustCompile(`"scratchpadDirectory"\s*:\s*"[^"\n]*/` + regexp.QuoteMeta(strings.TrimSuffix(scratchpadRefPrefix, "s/")) +
+	`(?:s/([0-9]{12})|-[^/"\n]*/([0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}))(?:/[^"\n]*)?"`)
 
 // ScratchpadOwners derives owners from UUID directory names and transcript filenames on disk.
 func ScratchpadOwners(projects string) (map[string]map[string]bool, error) {
@@ -136,7 +138,11 @@ func (t ownerTranscripts) scan(path string, keys map[string]bool) (err error) {
 			known.read += int64(n)
 			data := buf[:kept+n]
 			for _, match := range scratchpadDirectoryRE.FindAllSubmatch(data, -1) {
-				known.keys[scratchpadRefPrefix+string(match[1])] = true
+				if len(match[1]) > 0 {
+					known.keys[scratchpadRefPrefix+string(match[1])] = true
+				} else {
+					known.keys[strings.ToLower(string(match[2]))] = true
+				}
 			}
 			if readErr == io.EOF {
 				break

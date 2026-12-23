@@ -79,14 +79,13 @@ func (r Report) ItemTotals() (deleted, bytes, skipped int64) {
 }
 
 type Hooks struct {
-	Now        func() time.Time
-	Live       func(context.Context) (map[string]bool, error)
-	Yield      func(context.Context) error
-	SetIdle    func() (func() error, error)
-	Tickets    func(context.Context) (map[string]bool, error)
-	Measured   func(path string, tree *outsideTree) error // tests watch or replace a measured tree
-	References func(context.Context, time.Time, func(context.Context) error) (*References, error)
-	ProcRoot   string
+	Now      func() time.Time
+	Live     func(context.Context) (map[string]bool, error)
+	Yield    func(context.Context) error
+	SetIdle  func() (func() error, error)
+	Tickets  func(context.Context, func(context.Context) error) (map[string]bool, error)
+	Measured func(path string, tree *outsideTree) error // tests watch or replace a measured tree
+	ProcRoot string
 }
 
 // SetThreadIdle sets Linux ioprio on the current OS thread. LockOSThread is required
@@ -229,7 +228,7 @@ func run(ctx context.Context, c Config, h Hooks) (report Report) {
 		}
 		return report
 	}
-	if err := pass.loadReferences(now); err != nil {
+	if err := pass.loadLinks(); err != nil {
 		if !errors.Is(err, ErrWindowEnded) {
 			report.Err = err
 		}
@@ -246,33 +245,11 @@ func run(ctx context.Context, c Config, h Hooks) (report Report) {
 	return report
 }
 
-func (p *scanPass) loadReferences(now time.Time) error {
-	if p.hooks.References != nil {
-		return p.loadIndexedReferences(now)
+func (p *scanPass) loadLinks() error {
+	links, err := p.hooks.Tickets(p.ctx, p.yield)
+	if errors.Is(err, ErrWindowEnded) {
+		return ErrWindowEnded
 	}
-	return p.loadBasicReferences()
-}
-
-func (p *scanPass) loadIndexedReferences(now time.Time) error {
-	refs, err := p.hooks.References(p.ctx, now.Add(-p.cfg.Age.D()), p.yield)
-	if err != nil {
-		if errors.Is(err, ErrWindowEnded) {
-			return ErrWindowEnded
-		}
-		return fmt.Errorf("references: %w", err)
-	}
-	if refs == nil {
-		return errors.New("references: empty snapshot")
-	}
-	p.refs, p.links = refs, refs.TicketIDs()
-	return nil
-}
-
-func (p *scanPass) loadBasicReferences() error {
-	if p.hooks.Tickets == nil {
-		return errors.New("missing ticket checker")
-	}
-	links, err := p.hooks.Tickets(p.ctx)
 	if err != nil {
 		return fmt.Errorf("open tickets: %w", err)
 	}
@@ -300,11 +277,9 @@ type scanPass struct {
 	links       map[string]bool
 	liveKeys    map[string]bool // live session IDs and the folders they use
 	transcripts ownerTranscripts
-	refs        *References
 	owners      map[string]map[string]bool
 	procTargets procTargets
 	procErr     error
-	readDir     func(string) ([]fs.DirEntry, error) // os.ReadDir; tests replace it
 	pacer       *pressuredelete.Pacer
 }
 
@@ -679,7 +654,7 @@ func (p *scanPass) recheck(item *Candidate, slot outsideSlot) (string, error) {
 		}
 		return "сомнение: " + what + ": " + err.Error(), nil
 	}
-	if err := p.refreshOutsideLinks(); err != nil {
+	if err := p.loadLinks(); err != nil {
 		return doubt("ошибка чтения ссылок", err)
 	}
 	targets, err := p.collectProcTargets()
@@ -704,7 +679,7 @@ func (p *scanPass) collectProcTargets() (procTargets, error) {
 }
 
 func (p *scanPass) measure(path string, targets procTargets) (outsideTree, error) {
-	tree, err := measureOutsideAt(path, targets, p.yield, p.ctx, p.now)
+	tree, err := measureOutside(path, targets, p.yield, p.ctx, p.now)
 	if err == nil && p.hooks.Measured != nil {
 		err = p.hooks.Measured(path, &tree)
 	}
@@ -726,22 +701,6 @@ func (p *scanPass) refreshLive() error {
 	if p.liveKeys, err = p.transcripts.liveKeys(p.cfg.Projects, live, func() error { return p.yield(p.ctx) }); err != nil {
 		return fmt.Errorf("live scratchpads: %w", err)
 	}
-	return nil
-}
-
-func (p *scanPass) refreshOutsideLinks() error {
-	if p.refs != nil {
-		if err := p.refs.Refresh(p.ctx, p.yield); err != nil {
-			return fmt.Errorf("refresh reference snapshot: %w", err)
-		}
-		p.links = p.refs.TicketIDs()
-		return nil
-	}
-	links, err := p.hooks.Tickets(p.ctx)
-	if err != nil {
-		return fmt.Errorf("recheck ticket links: %w", err)
-	}
-	p.links = links
 	return nil
 }
 
@@ -1368,10 +1327,6 @@ type outsideTree struct {
 	Busy              bool
 }
 
-func measureOutside(root string, targets procTargets, yield func(context.Context) error, ctx context.Context) (outsideTree, error) {
-	return measureOutsideAt(root, targets, yield, ctx, time.Now())
-}
-
 func normalizeOutsideMtime(modified, ctime, now time.Time) time.Time {
 	if modified.After(now) {
 		return ctime
@@ -1379,7 +1334,7 @@ func normalizeOutsideMtime(modified, ctime, now time.Time) time.Time {
 	return modified
 }
 
-func measureOutsideAt(root string, targets procTargets, yield func(context.Context) error, ctx context.Context, now time.Time) (result outsideTree, retErr error) {
+func measureOutside(root string, targets procTargets, yield func(context.Context) error, ctx context.Context, now time.Time) (result outsideTree, retErr error) {
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return fmt.Errorf("walk %s: %w", path, walkErr)
