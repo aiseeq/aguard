@@ -49,6 +49,21 @@ func TestDiskFactsTakesScratchpadOwnersFromIndex(t *testing.T) {
 		t.Fatalf("предупреждение при целом индексе: %s", log.String())
 	}
 
+	missed := time.Now().Add(-47 * time.Hour) // одна ночь пропущена
+	if err := os.Chtimes(index, missed, missed); err != nil {
+		t.Fatal(err)
+	}
+	if f := a.diskFacts(context.Background(), &cfg, owners, nil); !f.Owned["111111111111"] || !f.Indexed.Equal(missed.Truncate(0)) || log.Len() != 0 {
+		t.Errorf("индекс позапрошлой ночи: хозяева %v, записан %v, журнал %s", f.Owned, f.Indexed, log.String())
+	}
+	stale := time.Now().Add(-49 * time.Hour) // уборка не проходит третьи сутки
+	if err := os.Chtimes(index, stale, stale); err != nil {
+		t.Fatal(err)
+	}
+	if f := a.diskFacts(context.Background(), &cfg, owners, nil); f.Owned != nil || !strings.Contains(log.String(), "старше двух суток") {
+		t.Errorf("устаревший индекс: хозяева %v, журнал %s", f.Owned, log.String())
+	}
+
 	body, err := os.ReadFile(index)
 	if err != nil {
 		t.Fatal(err)

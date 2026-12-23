@@ -1071,6 +1071,12 @@ func (w *Watcher) judgeFromSample(s *targetState, kind string, at, sampleStart t
 		e.closing = true
 		s.episode = nil
 		s.closing = append(s.closing, e)
+		// Фриз, ждавший места, пишется сразу, как кончился: к концу хвоста место занял бы следующий.
+		if e.detected && e.sliceID == "" && w.episodeHasCapacity(s, w.now()) {
+			if err := w.writeSlice(s, e); err != nil {
+				return err
+			}
+		}
 		return w.closeEpisode(s, e, at)
 	}
 	return nil
@@ -1103,7 +1109,7 @@ func (w *Watcher) judgeActiveEpisode(s *targetState, e *episode, kind string, at
 		}
 	}
 	e.quietSince = time.Time{}
-	if e.sliceID == "" && e.topBase == nil && w.episodeHasCapacity(s, at) {
+	if e.sliceID == "" && e.topBase == nil && w.recentSliceCount(at) < w.Config.MaxPerHour {
 		if err := w.setTopBase(e); err != nil {
 			return err
 		}

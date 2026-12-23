@@ -223,6 +223,28 @@ func TestLoadLimitStateSurvivesRestart(t *testing.T) {
 }
 
 // Сутки считают минуты по порогу сигнала перегрузки: 12 потоков × 1,5 = 18, ровно на пороге минуты нет.
+// Порог сменили среди суток: минуты по прежнему порогу не выдаются за минуты по новому, отметки о письмах остаются.
+func TestLoadLimitDayRestartsOnThresholdChange(t *testing.T) {
+	at := time.Date(2026, 12, 23, 1, 0, 0, 0, time.Local)
+	var d loadLimitDay
+	d.addNight(at, 15, 20, nil)
+	d.add(at.Add(time.Minute), 15, 20, []cpuwatch.Load{{CPU: 2, Owner: cpuwatch.Owner{Master: "A"}}})
+	d.Sent["A"] = true
+	if got := d.total(); got.Minutes != 2 || got.Threshold != 15 {
+		t.Fatalf("до смены: %+v", got)
+	}
+	d.add(at.Add(2*time.Minute), 33, 40, []cpuwatch.Load{{CPU: 3, Owner: cpuwatch.Owner{Master: "B"}}})
+	d.add(at.Add(3*time.Minute), 33, 20, nil)
+	got := d.total()
+	if got.Minutes != 1 || got.Episodes != 1 || got.Longest != 1 || got.Threshold != 33 || len(got.Owners) != 1 || got.Owners["B"] != 3 || !got.Sent["A"] {
+		t.Fatalf("после смены: %+v", got)
+	}
+	d.addNight(at.Add(4*time.Minute), 33, 40, nil)
+	if got := d.total(); got.Minutes != 2 {
+		t.Fatalf("ночь по новому порогу потеряна: %+v", got)
+	}
+}
+
 func TestLoadLimitCountsMinutesAboveOverloadThreshold(t *testing.T) {
 	at := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
 	a := &app{home: t.TempDir(), stateDir: t.TempDir()}

@@ -258,7 +258,7 @@ func (s *State) LowFreeMessage(c *Config, free, used int64, home, diskName strin
 		biggest = "самые большие записи по " + when + ": " + strings.Join(parts, ", ")
 	}
 	if !s.LastWalk.IsZero() && tracked < used/10*9 {
-		biggest += fmt.Sprintf("; обход видит %s из занятых %s, остальное — в папках вне наблюдения", policy.HumanBytes(tracked), policy.HumanBytes(used))
+		biggest += fmt.Sprintf("; обход видит %s из занятых %s, остальное обход не видит", policy.HumanBytes(tracked), policy.HumanBytes(used))
 	}
 	freeText, minText := freePair(free, int64(c.FreeMin))
 	return fmt.Sprintf("aguard disk: на %s свободно %s — меньше порога %s (free_min); %s. Повтор — раз в сутки, пока "+

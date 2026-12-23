@@ -129,14 +129,17 @@ func TestDiskRoundNamesDiskOfEachSignal(t *testing.T) {
 		}
 	}
 	r.fails = []diskFreeFailure{{Name: "/mnt/gone", Err: errors.New("точка не подключена")}}
+	r.a.diskUsedAt = func(path string) (int64, error) {
+		return map[string]int64{r.a.home: 300 * gib, "/mnt/agents": 870 * gib}[path], nil
+	}
 	r.round()
 
 	list := letters(t, got["lead"], 4)
 	low := func(name string) string { return only(t, list, "на "+name+" свободно") }
-	if m := low("/home"); strings.Contains(m, "agents/cache") || !strings.Contains(m, "записей наблюдения на этом диске нет") {
+	if m := low("/home"); strings.Contains(m, "agents/cache") || !strings.Contains(m, "записей наблюдения на этом диске нет") || !strings.Contains(m, "из занятых 300 ГБ") {
 		t.Errorf("письмо о месте на /home: %s", m)
 	}
-	if m := low("/mnt/agents"); !strings.Contains(m, "agents/cache") {
+	if m := low("/mnt/agents"); !strings.Contains(m, "agents/cache") || !strings.Contains(m, "из занятых 870 ГБ") {
 		t.Errorf("письмо о месте на /mnt/agents не назвало запись: %s", m)
 	}
 	recs := r.records()
@@ -205,6 +208,50 @@ func TestDiskRoundKeepsTraceRecordsWithTwoDisks(t *testing.T) {
 	r.round()
 	if gone := r.records()[disk.KindTraceGone]; len(gone) != 1 || gone[0].Path != path {
 		t.Fatalf("исчезнувший след: %+v\n%s", gone, r.log())
+	}
+}
+
+// Отключённый на время обхода диск выглядит пустым: его следы не исчезают и после возвращения не заводятся снова.
+func TestDiskRoundUnpluggedDiskKeepsTraces(t *testing.T) {
+	r := newTwoDisks(t)
+	liveNamed(t, r.a, "lead")
+	r.cfg.Disk.FreeMode, r.cfg.Disk.Mode = disk.FreeOff, disk.ModeLog
+	r.cfg.Disk.Traces = []disk.TraceClass{{Dir: r.root, Kind: "неудача", What: "сверка", Owner: "x-master"}}
+	path := r.write("run-1", 1<<20)
+	points, unplugged := r.a.diskPoints, false
+	r.a.diskPoints = func(home string, disks []string) (diskMeasurements, error) {
+		m, err := points(home, disks)
+		if unplugged {
+			delete(m.FreeByDisk, "/mnt/agents")
+			m.Failures = []diskFreeFailure{{Name: "/mnt/agents", Err: errors.New("точка не подключена")}}
+		}
+		return m, err
+	}
+	walk := func() map[string][]disk.Record {
+		if r.a.diskState != nil {
+			r.a.diskState.LastWalk = time.Now().Add(-r.cfg.Disk.WalkMax.D() - time.Hour)
+		}
+		r.round()
+		return r.records()
+	}
+	walk()
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatal(err)
+	}
+	unplugged = true
+	if recs := walk(); len(recs[disk.KindTraceGone]) != 0 {
+		t.Fatalf("след отключённого диска исчез: %+v", recs[disk.KindTraceGone])
+	}
+	r.write("run-1", 1<<20)
+	unplugged = false
+	if recs := walk(); len(recs[disk.KindTrace]) != 1 || len(recs[disk.KindTraceGone]) != 0 {
+		t.Fatalf("после возвращения диска следов %d, исчезло %d\n%s", len(recs[disk.KindTrace]), len(recs[disk.KindTraceGone]), r.log())
+	}
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatal(err)
+	}
+	if recs := walk(); len(recs[disk.KindTraceGone]) != 1 {
+		t.Fatalf("настоящая уборка не записана: %+v\n%s", recs[disk.KindTraceGone], r.log())
 	}
 }
 
