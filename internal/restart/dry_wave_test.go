@@ -1,6 +1,7 @@
 package restart
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -32,7 +33,7 @@ func TestWaveDryProbe(t *testing.T) {
 		t.Run(map[bool]string{false: "passes", true: "fails"}[broken], func(t *testing.T) {
 			w := newWaveWorld(t)
 			result := make(chan struct{})
-			w.wave.SetDryProbe(func() (string, error, bool) {
+			w.wave.SetDryProbe(context.Background(), func() (string, error, bool) {
 				<-result
 				if broken {
 					return "unknown window", errors.New("bad"), false
@@ -64,7 +65,7 @@ func TestWaveDryProbe(t *testing.T) {
 					t.Fatal("dry success was not persisted")
 				}
 				unexpected := make(chan struct{}, 1)
-				w.wave.SetDryProbe(func() (string, error, bool) { unexpected <- struct{}{}; return "", nil, false })
+				w.wave.SetDryProbe(context.Background(), func() (string, error, bool) { unexpected <- struct{}{}; return "", nil, false })
 				wantAnswer(t, "after restart", w.ask("a", waveStart.Add(3*time.Second)), true, "")
 				select {
 				case <-unexpected:
@@ -75,7 +76,7 @@ func TestWaveDryProbe(t *testing.T) {
 					t.Fatal(err)
 				}
 				called := make(chan struct{}, 1)
-				w.wave.SetDryProbe(func() (string, error, bool) { called <- struct{}{}; return "", nil, false })
+				w.wave.SetDryProbe(context.Background(), func() (string, error, bool) { called <- struct{}{}; return "", nil, false })
 				wantAnswer(t, "after clear", w.ask("b", waveStart.Add(4*time.Second)), false, waveProbeCode)
 				select {
 				case <-called:
@@ -91,7 +92,7 @@ func TestWaveDryProbe(t *testing.T) {
 func TestWaveDryInfrastructureFailure(t *testing.T) {
 	w := newWaveWorld(t)
 	finished := make(chan struct{})
-	w.wave.SetDryProbe(func() (string, error, bool) { defer close(finished); return "", errors.New("no pty"), true })
+	w.wave.SetDryProbe(context.Background(), func() (string, error, bool) { defer close(finished); return "", errors.New("no pty"), true })
 	wantAnswer(t, "waiting", w.ask("a", waveStart), false, waveProbeCode)
 	<-finished
 	waitDry(t, w.wave)
@@ -104,7 +105,7 @@ func TestWaveDryInfrastructureFailure(t *testing.T) {
 func TestWaveDryAfterClear(t *testing.T) {
 	w := newWaveWorld(t)
 	finished := make(chan struct{}, 2)
-	w.wave.SetDryProbe(func() (string, error, bool) { finished <- struct{}{}; return "unknown", errors.New("bad"), false })
+	w.wave.SetDryProbe(context.Background(), func() (string, error, bool) { finished <- struct{}{}; return "unknown", errors.New("bad"), false })
 	wantAnswer(t, "first", w.ask("a", waveStart), false, waveProbeCode)
 	<-finished
 	waitDry(t, w.wave)
@@ -123,7 +124,7 @@ func TestWaveDryAfterClear(t *testing.T) {
 
 func TestDryProbePanicFallsBack(t *testing.T) {
 	w := newWaveWorld(t)
-	w.wave.SetDryProbe(func() (string, error, bool) { panic("probe panic") })
+	w.wave.SetDryProbe(context.Background(), func() (string, error, bool) { panic("probe panic") })
 	wantAnswer(t, "wait", w.ask("a", waveStart), false, waveProbeCode)
 	waitDry(t, w.wave)
 	wantAnswer(t, "fallback", w.ask("a", waveStart.Add(time.Second)), true, "")
@@ -138,7 +139,7 @@ func TestDryResultWriteRetriedWithoutRelaunch(t *testing.T) {
 			w := newWaveWorld(t)
 			release := make(chan struct{})
 			var starts atomic.Int32
-			w.wave.SetDryProbe(func() (string, error, bool) {
+			w.wave.SetDryProbe(context.Background(), func() (string, error, bool) {
 				starts.Add(1)
 				<-release
 				if broken {
@@ -190,11 +191,113 @@ func TestDryStateWriteFailureDoesNotStartProbe(t *testing.T) {
 	}
 	w.wave.path = filepath.Join(blocker, "wave.json")
 	var starts atomic.Int32
-	w.wave.SetDryProbe(func() (string, error, bool) { starts.Add(1); return "", nil, false })
+	w.wave.SetDryProbe(context.Background(), func() (string, error, bool) { starts.Add(1); return "", nil, false })
 	for range 3 {
 		wantAnswer(t, "write failed", w.ask("a", waveStart), false, waveProbeCode)
 	}
 	if starts.Load() != 0 {
 		t.Fatal("probe started without a durable wave state")
 	}
+}
+
+func TestDryServiceCancellationDoesNotBreak(t *testing.T) {
+	w := newWaveWorld(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan struct{})
+	w.wave.SetDryProbe(ctx, func() (string, error, bool) {
+		close(started)
+		<-ctx.Done()
+		return "cancelled", errors.New("probe failed"), false
+	})
+	wantAnswer(t, "waiting", w.ask("a", waveStart), false, waveProbeCode)
+	<-started
+	cancel()
+	waitDry(t, w.wave)
+	s, err := ReadWave(w.state())
+	if err != nil || s.Broken != nil || s.DryPassed {
+		t.Fatalf("after stop: %+v, %v", s, err)
+	}
+	wantAnswer(t, "service stopping", w.ask("a", waveStart.Add(time.Second)), false, waveProbeCode)
+}
+
+func TestDrySkipsAlreadyProbedVersion(t *testing.T) {
+	w := newWaveWorld(t)
+	state := WaveState{Version: waveV, Since: waveStart, Probe: &WaveProbe{Name: "a", Session: "id-a", At: waveStart, Passed: true}}
+	if err := w.wave.write(state); err != nil {
+		t.Fatal(err)
+	}
+	w.restart()
+	started := make(chan struct{}, 1)
+	w.wave.SetDryProbe(context.Background(), func() (string, error, bool) { started <- struct{}{}; return "", nil, false })
+	wantAnswer(t, "live probe passed", w.ask("b", waveStart.Add(time.Second)), true, "")
+	select {
+	case <-started:
+		t.Fatal("unexpected dry probe")
+	case <-time.After(30 * time.Millisecond):
+	}
+}
+
+func TestDryOneAttemptManyQuestions(t *testing.T) {
+	w := newWaveWorld(t)
+	started := make(chan struct{}, 32)
+	release := make(chan struct{})
+	w.wave.SetDryProbe(context.Background(), func() (string, error, bool) { started <- struct{}{}; <-release; return "", nil, false })
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	wantAnswer(t, "first", w.ask("a", waveStart), false, waveProbeCode)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("probe not started")
+	}
+	for range 20 {
+		wantAnswer(t, "waiting", w.ask("b", waveStart), false, waveProbeCode)
+	}
+	select {
+	case <-started:
+		t.Fatal("second probe started")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	waitDry(t, w.wave)
+}
+
+func TestDryCheckDoesNotStart(t *testing.T) {
+	for _, readOnly := range []bool{false, true} {
+		w := newWaveWorld(t)
+		w.wave.readOnly = readOnly
+		started := make(chan struct{}, 1)
+		w.wave.SetDryProbe(context.Background(), func() (string, error, bool) { started <- struct{}{}; return "", nil, false })
+		a := Answer{Verdict: Verdict{Restart: true}, Name: "a", SessionID: "id-a", Installed: waveV}
+		w.wave.Apply(&a, waveStart, !readOnly)
+		select {
+		case <-started:
+			t.Fatal("check started a probe")
+		case <-time.After(30 * time.Millisecond):
+		}
+	}
+}
+
+func TestDryStartsOnBusyQuestion(t *testing.T) {
+	w := newWaveWorld(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	w.wave.SetDryProbe(context.Background(), func() (string, error, bool) { close(started); <-release; return "", nil, false })
+	busy := Answer{Verdict: Verdict{Restart: false}, Name: "a", SessionID: "id-a", Installed: waveV}
+	w.wave.Apply(&busy, waveStart, false)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("busy question did not start probe")
+	}
+	if busy.Restart || len(busy.Against) != 0 {
+		t.Fatalf("busy answer changed: %+v", busy)
+	}
+	close(release)
+	waitDry(t, w.wave)
 }

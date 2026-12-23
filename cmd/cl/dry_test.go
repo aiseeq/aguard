@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,10 +11,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aiseeq/aguard/internal/cllog"
 	"github.com/aiseeq/aguard/internal/restart"
@@ -28,9 +31,8 @@ func TestDryStart(t *testing.T) {
 		timeout            time.Duration
 	}{
 		{"banner", "printf 'Claude Code v2.1.0\\n'; sleep 10", "баннер", 0, time.Second},
-		{"unknown", "printf 'unknown dialog\\n'; sleep 10", "unknown dialog", 1, 100 * time.Millisecond},
-		{"early exit", "exit 1", "claude завершился", 1, time.Second},
-		{"hook fired", "touch \"$CLAUDE_CONFIG_DIR/dry-hook-fired\"; printf 'Claude Code v2.1.0\\n'; sleep 10", "проверочный хук сработал", 1, time.Second},
+		{"unknown", "printf 'unknown dialog\\n'; sleep 10", "unknown dialog", restart.DryStartFailed, 100 * time.Millisecond},
+		{"early exit", "exit 1", "claude завершился", restart.DryStartFailed, time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
@@ -78,6 +80,9 @@ func TestDryStartIsolation(t *testing.T) {
 	if len(lines) < 6 || lines[0] != home || filepath.Dir(lines[1]) != runtimeDir || lines[2] != "1" || lines[3] != "1" || lines[4] != "1" {
 		t.Fatalf("environment: %q", data)
 	}
+	if !strings.Contains(string(data), "--strict-mcp-config") {
+		t.Fatalf("MCP isolation missing: %q", data)
+	}
 	if !strings.Contains(string(data), `"disableAllHooks":true`) {
 		t.Fatalf("settings: %q", data)
 	}
@@ -97,7 +102,7 @@ func TestDryStartStopsChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if got := dryStart(bin, home, 150*time.Millisecond, &out); got != 1 {
+	if got := dryStart(bin, home, 150*time.Millisecond, &out); got != restart.DryStartFailed {
 		t.Fatalf("code=%d %s", got, out.String())
 	}
 	pid, err := os.ReadFile(pidFile)
@@ -123,10 +128,10 @@ func TestDryClaudeStopsWave(t *testing.T) {
 	state := filepath.Join(home, "wave.json")
 	journal := filepath.Join(home, "cl.log")
 	w := restart.NewWave(state, journal, &cllog.Log{}, slog.New(slog.NewTextHandler(io.Discard, nil)), false)
-	w.SetDryProbe(func() (string, error, bool) {
+	w.SetDryProbe(context.Background(), func() (string, error, bool) {
 		var output bytes.Buffer
 		if code := dryStart(bin, home, time.Second, &output); code != 0 {
-			return output.String(), errors.New("dry failed"), code == 2
+			return output.String(), errors.New("dry failed"), code != restart.DryStartFailed
 		}
 		return output.String(), nil, false
 	})
@@ -279,7 +284,11 @@ func TestDryRuntimeCleanedOnSIGTERM(t *testing.T) {
 	if _, err := proc.StopChild(cmd.Process.Pid, 3*time.Second, func() error { return cmd.Process.Signal(syscall.SIGTERM) }); err != nil {
 		t.Fatal(err)
 	}
-	_ = cmd.Wait()
+	waitErr := cmd.Wait()
+	var exit *exec.ExitError
+	if !errors.As(waitErr, &exit) || exit.ExitCode() != restart.DryStartUnavailable {
+		t.Fatalf("exit on SIGTERM: %v", waitErr)
+	}
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatalf("probe directory remains: %v", err)
 	}
@@ -301,5 +310,117 @@ func TestDryRuntimeCleanedOnSetupError(t *testing.T) {
 	entries, err := os.ReadDir(runtimeDir)
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("temporary directory remains: %v, %v", entries, err)
+	}
+}
+
+func TestDryWindowParserPanicIsBroken(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	home := t.TempDir()
+	bin := filepath.Join(home, "fake")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf 'window\\n'\nsleep 10\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := dryObserve
+	dryObserve = func(*trustWatch, []byte) (int, error) { panic("window parser") }
+	defer func() { dryObserve = old }()
+	var out bytes.Buffer
+	if code := dryStart(bin, home, time.Second, &out); code != restart.DryStartFailed || !strings.Contains(out.String(), "window parser") {
+		t.Fatalf("code=%d output=%q", code, out.String())
+	}
+}
+
+func TestDryScreenSanitizesControls(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	home := t.TempDir()
+	bin := filepath.Join(home, "fake")
+	script := "#!/bin/sh\nprintf '\\001\\033[4C%s' '" + strings.Repeat("я", 600) + "'\nexit 1\n"
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if code := dryStart(bin, home, time.Second, &out); code != restart.DryStartFailed {
+		t.Fatalf("code=%d output=%q", code, out.String())
+	}
+	if strings.ContainsRune(out.String(), '\x01') || !utf8.ValidString(out.String()) {
+		t.Fatalf("invalid output %q", out.String())
+	}
+}
+
+func TestDryReportsPassedTrustWindow(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	home := t.TempDir()
+	own := filepath.Join(home, ".cache", "worktrees")
+	if err := os.MkdirAll(own, 0700); err != nil {
+		t.Fatal(err)
+	}
+	raw := replaceAddDir(t, firstScreen(readTrust(t, "testdata/trust-dialog-2.1.326.raw")), own)
+	fixture := filepath.Join(home, "dialog")
+	if err := os.WriteFile(fixture, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(home, "fake")
+	script := "#!/bin/sh\n/bin/cat " + shellQuote(fixture) + "\nprintf 'Claude Code v2.1.0\\n'\nsleep 10\n"
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if code := dryStart(bin, home, time.Second, &out); code != restart.DryStartSuccess || !strings.Contains(out.String(), "пройдено окно add-dir "+own) {
+		t.Fatalf("code=%d output=%q", code, out.String())
+	}
+}
+
+func TestDryClaudeKilledBySignalIsUnavailable(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	home := t.TempDir()
+	fifo := filepath.Join(home, "pid")
+	if err := unix.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	pipe, err := os.OpenFile(fifo, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pipe.Close()
+	t.Setenv("DRY_SIGNAL_FIFO", fifo)
+	bin := filepath.Join(home, "fake")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$DRY_SIGNAL_FIFO\"\nexec /bin/sleep 10\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	type outcome struct {
+		code int
+		text string
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		var out bytes.Buffer
+		code := dryStart(bin, home, time.Second, &out)
+		done <- outcome{code, out.String()}
+	}()
+	pidLine := make(chan string, 1)
+	go func() { line, _ := bufio.NewReader(pipe).ReadString('\n'); pidLine <- line }()
+	var line string
+	select {
+	case line = <-pidLine:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fake claude did not start")
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(line))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proc.StopChild(pid, 0, p.Kill); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-done:
+		if got.code != restart.DryStartUnavailable || !strings.Contains(got.text, "сигналом") {
+			t.Fatalf("code=%d text=%q", got.code, got.text)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("dry probe did not stop")
 	}
 }

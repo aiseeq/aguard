@@ -13,11 +13,15 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/aiseeq/aguard/internal/restart"
 	"github.com/aiseeq/akit/v2/proc"
 	"github.com/creack/pty"
 )
+
+var dryObserve = (*trustWatch).Write
 
 // dryStart uses isolated settings and non-secret account metadata, leaving the live registry untouched.
 func dryStart(claude, home string, timeout time.Duration, out io.Writer) int {
@@ -54,11 +58,9 @@ func dryStart(claude, home string, timeout time.Duration, out io.Writer) int {
 	default:
 	}
 	flags := sessionFlags(home)
-	// The sentinel is configured alongside the user's hooks; disableAllHooks must prevent it from running too.
 	settings, err := json.Marshal(map[string]any{
 		"disableAllHooks": true,
 		"env":             map[string]string{"TMPDIR": dir, "CLAUDE_CODE_TMPDIR": dir},
-		"hooks":           map[string]any{"SessionStart": []any{map[string]any{"hooks": []any{map[string]string{"type": "command", "command": `touch "$CLAUDE_CONFIG_DIR/dry-hook-fired"`}}}}},
 	})
 	if err != nil {
 		fmt.Fprintln(out, "dry setup:", err)
@@ -83,13 +85,46 @@ func dryStart(claude, home string, timeout time.Duration, out io.Writer) int {
 		fmt.Fprintln(out, "dry pty:", err)
 		return restart.DryStartUnavailable
 	}
-	c := &console{master: master}
+	type result struct {
+		screen     string
+		eof        bool
+		panicValue any
+	}
+	done := make(chan result, 1)
+	send := func(r result) {
+		select {
+		case done <- r:
+		default:
+		}
+	}
+	var windows []string
+	c := &console{master: master, note: func(s string) { fmt.Fprintln(out, "dry:", s) }}
 	var watch *trustWatch
-	watch = newTrustWatch(home, addDirsFromFlags(flags, home), func(win trustWindow) { c.handleTrustWindow(win, watch) })
-	done := make(chan string, 1)
+	watch = newTrustWatchWithCallbacks(home, addDirsFromFlags(flags, home), func(win trustWindow) {
+		defer func() {
+			if r := recover(); r != nil {
+				send(result{panicValue: r})
+			}
+		}()
+		c.handleTrustWindow(win, watch)
+	}, trustWatchCallbacks{observed: func(win trustWindow) { windows = append(windows, fmt.Sprintf("%s %s", win.key, win.dir)) }})
+	cleaned := false
+	defer func() {
+		if !cleaned {
+			watch.close()
+			_, _ = proc.StopChild(cmd.Process.Pid, 0, func() error { return cmd.Process.Kill() })
+			_ = cmd.Wait()
+			_ = master.Close()
+		}
+	}()
 	var mu sync.Mutex
 	var last []byte
 	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				send(result{panicValue: r})
+			}
+		}()
 		buf := make([]byte, 4096)
 		for {
 			n, err := master.Read(buf)
@@ -100,53 +135,87 @@ func dryStart(claude, home string, timeout time.Duration, out io.Writer) int {
 					last = append([]byte(nil), last[len(last)-4096:]...)
 				}
 				mu.Unlock()
-				_, _ = watch.Write(buf[:n])
+				_, _ = dryObserve(watch, buf[:n])
 				if watch.repl.Load() {
-					done <- ""
+					send(result{})
 					return
 				}
 			}
 			if err != nil {
-				done <- "claude завершился: " + string(last)
+				send(result{screen: "claude завершился: " + string(last), eof: true})
 				return
 			}
 		}
 	}()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	var screen string
+	var got result
+	interrupted := false
 	select {
-	case screen = <-done:
+	case got = <-done:
 	case <-timer.C:
 		mu.Lock()
-		screen = "тайм-аут: " + string(last)
+		got.screen = "тайм-аут: " + string(last)
 		mu.Unlock()
 	case sig := <-signals:
-		screen = "остановлена: " + sig.String()
+		interrupted = true
+		got.screen = "остановлена: " + sig.String()
 	}
 	watch.close()
-	_, stopErr := proc.StopChild(cmd.Process.Pid, 500*time.Millisecond, func() error { return cmd.Process.Signal(syscall.SIGTERM) })
-	_ = cmd.Wait()
+	stopped, stopErr := proc.StopChild(cmd.Process.Pid, 500*time.Millisecond, func() error { return cmd.Process.Signal(syscall.SIGTERM) })
+	waitErr := cmd.Wait()
 	_ = master.Close()
+	cleaned = true
+	select {
+	case <-signals:
+		interrupted = true
+	default:
+	}
 	if stopErr != nil {
 		fmt.Fprintln(out, "dry stop:", stopErr)
 		return restart.DryStartUnavailable
 	}
-	if _, err := os.Stat(filepath.Join(dir, "dry-hook-fired")); err == nil {
-		fmt.Fprintln(out, "dry: проверочный хук сработал")
-		return restart.DryStartFailed
-	} else if !os.IsNotExist(err) {
-		fmt.Fprintln(out, "dry: проверка хуков:", err)
+	if interrupted {
+		fmt.Fprintln(out, "dry: запуск остановлен")
 		return restart.DryStartUnavailable
 	}
-	if screen == "" {
-		fmt.Fprintln(out, "dry: баннер беседы; проверочный хук не сработал")
+	if got.panicValue != nil {
+		fmt.Fprintln(out, "dry: ошибка разбора окна:", got.panicValue)
+		return restart.DryStartFailed
+	}
+	if exit, ok := waitErr.(*exec.ExitError); ok {
+		if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() && (got.eof || stopped.AlreadyExited || status.Signal() == syscall.SIGKILL) {
+			fmt.Fprintln(out, "dry: claude завершён сигналом", status.Signal())
+			return restart.DryStartUnavailable
+		}
+	}
+	if got.screen == "" {
+		for _, win := range windows {
+			fmt.Fprintln(out, "dry: пройдено окно", win)
+		}
+		fmt.Fprintln(out, "dry: баннер беседы")
 		return restart.DryStartSuccess
 	}
-	clean := strings.TrimSpace(string(bytes.ReplaceAll(trustScreenText([]byte(screen)), []byte{0}, nil)))
-	if len(clean) > 1000 {
-		clean = clean[len(clean)-1000:]
+	clean, parseErr := dryScreen(got.screen)
+	if parseErr != nil {
+		fmt.Fprintln(out, "dry: ошибка разбора окна:", parseErr)
+		return restart.DryStartFailed
+	}
+	for len(clean) > 1000 {
+		_, n := utf8.DecodeRuneInString(clean)
+		clean = clean[n:]
 	}
 	fmt.Fprintln(out, "dry: поле ввода не найдено:", clean)
 	return restart.DryStartFailed
+}
+
+func dryScreen(raw string) (clean string, parseErr any) {
+	defer func() { parseErr = recover() }()
+	clean = strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) && r != '\n' {
+			return -1
+		}
+		return r
+	}, string(bytes.ReplaceAll(trustScreenText([]byte(raw)), []byte{0}, nil))))
+	return clean, nil
 }

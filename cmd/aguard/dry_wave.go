@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -17,7 +18,10 @@ import (
 // dryWaveTimeout leaves time for cl to shut down its child after the shared wave deadline.
 var dryWaveTimeout = restart.WaveWait + 15*time.Second
 
-func (a *app) dryWaveProbe() (string, error, bool) {
+func (a *app) dryWaveProbe(ctx context.Context) (string, error, bool) {
+	if err := ctx.Err(); err != nil {
+		return "", err, true
+	}
 	cl := filepath.Join(a.home, "bin", "cl")
 	help, err := dryClHelp(cl)
 	if err != nil {
@@ -25,6 +29,9 @@ func (a *app) dryWaveProbe() (string, error, bool) {
 	}
 	if !bytes.Contains(help, []byte("--cl-dry-start")) {
 		return "", errors.New("cl не поддерживает пустой запуск"), true
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err, true
 	}
 	cmd := exec.Command(cl, "--cl-dry-start")
 	var output bytes.Buffer
@@ -38,6 +45,10 @@ func (a *app) dryWaveProbe() (string, error, bool) {
 	timedOut := false
 	select {
 	case err = <-done:
+	case <-ctx.Done():
+		timedOut = true
+		_, stopErr := proc.StopChild(cmd.Process.Pid, 3*time.Second, func() error { return cmd.Process.Signal(syscall.SIGTERM) })
+		err = errors.Join(ctx.Err(), stopErr, <-done)
 	case <-time.After(dryWaveTimeout):
 		timedOut = true
 		_, stopErr := proc.StopChild(cmd.Process.Pid, 3*time.Second, func() error { return cmd.Process.Signal(syscall.SIGTERM) })
@@ -45,7 +56,7 @@ func (a *app) dryWaveProbe() (string, error, bool) {
 	}
 	text := strings.TrimSpace(output.String())
 	var exit *exec.ExitError
-	infra := timedOut || errors.As(err, &exit) && exit.ExitCode() == restart.DryStartUnavailable
+	infra := timedOut || err != nil && (!errors.As(err, &exit) || exit.ExitCode() != restart.DryStartFailed)
 	if err != nil && text == "" {
 		text = err.Error()
 	}

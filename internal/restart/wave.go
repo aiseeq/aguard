@@ -1,6 +1,7 @@
 package restart
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,7 +28,7 @@ const (
 
 	// Коды служебного cl: успех, поломка версии и сбой механизма проверки.
 	DryStartSuccess     = 0
-	DryStartFailed      = 1
+	DryStartFailed      = 10
 	DryStartUnavailable = 2
 	// waveSkew — строка SIGTERM несёт время до вопроса cl, с точностью до секунды: она бывает раньше разрешения.
 	waveSkew = 30 * time.Second
@@ -45,6 +46,7 @@ type WaveState struct {
 	// Since — с какого момента считаются перезапуски: до него — прежняя волна.
 	Since     time.Time   `json:"since"`
 	DryPassed bool        `json:"dry_passed,omitempty"`
+	DryStatus string      `json:"dry_status,omitempty"`
 	Probe     *WaveProbe  `json:"probe,omitempty"`
 	Broken    *WaveBroken `json:"broken,omitempty"`
 	Cleared   *WaveClear  `json:"cleared,omitempty"`
@@ -78,6 +80,9 @@ func (s WaveState) Text() string {
 	if s.Broken == nil {
 		return ""
 	}
+	if s.Broken.Name == "пустая проба" {
+		return fmt.Sprintf("пустой запуск версии %s не дошёл до беседы: %s", s.Version, s.Broken.Line)
+	}
 	return fmt.Sprintf("подъём на %s сломан: %s, %s", s.Version, s.Broken.Name, s.Broken.Line)
 }
 
@@ -90,6 +95,7 @@ type Wave struct {
 	readOnly       bool
 	state          WaveState
 	unsaved        bool
+	dryCtx         context.Context
 	dryProbe       func() (string, error, bool)
 	dryRunning     *dryAttempt
 	dryUnavailable bool
@@ -98,10 +104,10 @@ type Wave struct {
 type dryAttempt struct{ version string }
 
 // SetDryProbe enables the background check; infrastructure failures fall back to the live probe.
-func (w *Wave) SetDryProbe(probe func() (string, error, bool)) {
+func (w *Wave) SetDryProbe(ctx context.Context, probe func() (string, error, bool)) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.dryProbe = probe
+	w.dryCtx, w.dryProbe = ctx, probe
 }
 
 // NewWave — волна с состоянием из path по журналу cl journal. Битое состояние — предупреждение и пустое. readOnly —
@@ -140,6 +146,12 @@ func (w *Wave) Apply(a *Answer, now time.Time, dry bool) {
 	if a.Installed == "" {
 		return
 	}
+	if !dry && !w.readOnly && w.dryCtx != nil && w.dryCtx.Err() != nil {
+		if a.Restart {
+			a.refuse(waveProbeCode, "служба останавливается")
+		}
+		return
+	}
 	s := w.state
 	if s.Version != a.Installed {
 		if !dry && !w.readOnly {
@@ -153,19 +165,23 @@ func (w *Wave) Apply(a *Answer, now time.Time, dry bool) {
 	} else {
 		s = s.settle(lifts, now)
 	}
-	if s.Broken == nil && !s.DryPassed && !w.dryUnavailable && w.dryProbe != nil && !dry && !w.readOnly && a.Restart {
-		// Запись до запуска: её сбой не должен запускать нового claude на каждом вопросе.
-		if err := w.keep(s, false); err != nil {
-			a.refuse(waveProbeCode, err.Error())
-			return
-		}
+	if s.Broken == nil && s.Probe == nil && !s.DryPassed && !w.dryUnavailable && w.dryProbe != nil && !dry && !w.readOnly && w.dryCtx.Err() == nil {
 		if w.dryRunning == nil || w.dryRunning.version != s.Version {
+			s.DryStatus = "running"
+			if err := w.keep(s, false); err != nil {
+				if a.Restart {
+					a.refuse(waveProbeCode, err.Error())
+				}
+				return
+			}
 			attempt := &dryAttempt{version: s.Version}
 			w.dryRunning = attempt
-			go w.runDry(w.dryProbe, attempt)
+			go w.runDry(w.dryCtx, w.dryProbe, attempt)
 		}
-		a.refuse(waveProbeCode, "пустой запуск новой версии проверяется")
-		return
+		if a.Restart {
+			a.refuse(waveProbeCode, "пустой запуск новой версии проверяется")
+			return
+		}
 	}
 	a.Wave = s.Text()
 	switch other := s.Probe != nil && (s.Probe.Session != a.SessionID || s.Probe.Name != a.Name); {
@@ -311,7 +327,7 @@ func (w *Wave) clear(why string, now time.Time) error {
 }
 
 // runDry commits the result even if no cl asks again after starting the probe.
-func (w *Wave) runDry(probe func() (string, error, bool), attempt *dryAttempt) {
+func (w *Wave) runDry(ctx context.Context, probe func() (string, error, bool), attempt *dryAttempt) {
 	var text string
 	var err error
 	var infra bool
@@ -331,6 +347,9 @@ func (w *Wave) runDry(probe func() (string, error, bool), attempt *dryAttempt) {
 		return
 	}
 	w.dryRunning = nil
+	if ctx.Err() != nil {
+		return
+	}
 	s := w.state
 	if s.Broken != nil || s.DryPassed {
 		return
@@ -339,12 +358,13 @@ func (w *Wave) runDry(probe func() (string, error, bool), attempt *dryAttempt) {
 	case infra:
 		w.lg.Warn("aguard restart: пустая проба недоступна", "err", err)
 		w.dryUnavailable = true
-		return
+		s.DryStatus = "unavailable"
 	case err != nil:
 		now := time.Now()
+		s.DryStatus = ""
 		s.Broken = &WaveBroken{Name: "пустая проба", Lift: now, At: now, Line: text}
 	default:
-		s.DryPassed = true
+		s.DryPassed, s.DryStatus = true, "passed"
 	}
 	if keepErr := w.keep(s, false); keepErr != nil {
 		w.lg.Warn("aguard restart: исход пустой пробы", "err", keepErr)
