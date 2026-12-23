@@ -12,12 +12,6 @@
 //
 //   - restart — ответ cl в сокет, можно ли перезапустить сессию на новую версию Claude Code;
 //
-//   - waits — отказы и ожидания агентов по транскриптам: таймауты хуков, ошибки API, сжатия;
-//
-//   - agentwaits — ожидания, которые агенты заводят сами: чего ждали, сколько, во сколько вызовов и токенов;
-//
-//   - compact — своё сжатие сессий в простое, пока кэш подсказки жив: пока только журнал «сжал бы» и сверка;
-//
 //   - disk — рост папок кэшей и состояний за сутки, остатки временного, быстрое наполнение: журнал, кому сообщил бы;
 //
 //   - said — реплики пользователя лиду, админам и мастерам: правила, решения и обещания — в ~/.claude/said.tsv;
@@ -36,12 +30,9 @@
 //     aguard memory ceiling [размер] | --default
 //     aguard restart ask -pid N [-name имя]              вопрос, как его задаёт cl
 //     aguard restart wave [-clear [-why TEXT]]            волна перезапусков на новую версию; -clear — снять остановку после исправления
-//     aguard waits tick [-dry-run] | report [-since 24h]
-//     aguard compact tick [-dry-run] | report [-since 168h] [-json] [-at время]
 //     aguard disk tick [-dry-run] | retro [-days 7] | traces [-all] | report [-since 168h]
 //     aguard said supersede -ref REF [-why TEXT] | tick [-dry-run] | report [-since 168h] | status [-max 30m] [-json]  разметка реплик, расход по суткам, отставание
 //     aguard bgtask tick [-dry-run]                     забытые фоновые задачи: письмо владельцу
-//     aguard agentwaits tick [-dry-run] | report [-json] [-window week]  ожидания, которые агенты заводят сами
 //     aguard cpu tick [-dry-run]                        замер ноута и PC: готовые задачи по владельцам
 //     aguard remote tick [-dry-run] [-file путь] [-from-start]  события сломанного пути graft
 //     aguard codex tick [-dry-run]                      замер лимита Codex: темп, прогноз 100%, взвод сброса
@@ -292,18 +283,12 @@ func (a *app) dispatch(ctx context.Context, cmd string, args []string) error {
 		return a.memoryCmd(args)
 	case "restart":
 		return a.restartCmd(args)
-	case "waits":
-		return a.waitsCmd(args)
-	case "compact":
-		return a.compactCmd(args)
 	case "disk":
 		return a.diskCmd(ctx, args)
 	case "said":
 		return a.saidCmd(ctx, args)
 	case "bgtask":
 		return a.bgtaskCmd(args)
-	case "agentwaits":
-		return a.agentwaitsCmd(args)
 	case "cpu":
 		return a.cpuCmd(ctx, args)
 	case "io":
@@ -360,13 +345,10 @@ func usage() {
   aguard memory ceiling [размер] | --default
   aguard restart ask -pid N [-name имя]
   aguard restart wave [-clear [-why TEXT]]              волна перезапусков на новую версию Claude Code; -clear — снять остановку, когда исправление установлено
-  aguard waits tick [-dry-run] | report [-since 24h]
-  aguard compact tick [-dry-run] | report [-since 168h] [-json] [-at время RFC3339]   цена — % недели $100 Claude
   aguard disk tick [-dry-run] | retro [-days 7] | traces [-all] | report [-since 168h]
   aguard said supersede -ref REF [-why TEXT] | tick [-dry-run] | report [-since 168h]   цена — % недели $100 по каждому поставщику
   aguard said status [-max 30m] [-json]                 отставание said.tsv; код 3 — проход старше max или не было, режим не write, реплика ждёт дольше max, транскрипт не прочитан
   aguard bgtask tick [-dry-run]
-  aguard agentwaits tick [-dry-run] | report [-json] [-window week]
   aguard cpu tick [-dry-run]
   aguard cpu underload                              один замер недогрузки каждой машины: порог, живые талоны graft, решение; ничего не слать
   aguard cpu past-load [-admissions F] [-stats F] [-since T] [-until T]
@@ -580,7 +562,7 @@ func (a *app) run(ctx context.Context) error {
 	defer signal.Stop(usr1)
 	signal.Notify(usr2, syscall.SIGUSR2)
 	defer signal.Stop(usr2)
-	for _, n := range []string{"orphans", "tmp", "memory", "ceiling", "waits", "agentwaits", "compact", "disk", "claude-tmp", "said", "bgtask", "cpu", "io", "gui", "remote", "codex", "transcript-rotate", "queue", "night", "liveness", "sigguard", "activity", "restart"} {
+	for _, n := range []string{"orphans", "tmp", "memory", "ceiling", "disk", "claude-tmp", "said", "bgtask", "cpu", "io", "gui", "remote", "codex", "transcript-rotate", "queue", "night", "liveness", "sigguard", "activity", "restart"} {
 		if err := os.MkdirAll(a.dir(n), 0o700); err != nil {
 			return fmt.Errorf("папка состояния: %w", err)
 		}
@@ -661,18 +643,8 @@ func (a *app) watchers(mw *memwatch.Watcher, judge *restart.Judge) []watcher {
 			func(c *config.Config) time.Duration { return c.Orphans.Interval.D() }},
 		{"tmp", func(ctx context.Context, c *config.Config) error { return a.tmpRoundContext(ctx, &c.Tmp, false) },
 			func(c *config.Config) time.Duration { return c.Tmp.Interval.D() }},
-		{"agent-writes", func(_ context.Context, c *config.Config) error {
-			return a.agentWritesRound(a.currentTime(), c.AgentWrites, c.Disk.Traces)
-		},
-			func(c *config.Config) time.Duration { return c.AgentWrites.Interval.D() }},
 		{"memory", func(_ context.Context, c *config.Config) error { return a.memoryRound(mw, &c.Memory, false) },
 			func(c *config.Config) time.Duration { return c.Memory.Interval.D() }},
-		{"waits", func(_ context.Context, c *config.Config) error { return a.waitsRound(&c.Waits, false) },
-			func(c *config.Config) time.Duration { return c.Waits.Interval.D() }},
-		{"agentwaits", func(_ context.Context, c *config.Config) error { return a.agentwaitsRound(&c.Agentwaits, false) },
-			func(c *config.Config) time.Duration { return c.Agentwaits.Interval.D() }},
-		{"compact", func(_ context.Context, c *config.Config) error { return a.compactRound(judge, c, false) },
-			func(c *config.Config) time.Duration { return c.Compact.Interval.D() }},
 		{"disk", func(ctx context.Context, c *config.Config) error { return a.diskRound(ctx, c) },
 			func(c *config.Config) time.Duration { return c.Disk.Interval.D() }},
 		{"btrfs", func(ctx context.Context, c *config.Config) error { return a.btrfsRound(ctx, c) },

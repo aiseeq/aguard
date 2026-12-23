@@ -37,9 +37,6 @@ type CompactConfig struct {
 	Before policy.Duration `toml:"before"`
 	// TTYQuiet — сколько не было ввода в терминал: человек не печатает прямо сейчас.
 	TTYQuiet policy.Duration `toml:"tty_quiet"`
-	Interval policy.Duration `toml:"interval"`
-	// Keep — сколько хранить записи «сжал бы» и их сверку.
-	Keep policy.Duration `toml:"keep"`
 }
 
 // cacheTTL1h — сколько живёт кэш подсказки у Claude Code (TTL 1 ч).
@@ -57,8 +54,6 @@ func DefaultCompact() CompactConfig {
 		After:          policy.Duration(53 * time.Minute),
 		Before:         policy.Duration(57 * time.Minute),
 		TTYQuiet:       policy.Duration(2 * time.Minute),
-		Interval:       policy.Duration(time.Minute),
-		Keep:           policy.Duration(60 * 24 * time.Hour),
 	}
 }
 
@@ -78,11 +73,8 @@ func (c *CompactConfig) Validate() error {
 	if c.After.D() <= 0 || c.After.D() >= c.Before.D() || c.Before.D() >= cacheTTL1h {
 		return fmt.Errorf("compact: окно %v–%v: after < before < %v", c.After.D(), c.Before.D(), cacheTTL1h)
 	}
-	if c.Interval.D() < 10*time.Second || c.Interval.D() > c.Before.D()-c.After.D() {
-		return fmt.Errorf("compact.interval = %v: от 10 с до ширины окна", c.Interval.D())
-	}
-	if c.TTYQuiet.D() < 0 || c.Keep.D() < 24*time.Hour {
-		return errors.New("compact: tty_quiet не меньше нуля, keep не меньше суток")
+	if c.TTYQuiet.D() < 0 {
+		return errors.New("compact: tty_quiet не меньше нуля")
 	}
 	return nil
 }

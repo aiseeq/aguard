@@ -32,7 +32,6 @@ import (
 // Config — настройки одного экземпляра слежения.
 type Config struct {
 	Name        string        // для журнала
-	CreateOnly  bool          // только события создания и список прямых потомков; размеры записей не замеряются
 	Roots       []string      // помечаемые папки; их прямые потомки — записи
 	Containers  []string      // папки-контейнеры: сами не запись, их потомки — записи
 	StateDir    string        // журнал и долговременный снимок (диск)
@@ -746,9 +745,6 @@ func (t *Tracker) startMeasureMode(ctx context.Context, done chan<- measureDone,
 	now := time.Now()
 	job := measureJob{start: now, full: full}
 	for _, e := range t.entries {
-		if t.cfg.CreateOnly {
-			continue
-		}
 		if e.Path == "/var/tmp" || strings.HasPrefix(e.Path, "/var/tmp/") {
 			continue // отдельный суточный обход tmp-наблюдателя; tracker не замеряет содержимое
 		}

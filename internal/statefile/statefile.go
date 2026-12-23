@@ -34,9 +34,6 @@ func compactLimit(snapshotSize int64) int64 {
 	return limit
 }
 
-// AgentPatchLimit leaves extra headroom for the compacted journal used by agentwait.
-func AgentPatchLimit(snapshotSize int64) int64 { return compactLimit(snapshotSize) }
-
 var ErrCorrupt = errors.New("corrupt statefile")
 
 // ErrStale reports that a patch was based on a snapshot that changed after load.
@@ -344,7 +341,7 @@ func appendStatePatch(path string, journal *os.File, snapshotSize, validEnd int6
 		return fmt.Errorf("stat state journal: %w", err)
 	}
 	nextSize := info.Size() + int64(len(patchJSON)) + 1
-	limit := AgentPatchLimit(snapshotSize)
+	limit := compactLimit(snapshotSize)
 	if nextSize > compactAt && nextSize > limit {
 		if _, err := journal.Seek(0, io.SeekEnd); err != nil {
 			return fmt.Errorf("seek state journal: %w", err)
