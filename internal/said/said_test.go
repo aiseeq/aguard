@@ -14,6 +14,8 @@ import (
 	"github.com/aiseeq/akit/v2/oneshot"
 	"github.com/aiseeq/akit/v2/price"
 	"github.com/aiseeq/akit/v2/transcript"
+
+	"github.com/aiseeq/aguard/internal/restart"
 )
 
 const (
@@ -92,6 +94,31 @@ func TestTailAndCollect(t *testing.T) {
 	c.Collect(st, evs)
 	if len(st.Pending) != 0 {
 		t.Errorf("x-master не в names, а в очереди: %+v", st.Pending)
+	}
+}
+
+func TestCollectSkipsOnlyCLLines(t *testing.T) {
+	const role = "Ты лид (старт cl на Claude Code 2.1.355): старт роли по скиллу coordinator."
+	for text, want := range map[string]bool{
+		role: false,
+		"Ты мастер проекта (cl поднял сессию заново в 22:05 на Claude Code 2.1.355): продолжай по своей роли. Файл возобновления: /r/x.md.": false,
+		"Ты мастер проекта (cl начал новую беседу в 22:05 вместо простаивавшей; Claude Code 2.1.355): продолжай по своей роли.\n":           false,
+		restart.PauseResume: false,
+		"Перезапуск на новую версию Claude Code сделан, продолжай работу с места паузы.": false,
+		role + "\nПочему опять?":           true,
+		role + " Почему опять?":            true,
+		"почему вы пишете «" + role + "»?": true,
+		"убери из лога «" + role + "»":     true,
+		"Ты лид, продолжай работу":         true,
+		"да":               true,
+		"продолжай работу": true,
+	} {
+		c := Default()
+		st := &State{}
+		c.Collect(st, []Event{{Kind: evUser, Name: "x-master", Session: "s", Text: text}})
+		if got := len(st.Pending) == 1; got != want {
+			t.Errorf("в очереди %t, нужно %t: %q", got, want, text)
+		}
 	}
 }
 
