@@ -71,7 +71,7 @@ func newSelinuxRig(t *testing.T, unit string, change func(*selinux.Config)) *sel
 	}
 	a.sigJobs = jobs
 	r := &selinuxRig{t: t, a: a, w: a.newSelinuxWatch(), cfg: selinux.Default(), unit: unit, sendErr: map[string]error{}, done: make(chan struct{})}
-	r.cfg.Lead, r.cfg.Window = "lead", policy.Duration(300*time.Millisecond)
+	r.cfg.Lead, r.cfg.Window = "lead", policy.Duration(100*time.Millisecond)
 	if change != nil {
 		change(&r.cfg)
 	}
