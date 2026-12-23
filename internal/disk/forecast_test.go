@@ -44,9 +44,18 @@ func TestForecastRecentWindowAfterCleanup(t *testing.T) {
 		t.Fatalf("до порога 11 ч — письмо и ключ 0 суток: warn %v key %q", c.Warn(fc, ok), ForecastKey(fc, ok))
 	}
 	msg := c.ForecastMessage(fc, []Record{{Kind: KindGrew, At: now.Add(-6 * time.Hour), Path: "/home/u/.cache/go-build",
-		Bytes: 165 << 30, Delta: 44 << 30, Since: now.Add(-30 * time.Hour), Owner: "lead"}}, "/home/u")
+		Bytes: 165 << 30, Delta: 44 << 30, Since: now.Add(-30 * time.Hour), Owner: "lead"}}, "/home/u", "/home")
 	if !strings.Contains(msg, "~11 ч до 150 ГБ") || !strings.Contains(msg, "10.11 04:00 ~/.cache/go-build выросла на 44 ГБ") {
 		t.Fatalf("письмо:\n%s", msg)
+	}
+}
+
+func TestForecastMessageNamesFilesystem(t *testing.T) {
+	c := Default()
+	fc := Forecast{Free: 80 << 30, Rate: gib, Span: time.Hour, ToMin: 10 * time.Hour, ToZero: 80 * time.Hour}
+	msg := c.ForecastMessage(fc, nil, "/home/u", "/mnt/agents")
+	if !strings.Contains(msg, "на /mnt/agents свободно") || strings.Contains(msg, "на /home свободно") {
+		t.Fatalf("письмо прогноза не назвало ФС: %s", msg)
 	}
 }
 
@@ -121,7 +130,7 @@ func TestForecastAcceptanceTwo(t *testing.T) {
 	now := time.Date(2026, 10, 31, 15, 0, 0, 0, time.Local)
 	pts := series(now, func(age time.Duration) int64 { return int64((290 + 68*age.Hours()/24) * gib) })
 	fc, ok := c.Predict(pts, now, 290<<30)
-	msg := c.ForecastMessage(fc, nil, "/home/u")
+	msg := c.ForecastMessage(fc, nil, "/home/u", "/home")
 	if !ok || !strings.Contains(msg, "~2 сут до 150 ГБ") || !strings.Contains(msg, "кончится примерно через ~4 сут") {
 		t.Fatalf("письмо:\n%s", msg)
 	}

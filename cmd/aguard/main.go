@@ -169,12 +169,15 @@ type app struct {
 	trackRunShared             func(context.Context, *track.Config, int, *track.Tombs) error
 	trackRunLegacy             func(context.Context, *track.Config, trackfd.Pair) error
 	trackMode                  *trackModeState
-	diskState                  *disk.State                             // состояние наблюдателя disk в памяти демона
-	diskWalkLoaded             bool                                    // sizes и traces загружены до первого обхода
-	diskStateMtimes            diskStateMtimes                         // версии state.json и round.json, принятые кешем
-	diskLoadRound              func(string) (*disk.State, bool, error) // подмена загрузчика в тестах
-	clLog                      *cllog.Log                              // журнал cl: окна для night, перезапуски для волны restart; брать через clJournal
-	tmpFactorForTest           func() float64                          // подмена давления памяти в тестах tmp
+	diskState                  *disk.State                                                 // состояние наблюдателя disk в памяти демона
+	diskPoints                 func(home string, disks []string) (diskMeasurements, error) // nil — measureDiskPoints
+	diskDevs                   map[uint64]string                                           // устройство → диск по последнему замеру
+	diskFailed                 map[string]string                                           // незамеренный диск → причина в последней строке журнала
+	diskWalkLoaded             bool                                                        // sizes и traces загружены до первого обхода
+	diskStateMtimes            diskStateMtimes                                             // версии state.json и round.json, принятые кешем
+	diskLoadRound              func(string) (*disk.State, bool, error)                     // подмена загрузчика в тестах
+	clLog                      *cllog.Log                                                  // журнал cl: окна для night, перезапуски для волны restart; брать через clJournal
+	tmpFactorForTest           func() float64                                              // подмена давления памяти в тестах tmp
 	queueCache                 queueTicketCache
 	queueRemovePause           func(string, queue.Pause) (bool, error) // снятие строки паузы; подменяется в тестах
 	queueExternalAt            time.Time                               // последний обход внешнего трекера

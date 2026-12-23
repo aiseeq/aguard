@@ -41,14 +41,23 @@ func (r *Record) What(home string) string {
 			r.Since.Local().Format("02.01 15:04"))
 	case KindFast:
 		if path == "" {
-			return fmt.Sprintf("свободное место убыло на %s с %s, ни одна запись так не выросла", policy.HumanBytes(r.Delta),
+			where := ""
+			if r.Disk != "" { // в старых строках журнала диска нет
+				where = " на " + r.Disk
+			}
+			return fmt.Sprintf("свободное место%s убыло на %s с %s, ни одна запись так не выросла", where, policy.HumanBytes(r.Delta),
 				r.Since.Local().Format("15:04"))
 		}
 		return fmt.Sprintf("%s выросла на %s с %s — место тает быстро", path, FormatBytes(r.Delta, r.EncodedBytes),
 			r.Since.Local().Format("15:04"))
 	case KindTrace, KindTraceGone:
 		return traceLine(r, path)
-	case KindFinding, KindForecast:
+	case KindForecast:
+		if r.Disk != "" {
+			return r.Disk + ": " + r.Text
+		}
+		return r.Text
+	case KindFinding:
 		return r.Text
 	}
 	return r.Kind + " " + path

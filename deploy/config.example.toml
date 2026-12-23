@@ -167,6 +167,7 @@ walk_max = "6h"         # максимум между обходами запи�
 # walk_window = "02:00-05:00" # местное ночное окно; с ним walk и walk_change не влияют на плановый обход
 fiemap_min = "0"       # файл меньше этого — по st_blocks, без FIEMAP; 0 — FIEMAP на все
 roots = ["~/.cache", "~/.local/state", "/var/tmp"]
+disks = ["/mnt/agents"] # дополнительные точки свободного места; /home измеряется всегда
 containers = ["~/.cache/claude-tmp/claude-*/*", "~/.cache/worktrees/*"]
 grow = "5G"            # рост записи за сутки
 fast = "5G"            # убыль свободного места за fast_window
@@ -182,7 +183,7 @@ trace_mode = "log"     # log — как disk.mode; alert — тикеты сле
 # снимки слежения за следами: кто создал след; первый свежий из списка
 track = ["/run/user/1000/aguard/track-home/state.json", "~/.local/state/aguard/track-home/state.json"]
 
-# На /home свободно меньше free_min — письмо одному получателю: первый живой free_tell, иначе лид; сразу и раз в сутки,
+# На любом из дисков (/home и disks) свободно меньше free_min — письмо о нём одному получателю: первый живой free_tell, иначе лид; сразу и раз в сутки,
 # пока не поднимется выше порога с запасом 5 ГиБ (не зависит от mode). При ошибке отправки выбранному адресату пробуем лида.
 free_min = "150G"
 free_mode = "alert"    # off | log (только журнал «написал бы») | alert
