@@ -282,11 +282,11 @@ func (a *Act) trashTimes(dir string, files []Stored) []int64 {
 	times := make([]int64, 0, len(files))
 	for _, f := range files {
 		place, err := a.inTrash(dir, f.Path)
-		if err != nil {
+		if err != nil { //nolint:silent-error-handling // время неизвестно: файлы перечитываются целиком
 			return nil
 		}
 		st, err := os.Lstat(place)
-		if err != nil {
+		if err != nil { //nolint:silent-error-handling // время неизвестно: файлы перечитываются целиком
 			return nil
 		}
 		times = append(times, changeTime(st))
