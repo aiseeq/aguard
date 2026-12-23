@@ -54,11 +54,11 @@ type Config struct {
 	Remove      pressuredelete.Config `toml:"-"`
 }
 type Candidate struct {
-	Path, ID, Reason string
-	Bytes            int64
-	Age              time.Duration
-	Removed          bool
-	Ownerless        bool // a claude-1000/s/<N> no transcript names as its scratchpadDirectory
+	Path, ID, Reason, Next string
+	Bytes                  int64
+	Age                    time.Duration
+	Removed                bool
+	Ownerless              bool // a claude-1000/s/<N> no transcript names as its scratchpadDirectory
 }
 type Report struct {
 	Items, Outside []Candidate
@@ -350,6 +350,7 @@ type scanPass struct {
 	procErr                  error
 	readDir                  func(string) ([]fs.DirEntry, error) // os.ReadDir; tests replace it
 	indexRebuilt             bool                                // the saved transcript index was dropped this pass
+	ownerKeys                map[string]bool
 	pacer                    *pressuredelete.Pacer
 }
 
@@ -369,6 +370,16 @@ func (p *scanPass) guardedYield(ctx context.Context) error {
 }
 
 func (p *scanPass) scan(report *Report) error {
+	targets, procErr := collectProcTargets(p.ctx, p.hooks.ProcRoot, filepath.Dir(p.cfg.Root), os.Getuid(), p.yield)
+	if errors.Is(procErr, ErrWindowEnded) || errors.Is(procErr, ErrYield) || errors.Is(procErr, context.Canceled) {
+		return procErr
+	}
+	p.procTargets, p.procErr = targets, procErr
+	keys, err := liveScratchpadKeys(p.cfg.Projects, p.live, func() error { return p.guardedYield(p.ctx) })
+	if err != nil {
+		return fmt.Errorf("live scratchpads: %w", err)
+	}
+	p.ownerKeys = keys
 	info, err := os.Lstat(p.cfg.Root)
 	if err != nil {
 		return fmt.Errorf("claude-1000: lstat root: %w", err)
@@ -479,6 +490,15 @@ func (p *scanPass) inspectCandidate(project string, entry fs.DirEntry) (*Candida
 		return item, nil
 	}
 	item.Bytes, item.Age = bytes, p.now.Sub(changed)
+	if item.Age < p.cfg.Age.D() {
+		item.Next = "свежее порога"
+	} else {
+		if tree, err := measureOutsideAt(path, p.procTargets, p.yield, p.ctx, p.now); err == nil {
+			item.Next = p.nextReason(*item, tree)
+		} else {
+			item.Next = "сомнение: " + err.Error()
+		}
+	}
 	item.Reason = eligibleReason(*item, p.cfg.Age.D(), p.live, p.transcripts, p.links)
 	if item.Reason == "" && p.cfg.Mode == ModeLog {
 		item.Reason = "удалил бы"
@@ -524,11 +544,6 @@ func (p *scanPass) handleCandidateError(item *Candidate, err error, reason strin
 
 func (p *scanPass) scanOutside(report *Report) error {
 	parent := filepath.Dir(p.cfg.Root)
-	targets, procErr := collectProcTargets(p.ctx, p.hooks.ProcRoot, filepath.Dir(p.cfg.Root), os.Getuid(), p.yield)
-	if errors.Is(procErr, ErrWindowEnded) || errors.Is(procErr, ErrYield) || errors.Is(procErr, context.Canceled) {
-		return procErr
-	}
-	p.procTargets, p.procErr = targets, procErr
 	if err := p.scanScratchpads(report); err != nil {
 		return err
 	}
@@ -600,7 +615,7 @@ func (s outsideSlot) age(now time.Time, tree outsideTree) time.Duration {
 
 func (p *scanPass) scanOutsideCandidate(slot outsideSlot) error {
 	path := filepath.Join(slot.parent, slot.name)
-	tree, err := measureOutside(path, p.procTargets, p.yield, p.ctx)
+	tree, err := measureOutsideAt(path, p.procTargets, p.yield, p.ctx, p.now)
 	item := Candidate{Path: path, ID: slot.id, Bytes: tree.Bytes}
 	scratchpad := strings.HasPrefix(strings.ToLower(slot.id), scratchpadRefPrefix)
 	item.Ownerless = scratchpad && len(p.owners[strings.ToLower(slot.id)]) == 0
@@ -621,6 +636,9 @@ func (p *scanPass) scanOutsideCandidate(slot outsideSlot) error {
 	} else {
 		item.Age = slot.age(p.now, tree)
 		item.Reason = p.outsideReason(item, tree.Busy)
+		if scratchpad || uuidRE.MatchString(slot.name) {
+			item.Next = p.nextReason(item, tree)
+		}
 		if item.Reason == "" && scratchpad {
 			reason, checkErr := p.liveTranscriptReason(item.ID)
 			if checkErr != nil {
@@ -644,6 +662,84 @@ func (p *scanPass) scanOutsideCandidate(slot outsideSlot) error {
 	}
 	*slot.list = append(*slot.list, item)
 	return nil
+}
+
+func (p *scanPass) nextReason(item Candidate, tree outsideTree) string {
+	id := strings.ToLower(item.ID)
+	item.Age = p.now.Sub(tree.Changed)
+	if p.ownerKeys[id] || p.ownerKeys["owner:uncertain"] {
+		return "живая сессия"
+	}
+	if strings.HasPrefix(id, scratchpadRefPrefix) {
+		fresh, err := p.ownerTranscriptFresh(id)
+		if err != nil {
+			return "сомнение: " + err.Error()
+		}
+		if false {
+			return "свежий транскрипт хозяина"
+		}
+	} else {
+		fresh, err := p.ownerTranscriptFresh(id)
+		if err != nil {
+			return "сомнение: " + err.Error()
+		}
+		if fresh {
+			return "свежий транскрипт хозяина"
+		}
+	}
+	if tree.Busy {
+		return "открытый файл или cwd живого процесса"
+	}
+	if outsideTicketLinked(id, p.links) {
+		return "ссылка из открытого тикета"
+	}
+	if item.Age < p.cfg.Age.D() {
+		return "свежее порога"
+	}
+	return "удалил бы"
+}
+
+func (p *scanPass) ownerTranscriptFresh(id string) (bool, error) {
+	ids := []string{id}
+	if strings.HasPrefix(id, scratchpadRefPrefix) {
+		ids = nil
+		for owner := range p.owners[id] {
+			if owner != "" {
+				ids = append(ids, strings.ToLower(owner))
+			}
+		}
+	}
+	projects, err := p.projectDirs()
+	if err != nil {
+		return false, err
+	}
+	for _, owner := range ids {
+		for _, project := range projects {
+			path := filepath.Join(project, owner+".jsonl")
+			info, err := os.Stat(path)
+			if err == nil && p.now.Sub(info.ModTime()) < p.cfg.Age.D() {
+				return true, nil
+			}
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return false, fmt.Errorf("stat owner transcript: %w", err)
+			}
+		}
+	}
+	return false, nil
+}
+
+func (p *scanPass) projectDirs() ([]string, error) {
+	entries, err := os.ReadDir(p.cfg.Projects)
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, entry := range entries {
+		if entry.IsDir() && strings.HasPrefix(entry.Name(), "-") {
+			paths = append(paths, filepath.Join(p.cfg.Projects, entry.Name()))
+		}
+	}
+	return paths, nil
 }
 
 func (p *scanPass) outsideReason(item Candidate, busy bool) string {
@@ -729,7 +825,7 @@ func (p *scanPass) revalidateOutsideAndAct(item *Candidate, slot outsideSlot) (b
 	if err := p.refreshOutsideLinks(); err != nil {
 		return false, err
 	}
-	tree, err := measureOutside(item.Path, procTargets{Inodes: map[inodeKey]struct{}{}, MountDevices: p.procTargets.MountDevices}, p.yield, p.ctx)
+	tree, err := measureOutsideAt(item.Path, procTargets{Inodes: map[inodeKey]struct{}{}, MountDevices: p.procTargets.MountDevices}, p.yield, p.ctx, p.now)
 	if err != nil {
 		return p.handleCandidateError(item, err, "повторная проверка возраста: ")
 	}
@@ -801,7 +897,7 @@ func (p *scanPass) beforeRemoveOutside(item *Candidate, slot outsideSlot, protec
 		*protected = "сомнение: ошибка чтения /proc: " + err.Error()
 		return ErrCandidateProtected
 	}
-	latest, err := measureOutside(item.Path, targets, p.yield, p.ctx)
+	latest, err := measureOutsideAt(item.Path, targets, p.yield, p.ctx, p.now)
 	if err != nil {
 		return err
 	}
@@ -1677,7 +1773,18 @@ type outsideTree struct {
 	Busy              bool
 }
 
-func measureOutside(root string, targets procTargets, yield func(context.Context) error, ctx context.Context) (result outsideTree, retErr error) {
+func measureOutside(root string, targets procTargets, yield func(context.Context) error, ctx context.Context) (outsideTree, error) {
+	return measureOutsideAt(root, targets, yield, ctx, time.Now())
+}
+
+func normalizeOutsideMtime(modified, ctime, now time.Time) time.Time {
+	if modified.After(now) {
+		return ctime
+	}
+	return modified
+}
+
+func measureOutsideAt(root string, targets procTargets, yield func(context.Context) error, ctx context.Context, now time.Time) (result outsideTree, retErr error) {
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return fmt.Errorf("walk %s: %w", path, walkErr)
@@ -1694,11 +1801,13 @@ func measureOutside(root string, targets procTargets, yield func(context.Context
 		if err != nil {
 			return fmt.Errorf("stat %s: %w", path, err)
 		}
-		changed := info.ModTime()
-		if changed.After(result.Modified) {
-			result.Modified = changed
+		ctime := statChangeTime(info)
+		modified := normalizeOutsideMtime(info.ModTime(), ctime, now)
+		changed := modified
+		if modified.After(result.Modified) {
+			result.Modified = modified
 		}
-		if ctime := statChangeTime(info); ctime.After(changed) {
+		if ctime.After(changed) {
 			changed = ctime
 		}
 		if changed.After(result.Changed) {

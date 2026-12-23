@@ -2321,7 +2321,7 @@ func TestOutsideFileChangedBetweenWalkAndRemovalStays(t *testing.T) {
 	if future.Sub(initialChanged) <= c.Age.D() {
 		t.Fatalf("fixture is not old: age=%v", future.Sub(initialChanged))
 	}
-	changed := future.Add(time.Hour)
+	changed := future.Add(-time.Hour)
 	if err := os.Chtimes(file, changed, changed); err != nil {
 		t.Fatal(err)
 	}
