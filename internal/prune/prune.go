@@ -58,7 +58,6 @@ type Candidate struct {
 	Bytes            int64
 	Age              time.Duration
 	Removed          bool
-	Ownerless        bool // a claude-1000/s/<N> no transcript names as its scratchpadDirectory
 }
 type Report struct {
 	Items, Outside []Candidate
@@ -79,33 +78,14 @@ func (r Report) ItemTotals() (deleted, bytes, skipped int64) {
 	return deleted, bytes, skipped
 }
 
-// ReasonScratchpadNoOwner keeps an old claude-1000/s/<N> that no transcript names as its scratchpadDirectory.
-const ReasonScratchpadNoOwner = "хозяин неизвестен: ни один транскрипт не называет этот scratchpad"
-
-// OwnerlessScratchpads counts the claude-1000/s/<N> entries with no owner found, whatever kept them, and their bytes.
-func (r Report) OwnerlessScratchpads() (count, bytes int64) {
-	for _, item := range r.Items {
-		if item.Ownerless {
-			count++
-			bytes += item.Bytes
-		}
-	}
-	return count, bytes
-}
-
-// ReasonIndexRebuilt keeps every claude-1000/s/<N> in a pass that rebuilt a damaged transcript index; removal
-// resumes with the next pass (decision of the master, return 6).
-const ReasonIndexRebuilt = "индекс транскриптов перестроен в этом проходе"
-
 type Hooks struct {
-	Now        func() time.Time
-	Live       func(context.Context) (map[string]bool, error)
-	Yield      func(context.Context) error
-	SetIdle    func() (func() error, error)
-	Tickets    func(context.Context) (map[string]bool, error)
-	Measure    func(context.Context, string) (int64, time.Time, error)
-	References func(context.Context, time.Time, func(context.Context) error) (*References, error)
-	ProcRoot   string
+	Now      func() time.Time
+	Live     func(context.Context) (map[string]bool, error)
+	Yield    func(context.Context) error
+	SetIdle  func() (func() error, error)
+	Tickets  func(context.Context, func(context.Context) error) (map[string]bool, error)
+	Measured func(path string, tree *outsideTree) error // tests watch or replace a measured tree
+	ProcRoot string
 }
 
 // SetThreadIdle sets Linux ioprio on the current OS thread. LockOSThread is required
@@ -242,11 +222,13 @@ func run(ctx context.Context, c Config, h Hooks) (report Report) {
 			}
 		}
 	}()
-	if err := pass.loadLive(); err != nil {
-		report.Err = err
+	if err := pass.refreshLive(); err != nil {
+		if !errors.Is(err, ErrWindowEnded) {
+			report.Err = err
+		}
 		return report
 	}
-	if err := pass.loadReferences(now); err != nil {
+	if err := pass.loadLinks(); err != nil {
 		if !errors.Is(err, ErrWindowEnded) {
 			report.Err = err
 		}
@@ -263,65 +245,15 @@ func run(ctx context.Context, c Config, h Hooks) (report Report) {
 	return report
 }
 
-func (p *scanPass) loadLive() error {
-	if p.hooks.Live == nil {
-		return errors.New("missing liveness checker")
+func (p *scanPass) loadLinks() error {
+	links, err := p.hooks.Tickets(p.ctx, p.yield)
+	if errors.Is(err, ErrWindowEnded) {
+		return ErrWindowEnded
 	}
-	live, err := p.hooks.Live(p.ctx)
-	if err != nil {
-		return fmt.Errorf("live sessions: %w", err)
-	}
-	p.live = live
-	return nil
-}
-
-func (p *scanPass) loadReferences(now time.Time) error {
-	if p.hooks.References != nil {
-		return p.loadIndexedReferences(now)
-	}
-	return p.loadBasicReferences()
-}
-
-func (p *scanPass) loadIndexedReferences(now time.Time) error {
-	refs, err := p.hooks.References(p.ctx, now.Add(-p.cfg.Age.D()), p.yield)
-	if err != nil {
-		if errors.Is(err, ErrWindowEnded) {
-			return ErrWindowEnded
-		}
-		return fmt.Errorf("references: %w", err)
-	}
-	if refs == nil {
-		return errors.New("references: empty snapshot")
-	}
-	p.refs, p.links, p.transcripts, p.owners = refs, refs.TicketIDs(), refs.TranscriptIDs(), refs.ScratchpadOwners()
-	p.indexRebuilt = refs.IndexDropped() != ""
-	return nil
-}
-
-func (p *scanPass) loadBasicReferences() error {
-	if p.hooks.Tickets == nil {
-		return errors.New("missing ticket checker")
-	}
-	links, err := p.hooks.Tickets(p.ctx)
 	if err != nil {
 		return fmt.Errorf("open tickets: %w", err)
 	}
-	p.links, p.index = links, newTranscriptIndex()
-	if err := p.updateIndex(); err != nil {
-		if errors.Is(err, ErrWindowEnded) {
-			return ErrWindowEnded
-		}
-		return fmt.Errorf("transcripts: %w", err)
-	}
-	return nil
-}
-
-// updateIndex brings the pass's own transcript index (no References hook) up to date.
-func (p *scanPass) updateIndex() error {
-	if err := p.index.update(p.ctx, p.cfg.Projects, p.yield); err != nil {
-		return err
-	}
-	p.transcripts, p.owners = p.index.mentions(p.now.Add(-p.cfg.Age.D())), p.index.owners()
+	p.links = links
 	return nil
 }
 
@@ -336,21 +268,19 @@ func newScanPass(ctx context.Context, c Config, h Hooks, now time.Time) scanPass
 }
 
 type scanPass struct {
-	ctx                      context.Context
-	cfg                      Config
-	hooks                    Hooks
-	now                      time.Time
-	inside                   func() bool
-	yield                    func(context.Context) error
-	live, links, transcripts map[string]bool
-	refs                     *References
-	index                    *transcriptIndex
-	owners                   map[string]map[string]bool
-	procTargets              procTargets
-	procErr                  error
-	readDir                  func(string) ([]fs.DirEntry, error) // os.ReadDir; tests replace it
-	indexRebuilt             bool                                // the saved transcript index was dropped this pass
-	pacer                    *pressuredelete.Pacer
+	ctx         context.Context
+	cfg         Config
+	hooks       Hooks
+	now         time.Time
+	inside      func() bool
+	yield       func(context.Context) error
+	links       map[string]bool
+	liveKeys    map[string]bool // live session IDs and the folders they use
+	transcripts ownerTranscripts
+	owners      map[string]map[string]bool
+	procTargets procTargets
+	procErr     error
+	pacer       *pressuredelete.Pacer
 }
 
 func (p *scanPass) guardedYield(ctx context.Context) error {
@@ -369,6 +299,11 @@ func (p *scanPass) guardedYield(ctx context.Context) error {
 }
 
 func (p *scanPass) scan(report *Report) error {
+	targets, procErr := p.collectProcTargets()
+	if errors.Is(procErr, ErrWindowEnded) || errors.Is(procErr, ErrYield) || errors.Is(procErr, context.Canceled) {
+		return procErr
+	}
+	p.procTargets, p.procErr = targets, procErr
 	info, err := os.Lstat(p.cfg.Root)
 	if err != nil {
 		return fmt.Errorf("claude-1000: lstat root: %w", err)
@@ -418,7 +353,7 @@ func (p *scanPass) scanScratchpads(report *Report) error {
 		if !entry.IsDir() || entry.Type()&fs.ModeSymlink != 0 || !scratchpadDirRE.MatchString(entry.Name()) {
 			continue
 		}
-		if err := p.scanOutsideCandidate(outsideSlot{parent: root, name: entry.Name(), id: prefix + entry.Name(), mode: p.cfg.Mode, list: &report.Items}); err != nil {
+		if err := p.scanCandidate(outsideSlot{parent: root, name: entry.Name(), id: prefix + entry.Name(), mode: p.cfg.Mode, session: true, list: &report.Items}); err != nil {
 			return err
 		}
 	}
@@ -450,53 +385,12 @@ func (p *scanPass) scanProject(entry fs.DirEntry, report *Report) error {
 		if !entry.IsDir() || entry.Type()&fs.ModeSymlink != 0 || !uuidRE.MatchString(entry.Name()) {
 			continue
 		}
-		item, err := p.inspectCandidate(project, entry)
-		if item != nil {
-			report.Items = append(report.Items, *item)
-		}
-		if errors.Is(err, ErrWindowEnded) {
-			return ErrWindowEnded
-		}
-		if err != nil {
+		slot := outsideSlot{parent: project, name: entry.Name(), id: entry.Name(), mode: p.cfg.Mode, project: filepath.Base(project), session: true, list: &report.Items}
+		if err := p.scanCandidate(slot); err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-func (p *scanPass) inspectCandidate(project string, entry fs.DirEntry) (*Candidate, error) {
-	path := filepath.Join(project, entry.Name())
-	item := &Candidate{Path: path, ID: entry.Name()}
-	bytes, changed, err := p.measureCandidate(path)
-	if err != nil {
-		if errors.Is(err, ErrWindowEnded) {
-			return nil, ErrWindowEnded
-		}
-		if errors.Is(err, ErrYield) {
-			return nil, err
-		}
-		item.Reason = "ошибка обхода: " + err.Error()
-		return item, nil
-	}
-	item.Bytes, item.Age = bytes, p.now.Sub(changed)
-	item.Reason = eligibleReason(*item, p.cfg.Age.D(), p.live, p.transcripts, p.links)
-	if item.Reason == "" && p.cfg.Mode == ModeLog {
-		item.Reason = "удалил бы"
-	}
-	if item.Reason == "" && p.cfg.Mode == ModeAct {
-		stop, err := p.revalidateAndAct(item, entry.Name(), filepath.Base(project))
-		if err != nil {
-			return nil, err
-		}
-		if stop {
-			return item, ErrWindowEnded
-		}
-	}
-	return item, nil
-}
-
-func (p *scanPass) measureCandidate(path string) (int64, time.Time, error) {
-	return measureWith(p.hooks, path, p.ctx, p.yield)
 }
 
 func (p *scanPass) handleCandidateError(item *Candidate, err error, reason string) (bool, error) {
@@ -524,11 +418,6 @@ func (p *scanPass) handleCandidateError(item *Candidate, err error, reason strin
 
 func (p *scanPass) scanOutside(report *Report) error {
 	parent := filepath.Dir(p.cfg.Root)
-	targets, procErr := collectProcTargets(p.ctx, p.hooks.ProcRoot, filepath.Dir(p.cfg.Root), os.Getuid(), p.yield)
-	if errors.Is(procErr, ErrWindowEnded) || errors.Is(procErr, ErrYield) || errors.Is(procErr, context.Canceled) {
-		return procErr
-	}
-	p.procTargets, p.procErr = targets, procErr
 	if err := p.scanScratchpads(report); err != nil {
 		return err
 	}
@@ -558,7 +447,7 @@ func (p *scanPass) scanOutsideEntry(name string, report *Report) error {
 			return p.scanGlintProbes(path, report)
 		}
 	}
-	return p.scanOutsideCandidate(outsideSlot{parent: filepath.Dir(p.cfg.Root), name: name, id: name, mode: p.cfg.OutsideMode, list: &report.Outside})
+	return p.scanCandidate(outsideSlot{parent: filepath.Dir(p.cfg.Root), name: name, id: name, mode: p.cfg.OutsideMode, session: uuidRE.MatchString(name), list: &report.Outside})
 }
 
 func (p *scanPass) scanGlintProbes(root string, report *Report) error {
@@ -576,7 +465,7 @@ func (p *scanPass) scanGlintProbes(root string, report *Report) error {
 		}
 		slot := outsideSlot{parent: root, name: entry.Name(), id: "glint-probes/" + entry.Name(), mode: p.cfg.OutsideMode, list: &report.Outside}
 		slot.byMtime = !entry.IsDir()
-		if err := p.scanOutsideCandidate(slot); err != nil {
+		if err := p.scanCandidate(slot); err != nil {
 			return err
 		}
 	}
@@ -584,115 +473,119 @@ func (p *scanPass) scanGlintProbes(root string, report *Report) error {
 }
 
 // outsideSlot is one directly removable child of parent; list receives its report line.
-// byMtime ages a loose file in glint-probes by its own mtime (ctime is ignored).
+// session marks a session's own folder: a UUID or claude-1000/s/<N>; project names the parent of a UUID in claude-1000.
+// byMtime ages an entry by mtime alone; otherwise ctime counts too.
 type outsideSlot struct {
-	parent, name, id, mode string
-	byMtime                bool
-	list                   *[]Candidate
+	parent, name, id, mode, project string
+	session, byMtime                bool
+	list                            *[]Candidate
 }
 
-func (s outsideSlot) age(now time.Time, tree outsideTree) time.Duration {
-	if s.byMtime {
-		return now.Sub(tree.Modified)
-	}
-	return now.Sub(tree.Changed)
-}
-
-func (p *scanPass) scanOutsideCandidate(slot outsideSlot) error {
-	path := filepath.Join(slot.parent, slot.name)
-	tree, err := measureOutside(path, p.procTargets, p.yield, p.ctx)
-	item := Candidate{Path: path, ID: slot.id, Bytes: tree.Bytes}
-	scratchpad := strings.HasPrefix(strings.ToLower(slot.id), scratchpadRefPrefix)
-	item.Ownerless = scratchpad && len(p.owners[strings.ToLower(slot.id)]) == 0
-	if err == nil && p.hooks.Measure != nil {
-		if _, _, measureErr := p.hooks.Measure(p.ctx, path); measureErr != nil {
-			err = fmt.Errorf("measure outside candidate: %w", measureErr)
-		}
-	}
-	if err != nil {
-		if errors.Is(err, ErrWindowEnded) || errors.Is(err, ErrYield) {
-			return err
-		}
-		if errors.Is(err, errMountIDUnknown) {
-			item.Reason = "сомнение: ошибка чтения /proc: " + err.Error()
-		} else {
-			item.Reason = "ошибка обхода: " + err.Error()
-		}
-	} else {
-		item.Age = slot.age(p.now, tree)
-		item.Reason = p.outsideReason(item, tree.Busy)
-		if item.Reason == "" && scratchpad {
-			reason, checkErr := p.liveTranscriptReason(item.ID)
-			if checkErr != nil {
-				return checkErr
-			}
-			item.Reason = reason
-		}
+func (p *scanPass) scanCandidate(slot outsideSlot) error {
+	item := Candidate{Path: filepath.Join(slot.parent, slot.name), ID: slot.id}
+	tree, err := p.measure(item.Path, p.procTargets)
+	stop := false
+	switch {
+	case errors.Is(err, ErrWindowEnded) || errors.Is(err, ErrYield):
+		return err
+	case errors.Is(err, errMountIDUnknown):
+		item.Reason = "сомнение: ошибка чтения /proc: " + err.Error()
+	case err != nil:
+		item.Reason = "ошибка обхода: " + err.Error()
+	default:
+		item.Reason = p.keepReason(&item, slot, tree)
 		if item.Reason == "" && slot.mode == ModeLog {
 			item.Reason = "удалил бы"
 		}
-		if item.Reason == "" && slot.mode == ModeAct {
-			stop, actErr := p.revalidateOutsideAndAct(&item, slot)
-			if actErr != nil {
-				return actErr
-			}
-			if stop {
-				*slot.list = append(*slot.list, item)
-				return ErrWindowEnded
+		if item.Reason == "" {
+			if stop, err = p.remove(&item, slot); err != nil {
+				return err
 			}
 		}
 	}
 	*slot.list = append(*slot.list, item)
+	if stop {
+		return ErrWindowEnded
+	}
 	return nil
 }
 
-func (p *scanPass) outsideReason(item Candidate, busy bool) string {
+// keepReason fills the item's size and age and says why it stays; "" lets it go.
+func (p *scanPass) keepReason(item *Candidate, slot outsideSlot, tree outsideTree) string {
+	id := strings.ToLower(item.ID)
+	changed := tree.Changed
+	if slot.session || slot.byMtime {
+		changed = tree.Modified
+	}
+	item.Bytes, item.Age = tree.Bytes, p.now.Sub(changed)
+	if slot.session {
+		if p.liveKeys[id] {
+			return "живая сессия"
+		}
+		fresh, err := p.ownerTranscriptFresh(id)
+		if err != nil {
+			return "сомнение: " + err.Error()
+		}
+		if fresh {
+			return "свежий транскрипт хозяина"
+		}
+	}
 	if item.Age < p.cfg.Age.D() {
 		return "свежее порога"
 	}
-	if reason := p.outsideProtection(item.ID, item.Age); reason != "" {
-		return reason
+	if p.links[id] || outsideTicketLinked(id, p.links) {
+		return "ссылка из открытого тикета"
 	}
 	if p.procErr != nil {
 		return "сомнение: ошибка чтения /proc: " + p.procErr.Error()
 	}
-	if busy {
+	if tree.Busy {
 		return "открытый файл или cwd живого процесса"
 	}
 	return ""
 }
 
-// outsideProtection keeps an entry named by an open ticket. A subagent scratchpad claude-1000/s/<N> also stays
-// while a transcript changed within the age window names it and the entry itself is younger than 2 × age: sessions that
-// check the cleanup list old entries and would keep them forever. It goes only when some main or subagent transcript
-// names it as its scratchpadDirectory and none of those sessions is live: with no such transcript its owner is unknown.
-func (p *scanPass) outsideProtection(id string, age time.Duration) string {
-	id = strings.ToLower(id)
-	if outsideTicketLinked(id, p.links) {
-		return "ссылка из открытого тикета"
-	}
-	if !strings.HasPrefix(id, scratchpadRefPrefix) {
-		return ""
-	}
-	if p.transcripts[id] && age < 2*p.cfg.Age.D() {
-		return "упоминание в свежем транскрипте"
-	}
-	if p.indexRebuilt {
-		return ReasonIndexRebuilt
-	}
-	sessions := p.owners[id]
-	if len(sessions) == 0 {
-		return ReasonScratchpadNoOwner
-	}
-	if sessions[""] {
-		return "сомнение: транскрипт-хозяин без id сессии"
-	}
-	for session := range sessions {
-		if p.live[session] {
-			return "scratchpad живой сессии"
+func (p *scanPass) ownerTranscriptFresh(id string) (bool, error) {
+	ids := []string{id}
+	if strings.HasPrefix(id, scratchpadRefPrefix) {
+		ids = nil
+		for owner := range p.owners[id] {
+			if owner != "" {
+				ids = append(ids, strings.ToLower(owner))
+			}
 		}
 	}
-	return ""
+	projects, err := p.projectDirs()
+	if err != nil {
+		return false, err
+	}
+	for _, owner := range ids {
+		for _, project := range projects {
+			path := filepath.Join(project, owner+".jsonl")
+			info, err := os.Stat(path)
+			if err == nil && p.now.Sub(info.ModTime()) < p.cfg.Age.D() {
+				return true, nil
+			}
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return false, fmt.Errorf("stat owner transcript: %w", err)
+			}
+		}
+	}
+	return false, nil
+}
+
+func (p *scanPass) projectDirs() ([]string, error) {
+	entries, err := os.ReadDir(p.cfg.Projects)
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, entry := range entries {
+		if entry.IsDir() && strings.HasPrefix(entry.Name(), "-") {
+			paths = append(paths, filepath.Join(p.cfg.Projects, entry.Name()))
+		}
+	}
+	return paths, nil
 }
 
 // outsideTicketLinked matches an entry ID (relative to claude-tmp, for example "rev",
@@ -725,267 +618,90 @@ func refParent(ref string) string {
 	return ""
 }
 
-func (p *scanPass) revalidateOutsideAndAct(item *Candidate, slot outsideSlot) (bool, error) {
-	if err := p.refreshOutsideLinks(); err != nil {
-		return false, err
-	}
-	tree, err := measureOutside(item.Path, procTargets{Inodes: map[inodeKey]struct{}{}, MountDevices: p.procTargets.MountDevices}, p.yield, p.ctx)
-	if err != nil {
-		return p.handleCandidateError(item, err, "повторная проверка возраста: ")
-	}
-	item.Bytes, item.Age = tree.Bytes, slot.age(p.now, tree)
-	item.Reason = p.outsideReason(*item, false)
-	if item.Reason != "" {
-		return false, nil
-	}
-	if !p.inside() {
-		item.Reason = "ночное окно закончилось"
-		return true, nil
-	}
-	protected := ""
-	err = removeRootEntryPaced(slot.parent, slot.name, p.yield, p.ctx, func() error {
-		return p.beforeRemoveOutside(item, slot, &protected)
-	}, p.afterUnlinkFor(item, ""))
-	if errors.Is(err, ErrLiveSession) {
-		item.Reason = "живая сессия"
-		return false, nil
-	}
-	if errors.Is(err, ErrCandidateProtected) {
-		item.Reason = protected
-		return false, nil
-	}
-	if err != nil {
-		return p.handleCandidateError(item, err, "ошибка удаления: ")
-	}
-	item.Removed, item.Reason = true, "удалил"
-	return false, nil
-}
-
-func (p *scanPass) refreshOutsideLinks() error {
-	if p.refs != nil {
-		if err := p.refs.Refresh(p.ctx, p.yield); err != nil {
-			return fmt.Errorf("refresh reference snapshot: %w", err)
+// remove deletes the entry unless the recheck right before the deletion finds a reason to keep it.
+func (p *scanPass) remove(item *Candidate, slot outsideSlot) (stop bool, err error) {
+	kept := ""
+	before := func() error {
+		var err error
+		if kept, err = p.recheck(item, slot); err == nil && kept != "" {
+			err = ErrCandidateProtected
 		}
-		p.links, p.transcripts, p.owners = p.refs.TicketIDs(), p.refs.TranscriptIDs(), p.refs.ScratchpadOwners()
-		return nil
-	}
-	links, err := p.hooks.Tickets(p.ctx)
-	if err != nil {
-		return fmt.Errorf("recheck ticket links: %w", err)
-	}
-	p.links = links
-	if err := p.updateIndex(); err != nil {
-		return fmt.Errorf("recheck transcripts: %w", err)
-	}
-	return nil
-}
-
-func (p *scanPass) beforeRemoveOutside(item *Candidate, slot outsideSlot, protected *string) error {
-	if err := p.refreshOutsideLinks(); err != nil {
-		*protected = "сомнение: ошибка чтения ссылок: " + err.Error()
-		return ErrCandidateProtected
-	}
-	if strings.HasPrefix(strings.ToLower(item.ID), scratchpadRefPrefix) {
-		live, err := p.hooks.Live(p.ctx)
-		if err != nil {
-			*protected = "сомнение: живые сессии: " + err.Error()
-			return ErrCandidateProtected
-		}
-		p.live = live
-	}
-	targets, err := collectProcTargets(p.ctx, p.hooks.ProcRoot, filepath.Dir(p.cfg.Root), os.Getuid(), p.yield)
-	if err != nil {
-		if errors.Is(err, ErrWindowEnded) || errors.Is(err, ErrYield) || errors.Is(err, context.Canceled) {
-			return err
-		}
-		*protected = "сомнение: ошибка чтения /proc: " + err.Error()
-		return ErrCandidateProtected
-	}
-	latest, err := measureOutside(item.Path, targets, p.yield, p.ctx)
-	if err != nil {
 		return err
 	}
-	item.Bytes, item.Age = latest.Bytes, slot.age(p.now, latest)
-	if latest.Busy {
-		*protected = "открытый файл или cwd живого процесса"
-		return ErrCandidateProtected
-	}
-	if item.Age < p.cfg.Age.D() {
-		*protected = "свежее порога"
-		return ErrCandidateProtected
-	}
-	if reason := p.outsideProtection(item.ID, item.Age); reason != "" {
-		*protected = reason
-		return ErrCandidateProtected
-	}
-	if strings.HasPrefix(strings.ToLower(item.ID), scratchpadRefPrefix) {
-		reason, err := p.liveTranscriptReason(item.ID)
-		if err != nil {
-			return err
-		}
-		if reason != "" {
-			*protected = reason
-			return ErrCandidateProtected
-		}
-	}
-	if !p.inside() {
-		return ErrWindowEnded
-	}
-	return nil
-}
-
-// liveTranscriptReason is the check of a claude-1000/s/<N> that does not trust the transcript index: it reads the
-// transcripts of live sessions, main and subagent, directly and keeps the entry if one names s/<N> by the rule of
-// eachScratchpadMention, the same as the index, or if they cannot be read. Only the end of the night window and a
-// yield failure are errors.
-func (p *scanPass) liveTranscriptReason(id string) (string, error) {
-	found, err := p.liveTranscriptsName([]byte(strings.TrimPrefix(strings.ToLower(id), scratchpadRefPrefix)))
-	if errors.Is(err, ErrWindowEnded) || errors.Is(err, ErrYield) || errors.Is(err, context.Canceled) {
-		return "", err
-	}
-	if err != nil {
-		return "сомнение: прямая проверка транскриптов живых сессий: " + err.Error(), nil
-	}
-	if found {
-		return "упоминание в транскрипте живой сессии", nil
-	}
-	return "", nil
-}
-
-func (p *scanPass) liveTranscriptsName(name []byte) (bool, error) {
-	paths, err := p.liveTranscriptPaths()
-	if err != nil {
-		return false, err
-	}
-	for _, path := range paths {
-		// A file listed a moment ago that is gone now is an error too: the entry stays.
-		if found, err := transcriptNamesScratchpad(p.ctx, path, name, p.yield); err != nil || found {
-			return found, err
-		}
-	}
-	return false, nil
-}
-
-// liveTranscriptPaths lists the main and subagent transcripts of live sessions; any directory it cannot read is
-// an error (filepath.Glob would hide it).
-func (p *scanPass) liveTranscriptPaths() ([]string, error) {
-	readDir := p.readDir
-	if readDir == nil {
-		readDir = os.ReadDir
-	}
-	live := map[string]bool{}
-	for session, alive := range p.live {
-		if session = strings.ToLower(session); alive && uuidRE.MatchString(session) {
-			live[session] = true
-		}
-	}
-	if len(live) == 0 {
-		return nil, nil
-	}
-	projects, err := readDir(p.cfg.Projects)
-	if err != nil {
-		return nil, fmt.Errorf("read transcript projects %s: %w", p.cfg.Projects, err)
-	}
-	var paths []string
-	for _, project := range projects {
-		if !project.IsDir() || project.Type()&fs.ModeSymlink != 0 {
-			continue
-		}
-		dir := filepath.Join(p.cfg.Projects, project.Name())
-		entries, err := readDir(dir)
-		if err != nil {
-			return nil, fmt.Errorf("read transcript directory %s: %w", dir, err)
-		}
-		for _, entry := range entries {
-			name := strings.ToLower(entry.Name())
-			if entry.Type().IsRegular() && live[strings.TrimSuffix(name, ".jsonl")] && strings.HasSuffix(name, ".jsonl") {
-				paths = append(paths, filepath.Join(dir, entry.Name()))
-			}
-			if !entry.IsDir() || entry.Type()&fs.ModeSymlink != 0 || !live[name] {
-				continue
-			}
-			subagents, err := p.liveSubagentPaths(readDir, filepath.Join(dir, entry.Name()))
-			if err != nil {
-				return nil, err
-			}
-			paths = append(paths, subagents...)
-		}
-	}
-	return paths, nil
-}
-
-func (p *scanPass) liveSubagentPaths(readDir func(string) ([]fs.DirEntry, error), sessionDir string) ([]string, error) {
-	entries, err := readDir(sessionDir)
-	if err != nil {
-		return nil, fmt.Errorf("read session directory %s: %w", sessionDir, err)
-	}
-	var paths []string
-	for _, entry := range entries {
-		if entry.Name() != "subagents" || !entry.IsDir() {
-			continue
-		}
-		dir := filepath.Join(sessionDir, entry.Name())
-		files, err := readDir(dir)
-		if err != nil {
-			return nil, fmt.Errorf("read subagent transcripts %s: %w", dir, err)
-		}
-		for _, file := range files {
-			if file.Type().IsRegular() && strings.HasSuffix(file.Name(), ".jsonl") {
-				paths = append(paths, filepath.Join(dir, file.Name()))
-			}
-		}
-	}
-	return paths, nil
-}
-
-func (p *scanPass) revalidateAndAct(item *Candidate, id, project string) (bool, error) {
-	transcripts := p.transcripts
-	var links map[string]bool
-	var err error
-	if p.refs != nil {
-		if err := p.refs.Refresh(p.ctx, p.yield); err != nil {
-			return false, fmt.Errorf("refresh reference snapshot: %w", err)
-		}
-		links, transcripts = p.refs.TicketIDs(), p.refs.TranscriptIDs()
+	if slot.project != "" {
+		err = removeSessionPaced(p.cfg.Root, slot.project, slot.name, p.yield, p.ctx, before, p.afterUnlinkFor(item))
 	} else {
-		links, err = p.hooks.Tickets(p.ctx)
-		if err != nil {
-			return false, fmt.Errorf("recheck ticket links: %w", err)
-		}
+		err = removeRootEntryPaced(slot.parent, slot.name, p.yield, p.ctx, before, p.afterUnlinkFor(item))
 	}
-	p.links, p.transcripts = links, transcripts
-	bytes, changed, err := p.measureCandidate(item.Path)
-	if err != nil {
-		return p.handleCandidateError(item, err, "повторная проверка возраста: ")
-	}
-	item.Bytes, item.Age = bytes, p.now.Sub(changed)
-	item.Reason = eligibleReason(*item, p.cfg.Age.D(), nil, transcripts, links)
-	if item.Reason != "" {
-		return false, nil
-	}
-	if !p.inside() {
-		item.Reason = "ночное окно закончилось"
-		return true, nil
-	}
-	err = removeSessionPaced(p.cfg.Root, project, id, p.yield, p.ctx, func() error {
-		live, err := p.hooks.Live(p.ctx)
-		if err != nil {
-			return fmt.Errorf("recheck session liveness: %w", err)
-		}
-		if live[strings.ToLower(id)] || live[id] {
-			return ErrLiveSession
-		}
-		return nil
-	}, p.afterUnlinkFor(item, id))
-	if err != nil {
-		if errors.Is(err, ErrLiveSession) {
-			item.Reason = "живая сессия"
-			return false, nil
-		}
+	switch {
+	case err == nil:
+		item.Removed, item.Reason = true, "удалил"
+	case errors.Is(err, ErrLiveSession):
+		item.Reason = "живая сессия"
+	case errors.Is(err, ErrCandidateProtected):
+		item.Reason = kept
+	default:
 		return p.handleCandidateError(item, err, "ошибка удаления: ")
 	}
-	item.Removed, item.Reason = true, "удалил"
 	return false, nil
+}
+
+// recheck reads every condition anew; session liveness comes last, after the slow tree walk.
+func (p *scanPass) recheck(item *Candidate, slot outsideSlot) (string, error) {
+	doubt := func(what string, err error) (string, error) {
+		if errors.Is(err, ErrWindowEnded) || errors.Is(err, ErrYield) || errors.Is(err, context.Canceled) {
+			return "", err
+		}
+		return "сомнение: " + what + ": " + err.Error(), nil
+	}
+	if err := p.loadLinks(); err != nil {
+		return doubt("ошибка чтения ссылок", err)
+	}
+	targets, err := p.collectProcTargets()
+	if err != nil {
+		return doubt("ошибка чтения /proc", err)
+	}
+	tree, err := p.measure(item.Path, targets)
+	if err != nil {
+		return "", err
+	}
+	if err := p.refreshLive(); err != nil {
+		return doubt("живые сессии", err)
+	}
+	if !p.inside() {
+		return "", ErrWindowEnded
+	}
+	return p.keepReason(item, slot, tree), nil
+}
+
+func (p *scanPass) collectProcTargets() (procTargets, error) {
+	return collectProcTargets(p.ctx, p.hooks.ProcRoot, filepath.Dir(p.cfg.Root), os.Getuid(), p.yield)
+}
+
+func (p *scanPass) measure(path string, targets procTargets) (outsideTree, error) {
+	tree, err := measureOutside(path, targets, p.yield, p.ctx, p.now)
+	if err == nil && p.hooks.Measured != nil {
+		err = p.hooks.Measured(path, &tree)
+	}
+	return tree, err
+}
+
+// refreshLive reads the live sessions, the scratchpad owners on disk and the folders the live sessions use.
+func (p *scanPass) refreshLive() error {
+	if p.hooks.Live == nil {
+		return errors.New("missing liveness checker")
+	}
+	live, err := p.hooks.Live(p.ctx)
+	if err != nil {
+		return fmt.Errorf("live sessions: %w", err)
+	}
+	if p.owners, err = ScratchpadOwners(p.cfg.Projects); err != nil {
+		return fmt.Errorf("scratchpad owners: %w", err)
+	}
+	if p.liveKeys, err = p.transcripts.liveKeys(p.cfg.Projects, live, func() error { return p.yield(p.ctx) }); err != nil {
+		return fmt.Errorf("live scratchpads: %w", err)
+	}
+	return nil
 }
 
 func (p *scanPass) afterUnlink(bytes int64) error {
@@ -994,7 +710,8 @@ func (p *scanPass) afterUnlink(bytes int64) error {
 	return p.pacer.Tick(p.ctx)
 }
 
-func (p *scanPass) afterUnlinkFor(item *Candidate, session string) func(int64) error {
+// afterUnlinkFor paces the deletion; after a pressure wait it stops if the entry's session came alive meanwhile.
+func (p *scanPass) afterUnlinkFor(item *Candidate) func(int64) error {
 	return func(bytes int64) error {
 		before := p.pacer.Stats().Waits
 		if err := p.afterUnlink(bytes); err != nil {
@@ -1003,20 +720,11 @@ func (p *scanPass) afterUnlinkFor(item *Candidate, session string) func(int64) e
 		if p.pacer.Stats().Waits == before {
 			return nil
 		}
-		live, err := p.hooks.Live(p.ctx)
-		if err != nil {
+		if err := p.refreshLive(); err != nil {
 			return fmt.Errorf("recheck session liveness after pressure wait: %w", err)
 		}
-		p.live = live
-		if session != "" && (live[strings.ToLower(session)] || live[session]) {
-			item.Reason = "живая сессия"
+		if p.liveKeys[strings.ToLower(item.ID)] {
 			return ErrLiveSession
-		}
-		for owner := range p.owners[strings.ToLower(item.ID)] {
-			if live[strings.ToLower(owner)] || live[owner] {
-				item.Reason = "живая сессия"
-				return ErrLiveSession
-			}
 		}
 		return nil
 	}
@@ -1612,64 +1320,6 @@ func closeDirectoryAfterError(dir *os.File, cause error) error {
 	return cause
 }
 
-func measureWith(h Hooks, path string, ctx context.Context, yield func(context.Context) error) (int64, time.Time, error) {
-	if h.Measure != nil {
-		return h.Measure(ctx, path)
-	}
-	return measure(path, yield, ctx)
-}
-
-func eligibleReason(i Candidate, age time.Duration, live, transcripts, links map[string]bool) string {
-	id := strings.ToLower(i.ID)
-	if live[id] || live[i.ID] {
-		return "живая сессия"
-	}
-	// Свежий транскрипт или упоминание пути — не живой процесс: в отчёте прохода это отдельная причина, чтобы старые папки без процесса не числились живыми (тикет claude-tmp-dead-1215).
-	if transcripts[id] || transcripts[i.ID] {
-		return "свежий транскрипт или упоминание"
-	}
-	if links[id] || links[i.ID] {
-		return "ссылка из открытого тикета"
-	}
-	if i.Age < age {
-		return "свежее порога"
-	}
-	return ""
-}
-
-func measure(root string, yield func(context.Context) error, ctx context.Context) (int64, time.Time, error) {
-	var size int64
-	var newest time.Time
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return fmt.Errorf("walk %s: %w", path, err)
-		}
-		if e := ctx.Err(); e != nil {
-			return e
-		}
-		if yield != nil {
-			if e := yield(ctx); e != nil {
-				return e
-			}
-		}
-		info, e := d.Info()
-		if e != nil {
-			return fmt.Errorf("stat %s: %w", path, e)
-		}
-		if info.ModTime().After(newest) {
-			newest = info.ModTime()
-		}
-		if info.Mode().IsRegular() {
-			size += info.Size()
-		}
-		return nil
-	})
-	if err != nil {
-		return size, newest, fmt.Errorf("measure tree %s: %w", root, err)
-	}
-	return size, newest, nil
-}
-
 // outsideTree: Changed is the newest mtime or ctime in the tree, Modified the newest mtime.
 type outsideTree struct {
 	Bytes             int64
@@ -1677,7 +1327,14 @@ type outsideTree struct {
 	Busy              bool
 }
 
-func measureOutside(root string, targets procTargets, yield func(context.Context) error, ctx context.Context) (result outsideTree, retErr error) {
+func normalizeOutsideMtime(modified, ctime, now time.Time) time.Time {
+	if modified.After(now) {
+		return ctime
+	}
+	return modified
+}
+
+func measureOutside(root string, targets procTargets, yield func(context.Context) error, ctx context.Context, now time.Time) (result outsideTree, retErr error) {
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return fmt.Errorf("walk %s: %w", path, walkErr)
@@ -1694,11 +1351,13 @@ func measureOutside(root string, targets procTargets, yield func(context.Context
 		if err != nil {
 			return fmt.Errorf("stat %s: %w", path, err)
 		}
-		changed := info.ModTime()
-		if changed.After(result.Modified) {
-			result.Modified = changed
+		ctime := statChangeTime(info)
+		modified := normalizeOutsideMtime(info.ModTime(), ctime, now)
+		changed := modified
+		if modified.After(result.Modified) {
+			result.Modified = modified
 		}
-		if ctime := statChangeTime(info); ctime.After(changed) {
+		if ctime.After(changed) {
 			changed = ctime
 		}
 		if changed.After(result.Changed) {

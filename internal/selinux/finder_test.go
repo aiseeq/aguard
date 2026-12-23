@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aiseeq/akit/v2/proc"
 	"golang.org/x/sys/unix"
 )
 
@@ -65,6 +66,9 @@ func session(extra ...fakeProc) []fakeProc {
 	}, extra...)
 }
 
+// strayClaude — подставной claude песочницы внутри graft-heavy команды 101.
+var strayClaude = fakeProc{pid: 105, ppid: 102, sid: 101, start: 1003, comm: "claude", cgroup: agents + "agents-graft.slice/graft-heavy-102.scope", args: "/tmp/decoy/claude"}
+
 func fighter(extra ...fakeProc) []fakeProc {
 	cg := agents + fighterUnit
 	return append([]fakeProc{
@@ -110,6 +114,12 @@ func TestInspectOrigin(t *testing.T) {
 		{name: "системная служба", procs: session(fakeProc{pid: 1404, ppid: 1, sid: 1404, start: 40, comm: "dbus-broker", cgroup: "/system.slice/dbus-broker.service"}), pid: 1404, at: 2000, why: "не из cgroup агентов"},
 		{name: "программа пользователя", procs: session(fakeProc{pid: 1500, ppid: 50, sid: 1500, start: 40, comm: "rg", cgroup: "/user.slice/user-1000.slice/user@1000.service/app.slice/tab(2).scope"}), pid: 1500, at: 2000, why: "не из cgroup агентов"},
 		{name: "claude в терминале пользователя", procs: session(
+			fakeProc{pid: 300, ppid: 90, sid: 300, start: 40, comm: "claude", cgroup: "/user.slice/app.slice/tab(3).scope"},
+			fakeProc{pid: 301, ppid: 300, sid: 301, start: 41, comm: "bash", cgroup: agents + "agents-graft.slice/graft-heavy-301.scope", args: bashArgs}), pid: 301, at: 2000, why: "не в cgroup агента"},
+		{name: "под подставным claude в graft-heavy", procs: session(strayClaude,
+			fakeProc{pid: 106, ppid: 105, sid: 106, start: 1004, comm: "bash", cgroup: agents + "agents-graft.slice/graft-heavy-102.scope", args: bashArgs}), pid: 106, at: 2000, unit: sessionUnit, command: 101},
+		{name: "сам подставной claude", procs: session(strayClaude), pid: 105, at: 2000, unit: sessionUnit, command: 101},
+		{name: "claude без клиента над ним", procs: session(
 			fakeProc{pid: 300, ppid: 50, sid: 300, start: 40, comm: "claude", cgroup: "/user.slice/app.slice/tab(3).scope"},
 			fakeProc{pid: 301, ppid: 300, sid: 301, start: 41, comm: "bash", cgroup: agents + "agents-graft.slice/graft-heavy-301.scope", args: bashArgs}), pid: 301, at: 2000, why: "не в cgroup агента"},
 	} {
@@ -130,6 +140,30 @@ func TestInspectOrigin(t *testing.T) {
 	}
 }
 
+// Имя живого процесса уже не то, что в отказе: его сменил exec.
+func TestInspectRenamedLive(t *testing.T) {
+	for _, tc := range []struct {
+		name, comm string
+		stray      bool
+		command    int
+		why        string
+	}{
+		{name: "exec", comm: "bash", command: 101},
+		{name: "exec из worker", comm: "worker", why: "отказ получил worker"},
+		{name: "exec из worker в claude", comm: "worker", stray: true, why: "отказ получил worker"},
+	} {
+		procs, pid := session(), 103
+		if tc.stray {
+			procs, pid = session(strayClaude), 105
+		}
+		o := fakeFinder(t, procs...).Inspect(Denial{PID: pid, Comm: tc.comm, At: at(2000)})
+		if got := o.Command != nil && o.Command.PID == tc.command; got != (tc.command != 0) || o.Command != nil && tc.command == 0 ||
+			o.Unknown || !strings.Contains(o.Why, tc.why) {
+			t.Errorf("%s: %+v", tc.name, o)
+		}
+	}
+}
+
 // Вся команда бойца в worker-*-command.scope: корня под клиентом нет, команда — сам unit.
 func TestInspectCommandScope(t *testing.T) {
 	o := fakeFinder(t, fakeProc{pid: 400, ppid: 1, sid: 400, start: 5, comm: "rg", cgroup: agents + "worker-x-command.scope", args: "rg"}).Inspect(Denial{PID: 400, At: at(100)})
@@ -142,6 +176,7 @@ func TestInspectCommandScope(t *testing.T) {
 func TestStopRefusesUnsafeTree(t *testing.T) {
 	for name, extra := range map[string]fakeProc{
 		"worker в команде":    {pid: 104, ppid: 102, sid: 101, start: 1003, comm: "worker", cgroup: agents + sessionUnit},
+		"подставной claude":   strayClaude,
 		"claude в команде":    {pid: 104, ppid: 102, sid: 104, start: 1003, comm: "claude", cgroup: agents + sessionUnit},
 		"процесс вне агентов": {pid: 104, ppid: 102, sid: 101, start: 1003, comm: "podman", cgroup: "/user.slice/libpod.scope"},
 		"сеанс вне потомков":  {pid: 104, ppid: 50, sid: 101, start: 1003, comm: "cl", cgroup: agents + sessionUnit},
@@ -163,6 +198,41 @@ func TestStopRefusesUnsafeTree(t *testing.T) {
 	}
 	if r := f.Stop("", Process{PID: 101, Start: "999"}); r.Err == nil {
 		t.Errorf("переиспользованный pid: %+v", r)
+	}
+}
+
+// Процесс другого пользователя в дереве команды: остановки нет, даже если его cgroup — агента.
+func TestStoppableRefusesForeignProcess(t *testing.T) {
+	f := fakeFinder(t, session()...)
+	tree := map[int]proc.Stat{103: {Comm: "k.test"}}
+	if err := f.stoppable(tree); err != nil {
+		t.Fatalf("свой процесс: %v", err)
+	}
+	f.UID++
+	if err := f.stoppable(tree); err == nil || !strings.Contains(err.Error(), "другого пользователя") {
+		t.Fatalf("чужой процесс: %v", err)
+	}
+}
+
+// Процесс сменил имя на worker между сверкой дерева и SIGSTOP: и при вышедшем сроке заморозки его отпускают.
+func TestStopRechecksAfterDeadline(t *testing.T) {
+	procs := session()
+	f := fakeFinder(t, procs...)
+	f.Freeze = time.Nanosecond
+	resumed := false
+	f.signal = func(p Process, sig unix.Signal) error {
+		switch {
+		case sig == unix.SIGKILL:
+			t.Errorf("SIGKILL pid %d", p.PID)
+		case sig == unix.SIGCONT && p.PID == 103:
+			resumed = true
+		case sig == unix.SIGSTOP && p.PID == 103:
+			writeFake(t, f.Root, fakeProc{pid: 103, ppid: 102, sid: 101, start: 1002, comm: "worker", cgroup: agents + sessionUnit})
+		}
+		return nil
+	}
+	if r := f.Stop("", Process{PID: 101, Start: "1000"}); !r.Refused() || !resumed {
+		t.Errorf("%+v, отпущен %v", r, resumed)
 	}
 }
 

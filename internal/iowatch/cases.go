@@ -2,58 +2,53 @@ package iowatch
 
 import (
 	"fmt"
-	"maps"
 	"math"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/aiseeq/aguard/internal/evictors"
 )
 
 // Case — сводка случая фриза: подряд шаги с простоем (Stalled), спокойные промежутки до gap случай
 // не делят. Хранится только сводка: машина за случай и виновники; сырые шаги остаются в буфере.
 type Case struct {
-	UserFreeze         *UserFreeze `json:"user_freeze,omitempty"`
-	DeviceStall        bool        `json:"device_stall,omitempty"`          // признак по посекундному ряду устройства
-	DeviceStallAwaitMS int64       `json:"device_stall_await_ms,omitempty"` // пик среднего ожидания записи за секунду случая
-	BootID             string      `json:"boot_id,omitempty"`
-	Start              time.Time   `json:"start"`  // начало первого шага с простоем
-	End                time.Time   `json:"end"`    // конец последнего шага с простоем
-	DurMS              int64       `json:"dur_ms"` // End − Start, по стене
-	IdleMS             int64       `json:"idle_ms"`
-	PeakMS             int64       `json:"peak_ms"` // наибольший простой шага
-	BtrfsCommitMaxMS   int64       `json:"btrfs_commit_max_ms,omitempty"`
-	VRateMin           *float64    `json:"vrate_min,omitempty"`
-	VRateBeforeCase    *float64    `json:"vrate_before_case,omitempty"`
-	IOFullMS           int64       `json:"io_full_ms,omitempty"`
-	IOSomeMS           int64       `json:"io_some_ms,omitempty"`
-	MemFullMS          int64       `json:"mem_full_ms,omitempty"`
-	MemSomeMS          int64       `json:"mem_some_ms,omitempty"`
-	SwapIn             int64       `json:"swapin,omitempty"` // страниц
-	SwapOut            int64       `json:"swapout,omitempty"`
-	Majflt             int64       `json:"majflt,omitempty"`
-	ReadB              int64       `json:"rd_b,omitempty"`
-	WriteB             int64       `json:"wr_b,omitempty"`
-	BusyMS             int64       `json:"busy_ms,omitempty"`    // занятость устройства (io_ticks)
-	RAwaitMS           int64       `json:"r_await_ms,omitempty"` // среднее ожидание операции чтения
-	WAwaitMS           int64       `json:"w_await_ms,omitempty"`
-	InFlight           int64       `json:"inflight,omitempty"` // наибольшая очередь устройства
-	Flushes            int64       `json:"flushes,omitempty"`
-	FlushMS            int64       `json:"flush_ms,omitempty"`
-	DiscardOps         int64       `json:"discard_ops,omitempty"`
-	DiscardMS          int64       `json:"discard_ms,omitempty"` // сумма задержек discard-запросов, не время занятости устройства
-	Dirty              int64       `json:"dirty,omitempty"`      // наибольшие Dirty и Writeback за окно виновников, байт
-	Writeback          int64       `json:"writeback,omitempty"`
+	DeviceStall        bool      `json:"device_stall,omitempty"`          // признак по посекундному ряду устройства
+	DeviceStallAwaitMS int64     `json:"device_stall_await_ms,omitempty"` // пик среднего ожидания записи за секунду случая
+	Start              time.Time `json:"start"`                           // начало первого шага с простоем
+	End                time.Time `json:"end"`                             // конец последнего шага с простоем
+	DurMS              int64     `json:"dur_ms"`                          // End − Start, по стене
+	IdleMS             int64     `json:"idle_ms"`
+	PeakMS             int64     `json:"peak_ms"` // наибольший простой шага
+	BtrfsCommitMaxMS   int64     `json:"btrfs_commit_max_ms,omitempty"`
+	VRateMin           *float64  `json:"vrate_min,omitempty"`
+	VRateBeforeCase    *float64  `json:"vrate_before_case,omitempty"`
+	IOFullMS           int64     `json:"io_full_ms,omitempty"`
+	IOSomeMS           int64     `json:"io_some_ms,omitempty"`
+	MemFullMS          int64     `json:"mem_full_ms,omitempty"`
+	MemSomeMS          int64     `json:"mem_some_ms,omitempty"`
+	SwapIn             int64     `json:"swapin,omitempty"` // страниц
+	SwapOut            int64     `json:"swapout,omitempty"`
+	Majflt             int64     `json:"majflt,omitempty"`
+	ReadB              int64     `json:"rd_b,omitempty"`
+	WriteB             int64     `json:"wr_b,omitempty"`
+	BusyMS             int64     `json:"busy_ms,omitempty"`    // занятость устройства (io_ticks)
+	RAwaitMS           int64     `json:"r_await_ms,omitempty"` // среднее ожидание операции чтения
+	WAwaitMS           int64     `json:"w_await_ms,omitempty"`
+	InFlight           int64     `json:"inflight,omitempty"` // наибольшая очередь устройства
+	Flushes            int64     `json:"flushes,omitempty"`
+	FlushMS            int64     `json:"flush_ms,omitempty"`
+	DiscardOps         int64     `json:"discard_ops,omitempty"`
+	DiscardMS          int64     `json:"discard_ms,omitempty"` // сумма задержек discard-запросов, не время занятости устройства
+	Dirty              int64     `json:"dirty,omitempty"`      // наибольшие Dirty и Writeback за окно виновников, байт
+	Writeback          int64     `json:"writeback,omitempty"`
 	// Quiet — обмен с диском за случай меньше quiet_bytes и memory full меньше половины случая: простой без трафика
-	// (одна задача ждёт датчик, как thinkfan) — PSI считает его 100 % full, а машина не стоит. В письма не идёт.
+	// (одна задача ждёт датчик, как thinkfan) — PSI считает его 100 % full, а машина не стоит.
 	// Простой памяти без обмена (reclaim, сжатие) — не тихий: у 219 тихих случаев от 1 с по cases.jsonl на 10.11
 	// доля memory full не выше 31 % (io-memory-only-quiet).
 	Quiet bool `json:"quiet,omitempty"`
 	// Capped — ожидание под потолком io.max, а не фриз (cappedWait): только у случаев от case_min. OutsideIdleMS —
 	// максимум суммы полных PSI-дельт каждой cgroup вне потолка по detail-интервалам, пересекающим случай; может быть больше DurMS.
-	// В письма и в счёт фризов не идёт.
+	// В счёт фризов не идёт.
 	Capped        bool  `json:"capped,omitempty"`
 	OutsideIdleMS int64 `json:"outside_idle_ms,omitempty"`
 	NeighborHarm  bool  `json:"neighbor_harm,omitempty"` // при упоре: вне него majflt или swapin достигли порога
@@ -62,111 +57,13 @@ type Case struct {
 	Waiting bool `json:"waiting,omitempty"`
 	// OtherBusyMS — занятость остальных дисков: сумма по шагам, на шаге — самый занятый. OtherDisk — системный диск простаивал, а другой
 	// работал: /proc/pressure/io общий на машину, а фризы на диске агентов пользователю не мешают (его слово 22.12.2026).
-	OtherBusyMS int64     `json:"other_busy_ms,omitempty"`
-	OtherDisk   bool      `json:"other_disk,omitempty"`
-	Culprits    *Culprit  `json:"culprits,omitempty"` // только у случаев от case_min
-	Sudo        *SudoInfo `json:"sudo,omitempty"`
-	ForeignSudo *SudoInfo `json:"foreign_sudo,omitempty"`
-	// OwnerOffline — хозяин случая был не в сети, когда маршрут решал (ioroute): засев после перезапуска повторяет
-	// тогдашнее решение, а не по сессиям в сети сейчас.
-	OwnerOffline bool `json:"owner_offline,omitempty"`
-	AlertRouted  bool `json:"alert_routed,omitempty"`
+	OtherBusyMS int64    `json:"other_busy_ms,omitempty"`
+	OtherDisk   bool     `json:"other_disk,omitempty"`
+	Culprits    *Culprit `json:"culprits,omitempty"` // только у случаев от case_min
 }
 
-// UserFreeze is an observed user-visible freeze. It is deliberately independent of
-// the machine-wide PSI case counters and carries only the evidence needed by reports.
-type UserFreeze struct {
-	Sources      []UserFreezeSource  `json:"sources"`
-	InputAgeMS   *int64              `json:"input_age_ms,omitempty"`
-	InputUnknown bool                `json:"input_unknown,omitempty"`
-	Machine      []MachineSecond     `json:"machine,omitempty"`
-	Evidence     *UserFreezeEvidence `json:"evidence,omitempty"`
-	evictors.FreezeGaps
-	Evictors            []UserFreezeEvictor `json:"evictors,omitempty"`
-	EvictorLoadError    string              `json:"evictor_load_error,omitempty"`
-	EvictorTimesMissing bool                `json:"evictor_times_missing,omitempty"`
-	Overlaps            []time.Time         `json:"overlaps,omitempty"`
-	RoutedWith          []time.Time         `json:"routed_with,omitempty"` // начала машинных случаев, ушедших в письме о фризе
-	SnapshotComplete    bool                `json:"snapshot_complete,omitempty"`
-	Routed              bool                `json:"routed,omitempty"`
-	Unsent              bool                `json:"unsent,omitempty"` // Routed без письма: давний
-}
-
-// UserFreezeEvidence summarizes detailed cgroup and process deltas in the freeze window.
-type UserFreezeEvidence struct {
-	// Bounds of the actual detail samples, distinct from the requested window.
-	FirstDetail   time.Time        `json:"first_detail,omitzero"`
-	LastDetail    time.Time        `json:"last_detail,omitzero"`
-	Partial       bool             `json:"partial,omitempty"`
-	From          time.Time        `json:"from"`
-	To            time.Time        `json:"to"`
-	CgroupSwapIn  []Ranked         `json:"cgroup_swapin,omitempty"`
-	SwapInPaths   map[string]int64 `json:"swapin_paths,omitempty"` // full paths, before display name grouping
-	CgroupSwapOut []Ranked         `json:"cgroup_swapout,omitempty"`
-	ProcessMajflt []Ranked         `json:"process_majflt,omitempty"`
-}
-
-// UserFreezeEvictor records a candidate's total and last match in the freeze lookback.
-type UserFreezeEvictor = evictors.TimedRow
-
-type UserFreezeSource struct {
-	Kind     string    `json:"kind"` // kwin or psi
-	At       time.Time `json:"at"`
-	Cgroup   string    `json:"cgroup,omitempty"`
-	Resource string    `json:"resource,omitempty"`
-	FullMS   int64     `json:"full_ms,omitempty"`
-}
-
-// CloneCases detaches mutable user-freeze evidence from cases shared with background writers or socket clients.
-// Evictors of a completed snapshot are shared: they are replaced as a whole, never edited in place.
-func CloneCases(cases []Case) []Case {
-	out := slices.Clone(cases)
-	for i := range out {
-		if cases[i].UserFreeze == nil {
-			continue
-		}
-		uf := *cases[i].UserFreeze
-		uf.SwapInGaps = maps.Clone(uf.SwapInGaps)
-		uf.SwapInAfter = maps.Clone(uf.SwapInAfter)
-		uf.SwapInNext = maps.Clone(uf.SwapInNext)
-		uf.Sources = slices.Clone(uf.Sources)
-		uf.Machine = slices.Clone(uf.Machine)
-		for j := range uf.Machine {
-			row := &uf.Machine[j]
-			if row.VRateMin != nil {
-				row.VRateMin = new(*row.VRateMin)
-			}
-			if row.VRateLast != nil {
-				row.VRateLast = new(*row.VRateLast)
-			}
-			if row.SwapOut != nil {
-				row.SwapOut = new(*row.SwapOut)
-			}
-		}
-		if uf.Evidence != nil {
-			evidence := *uf.Evidence
-			evidence.CgroupSwapIn = slices.Clone(evidence.CgroupSwapIn)
-			evidence.SwapInPaths = maps.Clone(evidence.SwapInPaths)
-			evidence.CgroupSwapOut = slices.Clone(evidence.CgroupSwapOut)
-			evidence.ProcessMajflt = slices.Clone(evidence.ProcessMajflt)
-			uf.Evidence = &evidence
-		}
-		if !uf.SnapshotComplete { // готовый список больше не правят, только заменяют целиком: копия всей истории — 70 МБ на ответ
-			uf.Evictors = slices.Clone(uf.Evictors)
-			for j := range uf.Evictors {
-				uf.Evictors[j].Victims = slices.Clone(uf.Evictors[j].Victims)
-			}
-		}
-		uf.Overlaps = slices.Clone(uf.Overlaps)
-		uf.RoutedWith = slices.Clone(uf.RoutedWith)
-		if uf.InputAgeMS != nil {
-			age := *uf.InputAgeMS
-			uf.InputAgeMS = &age
-		}
-		out[i].UserFreeze = &uf
-	}
-	return out
-}
+// CloneCases detaches a case slice shared with background writers or socket clients.
+func CloneCases(cases []Case) []Case { return slices.Clone(cases) }
 
 // graftParentChain returns the live chain captured when a graft scope first appeared in a detail pass.
 func graftParentChain(main string, details []Step) []Process {
@@ -191,21 +88,6 @@ func graftKindForCase(main string, details []Step) string {
 		}
 	}
 	return ""
-}
-
-// SudoInfo — команда, запущенная из root logind session.
-type SudoInfo struct {
-	Command    string    `json:"command"`
-	TTY        string    `json:"tty,omitempty"`
-	PWD        string    `json:"pwd,omitempty"`
-	User       string    `json:"user,omitempty"`
-	Owner      string    `json:"owner,omitempty"`
-	OwnerLabel string    `json:"owner_label,omitempty"`
-	Session    string    `json:"session,omitempty"`
-	BootID     string    `json:"boot_id,omitempty"`
-	OpenedAt   time.Time `json:"opened_at,omitzero"`
-	//nolint:json-ignored-field-lost-in-roundtrip Close time is only used by the transient sudo lookup cache.
-	ClosedAt time.Time `json:"-"`
 }
 
 // Culprit — виновники случая за окно From..End: до caseTop имён на меру.
@@ -484,116 +366,6 @@ func (r *Recorder) Attach(series *Series, live *Live) {
 
 // Pressure reports whether a fast step currently belongs to an open case.
 func (r *Recorder) Pressure() bool { return r.open != nil }
-
-// FreezeEvidence sums the same detail deltas as a machine case, without picking a culprit.
-// An empty ring (for example after restart) is distinct from a measured quiet window.
-func (r *Recorder) FreezeEvidence(from, to time.Time) *UserFreezeEvidence {
-	return r.ExtendFreezeEvidence(from, to, nil)
-}
-
-// ExtendFreezeEvidence recomputes an expanding window while the original
-// samples are available. After a restart or ring eviction, only add deltas
-// outside the saved sample range. The saved rankings may already be capped.
-func (r *Recorder) ExtendFreezeEvidence(from, to time.Time, saved *UserFreezeEvidence) *UserFreezeEvidence {
-	details := r.ring.Details(from, to)
-	if len(details) == 0 && saved == nil {
-		return nil
-	}
-	e := &UserFreezeEvidence{From: from, To: to, SwapInPaths: make(map[string]int64)}
-	if saved != nil && (saved.Partial || !containsDetailAt(details, saved.FirstDetail)) {
-		e.Partial = true
-		e.FirstDetail, e.LastDetail = saved.FirstDetail, saved.LastDetail
-		if e.LastDetail.IsZero() {
-			// Older snapshots only tell us which window was requested.
-			e.LastDetail = saved.To
-		}
-		details = withoutSavedDetails(details, saved.From, e.LastDetail)
-		maps.Copy(e.SwapInPaths, saved.SwapInPaths)
-	}
-	sum := SumCulprits(details)
-	if e.Partial {
-		// Group all saved paths before taking the top 15. A former runner-up
-		// can move to the top when the window grows.
-		previous := make(map[string]int64)
-		for path, pages := range saved.SwapInPaths {
-			previous[CgroupName(path)] += pages
-		}
-		// Older snapshots may include ranked pages without path information.
-		for i := range saved.CgroupSwapIn {
-			row := &saved.CgroupSwapIn[i]
-			previous[row.Name] = max(previous[row.Name], row.Value)
-		}
-		for name, pages := range previous {
-			sum.CgroupSwapIn[name] += pages
-		}
-		addSavedRanks(sum.CgroupSwapOut, saved.CgroupSwapOut)
-		addSavedRanks(sum.ProcMajflt, saved.ProcessMajflt)
-	}
-	for i := range details {
-		step := &details[i]
-		if e.FirstDetail.IsZero() || step.At.Before(e.FirstDetail) {
-			e.FirstDetail = step.At
-		}
-		if step.At.After(e.LastDetail) {
-			e.LastDetail = step.At
-		}
-		for j := range step.Cgroups {
-			g := &step.Cgroups[j]
-			if g.SwapIn > 0 {
-				e.SwapInPaths[g.Path] += g.SwapIn
-			}
-		}
-	}
-	// A newly requested prefix can be lost even with every old sample still present.
-	e.Partial = e.Partial || from.Before(r.ring.retainedFrom)
-	e.CgroupSwapIn = Rank(sum.CgroupSwapIn, 15)
-	e.CgroupSwapOut = Rank(sum.CgroupSwapOut, 15)
-	e.ProcessMajflt = Rank(sum.ProcMajflt, 15)
-	return e
-}
-
-func containsDetailAt(details []Step, at time.Time) bool {
-	for i := range details {
-		if details[i].At.Equal(at) {
-			return true
-		}
-	}
-	return false
-}
-
-func withoutSavedDetails(details []Step, savedFrom, lastDetail time.Time) []Step {
-	kept := details[:0]
-	for i := range details {
-		step := &details[i]
-		if step.At.After(savedFrom) && !step.At.After(lastDetail) {
-			continue
-		}
-		kept = append(kept, *step)
-	}
-	return kept
-}
-
-func addSavedRanks(sum map[string]int64, saved []Ranked) {
-	for _, row := range saved {
-		sum[row.Name] += row.Value
-	}
-}
-
-// PendingCaseOverlap reports whether an open or detail-queued machine case may
-// overlap the supplied interval. Such cases have not yet been returned by Step.
-func (r *Recorder) PendingCaseOverlap(from, to time.Time) (open, queued bool) {
-	if r.open != nil && r.open.start.Before(to) && r.open.last.After(from) {
-		open = true
-	}
-	for i := range r.waiting {
-		c := &r.waiting[i]
-		if c.Start.Before(to) && c.End.After(from) {
-			queued = true
-			break
-		}
-	}
-	return open, queued
-}
 
 // Step кладёт быстрый шаг; готовые случаи (с виновниками) возвращаются.
 func (r *Recorder) Step(s Step) []Case {
@@ -1032,7 +804,7 @@ func resolveCaseMain(c *Case, sum *Culprits, wrappers []string) {
 		return
 	}
 	c.Culprits.Main = main
-	c.Sudo, c.Culprits.MainIOWrite = nil, 0
+	c.Culprits.MainIOWrite = 0
 	c.Culprits.GraftKind, c.Culprits.ParentChain = "", nil
 	c.Culprits.MainValue, c.Culprits.MainWrite, c.Culprits.MainRead = cgroupMetrics(sum, main)
 	if writeFromIOStat {
@@ -1189,11 +961,6 @@ func (c *Culprit) knownCgroupPaths() map[string]string {
 		rememberCgroupPath(paths, item.Name)
 	}
 	return paths
-}
-
-// CgroupPath returns the unique full path recorded for a displayed name in the case.
-func (c *Culprit) CgroupPath(name string) string {
-	return c.knownCgroupPaths()[name]
 }
 
 // FsyncOverage is the known btrfs transaction commit that io.stat charges to an fsync caller.

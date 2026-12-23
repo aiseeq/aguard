@@ -7,14 +7,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/cgroupstats"
-	"github.com/aiseeq/aguard/internal/evictors"
-	"github.com/aiseeq/akit/v2/proc"
 )
 
 // cgroupLeavesEvery — как часто дерево cgroup обходится заново без повода: лист мог получить
@@ -33,7 +30,6 @@ const filePagesMin = 1 << 20
 // короткий scope иначе не попал бы в итог совсем.
 type cgroupReader struct {
 	root        string
-	userSlice   string
 	devices     []string // major:minor: диск и dm поверх него, см. blockDevices
 	leaves      []string
 	graftLeaves []string // graft-heavy scopes; refreshed with leaves, not scanned on each detail pass
@@ -45,23 +41,20 @@ type cgroupReader struct {
 	groups      map[string]*cgroupEntry
 	buf         []byte
 	ioScr       [][ioFields]int64
-	capFiles    map[string]*cachedFile       // io.max листьев и предков по пути от root
-	capPass     map[string]Cap               // потолок папки в текущем проходе
-	readStatus  func(string) ([]byte, error) // replaceable in tests
+	capFiles    map[string]*cachedFile // io.max листьев и предков по пути от root
+	capPass     map[string]Cap         // потолок папки в текущем проходе
 }
 
 type cgroupEntry struct {
 	ioStat, memStat, ioPSI, memPSI, cpuStat cachedFile
 	io                                      [][ioFields]int64 // накопительные по устройствам
 	swapIn, swapOut, majflt                 int64
-	swapCurrent                             cachedFile
 	ioFull, memFull, cpuUS                  int64
-	anonKnown                               bool
 	primed                                  bool // false — первое чтение только запоминает; новый лист — с нулей
 }
 
 func newCgroupReader(root string, devices []string) *cgroupReader {
-	return &cgroupReader{root: root, devices: devices, groups: map[string]*cgroupEntry{}, emptyStats: map[string]*cgroupEntry{}, userSlice: fmt.Sprintf("user.slice/user-%d.slice/", os.Getuid()), inner: map[string]time.Time{},
+	return &cgroupReader{root: root, devices: devices, groups: map[string]*cgroupEntry{}, emptyStats: map[string]*cgroupEntry{}, inner: map[string]time.Time{},
 		buf: make([]byte, 8192), ioScr: make([][ioFields]int64, len(devices)), capFiles: map[string]*cachedFile{}, capPass: map[string]Cap{}}
 }
 
@@ -77,7 +70,7 @@ func (r *cgroupReader) close() {
 }
 
 func (g *cgroupEntry) close() {
-	for _, f := range []*cachedFile{&g.ioStat, &g.memStat, &g.ioPSI, &g.memPSI, &g.cpuStat, &g.swapCurrent} {
+	for _, f := range []*cachedFile{&g.ioStat, &g.memStat, &g.ioPSI, &g.memPSI, &g.cpuStat} {
 		f.close()
 	}
 }
@@ -139,12 +132,6 @@ func (r *cgroupReader) read(s *Step) (skipped, err error) {
 			}
 			s.Cgroups = append(s.Cgroups, item)
 		}
-		err = r.addMemoryGroup(s, rel, g, item.AnonB)
-		if err != nil {
-			if failed++; first == nil {
-				first = err
-			}
-		}
 	}
 	emptyComplete, emptyFailed, emptyFirst := r.readEmptyPages(s, totals)
 	complete = complete && emptyComplete
@@ -167,8 +154,7 @@ func (r *cgroupReader) readEmptyPages(s *Step, totals *CgroupPageTotals) (comple
 	for _, rel := range r.emptyLeaves {
 		f := r.emptyStats[rel]
 		if f == nil {
-			f = &cgroupEntry{memStat: cachedFile{path: filepath.Join(r.root, rel, "memory.stat")},
-				swapCurrent: cachedFile{path: filepath.Join(r.root, rel, "memory.swap.current")}}
+			f = &cgroupEntry{memStat: cachedFile{path: filepath.Join(r.root, rel, "memory.stat")}}
 			r.emptyStats[rel] = f
 		}
 		var data []byte
@@ -191,14 +177,6 @@ func (r *cgroupReader) readEmptyPages(s *Step, totals *CgroupPageTotals) (comple
 				first = fmt.Errorf("memory.stat %s: %w", rel, e)
 			}
 			continue
-		}
-		if strings.HasPrefix(rel, r.userSlice) {
-			f.anonKnown = m.anonKnown
-			if addErr := r.addMemoryGroup(s, rel, f, m.anon); addErr != nil {
-				if failed++; first == nil {
-					first = addErr
-				}
-			}
 		}
 		if !m.fileDirtyKnown || !m.fileWritebackKnown {
 			complete = false
@@ -223,120 +201,8 @@ func cgroupActive(g Cgroup) bool {
 	return g.ReadBytes|g.WriteBytes|g.ReadOps|g.WriteOps|g.SwapIn|g.SwapOut|g.Majflt|g.IOFullUS|g.MemFullUS|g.CPUUS != 0
 }
 
-// Anon remains a candidate machine-wide. A missing swap reading breaks the
-// pair of samples, so returning counters cannot look like growth from zero.
-func (r *cgroupReader) addMemoryGroup(s *Step, rel string, entry *cgroupEntry, anon int64) error {
-	group := evictors.Group{Path: "/" + rel, Anon: anon, AnonMissing: !entry.anonKnown}
-	var err error
-	if strings.HasPrefix(rel, r.userSlice) {
-		group.Session = isAgentScope(rel)
-		var data []byte
-		if r.buf, data, err = entry.swapCurrent.read(r.buf); err == nil {
-			group.Swap, err = parseIntBytes(bytes.TrimSpace(data))
-		}
-		group.SwapMissing = err != nil
-	}
-	s.memoryGroups = append(s.memoryGroups, group)
-	if missingCgroupFile(err) {
-		entry.swapCurrent.close()
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("memory.swap.current %s: %w", rel, err)
-	}
-	return nil
-}
-
 func missingCgroupFile(err error) bool {
 	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENODEV)
-}
-
-// isAgentScope recognizes cl sessions and worker jobs with a routable unit.
-func isAgentScope(rel string) bool {
-	unit := proc.ServiceUnit(rel)
-	if strings.HasPrefix(unit, "worker-job-") && len(unit) > len("worker-job-.service") {
-		return true
-	}
-	if filepath.Base(filepath.Dir(rel)) != "agents.slice" {
-		return false
-	}
-	_, _, ok := proc.ScopeName(filepath.Base(rel))
-	return ok
-}
-
-// processSource chooses the member with greatest RssAnon for an eligible changed cgroup.
-func (r *cgroupReader) processSource(path, procRoot string) (string, error) {
-	rel := strings.TrimPrefix(path, string(filepath.Separator))
-	b, err := os.ReadFile(filepath.Join(r.root, rel, "cgroup.procs"))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENODEV) {
-			return "", nil
-		}
-		return "", fmt.Errorf("cgroup.procs %s: %w", path, err)
-	}
-	name, maxAnon := "", int64(-1)
-	for field := range strings.FieldsSeq(string(b)) {
-		pid, err := strconv.Atoi(field)
-		if err != nil {
-			return "", fmt.Errorf("cgroup.procs %s: pid %q: %w", path, field, err)
-		}
-		statusPath := filepath.Join(procRoot, strconv.Itoa(pid), "status")
-		readStatus := r.readStatus
-		if readStatus == nil {
-			readStatus = os.ReadFile
-		}
-		data, err := readStatus(statusPath)
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
-			continue
-		}
-		if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
-			continue
-		}
-		if err != nil {
-			return "", fmt.Errorf("/proc/%d/status: %w", pid, err)
-		}
-		process, anon, err := parseStatusAnon(data)
-		// A process with incomplete status is not a usable source; try its peers.
-		//nolint:silent-error-handling // Other members may have readable complete status files
-		if err != nil {
-			continue
-		}
-		if anon > maxAnon {
-			name, maxAnon = process, anon
-		}
-	}
-	return name, nil
-}
-
-func parseStatusAnon(data []byte) (string, int64, error) {
-	name := ""
-	var anon int64 = -1
-	for line := range strings.SplitSeq(string(data), "\n") {
-		key, value, ok := strings.Cut(line, ":")
-		if !ok {
-			continue
-		}
-		switch key {
-		case "Name":
-			name = strings.TrimSpace(value)
-		case "RssAnon":
-			fields := strings.Fields(value)
-			if len(fields) < 1 {
-				return "", 0, fmt.Errorf("RssAnon без значения")
-			}
-			n, err := strconv.ParseInt(fields[0], 10, 64)
-			if err != nil {
-				return "", 0, fmt.Errorf("RssAnon: %w", err)
-			}
-			anon = n
-		}
-	}
-	if name == "" || anon < 0 {
-		return "", 0, fmt.Errorf("нет Name или RssAnon")
-	}
-	// name is a substring of the converted status file. Candidates can live in
-	// the recorder and aggregates for hours, so don't retain the whole status.
-	return strings.Clone(name), anon, nil
 }
 
 // treeChanged — у какой-то внутренней папки сменилось время изменения (создан или удалён потомок).
@@ -375,7 +241,7 @@ func (r *cgroupReader) refresh(now time.Time) error {
 			}
 			file := func(name string) cachedFile { return cachedFile{path: filepath.Join(base, name)} }
 			r.groups[rel] = &cgroupEntry{ioStat: file("io.stat"), memStat: file("memory.stat"), ioPSI: file("io.pressure"),
-				memPSI: file("memory.pressure"), cpuStat: file("cpu.stat"), swapCurrent: file("memory.swap.current"), io: make([][ioFields]int64, len(r.devices)),
+				memPSI: file("memory.pressure"), cpuStat: file("cpu.stat"), io: make([][ioFields]int64, len(r.devices)),
 				primed: r.newEmpty[rel] || created}
 		}
 	}
@@ -488,7 +354,6 @@ func (r *cgroupReader) readGroup(rel string, g *cgroupEntry) (Cgroup, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return item, fmt.Errorf("cpu.stat %s: %w", rel, err)
 	}
-	g.anonKnown = mem.anonKnown
 	item.AnonB = mem.anon
 	item.FileDirty, item.FileWriteback = mem.fileDirty, mem.fileWriteback
 	if g.primed {
@@ -592,7 +457,7 @@ func maxDelta(cur, prev [][ioFields]int64, field int) int64 {
 // memStat — нужное из memory.stat листа: счётчики свопа и majflt, моментальный anon (байт).
 type memStat struct {
 	swapIn, swapOut, majflt, anon, fileDirty, fileWriteback int64
-	anonKnown, fileDirtyKnown, fileWritebackKnown           bool
+	fileDirtyKnown, fileWritebackKnown                      bool
 }
 
 // parseMemStat — pswpin, pswpout, pgmajfault и anon из memory.stat.
@@ -611,7 +476,7 @@ func parseMemStat(data []byte) (memStat, error) {
 		case bytes.Equal(key, []byte("file_writeback")):
 			m.fileWriteback, m.fileWritebackKnown = value, true
 		case bytes.Equal(key, []byte("anon")):
-			m.anon, m.anonKnown = value, true
+			m.anon = value
 		}
 	})
 	return m, err

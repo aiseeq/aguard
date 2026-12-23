@@ -15,7 +15,7 @@ import (
 func TestAnswerStreamMatchesMarshal(t *testing.T) {
 	at := time.Date(2026, 11, 27, 6, 27, 0, 0, time.UTC)
 	cover := &CoverRecord{}
-	many := []Case{{BootID: "freeze <&>", Start: at, End: at.Add(time.Second)}, {BootID: "stall", Start: at}, {}}
+	many := []Case{{Culprits: &Culprit{Main: "freeze <&>"}, Start: at, End: at.Add(time.Second)}, {Culprits: &Culprit{Main: "stall"}, Start: at}, {}}
 	mem := int64(3 << 10)
 	rows := []MachineSecondFileRow{{GraftSliceMem: &mem}, {}}
 	for _, tc := range []struct {
@@ -85,7 +85,7 @@ func BenchmarkAnswerSeriesMaterializedVsStream(b *testing.B) {
 func TestAnswerStreamMemory(t *testing.T) {
 	cases := make([]Case, 20000)
 	for i := range cases {
-		cases[i] = Case{BootID: strings.Repeat("k", 200), Start: time.Unix(int64(i), 0).UTC()}
+		cases[i] = Case{Culprits: &Culprit{Main: strings.Repeat("k", 200)}, Start: time.Unix(int64(i), 0).UTC()}
 	}
 	rows := make([]MachineSecondFileRow, 20000)
 	seriesSource := make(SeriesRows, 20000)

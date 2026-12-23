@@ -66,22 +66,16 @@ func NewCoverer(rec CoverRecord, now time.Time) *Coverer {
 }
 
 // Mark — шаг замера (или проход в mode=off) в at: продлевает идущий интервал того же режима, если шаг не дальше
-// CoverGapMax по стенным часам и не раньше его конца; смена log ↔ alert без разрыва — новый интервал встык; иначе
+// CoverGapMax по стенным часам и не раньше его конца; иначе
 // (и между off и замером: проход off раз в 10 с, замер — с первого шага) — новый интервал с at (прыжок часов
 // назад — тоже новый: перекрытие Cover учтёт один раз).
 func (c *Coverer) Mark(at time.Time, mode string) {
 	at = at.Round(0) // стенные часы: монотонные не идут во сне машины и не видят перевода часов
 	if n := len(c.rec.Spans); c.open && n > 0 {
 		last := &c.rec.Spans[n-1]
-		if d := at.Sub(last.To); d >= 0 && d <= CoverGapMax {
-			if last.Mode == mode {
-				last.To = at
-				return
-			}
-			if last.Mode != ModeOff && mode != ModeOff {
-				c.rec.Spans = append(c.rec.Spans, Span{From: last.To, To: at, Mode: mode})
-				return
-			}
+		if d := at.Sub(last.To); last.Mode == mode && d >= 0 && d <= CoverGapMax {
+			last.To = at
+			return
 		}
 	}
 	c.rec.Spans = append(c.rec.Spans, Span{From: at, To: at, Mode: mode})

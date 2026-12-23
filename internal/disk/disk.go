@@ -57,7 +57,7 @@ type Config struct {
 	Traces []TraceClass `toml:"traces"`
 	// TraceMin — scratchpad умершей сессии и копии транскриптов — следы от этого размера; worktree check/in work — исключение.
 	TraceMin policy.Size `toml:"trace_min"`
-	// ScratchLife — дольше этого уборка aguard scratchpad не хранит: 2 × [claude_tmp].age (раздаёт config).
+	// ScratchLife — дольше этого уборка aguard scratchpad умершей сессии не хранит: [claude_tmp].age (раздаёт config).
 	ScratchLife time.Duration `toml:"-"`
 	// TraceMode — отдельный режим тикетов следов; alert отправляет их даже при mode=log.
 	TraceMode string `toml:"trace_mode"`
@@ -81,7 +81,7 @@ type Config struct {
 	ForecastWithin policy.Duration `toml:"forecast_within"`
 	Lead           string          `toml:"-"`
 	SendAuth       bool            `toml:"-"`
-	Tk             string          `toml:"-"` // tk для тикетов хозяевам — [io] tk: один на демон
+	Tk             string          `toml:"tk"` // путь к tk: тикеты хозяевам
 }
 
 // defaultFreeMin — 150 ГБ: стоп-линия свободного места на диске (backlog.md, go-build до полки 300–500 ГБ).
@@ -102,6 +102,7 @@ const (
 // Default — значения по умолчанию: пороги по замеру за неделю до 26.10 (docs/design.md, наблюдатель disk).
 func Default() Config {
 	return Config{
+		Tk:   "~/bin/tk",
 		Mode: ModeLog, Interval: policy.Duration(time.Minute), Walk: policy.Duration(time.Hour),
 		WalkChange: 2 << 30, WalkMax: policy.Duration(6 * time.Hour),
 		Roots: []string{"~/.cache", "~/.local/state", "/var/tmp", "~/go/pkg", "~/.claude/projects",

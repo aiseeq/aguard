@@ -2,7 +2,8 @@ package main
 
 import (
 	"bytes"
-	"context"
+
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -16,6 +17,8 @@ import (
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/prune"
+	"github.com/aiseeq/akit/v2/proc"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // TestClaudeTmpPassDryRunLive runs the daemon's claude-tmp pass with its own hooks (live sessions,
@@ -48,33 +51,13 @@ func TestClaudeTmpPassDryRunLive(t *testing.T) {
 	if !prune.InWindow(c.Window, now) {
 		t.Skip("23:59 is outside the dry-run window")
 	}
-	// The transcript index goes to a temporary state dir: two passes give the bytes of a first and of a next night.
 	a := &app{uid: os.Getuid(), stateDir: t.TempDir()}
 	h := a.claudeTmpHooks(&cfg)
 	h.Now, h.Yield = func() time.Time { return now }, nil
-	var r prune.Report
-	for pass := 1; pass <= 2; pass++ {
-		var refs *prune.References
-		hooks := h
-		hooks.References = func(ctx context.Context, since time.Time, pause func(context.Context) error) (*prune.References, error) {
-			var err error
-			refs, err = h.References(ctx, since, pause)
-			return refs, err
-		}
-		started := time.Now()
-		r = prune.Run(t.Context(), c, hooks)
-		if r.Err != nil {
-			t.Fatal(r.Err)
-		}
-		if refs != nil {
-			t.Logf("pass %d: transcript bytes read %d in %s", pass, refs.TranscriptBytesRead(), time.Since(started).Round(time.Second))
-		}
+	r := prune.Run(t.Context(), c, h)
+	if r.Err != nil {
+		t.Fatal(r.Err)
 	}
-	if info, err := os.Stat(filepath.Join(a.dir("claude-tmp"), "transcripts.json")); err == nil {
-		t.Logf("transcript index: %d bytes", info.Size())
-	}
-	ownerless, ownerlessBytes := r.OwnerlessScratchpads()
-	t.Logf("claude-1000/s without owner: %d dirs, %d bytes", ownerless, ownerlessBytes)
 	type area struct {
 		entries, remove int
 		bytes           int64
@@ -118,6 +101,31 @@ func TestClaudeTmpConfigUsesSharedRemoveSettings(t *testing.T) {
 	got := claudeTmpConfig(&cfg).Remove
 	if got.BatchFiles != 37 || got.DirtyBytes != 123456 || got.PSIFullAvg10 != 0.75 || got.WaitMax != 17*time.Second {
 		t.Fatalf("claude-tmp remove config = %+v", got)
+	}
+}
+
+func TestClaudeTmpLiveIncludesRegistryOnlySession(t *testing.T) {
+	registryDir := t.TempDir()
+	stat, err := proc.ReadStat("/proc", os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "00000000-0000-4000-8000-000000000003"
+	data, err := json.Marshal(session.Info{Pid: os.Getpid(), ProcStart: stat.Start, SessionID: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(registryDir, fmt.Sprintf("%d.json", os.Getpid())), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := &app{uid: os.Getuid(), reg: session.Registry{Dir: registryDir, ProcRoot: "/proc"}}
+	cfg := config.Default(t.TempDir())
+	live, err := a.claudeTmpLive(&cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !live[id] {
+		t.Fatal("session alive only in the registry was omitted")
 	}
 }
 
@@ -262,26 +270,12 @@ func TestCorruptClaudeTmpFailureStateResetsAndWarns(t *testing.T) {
 	}
 }
 
-// TestClaudeTmpSummaryCountsOwnerlessScratchpads: the pass line names how many s/<N> stay without an owner and their bytes.
-func TestClaudeTmpSummaryCountsOwnerlessScratchpads(t *testing.T) {
-	var logs bytes.Buffer
-	a := &app{log: slog.New(slog.NewTextHandler(&logs, nil))}
-	a.logClaudeTmpReport(prune.Report{Items: []prune.Candidate{
-		{Path: "/c/claude-1000/s/123456789012", ID: "claude-1000/s/123456789012", Bytes: 7, Reason: prune.ReasonScratchpadNoOwner, Ownerless: true},
-		{Path: "/c/claude-1000/s/210987654321", ID: "claude-1000/s/210987654321", Bytes: 5, Reason: "свежее порога", Ownerless: true},
-		{Path: "/c/claude-1000/s/333333333333", ID: "claude-1000/s/333333333333", Bytes: 9, Reason: "свежее порога"},
-	}})
-	if !strings.Contains(logs.String(), "s/ без хозяина 2, 12 байт") {
-		t.Fatalf("summary misses ownerless scratchpads:\n%s", logs.String())
-	}
-}
-
-// TestClaudeTmpSkipLineNamesAge: a skipped claude-1000 entry carries its age, so a mention hold past two terms is visible in the journal.
+// TestClaudeTmpSkipLineNamesAge: a skipped claude-1000 entry carries its measured age.
 func TestClaudeTmpSkipLineNamesAge(t *testing.T) {
 	var logs bytes.Buffer
 	a := &app{log: slog.New(slog.NewTextHandler(&logs, nil))}
 	a.logClaudeTmpReport(prune.Report{Items: []prune.Candidate{
-		{Path: "/c/claude-1000/s/123456789012", ID: "claude-1000/s/123456789012", Bytes: 7, Age: 400*time.Hour + 20*time.Minute, Reason: "упоминание в свежем транскрипте"},
+		{Path: "/c/claude-1000/s/123456789012", ID: "claude-1000/s/123456789012", Bytes: 7, Age: 400*time.Hour + 20*time.Minute, Reason: "свежее порога"},
 	}})
 	if !strings.Contains(logs.String(), "age=400h0m0s") {
 		t.Fatalf("skip line misses age:\n%s", logs.String())

@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/aiseeq/aguard/internal/ioroute"
 	"github.com/aiseeq/akit/v2/proc"
 )
 
@@ -237,7 +236,7 @@ func (c *Culprits) MainProc(main string) string {
 // версию вместо имени comm.
 func (c *Culprits) LeafProc(main string, wrappers []string) string {
 	root := c.MainProc(main)
-	if root == "" || !ioroute.IsWrapper(ProcBase(root), wrappers) {
+	if root == "" || !isWrapper(ProcBase(root), wrappers) {
 		return ""
 	}
 	type candidate struct {
@@ -248,7 +247,7 @@ func (c *Culprits) LeafProc(main string, wrappers []string) string {
 	byBase := map[string]candidate{}
 	for _, name := range slices.Sorted(maps.Keys(c.procIO)) {
 		value := c.procIO[name]
-		if c.procCgroup[name] != main || value <= 0 || ioroute.IsWrapper(ProcBase(name), wrappers) {
+		if c.procCgroup[name] != main || value <= 0 || isWrapper(ProcBase(name), wrappers) {
 			continue
 		}
 		base := ProcBase(name)

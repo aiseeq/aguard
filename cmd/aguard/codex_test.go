@@ -114,7 +114,7 @@ func TestCodexFakeAppServer(t *testing.T) {
 			}
 			cfg := oneAccount(dir)
 			cfg.Mode, cfg.Codex, cfg.Lead = codexwatch.ModeLog, fake, "lead"
-			for ; at.Before(start.Add(8 * time.Hour)); at = at.Add(10 * time.Minute) {
+			for ; at.Before(start.Add(8 * time.Hour)); at = at.Add(30 * time.Minute) {
 				writeFakeAnswer(t, answer, min(100, float64(int(70+tc.perHour*at.Sub(start).Hours()))), resets, tc.credits)
 				if err := a.codexRound(context.Background(), &cfg, false); err != nil {
 					t.Fatal(err)
@@ -161,7 +161,7 @@ func TestCodexWarnAndFullDelivered(t *testing.T) {
 	}
 	cfg := oneAccount(dir)
 	cfg.Mode, cfg.Codex, cfg.Lead = codexwatch.ModeAlert, fakeCodexPath(t), "lead"
-	for ; at.Before(start.Add(8 * time.Hour)); at = at.Add(10 * time.Minute) {
+	for ; at.Before(start.Add(8 * time.Hour)); at = at.Add(30 * time.Minute) {
 		writeFakeAnswer(t, answer, min(100, float64(int(70+4.5*at.Sub(start).Hours()))), resets, 1)
 		if err := a.codexRound(context.Background(), &cfg, false); err != nil {
 			t.Fatal(err)

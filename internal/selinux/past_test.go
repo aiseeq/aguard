@@ -48,7 +48,9 @@ func TestInspectPast(t *testing.T) {
 		{name: "начало неизвестно", past: map[int]track.Past{500: unborn}, unknown: true, why: "другой процесс"},
 		{name: "pid занят после отказа", past: map[int]track.Past{500: past(102, "rg", 2010, 2020)}, unknown: true, why: "другой процесс"},
 		{name: "вышел до отказа", past: map[int]track.Past{500: past(102, "rg", 1900, 1950)}, unknown: true, why: "другой процесс"},
-		{name: "другая программа", past: map[int]track.Past{500: past(102, "cat", 1999, 2001)}, unknown: true, why: "программа cat"},
+		{name: "exec сменил имя", past: map[int]track.Past{500: past(102, "docker", 1999, 2001)}, command: 101, unit: sessionUnit},
+		{name: "exec в защищённую программу", past: map[int]track.Past{500: past(102, "worker", 1999, 2001)}, unit: sessionUnit, why: "это worker"},
+		{name: "под подставным claude", past: map[int]track.Past{500: past(105, "rg", 1999, 2001)}, command: 101, unit: sessionUnit},
 		{name: "родитель вышел раньше потомка", past: map[int]track.Past{500: past(499, "rg", 1999, 2050), 499: past(102, "bash", 1998, 2010)}, unknown: true, why: "другой процесс"},
 		{name: "живой родитель моложе отказа", past: map[int]track.Past{500: past(150, "rg", 1999, 2001)}, unknown: true, why: "нет записи о pid 150"},
 		{name: "живой родитель моложе потомка", past: map[int]track.Past{500: past(151, "rg", 1200, 2001)}, unknown: true, why: "нет записи о pid 151"},
@@ -58,7 +60,7 @@ func TestInspectPast(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			young := fakeProc{pid: 150, ppid: 101, sid: 101, start: 2030, comm: "bash", cgroup: agents + sessionUnit}
 			reused := fakeProc{pid: 151, ppid: 101, sid: 101, start: 1995, comm: "bash", cgroup: agents + sessionUnit}
-			f := fakeFinder(t, session(young, reused)...)
+			f := fakeFinder(t, session(young, reused, strayClaude)...)
 			f.Past = func(pid int) (track.Past, bool) { p, ok := tc.past[pid]; return p, ok }
 			o := f.Inspect(Denial{PID: 500, Comm: "rg", At: at(2000)})
 			command, ended := 0, 0

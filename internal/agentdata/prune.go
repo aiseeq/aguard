@@ -132,7 +132,7 @@ func scanProject(ctx context.Context, c Config, now time.Time, term, project str
 		return fmt.Errorf("read project %s: %w", project, err)
 	}
 	for _, entry := range entries {
-		if !entry.IsDir() || entry.Type()&fs.ModeSymlink != 0 {
+		if !entry.IsDir() && !entry.Type().IsRegular() {
 			continue
 		}
 		item, eligible, err := inspectEntry(ctx, c, now, term, project, entry.Name(), refs, h)
@@ -180,26 +180,30 @@ func inspectEntry(ctx context.Context, c Config, now time.Time, term, project, n
 }
 
 func entryExpiration(ctx context.Context, c Config, now time.Time, term, project, name, path string, yield func(context.Context) error, directoryTime func(string) (time.Time, time.Time, error)) (bool, string, error) {
+	age, note := c.MonthAge.D(), ""
 	if term == "ticket" {
 		status, closed, found, err := ticketStatus(c, project, name)
 		if err != nil {
 			return false, "", err
 		}
-		if found {
-			if (status != "готово" && status != "отклонён") || closed.IsZero() || now.Sub(closed) < c.TicketAge.D() {
-				return false, "", nil
-			}
-			return true, fmt.Sprintf("тикет %s закрыт %s", name, closed.Local().Format("02.01")), nil
+		if found && status != "готово" && status != "отклонён" {
+			return false, "", nil
+		}
+		if found && !closed.IsZero() {
+			return now.Sub(closed) >= c.TicketAge.D(), fmt.Sprintf("тикет %s закрыт %s", name, closed.Local().Format("02.01")), nil
+		}
+		if found { // закрыт, но даты в журнале нет: срок тикета идёт от последней правки папки
+			age, note = c.TicketAge.D(), fmt.Sprintf("тикет %s закрыт, ", name)
 		}
 	}
 	latest, err := newestMtime(ctx, path, yield, directoryTime)
 	if err != nil {
 		return false, "", fmt.Errorf("inspect %s: %w", path, err)
 	}
-	if latest.IsZero() || now.Sub(latest) < c.MonthAge.D() {
+	if latest.IsZero() || now.Sub(latest) < age {
 		return false, "", nil
 	}
-	return true, "последняя правка " + latest.Local().Format("02.01"), nil
+	return true, note + "последняя правка " + latest.Local().Format("02.01"), nil
 }
 
 func newestMtime(ctx context.Context, root string, yield func(context.Context) error, directoryTime func(string) (time.Time, time.Time, error)) (time.Time, error) {
@@ -279,7 +283,7 @@ func ticketRoots(c Config, project string) []string {
 func ticketStatus(c Config, project, slug string) (string, time.Time, bool, error) {
 	var found bool
 	var latest time.Time
-	latestStatus := ""
+	latestStatus, undated := "", false
 	for _, root := range ticketRoots(c, project) {
 		entries, err := os.ReadDir(root)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -305,13 +309,17 @@ func ticketStatus(c Config, project, slug string) (string, time.Time, bool, erro
 			if err != nil {
 				return "", time.Time{}, false, fmt.Errorf("parse ticket %s: %w", e.Name(), err)
 			}
-			if (status != "готово" && status != "отклонён") || closed.IsZero() {
-				return status, time.Time{}, true, nil
+			if status != "готово" && status != "отклонён" {
+				return status, time.Time{}, true, nil // открытый главнее закрытых с тем же slug
 			}
-			if closed.After(latest) {
+			undated = undated || closed.IsZero()
+			if latestStatus == "" || closed.After(latest) {
 				latest, latestStatus = closed, status
 			}
 		}
+	}
+	if undated { // дата последнего закрытия неизвестна
+		latest = time.Time{}
 	}
 	return latestStatus, latest, found, nil
 }

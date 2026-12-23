@@ -1,40 +1,18 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/disk"
-	"github.com/aiseeq/aguard/internal/ioroute"
 	"github.com/aiseeq/akit/v2/session"
 )
-
-type ticketTestLogBuffer struct {
-	sync.Mutex
-	bytes.Buffer
-}
-
-func (b *ticketTestLogBuffer) Write(p []byte) (int, error) {
-	b.Lock()
-	defer b.Unlock()
-	return b.Buffer.Write(p)
-}
-
-func (b *ticketTestLogBuffer) String() string {
-	b.Lock()
-	defer b.Unlock()
-	return b.Buffer.String()
-}
 
 func TestClassTicketNoteDoesNotDirtyTrackedFile(t *testing.T) {
 	for _, tracked := range []bool{true, false} {
@@ -196,76 +174,4 @@ func TestClassTicketNoteDeliveryFailureRetriesAndUsesTicketOwner(t *testing.T) {
 	if strings.Contains(string(callLog), "note disk-grew") {
 		t.Fatalf("tk note unexpectedly called for tracked ticket: %s", callLog)
 	}
-}
-
-func TestIOTicketerRetriesTrackedTicketAfterDeliveryFailure(t *testing.T) {
-	a, _ := diskRouteApp(t)
-	var logBuf ticketTestLogBuffer
-	a.log = slog.New(slog.NewTextHandler(&logBuf, nil))
-	project := filepath.Join(a.home, "git", "dream")
-	if err := os.MkdirAll(filepath.Join(project, "tasks"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	runGit := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = project
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v: %s", args, err, out)
-		}
-	}
-	runGit("init", "-q")
-	runGit("config", "user.email", "test@example.invalid")
-	runGit("config", "user.name", "Test")
-	if err := os.WriteFile(filepath.Join(project, "tasks/io-freeze-go.md"), []byte("ticket\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runGit("add", "tasks/io-freeze-go.md")
-	runGit("commit", "-qm", "ticket")
-	tk, calls := fakeTk(t, t.TempDir(), `[{"slug":"io-freeze-go","status":"в работе","path":"tasks/io-freeze-go.md"}]`)
-	letters := liveNamed(t, a, "dream-master")
-	registry := filepath.Join(a.reg.Dir, strconv.Itoa(os.Getpid())+".json")
-	info, err := os.ReadFile(registry)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(registry); err != nil {
-		t.Fatal(err)
-	}
-	c := ioroute.Case{Start: time.Now().Add(-time.Minute), End: time.Now(), DurMS: 3000, Owner: "dream-master", Class: "go", Text: "случай io"}
-	tkr := &ioTicketer{a: a, queue: make(chan ioTicketJob, 1), retryAfter: 20 * time.Millisecond}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); tkr.run(ctx) }()
-	tkr.add(ioTicketJob{owner: "dream-master", class: "go", cases: []ioroute.Case{c}, tk: tk, lead: "lead"})
-	deadline := time.After(time.Second)
-	for !strings.Contains(logBuf.String(), "письмо с заметкой не отправлено") {
-		select {
-		case <-deadline:
-			t.Fatal("first delivery failure was not observed")
-		case <-time.After(time.Millisecond):
-		}
-	}
-	if err := os.WriteFile(registry, info, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if msg := letter(t, letters["dream-master"], "повторное письмо io"); !strings.Contains(msg, "случай io") {
-		t.Fatalf("letter omitted case note: %s", msg)
-	}
-	time.Sleep(50 * time.Millisecond)
-	noLetter(t, letters["dream-master"], "после успешной доставки")
-	b, err := os.ReadFile(calls)
-	if err != nil && !os.IsNotExist(err) {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(b), "note io-freeze-go") {
-		t.Fatalf("tracked ticket was written by tk: %s", b)
-	}
-	status := exec.Command("git", "-C", project, "status", "--porcelain")
-	out, err := status.Output()
-	if err != nil || len(out) != 0 {
-		t.Fatalf("git status --porcelain = %q, err=%v", out, err)
-	}
-	cancel()
-	<-done
 }

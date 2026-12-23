@@ -22,7 +22,7 @@ import (
 // classTicket — тикет класса в папке хозяина (наблюдатели io и disk, «одна логика на действие»): заметка в открытый
 // <base>[-N] или новый со ссылкой на последний закрытый. Хозяина нет — лиду; папки хозяина нет — лиду с его именем.
 type classTicket struct {
-	watcher  string // io, disk: журнал и учёт
+	watcher  string // disk: журнал и учёт
 	owner    string // "" — тикет лиду
 	lead     string
 	tk       string
@@ -116,7 +116,7 @@ func (a *app) classOpenTicket(ctx context.Context, t classTicket, dir, who, redi
 	}
 	alive, aliveErr := a.reg.Alive()
 	if aliveErr == nil {
-		aliveErr = a.sendAlive(alive, ticketOwner, t.sendAuth, ticketNoteGuideKind(t.watcher), t.note)
+		aliveErr = a.sendAlive(alive, ticketOwner, t.sendAuth, "disk.ticket_note", t.note)
 	}
 	if aliveErr != nil {
 		a.warn(t.watcher, "письмо с заметкой не отправлено", "to", ticketOwner, "note", t.note, "err", aliveErr)

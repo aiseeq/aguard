@@ -53,20 +53,6 @@ func TestLeafProcPythonVersionWrapperNormalization(t *testing.T) {
 	}
 }
 
-func TestConfigRoutePassesWrappers(t *testing.T) {
-	cfg := Default()
-	cfg.Wrappers = []string{"Bash", "python3.12"}
-	got := cfg.Route().Wrappers
-	if len(got) != len(cfg.Wrappers) {
-		t.Fatalf("Route().Wrappers = %v, want %v", got, cfg.Wrappers)
-	}
-	for i := range got {
-		if got[i] != cfg.Wrappers[i] {
-			t.Fatalf("Route().Wrappers = %v, want %v", got, cfg.Wrappers)
-		}
-	}
-}
-
 func TestLeafProcEmptyWhenMainIsNotWrapper(t *testing.T) {
 	main := "/agents/worker.service"
 	c := SumCulprits([]Step{{Processes: []Process{
@@ -146,14 +132,5 @@ func TestRecorderFinishStoresDefaultLeafProcess(t *testing.T) {
 func TestClaudeVersionProcBaseIsClaude(t *testing.T) {
 	if got := ProcBase("2.1.328(123)"); got != "claude" {
 		t.Fatalf("ProcBase версии Claude Code = %q, want claude", got)
-	}
-}
-
-func TestConfigRejectsEmptyToolOwner(t *testing.T) {
-	cfg := Default()
-	cfg.Socket = "/tmp/io.sock"
-	cfg.Tools = map[string]string{"tl": ""}
-	if err := cfg.Validate(); err == nil {
-		t.Fatal("пустой хозяин инструмента прошёл Validate")
 	}
 }

@@ -8,8 +8,6 @@ import (
 	"io"
 	"strings"
 	"time"
-
-	"github.com/aiseeq/aguard/internal/evictors"
 )
 
 // Виды строк снимка.
@@ -60,11 +58,10 @@ type Step struct {
 	Cgroups            []Cgroup          `json:"cgroups,omitempty"`
 	CgroupPageTotals   *CgroupPageTotals `json:"cgroup_page_totals,omitempty"`
 
-	graftScopes  []GraftScope // временные данные для обогащения сводки случая; не сериализуются
-	processSeen  []procID     // неизменяемый снимок PID+starttime, общий для шагов без смены состава
-	processIO    []Process    // процессы с приростом wchar или rchar
-	memoryGroups []evictors.Group
-	evictorRow   *evictors.Interval
+	graftScopes []GraftScope // временные данные для обогащения сводки случая; не сериализуются
+	processSeen []procID     // неизменяемый снимок PID+starttime, общий для шагов без смены состава
+	processIO   []Process    // процессы с приростом wchar или rchar
+
 }
 
 // CgroupPageTotals — сумма прочитанных листьев, включая листья ниже порога записи деталей.
@@ -81,16 +78,6 @@ type GraftScope struct {
 	Kind        string    `json:"kind,omitempty"`
 	ParentChain []Process `json:"parent_chain,omitempty"`
 }
-
-// TakeEvictorInterval transfers the ephemeral interval to the in-memory aggregator.
-func (s *Step) TakeEvictorInterval() *evictors.Interval {
-	row := s.evictorRow
-	s.evictorRow = nil
-	return row
-}
-
-// AttachEvictorInterval attaches an ephemeral detail result for the service aggregator.
-func (s *Step) AttachEvictorInterval(row *evictors.Interval) { s.evictorRow = row }
 
 // ProcessDetails — команда и рабочая папка процесса из /proc.
 type ProcessDetails struct {

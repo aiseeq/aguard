@@ -42,7 +42,7 @@ func coverageJSON(t *testing.T, raw []byte) (iowatch.Coverage, []string) {
 	return *sum.Coverage, names
 }
 
-// В отчёте названы все пробелы замера, есть фризы пользователя или нет: в любом из них фриз не пойман.
+// В отчёте названы все пробелы замера: в любом из них фриз не пойман.
 func TestIOReportNamesEveryGap(t *testing.T) {
 	base := time.Date(2026, 12, 9, 10, 0, 0, 0, time.Local)
 	cover := iowatch.Coverage{Source: iowatch.CoverFile, WindowMS: 1000}
@@ -50,13 +50,11 @@ func TestIOReportNamesEveryGap(t *testing.T) {
 		at := base.Add(time.Duration(i) * time.Hour)
 		cover.Gaps = append(cover.Gaps, iowatch.Gap{From: at, To: at.Add(8 * time.Second), Why: iowatch.GapNotRunning})
 	}
-	for name, sum := range map[string]*iowatch.Summary{"фриз пользователя": {UserFreezeTotal: 1, Coverage: &cover}, "без фризов": {Coverage: &cover}} {
-		var out strings.Builder
-		writeIOReport(&out, sum)
-		for _, g := range cover.Gaps {
-			if !strings.Contains(out.String(), g.From.Format("15:04:05")+"–"+g.To.Format("02.01 15:04:05")) {
-				t.Fatalf("%s: пробел %s не назван:\n%s", name, g.From.Format("15:04:05"), out.String())
-			}
+	var out strings.Builder
+	writeIOReport(&out, &iowatch.Summary{Coverage: &cover})
+	for _, g := range cover.Gaps {
+		if !strings.Contains(out.String(), g.From.Format("15:04:05")+"–"+g.To.Format("02.01 15:04:05")) {
+			t.Fatalf("пробел %s не назван:\n%s", g.From.Format("15:04:05"), out.String())
 		}
 	}
 }
@@ -66,7 +64,7 @@ func TestIOReportCoverageServiceAndFile(t *testing.T) {
 	s, out, socket := ioLiveService(t, t.Context())
 	now := time.Now().Round(0).Truncate(time.Second)
 	rec := iowatch.CoverRecord{Start: now.Add(-3 * time.Hour), Spans: []iowatch.Span{
-		{From: now.Add(-3 * time.Hour), To: now.Add(-2 * time.Hour), Mode: iowatch.ModeAlert},
+		{From: now.Add(-3 * time.Hour), To: now.Add(-2 * time.Hour), Mode: iowatch.ModeLog},
 		{From: now.Add(-90 * time.Minute), To: now.Add(-time.Hour), Mode: iowatch.ModeOff},
 	}}
 	s.cover = iowatch.NewCoverer(rec, now)
@@ -106,7 +104,7 @@ func TestIOReportCoverageServiceAndFile(t *testing.T) {
 	}
 }
 
-// Файл учёта битый, службы нет: отчёт — явная ошибка, не пустое покрытие; replay маршрута учёт не читает и идёт.
+// Файл учёта битый, службы нет: отчёт — явная ошибка, не пустое покрытие.
 func TestIOReportCoverageBrokenFile(t *testing.T) {
 	s, _, _ := ioLiveService(t, t.Context())
 	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
@@ -119,9 +117,6 @@ func TestIOReportCoverageBrokenFile(t *testing.T) {
 	err := s.a.ioReport(context.Background(), s.path, true, now.Add(-time.Hour), now, 0, "", true)
 	if err == nil || !strings.Contains(err.Error(), "учёт покрытия") {
 		t.Fatalf("битый файл учёта: %v", err)
-	}
-	if err := s.a.ioRouteReplay(s.path, true, now.Add(-time.Hour), false); err != nil {
-		t.Fatalf("io route на битом учёте: %v", err)
 	}
 }
 
@@ -250,8 +245,8 @@ func TestIOServiceCoverageSaveStopKeep(t *testing.T) {
 	s := testIOService(t, a)
 	now := time.Now().Round(0)
 	s.cover = iowatch.NewCoverer(iowatch.CoverRecord{Start: now.Add(-20 * 24 * time.Hour), Spans: []iowatch.Span{
-		{From: now.Add(-20 * 24 * time.Hour), To: now.Add(-19 * 24 * time.Hour), Mode: iowatch.ModeAlert},
-		{From: now.Add(-time.Hour), To: now.Add(-30 * time.Minute), Mode: iowatch.ModeAlert},
+		{From: now.Add(-20 * 24 * time.Hour), To: now.Add(-19 * 24 * time.Hour), Mode: iowatch.ModeLog},
+		{From: now.Add(-time.Hour), To: now.Add(-30 * time.Minute), Mode: iowatch.ModeLog},
 	}}, now)
 	s.saveStop(now)
 	rec, err := iowatch.LoadCoverage(s.coverPath)

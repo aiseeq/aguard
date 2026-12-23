@@ -159,7 +159,7 @@ func LoadForkguard(path string) (ForkguardConfig, error) {
 	return c, c.Validate()
 }
 
-// QuietConfig — окна тишины писем: после загрузки машины и ночное для писем о перегрузке и фризах.
+// QuietConfig — окна тишины писем: после загрузки машины и ночное для писем о перегрузке.
 type QuietConfig struct {
 	AfterBoot policy.Duration `toml:"after_boot"`
 	Overload  string          `toml:"overload"` // местное окно ЧЧ:ММ-ЧЧ:ММ каждую ночь; пусто — без окна
@@ -273,13 +273,11 @@ func (c *Config) finish(home string, uid int) error {
 	c.Bgtask.SendAuth = c.SendAuth
 	c.Cpu.Lead, c.Cpu.SendAuth = c.Lead, c.SendAuth
 	c.Disk.Lead, c.Disk.SendAuth = c.Lead, c.SendAuth
-	c.Disk.ScratchLife = 2 * c.ClaudeTmp.Age.D()
+	c.Disk.ScratchLife = c.ClaudeTmp.Age.D()
 	c.Btrfs.Lead, c.Btrfs.SendAuth = c.Lead, c.SendAuth
-	c.IO.Lead, c.IO.SendAuth = c.Lead, c.SendAuth
 	c.IO.BtrfsSysfsRoot, c.IO.Home = c.Btrfs.SysfsRoot, home
 	c.IO.Socket = policy.ExpandHome(c.IO.Socket, home)
-	c.IO.Tk = policy.ExpandHome(c.IO.Tk, home)
-	c.Disk.Tk = c.IO.Tk // тикеты хозяевам disk — тем же tk
+	c.Disk.Tk = policy.ExpandHome(c.Disk.Tk, home)
 	c.Remote.Lead, c.Remote.SendAuth = c.Lead, c.SendAuth
 	c.Codex.Lead, c.Codex.SendAuth = c.Lead, c.SendAuth
 	c.Night.Lead, c.Night.SendAuth = c.Lead, c.SendAuth
