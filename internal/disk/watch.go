@@ -218,14 +218,16 @@ func (t FreeTold) Mark(now time.Time, sent bool) {
 	}
 }
 
-// LowFreeMessage — письмо о свободном месте: сколько, порог и самые большие записи по последнему обходу.
-func (s *State) LowFreeMessage(c *Config, free int64, home, diskName string) string {
+// LowFreeMessage — письмо о свободном месте: сколько, порог и самые большие записи по последнему обходу. used — занято
+// на диске; когда обход видит заметно меньше, письмо это говорит: место съела не обязательно названная запись. 0 — неизвестно.
+func (s *State) LowFreeMessage(c *Config, free, used int64, home, diskName string) string {
 	type big struct {
 		path, size string
 		bytes      int64
 	}
 	var top []big
 	var walked time.Time
+	var tracked int64
 	for path, pts := range s.Sizes {
 		if len(pts) > 0 {
 			if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
@@ -233,6 +235,7 @@ func (s *State) LowFreeMessage(c *Config, free int64, home, diskName string) str
 			}
 			p := pts[len(pts)-1]
 			top = append(top, big{path: path, size: FormatBytes(p.Bytes, p.EncodedBytes), bytes: p.Bytes})
+			tracked += p.Bytes
 			if p.At.After(walked) {
 				walked = p.At
 			}
@@ -253,6 +256,9 @@ func (s *State) LowFreeMessage(c *Config, free int64, home, diskName string) str
 			when = "обходу " + walked.Local().Format("02.01 15:04")
 		}
 		biggest = "самые большие записи по " + when + ": " + strings.Join(parts, ", ")
+	}
+	if !s.LastWalk.IsZero() && tracked < used/10*9 {
+		biggest += fmt.Sprintf("; обход видит %s из занятых %s, остальное обход не видит", policy.HumanBytes(tracked), policy.HumanBytes(used))
 	}
 	freeText, minText := freePair(free, int64(c.FreeMin))
 	return fmt.Sprintf("aguard disk: на %s свободно %s — меньше порога %s (free_min); %s. Повтор — раз в сутки, пока "+

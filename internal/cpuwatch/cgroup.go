@@ -146,7 +146,7 @@ func readContainersCPU(slice string, readDir func(string) ([]os.DirEntry, error)
 	out := map[string]containerCPU{}
 	var errs []error
 	for _, ent := range ents {
-		id := containerID(ent.Name())
+		id := ContainerID(ent.Name())
 		if !ent.IsDir() || id == "" {
 			continue
 		}
@@ -189,8 +189,8 @@ func cgroupInode(path string) (uint64, error) {
 
 var containerScope = regexp.MustCompile(`^docker-([0-9a-f]{64})\.scope$`)
 
-// containerID — полный id контейнера из docker-<id>.scope; пусто — не контейнер.
-func containerID(name string) string {
+// ContainerID — полный id контейнера из docker-<id>.scope; пусто — не контейнер.
+func ContainerID(name string) string {
 	if m := containerScope.FindStringSubmatch(name); m != nil {
 		return m[1]
 	}

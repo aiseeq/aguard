@@ -1,6 +1,7 @@
 package cpuwatch
 
 import (
+	"path/filepath"
 	"slices"
 	"strings"
 	"unicode"
@@ -19,6 +20,17 @@ func WorkerScopeJob(description string) (id, tail string, ok bool) {
 		return "", "", false
 	}
 	return id, tail, true
+}
+
+// WorkerScopeTree — корень дерева на ноутбуке из Description scope разового `worker pc`: «worker pc tree=<путь>» и та
+// же строка с хвостом « command». Без корня или с чужой формой — пусто.
+func WorkerScopeTree(description string) string {
+	tree, ok := strings.CutPrefix(description, "worker pc tree=")
+	tree = strings.TrimSuffix(tree, " command")
+	if !ok || !filepath.IsAbs(tree) || strings.ContainsAny(tree, "\n\t") {
+		return ""
+	}
+	return tree
 }
 
 // ValidWorkerJobID — id задачи llmark (taskIDBase, tool/cmd/worker/job.go): «MMDD-HHMM-» и слаг из букв,

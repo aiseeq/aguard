@@ -14,6 +14,7 @@ import (
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/disk"
 	"github.com/aiseeq/aguard/internal/policy"
+	"golang.org/x/sys/unix"
 )
 
 const gib = int64(1) << 30
@@ -128,14 +129,17 @@ func TestDiskRoundNamesDiskOfEachSignal(t *testing.T) {
 		}
 	}
 	r.fails = []diskFreeFailure{{Name: "/mnt/gone", Err: errors.New("точка не подключена")}}
+	r.a.diskUsedAt = func(path string) (int64, error) {
+		return map[string]int64{r.a.home: 300 * gib, "/mnt/agents": 870 * gib}[path], nil
+	}
 	r.round()
 
 	list := letters(t, got["lead"], 4)
 	low := func(name string) string { return only(t, list, "на "+name+" свободно") }
-	if m := low("/home"); strings.Contains(m, "agents/cache") || !strings.Contains(m, "записей наблюдения на этом диске нет") {
+	if m := low("/home"); strings.Contains(m, "agents/cache") || !strings.Contains(m, "записей наблюдения на этом диске нет") || !strings.Contains(m, "из занятых 300 ГБ") {
 		t.Errorf("письмо о месте на /home: %s", m)
 	}
-	if m := low("/mnt/agents"); !strings.Contains(m, "agents/cache") {
+	if m := low("/mnt/agents"); !strings.Contains(m, "agents/cache") || !strings.Contains(m, "из занятых 870 ГБ") {
 		t.Errorf("письмо о месте на /mnt/agents не назвало запись: %s", m)
 	}
 	recs := r.records()
@@ -207,6 +211,50 @@ func TestDiskRoundKeepsTraceRecordsWithTwoDisks(t *testing.T) {
 	}
 }
 
+// Отключённый на время обхода диск выглядит пустым: его следы не исчезают и после возвращения не заводятся снова.
+func TestDiskRoundUnpluggedDiskKeepsTraces(t *testing.T) {
+	r := newTwoDisks(t)
+	liveNamed(t, r.a, "lead")
+	r.cfg.Disk.FreeMode, r.cfg.Disk.Mode = disk.FreeOff, disk.ModeLog
+	r.cfg.Disk.Traces = []disk.TraceClass{{Dir: r.root, Kind: "неудача", What: "сверка", Owner: "x-master"}}
+	path := r.write("run-1", 1<<20)
+	points, unplugged := r.a.diskPoints, false
+	r.a.diskPoints = func(home string, disks []string) (diskMeasurements, error) {
+		m, err := points(home, disks)
+		if unplugged {
+			delete(m.FreeByDisk, "/mnt/agents")
+			m.Failures = []diskFreeFailure{{Name: "/mnt/agents", Err: errors.New("точка не подключена")}}
+		}
+		return m, err
+	}
+	walk := func() map[string][]disk.Record {
+		if r.a.diskState != nil {
+			r.a.diskState.LastWalk = time.Now().Add(-r.cfg.Disk.WalkMax.D() - time.Hour)
+		}
+		r.round()
+		return r.records()
+	}
+	walk()
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatal(err)
+	}
+	unplugged = true
+	if recs := walk(); len(recs[disk.KindTraceGone]) != 0 {
+		t.Fatalf("след отключённого диска исчез: %+v", recs[disk.KindTraceGone])
+	}
+	r.write("run-1", 1<<20)
+	unplugged = false
+	if recs := walk(); len(recs[disk.KindTrace]) != 1 || len(recs[disk.KindTraceGone]) != 0 {
+		t.Fatalf("после возвращения диска следов %d, исчезло %d\n%s", len(recs[disk.KindTrace]), len(recs[disk.KindTraceGone]), r.log())
+	}
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatal(err)
+	}
+	if recs := walk(); len(recs[disk.KindTraceGone]) != 1 {
+		t.Fatalf("настоящая уборка не записана: %+v\n%s", recs[disk.KindTraceGone], r.log())
+	}
+}
+
 // Точку отключили, а папки её диска, примонтированные в домашние, живы: устройство помнится с прошлого замера.
 func TestMeasureDisksRemembersDeviceOfFailedDisk(t *testing.T) {
 	a, _ := testIOApp(t)
@@ -245,6 +293,12 @@ func TestDiskFreeTestPrintsLetterPerDisk(t *testing.T) {
 	if err := st.Save(filepath.Join(r.a.dir("disk"), "state.json")); err != nil {
 		t.Fatal(err)
 	}
+	r.a.diskUsedAt = func(path string) (int64, error) {
+		if path != "/mnt/agents" {
+			return 0, errors.New("не замерено")
+		}
+		return 870 * gib, nil
+	}
 	var out strings.Builder
 	r.a.out = &out
 	if err := r.a.diskFreeTest(&r.cfg.Disk, "", ""); err != nil {
@@ -254,7 +308,7 @@ func TestDiskFreeTestPrintsLetterPerDisk(t *testing.T) {
 	if m := only(t, lines, "на /home свободно"); strings.Contains(m, "agents/cache") {
 		t.Errorf("письмо о /home назвало чужую папку: %s", m)
 	}
-	if m := only(t, lines, "на /mnt/agents свободно"); !strings.Contains(m, "agents/cache") {
+	if m := only(t, lines, "на /mnt/agents свободно"); !strings.Contains(m, "agents/cache") || !strings.Contains(m, "обход видит 1.0 ГБ из занятых 870 ГБ") {
 		t.Errorf("письмо о /mnt/agents: %s", m)
 	}
 	out.Reset()
@@ -263,4 +317,40 @@ func TestDiskFreeTestPrintsLetterPerDisk(t *testing.T) {
 	}
 	only(t, strings.Split(out.String(), "\n"), "/home: свободно")
 	only(t, strings.Split(out.String(), "\n"), "на /mnt/agents свободно")
+}
+
+// Минутный проход без обхода не открывает папок записей: их список на каждом проходе стоил сотен тысяч lstat.
+func TestDiskRoundWithoutWalkOpensNoRoots(t *testing.T) {
+	r := newTwoDisks(t)
+	r.free["/home"], r.free["/mnt/agents"] = 200*gib, 200*gib
+	r.write("one", 1)
+	fd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Close(fd) })
+	if _, err := unix.InotifyAddWatch(fd, r.root, unix.IN_OPEN); err != nil {
+		t.Fatal(err)
+	}
+	opened := func() bool {
+		buf, seen := make([]byte, 4096), false
+		for {
+			n, err := unix.Read(fd, buf)
+			if errors.Is(err, unix.EAGAIN) {
+				return seen
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			seen = seen || n > 0
+		}
+	}
+	r.round()
+	if !opened() {
+		t.Fatal("первый проход обязан обойти записи, а их папку никто не открыл")
+	}
+	r.round()
+	if opened() {
+		t.Fatal("проход без обхода открыл папку записей")
+	}
 }

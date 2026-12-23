@@ -114,6 +114,7 @@ type app struct {
 	cpuDayOps                  *cpuDayOperations
 	cpuRoundNow                func() time.Time
 	dockerPS                   func() ([]byte, error) // nil — docker ps
+	resourceEnded              func() (string, error) // nil — journalctl с EndedArgs
 	cpuRoundSample             func(context.Context, *cpuHost, time.Time, bool, *cpuwatch.Config) (*cpuwatch.Sample, error)
 	orphansNow                 func() time.Time
 	orphansAwake               func() time.Duration
@@ -171,8 +172,10 @@ type app struct {
 	trackMode                  *trackModeState
 	diskState                  *disk.State                                                 // состояние наблюдателя disk в памяти демона
 	diskPoints                 func(home string, disks []string) (diskMeasurements, error) // nil — measureDiskPoints
+	diskUsedAt                 func(path string) (int64, error)                            // nil — disk.Used
 	diskDevs                   map[uint64]string                                           // устройство → диск по последнему замеру
 	diskFailed                 map[string]string                                           // незамеренный диск → причина в последней строке журнала
+	mergeOwnerFailed           map[string]string                                           // папка graft merge → почему её владелец не проверен, последняя строка журнала
 	diskWalkLoaded             bool                                                        // sizes и traces загружены до первого обхода
 	diskStateMtimes            diskStateMtimes                                             // версии state.json и round.json, принятые кешем
 	diskLoadRound              func(string) (*disk.State, bool, error)                     // подмена загрузчика в тестах

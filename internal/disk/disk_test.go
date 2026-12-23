@@ -767,7 +767,7 @@ func TestLowFreeMessage(t *testing.T) {
 		paths[0]: {{Bytes: 300 << 30}}, paths[1]: {{Bytes: 5 << 30}},
 		paths[2]: {{Bytes: 1 << 30}}, paths[3]: {{Bytes: 1 << 20}},
 	}}
-	msg := s.LowFreeMessage(&c, 140<<30, home, "/home")
+	msg := s.LowFreeMessage(&c, 140<<30, 0, home, "/home")
 	for _, want := range []string{"свободно 140", "порога 150", "~/.cache/go-build 300", "~/.cache/glint 5", "~/.local/state/x 1"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("в письме нет %q: %s", want, msg)
@@ -776,8 +776,30 @@ func TestLowFreeMessage(t *testing.T) {
 	if strings.Contains(msg, "small") {
 		t.Fatalf("в письме больше трёх записей: %s", msg)
 	}
-	if msg := (&State{}).LowFreeMessage(&c, 140<<30, home, "/home"); !strings.Contains(msg, "обхода записей ещё не было") {
+	s.LastWalk = time.Now()
+	for used, want := range map[int64]bool{0: false, 330 << 30: false, 900 << 30: true} { // обход видит 306 ГБ
+		msg := s.LowFreeMessage(&c, 140<<30, used, home, "/home")
+		if got := strings.Contains(msg, "обход видит 306 ГБ из занятых 900 ГБ"); got != want || !want && strings.Contains(msg, "обход видит") {
+			t.Fatalf("занято %d: %s", used, msg)
+		}
+	}
+	if msg := (&State{}).LowFreeMessage(&c, 140<<30, 900<<30, home, "/home"); !strings.Contains(msg, "обхода записей ещё не было") || strings.Contains(msg, "обход видит") {
 		t.Fatalf("письмо без обхода: %s", msg)
+	}
+}
+
+// Занятое — не весь диск; диск без замера — ошибка, а не число.
+func TestUsedIsNotWholeDisk(t *testing.T) {
+	dir := t.TempDir()
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		t.Fatal(err)
+	}
+	if used, err := Used(dir); err != nil || used < 0 || used >= int64(st.Blocks)*st.Bsize {
+		t.Errorf("занято %d из %d, %v", used, int64(st.Blocks)*st.Bsize, err)
+	}
+	if used, err := Used(filepath.Join(dir, "gone")); err == nil || used != 0 {
+		t.Errorf("диска нет: %d, %v", used, err)
 	}
 }
 
@@ -802,7 +824,7 @@ func TestLowFreeMessageNearMin(t *testing.T) {
 		{140 << 30, "свободно 140 ГБ — меньше порога 150 ГБ"},
 	}
 	for _, tc := range cases {
-		if msg := s.LowFreeMessage(&c, tc.free, home, "/home"); !strings.Contains(msg, tc.want) || !strings.Contains(msg, "по обходу 01.12 15:40: ~/big 79 ГБ") ||
+		if msg := s.LowFreeMessage(&c, tc.free, 0, home, "/home"); !strings.Contains(msg, tc.want) || !strings.Contains(msg, "по обходу 01.12 15:40: ~/big 79 ГБ") ||
 			!strings.Contains(msg, "выше порога с запасом 5.0 ГБ непрерывно 2 ч") {
 			t.Errorf("свободно %d Б: ждал %q, время обхода и запас: %s", tc.free, tc.want, msg)
 		}
@@ -869,7 +891,7 @@ func TestLowFreeMessageSkipsRemovedEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	msg := s.LowFreeMessage(&c, 100<<30, home, "/home")
+	msg := s.LowFreeMessage(&c, 100<<30, 0, home, "/home")
 	if strings.Contains(msg, "largest") {
 		t.Fatalf("удалённая запись попала в письмо: %s", msg)
 	}
@@ -1000,6 +1022,32 @@ func TestDefaultExpandsTrackPaths(t *testing.T) {
 	want := filepath.Join(home, ".local/state/aguard/track-home/state.json")
 	if c.Track[1] != want {
 		t.Fatalf("persistent track path = %q, want %q", c.Track[1], want)
+	}
+}
+
+// Корни по умолчанию видят кэш модулей Go, транскрипты и данные программ; это не остатки. ClickHouse — одна запись: снимок
+// в shadow делит файлы со store, и порознь их размеры зависят от порядка обхода.
+func TestDefaultRootsCoverLastingData(t *testing.T) {
+	home := t.TempDir()
+	c := Default()
+	if err := c.Validate(home); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{filepath.Join(home, ".claude/projects/-x"), filepath.Join(home, ".local/share/clickhouse"), filepath.Join(home, "go/pkg/mod")}
+	for _, d := range append([]string{filepath.Join(want[1], "shadow"), filepath.Join(want[1], "store")}, want...) {
+		mkdir(t, d)
+	}
+	got, err := c.Entries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range want {
+		if !slices.Contains(got, path) || !c.IsLasting(path) {
+			t.Errorf("%s: в записях %v, долгоживущая %v", path, slices.Contains(got, path), c.IsLasting(path))
+		}
+	}
+	if slices.Contains(got, filepath.Join(want[1], "shadow")) {
+		t.Errorf("ClickHouse разбит на части: %v", got)
 	}
 }
 

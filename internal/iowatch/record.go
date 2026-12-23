@@ -35,7 +35,8 @@ type Step struct {
 	CleanerMS          int64             `json:"cleaner_ms,omitempty"` // CPU btrfs-cleaner за детальный интервал
 	ReadBytes          int64             `json:"rd_b,omitempty"`
 	WriteBytes         int64             `json:"wr_b,omitempty"`
-	IOTicks            int64             `json:"io_ticks,omitempty"` // мс занятости устройства
+	IOTicks            int64             `json:"io_ticks,omitempty"`    // мс занятости устройства
+	OtherTicks         int64             `json:"other_ticks,omitempty"` // то же у самого занятого из остальных дисков
 	RIOS               int64             `json:"r_ios,omitempty"`
 	RMS                int64             `json:"r_ms,omitempty"`
 	WIOS               int64             `json:"w_ios,omitempty"`

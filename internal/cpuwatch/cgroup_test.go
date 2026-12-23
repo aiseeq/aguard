@@ -619,7 +619,7 @@ func TestContainerIDOnlyFullHex(t *testing.T) {
 		"docker-" + strings.Repeat("A", 64) + ".scope": "",
 		"docker.service":                               "",
 	} {
-		if got := containerID(name); got != want {
+		if got := ContainerID(name); got != want {
 			t.Errorf("%s: %q, ждал %q", name, got, want)
 		}
 	}

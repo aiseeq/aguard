@@ -61,10 +61,10 @@ func (d *loadLimitDay) addNight(at time.Time, threshold float64, la1 float64, lo
 // total — сутки целиком, с ночным окном.
 func (d loadLimitDay) total() loadLimitDay {
 	n := d.Night
-	if n == nil {
+	d.Night = nil
+	if n == nil || d.Threshold != 0 && n.Threshold != d.Threshold { // порог сменили среди суток: минуты по разным порогам не складываются
 		return d
 	}
-	d.Night = nil
 	d.Minutes += n.Minutes
 	d.Episodes += n.Episodes
 	d.Longest = max(d.Longest, n.Longest)
@@ -88,6 +88,9 @@ func (d *loadLimitDay) add(at time.Time, threshold float64, la1 float64, loads [
 	date := at.Format(time.DateOnly)
 	if d.Date != date {
 		*d = loadLimitDay{Date: date, Owners: map[string]float64{}, Sent: map[string]bool{}}
+	}
+	if d.Threshold != 0 && d.Threshold != threshold { // порог сменили среди суток: счёт заново, отметки о письмах остаются
+		*d = loadLimitDay{Date: date, Night: d.Night, Sent: d.Sent, RetryAfter: d.RetryAfter}
 	}
 	if !d.LastRound.IsZero() && at.Sub(d.LastRound) > loadLimitEpisodeGap {
 		d.CurrentEpisode = 0

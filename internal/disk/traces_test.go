@@ -141,7 +141,7 @@ func TestFindTraces(t *testing.T) {
 	fresh, old, other := home+"/.cache/scene/s-1", home+"/.cache/scene/s-2", home+"/.cache/elsewhere"
 	usage := map[string]Usage{
 		live: {Bytes: 5 * gb, Changed: now}, dead: {Bytes: 3 * gb, Changed: now.Add(-9 * 24 * time.Hour)},
-		small: {Bytes: gb / 2}, copies: {Bytes: 4 * gb, Copies: 2 * gb, Changed: now},
+		small: {Bytes: gb / 2}, copies: {Bytes: 4 * gb, Copies: 2 * gb, Changed: now.Add(-9 * 24 * time.Hour)},
 		merged: {Bytes: gb, Changed: now}, diverged: {Bytes: gb, Changed: now}, busy: {Bytes: gb, Changed: now},
 		idle:  {Bytes: gb, Changed: now.Add(-72 * time.Hour)},
 		fresh: {Bytes: 85 << 20, Changed: now.Add(-time.Hour)}, old: {Bytes: 85 << 20, Changed: now.Add(-80 * time.Hour)},
@@ -177,6 +177,9 @@ func TestFindTraces(t *testing.T) {
 	}
 	if tr := got[fresh]; tr.Producer != "боец w/x" || tr.Command == "" || tr.Owner != "sc2go-master" || tr.Why != "config" || tr.Outlived {
 		t.Errorf("свежая неудача: %+v", tr)
+	}
+	if got[copies].Outlived {
+		t.Error("копии живой сессии названы пережившими срок")
 	}
 	if !got[old].Outlived {
 		t.Error("неудача старше срока не просрочена")
@@ -511,7 +514,7 @@ func TestScratchpadOfLiveSessionIsNotOutlived(t *testing.T) {
 	old := Usage{Bytes: 2 * gb, Changed: now.Add(-16 * 24 * time.Hour)}
 	f := &Facts{Live: map[string]bool{"id-live": true}, Names: map[string]string{"id-live": "alpha", "id-dead": "beta"}}
 	f.AddScratchpads(map[string]map[string]bool{"claude-1000/s/111111111111": {"id-dead": true, "id-live": true},
-		"claude-1000/s/222222222222": {"id-dead": true}})
+		"claude-1000/s/222222222222": {"id-dead": true}}, now)
 	owner := func(string) (string, string) { return "owner", "test" }
 	traces := c.FindTraces(now, []string{live, dead}, map[string]Usage{live: old, dead: old}, f, owner)
 	if len(traces) != 1 || traces[0].Path != dead || !traces[0].Outlived || traces[0].Producer != "beta" {
@@ -537,6 +540,8 @@ func TestScratchpadOutlivesConfiguredLife(t *testing.T) {
 		{"старше 7 суток, срок не вышел", "s/333333333333", 10 * day, owned, true, false},
 		{"внутри запаса", "s/333333333333", 14*day + 12*time.Hour, owned, true, false},
 		{"срок и запас вышли", "s/333333333333", 15*day + time.Hour, owned, true, true},
+		{"менялась до записи индекса", "s/333333333333", day + time.Hour, owned, true, false},
+		{"менялась после записи индекса: в ней новая сессия", "s/333333333333", day - time.Hour, owned, false, false},
 		{"хозяин не назван, срок не вышел", "s/444444444444", 10 * day, owned, false, false},
 		{"хозяин не назван, срок вышел", "s/444444444444", 16 * day, owned, true, true},
 		{"индекса нет", "s/444444444444", 16 * day, nil, false, false},
@@ -550,7 +555,7 @@ func TestScratchpadOutlivesConfiguredLife(t *testing.T) {
 			path := filepath.Join(home, "claude-tmp/claude-1000", c.dir)
 			f := &Facts{Live: map[string]bool{}, Names: map[string]string{}}
 			if c.owners != nil {
-				f.AddScratchpads(c.owners)
+				f.AddScratchpads(c.owners, now.Add(-day))
 			}
 			traces := cfg.FindTraces(now, []string{path}, map[string]Usage{path: {Bytes: 2 * gb, Changed: now.Add(-c.age)}}, f,
 				func(string) (string, string) { return "owner", "test" })

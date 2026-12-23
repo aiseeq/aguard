@@ -458,16 +458,17 @@ func TestDiskRoundStateLoadsSizesForLowAdditionalFilesystem(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(a.dir("disk"), "state.json")
-	full := &disk.State{Sizes: map[string][]disk.Point{"/mnt/agents/cache": {{At: time.Now(), Bytes: 123}}}}
+	now := time.Now() // обход только что был: размеры нужны одному письму о малом месте
+	full := &disk.State{Sizes: map[string][]disk.Point{"/mnt/agents/cache": {{At: now, Bytes: 123}}}, LastWalk: now}
 	if err := full.Save(path); err != nil {
 		t.Fatal(err)
 	}
 	a.diskLoadRound = func(string) (*disk.State, bool, error) {
-		return &disk.State{Sizes: map[string][]disk.Point{}}, false, nil
+		return &disk.State{Sizes: map[string][]disk.Point{}, LastWalk: now}, false, nil
 	}
 	cfg := config.Default(a.home)
-	cfg.Disk.FreeMode, cfg.Disk.FreeMin = disk.FreeAlert, 100
-	got, err := a.diskRoundState(path, &cfg, time.Now(), map[string]int64{"/home": 200, "/mnt/agents": 50})
+	cfg.Disk.FreeMode, cfg.Disk.FreeMin, cfg.Disk.WalkWindow = disk.FreeAlert, 100, ""
+	got, err := a.diskRoundState(path, &cfg, now, map[string]int64{"/home": 200, "/mnt/agents": 50})
 	if err != nil {
 		t.Fatal(err)
 	}

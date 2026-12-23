@@ -14,6 +14,9 @@ type Owner struct {
 	Part    string
 }
 
+// partKernel — остаток корня cgroup за вычетом детей: потоки ядра и прерывания, проекта у них нет.
+const partKernel = "ядро"
+
 type Resolve func(host, path string) Owner
 
 type counters struct {
@@ -57,6 +60,11 @@ func (p *node) give(c *node) {
 
 func (s Snapshot) owners(host string, prev Snapshot, resolve Resolve) {
 	for path, g := range s.Groups {
+		if path == "/" {
+			g.Owner = Owner{Part: partKernel}
+			s.Groups[path] = g
+			continue
+		}
 		if !strings.HasSuffix(path, ".service") && !strings.HasSuffix(path, ".scope") {
 			continue
 		}
@@ -97,6 +105,43 @@ type interval struct {
 	by      map[Owner]reading
 	ram, io bool
 }
+
+// withEnded добавляет к снимку области, закрытые после прошлого: их расход иначе достался бы родителю. У виденной
+// прежним снимком хозяин и счётчик известны, итог — из журнала systemd. Область worker могла прожить меньше шага: её
+// хозяина называет подпись, место — agents.slice. Базой следующего шага такой снимок не служит.
+func (s Snapshot) withEnded(prev Snapshot, host string, resolve Resolve) Snapshot {
+	groups := maps.Clone(s.Groups)
+	seen, agents := map[string]bool{}, ""
+	for path := range s.Groups {
+		seen[filepath.Base(path)] = true
+		if filepath.Base(path) == "agents.slice" {
+			agents = path
+		}
+	}
+	for path, old := range prev.Groups {
+		unit := filepath.Base(path)
+		seen[unit] = true
+		end, ended := s.Ended[unit]
+		_, alive := s.Groups[path]
+		_, parent := s.Groups[filepath.Dir(path)]
+		if ended && !alive && parent {
+			groups[path] = Group{Inode: old.Inode, CPU: end.CPU, Owner: old.Owner}
+		}
+	}
+	for unit, end := range s.Ended {
+		_, counted := prev.Ended[unit]
+		if counted || seen[unit] || prev.Ended == nil || agents == "" || resolve == nil || !strings.HasPrefix(end.Description, "worker ") {
+			continue
+		}
+		path := filepath.Join(agents, unit)
+		groups[path] = Group{CPU: end.CPU, Inode: unseenInode, Owner: resolve(host, path)}
+	}
+	s.Groups = groups
+	return s
+}
+
+// unseenInode — у области, которой не было ни в одном снимке, inode неизвестен; отличие от нуля означает «новая».
+const unseenInode = 1
 
 func difference(prev, cur Snapshot) interval {
 	sameDisks := slices.EqualFunc(prev.Disks, cur.Disks, slices.Equal[[]string])

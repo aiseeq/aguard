@@ -207,7 +207,7 @@ func (a *app) diskRound(ctx context.Context, cfg *config.Config) error {
 	var walk *disk.TraceWalk
 	if usage != nil { // был обход: следы по свежим замерам
 		var traceRecs []disk.Record
-		traceRecs, walk = a.diskTraces(ctx, cfg, st, owners, now, measurements.FreeByDisk, usage, err == nil)
+		traceRecs, walk = a.diskTraces(ctx, cfg, st, owners, now, measurements.FreeByDisk, usage, err == nil && !unplugged(st, measurements.Failures))
 		recs = append(recs, traceRecs...)
 	}
 	journal := a.diskLogRecords(recs)
@@ -274,6 +274,11 @@ func (m diskMeasurements) onDisk(name string, lstat func(string) (os.FileInfo, e
 		}
 		return cmp.Or(m.DiskByDev[st.Dev], "/home") == name
 	}
+}
+
+// unplugged — не отвечает диск, который раньше замерялся; точка из умолчаний, которой на машине не было, не в счёт.
+func unplugged(st *disk.State, failures []diskFreeFailure) bool {
+	return slices.ContainsFunc(failures, func(f diskFreeFailure) bool { return len(st.DiskFree[f.Name].Series) > 0 })
 }
 
 // warnDiskFailures — строка о незамеренном диске при смене причины: проход идёт раз в минуту.
@@ -525,12 +530,7 @@ func (a *app) diskFilesystemSignals(cfg *config.Config, st *disk.State, now time
 			freePath, forecastPath = "free.json", "forecast.json"
 		}
 		if cfg.Disk.FreeMode != disk.FreeOff {
-			existing := name == "/home"
-			if !existing {
-				_, err := os.Stat(filepath.Join(a.dir("disk"), freePath))
-				existing = err == nil
-			}
-			if err := a.diskFree(&cfg.Disk, st, now, free, name, freePath, existing, on); err != nil {
+			if err := a.diskFree(&cfg.Disk, st, now, free, name, freePath, name == "/home", on); err != nil {
 				a.warn("disk", "сигнал о свободном месте на "+name, "err", err)
 			}
 		}
@@ -696,10 +696,10 @@ func (a *app) diskFacts(ctx context.Context, cfg *config.Config, owners *disk.Ow
 			}
 		}
 	}
-	if scratchpads, err := prune.ScratchpadOwners(filepath.Join(a.dir("claude-tmp"), "transcripts.json")); err != nil {
+	if scratchpads, at, err := prune.ScratchpadOwners(filepath.Join(a.dir("claude-tmp"), "transcripts.json"), time.Now()); err != nil {
 		a.warn("disk", "хозяева s/<N>", "err", err)
 	} else {
-		f.AddScratchpads(scratchpads)
+		f.AddScratchpads(scratchpads, at)
 	}
 	a.diskCreators(cfg, f)
 	repos, err := disk.WorktreeRepos(list)
@@ -785,7 +785,8 @@ func (a *app) diskCreators(cfg *config.Config, f *disk.Facts) {
 }
 
 // diskTraces — следы среди замеренных записей, записи журнала о них и знание обхода для сверки тикетных следов;
-// listed — список записей прочитан целиком, иначе знания нет (nil): исчезнувшее и непрочитанное не различить.
+// listed — список записей прочитан целиком и все диски на месте, иначе знания нет (nil): исчезнувшее и непрочитанное не
+// различить, а отключённый диск выглядит пустым.
 func (a *app) diskTraces(ctx context.Context, cfg *config.Config, st *disk.State, owners *disk.Owners, now time.Time, freeByDisk map[string]int64,
 	usage map[string]disk.Usage, listed bool) ([]disk.Record, *disk.TraceWalk) {
 	list := slices.Sorted(maps.Keys(usage))
@@ -880,10 +881,27 @@ func (a *app) diskFree(cfg *disk.Config, st *disk.State, now time.Time, free int
 		}
 	}
 	if told.Due(cfg, now, free) {
-		msg := diskStateOn(st, on).LowFreeMessage(cfg, free, a.home, name)
+		msg := diskStateOn(st, on).LowFreeMessage(cfg, free, a.diskUsed(name), a.home, name)
 		told.Mark(now, a.diskFreeLetter(cfg, cfg.FreeMode == disk.FreeAlert, "free", "disk.low_free", msg, free))
 	}
 	return told.Save(path)
+}
+
+// diskUsed — занято на диске, для письма; 0 — не замерено: письмо о малом месте важнее этой строки.
+func (a *app) diskUsed(name string) int64 {
+	if name == "/home" {
+		name = a.home
+	}
+	measure := a.diskUsedAt
+	if measure == nil {
+		measure = disk.Used
+	}
+	used, err := measure(name)
+	if err != nil {
+		a.warn("disk", "занятое место на "+name, "err", err)
+		return 0
+	}
+	return used
 }
 
 // diskStateOn — замеры записей, для которых on; nil — все.
@@ -974,7 +992,7 @@ func (a *app) diskFreeTest(cfg *disk.Config, minFree, to string) error {
 	cfg.FreeMode = disk.FreeAlert
 	for _, name := range low {
 		free := measurements.FreeByDisk[name]
-		msg := diskStateOn(st, measurements.onDisk(name, os.Lstat)).LowFreeMessage(cfg, free, a.home, name)
+		msg := diskStateOn(st, measurements.onDisk(name, os.Lstat)).LowFreeMessage(cfg, free, a.diskUsed(name), a.home, name)
 		fmt.Fprintln(a.out, msg)
 		if to == "" {
 			continue
