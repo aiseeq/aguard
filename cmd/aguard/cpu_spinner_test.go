@@ -296,7 +296,7 @@ func spinnerMachine(t *testing.T) (*app, *cpuHost, cpuwatch.Config, time.Time, *
 		}
 	}
 	write(filepath.Join(root, "stat"), fmt.Sprintf("btime %d\ncpu0 1 2 3\nprocs_running 2\n", boot))
-	write(filepath.Join(root, "loadavg"), "1.01 1.00 1.00 2/100 100\n")
+	write(filepath.Join(root, "loadavg"), "1.61 1.00 1.00 2/100 100\n")
 	write(filepath.Join(root, "locks"), "")
 	if err := os.MkdirAll(filepath.Join(a.home, ".cache/graft"), 0700); err != nil {
 		t.Fatal(err)
@@ -324,7 +324,7 @@ func TestSpinnerReportGeneratedByCPURound(t *testing.T) {
 	a, h, cfg, now, _, logs := spinnerMachine(t)
 	for i := 11; i >= 1; i-- {
 		at := now.Add(-time.Duration(i) * time.Minute)
-		h.win.Judge(&cpuwatch.Sample{At: at, Load: pressure.LoadAvg{Avg1: 1}, Threads: 1}, func(*cpuwatch.Task) cpuwatch.Owner { return cpuwatch.Owner{Master: "alpha-master"} })
+		h.win.Judge(&cpuwatch.Sample{At: at, Load: pressure.LoadAvg{Avg1: 1.6}, Threads: 1, OverloadRatio: cpuwatch.DefaultOverloadRatio}, func(*cpuwatch.Task) cpuwatch.Owner { return cpuwatch.Owner{Master: "alpha-master"} })
 	}
 	if err := a.cpuRound(context.Background(), &cfg); err != nil {
 		t.Fatal(err)
@@ -341,6 +341,20 @@ func TestCpuDryShowsSpinnerFromFirstPass(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "pid 500") || !strings.Contains(out.String(), "15 КБ") {
 		t.Fatalf("dry output omits long process: %s", out.String())
+	}
+}
+
+// Проба без писем судит по порогу из настройки и называет его.
+func TestCpuDryUsesConfiguredOverloadRatio(t *testing.T) {
+	for ratio, want := range map[float64]string{0.01: "перегружена: true", 1000: "перегружена: false"} {
+		a, _, cfg, _, out, _ := spinnerMachine(t)
+		cfg.OverloadRatio = ratio
+		if err := a.cpuDry(context.Background(), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), "при пороге ") || !strings.Contains(out.String(), want) {
+			t.Errorf("множитель %g: want «%s»\n%s", ratio, want, out.String())
+		}
 	}
 }
 
