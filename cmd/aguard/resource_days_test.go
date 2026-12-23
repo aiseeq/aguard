@@ -107,7 +107,7 @@ func TestRemoteScriptReadsEndedScopes(t *testing.T) {
 }
 
 // Итог закрытой области доходит из журнала до строки проекта на обеих машинах: у виденной — хвост, у прожившей меньше
-// шага — весь расход по подписи. Без журнала проход идёт дальше.
+// шага — весь расход по подписи. Без журнала проход идёт дальше. Контейнер узнаётся по имени от docker своей машины.
 func TestEndedScopeReachesProjectDay(t *testing.T) {
 	a := resourceApp(t)
 	var logs strings.Builder
@@ -133,6 +133,13 @@ func TestEndedScopeReachesProjectDay(t *testing.T) {
 	a.now = func() time.Time { return now }
 	a.cpuRoundNow = a.now
 	a.strayRead = func(context.Context, *cpuHost) ([]byte, error) { return []byte("##procs\n##strays\n##end\n"), nil }
+	laptopID, pcID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	cpuWrite(t, filepath.Join(a.home, "git/shelf/README"), "")
+	a.dockerPS = func() ([]byte, error) { return []byte(laptopID + " shelf-pg\n"), nil }
+	docker := "#!/bin/sh\n[ \"$*\" = 'ps --no-trunc --format {{.ID}} {{.Names}}' ] || exit 2\necho " + pcID + " shelf-cache\n"
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(docker), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	journal, broken := "", error(nil)
 	a.resourceEnded = func() (string, error) { return journal, broken }
 	a.cpuRemoteRead = func(context.Context, *cpuHost, bool) ([]byte, error) {
@@ -157,6 +164,8 @@ func TestEndedScopeReachesProjectDay(t *testing.T) {
 	cpuStatWrite(t, groups, "agents.slice", 50e6)
 	cpuStatWrite(t, groups, "agents.slice/worker-live.scope", 1e6)
 	cpuStatWrite(t, groups, "one.service", 8e6)
+	cpuStatWrite(t, groups, "docker-"+laptopID+".scope", 1e6)
+	cpuStatWrite(t, groups, "docker-"+pcID+".scope", 1e6)
 	round()
 	if err := os.RemoveAll(filepath.Join(groups, "one.service")); err != nil {
 		t.Fatal(err)
@@ -164,6 +173,8 @@ func TestEndedScopeReachesProjectDay(t *testing.T) {
 	cpuStatWrite(t, groups, "", 140e6)
 	cpuStatWrite(t, groups, "agents.slice", 70e6)
 	cpuStatWrite(t, groups, "agents.slice/worker-live.scope", 3e6)
+	cpuStatWrite(t, groups, "docker-"+laptopID+".scope", 6e6)
+	cpuStatWrite(t, groups, "docker-"+pcID+".scope", 4e6)
 	journal += consumed("one.service", 15) + started("worker-short.scope", "worker pc tree="+tree+" go") + consumed("worker-short.scope", 4)
 	round()
 	a.saveResources()
@@ -171,6 +182,11 @@ func TestEndedScopeReachesProjectDay(t *testing.T) {
 	for host, want := range map[string]float64{"laptop": 7, "pc": 13} {
 		if r := resourceRows(t, a, host)["git/demo"]; r.CPU == nil || math.Abs(*r.CPU-want/3600) > 1e-9 {
 			t.Errorf("%s: %+v, want %g с\n%s", host, r, want, logs.String())
+		}
+	}
+	for host, want := range map[string]float64{"laptop": 5, "pc": 3} {
+		if r := resourceRows(t, a, host)["git/shelf"]; r.CPU == nil || math.Abs(*r.CPU-want/3600) > 1e-9 {
+			t.Errorf("контейнеры %s: %+v, want %g с\n%s", host, r, want, logs.String())
 		}
 	}
 	broken = errors.New("журнал недоступен")
