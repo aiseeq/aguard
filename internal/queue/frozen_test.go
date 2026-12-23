@@ -32,11 +32,11 @@ func TestFrozenListParse(t *testing.T) {
 		{"relative\tx\t2026-11-09\twhy", ""},
 	}
 	for _, c := range cases {
-		if err = os.WriteFile(path, []byte(c.bad+"\n"+good), 0600); err != nil {
+		if err = os.WriteFile(path, []byte("# шапка\n"+c.bad+"\n"+good), 0600); err != nil {
 			t.Fatal(err)
 		}
 		list, problems, err = ReadFrozen(path, "/home/u")
-		if err != nil || len(problems) != 1 || !list["/ok"] {
+		if err != nil || len(problems) != 1 || !strings.HasPrefix(problems[0], path+":2: ") || !list["/ok"] {
 			t.Fatalf("%q: другая строка пострадала: %v %v %v", c.bad, list, problems, err)
 		}
 		if c.frozen != "" && !list[c.frozen] || c.frozen == "" && len(list) != 1 {

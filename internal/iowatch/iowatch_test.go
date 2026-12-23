@@ -318,6 +318,9 @@ func TestParsePressureVMStatMemInfo(t *testing.T) {
 	if err != nil || in != 5 || out != 6 || maj != 7 {
 		t.Fatalf("vmstat: %d %d %d %v", in, out, maj, err)
 	}
+	if _, _, _, err := parseVMStat([]byte("pswpin 5\npswpout x6\npgmajfault 7\n")); err == nil || !strings.Contains(err.Error(), "pswpout") {
+		t.Fatalf("испорченный счётчик vmstat принят: %v", err)
+	}
 	mem, err := parseMemInfo([]byte("MemTotal:  10 kB\nMemAvailable:  6 kB\nSwapTotal:  9 kB\nSwapFree:  4 kB\nDirty:   2 kB\nWriteback:   3 kB\n"))
 	if err != nil || mem != (memInfo{dirty: 2048, writeback: 3072, available: 6144, swapTotal: 9216, swapFree: 4096}) || mem.swapUsed() != 5120 {
 		t.Fatalf("meminfo: %+v %v", mem, err)
