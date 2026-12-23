@@ -582,8 +582,8 @@ func startWatcherLoops(wg *sync.WaitGroup, ctx context.Context, a *app, watchers
 }
 
 // run — демон: наблюдатели в своих горутинах. Конфиг перечитывается каждый
-// проход; не прочитался — проход пропускается (по неизвестным правилам ничего
-// не делаем), пауза — по умолчанию.
+// проход; негодный заменяет последний годный. Не было и годного — проход
+// пропускается, пауза — по умолчанию.
 func (a *app) run(ctx context.Context) error {
 	started := time.Now()
 	a.configKept = &configKept{}

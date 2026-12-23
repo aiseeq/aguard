@@ -34,13 +34,12 @@ func (a *app) configCmd(args []string) error {
 
 const configNoticeRetry = 10 * time.Minute
 
-// configKept — последняя годная настройка и ошибка, о которой уже сказано; retry — когда повторить недошедшее письмо,
-// ноль — дошло.
+// configKept — последняя годная настройка и ошибки, о которых уже сказано: текст — когда повторить недошедшее письмо,
+// ноль — дошло. Ошибок несколько: при двух негодных значениях config.Load называет то одно, то другое.
 type configKept struct {
-	mu    sync.Mutex
-	good  *config.Config
-	text  string
-	retry time.Time
+	mu   sync.Mutex
+	good *config.Config
+	told map[string]time.Time
 }
 
 func (k *configKept) set(c *config.Config) {
@@ -49,7 +48,7 @@ func (k *configKept) set(c *config.Config) {
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	k.good, k.text, k.retry = c, "", time.Time{}
+	k.good, k.told = c, map[string]time.Time{}
 }
 
 // instead — настройка вместо негодной, nil — её не было. report — пора писать об ошибке text; попытка этим занята,
@@ -60,18 +59,19 @@ func (k *configKept) instead(text string, now time.Time) (good *config.Config, r
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.good == nil || k.text == text && (k.retry.IsZero() || now.Before(k.retry)) {
+	retry, told := k.told[text]
+	if k.good == nil || told && (retry.IsZero() || now.Before(retry)) {
 		return k.good, false
 	}
-	k.text, k.retry = text, now.Add(configNoticeRetry)
+	k.told[text] = now.Add(configNoticeRetry)
 	return k.good, true
 }
 
 func (k *configKept) delivered(text string) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.text == text {
-		k.retry = time.Time{}
+	if _, told := k.told[text]; told {
+		k.told[text] = time.Time{}
 	}
 }
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -10,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/aiseeq/aguard/internal/config"
 )
 
 func TestConfigCheck(t *testing.T) {
@@ -169,5 +172,55 @@ func TestConfigCommandHasNoFallback(t *testing.T) {
 	}
 	if _, err := a.config(); err == nil {
 		t.Fatal("команда приняла негодную настройку")
+	}
+}
+
+// Два негодных значения называются в случайном порядке: писем не больше, чем разных текстов.
+func TestConfigTwoErrorsNotifyOncePerText(t *testing.T) {
+	a, _ := quietObservedApp(t)
+	a.configKept, a.uid = &configKept{}, os.Getuid()
+	a.cfgPath = filepath.Join(t.TempDir(), "config.toml")
+	texts := map[string]int{}
+	a.configNoticeSend = func(_, message string) error { texts[message]++; return nil }
+	if _, err := a.config(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(a.cfgPath, []byte("[queue]\nspaces = {\"~/a\" = \"MEDIUM\", \"~/b\" = \"MEDIUM\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for range 200 {
+		if _, err := a.config(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(texts) != 2 {
+		t.Fatalf("разных писем %d, ждали 2: %v", len(texts), texts)
+	}
+	for text, n := range texts {
+		if n != 1 {
+			t.Errorf("писем %d с текстом %q", n, text)
+		}
+	}
+}
+
+// Письмо получает мастер aguard, а без его сессии — лид.
+func TestConfigNoticeAddressee(t *testing.T) {
+	for _, tc := range []struct {
+		alive []string
+		to    string
+	}{{[]string{waveMaster, "lead"}, waveMaster}, {[]string{"lead"}, "lead"}} {
+		a, _ := diskRouteApp(t)
+		got := liveNamed(t, a, tc.alive...)
+		if err := a.sendConfigNotice(&config.Config{Lead: "lead"}, errors.New("неизвестные ключи: gui")); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case msg := <-got[tc.to]:
+			if !strings.Contains(msg, "неизвестные ключи: gui") {
+				t.Errorf("%v: в письме нет ошибки: %s", tc.alive, msg)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("%v: %s письма не получил", tc.alive, tc.to)
+		}
 	}
 }
