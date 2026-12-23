@@ -89,24 +89,21 @@ type Facts struct {
 	Verdicts map[string]Verdict // путь worktree -> вердикт graft
 	Partial  bool               // не про все записи узнали, worktree ли они: вердикты известны не все
 	Unjudged map[string]bool    // worktree, про которые graft ответил без строки вердикта
-	Owned    map[string]bool    // папки s/<N>, чью сессию назвал индекс транскриптов; nil — индекса нет
-	Indexed  time.Time          // когда индекс записан
+	Owned    map[string]bool    // папки s/<N>, чья сессия известна; nil — папки сессий не прочитаны
 	Born     func(path string) time.Time
 }
 
-// scratchCleanup — ночная уборка aguard (internal/prune): [claude_tmp].age, scratchpad из свежего транскрипта — вдвое
-// дольше, запись живой сессии — без срока.
+// scratchCleanup — ночная уборка aguard (internal/prune); запись живой сессии и открытого тикета — без срока.
 const (
-	scratchCleanup = "aguard claude-tmp: [claude_tmp].age, из свежего транскрипта — до 2 × age"
+	scratchCleanup = "aguard claude-tmp: [claude_tmp].age"
 	worktreeClean  = "graft-worktree-clean.timer (ежедневно в 04:45)"
 	// slack — запас к сроку уборки: таймер раз в сутки.
 	slack = 24 * time.Hour
 )
 
-// AddScratchpads — живость и имена папок s/<N>: их имя — не id сессии, хозяев называют транскрипты («s/<N>» → id сессий);
-// at — когда записан индекс.
-func (f *Facts) AddScratchpads(owners map[string]map[string]bool, at time.Time) {
-	f.Owned, f.Indexed = map[string]bool{}, at
+// AddScratchpads — живость и имена папок s/<N>: их имя — не id сессии, а число от него («s/<N>» → id сессий).
+func (f *Facts) AddScratchpads(owners map[string]map[string]bool) {
+	f.Owned = map[string]bool{}
 	for ref, sessions := range owners {
 		id := filepath.Base(ref)
 		f.Owned[id] = true
@@ -131,7 +128,7 @@ func isScratchpad(path string) bool {
 		filepath.Base(filepath.Dir(filepath.Dir(parent))) == "claude-tmp"
 }
 
-// isNumbered — scratchpad s/<N>: его хозяина знает только индекс транскриптов.
+// isNumbered — scratchpad s/<N>.
 func isNumbered(path string) bool {
 	return isScratchpad(path) && filepath.Base(filepath.Dir(path)) == "s"
 }
@@ -178,9 +175,9 @@ func (c *Config) scratchTrace(t *Trace, now time.Time, f *Facts) bool {
 	} else if t.Producer == "" {
 		t.Producer = "сессия " + id[:min(8, len(id))]
 	}
-	// Хозяин s/<N> не назван: сессия началась после ночного индекса (в том числе в папке прежней) или индекс не прочитан.
-	// Умершей она считается, только когда индекс есть, а папка пережила срок.
-	nameless := isNumbered(t.Path) && (!f.Owned[id] || t.Changed.After(f.Indexed))
+	// Хозяин s/<N> не найден: сессию удалили или папки сессий не прочитаны. Умершей она считается, только когда они
+	// прочитаны, а папка пережила срок.
+	nameless := isNumbered(t.Path) && !f.Owned[id]
 	t.Outlived = !f.Live[id] && !t.Changed.IsZero() && now.Sub(t.Changed) > c.ScratchLife+slack && (!nameless || f.Owned != nil)
 	switch {
 	case t.Copies >= int64(c.TraceMin):

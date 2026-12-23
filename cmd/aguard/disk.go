@@ -696,10 +696,10 @@ func (a *app) diskFacts(ctx context.Context, cfg *config.Config, owners *disk.Ow
 			}
 		}
 	}
-	if scratchpads, at, err := prune.ScratchpadOwners(filepath.Join(a.dir("claude-tmp"), "transcripts.json"), time.Now()); err != nil {
+	if scratchpads, err := prune.ScratchpadOwners(cfg.ClaudeTmp.Projects); err != nil {
 		a.warn("disk", "хозяева s/<N>", "err", err)
 	} else {
-		f.AddScratchpads(scratchpads, at)
+		f.AddScratchpads(scratchpads)
 	}
 	a.diskCreators(cfg, f)
 	repos, err := disk.WorktreeRepos(list)

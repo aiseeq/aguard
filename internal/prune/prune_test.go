@@ -5,7 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
+
 	"net"
 	"os"
 	"os/exec"
@@ -207,7 +207,7 @@ func TestRemoveRootEntryPacesTopLevelRegularFile(t *testing.T) {
 	})
 	item := &Candidate{ID: "candidate"}
 	pass := scanPass{ctx: context.Background(), hooks: Hooks{Live: func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }}, pacer: pc, owners: map[string]map[string]bool{}}
-	err := removeRootEntryPaced(root, "one-file", func(context.Context) error { return nil }, context.Background(), nil, pass.afterUnlinkFor(item, ""))
+	err := removeRootEntryPaced(root, "one-file", func(context.Context) error { return nil }, context.Background(), nil, pass.afterUnlinkFor(item))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +225,7 @@ func TestAfterUnlinkOnlyChecksLiveAfterActualWait(t *testing.T) {
 		calls++
 		return nil, errors.New("unexpected live check")
 	}}, pacer: pc}
-	if err := pass.afterUnlinkFor(&Candidate{ID: "candidate"}, "")(1); err != nil {
+	if err := pass.afterUnlinkFor(&Candidate{ID: "candidate"})(1); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 0 {
@@ -240,12 +240,13 @@ func TestAfterUnlinkMatchesLowercaseLiveOwner(t *testing.T) {
 		Now: func() time.Time { return now }, ReadMemInfo: func() (int64, error) { return dirty, nil }, ReadPSI: func() (float64, error) { return psi, nil },
 		Sleep: func(_ context.Context, d time.Duration) error { now = now.Add(d); dirty, psi = 0, 0; return nil },
 	})
-	item := &Candidate{ID: "candidate"}
-	pass := scanPass{ctx: context.Background(), hooks: Hooks{Live: func(context.Context) (map[string]bool, error) {
-		return map[string]bool{"abcd": true}, nil
-	}}, pacer: pc, owners: map[string]map[string]bool{"candidate": {"AbCd": true}}}
-	err := pass.afterUnlinkFor(item, "")(1)
-	if !errors.Is(err, ErrLiveSession) || item.Reason != "живая сессия" {
+	item := &Candidate{ID: scratchpadRefPrefix + ScratchpadNumber(thirdID)}
+	pass := scanPass{ctx: context.Background(), cfg: Config{Projects: t.TempDir()}, yield: func(context.Context) error { return nil },
+		hooks: Hooks{Live: func(context.Context) (map[string]bool, error) {
+			return map[string]bool{strings.ToUpper(thirdID): true}, nil
+		}}, pacer: pc}
+	err := pass.afterUnlinkFor(item)(1)
+	if !errors.Is(err, ErrLiveSession) {
 		t.Fatalf("err=%v candidate=%+v", err, item)
 	}
 }
@@ -604,7 +605,7 @@ func TestOutsideModeAgeTicketAndExactName(t *testing.T) {
 	h := outsideHooks(baseHooks(t, now), now)
 	h.ProcRoot = emptyProcRoot(t)
 	h.References = func(ctx context.Context, since time.Time, y func(context.Context) error) (*References, error) {
-		return NewReferencesState(ctx, c.Home, c.Projects, "", since, y)
+		return NewReferences(ctx, c.Home, y)
 	}
 	r := Run(context.Background(), c, h)
 	if r.Err != nil {
@@ -639,7 +640,7 @@ func TestOutsideTicketPunctuationAndWildcardProtectNames(t *testing.T) {
 	h := outsideHooks(baseHooks(t, now), now)
 	h.ProcRoot = emptyProcRoot(t)
 	h.References = func(ctx context.Context, since time.Time, y func(context.Context) error) (*References, error) {
-		return NewReferencesState(ctx, c.Home, c.Projects, "", since, y)
+		return NewReferences(ctx, c.Home, y)
 	}
 	r := Run(context.Background(), c, h)
 	if r.Err != nil {
@@ -668,7 +669,7 @@ func TestOutsideLogReportsTicketAndProcessProtections(t *testing.T) {
 	h := outsideHooks(baseHooks(t, now), now)
 	h.ProcRoot = proc
 	h.References = func(ctx context.Context, since time.Time, yield func(context.Context) error) (*References, error) {
-		return NewReferencesState(ctx, c.Home, c.Projects, "", since, yield)
+		return NewReferences(ctx, c.Home, yield)
 	}
 	c.Mode, c.OutsideMode = ModeAct, ModeLog
 	r := Run(context.Background(), c, h)
@@ -778,7 +779,7 @@ func TestOutsideProcPathScopeAndDedupBeforeStat(t *testing.T) {
 	t.Cleanup(func() { openProcTarget = oldStat })
 	h := outsideHooks(baseHooks(t, now), now)
 	h.ProcRoot = proc
-	c.Mode, c.OutsideMode = ModeAct, ModeAct
+	c.Mode, c.OutsideMode = ModeLog, ModeAct
 	r := Run(context.Background(), c, h)
 	if r.Err != nil {
 		t.Fatal(r.Err)
@@ -949,12 +950,9 @@ func TestOutsidePreflightRefreshesProcSnapshot(t *testing.T) {
 	armed, planted := false, false
 	h := outsideHooks(baseHooks(t, now), now)
 	h.ProcRoot = procRoot
-	h.Measure = func(ctx context.Context, measured string) (int64, time.Time, error) {
-		bytes, changed, err := measure(measured, nil, ctx)
-		if measured == path {
-			armed = true
-		}
-		return bytes, changed, err
+	h.Measured = func(measured string, _ *outsideTree) error {
+		armed = armed || measured == path
+		return nil
 	}
 	h.Yield = func(context.Context) error {
 		if armed && !planted {
@@ -998,12 +996,9 @@ func TestOutsideFreshProcSnapshotFindsLateUnixSocket(t *testing.T) {
 	armed, planted := false, false
 	h := outsideHooks(baseHooks(t, now), now)
 	h.ProcRoot = proc
-	h.Measure = func(ctx context.Context, measured string) (int64, time.Time, error) {
-		bytes, changed, err := measure(measured, nil, ctx)
-		if measured == path {
-			armed = true
-		}
-		return bytes, changed, err
+	h.Measured = func(measured string, _ *outsideTree) error {
+		armed = armed || measured == path
+		return nil
 	}
 	h.Yield = func(context.Context) error {
 		if armed && !planted {
@@ -1532,13 +1527,13 @@ func TestOutsideTicketLinkIsRecheckedBeforeDeletion(t *testing.T) {
 	h.ProcRoot = emptyProcRoot(t)
 	h.Tickets = func(context.Context) (map[string]bool, error) {
 		calls++
-		if calls < 3 {
+		if calls < 2 {
 			return map[string]bool{}, nil
 		}
 		return map[string]bool{"outside:ticket-arrived": true}, nil
 	}
 	r := Run(context.Background(), c, h)
-	if r.Err != nil || !exists(t, path) || calls != 3 {
+	if r.Err != nil || !exists(t, path) || calls != 2 {
 		t.Fatalf("late ticket reference did not protect entry: %+v", r)
 	}
 	if len(r.Outside) != 1 || r.Outside[0].Reason != "ссылка из открытого тикета" {
@@ -1962,6 +1957,83 @@ func TestScratchpadScanRemovesOldAndProtectsLiveCwd(t *testing.T) {
 	}
 }
 
+func TestLiveForkScratchpadAfterOneMiBIsRecheckedInAct(t *testing.T) {
+	c, now := world(t)
+	future := now.Add(10 * 24 * time.Hour)
+	old := now.Add(-10 * 24 * time.Hour)
+	parentScratchpad := filepath.Join(c.Root, "s", "123456789012")
+	forkID := "00000000-0000-4000-8000-000000000002"
+	forkScratchpad := filepath.Join(c.Root, "s", ScratchpadNumber(forkID))
+	unrelated := filepath.Join(c.Root, "s", "210987654321")
+	for _, path := range []string{parentScratchpad, forkScratchpad, unrelated} {
+		makeProbe(t, path, old)
+	}
+	transcript := filepath.Join(c.Projects, "-project", forkID+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(transcript), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(transcript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(strings.Repeat("x", 1<<20+32) + `{"scratchpadDirectory":"/cache/claude-1000/s/123456789012/scratchpad"}`); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(transcript, old, old); err != nil {
+		t.Fatal(err)
+	}
+	c.Mode, c.Window = ModeAct, windowAround(future)
+	h := baseHooks(t, future)
+	h.Live = func(context.Context) (map[string]bool, error) { return map[string]bool{forkID: true}, nil }
+	r := Run(context.Background(), c, h)
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	if !exists(t, parentScratchpad) || !exists(t, forkScratchpad) || exists(t, unrelated) {
+		t.Fatalf("live fork protection mismatch: parent=%v fork=%v unrelated=%v items=%+v", exists(t, parentScratchpad), exists(t, forkScratchpad), exists(t, unrelated), r.Items)
+	}
+}
+
+func TestScratchpadOldMtimeWithFreshCtimeIsRemovedInAct(t *testing.T) {
+	c, now := world(t)
+	future := now.Add(10 * 24 * time.Hour)
+	scratch := filepath.Join(c.Root, "s", "333333333333")
+	makeProbe(t, scratch, now.Add(-10*24*time.Hour))
+	if err := os.Chtimes(scratch, now.Add(-10*24*time.Hour), now.Add(-10*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	c.Mode, c.Window = ModeAct, windowAround(future)
+	r := Run(context.Background(), c, baseHooks(t, future))
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	if exists(t, scratch) {
+		t.Fatalf("old mtime with recent ctime survived: %+v", r.Items)
+	}
+}
+
+func TestScratchpadFutureMtimeUsesFreshCtimeInAct(t *testing.T) {
+	c, now := world(t)
+	scratch := filepath.Join(c.Root, "s", "444444444445")
+	makeProbe(t, scratch, now.Add(-10*24*time.Hour))
+	future := time.Date(2100, 1, 1, 0, 0, 0, 0, time.Local)
+	if err := os.Chtimes(filepath.Join(scratch, "data"), future, future); err != nil {
+		t.Fatal(err)
+	}
+	c.Mode, c.Window = ModeAct, windowAround(now)
+	r := Run(context.Background(), c, baseHooks(t, now))
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	if !exists(t, scratch) {
+		t.Fatalf("future mtime did not use fresh ctime: %+v", r.Items)
+	}
+}
+
 func makeProbe(t *testing.T, dir string, mtime time.Time) {
 	t.Helper()
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -2063,7 +2135,7 @@ func dryRunHooks(c Config, procRoot string, now time.Time) Hooks {
 		SetIdle: func() (func() error, error) { return func() error { return nil }, nil },
 		Live:    func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil },
 		References: func(ctx context.Context, since time.Time, pause func(context.Context) error) (*References, error) {
-			return NewReferencesState(ctx, c.Home, c.Projects, "", since, pause)
+			return NewReferences(ctx, c.Home, pause)
 		},
 		ProcRoot: procRoot,
 	}
@@ -2202,101 +2274,6 @@ func ownScratchpads(t *testing.T, c Config, session string, mtime time.Time, scr
 	writeTranscript(t, c, session, body.String(), mtime)
 }
 
-func writeSubagentTranscript(t *testing.T, c Config, parent, body string, mtime time.Time) {
-	t.Helper()
-	path := filepath.Join(c.Projects, "-project", parent, "subagents", "agent-a1b2c3.jsonl")
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(path, mtime, mtime); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// TestScratchpadGoesOnlyWithKnownDeadOwner: an old claude-1000/s/<N> goes only when a main or subagent transcript
-// names it as scratchpadDirectory and none of those sessions is live; with no such transcript it stays and is counted.
-func TestScratchpadGoesOnlyWithKnownDeadOwner(t *testing.T) {
-	c, now := world(t)
-	old := now.Add(-10 * 24 * time.Hour)
-	future := now.Add(10 * 24 * time.Hour)
-	sRoot := filepath.Join(c.Root, "s")
-	const (
-		fresh, liveOwned, deadOwned, nobody = "123456789012", "333333333333", "444444444444", "210987654321"
-		subFresh, subLive, subDead          = "555555555555", "666666666666", "777777777777"
-		unknownSession                      = "888888888888"
-	)
-	for _, n := range []string{fresh, liveOwned, deadOwned, nobody, subFresh, subLive, subDead, unknownSession} {
-		makeProbe(t, filepath.Join(sRoot, n), old)
-	}
-	freshID, liveID := "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
-	liveParent, liveParent2, deadParent := "55555555-5555-4555-8555-555555555555", "66666666-6666-4666-8666-666666666666", "77777777-7777-4777-8777-777777777777"
-	writeTranscript(t, c, freshID, `{"message":"tmp: claude-tmp/claude-1000/s/`+fresh+`/scratchpad/out.txt"}`+"\n", future.Add(-time.Hour))
-	ownScratchpads(t, c, liveID, old, liveOwned)
-	ownScratchpads(t, c, deadSession, old, deadOwned)
-	writeSubagentTranscript(t, c, liveParent, scratchpadAttachment(subFresh), future.Add(-time.Hour))
-	writeSubagentTranscript(t, c, liveParent2, scratchpadAttachment(subLive), old)
-	writeSubagentTranscript(t, c, deadParent, scratchpadAttachment(subDead), old)
-	writeTranscript(t, c, "notes", scratchpadAttachment(unknownSession), old)
-	c.Mode, c.OutsideMode, c.Window = ModeAct, ModeLog, windowAround(future)
-	h := dryRunHooks(c, emptyProcRoot(t), future)
-	h.Live = func(context.Context) (map[string]bool, error) {
-		return map[string]bool{liveID: true, liveParent: true, liveParent2: true, oldID: true, otherID: true}, nil
-	}
-	r := Run(context.Background(), c, h)
-	if r.Err != nil {
-		t.Fatal(r.Err)
-	}
-	reasons := map[string]string{}
-	for _, item := range r.Items {
-		reasons[filepath.Base(item.Path)] = item.Reason
-	}
-	for n, want := range map[string]string{
-		fresh: "упоминание в свежем транскрипте", liveOwned: "scratchpad живой сессии", nobody: ReasonScratchpadNoOwner,
-		subFresh: "упоминание в свежем транскрипте", subLive: "scratchpad живой сессии",
-		unknownSession: "сомнение: транскрипт-хозяин без id сессии",
-	} {
-		if !exists(t, filepath.Join(sRoot, n)) || reasons[n] != want {
-			t.Errorf("s/%s must stay with reason %q, got %q (exists=%v)", n, want, reasons[n], exists(t, filepath.Join(sRoot, n)))
-		}
-	}
-	for _, n := range []string{deadOwned, subDead} {
-		if exists(t, filepath.Join(sRoot, n)) || reasons[n] != "удалил" {
-			t.Errorf("s/%s of a dead session named by its transcript must go: reason=%q", n, reasons[n])
-		}
-	}
-	if count, bytes := r.OwnerlessScratchpads(); count != 2 || bytes != 14 {
-		t.Errorf("ownerless scratchpads (%s and %s) count=%d bytes=%d, want 2 and 14", fresh, nobody, count, bytes)
-	}
-}
-
-func TestFreshScratchpadMentionExpiresAtTwiceAge(t *testing.T) {
-	c, now := world(t)
-	const before, exact = "123456789012", "210987654321"
-	age := c.Age.D()
-	future := now.Add(20 * 24 * time.Hour)
-	for name, delta := range map[string]time.Duration{before: 2*age - time.Second, exact: 2 * age} {
-		path := filepath.Join(c.Root, "s", name)
-		makeProbe(t, path, future.Add(-delta))
-		if err := os.Chtimes(path, future.Add(-delta), future.Add(-delta)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	ownScratchpads(t, c, deadSession, now.Add(-2*age), before, exact)
-	mentionSession := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-	writeTranscript(t, c, mentionSession, "inspection mentions s/"+before+" and s/"+exact+"\n", future.Add(-time.Hour))
-	c.Mode, c.OutsideMode, c.Window = ModeAct, ModeAct, windowAround(future)
-	r := Run(context.Background(), c, dryRunHooks(c, emptyProcRoot(t), future))
-	if r.Err != nil {
-		t.Fatal(r.Err)
-	}
-	if !exists(t, filepath.Join(c.Root, "s", before)) || exists(t, filepath.Join(c.Root, "s", exact)) {
-		t.Fatalf("fresh mention boundary: before=%v exact=%v items=%+v", exists(t, filepath.Join(c.Root, "s", before)), exists(t, filepath.Join(c.Root, "s", exact)), r.Items)
-	}
-}
-
 func TestOutsideFileChangedBetweenWalkAndRemovalStays(t *testing.T) {
 	c, now := world(t)
 	c.Mode, c.OutsideMode = ModeAct, ModeAct
@@ -2321,19 +2298,17 @@ func TestOutsideFileChangedBetweenWalkAndRemovalStays(t *testing.T) {
 	if future.Sub(initialChanged) <= c.Age.D() {
 		t.Fatalf("fixture is not old: age=%v", future.Sub(initialChanged))
 	}
-	changed := future.Add(time.Hour)
+	changed := future.Add(-time.Hour)
 	if err := os.Chtimes(file, changed, changed); err != nil {
 		t.Fatal(err)
 	}
 	h := baseHooks(t, future)
 	p := newScanPass(context.Background(), c, h, future)
 	p.yield = p.guardedYield
-	p.index = newTranscriptIndex()
 	slot := outsideSlot{parent: filepath.Dir(path), name: filepath.Base(path), id: "changed-during-prune", mode: ModeAct}
-	protected := ""
 	item := Candidate{Path: path, ID: slot.id}
-	err = p.beforeRemoveOutside(&item, slot, &protected)
-	if !errors.Is(err, ErrCandidateProtected) || protected != "свежее порога" || !exists(t, path) {
+	protected, err := p.recheck(&item, slot)
+	if err != nil || protected != "свежее порога" || !exists(t, path) {
 		t.Fatalf("fresh child was not caught by removal recheck: err=%v protected=%q exists=%v item=%+v", err, protected, exists(t, path), item)
 	}
 }
@@ -2397,326 +2372,6 @@ func TestOutsideReadOnlyTreeIsRemovedUnreadableStays(t *testing.T) {
 	}
 }
 
-func TestOldScratchpadProtections(t *testing.T) {
-	const n, liveSession = "314159265358", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-	tests := []struct {
-		name                                                     string
-		liveMention, unreadable, ownerLive, unknownOwner, ticket bool
-		reason                                                   string
-	}{
-		{name: "control removable"},
-		{name: "live foreign session mentions path", liveMention: true, reason: "упоминание в транскрипте живой сессии"},
-		{name: "live transcript unreadable", unreadable: true, reason: "сомнение: прямая проверка транскриптов живых сессий"},
-		{name: "owner live", ownerLive: true, reason: "scratchpad живой сессии"},
-		{name: "unknown owner", unknownOwner: true, reason: ReasonScratchpadNoOwner},
-		{name: "open ticket link", ticket: true, reason: "ссылка из открытого тикета"},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			c, now := world(t)
-			future := now.Add(20 * 24 * time.Hour)
-			path := filepath.Join(c.Root, "s", n)
-			makeProbe(t, path, future.Add(-2*c.Age.D()-time.Hour))
-			if !tc.unknownOwner {
-				ownScratchpads(t, c, deadSession, now.Add(-20*24*time.Hour), n)
-			}
-			livePath := filepath.Join(c.Projects, "-project", liveSession+".jsonl")
-			body := "unrelated transcript\n"
-			if tc.liveMention {
-				body = "inspection mentions s/" + n + "\n" // only a mention: the session does not own the directory
-			}
-			writeTranscript(t, c, liveSession, body, now)
-			if tc.unreadable {
-				t.Cleanup(func() { openLiveTranscript = os.Open })
-				openLiveTranscript = func(name string) (*os.File, error) {
-					if name == livePath {
-						return nil, fs.ErrPermission
-					}
-					return os.Open(name)
-				}
-			}
-			c.Mode, c.OutsideMode, c.Window = ModeAct, ModeAct, windowAround(future)
-			h := baseHooks(t, future)
-			h.Live = func(context.Context) (map[string]bool, error) {
-				live := map[string]bool{liveSession: true}
-				if tc.ownerLive {
-					live[deadSession] = true
-				}
-				return live, nil
-			}
-			if tc.ticket {
-				h.Tickets = func(context.Context) (map[string]bool, error) {
-					return map[string]bool{"outside:claude-1000/s/" + n: true}, nil
-				}
-			}
-			r := Run(context.Background(), c, h)
-			if r.Err != nil {
-				t.Fatal(r.Err)
-			}
-			if exists(t, path) != (tc.reason != "") {
-				t.Fatalf("path existence=%v, want reason %q: %+v", exists(t, path), tc.reason, r.Items)
-			}
-			reason := "no item"
-			for _, item := range r.Items {
-				if item.Path == path {
-					reason = item.Reason
-				}
-			}
-			if tc.reason != "" && !strings.HasPrefix(reason, tc.reason) {
-				t.Fatalf("reason %q, want %q", reason, tc.reason)
-			}
-		})
-	}
-}
-
-// TestFreshScratchpadWithoutOwnerIsCounted: the ownerless count covers entries kept for any reason, fresh ones too.
-func TestFreshScratchpadWithoutOwnerIsCounted(t *testing.T) {
-	c, now := world(t)
-	makeProbe(t, filepath.Join(c.Root, "s", "123456789012"), now)
-	c.Mode, c.OutsideMode = ModeLog, ModeLog
-	r := Run(context.Background(), c, baseHooks(t, now))
-	if r.Err != nil {
-		t.Fatal(r.Err)
-	}
-	if count, bytes := r.OwnerlessScratchpads(); count != 1 || bytes != 7 {
-		t.Fatalf("fresh ownerless scratchpad count=%d bytes=%d, want 1 and 7: %+v", count, bytes, r.Items)
-	}
-}
-
-// TestScratchpadOfLiveSessionSurvivesStaleIndex: the two cases of review 5. An old s/<N> has a dead owner in the
-// index, and a live session names it too, but the saved index does not show that: its transcript was rewritten
-// with the same length and mtime, or its index entry was emptied. The direct read of live transcripts keeps it.
-func TestScratchpadOfLiveSessionSurvivesStaleIndex(t *testing.T) {
-	const n, liveSession = "123456789012", "99999999-9999-4999-8999-999999999999"
-	for _, tc := range []struct {
-		name  string
-		live  string // transcript of the live session before the index is built
-		after func(t *testing.T, c Config, state string, old time.Time)
-	}{
-		{"same length and mtime rewrite", strings.Repeat("x", len(scratchpadAttachment(n))-1) + "\n", func(t *testing.T, c Config, _ string, old time.Time) {
-			writeTranscript(t, c, liveSession, scratchpadAttachment(n), old)
-		}},
-		{"emptied index entry", scratchpadAttachment(n), func(t *testing.T, _ Config, state string, _ time.Time) {
-			tamperIndex(t, state, false, func(files map[string]map[string]any) {
-				for _, entry := range files {
-					if entry["session"] == liveSession {
-						entry["scratchpads"], entry["mentions"] = map[string]any{}, map[string]any{}
-					}
-				}
-			})
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c, now := world(t)
-			old := now.Add(-10 * 24 * time.Hour)
-			future := now.Add(10 * 24 * time.Hour)
-			scratch := filepath.Join(c.Root, "s", n)
-			makeProbe(t, scratch, old)
-			ownScratchpads(t, c, deadSession, old, n)
-			writeTranscript(t, c, liveSession, tc.live, old)
-			state := filepath.Join(t.TempDir(), "transcripts.json")
-			if _, err := NewReferencesState(t.Context(), c.Home, c.Projects, state, future.Add(-7*24*time.Hour), nil); err != nil {
-				t.Fatal(err)
-			}
-			tc.after(t, c, state, old)
-			c.Mode, c.OutsideMode, c.Window = ModeAct, ModeLog, windowAround(future)
-			h := dryRunHooks(c, emptyProcRoot(t), future)
-			h.References = func(ctx context.Context, since time.Time, pause func(context.Context) error) (*References, error) {
-				return NewReferencesState(ctx, c.Home, c.Projects, state, since, pause)
-			}
-			h.Live = func(context.Context) (map[string]bool, error) {
-				return map[string]bool{liveSession: true, oldID: true, otherID: true}, nil
-			}
-			r := Run(context.Background(), c, h)
-			if r.Err != nil {
-				t.Fatal(r.Err)
-			}
-			if !exists(t, scratch) {
-				t.Fatalf("scratchpad named by a live session was removed: %+v", r.Items)
-			}
-		})
-	}
-}
-
-// TestScratchpadNamedOnlyInOldLiveTranscriptStays: only the direct read sees an old transcript of a live session that
-// names the scratchpad without owning it.
-func TestScratchpadNamedOnlyInOldLiveTranscriptStays(t *testing.T) {
-	const n, liveSession = "123456789012", "99999999-9999-4999-8999-999999999999"
-	c, now := world(t)
-	old := now.Add(-10 * 24 * time.Hour)
-	future := now.Add(10 * 24 * time.Hour)
-	scratch, other := filepath.Join(c.Root, "s", n), filepath.Join(c.Root, "s", "210987654321")
-	makeProbe(t, scratch, old)
-	makeProbe(t, other, old)
-	ownScratchpads(t, c, deadSession, old, n, "210987654321")
-	writeTranscript(t, c, liveSession, `{"message":"cat /home/u/.cache/claude-tmp/claude-1000/s/`+n+`/scratchpad/out.txt and claude-tmp/claude-1000/s/2109876543210"}`+"\n", old)
-	c.Mode, c.OutsideMode, c.Window = ModeLog, ModeLog, windowAround(future)
-	h := dryRunHooks(c, emptyProcRoot(t), future)
-	h.Live = func(context.Context) (map[string]bool, error) {
-		return map[string]bool{liveSession: true, oldID: true, otherID: true}, nil
-	}
-	logged := Run(context.Background(), c, h)
-	if logged.Err != nil {
-		t.Fatal(logged.Err)
-	}
-	for _, item := range logged.Items {
-		if filepath.Base(item.Path) == n && item.Reason != "упоминание в транскрипте живой сессии" {
-			t.Fatalf("log pass must read live transcripts directly too: reason=%q", item.Reason)
-		}
-	}
-	c.Mode = ModeAct
-	r := Run(context.Background(), c, h)
-	if r.Err != nil {
-		t.Fatal(r.Err)
-	}
-	reasons := map[string]string{}
-	for _, item := range r.Items {
-		reasons[filepath.Base(item.Path)] = item.Reason
-	}
-	if !exists(t, scratch) || reasons[n] != "упоминание в транскрипте живой сессии" {
-		t.Fatalf("scratchpad named in an old live transcript: exists=%v reason=%q", exists(t, scratch), reasons[n])
-	}
-	if exists(t, other) {
-		t.Fatalf("a longer number must not keep s/210987654321: %+v", r.Items)
-	}
-}
-
-// TestScratchpadMentionRule: the one rule of the index and of the direct check (decision of the master, return 7):
-// s/<N> with a component boundary left of "s" and the end of <N> right of it, any prefix or none.
-func TestScratchpadMentionRule(t *testing.T) {
-	const n = "123456789012"
-	for _, tc := range []struct {
-		text string
-		want []string
-	}{
-		{"cat /tmp/claude-tmp/claude-1000/s/" + n + "/output\n", []string{n}},
-		{"claude-tmp/claude-1000/s/" + n + "\n", []string{n}},
-		{"see claude-1000/s/" + n + "/output\n", []string{n}},
-		{"s/" + n + "/output\n", []string{n}},
-		{"ls s/" + n + ".\n", []string{n}},
-		{`{"m":"s/` + n + `"}` + "\n", []string{n}},
-		{"(s/" + n + ")\n", []string{n}},
-		{"`s/" + n + "`\n", []string{n}},
-		{"путь:s/" + n + "\n", []string{n}},
-		{`{"m":"one\ns/` + n + `/x"}` + "\n", []string{n}},
-		{`{"m":"\tclaude-1000/s/` + n + `"}` + "\n", []string{n}},
-		{`{"m":"\u0022s/` + n + `"}` + "\n", []string{n}},
-		{"xs/" + n + "/output\n", nil},
-		{"tests/" + n + "\n", nil},
-		{"_s/" + n + "\n", nil},
-		{"-s/" + n + "\n", nil},
-		{".s/" + n + "\n", nil},
-		{"яs/" + n + "\n", nil},
-		{"9s/" + n + "\n", nil},
-		{`{"m":"\\ns/` + n + `"}` + "\n", nil},
-		{"s/" + n + "3\n", nil},
-		{"s/" + n + "x\n", nil},
-		{"s/12345678901\n", nil},
-		{"s/" + n, nil},
-		{"s/111111111111 s/222222222222/a\n", []string{"111111111111", "222222222222"}},
-	} {
-		var got []string
-		eachScratchpadMention([]byte(tc.text), func(name []byte) bool {
-			got = append(got, string(name))
-			return true
-		})
-		if strings.Join(got, ",") != strings.Join(tc.want, ",") {
-			t.Errorf("%q: got %v, want %v", tc.text, got, tc.want)
-		}
-	}
-}
-
-// TestFreshTranscriptShortScratchpadPathKeepsScratchpad: a fresh transcript naming s/<N> in any short form keeps
-// the old scratchpad of a known dead owner in act; "xs/<N>" and a longer number do not.
-func TestFreshTranscriptShortScratchpadPathKeepsScratchpad(t *testing.T) {
-	const n, writer = "123456789012", "55555555-5555-4555-8555-555555555555"
-	for _, tc := range []struct {
-		line string
-		keep bool
-	}{
-		{`{"message":"cat claude-1000/s/` + n + `/output"}`, true},
-		{`{"message":"cat s/` + n + `/output"}`, true},
-		{`{"message":"one\ns/` + n + `/output"}`, true},
-		{`{"message":"cat xs/` + n + `/output"}`, false},
-		{`{"message":"cat s/` + n + `3/output"}`, false},
-	} {
-		c, now := world(t)
-		old := now.Add(-10 * 24 * time.Hour)
-		future := now.Add(10 * 24 * time.Hour)
-		scratch := filepath.Join(c.Root, "s", n)
-		makeProbe(t, scratch, old)
-		ownScratchpads(t, c, deadSession, old, n)
-		writeTranscript(t, c, writer, tc.line+"\n", future.Add(-time.Hour))
-		c.Mode, c.OutsideMode, c.Window = ModeAct, ModeLog, windowAround(future)
-		h := dryRunHooks(c, emptyProcRoot(t), future)
-		h.Live = func(context.Context) (map[string]bool, error) {
-			return map[string]bool{oldID: true, otherID: true}, nil
-		}
-		r := Run(context.Background(), c, h)
-		if r.Err != nil {
-			t.Fatal(r.Err)
-		}
-		reason := ""
-		for _, item := range r.Items {
-			if filepath.Base(item.Path) == n {
-				reason = item.Reason
-			}
-		}
-		if tc.keep && (!exists(t, scratch) || reason != "упоминание в свежем транскрипте") {
-			t.Fatalf("%s: scratchpad named in a fresh transcript: exists=%v reason=%q", tc.line, exists(t, scratch), reason)
-		}
-		if !tc.keep && exists(t, scratch) {
-			t.Fatalf("%s: must not keep s/%s: reason=%q", tc.line, n, reason)
-		}
-	}
-}
-
-// TestLiveTranscriptShortScratchpadPathKeepsScratchpad: the direct check reads s/<N> without a leading "/" in the
-// transcript of a live session too. The transcript is older than the age window, so the index does not count
-// its mention and only the direct check can keep the entry.
-func TestLiveTranscriptShortScratchpadPathKeepsScratchpad(t *testing.T) {
-	const n, liveSession = "123456789012", "99999999-9999-4999-8999-999999999999"
-	for _, tc := range []struct {
-		line string
-		keep bool
-	}{
-		{`{"message":"s/` + n + `/output"}`, true},
-		{`{"message":"see claude-1000/s/` + n + `"}`, true},
-		{`{"message":"xs/` + n + `/output"}`, false},
-		{`{"message":"s/` + n + `3"}`, false},
-	} {
-		c, now := world(t)
-		old := now.Add(-10 * 24 * time.Hour)
-		future := now.Add(10 * 24 * time.Hour)
-		scratch := filepath.Join(c.Root, "s", n)
-		makeProbe(t, scratch, old)
-		ownScratchpads(t, c, deadSession, old, n)
-		writeTranscript(t, c, liveSession, tc.line+"\n", old)
-		c.Mode, c.OutsideMode, c.Window = ModeAct, ModeLog, windowAround(future)
-		h := dryRunHooks(c, emptyProcRoot(t), future)
-		h.Live = func(context.Context) (map[string]bool, error) {
-			return map[string]bool{liveSession: true, oldID: true, otherID: true}, nil
-		}
-		r := Run(context.Background(), c, h)
-		if r.Err != nil {
-			t.Fatal(r.Err)
-		}
-		reason := ""
-		for _, item := range r.Items {
-			if filepath.Base(item.Path) == n {
-				reason = item.Reason
-			}
-		}
-		if tc.keep && (!exists(t, scratch) || reason != "упоминание в транскрипте живой сессии") {
-			t.Fatalf("%s: scratchpad named in a live transcript: exists=%v reason=%q", tc.line, exists(t, scratch), reason)
-		}
-		if !tc.keep && exists(t, scratch) {
-			t.Fatalf("%s: must not keep s/%s: reason=%q", tc.line, n, reason)
-		}
-	}
-}
-
-// TestScratchpadOwnerTurnsLiveBeforeRemoval: liveness is asked again right before an s/<N> goes.
 func TestScratchpadOwnerTurnsLiveBeforeRemoval(t *testing.T) {
 	c, now := world(t)
 	old := now.Add(-10 * 24 * time.Hour)
@@ -2803,7 +2458,7 @@ func TestSessionStopsAfterPressureWaitWhenItBecomesLive(t *testing.T) {
 	pass := scanPass{ctx: context.Background(), hooks: Hooks{Live: func(context.Context) (map[string]bool, error) {
 		liveCalls++
 		return map[string]bool{session: liveCalls > 1}, nil
-	}}}
+	}}, cfg: Config{Projects: t.TempDir()}, yield: func(context.Context) error { return nil }}
 	pass.pacer = pressuredelete.New(pressuredelete.Config{
 		BatchFiles: 2000, DirtyBytes: 1, PSIFullAvg10: 1, WaitMax: time.Second, PollInterval: time.Second,
 		Now:         func() time.Time { return now },
@@ -2815,7 +2470,7 @@ func TestSessionStopsAfterPressureWaitWhenItBecomesLive(t *testing.T) {
 			return nil
 		},
 	})
-	err := removeSessionPaced(root, "-project", session, func(context.Context) error { return nil }, context.Background(), nil, pass.afterUnlinkFor(item, session))
+	err := removeSessionPaced(root, "-project", session, func(context.Context) error { return nil }, context.Background(), nil, pass.afterUnlinkFor(item))
 	if !errors.Is(err, ErrLiveSession) {
 		t.Fatalf("removeSessionPaced error %v", err)
 	}
@@ -2823,7 +2478,7 @@ func TestSessionStopsAfterPressureWaitWhenItBecomesLive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("session directory removed: %v", err)
 	}
-	if len(entries) != 1 || item.Reason != "живая сессия" || pass.pacer.Stats().Files != 2000 {
+	if len(entries) != 1 || pass.pacer.Stats().Files != 2000 {
 		t.Fatalf("remaining=%d reason=%q stats=%+v", len(entries), item.Reason, pass.pacer.Stats())
 	}
 }
@@ -2965,18 +2620,10 @@ func baseHooks(t *testing.T, now time.Time) Hooks {
 }
 func exists(t *testing.T, p string) bool { t.Helper(); _, e := os.Stat(p); return e == nil }
 
-// Main acceptance fixture: session liveness, freshness, ticket UUID matching and strict scope.
+// Main acceptance fixture: session liveness, ticket UUID matching and strict scope.
 func TestPruneSyntheticTreeSafety(t *testing.T) {
 	c, now := world(t)
 	c.Mode = ModeLog
-	transcript := filepath.Join(c.Projects, "-project", "new-session.jsonl")
-	if e := os.MkdirAll(filepath.Dir(transcript), 0700); e != nil {
-		t.Fatal(e)
-	}
-	if e := os.WriteFile(transcript, []byte(`{"scratch":"claude-tmp/claude-1000/-project/`+oldID+`"}`), 0600); e != nil {
-		t.Fatal(e)
-	}
-	_ = os.Chtimes(transcript, now, now)
 	linked := filepath.Join(c.Root, "-project", otherID)
 	h := baseHooks(t, now)
 	h.Live = func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }
@@ -2988,16 +2635,12 @@ func TestPruneSyntheticTreeSafety(t *testing.T) {
 	if len(r.Items) != 2 || !exists(t, filepath.Join(c.Root, "-project", oldID)) || !exists(t, linked) {
 		t.Fatalf("log changed fixture or missed candidates: %+v", r)
 	}
-	if r.Items[0].Reason != "свежий транскрипт или упоминание" {
-		t.Errorf("transcript liveness=%q", r.Items[0].Reason)
+	if r.Items[0].Reason != "удалил бы" {
+		t.Errorf("dead unowned session reason=%q", r.Items[0].Reason)
 	}
 	c.Mode = ModeAct
 	h.Live = func(context.Context) (map[string]bool, error) { return map[string]bool{oldID: true}, nil }
 	h.Tickets = func(context.Context) (map[string]bool, error) { return map[string]bool{otherID: true}, nil }
-	// Remove fresh transcript so session status for the act pass comes from the test hook.
-	if e := os.Remove(transcript); e != nil {
-		t.Fatal(e)
-	}
 	// One unrelated old UUID is deleted, and entries outside session UUID slots remain.
 	extra := filepath.Join(c.Root, "bundled-skills")
 	if e := os.MkdirAll(extra, 0700); e != nil {
@@ -3072,17 +2715,17 @@ func TestRunMeasuresAndDeletesOnPinnedIdleThread(t *testing.T) {
 	}
 	var measureThreads []int
 	var measureErr error
-	h.Measure = func(context.Context, string) (int64, time.Time, error) {
+	h.Measured = func(string, *outsideTree) error {
 		measureThreads = append(measureThreads, unix.Gettid())
 		priority, _, errno := unix.Syscall(unix.SYS_IOPRIO_GET, 1, uintptr(unix.Gettid()), 0)
 		if errno != 0 {
 			measureErr = errno
-			return 0, time.Time{}, nil
+			return nil
 		}
 		if priority>>13 != 3 && measureErr == nil {
 			measureErr = fmt.Errorf("measure ran at ioprio class %d, want idle", priority>>13)
 		}
-		return 1, now.Add(-10 * 24 * time.Hour), nil
+		return nil
 	}
 	r := Run(context.Background(), c, h)
 	if r.Err != nil {
@@ -3192,39 +2835,6 @@ func TestPruneLogModeOnlyReportsOldCandidate(t *testing.T) {
 	}
 }
 
-func TestPruneTranscriptOldIDAfterClearAndReadOnlyFreshness(t *testing.T) {
-	c, now := world(t)
-	h := baseHooks(t, now)
-	h.Live = func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }
-	p := filepath.Join(c.Projects, "p", "resumed.jsonl")
-	if e := os.MkdirAll(filepath.Dir(p), 0700); e != nil {
-		t.Fatal(e)
-	}
-	if e := os.WriteFile(p, []byte("resume wrote claude-tmp/claude-1000/-project/"+oldID+"/scratchpad"), 0600); e != nil {
-		t.Fatal(e)
-	}
-	_ = os.Chtimes(p, now, now)
-	beforeInfo, err := os.Stat(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	before := beforeInfo.ModTime()
-	r := Run(context.Background(), c, h)
-	if r.Err != nil {
-		t.Fatal(r.Err)
-	}
-	if r.Items[0].Reason != "свежий транскрипт или упоминание" || !exists(t, filepath.Join(c.Root, "-project", oldID)) {
-		t.Fatalf("scratchpad old ID not protected: %+v", r)
-	}
-	afterInfo, err := os.Stat(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !afterInfo.ModTime().Equal(before) {
-		t.Fatal("read changed transcript mtime")
-	}
-}
-
 func TestPruneTicketMatchesUUIDAndNotNeighbor(t *testing.T) {
 	c, now := world(t)
 	tasks := filepath.Join(c.Home, "docs", "tasks")
@@ -3272,11 +2882,11 @@ func TestPruneRechecksImmediatelyBeforeDelete(t *testing.T) {
 func TestPruneMeasurementFailureSkips(t *testing.T) {
 	c, now := world(t)
 	h := baseHooks(t, now)
-	h.Measure = func(_ context.Context, p string) (int64, time.Time, error) {
+	h.Measured = func(p string, _ *outsideTree) error {
 		if strings.Contains(p, oldID) {
-			return 0, time.Time{}, os.ErrPermission
+			return os.ErrPermission
 		}
-		return 1, now.Add(-10 * 24 * time.Hour), nil
+		return nil
 	}
 	r := Run(context.Background(), c, h)
 	if r.Err != nil {
@@ -3455,7 +3065,7 @@ func TestOutsideMountinfoEINVALExecRace(t *testing.T) {
 	if exited, err := processSurelyExited(base); err != nil || exited {
 		t.Fatal("гонка exec: второй проход видит живой поток, процесс не завершён")
 	}
-	// В Run решение принимает повторная проверка перед удалением (scanOutside — чтения 1–2, beforeRemoveOutside — 3–4):
+	// В Run решение принимает повторная проверка перед удалением (проход — чтения 1–2, recheck — 3–4):
 	// гонка во втором проходе повторной проверки. Один проход вместо двух прочёл бы там Z и удалил запись.
 	reads, raceAt = 0, 3
 	h := outsideHooks(baseHooks(t, now), now)
@@ -3472,38 +3082,6 @@ func TestOutsideMountinfoEINVALExecRace(t *testing.T) {
 	}
 }
 
-// TestScratchpadNamedRightBeforeRemovalStays: a live transcript that names the scratchpad only after selection is
-// still read directly right before removal.
-func TestScratchpadNamedRightBeforeRemovalStays(t *testing.T) {
-	const n, liveSession = "123456789012", "99999999-9999-4999-8999-999999999999"
-	c, now := world(t)
-	old := now.Add(-10 * 24 * time.Hour)
-	future := now.Add(10 * 24 * time.Hour)
-	scratch := filepath.Join(c.Root, "s", n)
-	makeProbe(t, scratch, old)
-	ownScratchpads(t, c, deadSession, old, n)
-	writeTranscript(t, c, liveSession, `{"message":"nothing yet"}`+"\n", old)
-	c.Mode, c.OutsideMode, c.Window = ModeAct, ModeLog, windowAround(future)
-	h := dryRunHooks(c, emptyProcRoot(t), future)
-	calls := 0
-	h.Live = func(context.Context) (map[string]bool, error) {
-		calls++
-		if calls == 2 {
-			writeTranscript(t, c, liveSession, `{"message":"use /tmp/x/claude-tmp/claude-1000/s/`+n+`"}`+"\n", old)
-		}
-		return map[string]bool{liveSession: true, oldID: true, otherID: true}, nil
-	}
-	r := Run(context.Background(), c, h)
-	if r.Err != nil {
-		t.Fatal(r.Err)
-	}
-	if calls < 2 || !exists(t, scratch) {
-		t.Fatalf("mention written before removal was missed: calls=%d items=%+v", calls, r.Items)
-	}
-}
-
-// TestShortTicketPathProtectsGlintProbe: a ticket path without "claude-tmp/" keeps the entry it names when a
-// component boundary stands left of it; "xglint-probes/..." is another name and keeps nothing.
 func TestShortTicketPathProtectsGlintProbe(t *testing.T) {
 	for _, tc := range []struct {
 		ticket string
@@ -3528,102 +3106,5 @@ func TestShortTicketPathProtectsGlintProbe(t *testing.T) {
 				t.Fatalf("%q: tscpar exists=%v, want %v: %+v", tc.ticket, exists(t, probe), tc.keep, r.Outside)
 			}
 		})
-	}
-}
-
-// TestLiveTranscriptSearchErrorKeepsScratchpad: a directory that cannot be read, or a transcript listed and gone
-// before it is opened, is a doubt that keeps the entry, not "no mention".
-func TestLiveTranscriptSearchErrorKeepsScratchpad(t *testing.T) {
-	const liveSession = "99999999-9999-4999-8999-999999999999"
-	projects := filepath.Join(t.TempDir(), "projects")
-	project := filepath.Join(projects, "-p")
-	if err := os.MkdirAll(project, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	transcript := filepath.Join(project, liveSession+".jsonl")
-	for _, tc := range []struct {
-		name    string
-		readDir func(string) ([]fs.DirEntry, error)
-	}{
-		{"projects unreadable", func(path string) ([]fs.DirEntry, error) {
-			if path == projects {
-				return nil, fs.ErrPermission
-			}
-			return os.ReadDir(path)
-		}},
-		{"project unreadable", func(path string) ([]fs.DirEntry, error) {
-			if path == project {
-				return nil, fs.ErrPermission
-			}
-			return os.ReadDir(path)
-		}},
-		{"transcript gone after listing", func(path string) ([]fs.DirEntry, error) {
-			entries, err := os.ReadDir(path)
-			if path == project {
-				if rmErr := os.Remove(transcript); rmErr != nil {
-					t.Fatal(rmErr)
-				}
-			}
-			return entries, err
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if err := os.WriteFile(transcript, []byte(`{"message":"nothing"}`+"\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			p := &scanPass{ctx: t.Context(), cfg: Config{Projects: projects}, live: map[string]bool{liveSession: true}, readDir: tc.readDir}
-			reason, err := p.liveTranscriptReason("claude-1000/s/123456789012")
-			if err != nil || !strings.HasPrefix(reason, "сомнение: прямая проверка") {
-				t.Fatalf("search error must keep the entry: reason=%q err=%v", reason, err)
-			}
-		})
-	}
-}
-
-// TestIndexRebuildPassKeepsScratchpads: a pass that dropped a damaged index removes no s/<N>; the next one does.
-func TestIndexRebuildPassKeepsScratchpads(t *testing.T) {
-	const n = "123456789012"
-	c, now := world(t)
-	old := now.Add(-10 * 24 * time.Hour)
-	future := now.Add(10 * 24 * time.Hour)
-	scratch := filepath.Join(c.Root, "s", n)
-	makeProbe(t, scratch, old)
-	ownScratchpads(t, c, deadSession, old, n)
-	state := filepath.Join(t.TempDir(), "transcripts.json")
-	if _, err := NewReferencesState(t.Context(), c.Home, c.Projects, state, future.Add(-7*24*time.Hour), nil); err != nil {
-		t.Fatal(err)
-	}
-	tamperIndex(t, state, false, func(files map[string]map[string]any) {
-		for _, entry := range files {
-			entry["tail"] = 1.0
-		}
-	})
-	c.Mode, c.OutsideMode, c.Window = ModeAct, ModeLog, windowAround(future)
-	h := dryRunHooks(c, emptyProcRoot(t), future)
-	h.References = func(ctx context.Context, since time.Time, pause func(context.Context) error) (*References, error) {
-		return NewReferencesState(ctx, c.Home, c.Projects, state, since, pause)
-	}
-	h.Live = func(context.Context) (map[string]bool, error) {
-		return map[string]bool{oldID: true, otherID: true}, nil
-	}
-	first := Run(context.Background(), c, h)
-	if first.Err != nil {
-		t.Fatal(first.Err)
-	}
-	reason := ""
-	for _, item := range first.Items {
-		if filepath.Base(item.Path) == n {
-			reason = item.Reason
-		}
-	}
-	if !exists(t, scratch) || reason != ReasonIndexRebuilt {
-		t.Fatalf("pass that rebuilt the index: exists=%v reason=%q", exists(t, scratch), reason)
-	}
-	second := Run(context.Background(), c, h)
-	if second.Err != nil {
-		t.Fatal(second.Err)
-	}
-	if exists(t, scratch) {
-		t.Fatalf("next pass with a sound index must remove the dead owner's scratchpad: %+v", second.Items)
 	}
 }

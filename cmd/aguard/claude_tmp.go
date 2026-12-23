@@ -77,11 +77,7 @@ func (a *app) claudeTmpHooks(cfg *config.Config) prune.Hooks {
 		Yield: func(ctx context.Context) error { return yielder.WaitSafe(ctx) },
 		Live:  func(context.Context) (map[string]bool, error) { return a.claudeTmpLive(cfg) },
 		References: func(ctx context.Context, since time.Time, pause func(context.Context) error) (*prune.References, error) {
-			refs, err := prune.NewReferencesState(ctx, c.Home, c.Projects, filepath.Join(a.dir("claude-tmp"), "transcripts.json"), since, pause)
-			if refs != nil && refs.IndexDropped() != "" {
-				a.warn("claude-tmp", "индекс транскриптов отброшен, прочитаны все заново", "reason", refs.IndexDropped())
-			}
-			return refs, err
+			return prune.NewReferences(ctx, c.Home, pause)
 		},
 	}
 }
@@ -102,6 +98,16 @@ func (a *app) claudeTmpLive(cfg *config.Config) (map[string]bool, error) {
 			ids[strings.ToLower(p.SessionID)] = true
 		}
 	}
+	infos, err := a.reg.List()
+	if err != nil {
+		return nil, fmt.Errorf("session registry: %w", err)
+	}
+	for i := range infos {
+		in := &infos[i]
+		if a.reg.IsAlive(in.Pid, in.ProcStart) {
+			ids[strings.ToLower(in.SessionID)] = true
+		}
+	}
 	return ids, nil
 }
 
@@ -112,7 +118,7 @@ func (a *app) logClaudeTmpReport(r prune.Report) {
 		case it.Removed:
 			a.log.Info("aguard claude-tmp: удалил", "path", it.Path, "bytes", it.Bytes)
 		case it.Reason == "удалил бы":
-			a.log.Info("aguard claude-tmp: удалил бы", "path", it.Path, "bytes", it.Bytes)
+			a.log.Info("aguard claude-tmp: удалил бы", "path", it.Path, "bytes", it.Bytes, "age", it.Age.Round(time.Hour).String())
 		default:
 			a.log.Info("aguard claude-tmp: пропущен", "path", it.Path, "bytes", it.Bytes, "age", it.Age.Round(time.Hour).String(), "reason", it.Reason)
 		}
@@ -135,8 +141,7 @@ func (a *app) logClaudeTmpReport(r prune.Report) {
 			outsideSkipped++
 		}
 	}
-	ownerless, ownerlessBytes := r.OwnerlessScratchpads()
-	summary := fmt.Sprintf("aguard claude-tmp: проход удалено %d, освобождено %d байт, пропущено %d, по ссылкам %d; s/ без хозяина %d, %d байт; вне claude-1000 записей %d, удалено %d, пропущено %d, освобождено %d байт; порций %d, ожиданий %d (%s), пределов %d, ошибок чтения давления %d", deleted, bytes, skipped, r.Linked, ownerless, ownerlessBytes, outsideCount, outsideDeleted, outsideSkipped, outsideBytes, r.Removal.Batches, r.Removal.Waits, r.Removal.Waited, r.Removal.WaitLimit, r.Removal.PressureReadErrors)
+	summary := fmt.Sprintf("aguard claude-tmp: проход удалено %d, освобождено %d байт, пропущено %d, по ссылкам %d; вне claude-1000 записей %d, удалено %d, пропущено %d, освобождено %d байт; порций %d, ожиданий %d (%s), пределов %d, ошибок чтения давления %d", deleted, bytes, skipped, r.Linked, outsideCount, outsideDeleted, outsideSkipped, outsideBytes, r.Removal.Batches, r.Removal.Waits, r.Removal.Waited, r.Removal.WaitLimit, r.Removal.PressureReadErrors)
 	if r.Err != nil {
 		a.log.Error(summary, "err", r.Err)
 	} else {

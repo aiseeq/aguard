@@ -134,7 +134,7 @@ func TestTicketWalkSkipsVanishedFileButFailsOnBadRoot(t *testing.T) {
 	}
 	h := baseHooks(t, now)
 	h.References = func(ctx context.Context, since time.Time, y func(context.Context) error) (*References, error) {
-		return NewReferencesState(ctx, c.Home, c.Projects, "", since, y)
+		return NewReferences(ctx, c.Home, y)
 	}
 	r := Run(context.Background(), c, h)
 	if r.Err == nil || !exists(t, filepath.Join(c.Root, "-project", oldID)) {
@@ -256,16 +256,13 @@ func TestRecheckAgeProtectsSessionWithNewFile(t *testing.T) {
 	c, now := world(t)
 	h := baseHooks(t, now)
 	measurements := 0
-	h.Measure = func(_ context.Context, path string) (int64, time.Time, error) {
+	h.Measured = func(path string, tree *outsideTree) error {
 		if strings.Contains(path, oldID) {
-			measurements++
-			changed := now.Add(-10 * 24 * time.Hour)
-			if measurements > 1 {
-				changed = now.Add(-time.Hour)
+			if measurements++; measurements > 1 {
+				tree.Modified = now.Add(-time.Hour)
 			}
-			return 5, changed, nil
 		}
-		return 5, now.Add(-10 * 24 * time.Hour), nil
+		return nil
 	}
 	r := Run(context.Background(), c, h)
 	if r.Err != nil {
@@ -291,11 +288,11 @@ func TestLiveCheckIsLastCandidateRevalidation(t *testing.T) {
 		calls = append(calls, "tickets")
 		return map[string]bool{}, nil
 	}
-	h.Measure = func(_ context.Context, path string) (int64, time.Time, error) {
+	h.Measured = func(path string, _ *outsideTree) error {
 		if strings.Contains(path, oldID) {
 			calls = append(calls, "measure")
 		}
-		return 1, now.Add(-10 * 24 * time.Hour), nil
+		return nil
 	}
 	r := Run(context.Background(), c, h)
 	if r.Err != nil {
@@ -394,7 +391,7 @@ func TestOldTranscriptDoesNotProtectSession(t *testing.T) {
 	h := baseHooks(t, now)
 	h.Live = func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }
 	h.References = func(ctx context.Context, since time.Time, y func(context.Context) error) (*References, error) {
-		return NewReferencesState(ctx, c.Home, c.Projects, "", since, y)
+		return NewReferences(ctx, c.Home, y)
 	}
 	r := Run(context.Background(), c, h)
 	if r.Err != nil {
@@ -421,8 +418,8 @@ func TestRealMeasureUnreadableSubdirectorySkipsCandidate(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(blocked, 0o700) })
-	if _, _, err := measure(filepath.Join(c.Root, "-project", oldID), nil, t.Context()); err == nil {
-		t.Fatal("measure unexpectedly read an unreadable subtree")
+	if _, err := os.ReadDir(blocked); err == nil {
+		t.Fatal("the subtree is readable")
 	}
 	r := Run(context.Background(), c, baseHooks(t, now))
 	if r.Err != nil {
@@ -430,83 +427,6 @@ func TestRealMeasureUnreadableSubdirectorySkipsCandidate(t *testing.T) {
 	}
 	if !exists(t, filepath.Join(c.Root, "-project", oldID)) || !strings.Contains(r.Items[0].Reason, "ошибка обхода") {
 		t.Fatalf("real measure error was not reported or session was deleted: %+v", r.Items)
-	}
-}
-
-func TestTranscriptLineOver16MiBAndUUIDNoise(t *testing.T) {
-	file := filepath.Join(t.TempDir(), "long.jsonl")
-	f, err := os.Create(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	block := strings.Repeat("x", 64*1024)
-	remaining := (16 << 20) - 10 // scratchpad marker straddles the reader's 64 KiB chunk boundary
-	for remaining > 0 {
-		n := min(len(block), remaining)
-		if _, err := f.WriteString(block[:n]); err != nil {
-			t.Fatal(err)
-		}
-		remaining -= n
-	}
-	path := "claude-tmp/claude-1000/-project/" + oldID + "/scratchpad"
-	if _, err := f.WriteString(path + "\nnoise " + otherID + "\nclaude-tmp/claude-1000/-project/" + thirdID + "not-a-directory"); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-	ids := map[string]bool{}
-	if err := scanFreshTranscript(t.Context(), file, nil, ids); err != nil {
-		t.Fatal(err)
-	}
-	if !ids[oldID] || ids[otherID] || ids[thirdID] {
-		t.Fatalf("streaming transcript parser missed scratchpad or accepted UUID noise: %v", ids)
-	}
-}
-
-func TestReferencesRefreshTranscriptAppendBeforeDeletion(t *testing.T) {
-	c, now := world(t)
-	h := baseHooks(t, now)
-	h.Live = func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }
-	h.References = func(ctx context.Context, since time.Time, y func(context.Context) error) (*References, error) {
-		path := filepath.Join(c.Projects, "p", "existing.jsonl")
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return nil, err
-		}
-		if err := os.WriteFile(path, []byte("initial transcript content"), 0o600); err != nil {
-			return nil, err
-		}
-		old := now.Add(-time.Hour)
-		if err := os.Chtimes(path, old, old); err != nil {
-			return nil, err
-		}
-		refs, err := NewReferencesState(ctx, c.Home, c.Projects, "", since, y)
-		if err != nil {
-			return nil, err
-		}
-		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := f.WriteString(" appended claude-tmp/claude-1000/-project/" + oldID + "/scratchpad"); err != nil {
-			_ = f.Close()
-			return nil, err
-		}
-		if err := f.Close(); err != nil {
-			return nil, err
-		}
-		newer := now.Add(time.Second)
-		if err := os.Chtimes(path, newer, newer); err != nil {
-			return nil, err
-		}
-		return refs, nil
-	}
-	r := Run(context.Background(), c, h)
-	if r.Err != nil {
-		t.Fatal(r.Err)
-	}
-	if !exists(t, filepath.Join(c.Root, "-project", oldID)) {
-		t.Fatalf("scratchpad reference added after initial snapshot did not protect session: %+v", r.Items)
 	}
 }
 
@@ -520,7 +440,7 @@ func TestReferencesRefreshDropsClosedTicketReference(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	refs, err := NewReferencesState(t.Context(), c, projects, "", now.Add(-7*24*time.Hour), nil)
+	refs, err := NewReferences(t.Context(), c, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -556,7 +476,7 @@ func TestFreshOwnTranscriptFilenameProtectsSession(t *testing.T) {
 	}
 	h := baseHooks(t, now)
 	h.References = func(ctx context.Context, since time.Time, y func(context.Context) error) (*References, error) {
-		return NewReferencesState(ctx, c.Home, c.Projects, "", since, y)
+		return NewReferences(ctx, c.Home, y)
 	}
 	r := Run(context.Background(), c, h)
 	if r.Err != nil {
@@ -564,25 +484,6 @@ func TestFreshOwnTranscriptFilenameProtectsSession(t *testing.T) {
 	}
 	if !exists(t, filepath.Join(c.Root, "-project", oldID)) {
 		t.Fatal("fresh UUID-named transcript did not protect its session")
-	}
-}
-
-func TestScratchpadUUIDAcceptsCommonPathTerminators(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "transcript.jsonl")
-	for _, terminator := range []string{`)`, ".", ":", ";", "]", "|", "&", "*", "?", "`", "<", ">", "!", "#"} {
-		t.Run(terminator, func(t *testing.T) {
-			content := `claude-tmp/claude-1000/-project/` + oldID + terminator + " next\n"
-			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			ids := map[string]bool{}
-			if err := scanFreshTranscript(t.Context(), path, nil, ids); err != nil {
-				t.Fatal(err)
-			}
-			if !ids[oldID] {
-				t.Fatalf("UUID not found after terminator %q", terminator)
-			}
-		})
 	}
 }
 
@@ -596,7 +497,7 @@ func TestReferencesRefreshDetectsOlderMtimeReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	refs, err := NewReferencesState(t.Context(), home, projects, "", now.Add(-7*24*time.Hour), nil)
+	refs, err := NewReferences(t.Context(), home, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -616,31 +517,6 @@ func TestReferencesRefreshDetectsOlderMtimeReplacement(t *testing.T) {
 	}
 	if !refs.TicketIDs()[oldID] {
 		t.Fatal("replacement ticket with older mtime was not re-read")
-	}
-}
-
-func TestReferencesRefreshDoesNotReadUnchangedTranscripts(t *testing.T) {
-	home := t.TempDir()
-	projects := filepath.Join(home, "projects")
-	project := filepath.Join(projects, "-home-x")
-	if err := os.MkdirAll(project, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(project, oldID+".jsonl")
-	if err := os.WriteFile(path, []byte(`{"sessionId":"`+oldID+`"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	now := time.Now()
-	refs, err := NewReferencesState(t.Context(), home, projects, "", now.Add(-7*24*time.Hour), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	before := refs.TranscriptBytesRead()
-	if err := refs.Refresh(t.Context(), nil); err != nil {
-		t.Fatal(err)
-	}
-	if read := refs.TranscriptBytesRead() - before; read != 0 {
-		t.Fatalf("unchanged transcript read %d bytes, want 0", read)
 	}
 }
 
