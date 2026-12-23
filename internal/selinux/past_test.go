@@ -50,7 +50,6 @@ func TestInspectPast(t *testing.T) {
 		{name: "вышел до отказа", past: map[int]track.Past{500: past(102, "rg", 1900, 1950)}, unknown: true, why: "другой процесс"},
 		{name: "exec сменил имя", past: map[int]track.Past{500: past(102, "docker", 1999, 2001)}, command: 101, unit: sessionUnit},
 		{name: "exec в защищённую программу", past: map[int]track.Past{500: past(102, "worker", 1999, 2001)}, unit: sessionUnit, why: "это worker"},
-		{name: "другое имя и pid новее отказа", past: map[int]track.Past{500: past(102, "docker", 2003, 2020)}, unknown: true, why: "программа docker"},
 		{name: "под подставным claude", past: map[int]track.Past{500: past(105, "rg", 1999, 2001)}, command: 101, unit: sessionUnit},
 		{name: "родитель вышел раньше потомка", past: map[int]track.Past{500: past(499, "rg", 1999, 2050), 499: past(102, "bash", 1998, 2010)}, unknown: true, why: "другой процесс"},
 		{name: "живой родитель моложе отказа", past: map[int]track.Past{500: past(150, "rg", 1999, 2001)}, unknown: true, why: "нет записи о pid 150"},

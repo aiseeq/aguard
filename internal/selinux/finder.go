@@ -20,7 +20,6 @@ import (
 const (
 	clockTicks = 100                   // USER_HZ: в этих тиках /proc/<pid>/stat отдаёт время старта
 	bornSlack  = 50 * time.Millisecond // тик старта, миллисекунды аудита и подстройка часов
-	execSlack  = 10 * time.Millisecond // то же, когда имя в отказе другое: exec идёт после fork, запас нужен только на тик
 	maxChain   = 128
 	inspectTry = 10 * time.Millisecond // пауза перед повтором, если предки сменились при чтении
 )
@@ -198,24 +197,12 @@ func (f *Finder) inspect(o *Origin, d Denial) error {
 	if !ok {
 		return f.past(o, d)
 	}
-	born, err := f.born(st.Start)
-	if err != nil {
-		return unread("процесс не прочитан", err)
-	}
-	if renamedLate(d, st.Comm, born) {
-		return lost(false, ", а pid %d в момент отказа мог занимать другой процесс", d.PID)
-	}
 	o.Process = Process{PID: d.PID, Start: st.Start}
 	err = f.live(o, o.Process)
-	if protected[d.Comm] && !protected[st.Comm] { // отказ — внутри exec: до него работала защищённая программа
+	if protected[d.Comm] && d.Comm != st.Comm { // отказ — внутри exec: до него работала защищённая программа
 		return bar(o, err, "отказ получил "+d.Comm+", запускавший "+st.Comm+", а не сама команда агента")
 	}
 	return err
-}
-
-// renamedLate — имя у pid не то, что в отказе, а начался он не раньше отказа: exec тут ни при чём, это другой процесс.
-func renamedLate(d Denial, comm string, born time.Time) bool {
-	return comm != "" && comm != d.Comm && born.After(d.At.Add(execSlack))
 }
 
 // bar оставляет хозяина, но запрещает остановку.
@@ -293,11 +280,9 @@ func (f *Finder) exited(d Denial, pid int, until time.Time) (track.Past, error) 
 		return track.Past{}, lost(true, ", время выхода pid %d неизвестно", pid)
 	case p.Born.IsZero() || p.Born.After(d.At.Add(bornSlack)) || p.Exited.Before(until.Add(-bornSlack)):
 		return track.Past{}, lost(false, ", а по слежению pid %d в момент отказа мог занимать другой процесс", pid)
-	case pid == d.PID && renamedLate(d, p.Comm, p.Born):
-		return track.Past{}, lost(false, ", а по слежению pid %d занимала программа %s", pid, p.Comm)
 	}
-	// Одного другого имени мало: переход метки запрещают внутри exec, и отказ назван прежней программой (bash), а в
-	// слежении уже новая (docker).
+	// Имя с отказом не сверяется: переход метки запрещают внутри exec, и отказ назван прежней программой (bash), а в
+	// слежении уже новая (docker). Повтор pid за bornSlack невозможен: номеров четыре миллиона (pid_max).
 	return p, nil
 }
 

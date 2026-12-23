@@ -139,41 +139,27 @@ func TestInspectOrigin(t *testing.T) {
 	}
 }
 
-// Имя живого процесса уже не то, что в отказе: exec сменил его, или pid занял другой процесс.
+// Имя живого процесса уже не то, что в отказе: его сменил exec.
 func TestInspectRenamedLive(t *testing.T) {
 	for _, tc := range []struct {
 		name, comm string
-		at         int
+		stray      bool
 		command    int
-		unknown    bool
 		why        string
 	}{
-		{name: "exec", comm: "bash", at: 2000, command: 101},
-		{name: "exec из worker", comm: "worker", at: 2000, why: "отказ получил worker"},
-		{name: "то же имя, запас на часы", comm: "k.test", at: 999, command: 101},
-		{name: "другое имя и pid новее отказа", comm: "bash", at: 999, unknown: true, why: "другой процесс"},
+		{name: "exec", comm: "bash", command: 101},
+		{name: "exec из worker", comm: "worker", why: "отказ получил worker"},
+		{name: "exec из worker в claude", comm: "worker", stray: true, why: "отказ получил worker"},
 	} {
-		o := fakeFinder(t, session()...).Inspect(Denial{PID: 103, Comm: tc.comm, At: at(tc.at)})
+		procs, pid := session(), 103
+		if tc.stray {
+			procs, pid = session(strayClaude), 105
+		}
+		o := fakeFinder(t, procs...).Inspect(Denial{PID: pid, Comm: tc.comm, At: at(2000)})
 		if got := o.Command != nil && o.Command.PID == tc.command; got != (tc.command != 0) || o.Command != nil && tc.command == 0 ||
-			o.Unknown != tc.unknown || !strings.Contains(o.Why, tc.why) {
+			o.Unknown || !strings.Contains(o.Why, tc.why) {
 			t.Errorf("%s: %+v", tc.name, o)
 		}
-	}
-}
-
-// Подставной claude песочницы остановку команды не запрещает: он вне unit сессий и бойцов.
-func TestStopTakesStrayClaude(t *testing.T) {
-	f := fakeFinder(t, session(strayClaude)...)
-	killed := map[int]bool{}
-	f.signal = func(p Process, sig unix.Signal) error {
-		if sig == unix.SIGKILL {
-			killed[p.PID] = true
-			return os.RemoveAll(filepath.Join(f.Root, strconv.Itoa(p.PID)))
-		}
-		return nil
-	}
-	if r := f.Stop("", Process{PID: 101, Start: "1000"}); r.Refused() || !killed[105] || killed[100] || len(killed) != 4 {
-		t.Fatalf("%+v, SIGKILL %v", r, killed)
 	}
 }
 
@@ -189,6 +175,7 @@ func TestInspectCommandScope(t *testing.T) {
 func TestStopRefusesUnsafeTree(t *testing.T) {
 	for name, extra := range map[string]fakeProc{
 		"worker в команде":    {pid: 104, ppid: 102, sid: 101, start: 1003, comm: "worker", cgroup: agents + sessionUnit},
+		"подставной claude":   strayClaude,
 		"claude в команде":    {pid: 104, ppid: 102, sid: 104, start: 1003, comm: "claude", cgroup: agents + sessionUnit},
 		"процесс вне агентов": {pid: 104, ppid: 102, sid: 101, start: 1003, comm: "podman", cgroup: "/user.slice/libpod.scope"},
 		"сеанс вне потомков":  {pid: 104, ppid: 50, sid: 101, start: 1003, comm: "cl", cgroup: agents + sessionUnit},
@@ -210,6 +197,28 @@ func TestStopRefusesUnsafeTree(t *testing.T) {
 	}
 	if r := f.Stop("", Process{PID: 101, Start: "999"}); r.Err == nil {
 		t.Errorf("переиспользованный pid: %+v", r)
+	}
+}
+
+// Процесс сменил имя на worker между сверкой дерева и SIGSTOP: и при вышедшем сроке заморозки его отпускают.
+func TestStopRechecksAfterDeadline(t *testing.T) {
+	procs := session()
+	f := fakeFinder(t, procs...)
+	f.Freeze = time.Nanosecond
+	resumed := false
+	f.signal = func(p Process, sig unix.Signal) error {
+		switch {
+		case sig == unix.SIGKILL:
+			t.Errorf("SIGKILL pid %d", p.PID)
+		case sig == unix.SIGCONT && p.PID == 103:
+			resumed = true
+		case sig == unix.SIGSTOP && p.PID == 103:
+			writeFake(t, f.Root, fakeProc{pid: 103, ppid: 102, sid: 101, start: 1002, comm: "worker", cgroup: agents + sessionUnit})
+		}
+		return nil
+	}
+	if r := f.Stop("", Process{PID: 101, Start: "1000"}); !r.Refused() || !resumed {
+		t.Errorf("%+v, отпущен %v", r, resumed)
 	}
 }
 

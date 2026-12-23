@@ -762,7 +762,7 @@ var scratchNumber = regexp.MustCompile(`/claude-tmp/claude-\d+/s/(\d{12})(?:/|$)
 // scratchDir — временная папка сессии в цели отказа, если его дала программа пользователя: вместо хозяина, который не
 // нашёлся. Системная служба (dbus-broker) сама пишет в файлы сессий, и сессия её не остановит.
 func scratchDir(d selinux.Denial) string {
-	if !strings.HasPrefix(d.SContext, "unconfined_u:") {
+	if !strings.HasPrefix(d.SContext, "unconfined_u:unconfined_r:") {
 		return ""
 	}
 	return cmp.Or(scratchNumber.FindString(d.Target), sessionTmp.FindString(d.Target))
