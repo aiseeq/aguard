@@ -16,10 +16,8 @@ import (
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/memwatch"
-	"github.com/aiseeq/aguard/internal/restart"
 	"github.com/aiseeq/aguard/internal/said"
 	"github.com/aiseeq/aguard/internal/selinux"
-	"github.com/aiseeq/aguard/internal/waits"
 )
 
 const (
@@ -111,13 +109,9 @@ func (a *app) reportSpecs(cfg *config.Config) []activity.Spec {
 	return []activity.Spec{
 		{Name: "orphans", Mode: cfg.Orphans.Mode, Looped: true},
 		{Name: "tmp", Mode: cfg.Tmp.Mode, Looped: true},
-		{Name: "agent-writes", Mode: cfg.AgentWrites.Mode, Looped: cfg.AgentWrites.Mode != "off"},
 		{Name: "memory", Looped: true, Extra: a.memoryLines},
 		{Name: "ceiling", Looped: true},
-		{Name: "waits", Looped: true, Extra: a.waitsLines},
-		{Name: "agentwaits", Looped: true},
 		{Name: "restart", Mode: cfg.Restart.Mode},
-		{Name: "compact", Mode: cfg.Compact.Mode, Looped: cfg.Compact.Mode != restart.CompactOff},
 		{Name: "disk", Mode: cfg.Disk.Mode, Looped: true},
 		{Name: "btrfs", Looped: true},
 		{Name: "claude-tmp", Mode: cfg.ClaudeTmp.Mode, Looped: true},
@@ -160,30 +154,6 @@ func (a *app) memoryLines(from, to time.Time) ([]activity.Line, error) {
 		if rs.OOM > 0 {
 			out = append(out, activity.Line{Kind: "oom_kill", What: rs.Name, Count: int(rs.OOM)})
 		}
-	}
-	return out, nil
-}
-
-// waitsLines — отказы и ожидания по виду и подробности: сколько раз, самая долгая длительность.
-func (a *app) waitsLines(from, to time.Time) ([]activity.Line, error) {
-	st := waits.NewStore(a.dir("waits"))
-	r, err := waits.Collect(func(fn func(*waits.Event)) (int, error) {
-		return st.Read(from, func(e *waits.Event) {
-			if e.At.Before(to) {
-				fn(e)
-			}
-		})
-	})
-	if err != nil {
-		return nil, err
-	}
-	out := make([]activity.Line, 0, len(r.Groups))
-	for _, g := range r.Groups {
-		l := activity.Line{Kind: g.Kind, What: g.Detail, Count: g.Count, Last: g.Last}
-		if len(g.Ms) > 0 {
-			l.Max, l.Unit = g.Ms[len(g.Ms)-1], "ms"
-		}
-		out = append(out, l)
 	}
 	return out, nil
 }

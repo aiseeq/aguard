@@ -773,7 +773,7 @@ func (l launcher) wantIdle(pid int, a restart.Answer, last string, x idleAction)
 }
 
 // typeInto набирает out.typed в живой сессии под pty; человек вводил меньше humanQuiet назад — не набирает. Исход —
-// строкой в журнал (её читает отчёт сжатия, cllog.Read); не набрал — следующий вопрос aguard решит заново.
+// строкой в журнал; не набрал — следующий вопрос aguard решит заново.
 func (l launcher) typeInto(cfg config, now time.Time, pid int, out outcome) {
 	head := fmt.Sprintf("%s pid=%d: ", out.name, pid)
 	if l.console == nil { // typed ставит только wantIdle при открытой консоли

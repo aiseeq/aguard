@@ -1,6 +1,6 @@
 // Package config — единый конфиг aguard (~/.config/aguard/config.toml):
 // общие поля (лид, админы пространств) и разделы наблюдателей [orphans], [tmp],
-// [memory], [restart], [waits], [agentwaits], [compact], [disk], [said], [bgtask], [cpu], [remote], [codex]. Перечитывается каждый проход.
+// [memory], [restart], [disk], [said], [bgtask], [cpu], [remote], [codex]. Перечитывается каждый проход.
 package config
 
 import (
@@ -15,7 +15,6 @@ import (
 	"github.com/BurntSushi/toml"
 
 	"github.com/aiseeq/aguard/internal/agentdata"
-	"github.com/aiseeq/aguard/internal/agentwait"
 	"github.com/aiseeq/aguard/internal/bgtask"
 	"github.com/aiseeq/aguard/internal/btrfswatch"
 	ceilingwatch "github.com/aiseeq/aguard/internal/ceiling"
@@ -39,7 +38,6 @@ import (
 	"github.com/aiseeq/aguard/internal/selinux"
 	"github.com/aiseeq/aguard/internal/sigguard"
 	"github.com/aiseeq/aguard/internal/transcriptrotate"
-	"github.com/aiseeq/aguard/internal/waits"
 )
 
 // Config — весь конфиг.
@@ -48,17 +46,12 @@ type Config struct {
 	SendAuth bool              `toml:"send_auth"` // слать peerToken первой строкой
 	Admins   map[string]string `toml:"admins"`    // префикс cwd сессии -> имя админа пространства
 
-	Orphans     orphans.Config    `toml:"orphans"`      // процессы умерших сессий (бывший procguard)
-	Tmp         policy.Config     `toml:"tmp"`          // записи в /tmp (бывший tmpguard)
-	Remove      RemoveConfig      `toml:"remove"`       // общее пакетное удаление с ожиданием давления
-	AgentWrites AgentWritesConfig `toml:"agent_writes"` // дневная сводка новых записей агентов вне структуры
-	Memory      memwatch.Config   `toml:"memory"`       // пики памяти сессий
-	Restart     restart.Config    `toml:"restart"`      // можно ли cl перезапустить сессию
-	Waits       waits.Config      `toml:"waits"`        // отказы и ожидания агентов по транскриптам
-	// Agentwaits — ожидания, которые агенты заводят сами: циклы sleep, wfor, фоновые команды, ответы сессий.
-	Agentwaits agentwait.Config `toml:"agentwaits"`
-	// Compact — своё сжатие сессий в простое, пока кэш подсказки жив.
-	Compact          restart.CompactConfig   `toml:"compact"`
+	Orphans          orphans.Config          `toml:"orphans"`    // процессы умерших сессий (бывший procguard)
+	Tmp              policy.Config           `toml:"tmp"`        // записи в /tmp (бывший tmpguard)
+	Remove           RemoveConfig            `toml:"remove"`     // общее пакетное удаление с ожиданием давления
+	Memory           memwatch.Config         `toml:"memory"`     // пики памяти сессий
+	Restart          restart.Config          `toml:"restart"`    // можно ли cl перезапустить сессию
+	Compact          restart.CompactConfig   `toml:"compact"`    // сжатие сессий в cl при перезапуске
 	Disk             disk.Config             `toml:"disk"`       // рост папок кэшей и состояний, остатки временного
 	Btrfs            btrfswatch.Config       `toml:"btrfs"`      // запас Btrfs, заполнение метаданных и квоты
 	ClaudeTmp        prune.Config            `toml:"claude_tmp"` // уборка старых scratchpad-сессий
@@ -98,28 +91,6 @@ func (c RemoveConfig) Validate() error {
 
 func (c RemoveConfig) Engine() pressuredelete.Config {
 	return pressuredelete.Config{BatchFiles: c.BatchFiles, DirtyBytes: int64(c.DirtyBytes), PSIFullAvg10: c.PSIFullAvg10, WaitMax: c.WaitMax.D()}
-}
-
-// AgentWritesConfig управляет локальным журналом новых агентских записей.
-type AgentWritesConfig struct {
-	Mode     string          `toml:"mode"` // log — писать дневную сводку; off — выключить
-	Interval policy.Duration `toml:"interval"`
-	// MinAge — сколько запись должна прожить от создания, чтобы попасть в сводку:
-	// временные записи (go-build*, файлы на минуты) в неё не идут. 0 — без порога.
-	MinAge policy.Duration `toml:"min_age"`
-}
-
-func (c AgentWritesConfig) Validate() error {
-	if c.Mode != "log" && c.Mode != "off" {
-		return errors.New("agent_writes.mode = log или off")
-	}
-	if c.Interval.D() <= 0 {
-		return errors.New("agent_writes.interval должен быть > 0")
-	}
-	if c.MinAge.D() < 0 || c.MinAge.D() > 12*time.Hour {
-		return errors.New("agent_writes.min_age должен быть от 0 до 12h")
-	}
-	return nil
 }
 
 type ForkguardConfig struct {
@@ -222,11 +193,8 @@ func Default(home string) Config {
 		Orphans:          orphans.Default(home),
 		Tmp:              policy.Default(home),
 		Remove:           RemoveConfig{BatchFiles: 2000, DirtyBytes: 64 << 20, PSIFullAvg10: 1, WaitMax: policy.Duration(30 * time.Second)},
-		AgentWrites:      AgentWritesConfig{Mode: "log", Interval: policy.Duration(5 * time.Minute), MinAge: policy.Duration(30 * time.Minute)},
 		Memory:           memwatch.Default(),
 		Restart:          restart.Default(home, record.RuntimeDir()),
-		Waits:            waits.Default(),
-		Agentwaits:       agentwait.Default(),
 		Compact:          restart.DefaultCompact(),
 		Disk:             disk.Default(),
 		Btrfs:            btrfswatch.Default(),
@@ -330,12 +298,6 @@ func (c *Config) finish(home string, uid int) error {
 	if err := c.Restart.Validate(home); err != nil {
 		return err
 	}
-	if err := c.Waits.Validate(); err != nil {
-		return fmt.Errorf("waits: %w", err)
-	}
-	if err := c.Agentwaits.Validate(); err != nil {
-		return fmt.Errorf("agentwaits: %w", err)
-	}
 	if err := c.Disk.Validate(home); err != nil {
 		return err
 	}
@@ -375,9 +337,6 @@ func (c *Config) finishAgentData(home string) error {
 
 func (c *Config) finishRemaining(home string) error {
 	if err := c.TranscriptRotate.Validate(); err != nil {
-		return err
-	}
-	if err := c.AgentWrites.Validate(); err != nil {
 		return err
 	}
 	if err := c.Forkguard.Validate(); err != nil {

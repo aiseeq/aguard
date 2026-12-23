@@ -35,13 +35,10 @@ Run `aguard` without arguments to print the full usage, flags, and subcommands.
 - `aguard memory tick` samples session memory; `report` reviews the recorded peaks; `evictors [-since 24h] [-top 15] [-json]` ranks anon-growth candidates during intervals when other cgroups in the user's slice gained swap.
 - `aguard restart ask -pid N` asks whether `cl` may restart a session; useful for inspecting one decision.
 - `aguard restart wave` shows how the first restart on the installed Claude Code version went; after a failed one all restarts stop until `aguard restart wave -clear [-why TEXT]`.
-- `aguard waits tick` processes transcript wait and failure events; `report` summarizes them.
 - `aguard transcript-rotate -dry-run` compares closed transcripts with their copies in ClickHouse and, in the mode `act` or with `-act`, shows what would move to the trash; `-restore ID` takes a session out of the trash.
-- `aguard compact tick` evaluates idle sessions for compaction or reset; `report` reviews decisions and outcomes.
 - `aguard disk tick`, `retro`, `traces`, and `report` inspect disk growth and retained work traces, including historical estimates.
 - `aguard said tick` classifies configured session messages; `report` summarizes classifications and usage.
 - `aguard bgtask tick` checks for forgotten background commands.
-- `aguard agentwaits tick` processes agent-created waits; `report` summarizes them.
 - `aguard cpu tick` samples CPU pressure and runnable work on configured hosts.
 - `aguard io report`, `now`, and `series` inspect I/O stall cases and service data; `record`, `dump`, and `at` capture or inspect manual samples; `import` imports older observer data.
 - `aguard remote tick` processes remote graft failure events.
@@ -63,10 +60,7 @@ The daemon reads `~/.config/aguard/config.toml` and reloads it on each observer 
 - `[tmp]`: `/tmp` ownership summaries and shared-cache cleanup; defaults to `observe`.
 - `[memory]`: records session memory peaks without enforcing a limit.
 - `[restart]`: restart decision settings used by `cl`; defaults to `log`.
-- `[agentwaits]`: collection and retention for waits agents create themselves.
-- `[waits]`: transcript-derived wait, API failure, hook timeout, and compaction statistics.
 - `[transcript_rotate]`: check of closed transcripts against ClickHouse; defaults to `log`, `act` moves the sessions that match to a trash and deletes them after `trash_age`.
-- `[compact]`: idle-session compaction and reset decisions; defaults to `log`.
 - `[disk]`: disk growth, free-space, and trace observation; record walks run after a notable free-space change, with a maximum interval; decisions are logged by default.
 - `[bgtask]`: detection thresholds for forgotten background commands; alerts are enabled by default.
 - `[cpu]`: CPU pressure sampling and alert routing; alerts are enabled by default.
@@ -82,7 +76,7 @@ Nested tables configure observer details: `[orphans.mute_until]` and `[[orphans.
 ## Limitations
 
 - Linux only; the daemon requires a systemd user manager and cgroup v2.
-- Session discovery, transcript parsing, and session messages target Claude Code. `agentwaits` also reads Codex transcripts.
+- Session discovery, transcript parsing, and session messages target Claude Code.
 - `/tmp` ownership tracking depends on the root helper `aguard-track-helper`: without it the daemon logs the idle state once and retries. The daemon cannot read the working directory of root processes or measure directories closed to its user.
 - I/O attribution accounts for filesystem writeback, including btrfs metadata and transaction work; disk usage uses FIEMAP where available.
 - Restart checks can read terminal content from tmux or KDE Konsole.

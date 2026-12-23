@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aiseeq/aguard/internal/agentwait"
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/disk"
 	"github.com/aiseeq/aguard/internal/iowatch"
@@ -21,17 +20,10 @@ import (
 
 // Тикет names-table-all-observers: прошлую таблицу имён при битой names.tsv держит не только очередь, а все места демона.
 
-// namesPlaces — что каждое место демона назвало хозяином папки p (ошибка — "ERR"): agentwaits (только «прошёл ли»),
-// тикеты, disk, io, said.
+// namesPlaces — что каждое оставшееся место демона назвало хозяином папки p (ошибка — "ERR"): тикеты, disk, io, said.
 func namesPlaces(t *testing.T, b *queueBench, p string) map[string]string {
 	t.Helper()
 	got := map[string]string{}
-	cfg := agentwait.Default()
-	if err := b.a.agentwaitsRound(&cfg, true); err != nil {
-		got["agentwaits"] = "ERR"
-	} else {
-		got["agentwaits"] = "ok"
-	}
 	if dir, err := b.a.sessionDir("io", "pm", b.c.Lead); err != nil {
 		got["ticket"] = "ERR"
 	} else {
@@ -73,13 +65,13 @@ func wantPlaces(t *testing.T, what string, got, want map[string]string) {
 	}
 }
 
-// Прогретый демон, таблица сломана: agentwaits, тикеты, disk, io, said идут на прошлой таблице; лиду одно письмо на все
+// Прогретый демон, таблица сломана: тикеты, disk, io, said идут на прошлой таблице; лиду одно письмо на все
 // места; таблицу поправили — все места сразу берут новую.
 func TestNamesBrokenWarmAllPlaces(t *testing.T) {
 	b, got := namesBench(t)
 	p := filepath.Join(b.dir, "git", "p")
 	b.writeNames(t, p+"\tpm\n")
-	warm := map[string]string{"agentwaits": "ok", "ticket": p, "disk": "pm", "io": "pm", "io-scratch": "pm", "said": "pm"}
+	warm := map[string]string{"ticket": p, "disk": "pm", "io": "pm", "io-scratch": "pm", "said": "pm"}
 	wantPlaces(t, "целая", namesPlaces(t, b, p), warm)
 
 	b.writeNames(t, p+"\tpm\n"+brokenNamesLine)
@@ -87,14 +79,14 @@ func TestNamesBrokenWarmAllPlaces(t *testing.T) {
 	b.a.namesAlert(b.c, false, time.Now())
 	b.a.namesAlert(b.c, false, time.Now())
 	lead := drainLetters(got["lead"])
-	if countWith(lead, "таблица имён") != 1 || countWith(lead, "на прошлой таблице") != 1 || countWith(lead, "agentwaits") != 1 ||
+	if countWith(lead, "таблица имён") != 1 || countWith(lead, "на прошлой таблице") != 1 ||
 		countWith(lead, "said") != 1 || countWith(lead, "disk") != 1 || countWith(lead, "io") != 1 {
 		t.Fatalf("письмо лиду о битой таблице: %q", lead)
 	}
 
 	b.writeNames(t, p+"\tpn\n")
 	wantPlaces(t, "поправили", namesPlaces(t, b, p),
-		map[string]string{"agentwaits": "ok", "ticket": "ERR", "disk": "pn", "io": "pn", "io-scratch": "pn", "said": "pn"})
+		map[string]string{"ticket": "ERR", "disk": "pn", "io": "pn", "io-scratch": "pn", "said": "pn"})
 	if dir, err := b.a.sessionDir("io", "pn", b.c.Lead); err != nil || dir != p {
 		t.Fatalf("тикет по новой таблице: %q %v", dir, err)
 	}
@@ -106,7 +98,7 @@ func TestNamesBrokenColdAllPlaces(t *testing.T) {
 	p := filepath.Join(b.dir, "git", "p")
 	b.writeNames(t, p+"\tpm\n"+brokenNamesLine)
 	wantPlaces(t, "холодный", namesPlaces(t, b, p),
-		map[string]string{"agentwaits": "ERR", "ticket": "ERR", "disk": "ERR", "io": "ERR", "io-scratch": "ERR", "said": "ERR"})
+		map[string]string{"ticket": "ERR", "disk": "ERR", "io": "ERR", "io-scratch": "ERR", "said": "ERR"})
 	b.a.namesAlert(b.c, false, time.Now())
 	if lead := drainLetters(got["lead"]); countWith(lead, "таблица имён") != 1 || countWith(lead, "стоят") != 1 {
 		t.Fatalf("письмо лиду при холодном старте: %q", lead)
