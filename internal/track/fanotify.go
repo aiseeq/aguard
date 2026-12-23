@@ -48,13 +48,21 @@ func fanMarkWith(fd int, dir string, mark func(int, uint, uint64, int, string) e
 	if err := mark(fd, unix.FAN_MARK_ADD, fanMask, unix.AT_FDCWD, dir); err != nil {
 		return "", fmt.Errorf("fanotify_mark %s: %w", dir, err)
 	}
-	h, _, err := nameToHandle(unix.AT_FDCWD, dir, unix.AT_SYMLINK_FOLLOW) // метка стоит на цели ссылки, и handle нужен её
-	if err != nil {
-		handleErr := fmt.Errorf("name_to_handle_at %s: %w", dir, err)
+	key, handleErr := dirKey(dir, nameToHandle)
+	if handleErr != nil {
 		if removeErr := mark(fd, unix.FAN_MARK_REMOVE, fanMask, unix.AT_FDCWD, dir); removeErr != nil {
 			return "", errors.Join(errFanMarkCleanup, handleErr, fmt.Errorf("fanotify_mark remove %s: %w", dir, removeErr))
 		}
 		return "", handleErr
+	}
+	return key, nil
+}
+
+// dirKey — ключ file handle папки; у созданной заново на том же месте он другой, даже если номер inode прежний.
+func dirKey(dir string, nameToHandle func(int, string, int) (unix.FileHandle, int, error)) (string, error) {
+	h, _, err := nameToHandle(unix.AT_FDCWD, dir, unix.AT_SYMLINK_FOLLOW) // метка стоит на цели ссылки, и handle нужен её
+	if err != nil {
+		return "", fmt.Errorf("name_to_handle_at %s: %w", dir, err)
 	}
 	return handleKey(h.Type(), h.Bytes()), nil
 }
