@@ -233,7 +233,7 @@ func (a *app) writeQueueGate(cfg *queue.Config, now time.Time, gate queue.Gate, 
 	}
 	old, oldErr := queue.ReadGate(cfg.Gate)
 	stat, statErr := os.Stat(cfg.Gate)
-	changed := oldErr != nil || !slices.Equal(old.Live, gate.Live) || !slices.Equal(old.Open, gate.Open) || !slices.Equal(old.Lane, gate.Lane) ||
+	changed := oldErr != nil || !slices.Equal(old.Live, gate.Live) || !slices.Equal(old.Open, gate.Open) ||
 		old.OpenByRoot == nil || !maps.EqualFunc(old.OpenByRoot, gate.OpenByRoot, slices.Equal[[]string]) ||
 		old.CritOnly == nil || !maps.Equal(old.CritOnly, gate.CritOnly)
 	stale := statErr != nil || old.At.After(now) || now.Sub(stat.ModTime()) > time.Hour

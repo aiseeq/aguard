@@ -28,7 +28,7 @@ func TestDeviceStallObservedAndRouted(t *testing.T) {
 			cfg.QuietBytes = 0
 			series := iowatch.NewSeries(time.Minute)
 			rec := iowatch.NewRecorder(cfg)
-			rec.Attach(series, nil, nil)
+			rec.Attach(series, nil)
 			base := time.Date(2026, 12, 2, 18, 34, 7, 0, time.UTC)
 			for second, sample := range tc.seconds {
 				for step := range 10 {
@@ -155,7 +155,7 @@ func TestDeviceStallCrossKeepsOwnerAndClass(t *testing.T) {
 func TestDeviceStallAtShutdown(t *testing.T) {
 	cfg := iowatch.Default()
 	r := iowatch.NewRecorder(cfg)
-	r.Attach(iowatch.NewSeries(time.Minute), nil, nil)
+	r.Attach(iowatch.NewSeries(time.Minute), nil)
 	base := time.Date(2026, 12, 2, 18, 34, 7, 0, time.UTC)
 	for i := range 8 {
 		r.Step(iowatch.Step{At: base.Add(time.Duration(i) * 100 * time.Millisecond), IOFullUS: 100_000, WIOS: 1, WMS: 815, InFlight: 95})

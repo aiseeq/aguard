@@ -778,6 +778,12 @@ func TestRunLogsQuietStartupWindow(t *testing.T) {
 	if !strings.Contains(logs.String(), "тихо после загрузки до ") {
 		t.Fatalf("run не журналирует окно: %s", logs.String())
 	}
+	if err := os.WriteFile(a.cfgPath, []byte("[bad]\nx = 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := a.config(); err != nil || c.Quiet.AfterBoot.D() != 45*time.Minute {
+		t.Fatalf("служба не держит последнюю годную настройку: after_boot=%v err=%v", c.Quiet.AfterBoot.D(), err)
+	}
 }
 
 func TestQuietBadConfigDisablesWindowButKeepsQuietCommandsWorking(t *testing.T) {

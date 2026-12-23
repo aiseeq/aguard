@@ -433,6 +433,16 @@ func TestTicketStatusComesFromHeaderBeforeFirstSection(t *testing.T) {
 	}
 }
 
+func TestTicketWithoutKnownStatusKeepsFolder(t *testing.T) {
+	const closed = "\n## Журнал\n- 2026-01-01 10:00 готово — x\n"
+	if status, at, err := parseTicket("# x\n" + closed); err != nil || status != "открыт" || !at.IsZero() {
+		t.Fatalf("без статуса: %q, %v, %v", status, at, err)
+	}
+	if status, at, err := parseTicket("# x\nСтатус: отложен\n" + closed); err == nil {
+		t.Fatalf("неизвестный статус принят: %q, %v", status, at)
+	}
+}
+
 func TestWorkAdminArchiveUsesUnresolvedSiblingPath(t *testing.T) {
 	home := t.TempDir()
 	linkRoot := filepath.Join(home, "git", "tasks", "admin-work")

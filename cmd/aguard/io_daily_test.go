@@ -17,7 +17,7 @@ func newDailyTestService(t *testing.T) *ioService {
 	s := testIOService(t, a)
 	s.cfg = iowatch.Default()
 	s.rec = iowatch.NewRecorder(s.cfg)
-	s.rec.Attach(s.series, s.profiles, s.live)
+	s.rec.Attach(s.series, s.live)
 	s.dailyPath = filepath.Join(t.TempDir(), "graft-mem-daily.jsonl")
 	return s
 }
@@ -125,7 +125,6 @@ func TestIODailySaveStopWaitsForPreviousDayFile(t *testing.T) {
 	s.path = filepath.Join(dir, "cases.jsonl")
 	s.coverPath = filepath.Join(dir, "coverage.json")
 	s.seriesPath = filepath.Join(dir, "series.jsonl")
-	s.profilesPath = filepath.Join(dir, "profiles.jsonl")
 	s.dailyPath = filepath.Join(dir, "graft-mem-daily.jsonl")
 	s.evictorPath = filepath.Join(dir, "evictors.jsonl")
 	date := "2026-11-14"

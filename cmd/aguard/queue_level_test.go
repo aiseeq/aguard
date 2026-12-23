@@ -40,15 +40,8 @@ func TestQueueGateUserLevels(t *testing.T) {
 	if !slices.Equal(gate.OpenByRoot[git], med) || !slices.Equal(gate.OpenByRoot[work], med) || len(gate.OpenByRoot) != 2 {
 		t.Fatalf("в пространствах только MED: %v", gate.OpenByRoot)
 	}
-	if len(gate.Open) != 0 || len(gate.Lane) != 0 {
-		t.Fatalf("level по умолчанию HIGH — open пуст, lane пуст всегда: open %v, lane %v", gate.Open, gate.Lane)
-	}
-	raw, err := os.ReadFile(b.c.Queue.Gate)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(raw), `"lane":[]`) {
-		t.Fatalf("поле lane остаётся пустым списком, его читает lane llmark: %s", raw)
+	if len(gate.Open) != 0 {
+		t.Fatalf("level по умолчанию HIGH — open пуст: %v", gate.Open)
 	}
 	// Сломанная история лимитов ворот не касается: слово пользователя действует при любом запасе.
 	if err := os.WriteFile(b.c.Queue.History, []byte("{битая\n"), 0o644); err != nil {
@@ -61,23 +54,5 @@ func TestQueueGateUserLevels(t *testing.T) {
 	}
 	if !slices.Equal(gate.Open, queue.LevelLow.Pairs()) || !slices.Equal(gate.OpenByRoot[git], med) {
 		t.Fatalf("level LOW вне корней, MED в корнях: %+v", gate)
-	}
-}
-
-// Старый файл с непустым lane переписывается в тот же проход: lane llmark не берёт пары по прошлому расчёту ещё час.
-func TestQueueGateOldLaneRewritten(t *testing.T) {
-	b := newQueueBench(t, "[]", "[]")
-	b.round(t)
-	gate, err := queue.ReadGate(b.c.Queue.Gate)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gate.Lane = []string{"MED-DO"}
-	if err := gate.Write(b.c.Queue.Gate); err != nil {
-		t.Fatal(err)
-	}
-	b.round(t)
-	if gate, err = queue.ReadGate(b.c.Queue.Gate); err != nil || len(gate.Lane) != 0 {
-		t.Fatalf("lane не переписан: %+v %v", gate.Lane, err)
 	}
 }

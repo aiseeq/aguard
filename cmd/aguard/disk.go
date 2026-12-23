@@ -31,9 +31,9 @@ import (
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/prune"
 	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/aguard/internal/said"
 	"github.com/aiseeq/aguard/internal/statefile"
 	"github.com/aiseeq/aguard/internal/track"
-	"github.com/aiseeq/aguard/internal/waits"
 	"github.com/aiseeq/aguard/internal/yield"
 )
 
@@ -679,7 +679,7 @@ func errText(err error) string {
 // graftTimeout — сухой прогон graft worktree clean по одному репозиторию.
 const graftTimeout = 2 * time.Minute
 
-// diskFacts — что известно о записях помимо замера: живые сессии, имена сессий по транскриптам (waits), создатели
+// diskFacts — что известно о записях помимо замера: живые сессии, имена сессий по транскриптам (said), создатели
 // по снимку слежения track-home, вердикты graft о worktree, время создания по statx.
 func (a *app) diskFacts(ctx context.Context, cfg *config.Config, owners *disk.Owners, list []string) *disk.Facts {
 	f := &disk.Facts{Live: map[string]bool{}, Names: map[string]string{}, Created: map[string]disk.Creator{},
@@ -687,10 +687,10 @@ func (a *app) diskFacts(ctx context.Context, cfg *config.Config, owners *disk.Ow
 	for _, s := range owners.Live {
 		f.Live[s.ID] = true
 	}
-	if st, err := waits.LoadState(filepath.Join(a.dir("waits"), "offsets.json")); err != nil {
-		a.warn("disk", "имена сессий (waits)", "err", err)
+	if st, err := said.LoadState(filepath.Join(a.dir("said"), "state.json")); err != nil {
+		a.warn("disk", "имена сессий (said)", "err", err)
 	} else {
-		for rel, file := range st.Files {
+		for rel, file := range st.Tail.Files {
 			if id := disk.SessionID(rel); id != "" && file.Name != "" {
 				f.Names[id] = file.Name
 			}

@@ -17,29 +17,25 @@ const ProtoVersion = 1
 
 // Запросы.
 const (
-	QueryNow      = "now"      // моментальное состояние (Now); kind от старых клиентов не читается
-	QuerySeries   = "series"   // посекундный ряд с since
-	QueryProfiles = "profiles" // профили вида kind (пусто — все) с концом не раньше since
-	QueryCases    = "cases"    // сводки случаев с концом не раньше since и учёт покрытия замера
+	QueryNow    = "now"    // моментальное состояние (Now)
+	QuerySeries = "series" // посекундный ряд с since
+	QueryCases  = "cases"  // сводки случаев с концом не раньше since и учёт покрытия замера
 )
 
-// Request — запрос: `now`, `series`, `profiles` или `cases`; для последних трёх поддерживается `since` в RFC3339.
+// Request — запрос: `now`, `series` или `cases`; для последних двух поддерживается `since` в RFC3339.
 type Request struct {
 	V     int    `json:"v"`
 	Q     string `json:"q"`
 	Since string `json:"since,omitempty"` // RFC3339; пусто — всё, что есть
-	Kind  string `json:"kind,omitempty"`
 }
 
-// Answer — ответ: версия, Error или данные запроса. Поля Now — в корне ответа; нет поля series, profiles или
-// cases — пусто.
+// Answer — ответ: версия, Error или данные запроса. Поля Now — в корне ответа; нет поля series или cases — пусто.
 type Answer struct {
 	V     int    `json:"v"`
 	Error string `json:"error,omitempty"`
 	*Now
-	Series   []MachineSecondFileRow `json:"series,omitempty"`
-	Profiles []Profile              `json:"profiles,omitempty"`
-	Cases    []Case                 `json:"cases,omitempty"`
+	Series []MachineSecondFileRow `json:"series,omitempty"`
+	Cases  []Case                 `json:"cases,omitempty"`
 	// Coverage — учёт покрытия замера на момент ответа cases (всегда в ответе cases; нет — служба старее учёта).
 	Coverage     *CoverRecord `json:"coverage,omitempty"`
 	SeriesSource SeriesRows   `json:"-"`
@@ -51,9 +47,9 @@ func CheckRequest(req Request) (since time.Time, err error) {
 		return since, fmt.Errorf("версия протокола %d, служба знает %d", req.V, ProtoVersion)
 	}
 	switch req.Q {
-	case QueryNow, QuerySeries, QueryProfiles, QueryCases:
+	case QueryNow, QuerySeries, QueryCases:
 	default:
-		return since, fmt.Errorf("неизвестный запрос %q: now, series, profiles или cases", req.Q)
+		return since, fmt.Errorf("неизвестный запрос %q: now, series или cases", req.Q)
 	}
 	if req.Since != "" {
 		if since, err = time.Parse(time.RFC3339, req.Since); err != nil {
@@ -63,14 +59,14 @@ func CheckRequest(req Request) (since time.Time, err error) {
 	return since, nil
 }
 
-// StreamJSON пишет ответ в w без перевода строки (linesock зовёт его вместо json.Marshal): списки series, profiles
+// StreamJSON пишет ответ в w без перевода строки (linesock зовёт его вместо json.Marshal): списки series
 // и cases — по элементу. Ряд и сводки за неделю — десятки МБ JSON, а json.Marshal всего ответа собирал их одним
 // буфером — ступени пика памяти демона 32 и 99 МБ (rss-growth-1118). Байты те же, что у json.Marshal(a):
 // голова — поля до списков, затем списки и coverage в порядке полей Answer.
 func (a Answer) StreamJSON(w io.Writer) error {
-	series, profiles, cases, coverage := a.Series, a.Profiles, a.Cases, a.Coverage
+	series, cases, coverage := a.Series, a.Cases, a.Coverage
 	seriesSource := a.SeriesSource
-	a.Series, a.Profiles, a.Cases, a.Coverage = nil, nil, nil, nil
+	a.Series, a.Cases, a.Coverage = nil, nil, nil
 	a.SeriesSource = nil
 	head, err := json.Marshal(a)
 	if err != nil {
@@ -93,9 +89,6 @@ func (a Answer) StreamJSON(w io.Writer) error {
 			}
 		}
 		sw.Raw([]byte("]"))
-	}
-	if err := streamList(sw, "profiles", profiles); err != nil {
-		return err
 	}
 	if err := streamList(sw, "cases", cases); err != nil {
 		return err

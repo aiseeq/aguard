@@ -376,7 +376,7 @@ func cappedBusyRun(t *testing.T, ticks int64) ([]Case, bool) {
 	t.Helper()
 	r := NewRecorder(Default())
 	live := NewLive()
-	r.Attach(nil, nil, live)
+	r.Attach(nil, live)
 	base := time.Date(2026, 11, 19, 7, 4, 5, 0, time.Local)
 	probe := Cap{Path: "/agents.slice/worker-round-x.service", RBps: 30_000_000}
 	var got []Case

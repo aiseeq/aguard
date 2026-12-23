@@ -2,7 +2,6 @@ package iowatch
 
 import (
 	"math"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,7 +17,7 @@ import (
 func TestSeriesLongStallSpreads(t *testing.T) {
 	r := NewRecorder(Default())
 	series := NewSeries(time.Hour)
-	r.Attach(series, nil, nil)
+	r.Attach(series, nil)
 	base := time.Date(2026, 10, 29, 21, 0, 0, 0, time.Local)
 	r.Step(Step{At: base})
 	end := base.Add(2 * time.Minute)
@@ -44,7 +43,7 @@ func TestSeriesLongStallSpreads(t *testing.T) {
 func TestSeriesLongGapStaysGap(t *testing.T) {
 	r := NewRecorder(Default())
 	series := NewSeries(time.Hour)
-	r.Attach(series, nil, nil)
+	r.Attach(series, nil)
 	base := time.Date(2026, 10, 29, 21, 0, 0, 0, time.Local)
 	r.Step(Step{At: base.Add(100 * time.Millisecond)})
 	wake := base.Add(10 * time.Minute)
@@ -75,7 +74,7 @@ func TestSeriesLongGapKeepsSecondShare(t *testing.T) {
 func TestSeriesFoldsStepsIntoSeconds(t *testing.T) {
 	r := NewRecorder(Default())
 	series := NewSeries(time.Hour)
-	r.Attach(series, nil, nil)
+	r.Attach(series, nil)
 	base := time.Date(2026, 10, 29, 21, 0, 0, 0, time.Local)
 	r.Detail(Step{At: base, Dirty: 30 << 20, Writeback: 2 << 20, MemAvail: 3 << 30, SwapUsed: 1 << 30})
 	for i := 1; i <= 10; i++ { // 21:00:00.1 … 21:00:01.0
@@ -190,194 +189,13 @@ func TestSeriesKeepSinceAndResize(t *testing.T) {
 	}
 }
 
-// Профиль: cgroup живёт 3 прохода с записью 10/30/20 МиБ — запись 60 МиБ, пик 30 МиБ/с; вид —
-// класс из job.json бойца; профиль появляется, когда папки cgroup нет. Мелкая cgroup не хранится.
-func TestProfileFromPassesKindAndEnd(t *testing.T) {
-	cgroupRoot, workerState := t.TempDir(), t.TempDir()
-	worker := "/user.slice/user-1000.slice/user@1000.service/app.slice/worker-1029-2100-glint-rule.service"
-	small := "/user.slice/user-1000.slice/session-3.scope"
-	writeFile(t, filepath.Join(workerState, "1029-2100-glint-rule", "job.json"), `{"id":"1029-2100-glint-rule","class":"glint-правило"}`)
-	writeFile(t, filepath.Join(cgroupRoot, worker, "cgroup.procs"), "1\n")
-	writeFile(t, filepath.Join(cgroupRoot, small, "cgroup.procs"), "2\n")
-	r := NewRecorder(Default())
-	profiles := NewProfiles()
-	r.Attach(nil, profiles, nil)
-	base := time.Date(2026, 10, 29, 21, 0, 0, 0, time.Local)
-	for i, mib := range []int64{10, 30, 20} {
-		r.Detail(Step{At: base.Add(time.Duration(i) * time.Second),
-			Processes: []Process{{PID: 5, Comm: "codex", WriteBytes: mib << 19, Cgroup: worker}, {PID: 6, Comm: "accept-run.sh", WriteBytes: mib << 18, Cgroup: worker}},
-			Cgroups:   []Cgroup{{Path: worker, WriteBytes: mib << 20, ReadBytes: 1 << 20, IOFullUS: 5000, SwapIn: 2}, {Path: small, WriteBytes: 4096}}})
-	}
-	if open := profiles.Open(); len(open) != 2 {
-		t.Fatalf("копятся: %v", open)
-	}
-	gone := map[string]string{}
-	for _, path := range profiles.Open() {
-		ended, err := CgroupGone(cgroupRoot, path)
-		if err != nil || ended {
-			t.Fatalf("живая cgroup %s: %v %v", path, ended, err)
-		}
-	}
-	for _, path := range []string{worker, small} {
-		if err := os.RemoveAll(filepath.Join(cgroupRoot, path)); err != nil {
-			t.Fatal(err)
-		}
-		ended, err := CgroupGone(cgroupRoot, path)
-		if err != nil || !ended {
-			t.Fatalf("кончившаяся cgroup %s: %v %v", path, ended, err)
-		}
-		gone[path] = ProfileKind(path, KindSources{WorkerState: workerState}, func(err *KindUnknownError) { t.Fatal(err) })
-	}
-	got := profiles.End(gone, time.Second)
-	if len(got) != 1 || len(profiles.Open()) != 0 {
-		t.Fatalf("профили (мелкая не хранится): %+v, открыты %v", got, profiles.Open())
-	}
-	p := got[0]
-	if p.Kind != "worker:glint-правило" || p.Name != "worker-1029-2100-glint-rule.service" || p.WriteB != 60<<20 || p.PeakWriteBps != 30<<20 ||
-		p.ReadB != 3<<20 || p.PeakReadBps != 1<<20 || p.IOFullMS != 15 || p.SwapIn != 6 || p.DurMS != 3000 || !p.Start.Equal(base.Add(-time.Second)) {
-		t.Fatalf("профиль: %+v", p)
-	}
-	if len(p.Procs) != 2 || p.Procs[0] != (Ranked{"codex", 30 << 20}) || p.Procs[1].Name != "accept-run.sh" {
-		t.Fatalf("процессы бойца: %+v", p.Procs)
-	}
-}
-
-// Профиль по CPU и памяти: лист живёт 3 прохода по 1 с, usage_usec растёт на 1, 3 и 2 с — CPU 6000 мс,
-// пик 3000 тысячных ядра; anon — наибольший из трёх; majflt — сумма; swap-in машины — быстрые шаги
-// от начала первого прохода до последнего, где лист был виден.
-func TestProfileCPUAnonAndMachineSwapIn(t *testing.T) {
-	r := NewRecorder(Default())
-	profiles := NewProfiles()
-	r.Attach(nil, profiles, nil)
-	base := time.Date(2026, 10, 29, 22, 56, 0, 0, time.Local)
-	at := base
-	steps := func(n int, swapIn int64) {
-		for range n {
-			at = at.Add(100 * time.Millisecond)
-			r.Step(Step{At: at, SwapIn: swapIn})
-		}
-	}
-	const leaf = "/user.slice/app.slice/glint.service"
-	steps(5, 7)
-	r.Detail(Step{At: at}) // проход без листа: начало его первого прохода
-	for i, cpuS := range []int64{1, 3, 2} {
-		steps(10, 10)
-		anon := []int64{100, 300, 200}[i] << 20
-		r.Detail(Step{At: at, Cgroups: []Cgroup{{Path: leaf, WriteBytes: 4 << 20, CPUUS: cpuS * 1_000_000, AnonB: anon, Majflt: int64(4 + i)}}})
-	}
-	steps(10, 10) // после последнего прохода с листом — не его
-	got := profiles.End(map[string]string{leaf: "service:glint.service"}, time.Second)
-	if len(got) != 1 {
-		t.Fatalf("профили: %+v", got)
-	}
-	p := got[0]
-	if p.CPUMS != 6000 || p.PeakCPUMilli != 3000 || p.PeakAnonB != 300<<20 || p.Majflt != 15 || p.MachineSwapIn != 300 || p.SwapIn != 0 {
-		t.Fatalf("профиль: %+v", p)
-	}
-}
-
-// Профиль сохраняется и по одной минуте CPU, когда обмена мало и жизнь короче минуты: glint check
-// и go test. 59 с CPU при тех же условиях — мелочь.
-func TestProfileSavedByCPUOnly(t *testing.T) {
-	p := NewProfiles()
-	base := time.Date(2026, 10, 29, 22, 56, 0, 0, time.Local)
-	const heavy, light = "/app.slice/go-test.scope", "/app.slice/light.scope"
-	for i := range 3 { // проходы по 10 с: жизнь 30 с
-		p.detail(&Step{At: base.Add(time.Duration(i) * 10 * time.Second), Cgroups: []Cgroup{
-			{Path: heavy, WriteBytes: 4096, CPUUS: 30_000_000}, {Path: light, WriteBytes: 4096, CPUUS: 59_000_000 / 3}}}, 10*time.Second)
-	}
-	got := p.End(map[string]string{heavy: "service:go-test.scope", light: "service:light.scope"}, 10*time.Second)
-	if len(got) != 1 || got[0].Path != heavy || got[0].CPUMS != 90_000 || got[0].PeakCPUMilli != 3000 || got[0].Dur() >= profileMinDur {
-		t.Fatalf("по CPU: %+v", got)
-	}
-}
-
-func TestProfileKindAgentServiceAndWorkerWithoutClass(t *testing.T) {
-	state := t.TempDir()
-	writeFile(t, filepath.Join(state, "noclass", "job.json"), `{"id":"noclass"}`)
-	for path, want := range map[string]string{
-		"/user.slice/user-1000.slice/user@1000.service/agents.slice/agent-aguard-master-666231-r1.scope": KindAgent,
-		"/user.slice/user-1000.slice/user@1000.service/app.slice/foo.service":                            "service:foo.service",
-		"/user.slice/user-1000.slice/session-3.scope":                                                    "service:session-3.scope",
-	} {
-		if got := ProfileKind(path, KindSources{WorkerState: state}, func(err *KindUnknownError) { t.Error(err) }); got != want {
-			t.Errorf("%s: %q, ждали %q", path, got, want)
-		}
-	}
-	for _, job := range []string{"noclass", "nofile"} {
-		var noClass *KindUnknownError
-		got := ProfileKind("/app.slice/worker-"+job+".service", KindSources{WorkerState: state}, func(err *KindUnknownError) { noClass = err })
-		if got != KindWorkerUnknown || noClass == nil || noClass.Source != KindSourceWorker {
-			t.Errorf("%s: %q %v", job, got, noClass)
-		}
-	}
-}
-
-// Повтор бойца — unit worker-<job>-<N>.service, а job.json лежит в <job>/: класс оттуда; имя задания с числом на конце
-// (1110-1118-2026-11-10) — своя папка раньше обрезанной. worker-settle.service — служба worker, не боец.
-func TestProfileKindWorkerRetryAndSettle(t *testing.T) {
-	state := t.TempDir()
-	writeFile(t, filepath.Join(state, "1107-1220-dream-page-dups", "job.json"), `{"class":"правка-по-ревью"}`)
-	writeFile(t, filepath.Join(state, "1110-1118-2026-11-10", "job.json"), `{"class":"обход-сна"}`)
-	writeFile(t, filepath.Join(state, "1110-1118-2026", "job.json"), `{"class":"чужой"}`)
-	writeFile(t, filepath.Join(state, "1110-1200-7", "job.json"), `{"id":"x"}`)
-	writeFile(t, filepath.Join(state, "1110-1200", "job.json"), `{"class":"чужой"}`)
-	const app = "/user.slice/user-1000.slice/user@1000.service/app.slice/"
-	for unit, want := range map[string]string{
-		"worker-1107-1220-dream-page-dups-1.service": "worker:правка-по-ревью",
-		"worker-1107-1220-dream-page-dups.service":   "worker:правка-по-ревью",
-		"worker-1110-1118-2026-11-10.service":        "worker:обход-сна",
-		"worker-1110-1118-2026-11-10-2.service":      "worker:обход-сна",
-		"worker-settle.service":                      "service:worker-settle.service",
-	} {
-		if got := ProfileKind(app+unit, KindSources{WorkerState: state}, func(err *KindUnknownError) { t.Errorf("%s: %v", unit, err) }); got != want {
-			t.Errorf("%s: %q, ждали %q", unit, got, want)
-		}
-	}
-	// без класса в своём job.json — worker:?, к соседу с обрезанным хвостом не идём; хвост не число — не повтор
-	for _, unit := range []string{"worker-1110-1200-7.service", "worker-1107-1220-dream-page-dups-x.service", "worker-1107-1220-dream-page-dups-0.service"} {
-		var noClass *KindUnknownError
-		if got := ProfileKind(app+unit, KindSources{WorkerState: state}, func(err *KindUnknownError) { noClass = err }); got != KindWorkerUnknown || noClass == nil {
-			t.Errorf("%s: %q %v", unit, got, noClass)
-		}
-	}
-}
-
-// Scope тяжёлой работы graft (в agents-graft.slice и app-graft.slice) — вид задачи из файла graft по имени scope; файла
-// нет или он пуст, многострочен — service:<scope> и причина с источником graft; чужой scope с тем же файлом не трогаем.
-func TestProfileKindGraftHeavy(t *testing.T) {
-	src := KindSources{WorkerState: t.TempDir(), GraftHeavy: GraftHeavyDir(t.TempDir())}
-	writeFile(t, filepath.Join(src.GraftHeavy, "graft-heavy-101.scope"), "akit:exec:go\n")
-	writeFile(t, filepath.Join(src.GraftHeavy, "graft-heavy-102.scope"), "aguard:test")
-	writeFile(t, filepath.Join(src.GraftHeavy, "graft-heavy-103.scope"), "\n")
-	writeFile(t, filepath.Join(src.GraftHeavy, "graft-heavy-104.scope"), "a:b\nc:d\n")
-	writeFile(t, filepath.Join(src.GraftHeavy, "other-101.scope"), "akit:exec:go")
-	const user = "/user.slice/user-1000.slice/user@1000.service/"
-	for path, want := range map[string]string{
-		user + "agents.slice/agents-graft.slice/graft-heavy-101.scope": "akit:exec:go",
-		user + "app.slice/app-graft.slice/graft-heavy-102.scope":       "aguard:test",
-		user + "app.slice/other-101.scope":                             "service:other-101.scope",
-	} {
-		if got := ProfileKind(path, src, func(err *KindUnknownError) { t.Errorf("%s: %v", path, err) }); got != want {
-			t.Errorf("%s: %q, ждали %q", path, got, want)
-		}
-	}
-	for _, unit := range []string{"graft-heavy-103.scope", "graft-heavy-104.scope", "graft-heavy-105.scope"} {
-		var unknown *KindUnknownError
-		got := ProfileKind(user+"app.slice/app-graft.slice/"+unit, src, func(err *KindUnknownError) { unknown = err })
-		if got != "service:"+unit || unknown == nil || unknown.Source != KindSourceGraft {
-			t.Errorf("%s: %q %v", unit, got, unknown)
-		}
-	}
-}
-
 // Живое состояние: окна по быстрым шагам, идущий случай, закрытые случаи за 30 и 60 с, писатели
 // последнего прохода.
 func TestLiveNowWindowsCasesWriters(t *testing.T) {
 	cfg := Default()
 	r := NewRecorder(cfg)
 	live := NewLive()
-	r.Attach(nil, nil, live)
+	r.Attach(nil, live)
 	if _, ok := live.Now(); ok {
 		t.Fatal("состояние до первого шага")
 	}
@@ -443,29 +261,5 @@ func TestCheckRequestVersionQueryAndSince(t *testing.T) {
 	}
 	if _, err := CheckRequest(Request{V: 1, Q: QuerySeries, Since: "1h"}); err == nil {
 		t.Error("since не RFC3339 без ошибки")
-	}
-	since, err := CheckRequest(Request{V: 1, Q: QueryProfiles, Since: "2026-10-29T21:00:00+01:00"})
-	if err != nil || since.IsZero() {
-		t.Errorf("since: %v %v", since, err)
-	}
-}
-
-// Лист без io.stat (контроллер io у слайса не включён: scope graft-heavy в agents-graft.slice) —
-// чтение и запись не мерены: профиль помечен no_io.
-func TestProfileNoIO(t *testing.T) {
-	p := NewProfiles()
-	base := time.Date(2026, 11, 11, 7, 0, 0, 0, time.Local)
-	const blind, seen = "/agents.slice/agents-graft.slice/graft-heavy-1.scope", "/app.slice/go-test.scope"
-	for i := range 3 {
-		p.detail(&Step{At: base.Add(time.Duration(i) * 10 * time.Second), Cgroups: []Cgroup{
-			{Path: blind, CPUUS: 30_000_000, NoIO: i == 1}, {Path: seen, WriteBytes: 40 << 20, CPUUS: 30_000_000}}}, 10*time.Second)
-	}
-	got := p.End(map[string]string{blind: "graft:gate", seen: "graft:gate"}, 10*time.Second)
-	if len(got) != 2 {
-		t.Fatalf("профили: %+v", got)
-	}
-	byPath := map[string]Profile{got[0].Path: got[0], got[1].Path: got[1]}
-	if !byPath[blind].NoIO || byPath[seen].NoIO {
-		t.Fatalf("no_io: %+v", got)
 	}
 }

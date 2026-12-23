@@ -281,7 +281,7 @@ func (a *app) saidEvalPending(ref string, cfg *said.Config) (said.Pending, error
 	tail := said.NewTail(a.projects)
 	tail.Only = paths[0]
 	state := &tailpkg.State{Files: map[string]*tailpkg.File{}, Started: true}
-	events, passErr := tail.Pass(state, time.Now()) // как демон: ошибки отдельных строк не мешают другим событиям
+	events, passErr := tail.Pass(state) // как демон: ошибки отдельных строк не мешают другим событиям
 	if passErr != nil {
 		a.warn("said", "часть транскрипта не прочиталась", "ref", ref, "err", passErr)
 	}

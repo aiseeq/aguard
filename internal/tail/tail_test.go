@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 type ev struct {
@@ -49,12 +48,12 @@ func TestLines(t *testing.T) {
 		},
 		Stamp: func(e *ev, src Source) { e.src = src }}
 	st := &State{Files: map[string]*File{}}
-	if evs, err := tl.Pass(st, time.Now()); err != nil || len(evs) != 0 {
+	if evs, err := tl.Pass(st); err != nil || len(evs) != 0 {
 		t.Fatalf("первый проход: %v %v", evs, err)
 	}
 	appendLines(t, old, "d", "X1", "X2")
 	appendLines(t, filepath.Join(dir, "-home-u", "s2.jsonl"), "X3")
-	evs, err := tl.Pass(st, time.Now())
+	evs, err := tl.Pass(st)
 	if err != nil || len(evs) != 3 {
 		t.Fatalf("второй проход: %v %v", evs, err)
 	}
@@ -62,7 +61,7 @@ func TestLines(t *testing.T) {
 		t.Errorf("строки: %+v", evs)
 	}
 	appendLines(t, old, "X4")
-	if evs, _ := tl.Pass(st, time.Now()); len(evs) != 1 || evs[0].src.Line != 8 || !st.Files["-home-u/s1.jsonl"].Counted {
+	if evs, _ := tl.Pass(st); len(evs) != 1 || evs[0].src.Line != 8 || !st.Files["-home-u/s1.jsonl"].Counted {
 		t.Errorf("третий проход: %+v", evs)
 	}
 }
@@ -82,7 +81,7 @@ func TestOnlyFiltersEarlierGlobFile(t *testing.T) {
 		},
 		Stamp: func(e *ev, src Source) { e.src = src }}
 	st := &State{Files: map[string]*File{}, Started: true}
-	evs, err := tl.Pass(st, time.Now())
+	evs, err := tl.Pass(st)
 	if err != nil || len(evs) != 1 || evs[0].text != "Xtarget" || evs[0].src.Line != 3 || evs[0].src.Session != "target00" {
 		t.Fatalf("Only events=%+v err=%v", evs, err)
 	}

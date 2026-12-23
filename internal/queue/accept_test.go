@@ -499,7 +499,7 @@ func TestStateRoundTrip(t *testing.T) {
 
 func TestWriteGate(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "sub", "gate.json")
-	g := Gate{At: at("2026-11-03T12:00:00+01:00"), Live: []string{"glint", "graft"}, Open: []string{"MED-DO"}, Lane: []string{"MED-DO"}}
+	g := Gate{At: at("2026-11-03T12:00:00+01:00"), Live: []string{"glint", "graft"}, Open: []string{"MED-DO"}}
 	if err := g.Write(p); err != nil {
 		t.Fatal(err)
 	}
@@ -508,12 +508,12 @@ func TestWriteGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := strings.ReplaceAll(string(b), " ", "")
-	for _, want := range []string{`"live":["glint","graft"]`, `"open":["MED-DO"]`, `"lane":["MED-DO"]`, `"at":"2026-11-03T12:00:00+01:00"`} {
+	for _, want := range []string{`"live":["glint","graft"]`, `"open":["MED-DO"]`, `"at":"2026-11-03T12:00:00+01:00"`} {
 		if !strings.Contains(s, want) {
 			t.Errorf("нет %s в %s", want, s)
 		}
 	}
-	for _, gone := range []string{`"mode"`, `"claude"`, `"openai"`} { // запаса в договоре нет: ворота от него не зависят
+	for _, gone := range []string{`"mode"`, `"claude"`, `"openai"`, `"lane"`} { // запаса в договоре нет: ворота от него не зависят
 		if strings.Contains(s, gone) {
 			t.Errorf("поля %s в договоре нет: %s", gone, s)
 		}
@@ -526,7 +526,7 @@ func TestWriteGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"open":[]`, `"lane":[]`, `"live":[]`} {
+	for _, want := range []string{`"open":[]`, `"live":[]`} {
 		if !strings.Contains(strings.ReplaceAll(string(b), " ", ""), want) {
 			t.Errorf("пустой список — [], не null: %s", b)
 		}

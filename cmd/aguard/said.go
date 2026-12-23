@@ -139,7 +139,7 @@ func (a *app) saidRound(ctx context.Context, c *config.Config, dry bool) error {
 	if err != nil {
 		return err
 	}
-	evs, err := said.NewTail(a.projects).Pass(st.Tail, now)
+	evs, err := said.NewTail(a.projects).Pass(st.Tail)
 	if err != nil { // ошибки отдельных файлов: остальные реплики всё равно размечаем
 		a.warn("said", "часть транскриптов не прочиталась", "err", err)
 	}

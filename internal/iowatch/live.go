@@ -54,6 +54,14 @@ type liveStep struct {
 
 type liveCase struct{ start, end time.Time }
 
+// perSecond returns a count measured over interval as a per-second rate.
+func perSecond(b int64, interval time.Duration) int64 {
+	if interval <= 0 {
+		return b
+	}
+	return int64(float64(b) * float64(time.Second) / float64(interval))
+}
+
 func NewLive() *Live { return &Live{} }
 
 // step — быстрый шаг: stallUS — его длительность, если он с простоем; open — начало идущего случая
