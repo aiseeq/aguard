@@ -245,6 +245,10 @@ func (p *pass) act(ctx context.Context, files []transcriptdb.File, trashAge time
 	return p.rotate(ctx, files, trashAge)
 }
 
+// spent reports that the pass has read enough. What begins below the budget goes at any size: otherwise a session larger
+// than what the others leave would wait forever.
+func (p *pass) spent() bool { return p.bytesRead >= p.h.Budget }
+
 func (p *pass) walk(ctx context.Context, files []transcriptdb.File) error {
 	for i := range files {
 		if p.h.Limit > 0 && p.out.Summary.Checked >= p.h.Limit {
@@ -312,7 +316,7 @@ func (p *pass) deferred(f *transcriptdb.File, session, inode string, id identity
 		return &sum.Cached
 	case f.Kind == "codex" && !workerDone(p.h.WorkerState, f.Project):
 		return &sum.Worker
-	case p.bytesRead > 0 && id.Size > p.h.Budget-p.bytesRead: // A file above the whole budget still goes, as the first of a pass.
+	case p.spent():
 		return &sum.Budget
 	}
 	return nil

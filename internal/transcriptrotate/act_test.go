@@ -443,7 +443,8 @@ func TestStaleMatchIsNotTrusted(t *testing.T) {
 	old := w.start.Add(-201 * time.Hour)
 	w.ok(os.Chtimes(w.main, old, old))
 	w.reg = registryHook{w.registry, func() { w.ok(os.Chtimes(w.sub, old, old)) }} // после чтения состояния, до сверки
-	w.hooks.Budget = 1
+	// Один байт сверке: первый файл его исчерпает.
+	w.hooks.Budget = 2
 	res := w.mustPass(3 * time.Hour)
 	if res.Summary.Checked != 1 || res.Summary.Budget != 1 {
 		t.Fatalf("сверка: %s", res.Summary)
@@ -649,6 +650,24 @@ func TestPassLimitAndBudget(t *testing.T) {
 	b.transcript(filepath.Join(filepath.Dir(b.main), "ffffffff-ffff-4fff-8fff-ffffffffffff.jsonl"), "claude", "-p", "ready\n")
 	b.hooks.Budget = 30 // 15 байт сверки трёх файлов, 15 — сессиям: первая идёт всегда, на вторую предела уже нет
 	if res := b.mustPass(0); res.Summary.Match != 3 || res.Act.Verified != 1 || res.Act.Stays[stayBudget] != 1 {
+		t.Fatalf("%+v %s", res.Summary, res.Act)
+	}
+}
+
+// Запись крупнее остатка предела идёт в сверку, перенос и удаление, хотя мелкая перед ней уже прочитана.
+func TestLargeSessionGoesAfterSmall(t *testing.T) {
+	w := newActWorld(t)
+	w.transcript(filepath.Join(filepath.Dir(w.main), "ffffffff-ffff-4fff-8fff-ffffffffffff.jsonl"), "claude", "-p", strings.Repeat("x", 200))
+	w.hooks.Budget = 300 // по 150 байт сверке и сессиям: 9 читает мелкая, крупной нужно 200
+	if res := w.mustPass(0); res.Summary.Match != 3 || res.Act.Verified != 2 {
+		t.Fatalf("%+v %s", res.Summary, res.Act)
+	}
+	w.backup(w.start.Add(time.Hour))
+	if res := w.mustPass(3 * time.Hour); res.Act.Moved != 2 {
+		t.Fatalf("%+v %s", res.Summary, res.Act)
+	}
+	w.hooks.Budget = 205 // корзине достаётся весь предел: 9 читает мелкая, крупной нужно 200
+	if res := w.mustPass(11 * time.Hour); res.Act.Deleted != len(w.files())+1 {
 		t.Fatalf("%+v %s", res.Summary, res.Act)
 	}
 }
