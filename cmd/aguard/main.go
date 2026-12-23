@@ -145,6 +145,8 @@ type app struct {
 	journalLagSave             func(string, journalLagState) error
 	ceilingNoticeSend          func(ceiling.State, []oomVictim, int64, int64, int64, map[string]session.Info, error) error
 	cfgPath                    string
+	configKept                 *configKept // последняя годная настройка службы; у команд nil — негодная для них ошибка
+	configNoticeSend           func(to, message string) error
 	stateDir                   string     // ~/.local/state/aguard: у каждого наблюдателя своя подпапка
 	nightSent                  nightState // отправленное ночным сторожем; nil — ещё не прочитано из state.json
 	livenessSend               func(string, string, string) error
@@ -315,6 +317,8 @@ func (a *app) dispatch(ctx context.Context, cmd string, args []string) error {
 		return a.codexCmd(ctx, args)
 	case "quiet":
 		return a.quietCmd(args)
+	case "config":
+		return a.configCmd(args)
 	case "guide":
 		return a.guideCmd(args)
 	default:
@@ -382,6 +386,7 @@ func usage() {
   aguard codex tick [-dry-run] | approve --account work|personal --said '<реплика>'
   aguard transcript-rotate -dry-run [-act] [-n N]      отчёт о совпадении закрытых транскриптов с базой; с -act или при mode = "act" — что ушло бы в корзину и почему остальное осталось
   aguard transcript-rotate -restore <id или путь>      вернуть сессию из корзины на прежнее место
+  aguard config check [-file путь]                 проверка настройки
   aguard quiet [on --until время [--why текст] [--by имя] | off]
   aguard queue tick [-dry-run] | report [-since 168h] [-json]
   aguard queue pause --by имя [--reason "слова пользователя"] [--until срок] | resume --by имя | paused   без срока — до конца начатого; --until — только срок из слов пользователя
@@ -420,16 +425,25 @@ func (a *app) closeWatcher(mw *memwatch.Watcher) {
 	}
 }
 
+// config — настройка с диска. Негодная службу не останавливает: действует последняя годная, об ошибке пишется письмо.
 func (a *app) config() (config.Config, error) {
 	c, err := config.Load(a.cfgPath, a.home, a.uid)
-	if err != nil {
-		a.setQuietWindow(0)
-		a.quietBootWarning("config", fmt.Errorf("конфиг: %w", err))
-	} else {
+	if err == nil {
+		a.configKept.set(&c)
 		a.setQuietWindow(c.Quiet.AfterBoot.D())
 		a.setOverloadWindow(c.Quiet.Overload)
+		return c, nil
 	}
-	return c, err
+	good, report := a.configKept.instead(err.Error(), a.currentTime())
+	if good == nil {
+		a.setQuietWindow(0)
+		a.quietBootWarning("config", fmt.Errorf("конфиг: %w", err))
+		return c, err
+	}
+	if report {
+		a.reportConfigFailure(good, err)
+	}
+	return *good, nil
 }
 
 // setQuietWindow запоминает окно тишины после загрузки. quietRuntime создаёт
@@ -572,6 +586,7 @@ func startWatcherLoops(wg *sync.WaitGroup, ctx context.Context, a *app, watchers
 // не делаем), пауза — по умолчанию.
 func (a *app) run(ctx context.Context) error {
 	started := time.Now()
+	a.configKept = &configKept{}
 	// SIGUSR2 делает ручной снимок буфера; подписка до старта наблюдателей. SIGUSR1 пишет профиль кучи
 	// (heapLoop); подписка, а не signal.Ignore — игнор унаследовали бы дочерние процессы.
 	usr1, usr2 := make(chan os.Signal, 1), make(chan os.Signal, 1)
