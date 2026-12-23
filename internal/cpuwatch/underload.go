@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/aiseeq/aguard/internal/orphans"
+	"github.com/aiseeq/aguard/internal/graftqueue"
 	"github.com/aiseeq/akit/v2/pressure"
 )
 
@@ -18,7 +18,7 @@ type akitPaths struct {
 
 // LocalUnderload дополняет уже снятый LA1 данными этой машины.
 func (s *Sample) LocalUnderload(procRoot, home string) (UnderloadSample, error) {
-	queued, err := orphans.ReadLiveGraftTickets(procRoot, filepath.Join(home, ".cache", "graft"))
+	queued, err := graftqueue.ReadLiveGraftTickets(procRoot, filepath.Join(home, ".cache", "graft"))
 	if err != nil {
 		return UnderloadSample{}, fmt.Errorf("read live graft queue: %w", err)
 	}
@@ -50,7 +50,7 @@ func (s *Sample) remoteUnderload(body string) (UnderloadSample, error) {
 	if err != nil {
 		return UnderloadSample{}, err
 	}
-	queued, err := orphans.CountLiveGraftTicketManifest(sections["locks"], sections["tickets"])
+	queued, err := graftqueue.CountLiveGraftTicketManifest(sections["locks"], sections["tickets"])
 	if err != nil {
 		return UnderloadSample{}, fmt.Errorf("count remote graft tickets: %w", err)
 	}

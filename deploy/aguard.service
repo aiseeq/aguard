@@ -1,5 +1,5 @@
 [Unit]
-Description=aguard: страж агентов (сироты, /tmp, память сессий)
+Description=aguard: страж агентов (/tmp, память сессий, нагрузка)
 
 [Service]
 Type=simple

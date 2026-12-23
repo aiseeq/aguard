@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/cpuwatch"
-	"github.com/aiseeq/aguard/internal/orphans"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/queue"
 	"github.com/aiseeq/aguard/internal/restart"
@@ -138,14 +137,6 @@ func TestLoad(t *testing.T) {
 	p := write(t, `lead = "boss"
 [admins]
 "~/proj" = "proj-admin"
-[orphans]
-mode = "act"
-min_dead = "2h"
-[orphans.mute_until]
-"~/proj" = "2026-10-26"
-[[orphans.exclude]]
-comm = "catatonit"
-reason = "pause"
 [tmp]
 mode = "alert"
 interval = "2m"
@@ -161,12 +152,6 @@ interval = "30s"
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Orphans.Mode != orphans.ModeAct || c.Orphans.MinDead.D() != 2*time.Hour || len(c.Orphans.Exclude) != 1 {
-		t.Errorf("orphans разобран неверно: %+v", c.Orphans)
-	}
-	if c.Orphans.MuteUntil["/home/u/proj"] != "2026-10-26" {
-		t.Errorf("~ в orphans.mute_until не раскрыт: %v", c.Orphans.MuteUntil)
-	}
 	if c.Tmp.Mode != policy.ModeAlert || c.Tmp.Interval.D() != 2*time.Minute || c.Tmp.Policy.MinEntry != policy.Size(2<<20) {
 		t.Errorf("tmp разобран неверно: %+v", c.Tmp)
 	}
@@ -176,13 +161,13 @@ interval = "30s"
 	if c.Tmp.Policy.MinOwner != policy.Size(5<<20) || c.Tmp.Escalation.After != 2 {
 		t.Error("значения tmp по умолчанию потерялись")
 	}
-	for _, admins := range []map[string]string{c.Orphans.Admins, c.Tmp.Escalation.Admins} {
+	for _, admins := range []map[string]string{c.Tmp.Escalation.Admins} {
 		if admins["/home/u/proj"] != "proj-admin" || len(admins) != 1 {
 			t.Errorf("общие admins не дошли до раздела: %v", admins)
 		}
 	}
-	if c.Orphans.Lead != "boss" || c.Tmp.Lead != "boss" {
-		t.Errorf("общий lead не дошёл до разделов: %q %q", c.Orphans.Lead, c.Tmp.Lead)
+	if c.Tmp.Lead != "boss" {
+		t.Errorf("общий lead не дошёл до tmp: %q", c.Tmp.Lead)
 	}
 	if c.Memory.Interval.D() != 30*time.Second || !strings.HasSuffix(c.Memory.Slice, "user@1000.service/agents.slice") {
 		t.Errorf("memory разобран неверно: %+v", c.Memory)
@@ -192,7 +177,6 @@ interval = "30s"
 func TestLoadErrors(t *testing.T) {
 	cases := map[string]string{
 		"неизвестный режим":  "[tmp]\nmode = \"loud\"\n",
-		"опечатка в ключе":   "[orphans]\nmin_ded = \"2h\"\n",
 		"ключ старого вида":  "mode = \"act\"\n",
 		"частый memory":      "[memory]\ninterval = \"1s\"\n",
 		"лишний ceiling max": "[ceiling]\nmax = \"12G\"\n",
@@ -245,8 +229,8 @@ func TestDiskTraceMode(t *testing.T) {
 
 func TestLoadMissing(t *testing.T) {
 	c, err := Load(filepath.Join(t.TempDir(), "нет.toml"), home, 1000)
-	if err != nil || c.Orphans.Mode != orphans.ModeObserve || c.Tmp.Mode != policy.ModeObserve {
-		t.Errorf("без файла — observe по умолчанию: %v %v %v", c.Orphans.Mode, c.Tmp.Mode, err)
+	if err != nil || c.Tmp.Mode != policy.ModeObserve {
+		t.Errorf("без файла — observe по умолчанию: %v %v", c.Tmp.Mode, err)
 	}
 	if c.Tmp.Escalation.Admins["/home/u/git"] != "git-admin" {
 		t.Errorf("админы по умолчанию: %v", c.Tmp.Escalation.Admins)
