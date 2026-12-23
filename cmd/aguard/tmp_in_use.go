@@ -174,7 +174,7 @@ func tmpBootTime(procRoot string) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, err
 	}
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range strings.SplitSeq(string(data), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) == 2 && fields[0] == "btime" {
 			seconds, err := strconv.ParseInt(fields[1], 10, 64)
