@@ -328,6 +328,9 @@ type Summary struct {
 	Capped       int           `json:"capped"`
 	CappedIdleMS int64         `json:"capped_idle_ms"`
 	CappedWho    []RankedCases `json:"capped_who"`
+	// OtherDisk — простой дал не системный диск (Case.OtherDisk).
+	OtherDisk       int   `json:"other_disk"`
+	OtherDiskIdleMS int64 `json:"other_disk_idle_ms"`
 	// Waiting — случаи ожидания одной cgroup при низкой занятости устройства; не считаются фризами машины.
 	Waiting              int           `json:"waiting"`
 	WaitingIdleMS        int64         `json:"waiting_idle_ms"`
@@ -559,6 +562,9 @@ func (s *Summary) notFreeze(c *Case, quiet, capped, waiting map[string]*RankedCa
 		if c.Culprits != nil && len(c.Culprits.CappedIdle) > 0 {
 			countCase(capped, c.Culprits.CappedIdle[0].Name, c.DurMS)
 		}
+	case c.OtherDisk:
+		s.OtherDisk++
+		s.OtherDiskIdleMS += c.IdleMS
 	case c.Waiting:
 		s.Waiting++
 		s.WaitingIdleMS += c.IdleMS

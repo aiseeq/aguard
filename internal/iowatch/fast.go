@@ -1,8 +1,10 @@
 package iowatch
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"time"
 )
 
@@ -10,6 +12,7 @@ import (
 // diskstats, готовые к работе из loadavg. Принадлежит одной горутине.
 type FastReader struct {
 	device                                           string
+	others                                           []string // остальные физические диски на старте службы
 	ioPSI, memPSI, cpuPSI, vmstat, diskstat, loadavg cachedFile
 	iocost                                           cachedFile
 	iocostDevice                                     string
@@ -22,6 +25,7 @@ type FastReader struct {
 type fastCounters struct {
 	ioSome, ioFull, memSome, memFull, cpuSome, swapIn, swapOut, majflt int64
 	disk                                                               diskCounters
+	others                                                             []int64 // занятость остальных дисков, мс
 }
 
 // NewFastReaderWithCgroup adds cost.vrate from the root cgroup's io.stat to every fast step.
@@ -30,7 +34,10 @@ func NewFastReaderWithCgroup(procRoot, blockRoot, device, cgroupRoot string) (*F
 	if err != nil {
 		return nil, err
 	}
-	return newFastReader(procRoot, device, devices[0], cgroupRoot), nil
+	r := newFastReader(procRoot, device, devices[0], cgroupRoot)
+	names, err := diskNames(blockRoot)
+	r.others = slices.DeleteFunc(names, func(name string) bool { return name == device })
+	return r, err
 }
 
 func newFastReader(procRoot, device, ioStatDevice, cgroupRoot string) *FastReader {
@@ -95,6 +102,14 @@ func (r *FastReader) Read(now time.Time) (Step, error) {
 	if c.disk, err = parseDiskstats(data, r.device); err != nil {
 		return Step{}, err
 	}
+	c.others = make([]int64, len(r.others))
+	for i, name := range r.others {
+		d, err := parseDiskstats(data, name)
+		if err != nil && !errors.Is(err, ErrNoDevice) { // диск могли отключить: он просто не занят
+			return Step{}, err
+		}
+		c.others[i] = d.busyMS
+	}
 	p := r.prev
 	r.prev = c
 	s := Step{At: now}
@@ -126,5 +141,8 @@ func (r *FastReader) Read(now time.Time) (Step, error) {
 	s.DIOS, s.DMS = delta(d.dios, pd.dios), delta(d.dms, pd.dms)
 	s.FIOS, s.FMS = delta(d.fios, pd.fios), delta(d.fms, pd.fms)
 	s.InFlight = d.inflight
+	for i, busy := range c.others {
+		s.OtherTicks = max(s.OtherTicks, delta(busy, p.others[i]))
+	}
 	return s, nil
 }

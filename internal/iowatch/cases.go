@@ -59,7 +59,11 @@ type Case struct {
 	NeighborHarm  bool  `json:"neighbor_harm,omitempty"` // при упоре: вне него majflt или swapin достигли порога
 	// Waiting — диск занят малую долю случая, а cgroup провела в PSI full io не менее 60% окна деталей.
 	// Это локальное ожидание cgroup, не фриз машины.
-	Waiting     bool      `json:"waiting,omitempty"`
+	Waiting bool `json:"waiting,omitempty"`
+	// OtherBusyMS — занятость самого занятого из остальных дисков. OtherDisk — системный диск простаивал, а другой
+	// работал: /proc/pressure/io общий на машину, а фризы на диске агентов пользователю не мешают (его слово 22.12.2026).
+	OtherBusyMS int64     `json:"other_busy_ms,omitempty"`
+	OtherDisk   bool      `json:"other_disk,omitempty"`
 	Culprits    *Culprit  `json:"culprits,omitempty"` // только у случаев от case_min
 	Sudo        *SudoInfo `json:"sudo,omitempty"`
 	ForeignSudo *SudoInfo `json:"foreign_sudo,omitempty"`
@@ -337,6 +341,14 @@ func (c *Culprit) KernelPercent() int64 {
 
 const caseTop = 5
 
+// NotFreeze — случай учтён отдельно и в письма не идёт: тихий, под потолком, на другом диске или ожидание одной cgroup.
+func (c *Case) NotFreeze() bool { return c.Quiet || c.Capped || c.OtherDisk || c.Waiting }
+
+// otherDiskCase — простой дал не системный диск: он занят меньше waitDiskBusyPercent случая, а другой — не меньше половины.
+func otherDiskCase(c *Case) bool {
+	return c.BusyMS*100 < c.DurMS*waitDiskBusyPercent && c.OtherBusyMS*2 >= c.DurMS && c.MemFullMS*100 < c.DurMS*waitMemoryFullPercent
+}
+
 // Dur — длительность случая.
 func (c *Case) Dur() time.Duration { return time.Duration(c.DurMS) * time.Millisecond }
 
@@ -344,7 +356,7 @@ func (c *Case) Dur() time.Duration { return time.Duration(c.DurMS) * time.Millis
 type stepSum struct {
 	idle, peak, ioFull, ioSome, memFull, memSome                                  int64
 	swapIn, swapOut, majflt, rd, wr, ticks, flush, flushMS, discardOps, discardMS int64
-	rms, rios, wms, wios, inflight                                                int64
+	rms, rios, wms, wios, inflight, otherTicks                                    int64
 	vrateMin                                                                      float64
 	vrateKnown                                                                    bool
 }
@@ -363,6 +375,7 @@ func (t *stepSum) add(s Step) {
 	t.rd += s.ReadBytes
 	t.wr += s.WriteBytes
 	t.ticks += s.IOTicks
+	t.otherTicks += s.OtherTicks
 	t.flush += s.FIOS
 	t.flushMS += s.FMS
 	t.discardOps += s.DIOS
@@ -393,6 +406,7 @@ func (t *stepSum) merge(o stepSum) {
 	t.rd += o.rd
 	t.wr += o.wr
 	t.ticks += o.ticks
+	t.otherTicks += o.otherTicks
 	t.flush += o.flush
 	t.flushMS += o.flushMS
 	t.discardOps += o.discardOps
@@ -421,7 +435,7 @@ func (o *openCase) toCase() Case {
 	c := Case{Start: o.start, End: o.last, DurMS: o.last.Sub(o.start).Milliseconds(),
 		IdleMS: t.idle / 1000, PeakMS: t.peak / 1000, IOFullMS: t.ioFull / 1000, IOSomeMS: t.ioSome / 1000,
 		MemFullMS: t.memFull / 1000, MemSomeMS: t.memSome / 1000, SwapIn: t.swapIn, SwapOut: t.swapOut, Majflt: t.majflt,
-		ReadB: t.rd, WriteB: t.wr, BusyMS: t.ticks, RAwaitMS: AwaitMS(t.rms, t.rios), WAwaitMS: AwaitMS(t.wms, t.wios),
+		ReadB: t.rd, WriteB: t.wr, BusyMS: t.ticks, OtherBusyMS: t.otherTicks, RAwaitMS: AwaitMS(t.rms, t.rios), WAwaitMS: AwaitMS(t.wms, t.wios),
 		InFlight: t.inflight, Flushes: t.flush, FlushMS: t.flushMS,
 		DiscardOps: t.discardOps, DiscardMS: t.discardMS}
 	if t.vrateKnown {
@@ -696,6 +710,7 @@ func (r *Recorder) caseSeriesClosed(end time.Time) bool {
 // finish — Dirty, Writeback и (от case_min) виновники из детальных записей окна случая.
 func (r *Recorder) finish(c *Case) {
 	c.Quiet = quietCase(c, r.cfg.QuietBytes)
+	c.OtherDisk = otherDiskCase(c)
 	if r.series != nil {
 		c.BtrfsCommitMaxMS = btrfsCommitMaxForCase(r.series, c.Start, c.End)
 		c.DeviceStall, c.DeviceStallAwaitMS = deviceStallForCase(r.series, c.Start, c.End)
