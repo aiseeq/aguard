@@ -283,6 +283,8 @@ func TestTrustEnterFollowsScreen(t *testing.T) {
 	if err := os.WriteFile(banner, []byte("\r\nClaude Code v2.1.355\r\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	setTrustTiming(t, 5*time.Second, 20*time.Millisecond)
+	typePause = 600 * time.Millisecond // клавиша человека должна прийти раньше Enter от cl
 	const selected = `cat "$0"; key 3 5 >/dev/null; cat "$1"; echo READY; `
 	for _, tc := range []struct{ name, script, human, want string }{
 		{"человек нажал ↑", selected + `key 3 2 >/dev/null; cat "$0"; echo "DONE-$(key 3 5)-"`, "\x1b[A", "DONE-1b5b42-"},
@@ -296,8 +298,7 @@ func TestTrustEnterFollowsScreen(t *testing.T) {
 		{"беседа уже поднялась", `cat "$0" "$2"; echo READY; echo "DONE-$(key 3 2)-"`, "", "DONE--"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			setTrustTiming(t, 5*time.Second, 20*time.Millisecond)
-			typePause = 600 * time.Millisecond // клавиша человека должна прийти раньше Enter от cl
+			t.Parallel()
 			human, tty, shown := outerTerminal(t)
 			c := openConsole(tty, tty, nil)
 			cmd := exec.Command("sh", "-c", "stty raw -echo; "+readKey+tc.script, "testdata/trust-home-2.1.355.raw", "testdata/trust-home-down-2.1.355.raw", banner)
