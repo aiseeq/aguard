@@ -823,7 +823,7 @@ func TestEpisodeRightAfterDiscoveryScanGetsBaseline(t *testing.T) {
 	w.PIDs = nil
 	rewrite(t, filepath.Join(root, fmt.Sprint(pid), "stat"), statLineCPU("D", 100, 40))
 	w.now = func() time.Time { return at }
-	if err := w.scanTop(false); err != nil {
+	if err := w.scanTop(true); err != nil {
 		t.Fatal(err)
 	}
 	if len(w.top) != 0 {
@@ -852,65 +852,6 @@ func TestSliceTopContainsCPUBetweenEpisodeBaselineAndSlice(t *testing.T) {
 	}
 	if len(w.document.Slices) != 1 || len(w.document.Slices[0].Top) == 0 || w.document.Slices[0].Top[0].PID != pid {
 		t.Fatalf("slice top missed process CPU since baseline: %#v", w.document.Slices)
-	}
-}
-
-func TestSliceTopAtExactMinStallDoesNotMissSecondScan(t *testing.T) {
-	root, dir, pid, at := fixture(t)
-	w, s := setupState(t, root, dir, pid)
-	defer w.closeAll()
-	baseAt := at.Add(250 * time.Millisecond)
-	w.now = func() time.Time { return at }
-	if err := w.judgeFromSample(s, "D", at, at); err != nil {
-		t.Fatal(err)
-	}
-	// A later start baseline near the one second detection boundary used to be suppressed by the one second scan cap.
-	w.now = func() time.Time { return baseAt }
-	if err := w.scanTop(true); err != nil {
-		t.Fatal(err)
-	}
-	rewrite(t, filepath.Join(root, fmt.Sprint(pid), "stat"), statLineCPU("D", 100, 30))
-	// Simulate a periodic scan after the episode baseline; slice creation must bypass this one second gate.
-	w.lastTop = at.Add(750 * time.Millisecond)
-	w.now = func() time.Time { return at.Add(time.Second) }
-	if err := w.judgeFromSample(s, "D", at.Add(time.Second), at); err != nil {
-		t.Fatal(err)
-	}
-	if len(w.document.Slices) != 1 || len(w.document.Slices[0].Top) == 0 {
-		t.Fatalf("exact-min-stall slice has empty top: %#v", w.document.Slices)
-	}
-}
-
-func TestTopStopsAfterSliceAndDuringEpisodeTail(t *testing.T) {
-	root, dir, pid, at := fixture(t)
-	w, s := setupState(t, root, dir, pid)
-	defer w.closeAll()
-	w.now = func() time.Time { return at }
-	if err := w.judgeFromSample(s, "D", at, at); err != nil {
-		t.Fatal(err)
-	}
-	w.now = func() time.Time { return at.Add(time.Second) }
-	if err := w.judgeFromSample(s, "D", at.Add(time.Second), at); err != nil {
-		t.Fatal(err)
-	}
-	if w.hasEpisode() {
-		t.Fatal("episode with a recorded slice still keeps top tracking active")
-	}
-	last := w.lastTop
-	w.topTracking = true // step carries this value from the preceding active episode.
-	w.now = func() time.Time { return at.Add(2 * time.Second) }
-	if err := w.judgeFromSample(s, "D", at.Add(2*time.Second), at); err != nil {
-		t.Fatal(err)
-	}
-	if !w.lastTop.Equal(last) {
-		t.Fatalf("top scan continued after slice: got %v, want %v", w.lastTop, last)
-	}
-	w.topTracking = w.hasEpisode()
-	if err := w.judgeFromSample(s, "", at.Add(2500*time.Millisecond), at); err != nil {
-		t.Fatal(err)
-	}
-	if !w.lastTop.Equal(last) {
-		t.Fatalf("episode tail triggered top scan: got %v, want %v", w.lastTop, last)
 	}
 }
 
@@ -2032,7 +1973,7 @@ func TestTopScanAlsoDiscoversTargets(t *testing.T) {
 	rewrite(t, filepath.Join(root, fmt.Sprint(pid), "stat"), strings.Replace(statLine("S", 100), "(victim)", "(kwin_wayland)", 1))
 	w := New(root, dir, Default(), nil)
 	defer w.closeAll()
-	_, _, _, targets, err := w.readTopProcesses(true, false)
+	_, _, _, targets, err := w.readTopProcesses(true)
 	if err != nil {
 		t.Fatal(err)
 	}
