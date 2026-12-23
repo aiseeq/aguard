@@ -25,6 +25,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/ceiling"
 	"github.com/aiseeq/aguard/internal/names"
+	"github.com/aiseeq/aguard/internal/restart"
 	"github.com/aiseeq/akit/v2/session"
 )
 
@@ -40,13 +41,25 @@ func main() {
 		}
 		os.Exit(runList(os.Args[2:], session.ForHome(home), os.Stdout, os.Stderr))
 	}
+	dryMode := len(os.Args) == 2 && os.Args[1] == "--cl-dry-start"
 	home, err := os.UserHomeDir()
 	if err != nil {
+		if dryMode {
+			fmt.Fprintln(os.Stderr, "dry setup:", err)
+			os.Exit(restart.DryStartUnavailable)
+		}
 		fail(err)
 	}
 	claude, err := lookClaude()
 	if err != nil {
+		if dryMode {
+			fmt.Fprintln(os.Stderr, "dry setup:", err)
+			os.Exit(restart.DryStartUnavailable)
+		}
 		fail(err)
+	}
+	if dryMode {
+		os.Exit(dryStart(claude, home, restart.WaveWait, os.Stderr))
 	}
 	// CL_CONFIG — другой конфиг: проверка перезапуска на тестовой сессии, не трогая общий.
 	configFile := ceiling.ClConfigPath(home)
@@ -146,6 +159,7 @@ restart.resume_max_age_hours. Если роль получает строку и
 
 Аргументы Claude Code передаются через cl. Справка Claude Code: claude --help.
 cl --cl-ls [--under <папка>] [--json] [--timers] — живые сессии; --timers показывает их таймеры CronCreate.
+cl --cl-dry-start — служебный пустой запуск для проверки новой версии.
 `
 
 func oomPrefixArgs(argv0 string, args []string) ([]string, bool) {

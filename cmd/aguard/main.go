@@ -592,6 +592,7 @@ func (a *app) run(ctx context.Context) error {
 	defer a.closeWatcher(mw)
 	judge := restart.NewJudge(a.home) // общий разбор транскриптов для ответов cl и сжатия
 	judge.Wave = a.newWave(false)
+	judge.Wave.SetDryProbe(a.dryWaveProbe)
 	initialCfg := config.Default(a.home)
 	if loadedCfg, err := a.config(); err != nil {
 		a.log.Warn("aguard restart: кеш будет сохраняться с интервалом по умолчанию", "err", err)

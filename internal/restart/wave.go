@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime/debug"
+	"sync"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/cllog"
@@ -19,8 +21,14 @@ import (
 // не заставляй меня все окна обновлять»).
 
 const (
-	// waveWait — сколько ждать от разрешения до SIGTERM и от SIGTERM до подъёма.
-	waveWait = 3 * time.Minute
+	// WaveWait — срок живой и пустой пробы подъёма на новую версию.
+	WaveWait = 3 * time.Minute
+	waveWait = WaveWait
+
+	// Коды служебного cl: успех, поломка версии и сбой механизма проверки.
+	DryStartSuccess     = 0
+	DryStartFailed      = 1
+	DryStartUnavailable = 2
 	// waveSkew — строка SIGTERM несёт время до вопроса cl, с точностью до секунды: она бывает раньше разрешения.
 	waveSkew = 30 * time.Second
 
@@ -35,10 +43,11 @@ const (
 type WaveState struct {
 	Version string `json:"version"`
 	// Since — с какого момента считаются перезапуски: до него — прежняя волна.
-	Since   time.Time   `json:"since"`
-	Probe   *WaveProbe  `json:"probe,omitempty"`
-	Broken  *WaveBroken `json:"broken,omitempty"`
-	Cleared *WaveClear  `json:"cleared,omitempty"`
+	Since     time.Time   `json:"since"`
+	DryPassed bool        `json:"dry_passed,omitempty"`
+	Probe     *WaveProbe  `json:"probe,omitempty"`
+	Broken    *WaveBroken `json:"broken,omitempty"`
+	Cleared   *WaveClear  `json:"cleared,omitempty"`
 }
 
 // WaveProbe — сессия, которой первой разрешили перезапуск на версию.
@@ -72,14 +81,27 @@ func (s WaveState) Text() string {
 	return fmt.Sprintf("подъём на %s сломан: %s, %s", s.Version, s.Broken.Name, s.Broken.Line)
 }
 
-// Wave ведёт волну. Вызовы — под замком судьи.
+// Wave ведёт волну. Исход фоновой пробы записывается независимо от вопросов cl.
 type Wave struct {
-	path, journal string
-	cl            *cllog.Log
-	lg            *slog.Logger
-	readOnly      bool
-	state         WaveState
-	unsaved       bool
+	mu             sync.Mutex
+	path, journal  string
+	cl             *cllog.Log
+	lg             *slog.Logger
+	readOnly       bool
+	state          WaveState
+	unsaved        bool
+	dryProbe       func() (string, error, bool)
+	dryRunning     *dryAttempt
+	dryUnavailable bool
+}
+
+type dryAttempt struct{ version string }
+
+// SetDryProbe enables the background check; infrastructure failures fall back to the live probe.
+func (w *Wave) SetDryProbe(probe func() (string, error, bool)) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.dryProbe = probe
 }
 
 // NewWave — волна с состоянием из path по журналу cl journal. Битое состояние — предупреждение и пустое. readOnly —
@@ -113,11 +135,16 @@ func ReadWave(path string) (WaveState, error) {
 // Apply ведёт волну по журналу и снимает разрешение перезапуска, если версия сломана или её проверяет другая сессия.
 // dry — вопрос без действия (cl --cl-check): пробой сессия не становится.
 func (w *Wave) Apply(a *Answer, now time.Time, dry bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if a.Installed == "" {
 		return
 	}
 	s := w.state
 	if s.Version != a.Installed {
+		if !dry && !w.readOnly {
+			w.dryRunning, w.dryUnavailable = nil, false
+		}
 		s = WaveState{Version: a.Installed, Since: now}
 	}
 	lifts, err := w.cl.Lifts(w.journal, s.Since.Add(-waveSkew))
@@ -125,6 +152,20 @@ func (w *Wave) Apply(a *Answer, now time.Time, dry bool) {
 		w.lg.Warn("aguard restart: волна: журнал cl", "err", err)
 	} else {
 		s = s.settle(lifts, now)
+	}
+	if s.Broken == nil && !s.DryPassed && !w.dryUnavailable && w.dryProbe != nil && !dry && !w.readOnly && a.Restart {
+		// Запись до запуска: её сбой не должен запускать нового claude на каждом вопросе.
+		if err := w.keep(s, false); err != nil {
+			a.refuse(waveProbeCode, err.Error())
+			return
+		}
+		if w.dryRunning == nil || w.dryRunning.version != s.Version {
+			attempt := &dryAttempt{version: s.Version}
+			w.dryRunning = attempt
+			go w.runDry(w.dryProbe, attempt)
+		}
+		a.refuse(waveProbeCode, "пустой запуск новой версии проверяется")
+		return
 	}
 	a.Wave = s.Text()
 	switch other := s.Probe != nil && (s.Probe.Session != a.SessionID || s.Probe.Name != a.Name); {
@@ -253,9 +294,11 @@ func (w *Wave) write(s WaveState) error {
 	return nil
 }
 
-// clear снимает остановку: исправление why установлено, следующая сессия — снова проба.
+// clear сбрасывает сломанную волну или удачную пустую пробу, чтобы проверить версию снова.
 func (w *Wave) clear(why string, now time.Time) error {
-	if w.state.Broken == nil {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.state.Broken == nil && !w.state.DryPassed {
 		return errors.New("волна не остановлена, снимать нечего")
 	}
 	s := WaveState{Version: w.state.Version, Since: now, Cleared: &WaveClear{At: now, Why: why}}
@@ -263,5 +306,47 @@ func (w *Wave) clear(why string, now time.Time) error {
 		return err
 	}
 	w.state, w.unsaved = s, false
+	w.dryRunning, w.dryUnavailable = nil, false
 	return nil
+}
+
+// runDry commits the result even if no cl asks again after starting the probe.
+func (w *Wave) runDry(probe func() (string, error, bool), attempt *dryAttempt) {
+	var text string
+	var err error
+	var infra bool
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("паника пустой пробы: %v", r)
+				infra = true
+				w.lg.Error("aguard restart: паника пустой пробы", "panic", r, "stack", string(debug.Stack()))
+			}
+		}()
+		text, err, infra = probe()
+	}()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.dryRunning != attempt || w.state.Version != attempt.version {
+		return
+	}
+	w.dryRunning = nil
+	s := w.state
+	if s.Broken != nil || s.DryPassed {
+		return
+	}
+	switch {
+	case infra:
+		w.lg.Warn("aguard restart: пустая проба недоступна", "err", err)
+		w.dryUnavailable = true
+		return
+	case err != nil:
+		now := time.Now()
+		s.Broken = &WaveBroken{Name: "пустая проба", Lift: now, At: now, Line: text}
+	default:
+		s.DryPassed = true
+	}
+	if keepErr := w.keep(s, false); keepErr != nil {
+		w.lg.Warn("aguard restart: исход пустой пробы", "err", keepErr)
+	}
 }
