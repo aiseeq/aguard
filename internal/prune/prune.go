@@ -1375,7 +1375,8 @@ func measureOutside(root string, targets procTargets, yield func(context.Context
 			}
 			_, watched := targets.Inodes[inodeKey{Dev: dev, Ino: id.Ino}]
 			_, unmapped := targets.Unmapped[id.Ino]
-			if watched || unmapped {
+			_, socket := targets.Sockets[d.Name()]
+			if watched || unmapped || socket && d.Type()&fs.ModeSocket != 0 {
 				result.Busy = true
 			}
 		}

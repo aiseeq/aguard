@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -37,6 +38,8 @@ type procTargets struct {
 	// podman отцепляет корень и держит так свой exe). Запись с таким номером занята на любом устройстве: случайное
 	// совпадение лишь оставит её до следующего прохода.
 	Unmapped map[uint64]struct{}
+	// Sockets — имена файлов unix-сокетов таких процессов: путь привязки идёт от их корня, номера inode файла ядро не даёт.
+	Sockets map[string]struct{}
 }
 
 func statxInode(path string) (Inode, error) {
@@ -97,7 +100,7 @@ func collectProcTargets(ctx context.Context, procRoot, scopeRoot string, uid int
 	if procRoot == "" {
 		procRoot = "/proc"
 	}
-	targets := procTargets{Inodes: map[inodeKey]struct{}{}, MountDevices: map[uint64]uint64{}, Unmapped: map[uint64]struct{}{}}
+	targets := procTargets{Inodes: map[inodeKey]struct{}{}, MountDevices: map[uint64]uint64{}, Unmapped: map[uint64]struct{}{}, Sockets: map[string]struct{}{}}
 	selfMountInfo := filepath.Join(procRoot, "self", "mountinfo")
 	devices, err := readMountDevices(ctx, selfMountInfo, yield)
 	if err != nil {
@@ -244,31 +247,39 @@ func collectProcessTargets(ctx context.Context, base, scopeRoot string, targets 
 	} else if err != nil {
 		return fmt.Errorf("read process mountinfo %s: %w", base, err)
 	}
+	own := targets
+	own.Unmapped = map[uint64]struct{}{}
 	for _, name := range []string{"cwd", "root", "exe"} {
-		if err := addProcTarget(ctx, filepath.Join(base, name), targets, processDevices, targets.MountDevices, yield); err != nil {
+		if err := addProcTarget(ctx, filepath.Join(base, name), own, processDevices, targets.MountDevices, yield); err != nil {
 			return err
 		}
 	}
-	if err := collectFDTargets(ctx, base, scopeRoot, processDevices, targets.MountDevices, targets, yield); err != nil {
+	sockets, err := collectFDTargets(ctx, base, scopeRoot, processDevices, targets.MountDevices, targets, yield)
+	if err != nil {
 		return err
 	}
 	tasks := filepath.Join(base, "task")
 	entries, err := os.ReadDir(tasks)
-	if errors.Is(err, fs.ErrNotExist) || isProcInvisible(err) {
-		return collectMapPaths(ctx, filepath.Join(base, "maps"), scopeRoot, paths, yield)
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) && !isProcInvisible(err) {
 		return fmt.Errorf("read process tasks %s: %w", tasks, err)
 	}
 	for _, task := range entries {
 		if _, err := strconv.Atoi(task.Name()); err != nil || !task.IsDir() {
 			continue
 		}
-		if err := addProcTarget(ctx, filepath.Join(tasks, task.Name(), "cwd"), targets, processDevices, targets.MountDevices, yield); err != nil {
+		if err := addProcTarget(ctx, filepath.Join(tasks, task.Name(), "cwd"), own, processDevices, targets.MountDevices, yield); err != nil {
 			return err
 		}
 	}
-	return collectMapPaths(ctx, filepath.Join(base, "maps"), scopeRoot, paths, yield)
+	if len(own.Unmapped) == 0 {
+		return collectMapPaths(ctx, filepath.Join(base, "maps"), scopeRoot, paths, nil, yield)
+	}
+	// Процесс живёт на отцепленном разделе: пути его отображений и сокетов идут от чужого корня, и scopeRoot их не узнаёт.
+	maps.Copy(targets.Unmapped, own.Unmapped)
+	if err := collectSocketNames(ctx, filepath.Join(base, "net", "unix"), sockets, targets.Sockets, yield); err != nil {
+		return err
+	}
+	return collectMapPaths(ctx, filepath.Join(base, "maps"), scopeRoot, paths, targets.Unmapped, yield)
 }
 
 func addProcTarget(ctx context.Context, procPath string, targets procTargets, processDevices, selfDevices map[uint64]uint64, yield func(context.Context) error) error {
@@ -294,18 +305,25 @@ func addProcTarget(ctx context.Context, procPath string, targets procTargets, pr
 	return nil
 }
 
-func collectFDTargets(ctx context.Context, base, scopeRoot string, processDevices, selfDevices map[uint64]uint64, targets procTargets, yield func(context.Context) error) error {
+// kernelFile — память ядра под видом файла (memfd, dmabuf): в папке её быть не может, а номеров у браузера сотни.
+func kernelFile(target string) bool {
+	return strings.HasPrefix(target, "/memfd:") && strings.HasSuffix(target, " (deleted)") || strings.HasPrefix(target, "/dmabuf:")
+}
+
+// collectFDTargets — открытые файлы процесса; sockets — номера его сокетов, как в столбце Inode таблицы net/unix.
+func collectFDTargets(ctx context.Context, base, scopeRoot string, processDevices, selfDevices map[uint64]uint64, targets procTargets, yield func(context.Context) error) (sockets map[string]struct{}, retErr error) {
 	fdDir := filepath.Join(base, "fd")
 	entries, err := readProcDir(fdDir)
 	if errors.Is(err, fs.ErrNotExist) || isProcInvisible(err) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return fmt.Errorf("read process links %s: %w", fdDir, err)
+		return nil, fmt.Errorf("read process links %s: %w", fdDir, err)
 	}
+	sockets = map[string]struct{}{}
 	for _, entry := range entries {
 		if err := Yield(ctx, yield); err != nil {
-			return err
+			return nil, err
 		}
 		fdInfoPath := filepath.Join(base, "fdinfo", entry.Name())
 		data, err := readProcFile(fdInfoPath)
@@ -313,11 +331,11 @@ func collectFDTargets(ctx context.Context, base, scopeRoot string, processDevice
 			continue
 		}
 		if err != nil {
-			return fmt.Errorf("read process fdinfo %s: %w", fdInfoPath, err)
+			return nil, fmt.Errorf("read process fdinfo %s: %w", fdInfoPath, err)
 		}
 		mountID, inode, err := parseFDInfo(data)
 		if err != nil {
-			return fmt.Errorf("parse process fdinfo %s: %w", fdInfoPath, err)
+			return nil, fmt.Errorf("parse process fdinfo %s: %w", fdInfoPath, err)
 		}
 		dev, ok := processDevices[mountID]
 		if !ok {
@@ -328,10 +346,17 @@ func collectFDTargets(ctx context.Context, base, scopeRoot string, processDevice
 			// With no mountinfo mapping, only a readable path in the pruned tree
 			// can be a target. An unreadable link has no path to compare.
 			target, _ := readProcLink(fdPath) //nolint:ignored-error // an unreadable link has no scoped path to protect
+			if number, ok := strings.CutPrefix(target, "socket:["); ok {
+				sockets[strings.TrimSuffix(number, "]")] = struct{}{}
+				continue
+			}
+			if kernelFile(target) {
+				continue
+			}
 			target = strings.TrimSuffix(target, " (deleted)")
 			within, err := pathWithinRoot(scopeRoot, target)
 			if err != nil {
-				return fmt.Errorf("resolve process fd path %s: %w", fdPath, err)
+				return nil, fmt.Errorf("resolve process fd path %s: %w", fdPath, err)
 			}
 			if !within {
 				if strings.HasPrefix(target, "/") { // у отцепленного раздела путь начинается с его корня, а не с "/" хоста
@@ -339,11 +364,11 @@ func collectFDTargets(ctx context.Context, base, scopeRoot string, processDevice
 				}
 				continue
 			}
-			return fmt.Errorf("mount ID %d for process fd %s (%s) is absent from process and self mountinfo: %w", mountID, fdPath, target, errMountIDUnknown)
+			return nil, fmt.Errorf("mount ID %d for process fd %s (%s) is absent from process and self mountinfo: %w", mountID, fdPath, target, errMountIDUnknown)
 		}
 		targets.Inodes[inodeKey{Dev: dev, Ino: inode}] = struct{}{}
 	}
-	return nil
+	return sockets, nil
 }
 
 func parseFDInfo(data []byte) (mountID uint64, inode uint64, retErr error) {
@@ -398,7 +423,8 @@ func readMountDevices(ctx context.Context, path string, yield func(context.Conte
 	return devices, nil
 }
 
-func collectMapPaths(ctx context.Context, mapsPath, scopeRoot string, paths map[string]struct{}, yield func(context.Context) error) error {
+// collectMapPaths — отображённые файлы: пути внутри scopeRoot, а при unmapped не nil — номера inode всех файлов.
+func collectMapPaths(ctx context.Context, mapsPath, scopeRoot string, paths map[string]struct{}, unmapped map[uint64]struct{}, yield func(context.Context) error) error {
 	f, err := os.Open(mapsPath)
 	if errors.Is(err, fs.ErrNotExist) || isProcInvisible(err) {
 		return nil
@@ -421,6 +447,13 @@ func collectMapPaths(ctx context.Context, mapsPath, scopeRoot string, paths map[
 		if !strings.HasPrefix(name, "/") {
 			continue
 		}
+		if unmapped != nil && !kernelFile(name) {
+			inode, err := strconv.ParseUint(fields[4], 10, 64)
+			if err != nil {
+				return fmt.Errorf("parse inode in process maps %s: %w", mapsPath, err)
+			}
+			unmapped[inode] = struct{}{}
+		}
 		name = decodeProcPath(strings.TrimSuffix(name, " (deleted)"))
 		within, err := pathWithinRoot(scopeRoot, name)
 		if err != nil {
@@ -439,7 +472,38 @@ func collectMapPaths(ctx context.Context, mapsPath, scopeRoot string, paths map[
 	return nil
 }
 
+// collectSocketNames — имена файлов, к которым привязаны сокеты процесса; таблица своя у каждого сетевого пространства.
+func collectSocketNames(ctx context.Context, tablePath string, sockets, names map[string]struct{}, yield func(context.Context) error) error {
+	if len(sockets) == 0 {
+		return nil
+	}
+	err := eachUnixSocket(ctx, tablePath, yield, func(inode, name string) error {
+		if _, own := sockets[inode]; own && !strings.HasPrefix(name, "@") {
+			names[filepath.Base(name)] = struct{}{}
+		}
+		return nil
+	})
+	if errors.Is(err, fs.ErrNotExist) { // процесс завершился
+		return nil
+	}
+	return err
+}
+
 func collectUnixSocketPaths(ctx context.Context, tablePath, scopeRoot string, paths map[string]struct{}, yield func(context.Context) error) error {
+	return eachUnixSocket(ctx, tablePath, yield, func(_, name string) error {
+		within, err := pathWithinRoot(scopeRoot, name)
+		if err != nil {
+			return fmt.Errorf("resolve unix socket path %s: %w", name, err)
+		}
+		if within {
+			paths[name] = struct{}{}
+		}
+		return nil
+	})
+}
+
+// eachUnixSocket — строки таблицы net/unix с именем: номер сокета и путь привязки.
+func eachUnixSocket(ctx context.Context, tablePath string, yield func(context.Context) error, visit func(inode, name string) error) error {
 	f, err := os.Open(tablePath)
 	if err != nil {
 		return fmt.Errorf("open unix sockets %s: %w", tablePath, err)
@@ -454,13 +518,8 @@ func collectUnixSocketPaths(ctx context.Context, tablePath, scopeRoot string, pa
 		if len(fields) < 8 || fields[0] == "Num" {
 			continue
 		}
-		name := decodeProcPath(strings.TrimSuffix(strings.Join(fields[7:], " "), " (deleted)"))
-		within, err := pathWithinRoot(scopeRoot, name)
-		if err != nil {
-			return fmt.Errorf("resolve unix socket path %s: %w", name, err)
-		}
-		if within {
-			paths[name] = struct{}{}
+		if err := visit(fields[6], decodeProcPath(strings.TrimSuffix(strings.Join(fields[7:], " "), " (deleted)"))); err != nil {
+			return err
 		}
 	}
 	if err := s.Err(); err != nil {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 
 	"net"
 	"os"
@@ -1408,6 +1409,98 @@ func TestOutsideDetachedMountComparesInode(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Процесс на отцепленном разделе: пути отображений и сокетов идут от его корня (приёмка 23.12, воспроизведено на xfs и btrfs).
+func TestOutsideDetachedProcessMapsAndSockets(t *testing.T) {
+	const detached = 999999
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, base, path string, data Inode)
+		kept  bool
+	}{
+		{"отображённый файл папки", func(t *testing.T, base, _ string, data Inode) {
+			writeTestFile(t, filepath.Join(base, "maps"), fmt.Sprintf("1000-2000 r-xp 00000000 fd:01 %d   /work/data\n", data.Ino))
+		}, true},
+		{"отображённый чужой файл", func(t *testing.T, base, _ string, data Inode) {
+			writeTestFile(t, filepath.Join(base, "maps"), fmt.Sprintf("1000-2000 r-xp 00000000 fd:01 %d   /work/data\n", data.Ino+1<<40))
+		}, false},
+		{"отображённый memfd с тем же номером", func(t *testing.T, base, _ string, data Inode) {
+			writeTestFile(t, filepath.Join(base, "maps"), fmt.Sprintf("1000-2000 rw-s 00000000 00:01 %d   /memfd:x (deleted)\n", data.Ino))
+		}, false},
+		{"сокет папки", func(t *testing.T, base, path string, _ Inode) { testSocket(t, base, path, "/work/s", "7001") }, true},
+		{"сокет с другим именем", func(t *testing.T, base, path string, _ Inode) { testSocket(t, base, path, "/work/other", "7001") }, false},
+		{"сокет другого процесса", func(t *testing.T, base, path string, _ Inode) { testSocket(t, base, path, "/work/s", "7002") }, false},
+		{"открытый memfd с тем же номером", func(t *testing.T, base, _ string, data Inode) {
+			testLink(t, "/memfd:x (deleted)", filepath.Join(base, "fd", "3"))
+			writeTestFile(t, filepath.Join(base, "fdinfo", "3"), fmt.Sprintf("mnt_id:\t%d\nino:\t%d\n", detached, data.Ino))
+		}, false},
+		{"открытый dmabuf с тем же номером", func(t *testing.T, base, _ string, data Inode) {
+			testLink(t, "/dmabuf:", filepath.Join(base, "fd", "3"))
+			writeTestFile(t, filepath.Join(base, "fdinfo", "3"), fmt.Sprintf("mnt_id:\t%d\nino:\t%d\n", detached, data.Ino))
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, now := world(t)
+			c.Mode, c.OutsideMode = ModeAct, ModeAct
+			path := makeOutside(t, c, "detached", now.Add(-10*24*time.Hour))
+			data, err := statxInode(filepath.Join(path, "data"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			proc := emptyProcRoot(t)
+			base := addTestProc(t, proc, "7924", os.Getuid())
+			testLink(t, "/", filepath.Join(base, "exe"))
+			tc.setup(t, base, path, data)
+			for _, p := range []string{filepath.Join(path, "s"), path} {
+				if err := os.Chtimes(p, now.Add(-10*24*time.Hour), now.Add(-10*24*time.Hour)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					t.Fatal(err)
+				}
+			}
+			old := openProcTarget
+			openProcTarget = func(p string) (Inode, error) {
+				if p == filepath.Join(base, "exe") {
+					return Inode{Ino: 1 << 50, MountID: detached}, nil
+				}
+				return old(p)
+			}
+			t.Cleanup(func() { openProcTarget = old })
+			h := outsideHooks(baseHooks(t, now), now)
+			h.ProcRoot = proc
+			r := Run(context.Background(), c, h)
+			if r.Err != nil || exists(t, path) != tc.kept {
+				t.Fatalf("осталась %t: %q %v", exists(t, path), outsideReasonFor(r.Outside, path), r.Err)
+			}
+		})
+	}
+}
+
+// testSocket — файл сокета s в папке path и процесс base с сокетом 7001; в таблице его пространства bound привязан к number.
+func testSocket(t *testing.T, base, path, bound, number string) {
+	t.Helper()
+	if err := syscall.Mknod(filepath.Join(path, "s"), syscall.S_IFSOCK|0600, 0); err != nil {
+		t.Fatal(err)
+	}
+	testLink(t, "socket:[7001]", filepath.Join(base, "fd", "4"))
+	writeTestFile(t, filepath.Join(base, "fdinfo", "4"), "mnt_id:\t999998\nino:\t7001\n")
+	if err := os.MkdirAll(filepath.Join(base, "net"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(base, "net", "unix"), "Num       RefCount Protocol Flags    Type St Inode Path\n0000000000000000: 00000002 00000000 00010000 0001 01 "+number+" "+bound+"\n")
+}
+
+func testLink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeTestFile(t *testing.T, path, text string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+		t.Fatal(err)
 	}
 }
 
