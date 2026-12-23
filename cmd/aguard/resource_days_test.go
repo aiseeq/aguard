@@ -278,17 +278,23 @@ func TestProjectOfTestWorkerSession(t *testing.T) {
 	cpuWrite(t, filepath.Join(cfg.Workers, id, "job.json"), fmt.Sprintf(`{"id":%q,"dir":%q,"master":"misleading-master"}`, id, tree))
 	cpuWrite(t, filepath.Join(a.home, "git/B/README"), "")
 	cpuWrite(t, filepath.Join(a.home, "git/service/README"), "")
-	cpuWrite(t, filepath.Join(a.home, ".config/cl/names.tsv"), "~/git/service\tcustom\n")
+	cpuWrite(t, filepath.Join(a.home, ".config/cl/names.tsv"), "~/git/service\tcustom\n~/work/other\tshop-master\n")
+	cpuWrite(t, filepath.Join(a.home, "work/shop/README"), "")
+	cpuWrite(t, filepath.Join(a.home, "work/other/README"), "")
 	cpuWrite(t, filepath.Join(a.reg.Dir, "22.json"), fmt.Sprintf(`{"pid":22,"procStart":"123","name":"operator","cwd":%q}`, filepath.Join(a.home, "work/C/src")))
 	cpuWrite(t, filepath.Join(a.reg.ProcRoot, "22/stat"), "22 (claude) S "+strings.Repeat("0 ", 18)+"123 0 0\n")
 	cpuWrite(t, filepath.Join(a.reg.Dir, "23.json"), fmt.Sprintf(`{"pid":23,"procStart":"123","name":"git-admin","cwd":%q}`, filepath.Join(a.home, "git")))
 	cpuWrite(t, filepath.Join(a.reg.ProcRoot, "23/stat"), "23 (claude) S "+strings.Repeat("0 ", 18)+"123 0 0\n")
+	for pid, name := range map[string]string{"24": "B-master", "25": "cwd-57"} { // мастер и случайная сессия в домашней папке
+		cpuWrite(t, filepath.Join(a.reg.Dir, pid+".json"), fmt.Sprintf(`{"pid":%s,"procStart":"123","name":%q,"cwd":%q}`, pid, strings.ToLower(name), a.home))
+		cpuWrite(t, filepath.Join(a.reg.ProcRoot, pid, "stat"), pid+" (claude) S "+strings.Repeat("0 ", 18)+"123 0 0\n")
+	}
 	p := a.resourceProjects()
 	p.services = map[string]string{"daemon.service": "custom", "match-*": "A-master", "match-b-*": "custom", "lane-*.service": "custom"}
 	id64 := func(c string) string { return strings.Repeat(c, 64) }
 	p.containers = map[string]map[string]string{
-		"laptop": {id64("a"): "b-test-pg", id64("b"): "match-b-1", id64("c"): "wolf", id64("d"): ""},
-		"pc":     {id64("a"): "b"},
+		"laptop": {id64("a"): "b-test-pg", id64("b"): "match-b-1", id64("c"): "wolf", id64("d"): "", id64("e"): "shop-test-pg"},
+		"pc":     {id64("a"): "b", id64("e"): "shop-test-pg-port"},
 	}
 	p.resolver = a.cpuResolver(&cfg)
 	p.resolver.GraftHeavyDir = t.TempDir()
@@ -329,7 +335,11 @@ func TestProjectOfTestWorkerSession(t *testing.T) {
 		{"laptop", "/system.slice/docker-" + id64("a") + ".scope", "git/B", "контейнеры"},
 		{"pc", "/system.slice/docker-" + id64("a") + ".scope", "git/B", "контейнеры"},
 		{"laptop", "/system.slice/docker-" + id64("b") + ".scope", "git/service", "контейнеры"},
-		{"laptop", "/system.slice/docker-" + id64("c") + ".scope", "", ""},
+		{"laptop", "/system.slice/docker-" + id64("c") + ".scope", "", "контейнеры"},
+		{"laptop", "/system.slice/docker-" + id64("e") + ".scope", "work/shop", "контейнеры"},
+		{"pc", "/system.slice/docker-" + id64("e") + ".scope", "work/shop", "контейнеры"},
+		{"laptop", "/agents.slice/agent-b-master-1.scope", "git/B", "сессии"},
+		{"laptop", "/agents.slice/agent-cwd-57-1.scope", "", ""},
 		{"laptop", "/system.slice/docker-" + id64("d") + ".scope", "", ""},
 		{"laptop", "/system.slice/sshd.service", "", "система"},
 		{"laptop", "/user.slice/user@1000.service/init.scope", "", "система"},

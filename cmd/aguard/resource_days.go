@@ -112,6 +112,7 @@ type resourceProjects struct {
 	home                       string
 	resolver                   *cpuwatch.Resolver
 	services, byName, sessions map[string]string
+	byFolder                   map[string]string // имя папки проекта строчными -> проект
 	hints                      map[string]resourceHint
 	containers                 map[string]map[string]string
 	err                        error
@@ -124,19 +125,16 @@ func (p *resourceProjects) failed(err error) {
 }
 
 func (a *app) resourceProjects() *resourceProjects {
-	p := &resourceProjects{home: a.home, byName: map[string]string{}, sessions: map[string]string{}}
+	p := &resourceProjects{home: a.home, byName: map[string]string{}, sessions: map[string]string{}, byFolder: map[string]string{}}
 	paths, err := knownProjectPaths(a.home)
 	p.failed(err)
 	table, err := a.namesTable("resources")
 	p.failed(err)
 	if err == nil {
 		for _, dir := range paths {
-			name := names.For(dir, a.home, table)
 			key := strings.TrimPrefix(dir, a.home+"/")
-			if existing, ok := p.byName[name]; ok && existing != key {
-				key = ""
-			}
-			p.byName[name] = key
+			addProject(p.byName, names.For(dir, a.home, table), key)
+			addProject(p.byFolder, strings.ToLower(filepath.Base(dir)), key)
 		}
 	}
 	alive, err := a.reg.Alive()
@@ -145,10 +143,20 @@ func (a *app) resourceProjects() *resourceProjects {
 		if project := p.folder(alive[name].Cwd); project != "" {
 			p.sessions[name] = project
 		} else if slices.Contains([]string{a.home, filepath.Join(a.home, "git"), filepath.Join(a.home, "work")}, filepath.Clean(alive[name].Cwd)) {
-			p.sessions[name] = name // лид и админы пространств работают вне репозиториев: проект — сама сессия
+			if name == "lead" || strings.HasSuffix(name, "-admin") {
+				p.sessions[name] = name // лид и админы пространств работают вне репозиториев: проект — сама сессия
+			}
 		}
 	}
 	return p
+}
+
+// addProject записывает проект под именем; имя двух проектов не называет ни одного.
+func addProject(m map[string]string, name, key string) {
+	if existing, ok := m[name]; ok && existing != key {
+		key = ""
+	}
+	m[name] = key
 }
 
 func (p *resourceProjects) checkout(dir string) string {
@@ -305,7 +313,11 @@ func (p *resourceProjects) worker(host, path string) string {
 func (p *resourceProjects) owner(host, path string) resourcedays.Owner {
 	unit := filepath.Base(path)
 	if id := cpuwatch.ContainerID(unit); id != "" {
-		return resourceOwner(p.container(p.containers[host][id]), "контейнеры")
+		name := p.containers[host][id]
+		if o := resourceOwner(p.container(name), partContainers); o.Project != "" || name == "" {
+			return o
+		}
+		return resourcedays.Owner{Part: partContainers}
 	}
 	if _, ok := graftowner.ScopePID(unit); ok {
 		return resourceOwner(p.testProject(host, path), "тесты")
@@ -328,8 +340,9 @@ func (p *resourceProjects) owner(host, path string) resourcedays.Owner {
 
 // Части расхода без проекта: они не долг учёта. Остальное без проекта — остаток слайсов: области закрылись между замерами.
 const (
-	partSystem   = "система"   // system.slice, init и менеджер пользователя
-	partPrograms = "программы" // рабочий стол и приложения пользователя
+	partSystem     = "система"   // system.slice, init и менеджер пользователя
+	partPrograms   = "программы" // рабочий стол и приложения пользователя
+	partContainers = "контейнеры"
 )
 
 // foreignPart — чья служба или область, если она не агентов; пусто — область агентов, у которой проект не нашёлся.
@@ -343,13 +356,14 @@ func foreignPart(path string) string {
 	return ""
 }
 
-// container — проект контейнера: [io.owners] по имени, иначе имя начинается с имени проекта (`shop-test-pg` → git/shop).
+// container — проект контейнера: [io.owners] по имени, иначе имя начинается с имени папки проекта
+// (`shop-test-pg` → git/shop) или его мастера.
 func (p *resourceProjects) container(name string) string {
 	if key := p.named(iowatch.UnitOwner(p.services, name)); key != "" {
 		return key
 	}
 	for prefix := name; prefix != ""; {
-		if key := p.byName[prefix+"-master"]; key != "" {
+		if key := cmp.Or(p.byFolder[prefix], p.byName[prefix+"-master"]); key != "" {
 			return key
 		}
 		i := strings.LastIndexByte(prefix, '-')
