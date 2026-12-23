@@ -2,14 +2,15 @@ package main
 
 import (
 	"bytes"
-
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -133,13 +134,19 @@ func TestRunningSessions(t *testing.T) {
 	snap := func(procs ...*proc.Proc) *proc.Snapshot {
 		s := &proc.Snapshot{Procs: map[int]*proc.Proc{}}
 		for _, p := range procs {
-			p.UID = os.Getuid()
+			if p.UID == 0 {
+				p.UID = os.Getuid()
+			}
 			s.Procs[p.Pid] = p
 		}
 		return s
 	}
 	child := func(pid, session int, start uint64) *proc.Proc {
 		return &proc.Proc{Pid: pid, Session: session, SessionID: "Session-A", Start: start}
+	}
+	boxed := func(p *proc.Proc, pids ...int) *proc.Proc {
+		p.PidNS, p.NSpid = 7, pids
+		return p
 	}
 	for _, c := range []struct {
 		name string
@@ -152,11 +159,31 @@ func TestRunningSessions(t *testing.T) {
 		{"pid занят, есть и процесс моложе занявшего", snap(&proc.Proc{Pid: 10, Start: 9}, child(20, 10, 7), child(21, 10, 11)), false},
 		{"сессия продолжена под другим pid", snap(child(20, 10, 7), &proc.Proc{Pid: 11, Start: 8}, child(21, 11, 9)), true},
 		{"CLAUDE_PID неизвестен", snap(child(20, 0, 7)), true},
+		{"песочница: claude жив", snap(boxed(&proc.Proc{Pid: 900, Start: 5}, 900, 10), boxed(child(20, 10, 7), 20, 40)), true},
+		{"песочница: claude умер, его pid на хосте чужой", snap(&proc.Proc{Pid: 10, Start: 1, UID: 65534}, boxed(child(20, 10, 7), 20, 40)), false},
 		{"процесс без сессии", snap(&proc.Proc{Pid: 20, Start: 7}), false},
 	} {
 		if got := runningSessions(c.snap); got["session-a"] != c.live || !c.live && len(got) != 0 {
 			t.Errorf("%s: %v", c.name, got)
 		}
+	}
+}
+
+// Сессии нет в реестре: папку держит только процесс, назвавший её.
+func TestClaudeTmpLiveSeesUnregisteredSession(t *testing.T) {
+	cmd := exec.Command("cat")
+	cmd.Env = []string{"CLAUDE_CODE_SESSION_ID=Unregistered-Session", "CLAUDE_PID=" + strconv.Itoa(os.Getpid())}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stdin.Close(); _ = cmd.Wait() })
+	a := &app{uid: os.Getuid(), reg: session.Registry{Dir: t.TempDir(), ProcRoot: "/proc"}}
+	if live, err := a.claudeTmpLive(); err != nil || !live["unregistered-session"] {
+		t.Fatalf("live=%v err=%v", live, err)
 	}
 }
 

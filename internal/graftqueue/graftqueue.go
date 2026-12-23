@@ -26,6 +26,10 @@ func ReadLiveGraftTickets(procRoot, graftCacheDir string) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("read graft queue: %w", err)
 	}
+	return countLiveTickets(locks, entries)
+}
+
+func countLiveTickets(locks map[uint64]struct{}, entries []os.DirEntry) (int, error) {
 	n := 0
 	for _, entry := range entries {
 		if !ticketName.MatchString(entry.Name()) {
@@ -94,17 +98,11 @@ func parseFlockInodes(r io.Reader) (map[uint64]struct{}, error) {
 		if len(fields) < 6 || fields[1] != "FLOCK" {
 			continue
 		}
-		_, inodeText, ok := strings.Cut(fields[5], ":")
-		if ok {
-			_, inodeText, ok = strings.Cut(inodeText, ":")
+		inode, err := strconv.ParseUint(fields[5][strings.LastIndexByte(fields[5], ':')+1:], 10, 64) // major:minor:inode
+		if err != nil {
+			return nil, fmt.Errorf("parse proc locks flock %q: invalid inode", scanner.Text())
 		}
-		if ok {
-			inode, err := strconv.ParseUint(inodeText, 10, 64)
-			if err != nil {
-				return nil, fmt.Errorf("parse proc locks flock %q: invalid inode", scanner.Text())
-			}
-			inodes[inode] = struct{}{}
-		}
+		inodes[inode] = struct{}{}
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("read proc locks: %w", err)
