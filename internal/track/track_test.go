@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -655,6 +656,51 @@ func TestRetryMarksAfterTransientFailure(t *testing.T) {
 	}
 	if tr.watched[root] == "" || tr.watched[late] == "" || len(tr.unmarkedRoots) != 0 || !tr.lastFull.IsZero() {
 		t.Fatalf("после повтора watched=%v unmarked=%v lastFull=%v", tr.watched, tr.unmarkedRoots, tr.lastFull)
+	}
+}
+
+// Контейнер удалён и создан заново под непомеченным родителем: часовой повтор ставит метку на новую папку, а
+// нетронутую второй раз не метит.
+func TestRetryMarksRecreatedContainer(t *testing.T) {
+	kept, again := t.TempDir(), filepath.Join(t.TempDir(), "again")
+	mkdir := func() {
+		t.Helper()
+		if err := os.Mkdir(again, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkdir()
+	var marked []string
+	tr := &Tracker{cfg: Config{Containers: []string{kept, again}}, log: slog.New(slog.DiscardHandler), lastFull: time.Now(),
+		watched: map[string]string{}, watchKey: map[string]string{}, markFn: func(_ int, dir string) (string, error) {
+			marked = append(marked, dir)
+			return dirKey(dir, unix.NameToHandleAt)
+		}}
+	round := func(want ...string) {
+		t.Helper()
+		marked = nil
+		if err := tr.retryMarks(); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(marked, want) {
+			t.Fatalf("помечены %v, нужны %v", marked, want)
+		}
+	}
+	round(kept, again)
+	tr.lastFull = time.Now()
+	round()
+	if tr.lastFull.IsZero() {
+		t.Fatal("полная сверка без новых меток")
+	}
+	old := tr.watched[again]
+	if err := os.Remove(again); err != nil {
+		t.Fatal(err)
+	}
+	round() // папки нет: метить нечего
+	mkdir()
+	round(again)
+	if key := tr.watched[again]; key == old || tr.watchKey[key] != again || tr.watchKey[old] != "" || !tr.lastFull.IsZero() {
+		t.Fatalf("ключ %q (был %q), обратные ключи %v, сверка %v", key, old, tr.watchKey, tr.lastFull)
 	}
 }
 

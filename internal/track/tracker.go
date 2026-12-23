@@ -381,7 +381,7 @@ func (t *Tracker) mark(dir string) error {
 	if err != nil {
 		return err
 	}
-	key = fmt.Sprintf("%d:%s", dev, key)
+	key = watchKeyOf(dev, key)
 	if old, ok := t.watched[dir]; ok {
 		delete(t.watchKey, old)
 	}
@@ -428,11 +428,23 @@ func (t *Tracker) warnMarkOnce(dir string, err error) {
 	}
 }
 
+func watchKeyOf(dev uint64, handle string) string { return fmt.Sprintf("%d:%s", dev, handle) }
+
+// replaced — на месте помеченной папки стоит другая: метка умерла вместе с прежней.
+func (t *Tracker) replaced(dir string) bool {
+	var st unix.Stat_t
+	if unix.Stat(dir, &st) != nil {
+		return false
+	}
+	key, err := dirKey(dir, unix.NameToHandleAt)
+	return err == nil && t.watched[dir] != watchKeyOf(uint64(st.Dev), key)
+}
+
 // retryMarks — папки, оставшиеся без метки: helper мог отказать в группе для второй файловой системы, а папка —
-// появиться там, где родитель не помечен. Содержимое помеченной теперь папки найдёт полная сверка.
+// появиться или быть созданной заново там, где родитель не помечен. Содержимое помеченной теперь папки найдёт полная сверка.
 func (t *Tracker) retryMarks() error {
 	for _, dir := range slices.Concat(t.unmarkedRoots, t.cfg.Containers) {
-		if _, ok := t.watched[dir]; ok || !exists(dir) {
+		if _, ok := t.watched[dir]; ok && !t.replaced(dir) || !exists(dir) {
 			continue
 		}
 		if err := t.mark(dir); err != nil {
