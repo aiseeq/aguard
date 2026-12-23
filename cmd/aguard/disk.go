@@ -880,10 +880,27 @@ func (a *app) diskFree(cfg *disk.Config, st *disk.State, now time.Time, free int
 		}
 	}
 	if told.Due(cfg, now, free) {
-		msg := diskStateOn(st, on).LowFreeMessage(cfg, free, a.home, name)
+		msg := diskStateOn(st, on).LowFreeMessage(cfg, free, a.diskUsed(name), a.home, name)
 		told.Mark(now, a.diskFreeLetter(cfg, cfg.FreeMode == disk.FreeAlert, "free", "disk.low_free", msg, free))
 	}
 	return told.Save(path)
+}
+
+// diskUsed — занято на диске, для письма; 0 — не замерено: письмо о малом месте важнее этой строки.
+func (a *app) diskUsed(name string) int64 {
+	if name == "/home" {
+		name = a.home
+	}
+	measure := a.diskUsedAt
+	if measure == nil {
+		measure = disk.Used
+	}
+	used, err := measure(name)
+	if err != nil {
+		a.warn("disk", "занятое место на "+name, "err", err)
+		return 0
+	}
+	return used
 }
 
 // diskStateOn — замеры записей, для которых on; nil — все.
@@ -974,7 +991,7 @@ func (a *app) diskFreeTest(cfg *disk.Config, minFree, to string) error {
 	cfg.FreeMode = disk.FreeAlert
 	for _, name := range low {
 		free := measurements.FreeByDisk[name]
-		msg := diskStateOn(st, measurements.onDisk(name, os.Lstat)).LowFreeMessage(cfg, free, a.home, name)
+		msg := diskStateOn(st, measurements.onDisk(name, os.Lstat)).LowFreeMessage(cfg, free, a.diskUsed(name), a.home, name)
 		fmt.Fprintln(a.out, msg)
 		if to == "" {
 			continue

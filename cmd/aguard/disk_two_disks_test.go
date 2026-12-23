@@ -14,6 +14,7 @@ import (
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/disk"
 	"github.com/aiseeq/aguard/internal/policy"
+	"golang.org/x/sys/unix"
 )
 
 const gib = int64(1) << 30
@@ -245,6 +246,12 @@ func TestDiskFreeTestPrintsLetterPerDisk(t *testing.T) {
 	if err := st.Save(filepath.Join(r.a.dir("disk"), "state.json")); err != nil {
 		t.Fatal(err)
 	}
+	r.a.diskUsedAt = func(path string) (int64, error) {
+		if path != "/mnt/agents" {
+			return 0, errors.New("не замерено")
+		}
+		return 870 * gib, nil
+	}
 	var out strings.Builder
 	r.a.out = &out
 	if err := r.a.diskFreeTest(&r.cfg.Disk, "", ""); err != nil {
@@ -254,7 +261,7 @@ func TestDiskFreeTestPrintsLetterPerDisk(t *testing.T) {
 	if m := only(t, lines, "на /home свободно"); strings.Contains(m, "agents/cache") {
 		t.Errorf("письмо о /home назвало чужую папку: %s", m)
 	}
-	if m := only(t, lines, "на /mnt/agents свободно"); !strings.Contains(m, "agents/cache") {
+	if m := only(t, lines, "на /mnt/agents свободно"); !strings.Contains(m, "agents/cache") || !strings.Contains(m, "обход видит 1.0 ГБ из занятых 870 ГБ") {
 		t.Errorf("письмо о /mnt/agents: %s", m)
 	}
 	out.Reset()
@@ -263,4 +270,40 @@ func TestDiskFreeTestPrintsLetterPerDisk(t *testing.T) {
 	}
 	only(t, strings.Split(out.String(), "\n"), "/home: свободно")
 	only(t, strings.Split(out.String(), "\n"), "на /mnt/agents свободно")
+}
+
+// Минутный проход без обхода не открывает папок записей: их список на каждом проходе стоил сотен тысяч lstat.
+func TestDiskRoundWithoutWalkOpensNoRoots(t *testing.T) {
+	r := newTwoDisks(t)
+	r.free["/home"], r.free["/mnt/agents"] = 200*gib, 200*gib
+	r.write("one", 1)
+	fd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Close(fd) })
+	if _, err := unix.InotifyAddWatch(fd, r.root, unix.IN_OPEN); err != nil {
+		t.Fatal(err)
+	}
+	opened := func() bool {
+		buf, seen := make([]byte, 4096), false
+		for {
+			n, err := unix.Read(fd, buf)
+			if errors.Is(err, unix.EAGAIN) {
+				return seen
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			seen = seen || n > 0
+		}
+	}
+	r.round()
+	if !opened() {
+		t.Fatal("первый проход обязан обойти записи, а их папку никто не открыл")
+	}
+	r.round()
+	if opened() {
+		t.Fatal("проход без обхода открыл папку записей")
+	}
 }

@@ -171,6 +171,7 @@ type app struct {
 	trackMode                  *trackModeState
 	diskState                  *disk.State                                                 // состояние наблюдателя disk в памяти демона
 	diskPoints                 func(home string, disks []string) (diskMeasurements, error) // nil — measureDiskPoints
+	diskUsedAt                 func(path string) (int64, error)                            // nil — disk.Used
 	diskDevs                   map[uint64]string                                           // устройство → диск по последнему замеру
 	diskFailed                 map[string]string                                           // незамеренный диск → причина в последней строке журнала
 	diskWalkLoaded             bool                                                        // sizes и traces загружены до первого обхода

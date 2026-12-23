@@ -419,6 +419,15 @@ func Free(path string) (int64, error) {
 	return int64(st.Bavail) * st.Bsize, nil
 }
 
+// Used — занятое место на файловой системе path.
+func Used(path string) (int64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return 0, fmt.Errorf("занятое место %s: %w", path, err)
+	}
+	return int64(st.Blocks-st.Bfree) * st.Bsize, nil
+}
+
 // ByDay — место записи по местным дням последнего изменения файлов (ctime; ключ — полночь дня): прикидка роста
 // задним числом. Видит только то, что лежит сейчас, и относит файл ко дню его последнего изменения.
 func ByDay(ctx context.Context, path string, exact bool, fiemapMin int64) (map[time.Time]Usage, error) {

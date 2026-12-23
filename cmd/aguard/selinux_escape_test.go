@@ -287,12 +287,12 @@ func TestSelinuxUnknownCulpritsNotSilenced(t *testing.T) {
 	has(t, r.sent(2)[1].msg, "pid 1073741825")
 }
 
-// orphanedSession — команда, внутри которой жив процесс (sleep 87) из сеанса с вышедшим лидером: его усыновил
+// orphanedSession — команда, внутри которой жив процесс (sleep, срок вместо SECONDS) из сеанса с вышедшим лидером: его усыновил
 // subreaper той же команды, как это делает graft reap.
 const orphanedSession = `python3 -c '
 import ctypes, subprocess, time
 ctypes.CDLL(None).prctl(36, 1)
-subprocess.Popen(["setsid", "/bin/bash", "-c", "sleep 87 & sleep 0.1"]).wait()
+subprocess.Popen(["setsid", "/bin/bash", "-c", "sleep SECONDS & sleep 0.1"]).wait()
 time.sleep(60)
 '; true`
 
@@ -334,8 +334,9 @@ func findSleep(t *testing.T, seconds string) (int, string) {
 
 // П. 2: процесс из сеанса с вышедшим лидером тоже остановлен.
 func TestSelinuxStopsOrphanedSession(t *testing.T) {
-	testutil.StartAgentTree(t, orphanedSession)
-	pid, start := findSleep(t, "87")
+	seconds := fmt.Sprintf("87.%d", os.Getpid()) // срок свой у каждого прогона: процесс ищется по всей машине
+	testutil.StartAgentTree(t, strings.Replace(orphanedSession, "SECONDS", seconds, 1))
+	pid, start := findSleep(t, seconds)
 	r := newSelinuxRig(t, selinuxSession, nil)
 	r.start()
 	r.deny("k.test", pid)
