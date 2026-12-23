@@ -185,8 +185,14 @@ type episode struct {
 	detected   bool
 	suspend    bool
 	sliceID    string
-	suppressed bool
+	suppressed bool // уже посчитан в Suppressed
 	closing    bool
+	topBase    map[int]topCPU
+	topReady   time.Time // срез не раньше: база снята посреди эпизода, окну top нужна секунда
+}
+type topCPU struct {
+	ticks uint64
+	start uint64
 }
 type Watcher struct {
 	ProcRoot, Dir, JournalDir string
@@ -203,11 +209,9 @@ type Watcher struct {
 	lastAny                   time.Time
 	top                       map[int]uint64
 	topStart                  map[int]uint64
-	topDelta                  map[int]uint64
 	topComm                   map[int]string
 	topFiles                  map[int]*openFile
 	lastTop                   time.Time
-	topTracking               bool
 	selfWait                  uint64
 	lastSelfWait              int64
 	selfSched                 *openFile
@@ -244,7 +248,7 @@ type journalRequest struct {
 
 func New(root, dir string, c Config, targets []Target) *Watcher {
 	journalDir, journalDirErr := defaultJournalDir()
-	w := &Watcher{ProcRoot: root, Dir: dir, JournalDir: journalDir, Config: c, PIDs: targets, now: time.Now, states: map[int]*targetState{}, document: Document{Version: 1, Slices: []Slice{}}, top: map[int]uint64{}, topStart: map[int]uint64{}, topDelta: map[int]uint64{}, topComm: map[int]string{}, topFiles: map[int]*openFile{}, sleepStats: map[string]*SleepStat{}, sleepCurrent: map[int]sleepRun{}, journalPending: map[string]bool{}, journalAgain: map[string]journalRequest{}, dirtySlices: map[string]bool{}}
+	w := &Watcher{ProcRoot: root, Dir: dir, JournalDir: journalDir, Config: c, PIDs: targets, now: time.Now, states: map[int]*targetState{}, document: Document{Version: 1, Slices: []Slice{}}, top: map[int]uint64{}, topStart: map[int]uint64{}, topComm: map[int]string{}, topFiles: map[int]*openFile{}, sleepStats: map[string]*SleepStat{}, sleepCurrent: map[int]sleepRun{}, journalPending: map[string]bool{}, journalAgain: map[string]journalRequest{}, dirtySlices: map[string]bool{}}
 	if journalDirErr != nil {
 		w.JournalDirError = journalDirErr.Error()
 	}
@@ -296,8 +300,8 @@ func (w *Watcher) step(at time.Time) error {
 		return err
 	}
 	discoverDue := w.lastDiscover.IsZero() || at.Sub(w.lastDiscover) >= w.Config.Rediscover.D()
-	if w.topTracking || (discoverDue && len(w.PIDs) == 0) {
-		if err := w.updateTop(); err != nil {
+	if discoverDue && len(w.PIDs) == 0 {
+		if err := w.scanTop(true); err != nil {
 			return err
 		}
 	}
@@ -331,18 +335,8 @@ func (w *Watcher) step(at time.Time) error {
 			}
 		}
 	}
-	w.topTracking = w.hasEpisode()
 	w.compactSlices()
 	return nil
-}
-
-func (w *Watcher) hasEpisode() bool {
-	for _, s := range w.states {
-		if s.episode != nil || len(s.closing) > 0 {
-			return true
-		}
-	}
-	return false
 }
 
 func (w *Watcher) checkClock(at time.Time) error {
@@ -1061,6 +1055,28 @@ func (w *Watcher) judge(s *targetState, kind string, at time.Time) error {
 
 func (w *Watcher) judgeFromSample(s *targetState, kind string, at, sampleStart time.Time) error {
 	e := s.episode
+	if err := w.closePendingEpisodes(s, at); err != nil {
+		return err
+	}
+	if kind != "" {
+		return w.judgeActiveEpisode(s, e, kind, at, sampleStart)
+	}
+	if e == nil {
+		return nil
+	}
+	if e.quietSince.IsZero() {
+		e.quietSince = at
+	}
+	if at.Sub(e.quietSince) > w.Config.Gap.D() {
+		e.closing = true
+		s.episode = nil
+		s.closing = append(s.closing, e)
+		return w.closeEpisode(s, e, at)
+	}
+	return nil
+}
+
+func (w *Watcher) closePendingEpisodes(s *targetState, at time.Time) error {
 	for i := 0; i < len(s.closing); {
 		pending := s.closing[i]
 		if err := w.closeEpisode(s, pending, at); err != nil {
@@ -1072,54 +1088,37 @@ func (w *Watcher) judgeFromSample(s *targetState, kind string, at, sampleStart t
 			i++
 		}
 	}
-	if kind != "" {
-		if e == nil {
-			e = &episode{start: sampleStart, end: at, kind: kind}
-			s.episode = e
-			if !w.topTracking {
-				w.top = map[int]uint64{}
-				w.topStart = map[int]uint64{}
-				w.topComm = map[int]string{}
-				w.topDelta = map[int]uint64{}
-				w.lastTop = time.Time{}
-				if err := w.updateTop(); err != nil {
-					return err
-				}
-				w.topTracking = true
-			}
-		} else {
-			e.end = at
-			if kind == "stopped" || kind == "D" {
-				e.kind = kind
-			}
+	return nil
+}
+
+func (w *Watcher) judgeActiveEpisode(s *targetState, e *episode, kind string, at, sampleStart time.Time) error {
+	started := e == nil
+	if started {
+		e = &episode{start: sampleStart, end: at, kind: kind}
+		s.episode = e
+	} else {
+		e.end = at
+		if kind == "stopped" || kind == "D" {
+			e.kind = kind
 		}
-		e.quietSince = time.Time{}
-		if !e.detected && e.end.Sub(e.start) >= w.Config.MinStall.D() {
-			e.detected = true
-			if err := w.writeSlice(s, e); err != nil {
-				return err
-			}
-		} else if e.detected && at.Sub(s.lastWritten) >= time.Second {
-			if err := w.writeSlice(s, e); err != nil {
-				return err
-			}
+	}
+	e.quietSince = time.Time{}
+	if e.sliceID == "" && e.topBase == nil && w.episodeHasCapacity(s, at) {
+		if err := w.setTopBase(e); err != nil {
+			return err
 		}
+		if !started {
+			e.topReady = w.now().Add(time.Second)
+		}
+	}
+	if e.end.Sub(e.start) < w.Config.MinStall.D() {
 		return nil
 	}
-	if e != nil {
-		if e.quietSince.IsZero() {
-			e.quietSince = at
-		}
-		if at.Sub(e.quietSince) > w.Config.Gap.D() {
-			e.closing = true
-			s.episode = nil
-			s.closing = append(s.closing, e)
-			if err := w.closeEpisode(s, e, at); err != nil {
-				return err
-			}
-		}
+	e.detected = true
+	if e.sliceID == "" && w.now().Before(e.topReady) || e.sliceID != "" && at.Sub(s.lastWritten) < time.Second {
+		return nil
 	}
-	return nil
+	return w.writeSlice(s, e)
 }
 
 func (w *Watcher) closeEpisode(s *targetState, e *episode, at time.Time) error {
@@ -1166,11 +1165,7 @@ func (w *Watcher) finishAll(at time.Time, suspend bool) error {
 				delete(w.sleepCurrent, s.PID)
 			}
 		}
-		if s.episode != nil {
-			if !s.episode.detected {
-				s.episode = nil
-				continue
-			}
+		if s.episode != nil && s.episode.detected {
 			if !s.episode.closing {
 				s.episode.end = at
 			}
@@ -1181,8 +1176,8 @@ func (w *Watcher) finishAll(at time.Time, suspend bool) error {
 				return err
 			}
 			w.queueJournal(s.episode.sliceID, s.episode.start, s.episode.end)
-			s.episode = nil
 		}
+		s.episode = nil
 		for _, e := range s.closing {
 			if e.detected {
 				if err := w.writeSlice(s, e); err != nil {
@@ -1222,11 +1217,6 @@ func (w *Watcher) writeSlice(s *targetState, e *episode) error {
 	if e == nil {
 		return nil
 	}
-	if w.topTracking {
-		if err := w.updateTop(); err != nil {
-			return err
-		}
-	}
 	if e.detected && e.sliceID != "" {
 		item := w.makeSlice(s, e, false)
 		for i := range w.document.Slices {
@@ -1256,15 +1246,8 @@ func (w *Watcher) writeSlice(s *targetState, e *episode) error {
 }
 
 func (w *Watcher) createSlice(s *targetState, e *episode) error {
-	recent := w.document.Slices
 	now := w.now()
-	merged := -1
-	for i := range recent {
-		if recent[i].Target == s.Name && recent[i].PID == s.PID && recent[i].Starttime == s.Start && now.Sub(recent[i].End) < 30*time.Second {
-			merged = i
-			break
-		}
-	}
+	merged := w.recentSliceIndex(s, now)
 	if merged >= 0 {
 		old := &w.document.Slices[merged]
 		lost, err := w.loadSliceContents(old)
@@ -1288,22 +1271,22 @@ func (w *Watcher) createSlice(s *targetState, e *episode) error {
 		w.queueJournal(e.sliceID, e.start, e.end)
 		return nil
 	}
-	count := 0
-	cut := now.Add(-time.Hour)
-	for i := range w.document.Slices {
-		item := &w.document.Slices[i]
-		if item.End.After(cut) {
-			count++
-		}
-	}
-	if count >= w.Config.MaxPerHour {
+	if w.recentSliceCount(now) >= w.Config.MaxPerHour {
 		if !e.suppressed {
 			w.document.Suppressed++
 			e.suppressed = true
 		}
+		e.topBase = nil // место освободится — база нужна свежая
 		return w.save()
 	}
 	item := w.makeSlice(s, e, true)
+	item.Top = []ProcessCPU{}
+	if e.topBase != nil { // базы нет, если место освободилось уже в хвосте эпизода
+		if err := w.scanTop(false); err != nil {
+			return err
+		}
+		item.Top = w.episodeTopSnapshot(e)
+	}
 	var idBytes [16]byte
 	if _, err := rand.Read(idBytes[:]); err != nil {
 		return fmt.Errorf("создать id среза: %w", err)
@@ -1319,6 +1302,47 @@ func (w *Watcher) createSlice(s *targetState, e *episode) error {
 		return err
 	}
 	w.queueJournal(item.ID, e.start, e.end)
+	return nil
+}
+
+func (w *Watcher) recentSliceIndex(s *targetState, now time.Time) int {
+	for i := range w.document.Slices {
+		item := &w.document.Slices[i]
+		if item.Target == s.Name && item.PID == s.PID && item.Starttime == s.Start && now.Sub(item.End) < 30*time.Second {
+			return i
+		}
+	}
+	return -1
+}
+
+func (w *Watcher) recentSliceCount(now time.Time) int {
+	count := 0
+	cut := now.Add(-time.Hour)
+	for i := range w.document.Slices {
+		if w.document.Slices[i].End.After(cut) {
+			count++
+		}
+	}
+	return count
+}
+
+// episodeHasCapacity — получит ли эпизод срез: сольётся с недавним или уложится в max_per_hour.
+func (w *Watcher) episodeHasCapacity(s *targetState, now time.Time) bool {
+	return w.recentSliceIndex(s, now) >= 0 || w.recentSliceCount(now) < w.Config.MaxPerHour
+}
+
+// setTopBase снимает базу CPU процессов для эпизода; обход моложе секунды используется повторно. Пустой w.top — не база:
+// обход ради поиска целей счётчиков не хранит.
+func (w *Watcher) setTopBase(e *episode) error {
+	if len(w.top) == 0 || w.now().Sub(w.lastTop) >= time.Second {
+		if err := w.scanTop(false); err != nil {
+			return err
+		}
+	}
+	e.topBase = make(map[int]topCPU, len(w.top))
+	for pid, ticks := range w.top {
+		e.topBase[pid] = topCPU{ticks: ticks, start: w.topStart[pid]}
+	}
 	return nil
 }
 
@@ -1402,9 +1426,40 @@ func (w *Watcher) makeSlice(s *targetState, e *episode, includeThreads bool) Sli
 	psi, psiErrors := readPSI(w.ProcRoot)
 	snapshotErrors = append(snapshotErrors, psiErrors...)
 	snapshotErrors = append(snapshotErrors, s.readErrors...)
-	slice := Slice{Target: s.Name, PID: s.PID, TID: s.PID, Kind: e.kind, Start: e.start, End: e.end, DurationMS: e.end.Sub(e.start).Milliseconds(), Suspend: e.suspend, Samples: samples, Threads: threads, PSI: psi, Top: w.topSnapshot(), Errors: snapshotErrors}
+	slice := Slice{Target: s.Name, PID: s.PID, TID: s.PID, Kind: e.kind, Start: e.start, End: e.end, DurationMS: e.end.Sub(e.start).Milliseconds(), Suspend: e.suspend, Samples: samples, Threads: threads, PSI: psi, Errors: snapshotErrors}
 	slice.Journal = s.journal
 	return slice
+}
+
+// episodeTopSnapshot — кто занимал CPU от базы эпизода до последнего обхода. Процесс, которого в базе нет (или PID занят
+// заново), родился после неё, и всё его время — внутри эпизода; старше самого молодого из базы — база его не прочла, доля
+// неизвестна.
+func (w *Watcher) episodeTopSnapshot(e *episode) []ProcessCPU {
+	current := []ProcessCPU{}
+	var newest uint64
+	for _, base := range e.topBase {
+		newest = max(newest, base.start)
+	}
+	for pid, ticks := range w.top {
+		if base, ok := e.topBase[pid]; ok && base.start == w.topStart[pid] {
+			ticks -= min(base.ticks, ticks)
+		} else if w.topStart[pid] < newest {
+			continue
+		}
+		if ticks > 0 {
+			current = append(current, ProcessCPU{PID: pid, Name: w.topComm[pid], CPUMS: ticks * 10})
+		}
+	}
+	sort.Slice(current, func(i, j int) bool {
+		if current[i].CPUMS != current[j].CPUMS {
+			return current[i].CPUMS > current[j].CPUMS
+		}
+		return current[i].PID < current[j].PID
+	})
+	if len(current) > 5 {
+		current = current[:5]
+	}
+	return current
 }
 func (w *Watcher) recordSamplerGap(at time.Time, d time.Duration) error {
 	for _, s := range w.states {
@@ -1425,9 +1480,6 @@ func (w *Watcher) recordSamplerGap(at time.Time, d time.Duration) error {
 		s.sampled = time.Time{}
 		s.run = 0
 		s.wait = 0
-	}
-	if err := w.updateTop(); err != nil {
-		return err
 	}
 	cut := at.Add(-time.Hour)
 	count := 0
@@ -1655,20 +1707,16 @@ func nonemptyLines(data []byte) []string {
 	return strings.Split(trimmed, "\n")
 }
 
-func (w *Watcher) updateTop() error {
-	now := w.now()
-	collectTargets := len(w.PIDs) == 0 && (w.lastDiscover.IsZero() || now.Sub(w.lastDiscover) >= w.Config.Rediscover.D())
-	if !collectTargets && !w.lastTop.IsZero() && now.Sub(w.lastTop) < time.Second {
-		return nil
-	}
-	w.lastTop = now
-	w.topDelta = map[int]uint64{}
+// scanTop обходит процессы: ради поиска целей (collectTargets) или ради счётчиков CPU.
+func (w *Watcher) scanTop(collectTargets bool) error {
 	next, nextStart, nextComm, targets, err := w.readTopProcesses(collectTargets)
 	if err != nil {
 		return err
 	}
 	if collectTargets {
 		w.scannedTargets = targets
+	} else {
+		w.lastTop = w.now()
 	}
 	for pid, f := range w.topFiles {
 		if _, ok := next[pid]; !ok {
@@ -1702,7 +1750,7 @@ func (w *Watcher) readTopProcesses(collectTargets bool) (map[int]uint64, map[int
 		var b []byte
 		var ok bool
 		var err error
-		if collectTargets && !w.topTracking {
+		if collectTargets {
 			b, ok, err = w.readTargetStat(pid, ent.Name())
 		} else {
 			b, ok, err = w.readTopStat(pid, ent.Name())
@@ -1721,19 +1769,13 @@ func (w *Watcher) readTopProcesses(collectTargets bool) (map[int]uint64, map[int
 			if target.PID != 0 {
 				targets[pid] = target
 			}
-		}
-		// Outside an episode, the scan exists only to rediscover targets. CPU
-		// baselines are reset when an episode starts, so parsing and retaining
-		// counters for every process here only adds work to the steady-state poll.
-		if collectTargets && !w.topTracking {
-			continue
+			continue // счётчики нужны только эпизоду, свою базу он снимает сам
 		}
 		total, start, err := parseTopStat(pid, b)
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
 		if old, ok := w.top[pid]; ok && w.topStart[pid] == start && total >= old {
-			w.topDelta[pid] = total - old
 			nextComm[pid] = w.topComm[pid]
 		} else {
 			nextComm[pid] = statComm(b)
@@ -1822,23 +1864,6 @@ func parseTopStat(pid int, data []byte) (uint64, uint64, error) {
 	}
 	return cpu, start, nil
 }
-func (w *Watcher) topSnapshot() []ProcessCPU {
-	out := []ProcessCPU{}
-	for pid, delta := range w.topDelta {
-		out = append(out, ProcessCPU{pid, w.topComm[pid], delta * 10})
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].CPUMS != out[j].CPUMS {
-			return out[i].CPUMS > out[j].CPUMS
-		}
-		return out[i].PID < out[j].PID
-	})
-	if len(out) > 5 {
-		out = out[:5]
-	}
-	return out
-}
-
 func (w *Watcher) load() (retErr error) {
 	if err := os.MkdirAll(filepath.Join(w.Dir, "slices"), DirectoryMode); err != nil {
 		return fmt.Errorf("создать каталог файлов срезов: %w", err)
