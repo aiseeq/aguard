@@ -37,6 +37,7 @@ type manifest struct {
 	Way     string    `json:"way"`
 	Done    bool      `json:"done"`
 	Files   []Stored  `json:"files"`
+	Changed []int64   `json:"changed_ns,omitempty"` // changeTimes of the files after the last rename
 }
 
 // The way the files of an entry go. A cut move is finished when all files are in the trash, else it turns into a way
@@ -220,9 +221,9 @@ func (a *Act) move(ctx context.Context, u *unit, leases []*lease, sums []Stored,
 		return stayError, errors.Join(err, a.clean(dir))
 	}
 	a.at("manifest")
-	reason, err = a.renameAll(dir, leases)
+	changed, reason, err := a.renameAll(dir, leases)
 	if reason == "" {
-		m.Done = true
+		m.Done, m.Changed = true, changed
 		if err = writeManifest(dir, m); err == nil {
 			a.at("done")
 			return "", nil
@@ -233,28 +234,31 @@ func (a *Act) move(ctx context.Context, u *unit, leases []*lease, sums []Stored,
 	return reason, errors.Join(err, backErr)
 }
 
-func (a *Act) renameAll(dir string, leases []*lease) (reason string, err error) {
+// renameAll gives the times of the files after the last rename. They are asked before the leases are looked at: a file
+// changed later has another time.
+func (a *Act) renameAll(dir string, leases []*lease) (changed []int64, reason string, err error) {
 	for _, l := range leases {
 		to, err := a.inTrash(dir, l.path)
 		if err != nil {
-			return stayError, err
+			return nil, stayError, err
 		}
 		if err := rename(l.path, to); errors.Is(err, unix.EXDEV) {
-			return stayCrossDev, nil
+			return nil, stayCrossDev, nil
 		} else if err != nil {
-			return stayError, err
+			return nil, stayError, err
 		}
 		a.at("rename")
 		if !l.at(to) { // another file was put at the path after the check
-			return stayChanged, nil
+			return nil, stayChanged, nil
 		}
 	}
+	changed = changeTimes(leases)
 	for _, l := range leases {
 		if !l.whole() {
-			return stayOpen, nil
+			return nil, stayOpen, nil
 		}
 	}
-	return "", nil
+	return changed, "", nil
 }
 
 func (a *Act) newEntry(now time.Time) (string, error) {
@@ -271,6 +275,23 @@ func (a *Act) newEntry(now time.Time) (string, error) {
 			return "", fmt.Errorf("корзина: %w", err)
 		}
 	}
+}
+
+// trashTimes is changeTimes of files that nobody holds yet: enough to tell whether they would be read.
+func (a *Act) trashTimes(dir string, files []Stored) []int64 {
+	times := make([]int64, 0, len(files))
+	for _, f := range files {
+		place, err := a.inTrash(dir, f.Path)
+		if err != nil {
+			return nil
+		}
+		st, err := os.Lstat(place)
+		if err != nil {
+			return nil
+		}
+		times = append(times, changeTime(st))
+	}
+	return times
 }
 
 // left gives the files of the manifest that are still in the trash.
@@ -467,11 +488,8 @@ func (p *pass) sweep(ctx context.Context, dir string, age time.Duration) error {
 		p.keep(dir, len(m.Files), err)
 		return nil
 	}
-	if p.spent() {
-		return nil
-	}
-	for _, f := range left {
-		p.bytesRead += f.Size
+	if p.spent() && !sameTimes(m.Changed, a.trashTimes(dir, left)) {
+		return nil // it would be read: the next pass does it
 	}
 	stored, err := a.List(ctx, m.Unit)
 	if err == nil && len(stored) == 0 {
@@ -526,7 +544,7 @@ func (p *pass) sweepLocked(dir string, stored []Stored) {
 		p.keep(dir, len(left), err)
 		return
 	}
-	same, err := a.same(left, leases, stored)
+	same, err := p.same(left, leases, stored, m)
 	switch {
 	case err != nil:
 		p.keep(dir, len(left), err)
@@ -552,15 +570,20 @@ func (a *Act) holdEntry(dir string, left []Stored) (leases []*lease, err error) 
 	return leases, nil
 }
 
-// same reports whether the held files are those of the manifest and of the list of the database.
-func (a *Act) same(left []Stored, leases []*lease, stored []Stored) (bool, error) {
+// same reports whether the held files are those of the manifest and of the list of the database. An entry that is whole
+// and unchanged since the move is not read: its sums were compared then.
+func (p *pass) same(left []Stored, leases []*lease, stored []Stored, m *manifest) (bool, error) {
 	for i, f := range left {
 		if leases[i].id.Size != f.Size || !slices.Contains(stored, f) {
 			return false, nil
 		}
 	}
+	if sameTimes(m.Changed, changeTimes(leases)) {
+		return true, nil
+	}
 	for i, f := range left {
-		sum, err := a.sum(leases[i], leases)
+		p.bytesRead += f.Size
+		sum, err := p.h.Act.sum(leases[i], leases)
 		if err != nil {
 			return false, fmt.Errorf("%s: %w", f.Path, err)
 		}
