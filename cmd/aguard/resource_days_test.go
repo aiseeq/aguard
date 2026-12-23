@@ -178,6 +178,7 @@ func TestProjectOfTestWorkerSession(t *testing.T) {
 	a := resourceApp(t)
 	cfg := cpuwatch.Default(a.home)
 	cfg.Workers = filepath.Join(a.home, "jobs")
+	a.workerUnitsDir = t.TempDir() // на PC папок бойцов ноутбука нет
 	const id = "1221-2359-try"
 	tree := filepath.Join(a.home, ".cache/worktrees/alias/run")
 	cpuWrite(t, filepath.Join(tree, ".git"), "gitdir: "+a.home+"/work/A/.git/worktrees/run\n")
