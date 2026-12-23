@@ -2,6 +2,7 @@
 package resourcedays
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -25,6 +26,7 @@ type Raw struct {
 	Boot, Stat string
 	Disks      [][]string
 	Groups     map[string]RawGroup
+	Ended      string // вывод EndedArgs: итоги закрытых областей
 }
 
 // Snapshot stores the baseline, including resolved owners for surviving groups.
@@ -33,6 +35,55 @@ type Snapshot struct {
 	Busy   int64
 	Disks  [][]string
 	Groups map[string]Group
+	Ended  map[string]End `json:"-"` // закрытые unit за окно журнала; nil — журнал не прочитан
+}
+
+// End — итог закрытого unit: весь его CPU за жизнь, мкс, и подпись при запуске.
+type End struct {
+	CPU         int64
+	Description string
+}
+
+const (
+	unitStarted  = "39f53479d3a045ac8e11786248231fbf"
+	unitConsumed = "ae8f7b866b0347b9af31fe1c80b127c0"
+)
+
+// EndedArgs — аргументы journalctl: запуски и итоги («Consumed … CPU time») областей и служб пользователя. Окно с
+// запасом на пропущенные снимки: повторно прочитанный итог второй раз не считается.
+var EndedArgs = []string{"--user", "--since", "-10min", "--no-pager", "-o", "json", "--output-fields=MESSAGE,MESSAGE_ID,USER_UNIT,CPU_USAGE_NSEC",
+	"MESSAGE_ID=" + unitStarted, "MESSAGE_ID=" + unitConsumed}
+
+// parseEnded — последний итог каждого unit.
+func parseEnded(journal string) (map[string]End, error) {
+	if journal == "" {
+		return nil, nil
+	}
+	started, ended := map[string]string{}, map[string]End{}
+	for line := range strings.Lines(journal) {
+		var e struct {
+			ID      string `json:"MESSAGE_ID"`
+			Message string `json:"MESSAGE"`
+			Unit    string `json:"USER_UNIT"`
+			CPU     string `json:"CPU_USAGE_NSEC"`
+		}
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			return nil, fmt.Errorf("журнал закрытых областей: %w", err)
+		}
+		if e.ID == unitStarted {
+			started[e.Unit] = strings.TrimSuffix(strings.TrimPrefix(e.Message, "Started "+e.Unit+" - "), ".")
+			continue
+		}
+		if e.Unit == "" || e.CPU == "" { // учёт CPU у unit выключен
+			continue
+		}
+		n, err := strconv.ParseInt(e.CPU, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("журнал закрытых областей, %s: %w", e.Unit, err)
+		}
+		ended[e.Unit] = End{CPU: n / 1000, Description: started[e.Unit]}
+	}
+	return ended, nil
 }
 
 type Group struct {
@@ -117,6 +168,9 @@ func (r Raw) Parse() (Snapshot, error) {
 		}
 		s.Groups[path] = g
 	}
+	if s.Ended, err = parseEnded(r.Ended); err != nil {
+		return Snapshot{}, err
+	}
 	return s, nil
 }
 
@@ -132,8 +186,9 @@ func optional(path string) (*string, error) {
 }
 
 // Local reads the whole hierarchy, tolerating scopes that exit during the walk.
+// ended is the output of journalctl with EndedArgs, taken after the units ended.
 // If only block device discovery fails, return the CPU and RAM snapshot with the error.
-func Local(proc, root, block string) (Snapshot, error) {
+func Local(proc, root, block, ended string) (Snapshot, error) {
 	disks, diskErr := iowatch.PhysicalDisks(block)
 	boot, err := os.ReadFile(filepath.Join(proc, "sys/kernel/random/boot_id"))
 	if err != nil {
@@ -143,7 +198,7 @@ func Local(proc, root, block string) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("общий CPU: %w", err)
 	}
-	r := Raw{Boot: strings.TrimSpace(string(boot)), Stat: string(stat), Disks: disks, Groups: map[string]RawGroup{}}
+	r := Raw{Boot: strings.TrimSpace(string(boot)), Stat: string(stat), Disks: disks, Groups: map[string]RawGroup{}, Ended: ended}
 	err = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if path != root && (errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENODEV)) {
 			return filepath.SkipDir

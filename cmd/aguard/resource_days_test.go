@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ func resourceApp(t *testing.T) *app {
 	t.Helper()
 	a := cpuApp(t, new(strings.Builder))
 	a.resources = &resourceMonitor{}
+	a.resourceEnded = func() (string, error) { return "", nil }
 	a.resources.store.Dir = a.dir("resources")
 	return a
 }
@@ -46,6 +48,61 @@ func resourceRows(t *testing.T, a *app, host string) map[string]resourcedays.Row
 		}
 	}
 	return out
+}
+
+// pcSection — ответ сценария PC над деревом root; journalctl отвечает файлом bin/ended (нет файла — пусто).
+func pcSection(t *testing.T, a *app, root, bin string) []byte {
+	t.Helper()
+	journal := "#!/bin/sh\n[ \"$*\" = '" + strings.Join(resourcedays.EndedArgs, " ") + "' ] || exit 2\n[ ! -e '" + bin + "/ended' ] || cat '" + bin + "/ended'\n"
+	if err := os.WriteFile(filepath.Join(bin, "journalctl"), []byte(journal), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := strings.TrimPrefix(a.cpuScript("pc", false), cpuwatch.RemoteScript)
+	cmd := exec.Command("sh", "-s")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
+	cmd.Stdin = strings.NewReader(strings.NewReplacer("/sys/fs/", "./sys/fs/", "/sys/block", "./sys/block", "/proc/", "./proc/").Replace(script))
+	section, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return section
+}
+
+// Итоги закрытых областей доходят из журнала PC до снимка; сбой журнала виден предупреждением и снимок не роняет.
+func TestRemoteScriptReadsEndedScopes(t *testing.T) {
+	a := resourceApp(t)
+	root, bin := t.TempDir(), t.TempDir()
+	cpuWrite(t, filepath.Join(root, "proc/sys/kernel/random/boot_id"), "boot")
+	cpuWrite(t, filepath.Join(root, "proc/stat"), "cpu 10 0 0 99 3 0 0 0\n")
+	cpuStatWrite(t, filepath.Join(root, "sys/fs/cgroup"), "", 2e6)
+	if err := os.MkdirAll(filepath.Join(root, "sys/block"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cpuWrite(t, filepath.Join(bin, "ended"), `{"MESSAGE_ID":"ae8f7b866b0347b9af31fe1c80b127c0","USER_UNIT":"a.scope","CPU_USAGE_NSEC":"3000000000","MESSAGE":"a.scope: Consumed 3s CPU time."}`+"\n")
+	round := func() (warned []string) {
+		t.Helper()
+		if err := a.resources.parsePC(bytes.TrimPrefix(pcSection(t, a, root, bin), []byte("\n")), func(key string, err error) {
+			if err != nil {
+				warned = append(warned, fmt.Sprintf("%s: %v", key, err))
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return warned
+	}
+	if warned := round(); len(warned) != 0 || a.resources.pc.Ended["a.scope"].CPU != 3e6 {
+		t.Fatalf("итоги %+v, предупреждения %q", a.resources.pc.Ended, warned)
+	}
+	if err := os.Remove(filepath.Join(bin, "ended")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(bin, "ended"), 0o700); err != nil { // cat папки — ошибка
+		t.Fatal(err)
+	}
+	if warned := round(); len(warned) != 1 || len(a.resources.pc.Ended) != 0 || len(a.resources.pc.Groups) == 0 {
+		t.Fatalf("сбой журнала: итоги %+v, предупреждения %q", a.resources.pc.Ended, warned)
+	}
 }
 
 func TestRemoteSnapshotCounted(t *testing.T) {
@@ -83,18 +140,12 @@ func TestRemoteSnapshotCounted(t *testing.T) {
 		}
 		return s, err
 	}
+	bin := t.TempDir()
 	for i := range 3 {
 		cpuStatWrite(t, filepath.Join(root, "sys/fs/cgroup"), "", int64(i+1)*10e6)
 		cpuStatWrite(t, filepath.Join(root, "sys/fs/cgroup"), "one.service", int64(i+1)*8e6)
 		cpuWrite(t, filepath.Join(root, "sys/fs/cgroup/io.stat"), fmt.Sprintf("8:0 rbytes=%d wbytes=0", int64(i+1)*1e9))
-		script := strings.TrimPrefix(a.cpuScript("pc", false), cpuwatch.RemoteScript)
-		cmd := exec.Command("sh", "-s")
-		cmd.Dir = root
-		cmd.Stdin = strings.NewReader(strings.NewReplacer("/sys/fs/", "./sys/fs/", "/sys/block", "./sys/block", "/proc/", "./proc/").Replace(script))
-		section, err := cmd.Output()
-		if err != nil {
-			t.Fatal(err)
-		}
+		section := pcSection(t, a, root, bin)
 		if i == 1 {
 			section = bytes.TrimSuffix(section, []byte("##resources/end\n"))
 		}
@@ -151,9 +202,29 @@ func TestProjectOfTestWorkerSession(t *testing.T) {
 	const worker = "/agent-operator-1.scope/worker-job-" + id + ".service"
 	p.hints = map[string]resourceHint{
 		"/worker-other.scope":   {Description: "worker job " + id + " command"},
+		"/worker-tree.scope":    {Description: "worker pc tree=" + tree + " command"},
+		"/worker-bare.scope":    {Description: "worker pc command"},
+		"worker-short.scope":    {Description: "worker pc tree=" + tree},
 		"/graft-heavy-88.scope": {Kind: "B:test", Repo: "A"},
 	}
+	// Тесты в копии репозитория: папка проекта не даёт, решает запустивший — сессия, боец или (терминал) никто.
+	clone := t.TempDir()
+	p.resolver.ProcRoot = t.TempDir()
+	for i, launcher := range []string{"/agents.slice/agent-operator-1.scope", "/agents.slice/worker-job-" + id + ".service", "/app.slice/konsole.scope"} {
+		pid, parent := strconv.Itoa(70+i), strconv.Itoa(80+i)
+		procDir := filepath.Join(p.resolver.ProcRoot, pid)
+		cpuWrite(t, filepath.Join(procDir, "stat"), pid+" (graft) S "+parent+" "+strings.Repeat("0 ", 17)+"123 0 0\n")
+		cpuWrite(t, filepath.Join(procDir, "cgroup"), "0::/graft-heavy-"+pid+".scope\n")
+		if err := os.Symlink(clone, filepath.Join(procDir, "cwd")); err != nil {
+			t.Fatal(err)
+		}
+		cpuWrite(t, filepath.Join(p.resolver.ProcRoot, parent, "stat"), parent+" (bash) S 1 "+strings.Repeat("0 ", 17)+"123 0 0\n")
+		cpuWrite(t, filepath.Join(p.resolver.ProcRoot, parent, "cgroup"), "0::"+launcher+"\n")
+	}
 	for _, tc := range []struct{ host, path, project, part string }{
+		{"laptop", "/graft-heavy-70.scope", "work/C", "тесты"},
+		{"laptop", "/graft-heavy-71.scope", "work/A", "тесты"},
+		{"laptop", "/graft-heavy-72.scope", "", ""},
 		{"laptop", worker + "/graft-heavy-99.scope", "git/B", "тесты"},
 		{"laptop", worker, "work/A", "бойцы"},
 		{"laptop", "/agent-operator-1.scope", "work/C", "сессии"},
@@ -172,12 +243,18 @@ func TestProjectOfTestWorkerSession(t *testing.T) {
 		{"laptop", "/user.slice/user@1000.service/app.slice/app-chrome-1.scope", "", "программы"},
 		{"pc", "/user.slice/user@1000.service/app.slice/app-graft.slice/x.scope", "", ""},
 		{"pc", "/worker-other.scope", "work/A", "бойцы"},
+		{"pc", "/worker-tree.scope", "work/A", "бойцы"},
+		{"pc", "/worker-bare.scope", "", ""},
+		{"pc", "/agents.slice/worker-short.scope", "work/A", "бойцы"},
 		{"pc", "/graft-heavy-88.scope", "git/B", "тесты"},
 	} {
 		got := p.owner(tc.host, tc.path)
 		if got.Project != tc.project || got.Part != tc.part {
 			t.Errorf("%s: got %+v, want %s %s", tc.path, got, tc.project, tc.part)
 		}
+	}
+	if p.err != nil {
+		t.Fatal(p.err)
 	}
 }
 
@@ -266,13 +343,7 @@ func TestRemoteReusedPIDGivesNoRepo(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	cmd := exec.Command("sh", "-s")
-	cmd.Dir = root
-	cmd.Stdin = strings.NewReader(strings.NewReplacer("/sys/fs/", "./sys/fs/", "/sys/block", "./sys/block", "/proc/", "./proc/").Replace(remoteResources))
-	section, err := cmd.Output()
-	if err != nil {
-		t.Fatal(err)
-	}
+	section := pcSection(t, a, root, t.TempDir())
 	if err := a.resources.parsePC(bytes.TrimPrefix(section, []byte("\n")), a.warnResources); err != nil {
 		t.Fatal(err)
 	}
@@ -340,15 +411,7 @@ func TestRemoteScriptAsksDockerForNewContainers(t *testing.T) {
 	}
 	round := func(wantName string, wantKnown bool, wantCalls int) {
 		t.Helper()
-		script := strings.TrimPrefix(a.cpuScript("pc", false), cpuwatch.RemoteScript)
-		cmd := exec.Command("sh", "-s")
-		cmd.Dir = root
-		cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
-		cmd.Stdin = strings.NewReader(strings.NewReplacer("/sys/fs/", "./sys/fs/", "/sys/block", "./sys/block", "/proc/", "./proc/").Replace(script))
-		section, err := cmd.Output()
-		if err != nil {
-			t.Fatal(err)
-		}
+		section := pcSection(t, a, root, bin)
 		if err := a.resources.parsePC(bytes.TrimPrefix(section, []byte("\n")), func(string, error) {}); err != nil {
 			t.Fatalf("%v: %s", err, section)
 		}

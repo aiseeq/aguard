@@ -216,3 +216,83 @@ func TestOwnerLifetimeAndMissingControllers(t *testing.T) {
 		t.Fatalf("missing counters reported as zero: %+v", r)
 	}
 }
+
+// Последние секунды закрытой области — её хозяину, а не родителю; в базе следующего шага её уже нет.
+func TestEndedScopeTailGoesToOwner(t *testing.T) {
+	const consumed = `"MESSAGE_ID":"` + unitConsumed + `",`
+	ended, err := parseEnded(`{` + consumed + `"USER_UNIT":"A.scope","CPU_USAGE_NSEC":"3000000000"}
+{` + consumed + `"USER_UNIT":"A.scope","CPU_USAGE_NSEC":"9000000000"}
+{` + consumed + `"USER_UNIT":"B.scope","CPU_USAGE_NSEC":"99000000000"}
+{` + consumed + `"USER_UNIT":"gone.scope","CPU_USAGE_NSEC":"5000000000"}
+{` + consumed + `"USER_UNIT":"mute.scope"}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := snap(10, map[string]Group{
+		"/A.scope": {Inode: 2, CPU: 4e6}, "/A.scope/child": {Inode: 3, CPU: 4e6}, "/B.scope": {Inode: 4, CPU: 1e6},
+		"/slice": {Inode: 5}, "/slice/gone.scope": {Inode: 6},
+	})
+	after := snap(20, map[string]Group{"/B.scope": {Inode: 4, CPU: 2e6}})
+	after.Ended = ended
+	d := dayOf(before, after, snap(21, map[string]Group{"/B.scope": {Inode: 4, CPU: 2e6}}))
+	rows := d.Rows()
+	check(t, row(t, rows, "laptop", "git/A", "").CPU, 5./3600)      // 9 с итога без 4 с, учтённых раньше
+	check(t, row(t, rows, "laptop", "git/A", "тесты").CPU, 5./3600) // часть сохранилась
+	check(t, row(t, rows, "laptop", "git/B", "").CPU, 1./3600)      // живая область считается по своему счётчику
+	check(t, row(t, rows, "laptop", "", "ядро").CPU, 5./3600)       // 11 с корня без областей
+	check(t, row(t, rows, "laptop", "*", "").CPU, 11./3600)
+}
+
+// Итог больше прироста родителя не создаёт расхода, которого машина не тратила.
+func TestEndedScopeStaysWithinParent(t *testing.T) {
+	after := snap(12)
+	after.Ended = map[string]End{"A.scope": {CPU: 50e6}}
+	rows := dayOf(snap(10, map[string]Group{"/A.scope": {Inode: 2}}), after).Rows()
+	check(t, row(t, rows, "laptop", "git/A", "").CPU, 2./3600)
+	check(t, row(t, rows, "laptop", "*", "").CPU, 2./3600)
+}
+
+func TestParseEndedRejectsBroken(t *testing.T) {
+	for _, bad := range []string{"-- No entries --\n", `{"USER_UNIT":"A.scope","CPU_USAGE_NSEC":"много"}`} {
+		if got, err := parseEnded(bad); err == nil {
+			t.Errorf("%q: %v", bad, got)
+		}
+	}
+}
+
+// Область worker, прожившая меньше шага, идёт хозяину из подписи один раз, сколько бы шагов её итог ни был в журнале.
+func TestUnseenWorkerScopeCountedOnce(t *testing.T) {
+	const started = `{"MESSAGE_ID":"` + unitStarted + `","USER_UNIT":"`
+	const consumed = `{"MESSAGE_ID":"` + unitConsumed + `","USER_UNIT":"`
+	ended, err := parseEnded(started + `worker-a.scope","MESSAGE":"Started worker-a.scope - worker pc tree=/x/my.demo command."}
+` + started + `graft-heavy-1.scope","MESSAGE":"Started graft-heavy-1.scope."}
+` + consumed + `worker-a.scope","CPU_USAGE_NSEC":"3000000000"}
+` + consumed + `graft-heavy-1.scope","CPU_USAGE_NSEC":"2000000000"}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ended["worker-a.scope"]; got != (End{CPU: 3e6, Description: "worker pc tree=/x/my.demo command"}) {
+		t.Fatalf("подпись: %+v", got)
+	}
+	at := func(seconds int64, ended map[string]End) Snapshot {
+		s := snap(seconds, map[string]Group{"/agents.slice": {Inode: 2, CPU: seconds * 1e6}})
+		s.Ended = ended
+		return s
+	}
+	rows := dayOf(at(10, map[string]End{}), at(20, ended), at(30, ended)).Rows()
+	check(t, row(t, rows, "laptop", "git/worker-a", "").CPU, 3./3600)
+	check(t, row(t, rows, "laptop", "*", "").CPU, 20./3600)
+	for _, r := range rows {
+		if r.Project == "git/graft-heavy-1" {
+			t.Errorf("область без подписи отнесена: %+v", r)
+		}
+	}
+	// После старта службы прежнего журнала нет: что уже посчитано, неизвестно, и шаг пропускается.
+	for _, r := range dayOf(at(10, nil), at(20, ended)).Rows() {
+		if r.Project == "git/worker-a" {
+			t.Errorf("посчитано без прежнего журнала: %+v", r)
+		}
+	}
+}

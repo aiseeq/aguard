@@ -71,8 +71,8 @@ def visit(path, key):
         if unit.startswith('worker-') and unit.endswith('.scope'):
             data = optional(runtime/'systemd/transient'/unit) or ''
             for line in data.splitlines():
-                if line.startswith('Description=worker job '):
-                    hints[key] = dict(Description=line.split('=',1)[1])
+                if line.startswith(('Description=worker job ', 'Description=worker pc tree=')):
+                    hints[key] = dict(Description=line.split('=',1)[1].replace('%%', '%')) # systemd удваивает % в файле unit
                     break
         if path.stat().st_ino != inode:
             return
@@ -97,7 +97,12 @@ if containers.keys() - known:
         containers = dict(error=type(e).__name__)
 else:
     containers = {}
-print(json.dumps(dict(Boot=boot,Stat=stat,Disks=disks,Groups=groups,Hints=hints,Containers=containers),separators=(',',':')))
+ended, ended_error = '', ''
+try:
+    ended = subprocess.run(['journalctl', *'ENDED_ARGS'.split()], capture_output=True, text=True, timeout=5, check=True).stdout
+except (OSError, subprocess.SubprocessError, ValueError) as e:
+    ended_error = type(e).__name__
+print(json.dumps(dict(Boot=boot,Stat=stat,Disks=disks,Groups=groups,Hints=hints,Containers=containers,Ended=ended,EndedError=ended_error),separators=(',',':')))
 print('##resources/end')
 PY
 `
@@ -107,7 +112,8 @@ type resourceHint struct{ Kind, Repo, Description string }
 func (a *app) cpuScript(host string, tasks bool) string {
 	if a.resources != nil && host == "pc" && !tasks {
 		known := slices.Sorted(maps.Keys(a.resources.containers[host]))
-		return cpuwatch.RemoteScript + strings.Replace(remoteResources, "KNOWN_CONTAINERS", strings.Join(known, " "), 1)
+		return cpuwatch.RemoteScript + strings.NewReplacer("KNOWN_CONTAINERS", strings.Join(known, " "),
+			"ENDED_ARGS", strings.Join(resourcedays.EndedArgs, " ")).Replace(remoteResources)
 	}
 	return cpuwatch.RemoteScript
 }
@@ -144,13 +150,23 @@ func (m *resourceMonitor) parsePC(section []byte, warn func(string, error)) erro
 		resourcedays.Raw
 		Hints      map[string]resourceHint
 		Containers map[string]string // только если в снимке есть новый id
+		EndedError string
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return fmt.Errorf("ресурсы PC: %w", err)
 	}
+	if wire.EndedError != "" {
+		warn("итоги закрытых областей PC", errors.New(wire.EndedError))
+	}
 	s, err := wire.Parse()
 	if err != nil {
 		return err
+	}
+	if wire.Hints == nil {
+		wire.Hints = map[string]resourceHint{}
+	}
+	for unit, end := range s.Ended { // ключ без пути: области, прожившей меньше шага, в дереве не было
+		wire.Hints[unit] = resourceHint{Description: end.Description}
 	}
 	m.pc, m.hints = &s, wire.Hints
 	m.nameContainers("pc", s, func() (map[string]string, error) {
