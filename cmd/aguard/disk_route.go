@@ -232,7 +232,7 @@ func markSentDiskTraces(ts *disk.TicketState, recs []disk.Record) {
 
 // diskForecast — точка ряда свободного места и прогноз запаса: строка журнала — при смене вывода, письмо одному
 // выбранному адресату раз в сутки, пока до free_min меньше forecast_within.
-func (a *app) diskForecast(cfg *disk.Config, now time.Time, free int64, diskName, stateName string, entries []string) error {
+func (a *app) diskForecast(cfg *disk.Config, now time.Time, free int64, diskName, stateName string, on func(path string) bool) error {
 	path := filepath.Join(a.dir("disk"), stateName)
 	fst, err := disk.LoadForecast(path)
 	if err != nil {
@@ -251,12 +251,8 @@ func (a *app) diskForecast(cfg *disk.Config, now time.Time, free int64, diskName
 	if cfg.Warn(fc, ok) {
 		if fst.Told.Pending(now) {
 			var grew []disk.Record
-			entrySet := make(map[string]bool, len(entries))
-			for _, entry := range entries {
-				entrySet[filepath.Clean(entry)] = true
-			}
 			if _, err := disk.NewStore(a.dir("disk")).Read(now.Add(-disk.ForecastGrew), func(r *disk.Record) {
-				if r.Kind == disk.KindGrew && (len(entrySet) == 0 || entrySet[filepath.Clean(r.Path)]) {
+				if r.Kind == disk.KindGrew && (on == nil || on(r.Path)) {
 					grew = append(grew, *r)
 				}
 			}); err != nil {

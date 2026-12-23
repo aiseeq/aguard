@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/aiseeq/aguard/internal/policy"
 )
 
 func TestPassDisksAttributesFastDropAndRecordsByFilesystem(t *testing.T) {
@@ -22,11 +24,11 @@ func TestPassDisksAttributesFastDropAndRecordsByFilesystem(t *testing.T) {
 		Sizes: map[string][]Point{path: {{At: t0.Add(-time.Hour), Bytes: 2 << 30}}},
 	}
 	var measured []string
-	recs, usage, err := st.PassDisks(&c, t0, map[string]int64{"/home": 100 << 30, "/mnt/agents": 190 << 30}, map[string]string{path: "/home"},
+	recs, usage, err := st.Pass(&c, t0, map[string]int64{"/home": 100 << 30, "/mnt/agents": 190 << 30}, map[uint64]string{2: "/mnt/agents"},
 		func() ([]string, error) { return []string{path}, nil },
 		func(paths []string) map[string]Usage {
 			measured = append(measured, paths...)
-			return map[string]Usage{path: {Bytes: 8 << 30}}
+			return map[string]Usage{path: {Bytes: 8 << 30, Dev: 1}}
 		}, func(string) (string, string) { return "owner", "test" })
 	if err != nil || len(usage) != 1 || len(measured) != 1 || measured[0] != path {
 		t.Fatalf("один общий обход: usage=%v measured=%v err=%v", usage, measured, err)
@@ -109,10 +111,10 @@ func TestPassDisksDoesNotInventFreeForFailedFilesystem(t *testing.T) {
 		homePath:  {{At: t0.Add(-time.Hour), Bytes: 1}},
 		agentPath: {{At: t0.Add(-time.Hour), Bytes: 1}},
 	}}
-	recs, _, err := st.PassDisks(&c, t0, map[string]int64{"/mnt/agents": 80 << 30}, map[string]string{homePath: "/home", agentPath: "/mnt/agents"},
+	recs, _, err := st.Pass(&c, t0, map[string]int64{"/mnt/agents": 80 << 30}, map[uint64]string{2: "/mnt/agents"},
 		func() ([]string, error) { return []string{homePath, agentPath}, nil },
 		func(paths []string) map[string]Usage {
-			return map[string]Usage{homePath: {Bytes: 20}, agentPath: {Bytes: 30}}
+			return map[string]Usage{homePath: {Bytes: 20, Dev: 1}, agentPath: {Bytes: 30, Dev: 2}}
 		},
 		func(string) (string, string) { return "owner", "test" })
 	if err != nil {
@@ -139,5 +141,26 @@ func TestPassDisksDoesNotInventFreeForFailedFilesystem(t *testing.T) {
 		DiskFree: map[string]FreeState{"/mnt/agents": {LastWalkFree: 80 << 30, Series: []Point{{At: t0, Bytes: 80 << 30}}}}}
 	if got := quiet.WalkDueDisks(&c, t0.Add(time.Minute), map[string]int64{"/mnt/agents": 80 << 30}); got != "" {
 		t.Fatalf("отсутствующий /home вызвал досрочный обход: %q", got)
+	}
+}
+
+func TestPassWithoutWalkDoesNotEnumerateEntries(t *testing.T) {
+	c := Default()
+	c.Walk, c.WalkMax, c.WalkChange, c.Fast = policy.Duration(time.Hour), policy.Duration(6*time.Hour), 10<<30, 5<<30
+	t0 := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	st := &State{
+		LastWalk: t0, LastWalkFree: 100 << 30,
+		Free: []Point{{At: t0, Bytes: 100 << 30}},
+		DiskFree: map[string]FreeState{"/mnt/agents": {
+			Series: []Point{{At: t0, Bytes: 200 << 30}}, LastWalkFree: 200 << 30,
+		}},
+	}
+	called := false
+	_, usage, err := st.Pass(&c, t0.Add(time.Minute), map[string]int64{"/home": 99 << 30}, map[uint64]string{},
+		func() ([]string, error) { called = true; return nil, nil },
+		func([]string) map[string]Usage { t.Fatal("обход записей вызван"); return nil },
+		func(string) (string, string) { return "", "" })
+	if err != nil || called || usage != nil {
+		t.Fatalf("минутный проход без обхода прочитал записи: called=%v usage=%v err=%v", called, usage, err)
 	}
 }

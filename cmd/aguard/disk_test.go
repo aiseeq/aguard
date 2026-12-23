@@ -9,9 +9,11 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -20,7 +22,6 @@ import (
 
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/disk"
-	"github.com/aiseeq/aguard/internal/mounts"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/statefile"
 	"github.com/aiseeq/aguard/internal/track"
@@ -191,7 +192,7 @@ func TestDiskFreeNewFilesystemSeedsWithoutLetter(t *testing.T) {
 	cfg.Lead, cfg.FreeMode, cfg.FreeMin = "lead", disk.FreeAlert, 150<<30
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.Local)
 	if err := a.diskFree(&cfg, &disk.State{}, now, 140<<30, "/mnt/agents", "fs-agents-free.json", false,
-		[]string{"/mnt/agents/cache"}); err != nil {
+		nil); err != nil {
 		t.Fatal(err)
 	}
 	noLetter(t, got["lead"], "первый замер новой файловой системы")
@@ -201,6 +202,20 @@ func TestDiskFreeNewFilesystemSeedsWithoutLetter(t *testing.T) {
 	}
 	if len(told) != 0 {
 		t.Fatalf("новое состояние должно только запомнить диск: %v", told)
+	}
+}
+
+func TestDiskFilesystemSignalsAlertsAfterNewDiskWasSeeded(t *testing.T) {
+	a, _ := diskRouteApp(t)
+	got := liveNamed(t, a, "lead")
+	cfg := config.Default(a.home)
+	cfg.Disk.Lead, cfg.Disk.FreeMode, cfg.Disk.FreeMin = "lead", disk.FreeAlert, 150<<30
+	measurements := diskMeasurements{FreeByDisk: map[string]int64{"/mnt/agents": 140 << 30}}
+	a.diskFilesystemSignals(&cfg, &disk.State{}, time.Now(), measurements)
+	noLetter(t, got["lead"], "первый проход нового диска")
+	a.diskFilesystemSignals(&cfg, &disk.State{}, time.Now().Add(time.Minute), measurements)
+	if msg := letter(t, got["lead"], "сигнал для уже засвеченного диска"); !strings.Contains(msg, "/mnt/agents") {
+		t.Fatalf("сигнал не назвал диск: %s", msg)
 	}
 }
 
@@ -245,13 +260,8 @@ func TestDiskFilesystemSignalsContinuesAfterUnavailableFilesystem(t *testing.T) 
 	}
 	cfg := config.Default(a.home)
 	cfg.Disk.FreeMode = disk.FreeOff
-	filesystems := []disk.Filesystem{
-		{Mount: mounts.Mount{ID: 1, Dev: 1, Point: "/"}, Entries: []string{a.home + "/cache"}},
-		{Mount: mounts.Mount{ID: 2, Parent: 1, Dev: 2, Point: "/mnt/agents"}, Entries: []string{"/mnt/agents/cache"}},
-	}
 	// Системная ФС отсутствует в карте после ошибки измерения; доступная вторая ФС всё равно сохраняет прогноз.
 	a.diskFilesystemSignals(&cfg, &disk.State{}, time.Now(), diskMeasurements{
-		Filesystems: filesystems, NameByDev: map[uint64]string{1: "/home", 2: "/mnt/agents"},
 		FreeByDisk: map[string]int64{"/mnt/agents": 800 << 30},
 	})
 	if _, err := os.Stat(filepath.Join(a.dir("disk"), "forecast.json")); !errors.Is(err, fs.ErrNotExist) {
@@ -262,97 +272,84 @@ func TestDiskFilesystemSignalsContinuesAfterUnavailableFilesystem(t *testing.T) 
 	}
 }
 
-func TestDiskTemporaryPassMatchesDF(t *testing.T) {
-	a, _ := testIOApp(t)
-	list, err := mounts.Read("/proc/self/mountinfo")
-	if err != nil {
-		t.Fatal(err)
-	}
-	paths := []string{a.home}
-	if info, err := os.Stat("/mnt/agents"); err == nil && info.IsDir() {
-		paths = append(paths, "/mnt/agents")
-	}
-	filesystems := disk.Filesystems(list, paths)
-	freeByDisk := make(map[string]int64, len(filesystems))
-	diskByPath := make(map[string]string)
-	for _, fs := range filesystems {
-		name := fs.Mount.Point
-		if m, ok := mounts.Holding(list, a.home); ok && m.Dev == fs.Mount.Dev {
-			name = "/home"
-		}
-		got, err := disk.Free(fs.Mount.Point)
-		if err != nil {
-			t.Fatal(err)
-		}
-		out, err := exec.Command("df", "-B1", "--output=avail", fs.Mount.Point).Output()
-		if err != nil {
-			t.Fatalf("df %s: %v", fs.Mount.Point, err)
-		}
-		want, err := strconv.ParseInt(strings.TrimSpace(string(out[strings.IndexByte(string(out), '\n')+1:])), 10, 64)
-		if err != nil || got != want {
-			t.Fatalf("свободное место %s: statfs=%d df=%d parse=%v", name, got, want, err)
-		}
-		freeByDisk[name] = got
-		for _, path := range fs.Entries {
-			diskByPath[path] = name
-		}
-	}
-	cfg := disk.Default()
-	cfg.Walk = 0
-	st := &disk.State{}
-	if _, _, err := st.PassDisks(&cfg, time.Now(), freeByDisk, diskByPath,
-		func() ([]string, error) { return paths, nil },
-		func(entries []string) map[string]disk.Usage {
-			usage := make(map[string]disk.Usage, len(entries))
-			for _, path := range entries {
-				usage[path] = disk.Usage{}
-			}
-			return usage
-		}, func(string) (string, string) { return "", "" }); err != nil {
-		t.Fatal(err)
-	}
-	statePath := filepath.Join(t.TempDir(), "state.json")
-	if err := st.SaveFrequent(statePath); err != nil {
-		t.Fatal(err)
-	}
-	loaded, _, err := disk.LoadRound(statePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(freeByDisk) > 1 && len(loaded.DiskFree) != len(freeByDisk)-1 {
-		t.Fatalf("временный round.json не сохранил второй ряд: free=%v state=%+v", freeByDisk, loaded.DiskFree)
-	}
+type diskDevInfo struct {
+	os.FileInfo
+	dev uint64
 }
 
-func TestDiskForPathUsesContainingTrackedEntry(t *testing.T) {
-	got, err := diskForPath("/home/u/.cache/akit/repo/worktree", map[string]string{
-		"/home/u/.cache/akit":   "/mnt/agents",
-		"/home/u/.cache/claude": "/home",
+func (i diskDevInfo) Sys() any { return &syscall.Stat_t{Dev: i.dev} }
+
+func TestMeasureDiskPointsSkipsDetachedAndFailedExtraDisk(t *testing.T) {
+	base, err := os.Stat(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	devs := map[string]uint64{"/home": 1, "/agents": 2, "/": 1}
+	stat := func(path string) (os.FileInfo, error) { return diskDevInfo{FileInfo: base, dev: devs[path]}, nil }
+	free := func(path string) (int64, error) {
+		if path == "/agents" {
+			return 0, errors.New("statfs denied")
+		}
+		return 123, nil
+	}
+	got, err := measureDiskPointsWith("/home", []string{"/agents"}, stat, free)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.FreeByDisk["/home"] != 123 || len(got.FreeByDisk) != 1 || len(got.Failures) != 1 || got.Failures[0].Name != "/agents" {
+		t.Fatalf("сбой дополнительного диска затронул /home или дал ноль: %+v", got)
+	}
+	devs["/agents"] = 1
+	calledAgent := false
+	got, err = measureDiskPointsWith("/home", []string{"/agents"}, stat, func(path string) (int64, error) {
+		calledAgent = calledAgent || path == "/agents"
+		return 0, nil
 	})
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || calledAgent || len(got.FreeByDisk) != 1 {
+		t.Fatalf("неподключённая точка принята за отдельный диск: got=%+v calledAgent=%v err=%v", got, calledAgent, err)
 	}
-	if got != "/mnt/agents" {
-		t.Fatalf("вложенный след получил ФС %q, ждали /mnt/agents", got)
-	}
-}
-
-func TestDiskForPathBreaksEqualLengthTiesByPath(t *testing.T) {
-	got, err := diskForPath("/home/user/cache/item", map[string]string{
-		"/home/user/cache/": "/mnt/agents",
-		"/home/user/cache":  "/home",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != "/home" {
-		t.Fatalf("равные пути выбраны неустойчиво: %q", got)
+	if _, err := measureDiskPointsWith("/home", nil, func(string) (os.FileInfo, error) { return nil, errors.New("home statfs denied") }, free); err == nil {
+		t.Fatal("сбой системного диска не вернул ошибку")
 	}
 }
 
-func TestDiskForPathReturnsRelativePathError(t *testing.T) {
-	if _, err := diskForPath("/home/user/cache/item", map[string]string{"relative": "/mnt/agents"}); err == nil {
-		t.Fatal("ошибка filepath.Rel потерялась")
+// Записи письма отбираются по диску; соседний подтом (/var/tmp) делит место с /home и относится к нему, как в обходе.
+func TestDiskLetterNamesOnlyRecordsOfItsDisk(t *testing.T) {
+	base, err := os.Stat(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	devs := map[string]uint64{"home-record": 1, "agents-record": 2, "var-tmp-record": 3}
+	lstat := func(path string) (os.FileInfo, error) {
+		dev, ok := devs[path]
+		if !ok {
+			return nil, fs.ErrNotExist
+		}
+		return diskDevInfo{FileInfo: base, dev: dev}, nil
+	}
+	m := diskMeasurements{DiskByDev: map[uint64]string{1: "/home", 2: "/mnt/agents"}}
+	st := &disk.State{Sizes: map[string][]disk.Point{"home-record": {{Bytes: 1}}, "agents-record": {{Bytes: 2}},
+		"var-tmp-record": {{Bytes: 3}}, "gone": {{Bytes: 4}}}}
+	for name, want := range map[string][]string{"/home": {"home-record", "var-tmp-record"}, "/mnt/agents": {"agents-record"}, "/mnt/other": nil} {
+		if got := slices.Sorted(maps.Keys(diskStateOn(st, m.onDisk(name, lstat)).Sizes)); !slices.Equal(got, want) {
+			t.Errorf("%s: записи %v, want %v", name, got, want)
+		}
+	}
+}
+
+// Отключённый диск — одна строка, пока причина та же; после возврата новая поломка пишется снова.
+func TestDiskFailureWarnsOnChange(t *testing.T) {
+	var logs strings.Builder
+	a := cpuApp(t, &logs)
+	broken := []diskFreeFailure{{Name: "/mnt/agents", Err: errors.New("точка не подключена")}}
+	for i, step := range []struct {
+		failures []diskFreeFailure
+		want     int
+	}{{broken, 1}, {broken, 1}, {nil, 1}, {broken, 2}, {[]diskFreeFailure{{Name: "/mnt/agents", Err: errors.New("statfs denied")}}, 3}} {
+		a.warnDiskFailures(step.failures)
+		if got := strings.Count(logs.String(), "свободное место на /mnt/agents"); got != step.want {
+			t.Fatalf("шаг %d: строк %d, want %d\n%s", i, got, step.want, logs.String())
+		}
 	}
 }
 

@@ -170,6 +170,7 @@ type app struct {
 	trackRunLegacy             func(context.Context, *track.Config, trackfd.Pair) error
 	trackMode                  *trackModeState
 	diskState                  *disk.State                             // состояние наблюдателя disk в памяти демона
+	diskFailed                 map[string]string                       // незамеренный диск → причина в последней строке журнала
 	diskWalkLoaded             bool                                    // sizes и traces загружены до первого обхода
 	diskStateMtimes            diskStateMtimes                         // версии state.json и round.json, принятые кешем
 	diskLoadRound              func(string) (*disk.State, bool, error) // подмена загрузчика в тестах

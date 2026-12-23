@@ -38,6 +38,7 @@ type Config struct {
 	walkWindowStart int
 	walkWindowEnd   int
 	Roots           []string        `toml:"roots"`       // их дети — записи
+	Disks           []string        `toml:"disks"`       // дополнительные файловые системы для контроля свободного места
 	Containers      []string        `toml:"containers"`  // шаблоны glob: дети совпавших папок — записи, предки — нет
 	Grow            policy.Size     `toml:"grow"`        // рост записи за сутки
 	Fast            policy.Size     `toml:"fast"`        // убыль свободного места за fast_window
@@ -101,7 +102,7 @@ func Default() Config {
 	return Config{
 		Mode: ModeLog, Interval: policy.Duration(time.Minute), Walk: policy.Duration(time.Hour),
 		WalkChange: 2 << 30, WalkMax: policy.Duration(6 * time.Hour),
-		Roots:      []string{"~/.cache", "~/.local/state", "/var/tmp"},
+		Roots: []string{"~/.cache", "~/.local/state", "/var/tmp"}, Disks: []string{"/mnt/agents"},
 		Containers: []string{"~/.cache/claude-tmp/claude-*/*", "~/.cache/worktrees/*"},
 		Grow:       5 << 30, Fast: 5 << 30, FastWindow: policy.Duration(10 * time.Minute),
 		Stale: policy.Duration(48 * time.Hour), StaleMin: 1 << 30,
@@ -132,6 +133,7 @@ func (c *Config) Validate(home string) error {
 		}
 	}
 	expand(c.Roots)
+	expand(c.Disks)
 	expand(c.Containers)
 	expand(c.Lasting)
 	expand(c.Track)
@@ -259,6 +261,7 @@ func (c *Config) Entries() ([]string, error) {
 // его не скрыть копированием с сохранением mtime). Unread — сколько папок и файлов не прочиталось, Err — первые из них.
 type Usage struct {
 	Bytes        int64
+	Dev          uint64
 	EncodedBytes int64 // часть Bytes с FIEMAP_EXTENT_ENCODED, до сжатия
 	Blocks       int64
 	Files        int64
@@ -369,6 +372,9 @@ func measure(ctx context.Context, path string, seen map[inode]bool, buf *fiemapB
 	var u Usage
 	space := fileSpace{exact: exact, min: fiemapMin, buf: buf}
 	u.Unread, u.Err = walkEntry(ctx, path, func(dirfd int, parent string, name []byte, typeID uint8, st *unix.Stat_t) error {
+		if parent == "" {
+			u.Dev = st.Dev
+		}
 		if tick != nil {
 			tick()
 		}

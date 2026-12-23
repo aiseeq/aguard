@@ -1336,7 +1336,7 @@ func TestDiskForecastOfflineRecipientUsesLeadOncePerDay(t *testing.T) {
 	}
 }
 
-// Дефект 6: в письме прогноза — grew-находки журнала, а не stale и прочие.
+// Дефект 6: в письме прогноза — grew-находки журнала со своего диска, а не stale и прочие.
 func TestDiskForecastLetterGrewOnly(t *testing.T) {
 	a, _ := diskRouteApp(t)
 	got := liveNamed(t, a, "lead")
@@ -1349,15 +1349,18 @@ func TestDiskForecastLetterGrewOnly(t *testing.T) {
 			Delta: 44 << 30, Since: now.Add(-26 * time.Hour), Owner: "lead"},
 		{At: now.Add(-2 * time.Hour), Kind: disk.KindStale, Path: filepath.Join(a.home, ".cache/old-stale"), Bytes: 7 << 30,
 			Since: now.Add(-96 * time.Hour), Owner: "lead"},
+		{At: now.Add(-2 * time.Hour), Kind: disk.KindGrew, Path: "/mnt/agents/other-disk", Bytes: 90 << 30,
+			Delta: 40 << 30, Since: now.Add(-26 * time.Hour), Owner: "lead"},
 	}
 	if err := disk.NewStore(a.dir("disk")).Append(recs); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.diskForecast(&cfg, now, 260<<30, "/home", "forecast.json", nil); err != nil {
+	onHome := func(path string) bool { return strings.HasPrefix(path, a.home) }
+	if err := a.diskForecast(&cfg, now, 260<<30, "/home", "forecast.json", onHome); err != nil {
 		t.Fatal(err)
 	}
 	m := letter(t, got["lead"], "лиду")
-	if !strings.Contains(m, "~/.cache/go-build выросла на 44 ГБ") || strings.Contains(m, "old-stale") {
+	if !strings.Contains(m, "~/.cache/go-build выросла на 44 ГБ") || strings.Contains(m, "old-stale") || strings.Contains(m, "other-disk") {
 		t.Fatalf("письмо прогноза: %s", m)
 	}
 }

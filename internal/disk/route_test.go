@@ -496,7 +496,7 @@ func passLetters(t *testing.T, s *State, c *Config, now time.Time, free int64, s
 		}
 		return "life-master", "session"
 	}
-	recs, _, err := s.Pass(c, now, free, list, fakeMeasure(sizes, now), owner)
+	recs, _, err := s.Pass(c, now, map[string]int64{"/home": free}, nil, list, fakeMeasure(sizes, now), owner)
 	if err != nil {
 		t.Fatal(err)
 	}

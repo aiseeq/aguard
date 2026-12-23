@@ -73,6 +73,13 @@ type Point struct {
 	EncodedBytes int64     `json:"encoded_bytes,omitempty"`
 }
 
+// FreeState хранит ряд свободного места и его значение на последнем общем обходе.
+// Для системной ФС эти поля остаются в State.Free и State.LastWalkFree.
+type FreeState struct {
+	Series       []Point `json:"series"`
+	LastWalkFree int64   `json:"last_walk_free"`
+}
+
 // State — между проходами: замеры записей за сутки, свободное место за окно, когда сигнал уже записан.
 type State struct {
 	Sizes        map[string][]Point   `json:"sizes"`
@@ -613,16 +620,10 @@ func (s *State) WalkDueDisks(c *Config, now time.Time, free map[string]int64) Wa
 	return reason
 }
 
-// Pass — один проход: свободное место free; обход записей после заметной смены места, максимум через walk_max или по тревоге.
+// Pass — один проход: свободное место по дискам; обход записей после заметной смены места, максимум через walk_max или по тревоге.
 // Unread — записи, где не прочитались папки: их пишет вызывающий.
-func (s *State) Pass(c *Config, now time.Time, free int64, entries func() ([]string, error), m Measure,
+func (s *State) Pass(c *Config, now time.Time, free map[string]int64, diskByDev map[uint64]string, entries func() ([]string, error), m Measure,
 	owner func(path string) (string, string)) ([]Record, map[string]Usage, error) {
-	return s.PassDisks(c, now, map[string]int64{"/home": free}, nil, entries, m, owner)
-}
-
-// PassDisks делает один общий обход; у записей свободное место берётся с их файловой системы.
-func (s *State) PassDisks(c *Config, now time.Time, free map[string]int64, diskByPath map[string]string,
-	entries func() ([]string, error), m Measure, owner func(path string) (string, string)) ([]Record, map[string]Usage, error) {
 	fastByDisk := s.updateDiskFree(now, c.FastWindow.D(), free)
 	if s.WalkDueDisks(c, now, free) == "" {
 		return nil, nil, nil
@@ -632,6 +633,14 @@ func (s *State) PassDisks(c *Config, now time.Time, free map[string]int64, diskB
 		return nil, nil, err
 	}
 	usage := m(list)
+	diskByPath := make(map[string]string, len(usage))
+	for path, measured := range usage {
+		name := diskByDev[measured.Dev]
+		if name == "" {
+			name = "/home"
+		}
+		diskByPath[path] = name
+	}
 	s.updateLastDiskWalk(now, free, c)
 	out := s.diskRecords(c, now, free, diskByPath, fastByDisk, list, usage, owner)
 	s.deleteMissingDiskSizes(usage)
@@ -657,7 +666,6 @@ func (s *State) updateDiskFree(now time.Time, window time.Duration, free map[str
 		var drop int64
 		row.Series, drop = freePointAndDrop(now, window, current, row.Series)
 		fastByDisk[name] = drop
-		row.Current = current
 		s.DiskFree[name] = row
 	}
 	return fastByDisk
@@ -710,8 +718,16 @@ func (s *State) diskRecords(c *Config, now time.Time, free map[string]int64, dis
 	}
 	for name, drop := range fastByDisk {
 		if drop >= int64(c.Fast) && !foundFastByDisk[name] {
+			series := s.Free
+			if name != "/home" {
+				series = s.DiskFree[name].Series
+			}
+			since := now
+			if len(series) > 0 {
+				since = series[0].At
+			}
 			s.tellDiskRecord(c, now, free, diskByPath, Record{Kind: KindFast, Disk: name, Delta: drop,
-				Since: now.Add(-c.FastWindow.D())}, c.FastWindow.D(), owner, foundFastByDisk, &out)
+				Since: since}, c.FastWindow.D(), owner, foundFastByDisk, &out)
 		}
 	}
 	return out
@@ -729,13 +745,9 @@ func (s *State) tellDiskRecord(c *Config, now time.Time, free map[string]int64, 
 	if !available {
 		return // без замера ФС нельзя записывать нулевой остаток как реальный
 	}
-	key := r.Kind + " " + r.Disk + " " + r.Path
-	legacyKey := r.Kind + " " + r.Path
+	key := r.Kind + " " + r.Path
 	r.At, r.Free = now, currentFree
 	t, ok := s.Told[key]
-	if !ok && (r.Disk == "" || r.Disk == "/home") {
-		t, ok = s.Told[legacyKey]
-	}
 	if ok && now.Sub(t) < every {
 		// Предел журнала fast — против шума строк, не против писем: находка, по которой письмо пары пора раньше
 		// fast_every (сценарий 2: рост удвоился или место убыло ещё на fast), пишется и в окне. База Sizes двигается
