@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -749,6 +750,9 @@ func (w *selinuxWatch) recipient(l *selinux.Letter, lead string, alive map[strin
 	l.Session = true
 	return name
 }
+
+// sessionTmp — временная папка сессии по прежнему пути, с UUID.
+var sessionTmp = regexp.MustCompile(`/claude-tmp/claude-\d+/(-[^/ ]+)/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:/|$| )`)
 
 // hint — чей файл назван в отказе: сессия по её временной папке или задание бойца.
 func (w *selinuxWatch) hint(target string, alive map[string]session.Info) string {

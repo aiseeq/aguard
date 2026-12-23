@@ -16,9 +16,9 @@ func TestLoadCasesInternsAndKeepsValue(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cases.jsonl")
 	at := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	in := []Case{
-		{BootID: "boot-1", Start: at, End: at.Add(time.Second), DurMS: 1000},
-		{BootID: "boot-1", Start: at.Add(time.Minute), End: at.Add(time.Minute + time.Second), DurMS: 1000},
-		{BootID: "boot-2", Start: at.Add(2 * time.Minute), End: at.Add(2*time.Minute + time.Second), DurMS: 1000},
+		{Culprits: &Culprit{Main: "/a.scope"}, Start: at, End: at.Add(time.Second), DurMS: 1000},
+		{Culprits: &Culprit{Main: "/a.scope"}, Start: at.Add(time.Minute), End: at.Add(time.Minute + time.Second), DurMS: 1000},
+		{Culprits: &Culprit{Main: "/b.scope"}, Start: at.Add(2 * time.Minute), End: at.Add(2*time.Minute + time.Second), DurMS: 1000},
 	}
 	if err := SaveCases(path, in); err != nil {
 		t.Fatal(err)
@@ -34,10 +34,10 @@ func TestLoadCasesInternsAndKeepsValue(t *testing.T) {
 	if !reflect.DeepEqual(got, plain) {
 		t.Fatalf("LoadCases изменил значения:\n got %+v\nwant %+v", got, plain)
 	}
-	if sameData(plain[0].BootID, plain[1].BootID) {
+	if sameData(plain[0].Culprits.Main, plain[1].Culprits.Main) {
 		t.Fatalf("без сведения разбор уже делит строку: проверка ничего не ловит")
 	}
-	if !sameData(got[0].BootID, got[1].BootID) {
-		t.Errorf("boot_id двух случаев не сведён к одной копии")
+	if !sameData(got[0].Culprits.Main, got[1].Culprits.Main) {
+		t.Errorf("главная cgroup двух случаев не сведён к одной копии")
 	}
 }

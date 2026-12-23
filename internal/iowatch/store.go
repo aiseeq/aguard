@@ -151,51 +151,6 @@ func LoadSeries(path string, since time.Time) ([]MachineSecond, error) {
 	return keepSince(seconds, func(s *MachineSecond) time.Time { return s.At }, since), nil
 }
 
-// LoadSeriesForRanges streams series.jsonl and keeps only rows whose btrfs commit overlaps a range.
-// Long journal replays can cover days while their events occupy only a few seconds each.
-func LoadSeriesForRanges(path string, ranges [][2]time.Time) ([]MachineSecond, error) {
-	f, err := os.Open(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", whatSeries, err)
-	}
-	defer f.Close()
-	scan := bufio.NewScanner(f)
-	scan.Buffer(make([]byte, 64*1024), 2*1024*1024)
-	var out []MachineSecond
-	for line := 1; scan.Scan(); line++ {
-		var row MachineSecondFileRow
-		if err := json.Unmarshal(scan.Bytes(), &row); err != nil {
-			return nil, fmt.Errorf("%s %s, запись %d: %w", whatSeries, path, line, err)
-		}
-		sec := row.MachineSecond()
-		keep := false
-		for _, duration := range []int64{sec.BtrfsCommitCurMS, sec.BtrfsCommitLastMS} {
-			if duration <= 0 {
-				continue
-			}
-			for _, span := range ranges {
-				if BtrfsCommitOverlaps(sec.At, duration, span[0], span[1]) {
-					keep = true
-					break
-				}
-			}
-			if keep {
-				break
-			}
-		}
-		if keep {
-			out = append(out, sec)
-		}
-	}
-	if err := scan.Err(); err != nil {
-		return nil, fmt.Errorf("%s %s: %w", whatSeries, path, err)
-	}
-	return out, nil
-}
-
 // keepSince — записи с временем at не раньше since, на месте.
 func keepSince[T any](items []T, at func(*T) time.Time, since time.Time) []T {
 	n := 0
@@ -269,7 +224,7 @@ func countJSONLines(f *os.File) (int, error) {
 	}
 }
 
-// MergeCases — случаи обоих списков по времени начала, без повторов одного вида,
+// MergeCases — случаи обоих списков по времени начала, без повторов,
 // не старше since.
 func MergeCases(a, b []Case, since time.Time) []Case {
 	out := make([]Case, 0, len(a)+len(b))
@@ -277,8 +232,7 @@ func MergeCases(a, b []Case, since time.Time) []Case {
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Start.Before(out[j].Start) })
 	n := 0
 	for i := range out {
-		sameKind := n > 0 && (out[i].UserFreeze == nil) == (out[n-1].UserFreeze == nil)
-		if out[i].Start.Before(since) || n > 0 && out[i].Start.Equal(out[n-1].Start) && sameKind {
+		if out[i].Start.Before(since) || n > 0 && out[i].Start.Equal(out[n-1].Start) {
 			continue
 		}
 		out[n] = out[i]
@@ -289,20 +243,18 @@ func MergeCases(a, b []Case, since time.Time) []Case {
 
 // Summary — итог случаев за период: для агента и раздела Сна.
 type Summary struct {
-	Since             time.Time     `json:"since"`
-	Until             time.Time     `json:"until"`
-	Total             int           `json:"total"`
-	UserFreezeTotal   int           `json:"user_freeze_total"`
-	UserFreezeUnknown int           `json:"user_freeze_input_unknown"`
-	UserFreezeCases   []Case        `json:"user_freeze_cases"`
-	DeviceStalls      int           `json:"device_stalls"`
-	IdleMS            int64         `json:"idle_ms"`
-	Buckets           []Bucket      `json:"buckets"`
-	Hours             []Hour        `json:"hours"`
-	Main              []RankedCases `json:"main"` // все главные причины: счётчики покрывают случаи-фризы от min
-	Culprits          SumCulprit    `json:"culprits"`
-	Cases             []Case        `json:"cases"` // от min, по убыванию длительности
-	Min               int64         `json:"min_ms"`
+	Since time.Time `json:"since"`
+	Until time.Time `json:"until"`
+	Total int       `json:"total"`
+
+	DeviceStalls int           `json:"device_stalls"`
+	IdleMS       int64         `json:"idle_ms"`
+	Buckets      []Bucket      `json:"buckets"`
+	Hours        []Hour        `json:"hours"`
+	Main         []RankedCases `json:"main"` // все главные причины: счётчики покрывают случаи-фризы от min
+	Culprits     SumCulprit    `json:"culprits"`
+	Cases        []Case        `json:"cases"` // от min, по убыванию длительности
+	Min          int64         `json:"min_ms"`
 	// Тихие случаи (Case.Quiet) — отдельно и ни в одно поле выше не входят.
 	Quiet       int           `json:"quiet"`
 	QuietIdleMS int64         `json:"quiet_idle_ms"`
@@ -410,7 +362,7 @@ func (c *Culprit) mentions(who string) bool {
 // Summarize — итог случаев, начавшихся в [since, until); у случаев от min — виновники.
 func Summarize(cases []Case, since, until time.Time, min time.Duration) Summary {
 	s := Summary{Since: since, Until: until, Min: min.Milliseconds(), Buckets: make([]Bucket, len(bucketEdges)),
-		Hours: []Hour{}, Main: []RankedCases{}, Cases: []Case{}, UserFreezeCases: []Case{}, QuietWho: []RankedCases{}, CappedWho: []RankedCases{}, WaitingWho: []RankedCases{}}
+		Hours: []Hour{}, Main: []RankedCases{}, Cases: []Case{}, QuietWho: []RankedCases{}, CappedWho: []RankedCases{}, WaitingWho: []RankedCases{}}
 	for i, from := range bucketEdges {
 		s.Buckets[i].FromMS, s.Buckets[i].Label = from, bucketLabels[i]
 		if i+1 < len(bucketEdges) {
@@ -423,9 +375,6 @@ func Summarize(cases []Case, since, until time.Time, min time.Duration) Summary 
 	for i := range cases {
 		c := &cases[i]
 		if !InWindow(c.Start, since, until) {
-			continue
-		}
-		if appendUserFreezeSummary(&s, c) {
 			continue
 		}
 		if s.notFreeze(c, quiet, capped, waiting) {
@@ -493,18 +442,6 @@ func Summarize(cases []Case, since, until time.Time, min time.Duration) Summary 
 	sort.SliceStable(s.Cases, func(i, j int) bool { return s.Cases[i].DurMS > s.Cases[j].DurMS })
 	s.Culprits = acc.result()
 	return s
-}
-
-func appendUserFreezeSummary(s *Summary, c *Case) bool {
-	if c.UserFreeze == nil {
-		return false
-	}
-	s.UserFreezeTotal++
-	if c.UserFreeze.InputUnknown {
-		s.UserFreezeUnknown++
-	}
-	s.UserFreezeCases = append(s.UserFreezeCases, *c)
-	return true
 }
 
 // InWindow reports whether an event at at belongs to the half-open report window [since, until).

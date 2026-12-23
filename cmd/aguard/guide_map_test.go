@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"github.com/aiseeq/aguard/internal/guide"
-	"github.com/aiseeq/aguard/internal/ioroute"
 	"github.com/aiseeq/aguard/internal/remotebroken"
 )
 
@@ -274,12 +273,6 @@ func TestGuideMapsCoverSourceValues(t *testing.T) {
 			t.Errorf("queue kind %q has no dedicated guide entry (got %q)", value, kind)
 		}
 	}
-	for _, value := range declaredStringConstants(t, filepath.Join(root, "internal/ioroute"), "Why") {
-		kind := ioGuideKind(ioroute.Why(value))
-		if _, ok := guide.Lookup(kind); !ok || kind == "io.other" {
-			t.Errorf("io why %q has no dedicated guide entry (got %q)", value, kind)
-		}
-	}
 	for _, prefix := range nightKeyPrefixes(t, root) {
 		kind := nightGuideKind(prefix + "2026-01-01")
 		if _, ok := guide.Lookup(kind); !ok || kind == "night.other" {
@@ -295,7 +288,7 @@ func TestGuideMapsCoverSourceValues(t *testing.T) {
 			t.Errorf("remote %+v has no guide entry", notice)
 		}
 	}
-	if queueGuideKind("unknown") != "queue.other" || ioGuideKind("unknown") != "io.other" || nightGuideKind("unknown") != "night.other" || remoteGuideKind(remotebroken.Notice{}) != "remote.other" {
+	if queueGuideKind("unknown") != "queue.other" || nightGuideKind("unknown") != "night.other" || remoteGuideKind(remotebroken.Notice{}) != "remote.other" {
 		t.Fatal("неизвестные значения должны оставаться страховкой *.other")
 	}
 	if codexGuideKind() != "codex.rejected" {

@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/activity"
-	"github.com/aiseeq/aguard/internal/ioroute"
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/akit/v2/proc"
@@ -204,130 +203,12 @@ func TestAtTimeUsesLocalTimezone(t *testing.T) {
 	}
 }
 
-// alertCase — случай от alert_min с виновником sess7.
+// alertCase — длинный случай с виновником sess7.
 func alertCase(at time.Time, ms int64) iowatch.Case {
 	return iowatch.Case{Start: at, End: at.Add(time.Duration(ms) * time.Millisecond), DurMS: ms, IdleMS: ms * 3 / 4, PeakMS: 99,
 		IOFullMS: ms * 3 / 4, SwapIn: 1200, WriteB: 300 << 20, WAwaitMS: 40, InFlight: 30,
 		Culprits: &iowatch.Culprit{From: at.Add(-5 * time.Second), Main: "/user.slice/agent-sess7-1.scope", MainProc: "dd",
 			ProcWrite: []iowatch.Ranked{{Name: "dd(2)", Value: 300 << 20}}, CgroupWrite: []iowatch.Ranked{{Name: "sess7", Value: 300 << 20}}}}
-}
-
-func TestAlertLogModeText(t *testing.T) {
-	a, _ := testIOApp(t)
-	var logged bytes.Buffer
-	a.log = slog.New(slog.NewTextHandler(&logged, nil))
-	cfg := iowatch.Default()
-	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
-	base := time.Date(2026, 10, 29, 7, 9, 28, 0, time.Local)
-	full := []iowatch.Case{alertCase(base, 2100), alertCase(base.Add(time.Minute), 3400)}
-	act := ioroute.Action{Kind: ioroute.Letter, To: "sess7", Why: ioroute.WhyUrgent}
-	a.ioSend(cfg, act.To, ioGuideKind(act.Why), string(act.Why), ioRouteLetter(act, full, cfg.AlertMin.D(), nil), 3400)
-	text := logged.String()
-	for _, want := range []string{"написал бы", "to=sess7", "фриз 29.10 07:10:28, 3,4 с (простой 2,5 с, io", "главная cgroup sess7",
-		"запись процессов (данные и метаданные): dd(2) 300 МБ", "своп in/out 1200/0 стр", "Всего случаев от 2,0 с с 07:09: 2, вместе 5,5 с", "aguard io report -since"} {
-		if !strings.Contains(text, want) {
-			t.Errorf("нет %q в журнале:\n%s", want, text)
-		}
-	}
-}
-
-// routeOwner — хозяин случая, которому положено письмо: у возможной жертвы (читала, удаление снимка) — "", ей только тикет.
-func routeOwner(t *testing.T, a *app, c iowatch.Case) string {
-	t.Helper()
-	cfg := iowatch.Default()
-	rc, err := a.ioOwners(&cfg).routeCase(&c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rc.Victim {
-		return ""
-	}
-	return rc.Owner
-}
-
-// Служба: короче alert_min, тихий, под потолком — не в маршрут; короткий от 2 с — тикет хозяину без письма; длинный
-// при хозяине не в сети — письмо лиду и тикет хозяину; следующий длинный в паузе — ждёт её конца, а по концу, когда
-// вред кончился, — ни письма, ни второй заметки: тикет хозяину ушёл сразу.
-func TestIOServiceRoutes(t *testing.T) {
-	a, _ := testIOApp(t)
-	var logged bytes.Buffer
-	a.log = slog.New(slog.NewTextHandler(&logged, nil))
-	s := testIOService(t, a)
-	cfg := iowatch.Default()
-	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
-	cfg.DayAlertMin = cfg.AlertMin
-	cfg.DayStartHour, cfg.DayEndHour = 0, 24
-	s.cfg = cfg
-	s.setRoute(cfg)
-	base := time.Now().Truncate(time.Second)
-	jobs := func() []ioTicketJob {
-		var out []ioTicketJob
-		for {
-			select {
-			case j := <-s.tickets.queue:
-				out = append(out, j)
-			default:
-				return out
-			}
-		}
-	}
-	letters := func() int {
-		t.Helper()
-		s.letters.Wait() // письма — своими горутинами
-		return strings.Count(logged.String(), "написал бы")
-	}
-	ready := func(c iowatch.Case) { s.routeReadyMachineCases(c.End.Add(userFreezeOverlapWindow)) }
-	c := alertCase(base, 1900)
-	s.closed(c)
-	ready(c)
-	quiet := alertCase(base, 5000)
-	quiet.Quiet = true
-	s.closed(quiet)
-	ready(quiet)
-	capped := alertCase(base, 12600)
-	capped.Capped = true
-	s.closed(capped)
-	ready(capped)
-	if n, j := letters(), jobs(); n != 0 || len(j) != 0 || len(s.cases) != 3 {
-		t.Fatalf("не в маршрут: писем %d, тикетов %d, случаев %d", n, len(j), len(s.cases))
-	}
-	c = alertCase(base, 3000)
-	s.closed(c)
-	ready(c)
-	if n, j := letters(), jobs(); n != 0 || len(j) != 1 || j[0].owner != "sess7" || j[0].class != "dd" || j[0].tk == "" {
-		t.Fatalf("короткий: писем %d, тикеты %+v", n, j)
-	}
-	c = alertCase(base.Add(time.Minute), 12000)
-	s.closed(c)
-	ready(c)
-	if n, j := letters(), jobs(); n != 1 || !strings.Contains(logged.String(), "to=lead") || len(j) != 1 || j[0].why != ioroute.WhyOffline {
-		t.Fatalf("длинный, хозяин не в сети: писем %d, тикеты %+v, журнал:\n%s", n, j, logged.String())
-	}
-	c = alertCase(base.Add(2*time.Minute), 12000)
-	s.closed(c)
-	ready(c)
-	if n, j := letters(), jobs(); n != 1 || s.route.Pending() != 1 || len(j) != 1 || len(j[0].cases) != 1 {
-		t.Fatalf("в паузе: писем %d, ждёт %d, тикеты %+v", n, s.route.Pending(), j)
-	}
-	s.act(s.route.Tick(base.Add(2 * time.Hour)))
-	if n, j := letters(), jobs(); n != 1 || len(j) != 0 || s.route.Pending() != 0 {
-		t.Fatalf("конец паузы, вред кончился (случай уже в тикете): писем %d, тикеты %+v", n, j)
-	}
-}
-
-// Письмо живой сессии в режиме alert доходит; сбоя в журнале нет.
-func TestIOSendAlive(t *testing.T) {
-	a, _ := testIOApp(t)
-	var logged bytes.Buffer
-	a.log = slog.New(slog.NewTextHandler(&logged, nil))
-	cfg := iowatch.Default()
-	cfg.Mode, cfg.Lead = iowatch.ModeAlert, "lead"
-	got := liveLead(t, a)
-	act := ioroute.Action{Kind: ioroute.Letter, To: "lead", Why: ioroute.WhyNoOwner}
-	a.ioSend(cfg, "lead", ioGuideKind(act.Why), string(act.Why), ioRouteLetter(act, []iowatch.Case{alertCase(time.Now().Add(-time.Minute), 12500)}, cfg.AlertMin.D(), nil), 12500)
-	if msg := <-got; !strings.Contains(msg, "хозяина виновника нет") || !strings.Contains(msg, "dd(2)") || strings.Contains(logged.String(), "level=WARN") {
-		t.Fatalf("письмо лиду %.300q, журнал:\n%s", msg, logged.String())
-	}
 }
 
 // Сводки переживают перезапуск: остановка пишет файл, старт читает; старше cases_keep — не берутся;
@@ -519,171 +400,6 @@ func TestReportUntilWhoAndReadersOfLongest(t *testing.T) {
 	}
 }
 
-func TestReportSeparatesUserFreezeFromMachineSummaryAndKindFilter(t *testing.T) {
-	a, out := testIOApp(t)
-	path := filepath.Join(t.TempDir(), "cases.jsonl")
-	base := time.Now().Add(-time.Hour).Truncate(time.Minute)
-	machine := alertCase(base, 3000)
-	age := int64(400)
-	user := iowatch.Case{Start: base.Add(time.Minute), End: base.Add(time.Minute), DurMS: 9000,
-		UserFreeze: &iowatch.UserFreeze{Sources: []iowatch.UserFreezeSource{{Kind: "kwin", At: base.Add(time.Minute)}}, InputAgeMS: &age}}
-	if err := iowatch.SaveCases(path, []iowatch.Case{machine, user}); err != nil {
-		t.Fatal(err)
-	}
-	report := func(args ...string) (iowatch.Summary, string) {
-		t.Helper()
-		out.Reset()
-		if err := a.ioCmd(context.Background(), append([]string{"report", "-file", path, "-json"}, args...)); err != nil {
-			t.Fatal(err)
-		}
-		var sum iowatch.Summary
-		if err := json.Unmarshal(out.Bytes(), &sum); err != nil {
-			t.Fatal(err)
-		}
-		return sum, out.String()
-	}
-	all, _ := report()
-	if all.Total != 1 || len(all.Cases) != 1 || all.Cases[0].UserFreeze != nil || all.UserFreezeTotal != 1 || len(all.UserFreezeCases) != 1 {
-		t.Fatalf("mixed report contaminated machine summary: total=%d cases=%+v user=%d/%d", all.Total, all.Cases, all.UserFreezeTotal, len(all.UserFreezeCases))
-	}
-	users, _ := report("-kind", "user")
-	if users.Total != 0 || len(users.Cases) != 0 || users.UserFreezeTotal != 1 || len(users.UserFreezeCases) != 1 {
-		t.Fatalf("user kind report = total %d cases %d user %d/%d", users.Total, len(users.Cases), users.UserFreezeTotal, len(users.UserFreezeCases))
-	}
-	machines, _ := report("-kind", "machine")
-	if machines.Total != 1 || len(machines.Cases) != 1 || machines.UserFreezeTotal != 0 || len(machines.UserFreezeCases) != 0 {
-		t.Fatalf("machine kind report = total %d cases %d user %d/%d", machines.Total, len(machines.Cases), machines.UserFreezeTotal, len(machines.UserFreezeCases))
-	}
-	out.Reset()
-	if err := a.ioCmd(context.Background(), []string{"report", "-file", path}); err != nil {
-		t.Fatal(err)
-	}
-	text := out.String()
-	if !strings.Contains(text, "фризы пользователя: 1") || !strings.Contains(text, "Случаи фриза") || strings.Contains(text, "самые длинные:\n- "+user.Start.Format("02.01 15:04:05")) {
-		t.Fatalf("text report did not keep user freeze outside machine cases:\n%s", text)
-	}
-}
-
-func TestUserFreezeReportLegacyAndMissingData(t *testing.T) {
-	const legacy = `{"start":"2026-12-12T19:56:08+01:00","end":"2026-12-12T19:56:08+01:00","user_freeze":{"machine":[{"at":"2026-12-12T19:56:08+01:00","swapin":12231}],"snapshot_complete":true}}`
-	var c iowatch.Case
-	if err := json.Unmarshal([]byte(legacy), &c); err != nil {
-		t.Fatal(err)
-	}
-	check := func(want []string, absent ...string) {
-		t.Helper()
-		var out bytes.Buffer
-		writeUserFreezeCase(&out, &c)
-		for _, text := range []string{out.String(), (&ioService{}).freezeLetterText("", &c)} {
-			for _, part := range want {
-				if !strings.Contains(text, part) {
-					t.Errorf("missing %q: %s", part, text)
-				}
-			}
-			for _, part := range append(absent, "своп in/out", "01.01 00:00:00") {
-				if strings.Contains(text, part) {
-					t.Errorf("unexpected %q: %s", part, text)
-				}
-			}
-		}
-	}
-	check([]string{"Детальные данные окна не сохранены", "своп in 12231 стр"}, "нет кандидатов")
-	uf := c.UserFreeze
-	uf.Evidence = &iowatch.UserFreezeEvidence{From: c.Start, To: c.End}
-	check([]string{"жертвы swap-in по cgroup: нет данных", "majflt процессов: нет данных", "swap-out по cgroup: нет данных", "нет кандидатов за 24 ч"}, "не сохранены")
-	uf.EvictorLoadError = "повреждение файла"
-	check([]string{"Ошибка загрузки сводки вытеснений: повреждение файла"}, "нет кандидатов")
-	uf.EvictorLoadError = ""
-	uf.EvictorTimesMissing = true
-	check([]string{"время вкладов не сохранялось"}, "нет кандидатов")
-	uf.EvictorTimesMissing = false
-	// 0cab8eb5 recorded the hour range, without a timestamp for each candidate.
-	if err := json.Unmarshal([]byte(`[{"cgroup":"/old","matched_swap":2097152,"from":"2026-12-12T18:00:00+01:00","to":"2026-12-12T19:00:00+01:00"}]`), &uf.Evictors); err != nil {
-		t.Fatal(err)
-	}
-	check([]string{"время вкладов не сохранялось", "попадание в окно неизвестно"}, "/old", "до конца фриза", "нет кандидатов")
-	uf.Evictors = append(uf.Evictors, iowatch.UserFreezeEvictor{Cgroup: "/timed", At: c.End, Matched: 1 << 20})
-	check([]string{"время вкладов не сохранялось", "/timed: совпало 1.0 МиБ", "до конца фриза"}, "/old", "нет кандидатов")
-}
-
-func TestUserFreezeLeadLetterSharesLimitAcrossEpisodes(t *testing.T) {
-	for _, tc := range []struct {
-		name            string
-		count, duration int
-	}{
-		{"after-pause", 4, 0},
-		{"long-freeze", 1, 100},
-		{"compact", 12, 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			a, _ := testIOApp(t)
-			var log bytes.Buffer
-			a.log = slog.New(slog.NewJSONHandler(&log, nil))
-			s := testIOService(t, a)
-			s.cfg = iowatch.Default()
-			s.cfg.Mode, s.cfg.Lead = iowatch.ModeLog, "lead"
-			act := ioroute.Action{Kind: ioroute.Letter, To: "lead", Why: ioroute.WhyAfter}
-			base := time.Date(2026, 12, 12, 19, 56, 0, 0, time.Local)
-			for i := range tc.count {
-				start := base.Add(time.Duration(i) * time.Minute)
-				end := start.Add(time.Duration(tc.duration) * time.Second)
-				uf := &iowatch.UserFreeze{SnapshotComplete: true, Evidence: &iowatch.UserFreezeEvidence{From: start.Add(-20 * time.Second), To: end.Add(20 * time.Second),
-					CgroupSwapIn:  []iowatch.Ranked{{Name: fmt.Sprintf("victim-%02d", i), Value: 300}},
-					ProcessMajflt: []iowatch.Ranked{{Name: fmt.Sprintf("chrome(%d)", i), Value: 11}}},
-					Evictors: []iowatch.UserFreezeEvictor{{Cgroup: fmt.Sprintf("/agent-%02d", i), At: start, Matched: 8 << 20}}}
-				for j := -20; j <= tc.duration+20; j++ {
-					uf.Machine = append(uf.Machine, iowatch.MachineSecond{At: start.Add(time.Duration(j) * time.Second), SwapIn: int64(100 + j), SwapOut: new(int64(7))})
-				}
-				s.cases = append(s.cases, iowatch.Case{Start: start, End: end, UserFreeze: uf})
-				act.Cases = append(act.Cases, userFreezeCase(&s.cases[i], "", nil, -1))
-			}
-			s.act([]ioroute.Action{act})
-			s.letters.Wait()
-			var sent struct{ Message, To string }
-			if err := json.Unmarshal(log.Bytes(), &sent); err != nil || sent.To != "lead" {
-				t.Fatalf("letter: %s (%v)", log.String(), err)
-			}
-			msg := sent.Message
-			if truncateJSON(msg, ioLetterMax) != msg || !strings.Contains(msg, "письмо сокращено") || strings.Count(msg, "фриз пользователя") != tc.count {
-				t.Fatalf("unbalanced summary (%d bytes): %s", jsonTextSize(msg), msg)
-			}
-			for i, rc := range act.Cases {
-				want := []string{"фриз пользователя " + rc.Start.Format(time.RFC3339), fmt.Sprintf("victim-%02d", i), fmt.Sprintf("chrome(%d)", i), fmt.Sprintf("/agent-%02d", i)}
-				want = append(want, fmt.Sprintf("%s: своп in/out %d/7 стр", rc.End.Format("15:04:05"), 100+tc.duration))
-				for _, part := range want {
-					if !strings.Contains(msg, part) {
-						t.Fatalf("missing %q in letter: %s", part, msg)
-					}
-				}
-				if strings.Contains(rc.Text, "victim-") || len(s.cases[i].UserFreeze.Machine) != 41+tc.duration {
-					t.Fatalf("letter shortened original case: %+v", rc)
-				}
-			}
-		})
-	}
-}
-
-func TestUserFreezeReportLeadExcerptLeavesRouteTextIntact(t *testing.T) {
-	at := time.Date(2026, 12, 12, 19, 56, 8, 0, time.Local)
-	uf := &iowatch.UserFreeze{SnapshotComplete: true, Evidence: &iowatch.UserFreezeEvidence{From: at, To: at}}
-	for _, name := range []string{"one", "two", "three", "four"} {
-		uf.Evictors = append(uf.Evictors, iowatch.UserFreezeEvictor{Cgroup: "/" + name, At: at, Matched: 1 << 20})
-		uf.Evidence.CgroupSwapIn = append(uf.Evidence.CgroupSwapIn, iowatch.Ranked{Name: name, Value: 2})
-	}
-	s := ioService{cases: []iowatch.Case{{Start: at.Add(-time.Second), End: at, UserFreeze: uf}}}
-	rc := []ioroute.Case{{Start: at, UserFreeze: true, Text: "freeze"}, {Start: at, Text: "machine"}, {Start: at.Add(time.Hour), UserFreeze: true, Text: "other"}}
-	got := s.leadLetterCases(rc)
-	if rc[0].Text != "freeze" || !strings.HasPrefix(got[0].Text, "freeze\n") || !strings.Contains(got[0].Text, "/three:") || strings.Contains(got[0].Text, "four") ||
-		got[1].Text != "machine" || got[2].Text != "other" {
-		t.Fatalf("lead letter = %+v, source = %+v", got, rc)
-	}
-	var report bytes.Buffer
-	writeUserFreezeCase(&report, &s.cases[0])
-	if !strings.Contains(report.String(), "four: 2 стр") || !strings.Contains(report.String(), "/four:") {
-		t.Fatalf("report truncated by letter limit: %s", report.String())
-	}
-}
-
 // Старые снимки событий — через тот же Recorder в сводки; в файл службы — только при остановленной
 // службе (в тесте её нет), с -remove снимки удаляются, ручные остаются. Не файл службы — службу не спрашивают:
 // systemctl в PATH подменён и оставляет метку.
@@ -871,24 +587,6 @@ func TestIOStepNotesPassEveryMinute(t *testing.T) {
 	}
 }
 
-func TestIOCaseSeparatesCappedAndNeighbors(t *testing.T) {
-	c := alertCase(time.Now(), 40000)
-	c.OutsideIdleMS = 700
-	c.Culprits.CappedIdle = []iowatch.Ranked{{Name: "reader.service", Value: 32000}}
-	c.Culprits.OutsideIdle = []iowatch.Ranked{{Name: "browser.service", Value: 700}}
-	c.Culprits.OutsideMajflt = []iowatch.Ranked{{Name: "browser.service", Value: 12}}
-	c.Culprits.OutsideSwapIn = []iowatch.Ranked{{Name: "browser.service", Value: 30}}
-	text, _ := ioAlertText([]iowatch.Case{c}, time.Second)
-	if strings.Contains(text, "не фриз машины") {
-		t.Fatalf("фриз ошибочно назван не фризом: %s", text)
-	}
-	for _, want := range []string{"reader.service", "browser.service", "простой вне потолка", "majflt вне потолка", "своп in вне потолка"} {
-		if !strings.Contains(text, want) {
-			t.Errorf("в письме нет %q: %s", want, text)
-		}
-	}
-}
-
 func TestIOCaseIncludesProcessCommand(t *testing.T) {
 	c := alertCase(time.Date(2026, 10, 31, 12, 0, 0, 0, time.Local), 7400)
 	c.Culprits.ProcWrite = []iowatch.Ranked{{Name: "dd(10)", Value: 40}, {Name: "cp(12)", Value: 30}, {Name: "rg(13)", Value: 20}, {Name: "tar(14)", Value: 10}}
@@ -900,24 +598,12 @@ func TestIOCaseIncludesProcessCommand(t *testing.T) {
 		"tar(14)": {Cmdline: "tar cf x"},
 		"cat(11)": {Cmdline: "cat input"},
 	}
-	var b strings.Builder
-	writeIOCase(&b, &c, 5)
-	text := b.String()
-	for _, want := range []string{"  cmd dd(10): dd --write (в /workspace/project)\n", "  cmd cp(12): cp a b\n", "  cmd rg(13): rg needle\n", "  cmd cat(11): cat input\n"} {
-		if !strings.Contains(text, want) {
-			t.Errorf("нет %q:\n%s", want, text)
-		}
-	}
-	if strings.Contains(text, "tar cf x") {
-		t.Errorf("команда четвёртого процесса — только у топ-3:\n%s", text)
-	}
-
 	// aguard io report: под самыми длинными случаями — команды топ-3 записи; случай без команд (до 31.10) — без строки процессов.
 	old := alertCase(time.Date(2026, 10, 30, 12, 0, 0, 0, time.Local), 3000)
 	old.Culprits.ProcWrite = []iowatch.Ranked{{Name: "go(5)", Value: 10}}
-	b.Reset()
+	var b strings.Builder
 	writeIOReport(&b, &iowatch.Summary{Total: 2, Cases: []iowatch.Case{c, old}, Min: 1000})
-	text = b.String()
+	text := b.String()
 	for _, want := range []string{"  cmd dd(10): dd --write (в /workspace/project)\n", "  cmd rg(13): rg needle\n"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("итог без команды %q:\n%s", want, text)
@@ -951,7 +637,7 @@ func TestIOCaseLineShowsLowIocostVRate(t *testing.T) {
 	}
 }
 
-func TestCloneWriterAppearsInReportAndAlertLine(t *testing.T) {
+func TestCloneWriterAppearsInReportLine(t *testing.T) {
 	c := iowatch.Case{Start: time.Now(), Culprits: &iowatch.Culprit{CloneWriters: []iowatch.CloneWriter{
 		{Name: "python3(42)", WChar: 300 << 20},
 	}, CloneWriterOthers: 1}}
@@ -959,10 +645,6 @@ func TestCloneWriterAppearsInReportAndAlertLine(t *testing.T) {
 	if !strings.Contains(line, "вероятно, клон файлов (copy_file_range): python3(42) и ещё 1 процесса") ||
 		!strings.Contains(line, "так виден только клон через copy_file_range") {
 		t.Fatalf("report line missing clone attribution: %s", line)
-	}
-	alert, _ := ioAlertText([]iowatch.Case{c}, time.Second)
-	if !strings.Contains(alert, line) {
-		t.Fatalf("alert does not include report attribution: %s", alert)
 	}
 	c.Culprits.CloneWriters[0].RChar = 200 << 20
 	if line := ioCaseLine(&c); !strings.Contains(line, "возможно, клон файлов") {
@@ -983,34 +665,15 @@ func TestWriteIOSeriesShowsVRateAndUnknown(t *testing.T) {
 	}
 }
 
-func TestIOCaseFsyncAndKernel(t *testing.T) {
+func TestIOCaseLineNamesForeignFirst(t *testing.T) {
 	c := alertCase(time.Date(2026, 10, 30, 12, 15, 12, 0, time.Local), 7400)
-	c.Culprits.CgroupWrite = []iowatch.Ranked{{Name: "postgresql.service", Value: 870 << 20}, {Name: "sess7", Value: 300 << 20}}
-	c.Culprits.CgroupWrite = append(c.Culprits.CgroupWrite, iowatch.Ranked{Name: "systemd-journald.service", Value: 2 << 20})
-	c.Culprits.CgroupOwn = map[string]int64{"postgresql.service": 5 << 20, "sess7": 290 << 20}
 	c.Culprits.Foreign = iowatch.Ranked{Name: "docker.service", Value: 900 << 20}
-	c.Culprits.CgroupDirty = []iowatch.Ranked{{Name: "sess7", Value: 290 << 20}}
-	c.Culprits.DeviceWrite, c.Culprits.KernelWrite = 1900<<20, 730<<20
-	var b strings.Builder
-	writeIOCase(&b, &c, 3)
-	text := b.String()
-	for _, want := range []string{"запись диска за окно 1900 МБ, из них фон ядра 730 МБ", "запись процессов по cgroup: sess7 290 МБ",
-		"postgresql.service 870 МБ (своих 5 — коммит btrfs по её fsync), sess7 300 МБ, systemd-journald.service 2 МБ (процессы чужого uid — своя запись не видна)\n"} {
-		if !strings.Contains(text, want) {
-			t.Errorf("нет %q:\n%s", want, text)
-		}
-	}
-	b.Reset() // своих 0 — процессы cgroup не попали в топ шага: доли не знаем, пометки нет
-	writeIOCgroupWrite(&b, []iowatch.Ranked{{Name: "sess8", Value: 100 << 20}}, map[string]int64{"sess8": 0})
-	if b.String() != "запись cgroup (io.stat): sess8 100 МБ\n" {
-		t.Errorf("своих 0: %q", b.String())
-	}
 	if line := ioCaseLine(&c); !strings.Contains(line, "чужая cgroup docker.service (чужой uid, I/O по io.stat): 900 МБ; главная cgroup sess7") {
 		t.Errorf("шапка не называет чужую cgroup первой: %s", line)
 	}
 }
 
-func TestIOCaseCleanerAttributionAndAlertRecipient(t *testing.T) {
+func TestIOCaseCleanerAttribution(t *testing.T) {
 	base := time.Date(2026, 11, 3, 1, 20, 0, 0, time.Local)
 	c := alertCase(base, 2100)
 	c.Culprits.MainValue = 100 << 20
@@ -1027,34 +690,9 @@ func TestIOCaseCleanerAttributionAndAlertRecipient(t *testing.T) {
 	if got := ioCaseAttribution(&c); got != "главная cgroup sess7" {
 		t.Fatalf("без перевеса ядра должна остаться главная cgroup: %s", got)
 	}
-	c.Culprits.MainValue = 100 << 20
-	var detail strings.Builder
-	writeIOCase(&detail, &c, 3)
-	if !strings.Contains(detail.String(), "CPU btrfs-cleaner за окно: 2000 мс") {
-		t.Fatalf("разбор не содержит CPU cleaner:\n%s", detail.String())
-	}
-
-	// Удаление снапшотов — случай без хозяина (фриз 11.11 01:21:33: тикет farm-test у llmark при 6 МБ чтения
-	// главной и 2166 МБ фона ядра): несрочный — только в сводку, срочный — письмо лиду, тикета хозяину главной нет.
-	a, _ := testIOApp(t)
-	cfg := iowatch.Default()
-	cfg.Lead = "lead"
-	rc, err := a.ioOwners(&cfg).routeCase(&c)
-	if err != nil || rc.Owner != "" || rc.Class != "btrfs-snapshot" || !rc.Generic {
-		t.Fatalf("снапшоты с главной: %+v %v", rc, err)
-	}
-	r := ioroute.New(cfg.Route())
-	if acts := r.Route(rc, func(string) bool { return true }); len(acts) != 1 || acts[0].Kind != ioroute.Summary || acts[0].Class != "btrfs-snapshot" {
-		t.Fatalf("несрочные снапшоты — только сводка: %+v", acts)
-	}
-	rc.DurMS = cfg.Route().UrgentMin.Milliseconds()
-	acts := r.Route(rc, func(string) bool { return true })
-	if len(acts) != 1 || acts[0].Kind != ioroute.Letter || acts[0].To != "lead" || acts[0].Why != ioroute.WhyNoOwner {
-		t.Fatalf("срочные снапшоты: %+v", acts)
-	}
 }
 
-func TestIOCaseAttributionWithoutMainAndReadMostlyAlert(t *testing.T) {
+func TestIOCaseAttributionWithoutMainAndReadMostly(t *testing.T) {
 	base := time.Date(2026, 11, 3, 1, 20, 0, 0, time.Local)
 	c := alertCase(base, 2100)
 	c.Culprits.Main = ""
@@ -1062,10 +700,6 @@ func TestIOCaseAttributionWithoutMainAndReadMostlyAlert(t *testing.T) {
 	c.Culprits.KernelWrite = 500 << 20
 	if got, want := ioCaseAttribution(&c), "фон ядра (writeback, коммит btrfs): 500 МБ, 0% записи устройства"; got != want {
 		t.Fatalf("подпись фона ядра без главной: %q, want %q", got, want)
-	}
-	alertText, _ := ioAlertText([]iowatch.Case{c}, time.Second)
-	if !strings.Contains(alertText, "фон ядра (writeback, коммит btrfs)") || strings.Contains(alertText, "главная cgroup") {
-		t.Fatalf("текст письма без главной не содержит подпись ядра или содержит пустую главную: %q", alertText)
 	}
 	c.Culprits.KernelWrite = 0
 	c.Culprits.CgroupSwapIn = []iowatch.Ranked{{Name: "victim-a", Value: 30}, {Name: "victim-b", Value: 20}, {Name: "victim-c", Value: 10}, {Name: "victim-d", Value: 1}}
@@ -1080,42 +714,15 @@ func TestIOCaseAttributionWithoutMainAndReadMostlyAlert(t *testing.T) {
 	if got := ioCaseAttribution(&c); !strings.HasPrefix(got, "удаление снапшотов btrfs (") || strings.Contains(got, "главная cgroup") {
 		t.Fatalf("снапшоты без главной: %q", got)
 	}
-	alertText, _ = ioAlertText([]iowatch.Case{c}, time.Second)
-	if !strings.Contains(alertText, "удаление снапшотов btrfs (") || strings.Contains(alertText, "главная cgroup") {
-		t.Fatalf("текст письма о снапшотах без главной: %q", alertText)
-	}
-	kernelCase := alertCase(base.Add(time.Second), 1800)
-	kernelCase.Culprits.Main, kernelCase.Culprits.MainValue = "", 0
-	kernelCase.Culprits.KernelWrite, kernelCase.Culprits.CleanerMS = 200<<20, 0
-	alertText, _ = ioAlertText([]iowatch.Case{c, kernelCase}, time.Second)
-	if !strings.Contains(alertText, "удаление снапшотов btrfs (") || !strings.Contains(alertText, "фон ядра (writeback, коммит btrfs)") || strings.Contains(alertText, "главная cgroup") {
-		t.Fatalf("письмо без главных не содержит обе подписи или содержит пустую главную: %q", alertText)
-	}
-	snapApp, _ := testIOApp(t)
-	if o := routeOwner(t, snapApp, c); o != "" {
-		t.Fatalf("снапшоты без главной отправлены не только лиду: хозяин %q", o)
-	}
 
 	c = alertCase(base, 2100)
 	c.Culprits.MainRead, c.Culprits.MainWrite = 200, 100
 	if got, want := ioCaseAttribution(&c), "главная cgroup sess7 (в основном чтение)"; got != want {
 		t.Fatalf("подпись читающей главной: %q, want %q", got, want)
 	}
-	a, _ := testIOApp(t)
-	if o := routeOwner(t, a, c); o != "" {
-		t.Fatalf("читающей главной отправлено письмо сессии: хозяин %q", o)
-	}
-	c.Culprits.MainWrite = 200 // запись равна чтению — адресат сессии сохраняется
-	if o := routeOwner(t, a, c); o != "sess7" {
-		t.Fatalf("пишущей главной не отправлено письмо сессии: хозяин %q", o)
-	}
-	c.Culprits.MainWrite = 201 // запись строго больше чтения
-	if o := routeOwner(t, a, c); o != "sess7" {
-		t.Fatalf("главной с записью больше чтения не отправлено письмо сессии: хозяин %q", o)
-	}
 }
 
-func TestIOCaseForeignWithoutMainAttributionAndRecipient(t *testing.T) {
+func TestIOCaseForeignWithoutMainAttribution(t *testing.T) {
 	c := alertCase(time.Now(), 2100)
 	c.Culprits.Main = ""
 	c.Culprits.MainValue = 0
@@ -1124,10 +731,6 @@ func TestIOCaseForeignWithoutMainAttributionAndRecipient(t *testing.T) {
 	want := "чужая cgroup postgresql.service (чужой uid, I/O по io.stat): 12 МБ"
 	if got := ioCaseAttribution(&c); got != want {
 		t.Fatalf("подпись чужой cgroup без главной: %q, want %q", got, want)
-	}
-	a, _ := testIOApp(t)
-	if o := routeOwner(t, a, c); o != "" {
-		t.Fatalf("чужая cgroup без главной отправлена не только лиду: хозяин %q", o)
 	}
 }
 
@@ -1160,11 +763,6 @@ func TestIOCaseOldJSONWithoutMainMeasures(t *testing.T) {
 func TestIOCaseSwapInLabelsIdentifyVictims(t *testing.T) {
 	c := alertCase(time.Now(), 2100)
 	c.Culprits.CgroupSwapIn = []iowatch.Ranked{{Name: "victim", Value: 25}}
-	var detail strings.Builder
-	writeIOCase(&detail, &c, 3)
-	if !strings.Contains(detail.String(), "жертвы вытеснения: victim 25 стр") || strings.Contains(detail.String(), "своп cgroup") {
-		t.Fatalf("разбор не обозначает swap-in как жертву вытеснения:\n%s", detail.String())
-	}
 	var report strings.Builder
 	writeIOReport(&report, &iowatch.Summary{Total: 1, Cases: []iowatch.Case{c}, Culprits: iowatch.SumCulprit{
 		CgroupSwapIn: []iowatch.RankedCases{{Name: "victim", Value: 25, Cases: 1}},
@@ -1220,29 +818,6 @@ func TestIOCaseAttribution(t *testing.T) {
 	}
 }
 
-// Перечитка конфига на ходу (owners, пороги маршрута) — сразу, без перезапуска демона: таблица хозяев служб
-// добавлена после выкатки 08.11 17:03 и до перезапуска не работала.
-func TestIOReconfigureRefreshesRoute(t *testing.T) {
-	a, _ := testIOApp(t)
-	s := testIOService(t, a)
-	s.cfg = iowatch.Default()
-	s.rec = iowatch.NewRecorder(s.cfg)
-	s.setRoute(s.cfg)
-	next := s.cfg
-	next.Owners = map[string]string{"adream.service": "dream-master"}
-	next.UrgentMin = policy.Duration(30 * time.Second)
-	s.reconfigure(s.gen, next, nil)
-	if s.owners.units["adream.service"] != "dream-master" {
-		t.Fatalf("owners после перечитки: %v", s.owners.units)
-	}
-	c := ioroute.Case{Start: time.Now().Add(-12 * time.Second), End: time.Now(), DurMS: 12000, Owner: "dream-master", Class: "adream"}
-	for _, act := range s.route.Route(c, func(string) bool { return true }) {
-		if act.Kind == ioroute.Letter {
-			t.Fatalf("12 с при urgent_min 30s — письмо: %+v", act)
-		}
-	}
-}
-
 func TestIOReconfigureRestartsForDetailIdle(t *testing.T) {
 	a, _ := testIOApp(t)
 	s := testIOService(t, a)
@@ -1254,33 +829,6 @@ func TestIOReconfigureRestartsForDetailIdle(t *testing.T) {
 	s.reconfigure(s.gen, next, nil)
 	if !s.restarted {
 		t.Fatal("смена detail_idle должна перестраивать цикл замера")
-	}
-}
-
-// Хозяин не в сети при маршруте сохраняется в случае (owner_offline) и переживает перезапуск: засев не решает по
-// сессиям в сети сейчас.
-func TestIOOwnerOfflineSavedForSeed(t *testing.T) {
-	a, _ := testIOApp(t)
-	s := testIOService(t, a)
-	cfg := iowatch.Default()
-	cfg.Mode, cfg.Lead = iowatch.ModeLog, "lead"
-	s.cfg = cfg
-	s.setRoute(cfg)
-	// Вчера в полдень: ночной случай (до day_start_hour) письма не ждёт, и с time.Now() тест падал ночью.
-	y, m, d := time.Now().AddDate(0, 0, -1).Date()
-	c := alertCase(time.Date(y, m, d, 12, 0, 0, 0, time.Local), 12000) // хозяин sess7 не в реестре
-	s.closed(c)
-	s.routeReadyMachineCases(c.End.Add(userFreezeOverlapWindow))
-	if len(s.cases) != 1 || !s.cases[0].OwnerOffline {
-		t.Fatalf("owner_offline не записан: %+v", s.cases)
-	}
-	if err := iowatch.SaveCases(s.path, s.kept(time.Now())); err != nil {
-		t.Fatal(err)
-	}
-	next := testIOService(t, a)
-	next.load()
-	if len(next.cases) != 1 || !next.cases[0].OwnerOffline {
-		t.Fatalf("после перезапуска: %+v", next.cases)
 	}
 }
 

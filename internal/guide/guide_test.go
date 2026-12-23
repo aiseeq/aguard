@@ -229,7 +229,7 @@ func TestLetterRegistryMatchesSendCalls(t *testing.T) {
 	}
 	used := map[string]bool{}
 	calledMaps := map[string]bool{}
-	mapFns := map[string]bool{"queueGuideKind": true, "ioGuideKind": true, "nightGuideKind": true, "codexGuideKind": true, "remoteGuideKind": true, "bgtaskGuideKind": true, "sigguardGuideKind": true, "claudeTmpGuideKind": true, "btrfsGuideKind": true, "livenessGuideKind": true, "ticketNoteGuideKind": true, "forkguardLetterKind": true}
+	mapFns := map[string]bool{"queueGuideKind": true, "nightGuideKind": true, "codexGuideKind": true, "remoteGuideKind": true, "bgtaskGuideKind": true, "sigguardGuideKind": true, "claudeTmpGuideKind": true, "btrfsGuideKind": true, "livenessGuideKind": true, "forkguardLetterKind": true}
 	named := namedKinds(t, fset, filepath.Join(root, "cmd", "aguard"))
 	for _, path := range goFiles(t, filepath.Join(root, "cmd", "aguard"), false) {
 		file := parseFile(t, fset, path)
@@ -479,7 +479,7 @@ func isSendFunction(name string) bool {
 }
 
 func TestGuideHasAllObserverSections(t *testing.T) {
-	want := []string{"bgtask", "remote", "orphans", "night", "disk", "disk, track", "names_table", "io_route", "codex", "tmp", "cpu", "ceiling", "sigguard", "selinux", "said", "queue", "claude-tmp", "btrfs", "liveness", "forkguard", "restart"}
+	want := []string{"bgtask", "remote", "orphans", "night", "disk", "disk, track", "names_table", "codex", "tmp", "cpu", "ceiling", "sigguard", "selinux", "said", "queue", "claude-tmp", "btrfs", "liveness", "forkguard", "restart"}
 	seen := map[string]bool{}
 	for _, x := range Letters() {
 		seen[x.Observer] = true
@@ -665,11 +665,10 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 			"cmd/aguard/cpu.go:cpuRemote", "cmd/aguard/cpu.go:cpuSSH", "cmd/aguard/cpu.go:dockerNames", "cmd/aguard/resource_days.go:resourceEnded", "cmd/aguard/queue.go:writeQueueTicketNote", "cmd/aguard/queue.go:ticketFileTracked", "cmd/aguard/queue.go:queueTicketsWithTable", "cmd/aguard/queue.go:queueTicketsProject",
 			"cmd/aguard/queue_wake.go:nextForQueue", "cmd/aguard/queue_wake.go:wakeCandidates", "cmd/aguard/queue_wake.go:workerOwners", "cmd/aguard/queue_external.go:readQueueExternal",
 			"cmd/aguard/cpu_stray.go:readStrays", "internal/orphans/stop.go:podmanStop",
-			"cmd/aguard/night.go:nightPauseHolds", "cmd/aguard/io_sudo.go:readJournal",
+			"cmd/aguard/night.go:nightPauseHolds",
 			"cmd/aguard/ceiling.go:setCeiling", "cmd/aguard/io.go:ioSignal",
 			"cmd/aguard/night_fallback.go:start", "cmd/aguard/night_fallback.go:status", "cmd/aguard/night_fallback.go:tail", "cmd/aguard/night_fallback.go:clean",
 			"cmd/aguard/io_bench.go:startBenchChild", "cmd/aguard/io_bench.go:Stop",
-			"cmd/aguard/user_freeze.go:seedJournalCursor", "cmd/aguard/user_freeze.go:followKwinJournal", "cmd/aguard/user_freeze.go:followKwinJournalOnce",
 			"cmd/aguard/forkguard.go:resolveForkguardSSHHost", "cmd/aguard/forkguard.go:forkguardAppendPending",
 			"cmd/aguard/forkguard.go:forkguardPCWorkerDescription",
 		},

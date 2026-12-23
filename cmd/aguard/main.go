@@ -32,7 +32,7 @@
 //     aguard run                                         демон (user-сервис)
 //     aguard orphans tick [-dry-run] [-min-dead 0s]      один проход сирот
 //     aguard tmp tick [-dry-run] | report [-since 24h] | send-test [-to lead] [-dry-run]
-//     aguard memory tick [-dry-run] | report [-since 168h] | evictors [-since 24h] [-top 15] [-json]
+//     aguard memory tick [-dry-run] | report [-since 168h]
 //     aguard memory ceiling [размер] | --default
 //     aguard restart ask -pid N [-name имя]              вопрос, как его задаёт cl
 //     aguard restart wave [-clear [-why TEXT]]            волна перезапусков на новую версию; -clear — снять остановку после исправления
@@ -219,7 +219,6 @@ type app struct {
 	quietRuntime       *quietRuntime
 	pressureAlerts     *pressureAlerts
 	benchIO            benchBackend
-	sudoJournalSource  func(context.Context, string, string, ...string) ([]journalRecord, error)
 	saidModel          func(string, string) said.Model
 	saidWorker         string
 }
@@ -353,7 +352,7 @@ func usage() {
   aguard orphans tick [-dry-run] [-min-dead 0s]
   aguard tmp tick [-dry-run] | report [-since 24h] | send-test [-to lead] [-dry-run]
   aguard track check
-  aguard memory tick [-dry-run] | report [-since 168h] | evictors [-since 24h] [-top 15] [-json]
+  aguard memory tick [-dry-run] | report [-since 168h]
   aguard memory ceiling [размер] | --default
   aguard restart ask -pid N [-name имя]
   aguard restart wave [-clear [-why TEXT]]              волна перезапусков на новую версию Claude Code; -clear — снять остановку, когда исправление установлено
@@ -368,7 +367,6 @@ func usage() {
   aguard cpu underload                              один замер недогрузки каждой машины: порог, живые талоны graft, решение; ничего не слать
   aguard cpu past-load [-admissions F] [-stats F] [-since T] [-until T]
   aguard io report [-since 24h] [-until время] [-who подстрока] [-min 0] [-json] [-file сводки]   прошлые фризы: случаи, виновники
-  aguard io route [-since 168h] [-v] [-file сводки]   маршрут случаев: письма хозяевам и лиду, тикеты; рядом — прежняя рассылка
   aguard io now [-json] | series [-since 1h] [-json]   из службы: сейчас, посекундный ряд
   aguard io bench --variant 'A: <команда>' --variant 'B: <команда>' [--file <проба>] [--runs 3] [--cap 30M] [--dirty-floor 4M] [--unthrottled] [--run-timeout 60s] [--prep-timeout 60s] [--prep-stall 1s] [--wait 0]   сравнение IO в чистом старте
   aguard io record [-for 30s] [-dir папка] | dump | at время [-window 2m] [-dir папка]   ручные снимки: at читает только их — прошлый фриз смотреть через io report и io series
@@ -459,7 +457,7 @@ func (a *app) overloadWindow() string {
 	return a.quietRuntime.overload
 }
 
-// overloadQuiet — идёт ночное окно: письма о перегрузке и фризах (guide.Letter.Overload) молчат.
+// overloadQuiet — идёт ночное окно: письма о перегрузке (guide.Letter.Overload) молчат.
 func (a *app) overloadQuiet(now time.Time) bool { return prune.InWindow(a.overloadWindow(), now) }
 
 func (a *app) loadQuietConfig() error {
@@ -479,6 +477,20 @@ func (a *app) systemBootTime() (time.Time, error) {
 		return a.bootTime()
 	}
 	return proc.BootTime(procRoot)
+}
+
+func (a *app) cgroupRoot() string {
+	if a.cgroupDir != "" {
+		return a.cgroupDir
+	}
+	return "/sys/fs/cgroup"
+}
+
+func (a *app) procRoot() string {
+	if a.procDir != "" {
+		return a.procDir
+	}
+	return "/proc"
 }
 
 func (a *app) systemBootID() (string, error) {

@@ -81,7 +81,7 @@ type Config struct {
 	ForecastWithin policy.Duration `toml:"forecast_within"`
 	Lead           string          `toml:"-"`
 	SendAuth       bool            `toml:"-"`
-	Tk             string          `toml:"-"` // tk для тикетов хозяевам — [io] tk: один на демон
+	Tk             string          `toml:"tk"` // путь к tk: тикеты хозяевам
 }
 
 // defaultFreeMin — 150 ГБ: стоп-линия свободного места на диске (backlog.md, go-build до полки 300–500 ГБ).
@@ -102,6 +102,7 @@ const (
 // Default — значения по умолчанию: пороги по замеру за неделю до 26.10 (docs/design.md, наблюдатель disk).
 func Default() Config {
 	return Config{
+		Tk:   "~/bin/tk",
 		Mode: ModeLog, Interval: policy.Duration(time.Minute), Walk: policy.Duration(time.Hour),
 		WalkChange: 2 << 30, WalkMax: policy.Duration(6 * time.Hour),
 		Roots: []string{"~/.cache", "~/.local/state", "/var/tmp", "~/go/pkg", "~/.claude/projects",

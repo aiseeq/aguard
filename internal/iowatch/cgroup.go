@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/cgroupstats"
-	"github.com/aiseeq/aguard/internal/evictors"
 	"github.com/aiseeq/akit/v2/proc"
 )
 
@@ -139,12 +138,6 @@ func (r *cgroupReader) read(s *Step) (skipped, err error) {
 			}
 			s.Cgroups = append(s.Cgroups, item)
 		}
-		err = r.addMemoryGroup(s, rel, g, item.AnonB)
-		if err != nil {
-			if failed++; first == nil {
-				first = err
-			}
-		}
 	}
 	emptyComplete, emptyFailed, emptyFirst := r.readEmptyPages(s, totals)
 	complete = complete && emptyComplete
@@ -192,14 +185,6 @@ func (r *cgroupReader) readEmptyPages(s *Step, totals *CgroupPageTotals) (comple
 			}
 			continue
 		}
-		if strings.HasPrefix(rel, r.userSlice) {
-			f.anonKnown = m.anonKnown
-			if addErr := r.addMemoryGroup(s, rel, f, m.anon); addErr != nil {
-				if failed++; first == nil {
-					first = addErr
-				}
-			}
-		}
 		if !m.fileDirtyKnown || !m.fileWritebackKnown {
 			complete = false
 		}
@@ -221,30 +206,6 @@ func (r *cgroupReader) readEmptyPages(s *Step, totals *CgroupPageTotals) (comple
 // cgroupActive — правило попадания листа в детальный проход по дельтам.
 func cgroupActive(g Cgroup) bool {
 	return g.ReadBytes|g.WriteBytes|g.ReadOps|g.WriteOps|g.SwapIn|g.SwapOut|g.Majflt|g.IOFullUS|g.MemFullUS|g.CPUUS != 0
-}
-
-// Anon remains a candidate machine-wide. A missing swap reading breaks the
-// pair of samples, so returning counters cannot look like growth from zero.
-func (r *cgroupReader) addMemoryGroup(s *Step, rel string, entry *cgroupEntry, anon int64) error {
-	group := evictors.Group{Path: "/" + rel, Anon: anon, AnonMissing: !entry.anonKnown}
-	var err error
-	if strings.HasPrefix(rel, r.userSlice) {
-		group.Session = isAgentScope(rel)
-		var data []byte
-		if r.buf, data, err = entry.swapCurrent.read(r.buf); err == nil {
-			group.Swap, err = parseIntBytes(bytes.TrimSpace(data))
-		}
-		group.SwapMissing = err != nil
-	}
-	s.memoryGroups = append(s.memoryGroups, group)
-	if missingCgroupFile(err) {
-		entry.swapCurrent.close()
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("memory.swap.current %s: %w", rel, err)
-	}
-	return nil
 }
 
 func missingCgroupFile(err error) bool {

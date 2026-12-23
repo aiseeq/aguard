@@ -29,11 +29,6 @@ func TestIOStatWriterIsNotReportedAsReaderOrPagingVictim(t *testing.T) {
 	if got := ioCaseAttribution(&c); strings.Contains(got, "в основном чтение") {
 		t.Fatalf("подпись писателя io.stat ошибочно говорит о чтении: %q", got)
 	}
-	o := &ioOwnerFinder{units: map[string]string{"docker.service": "docker-master"}}
-	route, err := o.routeCase(&c)
-	if err != nil || route.Owner != "docker-master" || route.Victim {
-		t.Fatalf("маршрут писателя io.stat: %+v err=%v", route, err)
-	}
 }
 
 func TestIOLoadCasesReattributesFile(t *testing.T) {

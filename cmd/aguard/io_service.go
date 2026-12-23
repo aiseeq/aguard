@@ -12,8 +12,6 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/activity"
-	"github.com/aiseeq/aguard/internal/evictors"
-	"github.com/aiseeq/aguard/internal/ioroute"
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/record"
 )
@@ -131,7 +129,6 @@ func runIOSampling(ctx context.Context, cfg iowatch.Config, roots iowatch.Roots,
 		s.disk(disk, devices)
 	}
 	detail.SetGraftHeavyDir(iowatch.GraftHeavyDir(record.RuntimeDir()))
-	detail.SetEvictorThresholds(cfg.EvictorSwapMin, cfg.EvictorAnonMin)
 	var btrfsCommits iowatch.BtrfsCommitSampler
 	btrfsCommits.Root = cfg.BtrfsSysfsRoot
 	var pendingBtrfs ioBtrfsPending
@@ -280,32 +277,27 @@ func readIODetail(r *iowatch.DetailReader, now time.Time) (res ioDetailResult) {
 			res.err = fmt.Errorf("паника детального прохода: %v\n%s", v, debug.Stack())
 		}
 	}()
-	res.step, res.skipped, res.err = r.ReadWithEvictors(now)
+	res.step, res.skipped, res.err = r.Read(now)
 	return res
 }
 
 const (
-	ioReloadEvery      = 10 * time.Second // конфиг перечитывается на ходу
-	ioCleanupEvery     = time.Minute      // старые ручные снимки удаляются
-	ioSaveEvery        = time.Hour        // сводки случаев — копией в файл: на случай падения без остановки
-	ioEvictorSaveEvery = 10 * time.Minute
-	ioWarnEvery        = time.Minute    // одно и то же предупреждение — не чаще
-	ioPassEvery        = time.Minute    // цикл 100 мс — не safePass: проход в учёт отмечает сам, не чаще
-	ioNoDeviceEvery    = 24 * time.Hour // нет диска из device — напоминание раз в сутки
+	ioReloadEvery  = 10 * time.Second // конфиг перечитывается на ходу
+	ioCleanupEvery = time.Minute      // старые ручные снимки удаляются
+	ioSaveEvery    = time.Hour        // сводки случаев — копией в файл: на случай падения без остановки
+
+	ioWarnEvery     = time.Minute    // одно и то же предупреждение — не чаще
+	ioPassEvery     = time.Minute    // цикл 100 мс — не safePass: проход в учёт отмечает сам, не чаще
+	ioNoDeviceEvery = 24 * time.Hour // нет диска из device — напоминание раз в сутки
 
 )
 
 // errIORestart — изменились параметры замера (mode, step, detail, ring, device): цикл строится заново.
 var errIORestart = errors.New("io: параметры замера изменились")
 
-// observerStopWait — сколько run ждёт выхода наблюдателя фриза пользователя: шаг его цикла — секунда, обход cgroup
-// и чтение ввода короче; дольше — остановка не ждёт, открытый эпизод калибровки может не попасть в журнал.
-const observerStopWait = 2 * time.Second
-
-// ioService — наблюдатель io в демоне: сводки случаев фриза в памяти, их копия в файл, письма о
-// длинных случаях, ручной снимок буфера. Всё состояние — у горутины ioLoop; конфиг, чистка, запись
-// файлов и письма идут в своих горутинах и возвращаются через extra: быстрый цикл не ждёт ни диска,
-// ни сокетов.
+// ioService — наблюдатель io в демоне: сводки случаев фриза в памяти, их копия в файл, ручной снимок
+// буфера. Всё состояние — у горутины ioLoop; конфиг, чистка и запись файлов идут в своих горутинах и
+// возвращаются через extra: быстрый цикл не ждёт диска.
 type ioService struct {
 	a          *app
 	ctx        context.Context
@@ -314,7 +306,6 @@ type ioService struct {
 	path       string // сводки случаев
 	coverPath  string // учёт покрытия замера
 	seriesPath string
-	growthPath string
 	cfg        iowatch.Config
 	// Ряд и живое состояние — дольше цикла замера: каждый Recorder получает их через Attach.
 	// live читают и соединения сокета (под своим мьютексом).
@@ -324,59 +315,34 @@ type ioService struct {
 	extra   chan func()
 	saveMu  sync.Mutex
 	saveSeq atomic.Uint64
-	// kwinCursor — место в журнале kwin, дочитанное после фриза, чей случай ещё не на диске; пусто — в файле последнее.
-	kwinCursor          string
-	restart             context.CancelFunc
-	restarted           bool
-	gen                 int // номер цикла замера: итог фоновой работы прошлого цикла не применяется
-	warnings            ioWarningLimiter
-	passAt              time.Time // следующая отметка прохода в учёте срабатываний
-	cases               []iowatch.Case
-	routeCandidates     routeCaseCandidates
-	freezeClosedThrough time.Time        // latest upper bound closed by the snapshot timer
-	cover               *iowatch.Coverer // учёт покрытия замера: шаги продлевают интервал, перезапуск цикла — новый
-	offSaveAt           time.Time        // mode=off: следующая копия учёта (housekeep не идёт)
-	// Маршрут случаев от alert_min (тикет alert-async): письма хозяину или лиду, тикеты — горутиной tickets.
-	route               *ioroute.Router
-	owners              *ioOwnerFinder
-	tickets             *ioTicketer
-	letters             sync.WaitGroup // первые попытки и письма хозяевам
-	leadLetters         ioLetterer
-	sudoWorkers         sync.WaitGroup // async sudo attribution is drained before persisting closed cases
-	tickAt              time.Time
-	evictors            *evictors.Aggregate
-	evictorPath         string
-	evictorSaveDone     chan error                              // only the io sampling goroutine starts and collects this writer
-	evictorWriter       func(string, *evictors.Aggregate) error // injectable file writer for tests
-	evictorStoreBlocked bool                                    // quarantine failed; never overwrite unreadable history
-	evictorLoadError    string
-	dailyPath           string
-	dailyDate           string
-	dailyLastAt         int64
-	dailySamples        []iowatch.DailySample
-	dailySaveDone       chan error
-	dailyWriter         func(string, iowatch.DailyMemory) error
-	sudoCache           *sudoLookupCache
-	bootID              string
-	growthAlertActive   bool
+
+	restart   context.CancelFunc
+	restarted bool
+	gen       int // номер цикла замера: итог фоновой работы прошлого цикла не применяется
+	warnings  ioWarningLimiter
+	passAt    time.Time // следующая отметка прохода в учёте срабатываний
+	cases     []iowatch.Case
+
+	cover     *iowatch.Coverer // учёт покрытия замера: шаги продлевают интервал, перезапуск цикла — новый
+	offSaveAt time.Time        // mode=off: следующая копия учёта (housekeep не идёт)
+
+	dailyPath     string
+	dailyDate     string
+	dailyLastAt   int64
+	dailySamples  []iowatch.DailySample
+	dailySaveDone chan error
+	dailyWriter   func(string, iowatch.DailyMemory) error
 }
 
 func newIOService(ctx context.Context, a *app) *ioService {
 	state := a.dir("io")
-	def := iowatch.Default()
-	bootID, bootErr := a.systemBootID()
-	if bootErr != nil {
-		a.debugSudoError("read boot id for io cases", bootErr)
-	}
-	return &ioService{route: ioroute.New(def.Route()), owners: a.ioOwners(&def), a: a, ctx: ctx, cgroupRoot: a.cgroupRoot(), dir: filepath.Join(state, "events"), path: filepath.Join(state, ioCasesFile),
+	return &ioService{a: a, ctx: ctx, cgroupRoot: a.cgroupRoot(), dir: filepath.Join(state, "events"), path: filepath.Join(state, ioCasesFile),
 		coverPath: filepath.Join(state, ioCoverageFile), cover: iowatch.NewCoverer(iowatch.CoverRecord{}, time.Now()),
-		seriesPath: filepath.Join(state, ioSeriesFile), growthPath: filepath.Join(state, "weekly-growth-alert"),
-		dailyPath:   filepath.Join(state, ioDailyFile),
-		evictorPath: evictorStorePath(a), evictors: evictors.NewAggregate(),
+		seriesPath: filepath.Join(state, ioSeriesFile),
+		dailyPath:  filepath.Join(state, ioDailyFile),
+
 		series: iowatch.NewSeries(max(iowatch.Default().SeriesKeep.D(), ioSeriesMinKeep)), live: iowatch.NewLive(),
-		extra: make(chan func(), 16), sudoCache: newSudoLookupCache(), bootID: bootID,
-		tickets:     &ioTicketer{a: a, dir: filepath.Join(state, "tickets"), queue: make(chan ioTicketJob, 64)},
-		leadLetters: ioLetterer{files: ioJobFiles[ioLetterJob]{a: a, dir: filepath.Join(state, "letters")}, slots: make(chan struct{}, ioTicketRetryMax)}}
+		extra: make(chan func(), 16)}
 }
 
 // Копии в папке состояния io: сводки случаев и посекундный ряд машины.
@@ -395,8 +361,6 @@ func (a *app) ioLoop(ctx context.Context, usr2 <-chan os.Signal) {
 	s := newIOService(ctx, a)
 	s.load()
 	go s.serve()
-	ticketsDone := make(chan struct{})
-	go func() { defer close(ticketsDone); s.tickets.run(ctx) }()
 	go func() {
 		for {
 			var f func()
@@ -435,73 +399,12 @@ func (a *app) ioLoop(ctx context.Context, usr2 <-chan os.Signal) {
 			s.wait(time.Second)
 		}
 	}
-	s.shutdown(ticketsDone, time.Now())
-}
-
-func (s *ioService) shutdown(ticketsDone <-chan struct{}, now time.Time) {
-	s.drainSudoWorkers()
-	if s.leadLetters.alert.Load() {
-		// Последний замер мог попасть между Tick. Провести маршрут до границы, по которой его засеет загрузка.
-		s.cover.Break()
-		s.act(s.route.Tick(s.stoppedAt(now)))
-	}
-	s.stopRoute(ticketsDone)
-	s.saveStop(now)
-}
-
-// ioStopWait — столько остановка ждёт начатые письма и тикет.
-const ioStopWait = 10 * time.Second
-
-// stopRoute — после отмены контекста дождаться записи писем и исхода уже начатой доставки.
-func (s *ioService) stopRoute(ticketsDone <-chan struct{}) {
-	letters := make(chan struct{})
-	go func() { defer close(letters); s.leadLetters.pending.Wait(); s.letters.Wait() }()
-	stop := time.After(ioStopWait)
-	for _, done := range []<-chan struct{}{letters, ticketsDone} {
-		select {
-		case <-done:
-		case <-stop:
-			s.a.warn("io", "остановка не дождалась писем или тикета о фризе", "wait", ioStopWait)
-			s.tickets.drain()
-			return
-		}
-	}
-	s.tickets.drain()
-}
-
-func (s *ioService) drainSudoWorkers() {
-	done := make(chan struct{})
-	go func() {
-		s.sudoWorkers.Wait()
-		close(done)
-	}()
-	for {
-		select {
-		case action := <-s.extra:
-			runIOExtra(action)
-		case <-done:
-			for {
-				select {
-				case action := <-s.extra:
-					runIOExtra(action)
-				default:
-					return
-				}
-			}
-		}
-	}
-}
-
-func runIOExtra(action func()) {
-	if action != nil {
-		action()
-	}
+	s.saveStop(time.Now())
 }
 
 // offPass — проход цикла в mode=off: учёт пишет off (пробел mode_off, а не not_running); копия учёта раз в
 // ioSaveEvery — housekeep в off не идёт.
 func (s *ioService) offPass(now time.Time) {
-	s.leadLetters.alert.Store(false)
 	s.cover.Mark(now, iowatch.ModeOff)
 	if now.Before(s.offSaveAt) {
 		return
@@ -518,10 +421,8 @@ func (s *ioService) saveStop(now time.Time) {
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
 	s.saveSeq.Add(1) // ждущая замка часовая копия старше этой: не пишется
-	if err := iowatch.SaveCases(s.path, s.casesForSave(now)); err != nil {
+	if err := iowatch.SaveCases(s.path, s.kept(now)); err != nil {
 		s.a.warn("io", "сводки случаев при остановке", "err", err)
-	} else if err := s.saveKwinCursor(s.kwinCursor); err != nil {
-		s.a.warn("io", "курсор журнала kwin при остановке", "err", err)
 	}
 	if err := iowatch.SaveCoverage(s.coverPath, s.keptCover(now)); err != nil {
 		s.a.warn("io", "учёт покрытия при остановке", "err", err)
@@ -529,9 +430,6 @@ func (s *ioService) saveStop(now time.Time) {
 
 	if err := iowatch.SaveSeries(s.seriesPath, s.series.Rows(time.Time{}).Seconds()); err != nil {
 		s.a.warn("io", "ряд машины при остановке", "err", err)
-	}
-	if err := s.saveEvictorsStop(now); err != nil {
-		s.a.warn("io", "сводка кандидатов при остановке", "err", err)
 	}
 	if err := s.saveDailyStop(); err != nil {
 		s.a.warn("io", "суточная свёртка памяти при остановке", "err", err)
@@ -541,15 +439,12 @@ func (s *ioService) saveStop(now time.Time) {
 // load — сводки и ряд прошлых запусков в сроке из конфига (не прочитался — по умолчанию).
 func (s *ioService) load() {
 	cfg := iowatch.Default()
-	c, cfgErr := s.a.config()
-	if cfgErr == nil {
+	if c, err := s.a.config(); err == nil {
 		cfg = c.IO
 	}
 	s.cfg = cfg
 	now := time.Now()
 	s.cases = loadIOFile(s, s.path, "сводки случаев", iowatch.LoadCases)
-	markLoadedIORoutes(s.cases, now)
-	s.routeCandidates.sync(s)
 	seconds := loadIOFile(s, s.seriesPath, "ряд машины", func(path string) ([]iowatch.MachineSecond, error) {
 		return iowatch.LoadSeries(path, now.Add(-max(cfg.SeriesKeep.D(), ioSeriesMinKeep)))
 	})
@@ -561,51 +456,6 @@ func (s *ioService) load() {
 	s.seedDailyDate(now)
 	s.loadCover(seconds, now)
 
-	s.loadEvictors(now)
-	s.seedRoute(cfg, now)
-	s.leadLetters.alert.Store(cfgErr == nil && cfg.Mode == iowatch.ModeAlert)
-	s.seedWeeklyGrowth(cfg, now)
-	for _, saved := range s.leadLetters.files.saved(ioLetterJob.validate) {
-		if !s.leadLetters.expire(saved.job, saved.path) {
-			s.leadLetters.start(s.ctx, &s.letters, saved.job, saved.path)
-		}
-	}
-}
-
-func markLoadedIORoutes(cases []iowatch.Case, now time.Time) {
-	for i := range cases {
-		c := &cases[i]
-		// Фриз пользователя загрузка не трогает: неотправленный уйдёт первым проходом маршрута, давний
-		// маршрут отметит без письма (userFreezeStale). Routed хранит решение маршрута, незавершённая
-		// доставка идёт из отдельных файлов. При аварии до записи Routed возможен повтор.
-		if c.UserFreeze != nil {
-			continue
-		}
-		// Свежий неотправленный случай уйдёт первым проходом маршрута: демон остановили до срока его маршрута.
-		if !now.Before(c.End.Add(userFreezeRouteWait + userFreezeStale)) {
-			c.AlertRouted = true
-		}
-	}
-}
-
-func (s *ioService) loadEvictors(now time.Time) {
-	if err := evictors.CleanupTemps(s.evictorPath); err != nil {
-		s.a.warn("io", "удаление временных сводок кандидатов", "err", err)
-	}
-	a, err := evictors.Load(s.evictorPath, now)
-	if err == nil {
-		s.evictors = a
-		s.evictorLoadError = ""
-		return
-	}
-	s.evictorLoadError = err.Error()
-	bad := s.evictorPath + ".bad" // одна копия: прежняя затирается
-	s.a.warn("io", "сводка кандидатов не разобрана, файл отложен", "err", err, "path", bad)
-	if renameErr := os.Rename(s.evictorPath, bad); renameErr != nil {
-		s.a.warn("io", "отложить битую сводку кандидатов", "err", renameErr, "path", bad)
-		s.evictorStoreBlocked = true
-	}
-	s.evictors = evictors.NewAggregate()
 }
 
 // loadCover — учёт покрытия прошлых запусков; файла нет — засев из посекундного ряда (до учёта замер шёл там,
@@ -653,20 +503,7 @@ func (s *ioService) keepCfg() iowatch.Config {
 // kept — сводки в сроке cases_keep.
 func (s *ioService) kept(now time.Time) []iowatch.Case {
 	s.cases = iowatch.MergeCases(s.cases, nil, now.Add(-s.keepCfg().CasesKeep.D()))
-	s.routeCandidates.sync(s)
 	return s.cases
-}
-
-// Агрегат пишется независимо и может остаться старым. Перед каждой
-// записью случаев обновляем только отметки разрывов, не закрывая окна.
-func (s *ioService) casesForSave(now time.Time) []iowatch.Case {
-	cases := s.kept(now)
-	for i := range cases {
-		if cases[i].UserFreeze != nil {
-			s.rememberFreezeGaps(&cases[i])
-		}
-	}
-	return cases
 }
 
 // keptCover — учёт в сроке cases_keep на now.
@@ -678,8 +515,8 @@ func (s *ioService) keptCover(now time.Time) iowatch.CoverRecord {
 // save — часовая копия сводок и учёта покрытия в файлы своей горутиной.
 func (s *ioService) save() {
 	now := time.Now()
-	cases, cover := iowatch.CloneCases(s.casesForSave(now)), s.keptCover(now)
-	seq, cursor := s.saveSeq.Add(1), s.kwinCursor
+	cases, cover := iowatch.CloneCases(s.kept(now)), s.keptCover(now)
+	seq := s.saveSeq.Add(1)
 	go func() {
 		s.saveMu.Lock()
 		defer s.saveMu.Unlock()
@@ -688,28 +525,13 @@ func (s *ioService) save() {
 		}
 		if err := iowatch.SaveCases(s.path, cases); err != nil {
 			s.postWarn(s.ctx, time.Now(), "save", "сводки случаев", err)
-		} else if cursor != "" {
-			s.saveKwinCursorAfterCases(cursor)
 		}
 		s.postWarn(s.ctx, time.Now(), "save-coverage", "учёт покрытия", iowatch.SaveCoverage(s.coverPath, cover))
 
 	}()
 }
 
-// saveKwinCursorAfterCases пишет курсор журнала kwin к записанным случаям; дочитанный дальше ждёт следующей копии.
-func (s *ioService) saveKwinCursorAfterCases(cursor string) {
-	if err := s.saveKwinCursor(cursor); err != nil {
-		s.postWarn(s.ctx, time.Now(), "save-kwin-cursor", "курсор журнала kwin", err)
-		return
-	}
-	s.post(s.ctx, func() {
-		if s.kwinCursor == cursor {
-			s.kwinCursor = ""
-		}
-	})
-}
-
-// wait — пауза, в которой исполняются действия extra (запросы сигналов, итог письма).
+// wait — пауза, в которой исполняются действия extra (запросы сигналов).
 func (s *ioService) wait(d time.Duration) {
 	timer := time.NewTimer(d)
 	defer timer.Stop()
@@ -746,26 +568,10 @@ func (s *ioService) run(cfg iowatch.Config) (err error) {
 	defer cancel()
 	s.gen++
 	s.cfg, s.restart, s.restarted = cfg, cancel, false
-	s.setRoute(cfg)
 	s.rec = iowatch.NewRecorder(cfg)
 	s.resizeSeries(cfg)
 	s.rec.Attach(s.series, s.live)
 	go s.housekeep(ctx, s.gen, cfg.Keep.D())
-	// Наблюдатель на выходе пишет открытые эпизоды калибровки; run ждёт его не дольше observerStopWait, чтобы
-	// строка успела в журнал, но остановка не зависла на чтении ввода или обходе cgroup (ревью 1214-1618).
-	// Курсор KWin читается здесь, до горутины: его сбрасывает сохранение случаев.
-	observerDone, cursor := make(chan struct{}), s.kwinCursor
-	go func() {
-		defer close(observerDone)
-		s.runUserFreezeObservation(ctx, cfg, cursor)
-	}()
-	defer func() {
-		cancel()
-		select {
-		case <-observerDone:
-		case <-time.After(observerStopWait):
-		}
-	}()
 	err = runIOSampling(ctx, cfg, iowatch.SystemRoots(), s, s.extra)
 	if s.restarted {
 		return errIORestart
@@ -787,8 +593,6 @@ func (s *ioService) step(st iowatch.Step) {
 	for i := range closed {
 		s.closed(closed[i])
 	}
-	s.routeReadyUserFreezes(st.At)
-	s.routeReadyMachineCases(st.At)
 	s.collectDailySave(st.At)
 	s.collectDailyRows()
 	day := st.At.In(time.Local).Format("2006-01-02")
@@ -799,10 +603,6 @@ func (s *ioService) step(st iowatch.Step) {
 		s.dailyDate = day
 	}
 	s.collectDailyRows()
-	if !st.At.Before(s.tickAt) {
-		s.tickAt = st.At.Add(time.Second)
-		s.act(s.route.Tick(st.At))
-	}
 }
 
 func (s *ioService) seedDailyDate(now time.Time) {
@@ -909,78 +709,8 @@ func (s *ioService) saveDailyStop() error {
 func (s *ioService) pressure() bool { return s.rec.Pressure() }
 
 func (s *ioService) detail(st iowatch.Step) {
-	ev := st.TakeEvictorInterval()
 	s.rec.Detail(st)
 	s.a.saveCPUDetail(st)
-	s.evictors.Add(ev)
-	// The sample was timestamped before the asynchronous read. The timer
-	// may have closed its window while this result was still in flight.
-	if !st.At.After(s.freezeClosedThrough) {
-		for i := range s.cases {
-			c := &s.cases[i]
-			if c.UserFreeze != nil && c.UserFreeze.SnapshotComplete &&
-				st.At.After(c.Start.Add(-userFreezeOverlapWindow)) && !st.At.After(c.End.Add(userFreezeOverlapWindow)) {
-				s.captureUserFreezeEvidence(c)
-			}
-		}
-	}
-}
-
-func (s *ioService) saveEvictors(now time.Time) error {
-	if s.evictors == nil || s.evictorStoreBlocked {
-		return nil
-	}
-	if s.evictorSaveDone != nil {
-		select {
-		case err := <-s.evictorSaveDone:
-			s.evictorSaveDone = nil
-			if err != nil {
-				return err
-			}
-		default:
-			return nil // Never wait for a previous disk write in the sampling loop.
-		}
-	}
-	s.evictors.Prune(now)
-	if !s.evictors.Dirty() {
-		return nil
-	}
-	snapshot, revision := s.evictors.Snapshot()
-	done := make(chan error, 1)
-	s.evictorSaveDone = done
-	writer := s.evictorWriter
-	if writer == nil {
-		writer = evictors.Save
-	}
-	go func() {
-		err := writer(s.evictorPath, snapshot)
-		if err == nil {
-			s.evictors.MarkSaved(revision)
-		}
-		done <- err
-	}()
-	return nil
-}
-
-// saveEvictorsStop waits for any periodic copy and persists the last dirty snapshot before shutdown.
-func (s *ioService) saveEvictorsStop(now time.Time) error {
-	var saveErr error
-	if s.evictorSaveDone != nil {
-		if err := <-s.evictorSaveDone; err != nil {
-			saveErr = err
-		}
-		s.evictorSaveDone = nil
-	}
-	if err := s.saveEvictors(now); err != nil {
-		saveErr = errors.Join(saveErr, err)
-	}
-	if s.evictorSaveDone != nil {
-		if err := <-s.evictorSaveDone; err != nil {
-			saveErr = errors.Join(saveErr, err)
-		}
-		s.evictorSaveDone = nil
-	}
-	return saveErr
 }
 
 func (s *ioService) sampleErr(key string, err error) {
@@ -1013,7 +743,6 @@ func (s *ioService) housekeep(ctx context.Context, gen int, keep time.Duration) 
 	reload := time.NewTicker(ioReloadEvery)
 	defer reload.Stop()
 	cleanAt, saveAt := time.Time{}, time.Now().Add(ioSaveEvery)
-	evictorSaveAt := time.Now().Add(ioEvictorSaveEvery)
 	for {
 		now := time.Now()
 		if now.After(cleanAt) {
@@ -1025,15 +754,6 @@ func (s *ioService) housekeep(ctx context.Context, gen int, keep time.Duration) 
 			s.post(ctx, s.save)
 		}
 
-		if now.After(evictorSaveAt) {
-			evictorSaveAt = now.Add(ioEvictorSaveEvery)
-			saveAt := now
-			s.post(ctx, func() {
-				if err := s.saveEvictors(saveAt); err != nil {
-					s.warn(saveAt, "evictors-save", "сводка кандидатов вытеснения", err)
-				}
-			})
-		}
 		select {
 		case <-ctx.Done():
 			return
@@ -1072,13 +792,12 @@ func (s *ioService) reconfigure(gen int, next iowatch.Config, err error) {
 		s.warn(time.Now(), "config", "конфиг не прочитан, работаю по прежнему", err)
 		return
 	}
-	if next.Mode == iowatch.ModeOff || next.Step != s.cfg.Step || next.Detail != s.cfg.Detail || next.DetailIdle != s.cfg.DetailIdle || next.Ring != s.cfg.Ring || next.Device != s.cfg.Device || next.EvictorSwapMin != s.cfg.EvictorSwapMin || next.EvictorAnonMin != s.cfg.EvictorAnonMin {
+	if next.Mode == iowatch.ModeOff || next.Step != s.cfg.Step || next.Detail != s.cfg.Detail || next.DetailIdle != s.cfg.DetailIdle || next.Ring != s.cfg.Ring || next.Device != s.cfg.Device {
 		s.restarted = true
 		s.restart()
 		return
 	}
 	s.cfg = next
-	s.setRoute(next)
 	s.rec.SetConfig(next)
 	s.resizeSeries(next)
 	s.rec.Attach(s.series, s.live)
@@ -1092,49 +811,14 @@ func (s *ioService) resizeSeries(cfg iowatch.Config) {
 	}
 }
 
-// closed — случай в сводки; от case_min — строка журнала, от alert_min — в маршрут (письмо или тикет).
+// closed — случай в сводки; от case_min — строка журнала.
 func (s *ioService) closed(c iowatch.Case) {
-	if c.BootID == "" {
-		c.BootID = s.bootID
-	}
 	s.cases = append(s.cases, c)
-	s.routeCandidates.sync(s)
-	if c.UserFreeze == nil {
-		s.refreshUserFreezeOverlapsNear(c)
-	}
 	if c.Dur() < s.cfg.CaseMin.D() {
 		return
 	}
-	if hasRootSessionCandidate(&c) {
-		s.enrichRootCase(c)
-		return
-	}
-	s.finishClosedCase(c)
-}
-
-func (s *ioService) enrichRootCase(snapshot iowatch.Case) {
-	s.sudoWorkers.Go(func() {
-		if err := s.a.sudoInfo(s.ctx, &snapshot, s.sudoCache, true); err != nil {
-			s.a.debugSudoError("enrich closed io case", err)
-		}
-		s.extra <- func() {
-			if index := s.findCase(snapshot); index >= 0 {
-				s.cases[index].Sudo, s.cases[index].ForeignSudo = snapshot.Sudo, snapshot.ForeignSudo
-			}
-			s.finishClosedCase(snapshot)
-		}
-	})
-}
-
-func (s *ioService) findCase(key iowatch.Case) int {
-	main := caseSessionPath(key.Culprits, false)
-	for i := range s.cases {
-		candidate := &s.cases[i]
-		if candidate.Start.Equal(key.Start) && caseSessionPath(candidate.Culprits, false) == main {
-			return i
-		}
-	}
-	return -1
+	s.a.log.Info("aguard io: " + ioCaseLine(&c))
+	s.a.note("io", closedCaseKind(&c), c.Start.Format(time.RFC3339), "", c.DurMS, "ms")
 }
 
 // closedCaseKind — вид закрытого случая для журнала activity.
@@ -1148,40 +832,6 @@ func closedCaseKind(c *iowatch.Case) string {
 		return "под потолком"
 	}
 	return "фриз"
-}
-
-func (s *ioService) finishClosedCase(value iowatch.Case) {
-	c := &value
-	s.a.log.Info("aguard io: " + ioCaseLine(c))
-	s.a.note("io", closedCaseKind(c), c.Start.Format(time.RFC3339), "", c.DurMS, "ms")
-	s.checkWeeklyGrowth(c, s.cfg, time.Now())
-}
-
-// routeReadyMachineCases waits for the same overlap window as user freezes, then assigns a shared event once.
-func (s *ioService) routeReadyMachineCases(now time.Time) {
-	candidates := s.routeCandidates.machinesForPass(s)
-	pending := candidates[:0]
-	for _, i := range candidates {
-		c := &s.cases[i]
-		if c.AlertRouted || c.UserFreeze != nil || !s.dayAlertable(c, s.cfg) {
-			continue
-		}
-		if now.Before(c.End.Add(userFreezeOverlapWindow)) {
-			pending = append(pending, i)
-			continue
-		}
-		wait, covered := s.machineCaseFreezeRoute(c)
-		if wait && !covered {
-			pending = append(pending, i)
-			continue // фриз пользователя уходит не позже userFreezeRouteWait
-		}
-		c.AlertRouted = true
-		if covered {
-			continue
-		}
-		s.routeOne(c)
-	}
-	s.routeCandidates.machines = pending
 }
 
 // dump — ручной снимок буфера по SIGUSR2; файл пишет своя горутина.

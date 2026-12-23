@@ -14,7 +14,6 @@ import (
 	"github.com/aiseeq/aguard/internal/agentwait"
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/disk"
-	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/said"
 )
@@ -32,7 +31,7 @@ func namesPlaces(t *testing.T, b *queueBench, p string) map[string]string {
 	} else {
 		got["agentwaits"] = "ok"
 	}
-	if dir, err := b.a.sessionDir("io", "pm", b.c.Lead); err != nil {
+	if dir, err := b.a.sessionDir("disk", "pm", b.c.Lead); err != nil {
 		got["ticket"] = "ERR"
 	} else {
 		got["ticket"] = dir
@@ -41,19 +40,6 @@ func namesPlaces(t *testing.T, b *queueBench, p string) map[string]string {
 		got["disk"] = "ERR"
 	} else {
 		got["disk"] = projects[disk.ProjectKey(p)]
-	}
-	def := iowatch.Default()
-	if name, err := b.a.ioOwners(&def).byProcess(iowatch.ProcessDetails{Cmdline: "rg x", CWD: p}); err != nil {
-		got["io"] = "ERR"
-	} else {
-		got["io"] = name
-	}
-	scratch := filepath.Join(b.a.home, ".cache", "claude-tmp", "claude-1000", strings.ReplaceAll(p, "/", "-"),
-		"381a85bb-1bde-458a-bed8-2cd4785b78a6") + "/"
-	if name, err := b.a.ioOwners(&def).byProcess(iowatch.ProcessDetails{Cmdline: "rg " + scratch, CWD: b.a.home}); err != nil {
-		got["io-scratch"] = "ERR"
-	} else {
-		got["io-scratch"] = name
 	}
 	evs := []said.Event{{Cwd: p, Session: "нет-в-реестре"}}
 	if err := b.a.saidNames(evs); err != nil {
@@ -79,7 +65,7 @@ func TestNamesBrokenWarmAllPlaces(t *testing.T) {
 	b, got := namesBench(t)
 	p := filepath.Join(b.dir, "git", "p")
 	b.writeNames(t, p+"\tpm\n")
-	warm := map[string]string{"agentwaits": "ok", "ticket": p, "disk": "pm", "io": "pm", "io-scratch": "pm", "said": "pm"}
+	warm := map[string]string{"agentwaits": "ok", "ticket": p, "disk": "pm", "said": "pm"}
 	wantPlaces(t, "целая", namesPlaces(t, b, p), warm)
 
 	b.writeNames(t, p+"\tpm\n"+brokenNamesLine)
@@ -88,14 +74,14 @@ func TestNamesBrokenWarmAllPlaces(t *testing.T) {
 	b.a.namesAlert(b.c, false, time.Now())
 	lead := drainLetters(got["lead"])
 	if countWith(lead, "таблица имён") != 1 || countWith(lead, "на прошлой таблице") != 1 || countWith(lead, "agentwaits") != 1 ||
-		countWith(lead, "said") != 1 || countWith(lead, "disk") != 1 || countWith(lead, "io") != 1 {
+		countWith(lead, "said") != 1 || countWith(lead, "disk") != 1 {
 		t.Fatalf("письмо лиду о битой таблице: %q", lead)
 	}
 
 	b.writeNames(t, p+"\tpn\n")
 	wantPlaces(t, "поправили", namesPlaces(t, b, p),
-		map[string]string{"agentwaits": "ok", "ticket": "ERR", "disk": "pn", "io": "pn", "io-scratch": "pn", "said": "pn"})
-	if dir, err := b.a.sessionDir("io", "pn", b.c.Lead); err != nil || dir != p {
+		map[string]string{"agentwaits": "ok", "ticket": "ERR", "disk": "pn", "said": "pn"})
+	if dir, err := b.a.sessionDir("disk", "pn", b.c.Lead); err != nil || dir != p {
 		t.Fatalf("тикет по новой таблице: %q %v", dir, err)
 	}
 }
@@ -106,7 +92,7 @@ func TestNamesBrokenColdAllPlaces(t *testing.T) {
 	p := filepath.Join(b.dir, "git", "p")
 	b.writeNames(t, p+"\tpm\n"+brokenNamesLine)
 	wantPlaces(t, "холодный", namesPlaces(t, b, p),
-		map[string]string{"agentwaits": "ERR", "ticket": "ERR", "disk": "ERR", "io": "ERR", "io-scratch": "ERR", "said": "ERR"})
+		map[string]string{"agentwaits": "ERR", "ticket": "ERR", "disk": "ERR", "said": "ERR"})
 	b.a.namesAlert(b.c, false, time.Now())
 	if lead := drainLetters(got["lead"]); countWith(lead, "таблица имён") != 1 || countWith(lead, "стоят") != 1 {
 		t.Fatalf("письмо лиду при холодном старте: %q", lead)
