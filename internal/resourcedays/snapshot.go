@@ -63,7 +63,7 @@ func parseEnded(journal string) (map[string]End, error) {
 	for line := range strings.Lines(journal) {
 		var e struct {
 			ID      string `json:"MESSAGE_ID"`
-			Message string `json:"MESSAGE"`
+			Message any    `json:"MESSAGE"` // с непечатным знаком journalctl отдаёт массив байтов
 			Unit    string `json:"USER_UNIT"`
 			CPU     string `json:"CPU_USAGE_NSEC"`
 		}
@@ -71,7 +71,9 @@ func parseEnded(journal string) (map[string]End, error) {
 			return nil, fmt.Errorf("журнал закрытых областей: %w", err)
 		}
 		if e.ID == unitStarted {
-			started[e.Unit] = strings.TrimSuffix(strings.TrimPrefix(e.Message, "Started "+e.Unit+" - "), ".")
+			message, _ := e.Message.(string)
+			started[e.Unit] = strings.TrimSuffix(strings.TrimPrefix(message, "Started "+e.Unit+" - "), ".")
+			delete(ended, e.Unit) // итог прошлого запуска к новому не относится
 			continue
 		}
 		if e.Unit == "" || e.CPU == "" { // учёт CPU у unit выключен
@@ -186,9 +188,9 @@ func optional(path string) (*string, error) {
 }
 
 // Local reads the whole hierarchy, tolerating scopes that exit during the walk.
-// ended is the output of journalctl with EndedArgs, taken after the units ended.
+// ended returns the output of journalctl with EndedArgs; it runs after the walk, so a scope the walk missed is there.
 // If only block device discovery fails, return the CPU and RAM snapshot with the error.
-func Local(proc, root, block, ended string) (Snapshot, error) {
+func Local(proc, root, block string, ended func() string) (Snapshot, error) {
 	disks, diskErr := iowatch.PhysicalDisks(block)
 	boot, err := os.ReadFile(filepath.Join(proc, "sys/kernel/random/boot_id"))
 	if err != nil {
@@ -198,7 +200,7 @@ func Local(proc, root, block, ended string) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("общий CPU: %w", err)
 	}
-	r := Raw{Boot: strings.TrimSpace(string(boot)), Stat: string(stat), Disks: disks, Groups: map[string]RawGroup{}, Ended: ended}
+	r := Raw{Boot: strings.TrimSpace(string(boot)), Stat: string(stat), Disks: disks, Groups: map[string]RawGroup{}}
 	err = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if path != root && (errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENODEV)) {
 			return filepath.SkipDir
@@ -219,6 +221,7 @@ func Local(proc, root, block, ended string) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
+	r.Ended = ended()
 	s, err := r.Parse()
 	if err != nil {
 		return Snapshot{}, err

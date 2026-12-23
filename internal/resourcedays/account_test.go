@@ -296,3 +296,40 @@ func TestUnseenWorkerScopeCountedOnce(t *testing.T) {
 		}
 	}
 }
+
+// Область, видимая обходу, считается по своему счётчику, а её итог из журнала добавляет только хвост: ни прирост, ни
+// хвост не считаются дважды, в каком бы порядке ни пришли обход и журнал.
+func TestSeenWorkerScopeNotCountedTwice(t *testing.T) {
+	const w = "/agents.slice/worker-a.scope"
+	total := map[string]End{"worker-a.scope": {CPU: 100e6, Description: "worker pc tree=/x"}}
+	at := func(seconds int64, ended map[string]End, groups map[string]Group) Snapshot {
+		s := snap(seconds, map[string]Group{"/agents.slice": {Inode: 2, CPU: seconds * 1e6}}, groups)
+		s.Ended = ended
+		return s
+	}
+	none, live := map[string]End{}, map[string]Group{w: {Inode: 5, CPU: 90e6}}
+	for _, tc := range []struct {
+		name  string
+		steps []Snapshot
+		want  float64
+	}{
+		{"закрылась между обходом и журналом", []Snapshot{at(1000, none, nil), at(1200, total, live), at(1400, total, nil), at(1600, total, nil)}, 100},
+		{"до закрытия учтено 90 с", []Snapshot{at(1000, none, live), at(1200, total, nil), at(1400, total, nil)}, 10},
+	} {
+		check(t, row(t, dayOf(tc.steps...).Rows(), "laptop", "git/worker-a", "").CPU, tc.want/3600)
+		if t.Failed() {
+			t.Fatal(tc.name)
+		}
+	}
+}
+
+// Итог прошлого запуска службы новому запуску не приписывается; сообщение с непечатным знаком снимка не отменяет.
+func TestParseEndedRestartAndBytes(t *testing.T) {
+	ended, err := parseEnded(`{"MESSAGE_ID":"` + unitConsumed + `","USER_UNIT":"a.service","CPU_USAGE_NSEC":"33000000000","MESSAGE":[1,2]}
+{"MESSAGE_ID":"` + unitConsumed + `","USER_UNIT":"b.service","CPU_USAGE_NSEC":"5000000000","MESSAGE":[1,2]}
+{"MESSAGE_ID":"` + unitStarted + `","USER_UNIT":"a.service","MESSAGE":[1,2]}
+`)
+	if err != nil || len(ended) != 1 || ended["b.service"].CPU != 5e6 {
+		t.Fatalf("итоги %+v, %v", ended, err)
+	}
+}

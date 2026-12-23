@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -102,6 +103,82 @@ func TestRemoteScriptReadsEndedScopes(t *testing.T) {
 	}
 	if warned := round(); len(warned) != 1 || len(a.resources.pc.Ended) != 0 || len(a.resources.pc.Groups) == 0 {
 		t.Fatalf("сбой журнала: итоги %+v, предупреждения %q", a.resources.pc.Ended, warned)
+	}
+}
+
+// Итог закрытой области доходит из журнала до строки проекта на обеих машинах: у виденной — хвост, у прожившей меньше
+// шага — весь расход по подписи. Без журнала проход идёт дальше.
+func TestEndedScopeReachesProjectDay(t *testing.T) {
+	a := resourceApp(t)
+	var logs strings.Builder
+	a.log = slog.New(slog.NewTextHandler(&logs, nil))
+	cfg := config.Default(a.home)
+	cfg.Cpu.Mode = cpuwatch.ModeLog
+	cfg.IO.Owners = map[string]string{"one.service": "demo-master"}
+	tree := filepath.Join(a.home, ".cache/worktrees/demo/run")
+	cpuWrite(t, filepath.Join(a.home, "git/demo/README"), "")
+	cpuWrite(t, filepath.Join(tree, ".git"), "gitdir: "+a.home+"/git/demo/.git/worktrees/run\n")
+	base, root, bin := pcSnapshot(t, "empty", 1), t.TempDir(), t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(root, "runtime"))
+	groups := filepath.Join(root, "sys/fs/cgroup")
+	cpuWrite(t, filepath.Join(root, "proc/sys/kernel/random/boot_id"), "boot")
+	cpuWrite(t, filepath.Join(root, "proc/stat"), "cpu 10 0 0 99 3 0 0 0\n")
+	if err := os.MkdirAll(filepath.Join(root, "sys/block"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cpuWrite(t, filepath.Join(root, "runtime/systemd/transient/worker-live.scope"), "[Unit]\nDescription=worker pc tree="+tree+" go\n")
+	a.cgroupDir = groups
+	a.cpuHosts(&cfg.Cpu)[0].root = filepath.Join(root, "proc")
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.Local)
+	a.now = func() time.Time { return now }
+	a.cpuRoundNow = a.now
+	a.strayRead = func(context.Context, *cpuHost) ([]byte, error) { return []byte("##procs\n##strays\n##end\n"), nil }
+	journal, broken := "", error(nil)
+	a.resourceEnded = func() (string, error) { return journal, broken }
+	a.cpuRemoteRead = func(context.Context, *cpuHost, bool) ([]byte, error) {
+		return append([]byte(base), pcSection(t, a, root, bin)...), nil
+	}
+	round := func() {
+		t.Helper()
+		cpuWrite(t, filepath.Join(bin, "ended"), journal)
+		if err := a.resourceCPURound(t.Context(), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(time.Minute)
+	}
+	started := func(unit, what string) string {
+		return `{"MESSAGE_ID":"39f53479d3a045ac8e11786248231fbf","USER_UNIT":"` + unit + `","MESSAGE":"Started ` + unit + ` - ` + what + `."}` + "\n"
+	}
+	consumed := func(unit string, seconds int) string {
+		return fmt.Sprintf(`{"MESSAGE_ID":"ae8f7b866b0347b9af31fe1c80b127c0","USER_UNIT":%q,"CPU_USAGE_NSEC":"%d000000000"}`+"\n", unit, seconds)
+	}
+	journal = started("other.service", "x")
+	cpuStatWrite(t, groups, "", 100e6)
+	cpuStatWrite(t, groups, "agents.slice", 50e6)
+	cpuStatWrite(t, groups, "agents.slice/worker-live.scope", 1e6)
+	cpuStatWrite(t, groups, "one.service", 8e6)
+	round()
+	if err := os.RemoveAll(filepath.Join(groups, "one.service")); err != nil {
+		t.Fatal(err)
+	}
+	cpuStatWrite(t, groups, "", 140e6)
+	cpuStatWrite(t, groups, "agents.slice", 70e6)
+	cpuStatWrite(t, groups, "agents.slice/worker-live.scope", 3e6)
+	journal += consumed("one.service", 15) + started("worker-short.scope", "worker pc tree="+tree+" go") + consumed("worker-short.scope", 4)
+	round()
+	a.saveResources()
+	// хвост службы 7 с и короткая область 4 с; на PC ещё 2 с живой области, которую называет её описание
+	for host, want := range map[string]float64{"laptop": 7, "pc": 13} {
+		if r := resourceRows(t, a, host)["git/demo"]; r.CPU == nil || math.Abs(*r.CPU-want/3600) > 1e-9 {
+			t.Errorf("%s: %+v, want %g с\n%s", host, r, want, logs.String())
+		}
+	}
+	broken = errors.New("журнал недоступен")
+	cpuStatWrite(t, groups, "", 150e6)
+	round()
+	a.saveResources()
+	if r := resourceRows(t, a, "laptop")["*"]; r.CPU == nil || math.Abs(*r.CPU-50./3600) > 1e-9 || !strings.Contains(logs.String(), "итоги закрытых областей") {
+		t.Errorf("проход без журнала: %+v\n%s", r, logs.String())
 	}
 }
 
