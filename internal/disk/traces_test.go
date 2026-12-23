@@ -521,3 +521,50 @@ func TestScratchpadOfLiveSessionIsNotOutlived(t *testing.T) {
 		t.Fatalf("имя папки живой сессии %q, want alpha", f.Names["111111111111"])
 	}
 }
+
+// Просрочка scratchpad — старше ScratchLife и суточного запаса. Папка s/<N>, которую индекс не назвал, может быть у живой
+// сессии: до срока она не след, без индекса — тоже.
+func TestScratchpadOutlivesConfiguredLife(t *testing.T) {
+	const day = 24 * time.Hour
+	owned := map[string]map[string]bool{"claude-1000/s/333333333333": {"id-dead": true}}
+	for _, c := range []struct {
+		name            string
+		dir             string
+		age             time.Duration
+		owners          map[string]map[string]bool // nil — индекса нет
+		trace, outlived bool
+	}{
+		{"старше 7 суток, срок не вышел", "s/333333333333", 10 * day, owned, true, false},
+		{"внутри запаса", "s/333333333333", 14*day + 12*time.Hour, owned, true, false},
+		{"срок и запас вышли", "s/333333333333", 15*day + time.Hour, owned, true, true},
+		{"хозяин не назван, срок не вышел", "s/444444444444", 10 * day, owned, false, false},
+		{"хозяин не назван, срок вышел", "s/444444444444", 16 * day, owned, true, true},
+		{"индекса нет", "s/444444444444", 16 * day, nil, false, false},
+		{"имя папки — id сессии, индекса нет", "-home-x/55555555-5555-4555-8555-555555555555", 16 * day, nil, true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			home := t.TempDir()
+			cfg := traceConfig(t, home)
+			cfg.ScratchLife = 14 * day
+			now := time.Now()
+			path := filepath.Join(home, "claude-tmp/claude-1000", c.dir)
+			f := &Facts{Live: map[string]bool{}, Names: map[string]string{}}
+			if c.owners != nil {
+				f.AddScratchpads(c.owners)
+			}
+			traces := cfg.FindTraces(now, []string{path}, map[string]Usage{path: {Bytes: 2 * gb, Changed: now.Add(-c.age)}}, f,
+				func(string) (string, string) { return "owner", "test" })
+			if (len(traces) == 1) != c.trace {
+				t.Fatalf("следы %+v, want след: %v", traces, c.trace)
+			}
+			if c.trace && traces[0].Outlived != c.outlived {
+				t.Fatalf("пережил срок: %v, want %v", traces[0].Outlived, c.outlived)
+			}
+			if c.outlived {
+				if text := cfg.Findings(now, traces)[0].Text(home); !strings.Contains(text, "старше срока (14") {
+					t.Errorf("в находке нет срока: %s", text)
+				}
+			}
+		})
+	}
+}

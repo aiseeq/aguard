@@ -208,6 +208,12 @@ func ScratchpadOwners(state string) (map[string]map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
+	if index.dropped != "" {
+		return nil, fmt.Errorf("transcript index %s: %s", state, index.dropped)
+	}
+	if len(index.Files) == 0 {
+		return nil, fmt.Errorf("transcript index %s: нет ни одного транскрипта", state)
+	}
 	return index.owners(), nil
 }
 

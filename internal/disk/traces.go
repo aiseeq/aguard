@@ -89,6 +89,7 @@ type Facts struct {
 	Verdicts map[string]Verdict // путь worktree -> вердикт graft
 	Partial  bool               // не про все записи узнали, worktree ли они: вердикты известны не все
 	Unjudged map[string]bool    // worktree, про которые graft ответил без строки вердикта
+	Owned    map[string]bool    // папки s/<N>, чью сессию назвал индекс транскриптов; nil — индекса нет
 	Born     func(path string) time.Time
 }
 
@@ -103,8 +104,10 @@ const (
 
 // AddScratchpads — живость и имена папок s/<N>: их имя — не id сессии, хозяев называют транскрипты («s/<N>» → id сессий).
 func (f *Facts) AddScratchpads(owners map[string]map[string]bool) {
+	f.Owned = map[string]bool{}
 	for ref, sessions := range owners {
 		id := filepath.Base(ref)
+		f.Owned[id] = true
 		for _, session := range slices.Sorted(maps.Keys(sessions)) {
 			if f.Live[session] {
 				f.Live[id] = true
@@ -168,15 +171,18 @@ func (c *Config) scratchTrace(t *Trace, now time.Time, f *Facts) bool {
 	} else if t.Producer == "" {
 		t.Producer = "сессия " + id[:min(8, len(id))]
 	}
+	// Хозяин s/<N> не назван: сессия началась после ночного индекса или индекс не прочитан. Умершей она считается, только
+	// когда индекс есть, а папка пережила срок.
+	nameless := filepath.Base(filepath.Dir(t.Path)) == "s" && !f.Owned[id]
+	t.Outlived = !f.Live[id] && !t.Changed.IsZero() && now.Sub(t.Changed) > c.ScratchLife+slack && (!nameless || f.Owned != nil)
 	switch {
 	case t.Copies >= int64(c.TraceMin):
 		t.Kind = TraceCopy
-	case f.Live[id] || t.Bytes < int64(c.TraceMin):
+	case f.Live[id] || t.Bytes < int64(c.TraceMin) || nameless && !t.Outlived:
 		return false
 	default:
 		t.Kind = TraceLeft
 	}
-	t.Outlived = !f.Live[id] && !t.Changed.IsZero() && now.Sub(t.Changed) > c.ScratchLife+slack
 	return true
 }
 
@@ -328,8 +334,8 @@ func (g *Finding) Text(home string) string {
 	case g.Cleanup == "":
 		b.WriteString("; своей уборки нет")
 	case g.Outlived > 0:
-		fmt.Fprintf(&b, "; уборка «%s» не сработала: %d старше срока, %s", g.Cleanup, g.Outlived,
-			FormatBytes(g.OutlivedBytes, g.OutlivedEncodedBytes))
+		fmt.Fprintf(&b, "; уборка «%s» не сработала: %d старше срока (%s), %s", g.Cleanup, g.Outlived,
+			policy.HumanAge(g.Lifetime), FormatBytes(g.OutlivedBytes, g.OutlivedEncodedBytes))
 	default:
 		fmt.Fprintf(&b, "; уборка: %s", g.Cleanup)
 	}
