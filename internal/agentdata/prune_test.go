@@ -13,6 +13,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/prune"
+	"golang.org/x/sys/unix"
 )
 
 func TestRunRetentionTrashReferencesAndLog(t *testing.T) {
@@ -150,6 +151,122 @@ func TestRunRetentionTrashReferencesAndLog(t *testing.T) {
 	}
 	if _, err := os.Stat(oldTrash); !os.IsNotExist(err) {
 		t.Fatalf("old trash remains: %v", err)
+	}
+}
+
+func TestRunPrunesProjectFilesAndUndatedClosedTickets(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.Local)
+	root := t.TempDir()
+	data := filepath.Join(root, "agent-data")
+	home := filepath.Join(root, "home")
+	makeFile := func(term, name string, age time.Duration) string {
+		t.Helper()
+		path := filepath.Join(data, term, "demo", name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stamp := now.Add(-age)
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	oldAge := 31 * 24 * time.Hour
+	oldMonthFile := makeFile("month", "old.txt", oldAge)
+	oldTicketFile := makeFile("ticket", "old.txt", oldAge)
+	recentFile := makeFile("month", "recent.txt", 24*time.Hour)
+	linkedFile := makeFile("month", "open-ticket.txt", oldAge)
+	linkPath := filepath.Join(data, "month", "demo", "symlink.txt")
+	if err := os.Symlink(linkedFile, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	oldStamp := now.Add(-oldAge)
+	if err := unix.UtimesNanoAt(unix.AT_FDCWD, linkPath, []unix.Timespec{unix.NsecToTimespec(oldStamp.UnixNano()), unix.NsecToTimespec(oldStamp.UnixNano())}, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		t.Fatal(err)
+	}
+	closedOld := filepath.Join(data, "ticket", "demo", "closed-undated")
+	closedFresh := filepath.Join(data, "ticket", "demo", "fresh-undated")
+	openOld := filepath.Join(data, "ticket", "demo", "open-ticket")
+	closedDated := filepath.Join(data, "ticket", "demo", "closed-dated")
+	for _, dir := range []string{closedOld, closedFresh, openOld, closedDated} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(dir, "edit.txt")
+		if err := os.WriteFile(file, []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stamp := now.Add(-oldAge)
+		if dir == closedFresh {
+			stamp = now.Add(-24 * time.Hour)
+		}
+		if err := os.Chtimes(file, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tasks := filepath.Join(home, "git", "demo", "docs", "tasks")
+	if err := os.MkdirAll(tasks, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeTicket := func(slug, status, journal string) {
+		t.Helper()
+		body := "Статус: " + status + "\n" + journal
+		if err := os.WriteFile(filepath.Join(tasks, slug+".md"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTicket("closed-undated", "готово", "")
+	writeTicket("fresh-undated", "отклонён", "")
+	writeTicket("open-ticket", "в работе", "")
+	writeTicket("closed-dated", "готово", "## Журнал\n- 2026-11-01 10:00 готово — закрыт\n")
+
+	c := Config{
+		Root: data, Home: home, Mode: ModeAct,
+		MonthAge: policy.Duration(30 * 24 * time.Hour), TicketAge: policy.Duration(14 * 24 * time.Hour), TrashAge: policy.Duration(7 * 24 * time.Hour),
+		TicketRoots: map[string][]string{"demo": {tasks}},
+	}
+	r := Run(context.Background(), c, Hooks{
+		Now: func() time.Time { return now },
+		References: func(context.Context) (map[string]bool, error) {
+			return map[string]bool{"month/demo/open-ticket.txt": true}, nil
+		},
+		DirectoryTime: func(path string) (time.Time, time.Time, error) {
+			info, err := os.Stat(path)
+			if err != nil {
+				return time.Time{}, time.Time{}, err
+			}
+			if info.IsDir() {
+				return time.Time{}, now.Add(-oldAge), nil
+			}
+			return time.Time{}, info.ModTime(), nil
+		},
+	})
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	for _, path := range []string{oldMonthFile, oldTicketFile, closedOld, closedDated} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Errorf("expired entry remains at source %s: %v", path, err)
+		}
+		rel, err := filepath.Rel(data, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		moved := filepath.Join(data, ".trash", now.Format("2006-01-02"), rel)
+		if _, err := os.Lstat(moved); err != nil {
+			t.Errorf("expired entry not moved to trash %s: %v", moved, err)
+		}
+	}
+	for _, path := range []string{recentFile, linkedFile, closedFresh, openOld} {
+		if _, err := os.Lstat(path); err != nil {
+			t.Errorf("protected or fresh entry removed %s: %v", path, err)
+		}
+	}
+	if _, err := os.Lstat(linkPath); err != nil {
+		t.Errorf("symbolic link removed: %v", err)
 	}
 }
 
