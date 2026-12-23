@@ -61,10 +61,11 @@ func TestDayFileAllOrNothing(t *testing.T) {
 	retry := Store{Dir: s.Dir}
 	tick(t, &retry, 10, 220)
 	got := rows(t, path)
-	if len(got) != 3 {
+	if len(got) != 4 { // итоги двух машин, расход PC без хозяина и его часть «ядро»
 		t.Fatalf("rows: %+v", got)
 	}
 	row(t, got, "laptop", "*", "")
+	row(t, got, "pc", "", "ядро")
 	for _, project := range []string{"*", ""} {
 		check(t, row(t, got, "pc", project, "").CPU, 100./3600)
 	}

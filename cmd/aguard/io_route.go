@@ -140,7 +140,7 @@ func (o *ioOwnerFinder) routeAttribution(c *iowatch.Case) (ioroute.Case, error) 
 		rc.TicketOwner, err = o.toolOwnerOf(cul)
 		return rc, err
 	}
-	if owner, ok := o.units[unit]; ok {
+	if owner := iowatch.UnitOwner(o.units, unit); owner != "" {
 		// Служба хозяина ([io] owners) с чужим инструментом (tl, graft в adream.service) — тикет владельцу инструмента
 		// и класс по процессу; свой процесс службы — класс по службе, как раньше (io-tool-owner-low).
 		rc.Class, rc.Owner = ioroute.TicketClass(iowatch.CgroupName(cul.Main)), owner

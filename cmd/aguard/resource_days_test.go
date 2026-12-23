@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -134,8 +136,15 @@ func TestProjectOfTestWorkerSession(t *testing.T) {
 	cpuWrite(t, filepath.Join(a.home, ".config/cl/names.tsv"), "~/git/service\tcustom\n")
 	cpuWrite(t, filepath.Join(a.reg.Dir, "22.json"), fmt.Sprintf(`{"pid":22,"procStart":"123","name":"operator","cwd":%q}`, filepath.Join(a.home, "work/C/src")))
 	cpuWrite(t, filepath.Join(a.reg.ProcRoot, "22/stat"), "22 (claude) S "+strings.Repeat("0 ", 18)+"123 0 0\n")
+	cpuWrite(t, filepath.Join(a.reg.Dir, "23.json"), fmt.Sprintf(`{"pid":23,"procStart":"123","name":"git-admin","cwd":%q}`, filepath.Join(a.home, "git")))
+	cpuWrite(t, filepath.Join(a.reg.ProcRoot, "23/stat"), "23 (claude) S "+strings.Repeat("0 ", 18)+"123 0 0\n")
 	p := a.resourceProjects()
-	p.services = map[string]string{"daemon.service": "custom"}
+	p.services = map[string]string{"daemon.service": "custom", "match-*": "A-master", "match-b-*": "custom", "lane-*.service": "custom"}
+	id64 := func(c string) string { return strings.Repeat(c, 64) }
+	p.containers = map[string]map[string]string{
+		"laptop": {id64("a"): "b-test-pg", id64("b"): "match-b-1", id64("c"): "wolf", id64("d"): ""},
+		"pc":     {id64("a"): "b"},
+	}
 	p.resolver = a.cpuResolver(&cfg)
 	p.resolver.GraftHeavyDir = t.TempDir()
 	cpuWrite(t, filepath.Join(p.resolver.GraftHeavyDir, "graft-heavy-99.scope"), "B:test\n")
@@ -150,6 +159,18 @@ func TestProjectOfTestWorkerSession(t *testing.T) {
 		{"laptop", "/agent-operator-1.scope", "work/C", "сессии"},
 		{"laptop", "/daemon.service", "git/service", "служба"},
 		{"laptop", "/unknown.service", "", ""},
+		{"laptop", "/agents.slice/agent-git-admin-1.scope", "git-admin", "сессии"},
+		{"laptop", "/app.slice/lane-night.service", "git/service", "служба"},
+		{"laptop", "/system.slice/docker-" + id64("a") + ".scope", "git/B", "контейнеры"},
+		{"pc", "/system.slice/docker-" + id64("a") + ".scope", "git/B", "контейнеры"},
+		{"laptop", "/system.slice/docker-" + id64("b") + ".scope", "git/service", "контейнеры"},
+		{"laptop", "/system.slice/docker-" + id64("c") + ".scope", "", ""},
+		{"laptop", "/system.slice/docker-" + id64("d") + ".scope", "", ""},
+		{"laptop", "/system.slice/sshd.service", "", "система"},
+		{"laptop", "/user.slice/user@1000.service/init.scope", "", "система"},
+		{"laptop", "/user.slice/user@1000.service/session.slice/plasma.service", "", "программы"},
+		{"laptop", "/user.slice/user@1000.service/app.slice/app-chrome-1.scope", "", "программы"},
+		{"pc", "/user.slice/user@1000.service/app.slice/app-graft.slice/x.scope", "", ""},
 		{"pc", "/worker-other.scope", "work/A", "бойцы"},
 		{"pc", "/graft-heavy-88.scope", "git/B", "тесты"},
 	} {
@@ -252,10 +273,97 @@ func TestRemoteReusedPIDGivesNoRepo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.resources.parsePC(bytes.TrimPrefix(section, []byte("\n"))); err != nil {
+	if err := a.resources.parsePC(bytes.TrimPrefix(section, []byte("\n")), a.warnResources); err != nil {
 		t.Fatal(err)
 	}
 	if h := a.resources.hints; h["/graft-heavy-98.scope"].Repo != "demo" || h["/graft-heavy-99.scope"].Repo != "" {
 		t.Fatalf("папки тестов: %+v", h)
 	}
+}
+
+// docker спрашивается только о новом id; сбой не запоминается, исчезнувший контейнер забывается.
+func TestContainerNamesAskedOncePerContainer(t *testing.T) {
+	m := &resourceMonitor{}
+	snap := func(ids ...string) resourcedays.Snapshot {
+		s := resourcedays.Snapshot{Groups: map[string]resourcedays.Group{"/": {}, "/system.slice/sshd.service": {}}}
+		for _, id := range ids {
+			s.Groups["/system.slice/docker-"+strings.Repeat(id, 64)+".scope"] = resourcedays.Group{}
+		}
+		return s
+	}
+	asked, warned := 0, 0
+	var fail error
+	round := func(s resourcedays.Snapshot) {
+		m.nameContainers("pc", s, func() (map[string]string, error) {
+			asked++
+			return map[string]string{strings.Repeat("a", 64): "shop"}, fail
+		}, func(string, error) { warned++ })
+	}
+	want := func(step string, calls, warns int, names map[string]string) {
+		t.Helper()
+		if asked != calls || warned != warns || !maps.Equal(m.containers["pc"], names) {
+			t.Fatalf("%s: запросов %d, предупреждений %d, имена %v", step, asked, warned, m.containers["pc"])
+		}
+	}
+	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	round(snap())
+	want("без контейнеров", 0, 0, nil)
+	fail = errors.New("нет демона")
+	round(snap("a"))
+	want("сбой", 1, 1, nil)
+	fail = nil
+	round(snap("a", "b"))
+	want("новые", 2, 1, map[string]string{a: "shop", b: ""})
+	round(snap("a", "b"))
+	want("те же", 2, 1, map[string]string{a: "shop", b: ""})
+	round(snap("b"))
+	want("ушёл", 2, 1, map[string]string{b: ""})
+}
+
+// Скрипт PC зовёт docker, только когда в снимке есть id, которого aguard ещё не знает.
+func TestRemoteScriptAsksDockerForNewContainers(t *testing.T) {
+	a := resourceApp(t)
+	root, bin, id := t.TempDir(), t.TempDir(), strings.Repeat("a", 64)
+	cpuWrite(t, filepath.Join(root, "proc/sys/kernel/random/boot_id"), "boot")
+	cpuWrite(t, filepath.Join(root, "proc/stat"), "cpu 10 0 0 99 3 0 0 0\n")
+	cpuStatWrite(t, filepath.Join(root, "sys/fs/cgroup"), "", 2e6)
+	cpuStatWrite(t, filepath.Join(root, "sys/fs/cgroup"), "docker-"+id+".scope", 1e6)
+	if err := os.MkdirAll(filepath.Join(root, "sys/block"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	calls := filepath.Join(bin, "calls")
+	docker := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(bin, "docker"), []byte("#!/bin/sh\necho x >> "+calls+"\n"+body+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	round := func(wantName string, wantKnown bool, wantCalls int) {
+		t.Helper()
+		script := strings.TrimPrefix(a.cpuScript("pc", false), cpuwatch.RemoteScript)
+		cmd := exec.Command("sh", "-s")
+		cmd.Dir = root
+		cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"))
+		cmd.Stdin = strings.NewReader(strings.NewReplacer("/sys/fs/", "./sys/fs/", "/sys/block", "./sys/block", "/proc/", "./proc/").Replace(script))
+		section, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.resources.parsePC(bytes.TrimPrefix(section, []byte("\n")), func(string, error) {}); err != nil {
+			t.Fatalf("%v: %s", err, section)
+		}
+		name, known := a.resources.containers["pc"][id]
+		b, err := os.ReadFile(calls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := bytes.Count(b, []byte("x")); name != wantName || known != wantKnown || n != wantCalls {
+			t.Fatalf("имя %q (известен %v), вызовов docker %d", name, known, n)
+		}
+	}
+	docker("exit 1")
+	round("", false, 1) // сбой docker не роняет снимок и не запоминается
+	docker("echo " + id + " shop-test-pg")
+	round("shop-test-pg", true, 2)
+	round("shop-test-pg", true, 2)
 }

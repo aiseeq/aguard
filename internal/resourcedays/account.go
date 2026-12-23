@@ -14,6 +14,9 @@ type Owner struct {
 	Part    string
 }
 
+// partKernel — остаток корня cgroup за вычетом детей: потоки ядра и прерывания, проекта у них нет.
+const partKernel = "ядро"
+
 type Resolve func(host, path string) Owner
 
 type counters struct {
@@ -57,6 +60,11 @@ func (p *node) give(c *node) {
 
 func (s Snapshot) owners(host string, prev Snapshot, resolve Resolve) {
 	for path, g := range s.Groups {
+		if path == "/" {
+			g.Owner = Owner{Part: partKernel}
+			s.Groups[path] = g
+			continue
+		}
 		if !strings.HasSuffix(path, ".service") && !strings.HasSuffix(path, ".scope") {
 			continue
 		}
