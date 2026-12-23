@@ -1221,12 +1221,20 @@ type freezeOverlap struct {
 	route   ioroute.Case
 }
 
-// freezeOverlaps — машинные случаи фриза c; best — самый долгий, виновник (-1 — случаев нет).
+// likelierCulprit — случай a вероятнее b дал фриз пользователя: настоящий фриз важнее учтённого отдельно, затем самый долгий.
+func likelierCulprit(a, b *iowatch.Case) bool {
+	if a.NotFreeze() != b.NotFreeze() {
+		return b.NotFreeze()
+	}
+	return a.DurMS > b.DurMS
+}
+
+// freezeOverlaps — машинные случаи фриза c, кроме простоя другого диска; best — виновник (-1 — случаев нет).
 func (s *ioService) freezeOverlaps(c *iowatch.Case) (overlaps []freezeOverlap, best int) {
 	best = -1
 	for i := range s.cases {
 		machine := &s.cases[i]
-		if machine.UserFreeze != nil || !slices.Contains(c.UserFreeze.Overlaps, machine.Start) {
+		if machine.UserFreeze != nil || machine.OtherDisk || !slices.Contains(c.UserFreeze.Overlaps, machine.Start) {
 			continue
 		}
 		o := freezeOverlap{machine: machine}
@@ -1238,7 +1246,7 @@ func (s *ioService) freezeOverlaps(c *iowatch.Case) (overlaps []freezeOverlap, b
 			o.route = attributed
 		}
 		overlaps = append(overlaps, o)
-		if best < 0 || machine.DurMS > overlaps[best].machine.DurMS {
+		if best < 0 || likelierCulprit(machine, overlaps[best].machine) {
 			best = len(overlaps) - 1
 		}
 	}
@@ -1271,12 +1279,12 @@ func (s *ioService) routeUserFreezePending(c *iowatch.Case, pendingText string) 
 	s.act(s.route.Route(rc, alive))
 }
 
-// routedCulprit — виновник из случаев, забранных письмом при маршруте (RoutedWith): самый долгий из них, как при
+// routedCulprit — виновник из случаев, забранных письмом при маршруте (RoutedWith), выбранный как при
 // маршруте; позже закрывшийся случай, которого в письме не было, виновником не становится. -1 — таких нет.
 func routedCulprit(overlaps []freezeOverlap, routedWith []time.Time) int {
 	best := -1
 	for i := range overlaps {
-		if slices.ContainsFunc(routedWith, overlaps[i].machine.Start.Equal) && (best < 0 || overlaps[i].machine.DurMS > overlaps[best].machine.DurMS) {
+		if slices.ContainsFunc(routedWith, overlaps[i].machine.Start.Equal) && (best < 0 || likelierCulprit(overlaps[i].machine, overlaps[best].machine)) {
 			best = i
 		}
 	}
