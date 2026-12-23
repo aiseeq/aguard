@@ -73,15 +73,13 @@ func TestConfigKeepsLastGoodAndNotifiesOncePerError(t *testing.T) {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
-	for i := 0; i < 3; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 3 {
+		wg.Go(func() {
 			got, err := a.config()
 			if err != nil || got.Lead != "first" {
 				t.Errorf("fallback config=%+v err=%v", got, err)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if len(notices) != 1 {
