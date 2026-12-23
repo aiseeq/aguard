@@ -43,7 +43,7 @@ func dayOps(half time.Time, limit float64, alive map[string]session.Info, past f
 
 func runDay(t *testing.T, a *app, h *cpuHost, at time.Time, la1 float64, loads []cpuwatch.Load) error {
 	t.Helper()
-	s := &cpuwatch.Sample{Threads: 12, Load: pressure.LoadAvg{Avg1: la1}, CPULoads: loads}
+	s := &cpuwatch.Sample{Threads: 12, Load: pressure.LoadAvg{Avg1: la1}, OverloadRatio: cpuwatch.DefaultOverloadRatio, CPULoads: loads}
 	return a.cpuLoadLimitDay(&cpuwatch.Config{Mode: cpuwatch.ModeAlert, Lead: "lead"}, h, s, at)
 }
 
@@ -373,7 +373,7 @@ func TestLoadLimitEmptyStateDirDoesNotWriteRelativePath(t *testing.T) {
 		return pastLoadResult{}, nil
 	}, func(string, string) error { return nil }, func(*cpuHost) error { return nil })
 	if err := a.cpuLoadLimitDayWithOps(&cpuwatch.Config{Mode: cpuwatch.ModeLog, Lead: "lead"}, h,
-		&cpuwatch.Sample{Threads: 12, Load: pressure.LoadAvg{Avg1: 15}}, time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC), ops); err != nil {
+		&cpuwatch.Sample{Threads: 12, Load: pressure.LoadAvg{Avg1: 15}, OverloadRatio: cpuwatch.DefaultOverloadRatio}, time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC), ops); err != nil {
 		t.Fatal(err)
 	}
 	if h.day.Date != "2026-11-28" || len(h.pendingDays) != 1 {
@@ -409,7 +409,7 @@ func TestLoadLimitPendingArchiveSurvivesRestartAndRetries(t *testing.T) {
 	at := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
 	for i := range 30 {
 		if err := a.cpuLoadLimitDayWithOps(&cpuwatch.Config{Mode: cpuwatch.ModeLog, Lead: "lead"}, h,
-			&cpuwatch.Sample{Threads: 12, Load: pressure.LoadAvg{Avg1: 15}, CPULoads: dayLoads("A")}, at.Add(time.Duration(i)*time.Minute), ops); err != nil {
+			&cpuwatch.Sample{Threads: 12, Load: pressure.LoadAvg{Avg1: 15}, OverloadRatio: cpuwatch.DefaultOverloadRatio, CPULoads: dayLoads("A")}, at.Add(time.Duration(i)*time.Minute), ops); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -936,12 +936,12 @@ func TestLoadLimitCpuRoundTracksOnlyLocalHost(t *testing.T) {
 	}, func(to, _ string) error { sent = append(sent, to); return nil }, func(h *cpuHost) error { return saveCPUStateWithDay(h.state, &h.win, h.day) })
 	a.cpuDayOps = ops
 	a.cpuRoundNow = func() time.Time { return at }
-	a.cpuRoundSample = func(_ context.Context, h *cpuHost, now time.Time, _ bool) (*cpuwatch.Sample, error) {
+	a.cpuRoundSample = func(_ context.Context, h *cpuHost, now time.Time, _ bool, cfg *cpuwatch.Config) (*cpuwatch.Sample, error) {
 		owner := "local-owner"
 		if h.ssh != "" {
 			owner = "ssh-owner"
 		}
-		return &cpuwatch.Sample{At: now, Threads: 12, Load: pressure.LoadAvg{Avg1: 15}, CPULoads: dayLoads(owner)}, nil
+		return &cpuwatch.Sample{At: now, Threads: 12, Load: pressure.LoadAvg{Avg1: 15}, OverloadRatio: cfg.OverloadRatio, CPULoads: dayLoads(owner)}, nil
 	}
 	if err := a.cpuRound(context.Background(), &cfg); err != nil {
 		t.Fatal(err)

@@ -296,7 +296,7 @@ func spinnerMachine(t *testing.T) (*app, *cpuHost, cpuwatch.Config, time.Time, *
 		}
 	}
 	write(filepath.Join(root, "stat"), fmt.Sprintf("btime %d\ncpu0 1 2 3\nprocs_running 2\n", boot))
-	write(filepath.Join(root, "loadavg"), "1.01 1.00 1.00 2/100 100\n")
+	write(filepath.Join(root, "loadavg"), "1.61 1.00 1.00 2/100 100\n")
 	write(filepath.Join(root, "locks"), "")
 	if err := os.MkdirAll(filepath.Join(a.home, ".cache/graft"), 0700); err != nil {
 		t.Fatal(err)
@@ -324,7 +324,7 @@ func TestSpinnerReportGeneratedByCPURound(t *testing.T) {
 	a, h, cfg, now, _, logs := spinnerMachine(t)
 	for i := 11; i >= 1; i-- {
 		at := now.Add(-time.Duration(i) * time.Minute)
-		h.win.Judge(&cpuwatch.Sample{At: at, Load: pressure.LoadAvg{Avg1: 1}, Threads: 1}, func(*cpuwatch.Task) cpuwatch.Owner { return cpuwatch.Owner{Master: "alpha-master"} })
+		h.win.Judge(&cpuwatch.Sample{At: at, Load: pressure.LoadAvg{Avg1: 1.6}, Threads: 1, OverloadRatio: cpuwatch.DefaultOverloadRatio}, func(*cpuwatch.Task) cpuwatch.Owner { return cpuwatch.Owner{Master: "alpha-master"} })
 	}
 	if err := a.cpuRound(context.Background(), &cfg); err != nil {
 		t.Fatal(err)

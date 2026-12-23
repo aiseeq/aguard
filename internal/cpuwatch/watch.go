@@ -17,15 +17,17 @@ import (
 // Режимы — те же, что у bgtask: ModeOff — выключено, ModeLog — только журнал «написал бы», ModeAlert — письма
 // мастерам и лиду.
 const (
-	ModeOff   = bgtask.ModeOff
-	ModeLog   = bgtask.ModeLog
-	ModeAlert = bgtask.ModeAlert
+	ModeOff              = bgtask.ModeOff
+	ModeLog              = bgtask.ModeLog
+	ModeAlert            = bgtask.ModeAlert
+	DefaultOverloadRatio = 1.5
 )
 
 // Config — раздел [cpu] конфига aguard.
 type Config struct {
-	Mode      string `toml:"mode"`
-	Underload bool   `toml:"underload"` // включить тревогу о низкой загрузке при непустой очереди
+	Mode          string  `toml:"mode"`
+	OverloadRatio float64 `toml:"overload_ratio"` // порог LA1 относительно числа потоков
+	Underload     bool    `toml:"underload"`      // включить тревогу о низкой загрузке при непустой очереди
 	// UnderloadBelow — недогрузка, когда load average за минуту ниже этого числа; одно на все машины.
 	UnderloadBelow  float64         `toml:"underload_below"`
 	Interval        policy.Duration `toml:"interval"`         // как часто читать load average и, в перегрузку, снимать готовые потоки
@@ -51,7 +53,7 @@ type Config struct {
 func Default(home string) Config {
 	return Config{
 		Mode: ModeAlert, Interval: policy.Duration(time.Minute), After: policy.Duration(0),
-		Underload: true, UnderloadBelow: 12, UnderloadAfter: policy.Duration(10 * time.Minute), UnderloadRepeat: policy.Duration(30 * time.Minute),
+		OverloadRatio: DefaultOverloadRatio, Underload: true, UnderloadBelow: 8, UnderloadAfter: policy.Duration(10 * time.Minute), UnderloadRepeat: policy.Duration(30 * time.Minute),
 		Repeat: policy.Duration(10 * time.Minute), Notify: 0.25, Hosts: DefaultHosts(), Workers: home + "/.local/state/worker",
 		Strays: DefaultStrays(), SpinnerAfter: policy.Duration(10 * time.Minute), SpinnerCPU: 0.8, SpinnerIO: 1 << 20,
 	}
@@ -72,6 +74,9 @@ func (c *Config) Validate(home string) error {
 	}
 	if c.UnderloadBelow <= 0 {
 		return errors.New("cpu.underload_below должен быть положительным; выключить тревогу — cpu.underload = false")
+	}
+	if c.OverloadRatio <= 0 || math.IsNaN(c.OverloadRatio) || math.IsInf(c.OverloadRatio, 0) {
+		return errors.New("cpu.overload_ratio должен быть положительным конечным числом")
 	}
 	if c.Notify <= 0 || c.Notify > 1 {
 		return errors.New("cpu.notify в (0, 1]")
@@ -224,8 +229,9 @@ type Verdict struct {
 	Avg1        float64       // load average за минуту
 	Runnable    int           // готовых к работе задач в момент снимка
 	Threads     int
-	Loads       []Load // снимок по владельцам, больше — раньше
-	UseCPU      bool   // локальная машина: доля адресата считается по CPU, снимок остаётся пояснением
+	Threshold   float64 // LA1, выше которого замер считается перегрузкой
+	Loads       []Load  // снимок по владельцам, больше — раньше
+	UseCPU      bool    // локальная машина: доля адресата считается по CPU, снимок остаётся пояснением
 	CPUInterval float64
 	Spinners    []Spinner
 	SnapshotErr string
@@ -239,7 +245,7 @@ func (v *Verdict) Long(now time.Time, after time.Duration) bool {
 // Judge — серия перегрузки по минутному load average замера s; владельцы берутся из текущего снимка s.Tasks. Кончилась — забывается,
 // кому писали в эту перегрузку; когда писали — помнится (repeat).
 func (h *Host) Judge(s *Sample, owner func(*Task) Owner) Verdict {
-	v := Verdict{Over: s.Over(), Avg1: s.Load.Avg1, Runnable: s.Runnable, Threads: s.Threads, CPUInterval: s.CPUInterval, SnapshotErr: s.SnapshotErr}
+	v := Verdict{Over: s.Over(), Avg1: s.Load.Avg1, Runnable: s.Runnable, Threads: s.Threads, Threshold: s.OverloadThreshold(), CPUInterval: s.CPUInterval, SnapshotErr: s.SnapshotErr}
 	if !h.since.IsZero() && (h.broken || h.Every > 0 && s.At.Sub(h.last) > 2*h.Every) { // пропуск замеров — не подряд
 		v.Ended, v.Lasted, h.since, h.told = h.since, h.last.Sub(h.since), time.Time{}, nil
 	}
@@ -409,15 +415,19 @@ func (h *Host) Sent(to string, now time.Time) {
 func MasterMessage(host string, v *Verdict, m *Master, now time.Time, first bool) string {
 	var b strings.Builder
 	state := "перегружен"
+	duration := ""
 	if !first {
 		state = "всё ещё перегружен"
 	}
+	if !v.Started {
+		duration = " " + bgtask.Span(now.Sub(v.Since)) + " подряд"
+	}
 	if v.UseCPU {
-		fmt.Fprintf(&b, "aguard: %s %s %s подряд — load average за минуту %s, сейчас готовых к работе задач %d при %d потоках. Твоих по CPU за интервал замера %.2f ядра; готовых сейчас %d: %s.",
-			host, state, bgtask.Span(now.Sub(v.Since)), dec(v.Avg1), v.Runnable, v.Threads, m.CPU, m.N, parts(m.Parts))
+		fmt.Fprintf(&b, "aguard: %s %s%s — load average за минуту %s при пороге %s, сейчас готовых к работе задач %d при %d потоках. Твоих по CPU за интервал замера %.2f ядра; готовых сейчас %d: %s.",
+			host, state, duration, dec(v.Avg1), dec(v.Threshold), v.Runnable, v.Threads, m.CPU, m.N, parts(m.Parts))
 	} else {
-		fmt.Fprintf(&b, "aguard: %s %s %s подряд — load average за минуту %s, сейчас готовых к работе задач %d при %d потоках. Твоих сейчас %d: %s.",
-			host, state, bgtask.Span(now.Sub(v.Since)), dec(v.Avg1), v.Runnable, v.Threads, m.N, parts(m.Parts))
+		fmt.Fprintf(&b, "aguard: %s %s%s — load average за минуту %s при пороге %s, сейчас готовых к работе задач %d при %d потоках. Твоих сейчас %d: %s.",
+			host, state, duration, dec(v.Avg1), dec(v.Threshold), v.Runnable, v.Threads, m.N, parts(m.Parts))
 	}
 	b.WriteString(" Это подсказка: aguard ничего не останавливает и не понижает нагрузку; посмотри, почему твои задачи дают столько, и не добавляй новых")
 	if host == HostLocal {
@@ -484,8 +494,12 @@ func LeadMessage(host string, v *Verdict, told []string, now time.Time) string {
 	if len(told) > 0 {
 		sent = strings.Join(told, ", ")
 	}
-	message := fmt.Sprintf("aguard: %s перегружен %s подряд — load average за минуту %s, сейчас готовых к работе задач %d при %d потоках (по процессам %d). Чьи: %s. Написал за перегрузку: %s.",
-		host, bgtask.Span(now.Sub(v.Since)), dec(v.Avg1), v.Runnable, v.Threads, total, strings.Join(who, ", "), sent)
+	duration := ""
+	if !v.Started {
+		duration = " " + bgtask.Span(now.Sub(v.Since)) + " подряд"
+	}
+	message := fmt.Sprintf("aguard: %s перегружен%s — load average за минуту %s при пороге %s, сейчас готовых к работе задач %d при %d потоках (по процессам %d). Чьи: %s. Написал за перегрузку: %s.",
+		host, duration, dec(v.Avg1), dec(v.Threshold), v.Runnable, v.Threads, total, strings.Join(who, ", "), sent)
 	if labels := graftTaskLabels(v.Loads, ""); len(labels) > 0 {
 		message += " Задачи graft: " + strings.Join(labels, ", ") + "."
 	}

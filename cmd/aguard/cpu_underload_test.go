@@ -126,16 +126,16 @@ func TestCPUUnderloadReview(t *testing.T) {
 		name            string
 		la, under, over int
 	}{
-		{"positive", 11, 1, 0}, {"settle-only", 11, 0, 0}, {"mixed", 11, 1, 0},
-		{"empty", 11, 0, 0}, {"dead", 11, 0, 0}, {"quiet", 11, 0, 0}, {"half", 11, 0, 0},
-		{"expired", 11, 1, 0}, {"quiet_read_failure", 13, 0, 0}, {"empty_quiet", 11, 0, 0},
-		{"empty_half", 11, 0, 0}, {"missing_sections", 11, 0, 0}, {"missing_middle", 11, 0, 0},
-		{"ssh_error", 11, 0, 0}, {"restore", 11, 1, 0}, {"python_dies", 11, 0, 0},
-		{"below_cores_only", 15, 0, 0}, {"off", 11, 0, 0}, {"equality", 12, 0, 0}, {"over", 33, 0, 1},
-		{"over_quiet_dir", 33, 0, 1}, {"over_quiet", 33, 0, 1}, {"over_missing", 33, 0, 1},
-		{"over_middle", 33, 0, 1}, {"interrupted", 11, 0, 0},
-		{"over_python_dies", 33, 0, 1}, {"no_access_quiet_dir", 11, 0, 0},
-		{"over_store_error", 33, 0, 1}, {"over_marker", 33, 0, 1},
+		{"positive", 7, 1, 0}, {"settle-only", 7, 0, 0}, {"mixed", 7, 1, 0},
+		{"empty", 7, 0, 0}, {"dead", 7, 0, 0}, {"quiet", 7, 0, 0}, {"half", 7, 0, 0},
+		{"expired", 7, 1, 0}, {"quiet_read_failure", 13, 0, 0}, {"empty_quiet", 7, 0, 0},
+		{"empty_half", 7, 0, 0}, {"missing_sections", 7, 0, 0}, {"missing_middle", 7, 0, 0},
+		{"ssh_error", 7, 0, 0}, {"restore", 7, 1, 0}, {"python_dies", 7, 0, 0},
+		{"below_cores_only", 15, 0, 0}, {"off", 7, 0, 0}, {"equality", 8, 0, 0}, {"over", 49, 0, 1},
+		{"over_quiet_dir", 49, 0, 1}, {"over_quiet", 49, 0, 1}, {"over_missing", 49, 0, 1},
+		{"over_middle", 49, 0, 1}, {"interrupted", 7, 0, 0},
+		{"over_python_dies", 49, 0, 1}, {"no_access_quiet_dir", 7, 0, 0},
+		{"over_store_error", 49, 0, 1}, {"over_marker", 49, 0, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs strings.Builder
@@ -225,7 +225,7 @@ func TestCPUUnderloadBelowAppliesToEveryHost(t *testing.T) {
 		}{{12, 13, false}, {10, 11, false}, {12, 11, true}} {
 			logs.Reset()
 			cfg.UnderloadBelow = tc.below
-			s := &cpuwatch.Sample{Underload: cpuwatch.UnderloadSample{At: at, Avg1: tc.la, Queued: 1}}
+			s := &cpuwatch.Sample{OverloadRatio: cpuwatch.DefaultOverloadRatio, Underload: cpuwatch.UnderloadSample{At: at, Avg1: tc.la, Queued: 1}}
 			a.cpuRoundUnderload(&cfg, h, s, at)
 			if got := strings.Contains(logs.String(), "below=12"); got != tc.want {
 				t.Errorf("%s: порог %g, LA %g: недогрузка=%v, хотим %v\n%s", h.win.Name, tc.below, tc.la, got, tc.want, logs.String())
@@ -252,8 +252,8 @@ func TestCPUUnderloadDryUsesFirstPCReply(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	good := pcSnapshot(t, "positive", 11)
-	first := strings.Replace(good, "11.00", "33.00", 1)
+	good := pcSnapshot(t, "positive", 7)
+	first := strings.Replace(good, "7.00", "49.00", 1)
 	second := good
 	a.cpuRemoteRead = func(_ context.Context, _ *cpuHost, tasks bool) ([]byte, error) {
 		if tasks {
@@ -264,7 +264,7 @@ func TestCPUUnderloadDryUsesFirstPCReply(t *testing.T) {
 	if err := a.cpuUnderloadDry(t.Context(), &cfg); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "pc: LA1 33.00, порог 12, живых талонов 1, quiet/half=false, underload=false") {
+	if !strings.Contains(out.String(), "pc: LA1 49.00, порог 8, живых талонов 1, quiet/half=false, underload=false") {
 		t.Fatalf("diagnostics: %s", out.String())
 	}
 	out.Reset()
@@ -272,7 +272,7 @@ func TestCPUUnderloadDryUsesFirstPCReply(t *testing.T) {
 	if err := a.cpuUnderloadDry(t.Context(), &cfg); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "pc: LA1 33.00, порог 12, живых талонов 1, quiet/half=false, underload=false") {
+	if !strings.Contains(out.String(), "pc: LA1 49.00, порог 8, живых талонов 1, quiet/half=false, underload=false") {
 		t.Fatalf("diagnostics after error: %s", out.String())
 	}
 	if _, err := os.Stat(filepath.Join(a.dir("cpu"), "proc-pc")); !errors.Is(err, os.ErrNotExist) {

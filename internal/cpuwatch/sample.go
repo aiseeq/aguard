@@ -3,13 +3,15 @@
 // отслеживать то её будет?»). Мера — две системные цифры, своя выборка не строится (пользователь 27.10 23:43:07 CET,
 // 2dc3ff44:3077: «Зачем делать свою копию LA, когда в системе уже есть LA?»; 28.10 00:02:45 CET, 2dc3ff44:3539:
 // «я всегда использовал только эти 2 цифры: моментальный и минутный»; ~/.claude/decisions.md load-measure):
-// перегружена — load average за минуту выше числа потоков машины, длительность — сколько замеров подряд это держится;
+// перегружена — load average за минуту выше числа потоков, умноженного на настроенный коэффициент;
+// длительность — сколько замеров подряд это держится;
 // готовые к работе задачи в момент замера дают снимок, чья она, и серию не начинают и не рвут.
 //
 // Раз в интервал — load average и готовые задачи. В перегрузку — ещё и снимок готовых потоков (состояние R) с
 // процессом, cgroup и окружением. Владелец потока — мастер: сессия по scope cl или CLAUDE_PID, боец worker по своему
 // unit и job.json, ферма llmark по scope farm-*, на PC — ещё и по SSH_CONNECTION до ssh на ноуте. Перегрузка выше
-// числа потоков — сигнал с первого замера, мастерам по доле и всегда сводка лиду; каждому адресату один раз за эпизод.
+// настроенного порога — сигнал с первого замера, мастерам по доле и всегда сводка лиду; каждому
+// адресату один раз за эпизод.
 // Repeat сдерживает дребезг между эпизодами. Ничего
 // не снимает и не понижает (пользователь 22.10 про ферму: «зря ты дал задание ослабить задачи. Надо было разобраться
 // почему такие задачи вызывают тормоза»).
@@ -255,24 +257,31 @@ func parseProcIO(b []byte) (int64, int64, error) {
 // Sample — замер машины: load average, готовые к работе задачи в момент замера (procs_running без себя), потоки машины
 // и, при высоком load average за минуту, готовые потоки по процессам.
 type Sample struct {
-	At           time.Time
-	Load         pressure.LoadAvg
-	Runnable     int
-	Threads      int
-	Tasks        []Task
-	Underload    UnderloadSample
-	UnderloadErr error
-	Processes    []Process
-	CPULoads     []Load // доли владельцев по usage_usec за предыдущий фактический интервал
-	CPUTracking  bool
-	CPUInterval  float64
-	SnapshotErr  string // ошибка дополнительного снимка; первый load average остаётся решающим
+	At            time.Time
+	Load          pressure.LoadAvg
+	Runnable      int
+	Threads       int
+	Tasks         []Task
+	Underload     UnderloadSample
+	UnderloadErr  error
+	Processes     []Process
+	CPULoads      []Load  // доли владельцев по usage_usec за предыдущий фактический интервал
+	OverloadRatio float64 // множитель порога из настройки cpu
+	CPUTracking   bool
+	CPUInterval   float64
+	SnapshotErr   string // ошибка дополнительного снимка; первый load average остаётся решающим
 }
 
-// Over — машина перегружена для наблюдения серии: load average за минуту выше числа потоков. Мгновенное число
-// готовых задач сохраняется для снимка владельцев и письма, но не начинает и не прерывает серию.
+// Over — машина перегружена для наблюдения серии: load average за минуту выше числа потоков,
+// умноженного на порог. Мгновенное число готовых задач сохраняется для снимка владельцев и письма,
+// но не начинает и не прерывает серию.
 func (s *Sample) Over() bool {
-	return s.Threads > 0 && s.Load.Avg1 > float64(s.Threads)
+	return s.Threads > 0 && s.Load.Avg1 > s.OverloadThreshold()
+}
+
+// OverloadThreshold — LA1, выше которого этот замер считается перегрузкой.
+func (s *Sample) OverloadThreshold() float64 {
+	return float64(s.Threads) * s.OverloadRatio
 }
 
 // ReadLoad — load average, готовые задачи и потоки машины procRoot (/proc или тестовый образец).

@@ -1,4 +1,5 @@
-// Наблюдатель cpu: серия перегрузки ноута и PC длится, пока load average за минуту выше числа потоков. На ноуте
+// Наблюдатель cpu: серия перегрузки ноута и PC длится, пока load average за минуту выше числа потоков
+// с коэффициентом настройки. На ноуте
 // владельцы определяются по CPU cgroup за интервал, снимок готовых задач остаётся пояснением; после after (по умолчанию —
 // с первого замера) — письма мастерам и сводка лиду, каждому адресату один раз за эпизод, между эпизодами не чаще repeat.
 // Окно и отметки писем хранятся в состоянии aguard; наблюдатель ничего не снимает и не понижает.
@@ -260,9 +261,12 @@ func (a *app) cpuHosts(cfg *cpuwatch.Config) []*cpuHost {
 }
 
 // cpuSample решает о перегрузке по первому LA1. Второй ответ добавляет только снимок задач.
-func (a *app) cpuSample(ctx context.Context, h *cpuHost, now time.Time, all bool) (*cpuwatch.Sample, error) {
+func (a *app) cpuSample(ctx context.Context, h *cpuHost, now time.Time, all bool, cfg *cpuwatch.Config) (*cpuwatch.Sample, error) {
 	if h.ssh != "" {
 		s, err := a.cpuRemote(ctx, h, now, all)
+		if s != nil {
+			s.OverloadRatio = cfg.OverloadRatio
+		}
 		if err != nil || all || !s.Over() {
 			return s, err
 		}
@@ -275,7 +279,7 @@ func (a *app) cpuSample(ctx context.Context, h *cpuHost, now time.Time, all bool
 		return s, nil
 	}
 
-	s := &cpuwatch.Sample{At: now}
+	s := &cpuwatch.Sample{At: now, OverloadRatio: cfg.OverloadRatio}
 	if err := s.ReadLoad(h.root); err != nil {
 		return nil, err
 	}
@@ -395,7 +399,7 @@ func (a *app) cpuRoundHost(ctx context.Context, cfg *cpuwatch.Config, r *cpuwatc
 	if a.cpuRoundSample != nil {
 		sample = a.cpuRoundSample
 	}
-	s, err := sample(ctx, h, now, false)
+	s, err := sample(ctx, h, now, false, cfg)
 	h.win.Every = cfg.Interval.D()
 	if err != nil {
 		a.cpuSampleFailed(h, err)
@@ -519,7 +523,7 @@ func (a *app) cpuUnderloadAct(cfg *cpuwatch.Config, h *cpuwatch.Host, v cpuwatch
 func (a *app) cpuUnderloadDry(ctx context.Context, cfg *cpuwatch.Config) error {
 	for _, h := range a.cpuHosts(cfg) {
 		now := time.Now()
-		s, err := a.cpuSample(ctx, h, now, false)
+		s, err := a.cpuSample(ctx, h, now, false, cfg)
 		if err != nil {
 			fmt.Fprintf(a.writer(), "%s: замер CPU не удался: %v\n", h.win.Name, err)
 			continue
@@ -695,7 +699,7 @@ func (a *app) cpuDry(ctx context.Context, cfg *cpuwatch.Config) error {
 	r := a.cpuResolver(cfg)
 	for _, h := range a.cpuHosts(cfg) {
 		now := time.Now()
-		s, err := a.cpuSample(ctx, h, now, true)
+		s, err := a.cpuSample(ctx, h, now, true, cfg)
 		if err != nil {
 			fmt.Fprintf(a.out, "%s: %v\n", h.win.Name, err)
 			continue

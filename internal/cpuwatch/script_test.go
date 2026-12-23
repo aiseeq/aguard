@@ -107,10 +107,13 @@ func TestRemoteScriptFramesAkitContents(t *testing.T) {
 	}
 	stat.WriteString("procs_running 1\nprocs_blocked 0\n")
 	write(t, filepath.Join(root, "p", "stat"), stat.String())
-	write(t, filepath.Join(root, "p", "loadavg"), "33.00 0 0 1/2 1\n")
+	write(t, filepath.Join(root, "p", "loadavg"), "49.00 0 0 1/2 1\n")
 	write(t, filepath.Join(root, "p", "locks"), "")
 	raw := runScriptEnv(t, root, "load", []string{"HOME=" + home, "XDG_STATE_HOME=" + state})
 	sample, err := ParseRemote(raw, time.Now())
+	if err == nil {
+		sample.OverloadRatio = DefaultOverloadRatio
+	}
 	if err != nil {
 		t.Fatalf("marker in akit file broke overload parsing: %v", err)
 	}
@@ -326,7 +329,7 @@ func TestRemoteGraftHeavyScriptToRecipients(t *testing.T) {
 				}
 				fmt.Fprintf(&stat, "procs_running %d\n", runnable)
 				write(t, filepath.Join(p, "stat"), stat.String())
-				write(t, filepath.Join(p, "loadavg"), fmt.Sprintf("36.50 1 1 %d/32 1\n", runnable))
+				write(t, filepath.Join(p, "loadavg"), fmt.Sprintf("49.50 1 1 %d/32 1\n", runnable))
 				write(t, filepath.Join(p, "uptime"), "7200.00 100.00\n")
 				runtimeDir := filepath.Join(root, "runtime", "graft", "heavy")
 				counts := []int{2, 2, 2, 1, 1}
@@ -374,6 +377,7 @@ func TestRemoteGraftHeavyScriptToRecipients(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				sampleData.OverloadRatio = DefaultOverloadRatio
 				tasks := sampleData.Tasks
 				if len(tasks) != 29 {
 					t.Fatalf("parsed %d task rows, want 29", len(tasks))

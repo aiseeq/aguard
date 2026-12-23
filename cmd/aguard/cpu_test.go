@@ -111,7 +111,7 @@ func writeCPUProcN(t *testing.T, root, cgroup string, count int) {
 		fmt.Fprintf(&stat, "cpu%d 1 1 1 1\n", i)
 	}
 	cpuWrite(t, filepath.Join(root, "stat"), stat.String())
-	cpuWrite(t, filepath.Join(root, "loadavg"), "30.00 30.00 30.00 30/100 1\n")
+	cpuWrite(t, filepath.Join(root, "loadavg"), "34.00 34.00 34.00 30/100 1\n")
 	for i := range count {
 		pid := 123 + i
 		dir := filepath.Join(root, "123")
@@ -240,7 +240,7 @@ func TestCPUActSnapshotJournalForBaselineAndPC(t *testing.T) {
 
 // cpuSample — замер при 22 потоках: load average за минуту, готовые сейчас и готовые потоки по мастерам.
 func cpuSample(at time.Time, avg1 float64, runnable int, by map[string]int) *cpuwatch.Sample {
-	s := &cpuwatch.Sample{At: at, Load: pressure.LoadAvg{Avg1: avg1}, Runnable: runnable, Threads: 22}
+	s := &cpuwatch.Sample{At: at, Load: pressure.LoadAvg{Avg1: avg1}, Runnable: runnable, Threads: 22, OverloadRatio: 1}
 	for m, n := range by {
 		s.Tasks = append(s.Tasks, cpuwatch.Task{N: n, Comm: "go", Cgroup: m})
 	}
@@ -407,7 +407,7 @@ func TestCpuUnderloadActLeadAfterAndRepeat(t *testing.T) {
 	cfg.Mode, cfg.Lead, cfg.After, cfg.Repeat = cpuwatch.ModeLog, "lead", policy.Duration(10*time.Minute), policy.Duration(30*time.Minute)
 	at := time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
 	h := cpuwatch.Host{Name: "pc", Every: 15 * time.Minute}
-	sample := cpuwatch.UnderloadSample{At: at, Avg1: 10.6, Queued: 48}
+	sample := cpuwatch.UnderloadSample{At: at, Avg1: 7.6, Queued: 48}
 	if v := h.JudgeUnderload(sample, cfg.UnderloadBelow); !v.Started {
 		t.Fatalf("series did not start: %+v", v)
 	}
@@ -415,7 +415,7 @@ func TestCpuUnderloadActLeadAfterAndRepeat(t *testing.T) {
 	v := h.JudgeUnderload(sample, cfg.UnderloadBelow)
 	a.cpuUnderloadAct(&cfg, &h, v, sample.At)
 	first := logs.String()
-	if strings.Count(first, "написал бы") != 1 || !strings.Contains(first, "session=lead") || !strings.Contains(first, "LA1 10.60 меньше порога 12, живых талонов 48") {
+	if strings.Count(first, "написал бы") != 1 || !strings.Contains(first, "session=lead") || !strings.Contains(first, "LA1 7.60 меньше порога 8, живых талонов 48") {
 		t.Fatalf("after did not produce one lead alert: %s", first)
 	}
 	sample.At = at.Add(11 * time.Minute)
@@ -543,7 +543,7 @@ func TestCpuRoundContinuesActiveSeriesAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, body := range map[string]string{
-		"loadavg": "30.00 1.00 1.00 30/100 1\n",
+		"loadavg": "34.00 1.00 1.00 30/100 1\n",
 		"stat":    "cpu  1 1 1 1\ncpu0 1 1 1 1\ncpu1 1 1 1 1\nprocs_running 30\n",
 	} {
 		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0o600); err != nil {
@@ -678,13 +678,14 @@ func TestCpuOverloadUsesFirstLoadForLocalAndPC(t *testing.T) {
 		a := cpuApp(t, &logs)
 		h := &cpuHost{root: filepath.Join(a.home, "proc"), win: cpuwatch.Host{Name: cpuwatch.HostLocal}}
 		writeCPUProc(t, h.root, "/user.slice/user-1000.slice/user@1000.service/app.slice/worker-short.service")
-		cpuWrite(t, filepath.Join(h.root, "loadavg"), "33.00 0 0 30/100 1\n")
-		s, err := a.cpuSample(context.Background(), h, start, false)
-		if err != nil || s.Load.Avg1 != 33 || !s.Over() {
+		cpuWrite(t, filepath.Join(h.root, "loadavg"), "33.10 0 0 30/100 1\n")
+		cfg := cpuwatch.Default(a.home)
+		s, err := a.cpuSample(context.Background(), h, start, false, &cfg)
+		if err != nil || s.Load.Avg1 != 33.1 || !s.Over() {
 			t.Fatalf("first local LA1 was not retained: sample=%+v err=%v", s, err)
 		}
 		v := h.win.Judge(s, cpuOwner)
-		cfg := cpuwatch.Default(a.home)
+		cfg = cpuwatch.Default(a.home)
 		cfg.Mode, cfg.Lead = cpuwatch.ModeLog, "lead"
 		a.cpuAct(&cfg, &h.win, &v, start)
 		if !strings.Contains(logs.String(), "session=lead") {
@@ -703,19 +704,20 @@ func TestCpuOverloadUsesFirstLoadForLocalAndPC(t *testing.T) {
 			a.cpuRemoteRead = func(context.Context, *cpuHost, bool) ([]byte, error) {
 				calls++
 				if calls == 1 {
-					return []byte(pcSnapshot(t, "positive", 33)), nil
+					return []byte(pcSnapshot(t, "positive", 49)), nil
 				}
 				if second.err != nil {
 					return nil, second.err
 				}
 				return []byte(pcSnapshot(t, "positive", 11)), nil
 			}
-			s, err := a.cpuSample(context.Background(), h, start, false)
-			if err != nil || calls != 2 || s.Load.Avg1 != 33 || !s.Over() {
+			cfg := cpuwatch.Default(a.home)
+			s, err := a.cpuSample(context.Background(), h, start, false, &cfg)
+			if err != nil || calls != 2 || s.Load.Avg1 != 49 || !s.Over() {
 				t.Fatalf("first PC LA1 was not retained: sample=%+v calls=%d err=%v", s, calls, err)
 			}
 			v := h.win.Judge(s, cpuOwner)
-			cfg := cpuwatch.Default(a.home)
+			cfg = cpuwatch.Default(a.home)
 			cfg.Mode, cfg.Lead = cpuwatch.ModeLog, "lead"
 			a.cpuAct(&cfg, &h.win, &v, start)
 			if !strings.Contains(logs.String(), "session=lead") {
@@ -725,6 +727,70 @@ func TestCpuOverloadUsesFirstLoadForLocalAndPC(t *testing.T) {
 				t.Fatalf("missing snapshot was not annotated: %s", logs.String())
 			}
 		})
+	}
+}
+
+func TestCpuSampleUsesConfiguredOverloadRatio(t *testing.T) {
+	start := time.Date(2026, 12, 21, 17, 56, 0, 0, time.UTC)
+	var logs strings.Builder
+	a := cpuApp(t, &logs)
+	cfg := cpuwatch.Default(a.home)
+	cfg.OverloadRatio = 1.2
+	h := &cpuHost{root: filepath.Join(a.home, "proc"), win: cpuwatch.Host{Name: cpuwatch.HostLocal}}
+	writeCPUProc(t, h.root, "/user.slice/user-1000.slice/user@1000.service/app.slice/worker-short.service")
+	cpuWrite(t, filepath.Join(h.root, "loadavg"), "26.5 0 0 30/100 1\n")
+	s, err := a.cpuSample(context.Background(), h, start, false, &cfg)
+	if err != nil || !s.Over() || s.OverloadThreshold() != 26.4 {
+		t.Fatalf("configured local threshold not applied: sample=%+v threshold=%v err=%v", s, s.OverloadThreshold(), err)
+	}
+
+	pc := &cpuHost{ssh: "pc", win: cpuwatch.Host{Name: "pc"}}
+	a.cpuRemoteRead = func(context.Context, *cpuHost, bool) ([]byte, error) {
+		return []byte(pcSnapshot(t, "positive", 39)), nil
+	}
+	s, err = a.cpuSample(context.Background(), pc, start, false, &cfg)
+	if err != nil || !s.Over() || s.OverloadThreshold() != 38.4 {
+		t.Fatalf("configured PC threshold not applied: sample=%+v threshold=%v err=%v", s, s.OverloadThreshold(), err)
+	}
+}
+
+func TestCpuRoundUsesConfiguredOverloadRatioForLocalAndPC(t *testing.T) {
+	start := time.Date(2026, 12, 23, 17, 56, 0, 0, time.UTC)
+	for _, host := range []struct {
+		name    string
+		threads int
+		load    int
+	}{
+		{name: "local", threads: 22, load: 30},
+		{name: "pc", threads: 32, load: 40},
+	} {
+		for _, ratio := range []struct {
+			value float64
+			want  bool
+		}{{value: 1.2, want: true}, {value: 3, want: false}} {
+			t.Run(fmt.Sprintf("%s ratio %g", host.name, ratio.value), func(t *testing.T) {
+				var logs strings.Builder
+				a := cpuApp(t, &logs)
+				cfg := cpuwatch.Default(a.home)
+				cfg.Mode, cfg.OverloadRatio = cpuwatch.ModeLog, ratio.value
+				h := &cpuHost{state: filepath.Join(t.TempDir(), "cpu.json"), win: cpuwatch.Host{Name: host.name}}
+				if host.name == "local" {
+					h.root = filepath.Join(t.TempDir(), "proc")
+					writeCPUProcN(t, h.root, "", 4)
+					cpuWrite(t, filepath.Join(h.root, "loadavg"), fmt.Sprintf("%d.00 0 0 1/100 1\n", host.load))
+				} else {
+					h.ssh = "pc"
+					a.cpuRemoteRead = func(context.Context, *cpuHost, bool) ([]byte, error) {
+						return []byte(pcSnapshot(t, "positive", host.load)), nil
+					}
+				}
+				a.cpuRoundNow = func() time.Time { return start }
+				a.cpuRoundHost(context.Background(), &cfg, a.cpuResolver(&cfg), h)
+				if got := !h.win.State().Since.IsZero(); got != ratio.want {
+					t.Fatalf("cpuRound overload=%v at ratio=%g, want %v (threads=%d load=%d)", got, ratio.value, ratio.want, host.threads, host.load)
+				}
+			})
+		}
 	}
 }
 

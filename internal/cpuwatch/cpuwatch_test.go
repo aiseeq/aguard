@@ -99,19 +99,20 @@ func TestReadTasks(t *testing.T) {
 }
 
 func TestParseRemote(t *testing.T) {
-	raw := "##stat\ncpu  1\ncpu0 1\ncpu1 1\nprocs_running 9\n##loadavg\n2.50 2.25 0.75 9/700 4242\n##tasks\n" +
+	raw := "##stat\ncpu  1\ncpu0 1\ncpu1 1\nprocs_running 9\n##loadavg\n3.10 2.25 0.75 9/700 4242\n##tasks\n" +
 		"4\t200\tcompile\t" + userSlice + "/app.slice/farm-x.0123456789abcdef.scope\t\t\t2000\t3\t600\t10\t20\tcompile -j\t\t\t\t\n" +
 		"1\t100\tsh\t/user.slice/user-1000.slice/session-9.scope\t\t10.0.0.1 40000 10.0.0.2 22\t1000\t2\t120\t\t\t\t\t\t\t\n##end\n"
 	s, err := ParseRemote([]byte(raw), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.OverloadRatio = DefaultOverloadRatio
 	tasks := s.Tasks
 	if len(tasks) != 2 || tasks[0].Pid != 100 || tasks[0].SSH != "10.0.0.1 40000 10.0.0.2 22" || tasks[1].N != 4 || tasks[1].Comm != "compile" || tasks[1].Remote.Age != 10*time.Minute || !tasks[1].Remote.IOKnown {
 		t.Errorf("задачи: %+v", tasks)
 	}
-	if s.Load.Avg1 != 2.5 || s.Load.Avg5 != 2.25 || s.Runnable != 8 || s.Threads != 2 || !s.Over() {
-		t.Errorf("2.5 за минуту и 8 готовых при 2 потоках — перегрузка: %+v", s)
+	if s.Load.Avg1 != 3.1 || s.Load.Avg5 != 2.25 || s.Runnable != 8 || s.Threads != 2 || !s.Over() {
+		t.Errorf("3.1 за минуту и 8 готовых при 2 потоках — перегрузка: %+v", s)
 	}
 	// без аргумента tasks раздел пуст
 	if empty, err := ParseRemote([]byte(strings.SplitAfter(raw, "##tasks\n")[0]+"##end\n"), time.Now()); err != nil || empty.Tasks != nil {
@@ -329,11 +330,37 @@ var (
 // sample — замер: load average за минуту и готовые к работе задачи в момент снимка при 22 потоках, потоки по
 // владельцам (владелец закодирован в cgroup).
 func sample(at time.Time, avg1 float64, runnable int, by map[Owner]int) *Sample {
-	s := &Sample{At: at, Load: pressure.LoadAvg{Avg1: avg1}, Runnable: runnable, Threads: 22}
+	s := &Sample{At: at, Load: pressure.LoadAvg{Avg1: avg1}, Runnable: runnable, Threads: 22, OverloadRatio: 1}
 	for o, n := range by {
 		s.Tasks = append(s.Tasks, Task{N: n, Comm: "go", Cgroup: o.Master + "|" + o.Kind + "|" + o.Label})
 	}
 	return s
+}
+
+func TestOverloadRatioBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		threads int
+		avg1    float64
+		want    bool
+	}{
+		{"laptop below", 22, 22.97, false},
+		{"laptop equal", 22, 33, false},
+		{"laptop above", 22, 33.1, true},
+		{"pc equal", 32, 48, false},
+		{"pc above", 32, 48.1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Sample{Threads: tc.threads, Load: pressure.LoadAvg{Avg1: tc.avg1}, OverloadRatio: DefaultOverloadRatio}
+			if got := s.Over(); got != tc.want {
+				t.Errorf("Over() at LA1 %.2f with %d threads = %v, want %v", tc.avg1, tc.threads, got, tc.want)
+			}
+		})
+	}
+	s := &Sample{Threads: 22, Load: pressure.LoadAvg{Avg1: 22.1}, OverloadRatio: 1}
+	if !s.Over() || s.OverloadThreshold() != 22 {
+		t.Errorf("custom ratio was ignored: threshold=%v over=%v", s.OverloadThreshold(), s.Over())
+	}
 }
 
 func byCgroup(t *Task) Owner {
@@ -384,7 +411,7 @@ func TestJudge(t *testing.T) {
 		t.Errorf("написал за перегрузку — без служебных ключей: %v", told)
 	}
 	msg := MasterMessage(HostLocal, &v, &rc[0], at, true)
-	for _, part := range []string{"ноут перегружен 10 мин подряд", "load average за минуту 30.00, сейчас готовых к работе задач 36 при 22 потоках",
+	for _, part := range []string{"ноут перегружен 10 мин подряд", "load average за минуту 30.00 при пороге 22.00, сейчас готовых к работе задач 36 при 22 потоках",
 		"Твоих сейчас 36: боец r-t04 — 32 (go 32); сессия — 4 (go 4)", "worker run --pc"} {
 		if !strings.Contains(msg, part) {
 			t.Errorf("письмо мастеру без %q: %s", part, msg)
@@ -394,7 +421,7 @@ func TestJudge(t *testing.T) {
 		t.Errorf("повторное письмо о PC: %s", msg)
 	}
 	lead := LeadMessage("pc", &v, h.Told(), at)
-	for _, part := range []string{"pc перегружен 10 мин подряд", "сейчас готовых к работе задач 36 при 22 потоках (по процессам 36)",
+	for _, part := range []string{"pc перегружен 10 мин подряд", "load average за минуту 30.00 при пороге 22.00", "сейчас готовых к работе задач 36 при 22 потоках (по процессам 36)",
 		"Чьи: glint-master 36.", "Написал за перегрузку: glint-master."} {
 		if !strings.Contains(lead, part) {
 			t.Errorf("сводка лиду без %q: %s", part, lead)
@@ -527,6 +554,20 @@ func TestLeadMessageEmpty(t *testing.T) {
 	}
 }
 
+func TestFirstOverloadMessageOmitsZeroDuration(t *testing.T) {
+	at := time.Now()
+	h := Host{Name: HostLocal}
+	s := &Sample{At: at, Threads: 22, Load: pressure.LoadAvg{Avg1: 33.1}, OverloadRatio: DefaultOverloadRatio}
+	v := h.Judge(s, byCgroup)
+	master := MasterMessage(HostLocal, &v, &Master{Name: "master"}, at, true)
+	lead := LeadMessage(HostLocal, &v, nil, at)
+	for name, message := range map[string]string{"master": master, "lead": lead} {
+		if strings.Contains(message, "0 мин подряд") || !strings.Contains(message, "пороге 33.00") {
+			t.Errorf("first %s message should omit zero duration and name threshold: %s", name, message)
+		}
+	}
+}
+
 func TestLeadMessageUsesTopEightCPUOwnersAndRemainder(t *testing.T) {
 	loads := []Load{
 		{Owner: Owner{Master: "alpha", Kind: KindSession, Label: "session"}, CPU: .58},
@@ -555,7 +596,7 @@ func TestGraftTaskLabelsOnlyIncludeGraftHeavyLoads(t *testing.T) {
 		{Owner: Owner{Master: "shop-master", Kind: KindOther, Label: "shop:gate", GraftHeavy: true}},
 		{Owner: Owner{Master: "other-master", Kind: KindOther, Label: "shop:other", GraftHeavy: true}},
 	}
-	v := &Verdict{Since: now.Add(-time.Minute), Loads: loads}
+	v := &Verdict{Since: now.Add(-time.Minute), Loads: loads, Started: true}
 	m := Master{Name: "shop-master", N: 2, Parts: loads[:2]}
 
 	masterMessage := MasterMessage("ноут", v, &m, now, true)
@@ -573,7 +614,7 @@ func TestGraftTaskLabelsOnlyIncludeGraftHeavyLoads(t *testing.T) {
 func TestGraftTaskLabelInMasterAndLeadMessages(t *testing.T) {
 	now := time.Now()
 	load := Load{Owner: Owner{Master: "shop-master", Kind: KindOther, Label: "shop:e2e-admin", GraftHeavy: true}, N: 2, CPU: 1}
-	v := &Verdict{Since: now.Add(-time.Minute), Loads: []Load{load}, Threads: 4, Runnable: 5, Avg1: 6}
+	v := &Verdict{Since: now.Add(-time.Minute), Loads: []Load{load}, Threads: 4, Runnable: 5, Avg1: 6, Threshold: 6, Started: true}
 	m := Master{Name: "shop-master", N: 2, Parts: []Load{load}}
 	for label, message := range map[string]string{
 		"master": MasterMessage("ноут", v, &m, now, true),

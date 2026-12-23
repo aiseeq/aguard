@@ -22,6 +22,9 @@ func TestRemoteSnapshotFailureHasNoFallback(t *testing.T) {
 			}
 			bad := replaceSection(raw, "quiet-until", "ERROR", "")
 			pc, err := ParseRemote([]byte(bad), time.Now())
+			if err == nil {
+				pc.OverloadRatio = DefaultOverloadRatio
+			}
 			if err != nil || !pc.Over() {
 				t.Fatalf("lost Over: %+v %v", pc, err)
 			}
