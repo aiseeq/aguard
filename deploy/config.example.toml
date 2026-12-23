@@ -355,6 +355,7 @@ wrappers = ["codex", "claude", "bash", "sh", "node", "worker", "python3", "timeo
 # Список заменяет умолчание целиком; [] выключает выбор листа и снова включает письмо io.cross по этим классам.
 # [io.owners]        # служба → сессия-хозяин; agent-*.scope, бойцы worker и временные scope с scratchpad сессии — сами
 # "adream.service" = "lead"
+# "shop-*" = "shop-master"       # «*» — любой хвост; контейнеры docker ищутся по имени
 quiet_bytes = 1048576  # обмен с диском за случай меньше — тихий (простой без трафика), не в письма
 cases_keep = "336h"  # срок сводок
 keep = "168h"        # срок ручных снимков

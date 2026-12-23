@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/disk"
 	"github.com/aiseeq/aguard/internal/graftowner"
+	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/resourcedays"
@@ -29,6 +31,8 @@ type resourceMonitor struct {
 	services map[string]string
 	pc       *resourcedays.Snapshot
 	hints    map[string]resourceHint
+
+	containers map[string]map[string]string // машина → id живого контейнера → имя; пусто — docker его не назвал
 }
 
 func (a *app) resourceCPURound(ctx context.Context, c *config.Config) error {
@@ -57,10 +61,11 @@ func (a *app) resourceRound(cfg *cpuwatch.Config) {
 	}
 	if local.Boot != "" {
 		snapshots["laptop"] = local
+		m.nameContainers("laptop", local, a.dockerNames, a.warnResources)
 	}
 	p := a.resourceProjects()
 	p.resolver = a.cpuResolver(cfg)
-	p.hints, p.services = m.hints, m.services
+	p.hints, p.services, p.containers = m.hints, m.services, m.containers
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.store.Tick(a.currentTime().Round(0), snapshots, p.owner); err != nil {
@@ -83,6 +88,7 @@ type resourceProjects struct {
 	resolver                   *cpuwatch.Resolver
 	services, byName, sessions map[string]string
 	hints                      map[string]resourceHint
+	containers                 map[string]map[string]string
 	err                        error
 }
 
@@ -113,6 +119,8 @@ func (a *app) resourceProjects() *resourceProjects {
 	for name := range alive {
 		if project := p.folder(alive[name].Cwd); project != "" {
 			p.sessions[name] = project
+		} else if slices.Contains([]string{a.home, filepath.Join(a.home, "git"), filepath.Join(a.home, "work")}, filepath.Clean(alive[name].Cwd)) {
+			p.sessions[name] = name // лид и админы пространств работают вне репозиториев: проект — сама сессия
 		}
 	}
 	return p
@@ -253,6 +261,9 @@ func (p *resourceProjects) worker(host, path string) string {
 
 func (p *resourceProjects) owner(host, path string) resourcedays.Owner {
 	unit := filepath.Base(path)
+	if id := cpuwatch.ContainerID(unit); id != "" {
+		return resourceOwner(p.container(p.containers[host][id]), "контейнеры")
+	}
 	if _, ok := graftowner.ScopePID(unit); ok {
 		return resourceOwner(p.testProject(host, path), "тесты")
 	}
@@ -266,8 +277,77 @@ func (p *resourceProjects) owner(host, path string) resourcedays.Owner {
 	case cpuwatch.KindFarm:
 		return resourceOwner(p.named(o.Master), "бойцы")
 	}
-	return resourceOwner(p.named(p.services[unit]), "служба")
+	if o := resourceOwner(p.named(iowatch.UnitOwner(p.services, unit)), "служба"); o.Project != "" {
+		return o
+	}
+	return resourcedays.Owner{Part: foreignPart(path)}
 }
+
+// Части расхода без проекта: они не долг учёта. Остальное без проекта — остаток слайсов: области закрылись между замерами.
+const (
+	partSystem   = "система"   // system.slice, init и менеджер пользователя
+	partPrograms = "программы" // рабочий стол и приложения пользователя
+)
+
+// foreignPart — чья служба или область, если она не агентов; пусто — область агентов, у которой проект не нашёлся.
+func foreignPart(path string) string {
+	switch {
+	case strings.HasPrefix(path, "/system.slice/"), filepath.Base(path) == "init.scope", strings.HasPrefix(filepath.Base(path), "user@"):
+		return partSystem
+	case strings.Contains(path, "/session.slice/"), strings.Contains(path, "/background.slice/"), strings.Contains(path, "/app.slice/app-") && !strings.Contains(path, "/app-graft.slice/"):
+		return partPrograms
+	}
+	return ""
+}
+
+// container — проект контейнера: [io.owners] по имени, иначе имя начинается с имени проекта (`shop-test-pg` → git/shop).
+func (p *resourceProjects) container(name string) string {
+	if key := p.named(iowatch.UnitOwner(p.services, name)); key != "" {
+		return key
+	}
+	for prefix := name; prefix != ""; {
+		if key := p.byName[prefix+"-master"]; key != "" {
+			return key
+		}
+		i := strings.LastIndexByte(prefix, '-')
+		if i < 0 {
+			break
+		}
+		prefix = prefix[:i]
+	}
+	return ""
+}
+
+// nameContainers узнаёт имена контейнеров снимка: docker спрашивается, только когда появился новый id.
+func (m *resourceMonitor) nameContainers(host string, s resourcedays.Snapshot, ask func() (map[string]string, error), warn func(string, error)) {
+	known, next, fresh := m.containers[host], map[string]string{}, false
+	for path := range s.Groups {
+		id := cpuwatch.ContainerID(filepath.Base(path))
+		if id == "" {
+			continue
+		}
+		name, ok := known[id]
+		next[id], fresh = name, fresh || !ok
+	}
+	if fresh {
+		names, err := ask()
+		if err != nil {
+			warn("имена контейнеров "+host, err)
+			return // новые id спросим в следующем проходе
+		}
+		for id := range next {
+			if names[id] != "" {
+				next[id] = names[id]
+			}
+		}
+	}
+	if m.containers == nil {
+		m.containers = map[string]map[string]string{}
+	}
+	m.containers[host] = next
+}
+
+func (a *app) warnResources(what string, err error) { a.warn("resources", what, "err", err) }
 
 func resourceOwner(project, part string) resourcedays.Owner {
 	if project == "" {
