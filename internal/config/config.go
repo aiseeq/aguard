@@ -23,7 +23,6 @@ import (
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/disk"
 	"github.com/aiseeq/aguard/internal/forkguard"
-	"github.com/aiseeq/aguard/internal/guiwatch"
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/liveness"
 	"github.com/aiseeq/aguard/internal/memwatch"
@@ -68,7 +67,6 @@ type Config struct {
 	Bgtask           bgtask.Config           `toml:"bgtask"`     // забытые фоновые задачи Bash: письмо владельцу
 	Cpu              cpuwatch.Config         `toml:"cpu"`        // перегрузка процессора ноута и PC: письмо тем, чья она
 	IO               iowatch.Config          `toml:"io"`         // телеметрия диска, свопа и фризов
-	GUI              guiwatch.Config         `toml:"gui"`        // потоки графического интерфейса
 	Remote           remotebroken.Config     `toml:"remote"`     // сломанный путь graft на PC: письмо владельцу и сводка лиду
 	Codex            codexwatch.Config       `toml:"codex"`      // недельный лимит Codex: журнал прогноза 100%, сброс по «да» на окно
 	TranscriptRotate transcriptrotate.Config `toml:"transcript_rotate"`
@@ -238,7 +236,6 @@ func Default(home string) Config {
 		Bgtask:           bgtask.Default(),
 		Cpu:              cpuwatch.Default(home),
 		IO:               ioDefault(),
-		GUI:              guiwatch.Default(),
 		Remote:           remotebroken.Default(home),
 		Codex:            codexwatch.Default(home),
 		TranscriptRotate: transcriptrotate.Default(),
@@ -397,9 +394,6 @@ func (c *Config) finishRemaining(home string) error {
 	}
 	if err := c.IO.Validate(); err != nil {
 		return fmt.Errorf("io: %w", err)
-	}
-	if err := c.GUI.Validate(); err != nil {
-		return fmt.Errorf("gui: %w", err)
 	}
 	if err := c.Remote.Validate(home); err != nil {
 		return fmt.Errorf("remote: %w", err)

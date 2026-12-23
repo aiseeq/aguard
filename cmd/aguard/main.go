@@ -142,7 +142,6 @@ type app struct {
 	ceilingUnpersisted         map[string]bool
 	ceilingSeedRetries         map[string]ceilingSeedRetry
 	ceilingJournalSource       func(context.Context, string, time.Time) ([]oomVictim, time.Time, error)
-	journalLagSave             func(string, journalLagState) error
 	ceilingNoticeSend          func(ceiling.State, []oomVictim, int64, int64, int64, map[string]session.Info, error) error
 	cfgPath                    string
 	stateDir                   string     // ~/.local/state/aguard: у каждого наблюдателя своя подпапка
@@ -308,8 +307,6 @@ func (a *app) dispatch(ctx context.Context, cmd string, args []string) error {
 		return a.cpuCmd(ctx, args)
 	case "io":
 		return a.ioCmd(ctx, args)
-	case "gui":
-		return a.guiCmd(ctx, args)
 	case "remote":
 		return a.remoteCmd(args)
 	case "codex":
@@ -371,12 +368,10 @@ func usage() {
   aguard cpu underload                              один замер недогрузки каждой машины: порог, живые талоны graft, решение; ничего не слать
   aguard cpu past-load [-admissions F] [-stats F] [-since T] [-until T]
   aguard io report [-since 24h] [-until время] [-who подстрока] [-min 0] [-json] [-file сводки]   прошлые фризы: случаи, виновники
-  aguard io journal-lag -from RFC3339 -to RFC3339 [-json]   задержки строк журнала
   aguard io route [-since 168h] [-v] [-file сводки]   маршрут случаев: письма хозяевам и лиду, тикеты; рядом — прежняя рассылка
   aguard io now [-json] | series [-since 1h] [-json]   из службы: сейчас, посекундный ряд
   aguard io bench --variant 'A: <команда>' --variant 'B: <команда>' [--file <проба>] [--runs 3] [--cap 30M] [--dirty-floor 4M] [--unthrottled] [--run-timeout 60s] [--prep-timeout 60s] [--prep-stall 1s] [--wait 0]   сравнение IO в чистом старте
   aguard io record [-for 30s] [-dir папка] | dump | at время [-window 2m] [-dir папка]   ручные снимки: at читает только их — прошлый фриз смотреть через io report и io series
-  aguard gui watch -for 10s [-dir папка] [-pid имя=PID]… | report [-since 24h] [-json] [-dir папка]
   aguard io import [-dir папка] [-remove] [-out файл]   снимки событий прежнего наблюдателя — в сводки, при остановленной службе
   aguard night tick [-dry-run]
   aguard liveness tick [-dry-run]
@@ -580,7 +575,7 @@ func (a *app) run(ctx context.Context) error {
 	defer signal.Stop(usr1)
 	signal.Notify(usr2, syscall.SIGUSR2)
 	defer signal.Stop(usr2)
-	for _, n := range []string{"orphans", "tmp", "memory", "ceiling", "waits", "agentwaits", "compact", "disk", "claude-tmp", "said", "bgtask", "cpu", "io", "gui", "remote", "codex", "transcript-rotate", "queue", "night", "liveness", "sigguard", "activity", "restart"} {
+	for _, n := range []string{"orphans", "tmp", "memory", "ceiling", "waits", "agentwaits", "compact", "disk", "claude-tmp", "said", "bgtask", "cpu", "io", "remote", "codex", "transcript-rotate", "queue", "night", "liveness", "sigguard", "activity", "restart"} {
 		if err := os.MkdirAll(a.dir(n), 0o700); err != nil {
 			return fmt.Errorf("папка состояния: %w", err)
 		}
@@ -616,7 +611,6 @@ func (a *app) run(ctx context.Context) error {
 	wg.Go(func() { a.ioLoop(ctx, usr2) })
 	wg.Go(func() { a.heapLoop(ctx, usr1) })
 	wg.Go(func() { a.hwmLoop(ctx, filepath.Join(procRoot, "self", "status")) })
-	wg.Go(func() { a.guiLoop(ctx) })
 	wg.Go(func() { a.sigguardLoop(ctx) })
 	wg.Go(func() { a.ceilingLoop(ctx) })
 	insts := a.trackInstances()
