@@ -139,6 +139,44 @@ func TestInspectOrigin(t *testing.T) {
 	}
 }
 
+// Имя живого процесса уже не то, что в отказе: exec сменил его, или pid занял другой процесс.
+func TestInspectRenamedLive(t *testing.T) {
+	for _, tc := range []struct {
+		name, comm string
+		at         int
+		command    int
+		unknown    bool
+		why        string
+	}{
+		{name: "exec", comm: "bash", at: 2000, command: 101},
+		{name: "exec из worker", comm: "worker", at: 2000, why: "отказ получил worker"},
+		{name: "то же имя, запас на часы", comm: "k.test", at: 999, command: 101},
+		{name: "другое имя и pid новее отказа", comm: "bash", at: 999, unknown: true, why: "другой процесс"},
+	} {
+		o := fakeFinder(t, session()...).Inspect(Denial{PID: 103, Comm: tc.comm, At: at(tc.at)})
+		if got := o.Command != nil && o.Command.PID == tc.command; got != (tc.command != 0) || o.Command != nil && tc.command == 0 ||
+			o.Unknown != tc.unknown || !strings.Contains(o.Why, tc.why) {
+			t.Errorf("%s: %+v", tc.name, o)
+		}
+	}
+}
+
+// Подставной claude песочницы остановку команды не запрещает: он вне unit сессий и бойцов.
+func TestStopTakesStrayClaude(t *testing.T) {
+	f := fakeFinder(t, session(strayClaude)...)
+	killed := map[int]bool{}
+	f.signal = func(p Process, sig unix.Signal) error {
+		if sig == unix.SIGKILL {
+			killed[p.PID] = true
+			return os.RemoveAll(filepath.Join(f.Root, strconv.Itoa(p.PID)))
+		}
+		return nil
+	}
+	if r := f.Stop("", Process{PID: 101, Start: "1000"}); r.Refused() || !killed[105] || killed[100] || len(killed) != 4 {
+		t.Fatalf("%+v, SIGKILL %v", r, killed)
+	}
+}
+
 // Вся команда бойца в worker-*-command.scope: корня под клиентом нет, команда — сам unit.
 func TestInspectCommandScope(t *testing.T) {
 	o := fakeFinder(t, fakeProc{pid: 400, ppid: 1, sid: 400, start: 5, comm: "rg", cgroup: agents + "worker-x-command.scope", args: "rg"}).Inspect(Denial{PID: 400, At: at(100)})

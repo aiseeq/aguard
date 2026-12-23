@@ -426,7 +426,7 @@ func selinuxKey(d selinux.Denial, o selinux.Origin) string {
 	case o.Command != nil:
 		return fmt.Sprintf("команда %d/%s", o.Command.PID, o.Command.Start)
 	case o.Unknown:
-		return "без хозяина " + d.Comm
+		return strings.TrimSpace("без хозяина " + d.Comm + " " + scratchDir(d)) // у каждой сессии своё письмо
 	}
 	return "программа " + d.Comm + " " + cmp.Or(o.Unit, o.Place)
 }
@@ -735,8 +735,7 @@ func (w *selinuxWatch) recipient(l *selinux.Letter, lead string, alive map[strin
 		l.Owner = "боец " + l.Job
 		return to
 	case unit == "":
-		if name := scratchSession(l.First.Target, alive); l.Origin.Unknown && name != "" {
-			l.Owner = "по пути цели — сессия " + name
+		if name := scratchSession(scratchDir(l.First), alive); l.Origin.Unknown && name != "" {
 			l.Session = true
 			return name
 		}
@@ -759,6 +758,15 @@ func (w *selinuxWatch) recipient(l *selinux.Letter, lead string, alive map[strin
 
 // scratchNumber — временная папка сессии: …/claude-tmp/claude-<uid>/s/<номер>/.
 var scratchNumber = regexp.MustCompile(`/claude-tmp/claude-\d+/s/(\d{12})(?:/|$)`)
+
+// scratchDir — временная папка сессии в цели отказа, если его дала программа пользователя: вместо хозяина, который не
+// нашёлся. Системная служба (dbus-broker) сама пишет в файлы сессий, и сессия её не остановит.
+func scratchDir(d selinux.Denial) string {
+	if !strings.HasPrefix(d.SContext, "unconfined_u:") {
+		return ""
+	}
+	return cmp.Or(scratchNumber.FindString(d.Target), sessionTmp.FindString(d.Target))
+}
 
 // scratchSession — живая сессия, в чьей временной папке лежит target; пусто — такой нет.
 func scratchSession(target string, alive map[string]session.Info) string {

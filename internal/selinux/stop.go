@@ -280,10 +280,13 @@ func (f *Finder) tree(roots ...Process) (map[int]proc.Stat, error) {
 func (f *Finder) stoppable(tree map[int]proc.Stat) error {
 	for _, pid := range slices.Sorted(maps.Keys(tree)) { // по порядку: в письмо идёт первая причина
 		st := tree[pid]
-		if protected[st.Comm] {
+		client, err := f.isClient(pid, st.Comm)
+		if protected[st.Comm] && (client || !clients[st.Comm]) { // claude вне unit сессий и бойцов — часть самой команды
 			return fmt.Errorf("в дереве команды работает %s (pid %d)", st.Comm, pid)
 		}
-		err := f.own(pid)
+		if err == nil {
+			err = f.own(pid)
+		}
 		if err == nil {
 			var cg string
 			if cg, err = f.cgroup(pid); err == nil {
