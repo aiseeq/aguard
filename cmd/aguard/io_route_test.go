@@ -43,7 +43,7 @@ func TestKernelOverWithMainRoutesKernelWithoutOwnerTicket(t *testing.T) {
 	}
 	writer := iowatch.Case{DurMS: 3000, Culprits: &iowatch.Culprit{Main: "/user.slice/clickhouse.service", MainWrite: 1033 << 20,
 		KernelWrite: 1236 << 20}}
-	writerRoute, err := (&ioOwnerFinder{units: map[string]string{"clickhouse.service": "akit-master"}}).routeCase(&writer)
+	writerRoute, err := (&ioOwnerFinder{units: map[string]string{"clickhouse*": "akit-master"}}).routeCase(&writer)
 	if err != nil || writerRoute.Class != "clickhouse" || writerRoute.Owner != "akit-master" || writerRoute.NoTicket {
 		t.Fatalf("real kernel-over main writer lost its route: %+v, err=%v", writerRoute, err)
 	}
