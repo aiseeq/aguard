@@ -119,13 +119,44 @@ func TestClaudeTmpLiveIncludesRegistryOnlySession(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &app{uid: os.Getuid(), reg: session.Registry{Dir: registryDir, ProcRoot: "/proc"}}
-	cfg := config.Default(t.TempDir())
-	live, err := a.claudeTmpLive(&cfg)
+	live, err := a.claudeTmpLive()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !live[id] {
 		t.Fatal("session alive only in the registry was omitted")
+	}
+}
+
+// Процесс, переживший свою сессию, её папку не держит; живой CLAUDE_PID держит.
+func TestRunningSessions(t *testing.T) {
+	snap := func(procs ...*proc.Proc) *proc.Snapshot {
+		s := &proc.Snapshot{Procs: map[int]*proc.Proc{}}
+		for _, p := range procs {
+			p.UID = os.Getuid()
+			s.Procs[p.Pid] = p
+		}
+		return s
+	}
+	child := func(pid, session int, start uint64) *proc.Proc {
+		return &proc.Proc{Pid: pid, Session: session, SessionID: "Session-A", Start: start}
+	}
+	for _, c := range []struct {
+		name string
+		snap *proc.Snapshot
+		live bool
+	}{
+		{"CLAUDE_PID жив", snap(&proc.Proc{Pid: 10, Start: 5}, child(20, 10, 7)), true},
+		{"сессии нет, процесс остался", snap(child(20, 10, 7)), false},
+		{"pid сессии занял другой процесс", snap(&proc.Proc{Pid: 10, Start: 9}, child(20, 10, 7)), false},
+		{"pid занят, есть и процесс моложе занявшего", snap(&proc.Proc{Pid: 10, Start: 9}, child(20, 10, 7), child(21, 10, 11)), false},
+		{"сессия продолжена под другим pid", snap(child(20, 10, 7), &proc.Proc{Pid: 11, Start: 8}, child(21, 11, 9)), true},
+		{"CLAUDE_PID неизвестен", snap(child(20, 0, 7)), true},
+		{"процесс без сессии", snap(&proc.Proc{Pid: 20, Start: 7}), false},
+	} {
+		if got := runningSessions(c.snap); got["session-a"] != c.live || !c.live && len(got) != 0 {
+			t.Errorf("%s: %v", c.name, got)
+		}
 	}
 }
 
@@ -151,7 +182,7 @@ func TestClaudeTmpTranscriptAgeDryRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &app{uid: os.Getuid()}
-	live, err := a.claudeTmpLive(&cfg)
+	live, err := a.claudeTmpLive()
 	if err != nil {
 		t.Fatal(err)
 	}

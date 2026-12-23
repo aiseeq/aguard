@@ -479,7 +479,7 @@ func isSendFunction(name string) bool {
 }
 
 func TestGuideHasAllObserverSections(t *testing.T) {
-	want := []string{"bgtask", "remote", "orphans", "night", "disk", "disk, track", "names_table", "codex", "tmp", "cpu", "ceiling", "sigguard", "selinux", "said", "queue", "claude-tmp", "btrfs", "liveness", "forkguard", "restart", "config"}
+	want := []string{"bgtask", "remote", "night", "disk", "disk, track", "names_table", "codex", "tmp", "cpu", "ceiling", "sigguard", "selinux", "said", "queue", "claude-tmp", "btrfs", "liveness", "forkguard", "restart", "config"}
 	seen := map[string]bool{}
 	for _, x := range Letters() {
 		seen[x.Observer] = true
@@ -648,8 +648,6 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		return byName[name]
 	}
 	locations := map[string][]string{
-		"orphans.stop": {"internal/orphans/stop.go:Stop"}, "orphans.term": {"internal/orphans/stop.go:term"},
-		"orphans.kill": {"internal/orphans/stop.go:Stop"}, "orphans.container": {"internal/orphans/stop.go:podmanStop"},
 		"forkguard.action": {"cmd/aguard/main.go:dispatch", "cmd/aguard/main.go:dispatchLate", "cmd/aguard/forkguard.go:forkguardCmd", "cmd/aguard/forkguard.go:forkguardRun", "cmd/aguard/forkguard.go:forkguardHandleResult", "cmd/aguard/forkguard.go:forkguardHandleDecision", "cmd/aguard/forkguard.go:forkguardAttempt", "cmd/aguard/forkguard.go:forkguardRunCommand", "cmd/aguard/forkguard.go:forkguardExecCommand", "cmd/aguard/forkguard_delivery.go:forkguardPCPoll", "cmd/aguard/forkguard_delivery.go:forkguardConsumePC", "cmd/aguard/forkguard_delivery.go:forkguardHandlePCEvent", "cmd/aguard/forkguard_delivery.go:forkguardStopPCWorker"},
 		"sigguard.deny":    {"cmd/aguard/sigguard.go:sigguardSend"}, "ceiling.oom": {"cmd/aguard/ceiling.go:ceilingGoneNotice"},
 		"selinux.stop":   {"internal/selinux/stop.go:Stop", "internal/selinux/stop.go:freeze", "internal/selinux/stop.go:round", "internal/selinux/stop.go:sendAll", "internal/selinux/stop.go:send", "cmd/aguard/selinux.go:selinuxLoop", "cmd/aguard/selinux.go:newSelinuxWatch"},
@@ -664,7 +662,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 			"cmd/aguard/codex.go:noteTicket", "cmd/aguard/said.go:saidWorkerPick", "cmd/aguard/codex_userref.go:tlUserRef", "cmd/aguard/transcript_rotate.go:storedTranscript", "cmd/aguard/sigguard.go:startJournal", "cmd/aguard/ceiling.go:ceilingJournalCursor",
 			"cmd/aguard/cpu.go:cpuRemote", "cmd/aguard/cpu.go:cpuSSH", "cmd/aguard/cpu.go:dockerNames", "cmd/aguard/resource_days.go:resourceEnded", "cmd/aguard/queue.go:writeQueueTicketNote", "cmd/aguard/queue.go:ticketFileTracked", "cmd/aguard/queue.go:queueTicketsWithTable", "cmd/aguard/queue.go:queueTicketsProject",
 			"cmd/aguard/queue_wake.go:nextForQueue", "cmd/aguard/queue_wake.go:wakeCandidates", "cmd/aguard/queue_wake.go:workerOwners", "cmd/aguard/queue_external.go:readQueueExternal",
-			"cmd/aguard/cpu_stray.go:readStrays", "internal/orphans/stop.go:podmanStop",
+			"cmd/aguard/cpu_stray.go:readStrays",
 			"cmd/aguard/night.go:nightPauseHolds",
 			"cmd/aguard/ceiling.go:setCeiling", "cmd/aguard/io.go:ioSignal",
 			"cmd/aguard/night_fallback.go:start", "cmd/aguard/night_fallback.go:status", "cmd/aguard/night_fallback.go:tail", "cmd/aguard/night_fallback.go:clean",
@@ -694,7 +692,6 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 	}
 	for caller, targets := range map[string][]string{
 		"cmd/cl/supervise.go:compactSession":          {"cmd/cl/supervise.go:signalChild"},
-		"cmd/aguard/orphans.go:orphansAct":            {"internal/orphans/stop.go:Stop"},
 		"cmd/aguard/track.go:trackCmd":                {"internal/track/check.go:Check"},
 		"cmd/aguard/forkguard.go:forkguardAttempt":    {"cmd/aguard/forkguard.go:forkguardRunCommand"},
 		"cmd/aguard/forkguard.go:forkguardRunCommand": {"cmd/aguard/forkguard.go:forkguardExecCommand"},
@@ -706,33 +703,29 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		"cmd/aguard/io_report.go:ioImport":                        {"cmd/aguard/io.go:ioSignal"},
 		"cmd/cl/supervise.go:start":                               {"cmd/cl/supervise.go:launch"},
 		"cmd/aguard/main.go:main":                                 {"cmd/aguard/main.go:dispatch"},
-		"cmd/aguard/orphans.go:orphansRound":                      {"cmd/aguard/orphans.go:orphansAct"},
-		"cmd/aguard/io_bench.go:ioBench":                          {"cmd/aguard/io_bench.go:runIOBench"},
-		"cmd/aguard/main.go:watchers":                             {"cmd/aguard/orphans.go:orphansRound"},
-		"cmd/aguard/io.go:ioCmd":                                  {"cmd/aguard/io.go:ioDump", "cmd/aguard/io_report.go:ioImport", "cmd/aguard/io_bench.go:ioBench", "cmd/aguard/io_bench.go:benchHold"},
-		"cmd/aguard/orphans.go:orphansCmd":                        {"cmd/aguard/orphans.go:orphansRound"},
-		"cmd/aguard/main.go:run":                                  {"cmd/aguard/main.go:watchers", "cmd/aguard/io_service.go:ioLoop", "cmd/aguard/selinux.go:selinuxLoop"},
-		"cmd/aguard/selinux.go:selinuxLoop":                       {"cmd/aguard/selinux.go:newSelinuxWatch"},
-		"cmd/aguard/selinux.go:newSelinuxWatch":                   {"cmd/aguard/forkguard.go:forkguardExecCommand"},
-		"internal/selinux/stop.go:Stop":                           {"internal/selinux/stop.go:freeze", "internal/selinux/stop.go:sendAll"},
-		"internal/selinux/stop.go:freeze":                         {"internal/selinux/stop.go:round", "internal/selinux/stop.go:sendAll"},
-		"internal/selinux/stop.go:round":                          {"internal/selinux/stop.go:send"},
-		"internal/selinux/stop.go:sendAll":                        {"internal/selinux/stop.go:send"},
 
-		"cmd/cl/supervise.go:supervise":    {"cmd/cl/supervise.go:start", "cmd/cl/supervise.go:watch", "cmd/cl/supervise.go:compactSession"},
-		"cmd/cl/main.go:main":              {"cmd/cl/supervise.go:supervise"},
-		"cmd/cl/supervise.go:launch":       {"cmd/cl/console.go:start"},
-		"cmd/cl/console.go:start":          {"cmd/cl/console.go:stopChild"},
-		"internal/track/check.go:Check":    {"internal/track/check.go:stopChild"},
-		"internal/orphans/stop.go:Stop":    {"internal/orphans/stop.go:term"},
-		"cmd/aguard/io_bench.go:benchHold": {"cmd/aguard/io_bench.go:runBenchHold"},
-		"cmd/aguard/io.go:ioDump":          {"cmd/aguard/io.go:ioSignal"},
+		"cmd/aguard/io_bench.go:ioBench":        {"cmd/aguard/io_bench.go:runIOBench"},
+		"cmd/aguard/io.go:ioCmd":                {"cmd/aguard/io.go:ioDump", "cmd/aguard/io_report.go:ioImport", "cmd/aguard/io_bench.go:ioBench", "cmd/aguard/io_bench.go:benchHold"},
+		"cmd/aguard/main.go:run":                {"cmd/aguard/main.go:watchers", "cmd/aguard/io_service.go:ioLoop", "cmd/aguard/selinux.go:selinuxLoop"},
+		"cmd/aguard/selinux.go:selinuxLoop":     {"cmd/aguard/selinux.go:newSelinuxWatch"},
+		"cmd/aguard/selinux.go:newSelinuxWatch": {"cmd/aguard/forkguard.go:forkguardExecCommand"},
+		"internal/selinux/stop.go:Stop":         {"internal/selinux/stop.go:freeze", "internal/selinux/stop.go:sendAll"},
+		"internal/selinux/stop.go:freeze":       {"internal/selinux/stop.go:round", "internal/selinux/stop.go:sendAll"},
+		"internal/selinux/stop.go:round":        {"internal/selinux/stop.go:send"},
+		"internal/selinux/stop.go:sendAll":      {"internal/selinux/stop.go:send"},
+		"cmd/cl/supervise.go:supervise":         {"cmd/cl/supervise.go:start", "cmd/cl/supervise.go:watch", "cmd/cl/supervise.go:compactSession"},
+		"cmd/cl/main.go:main":                   {"cmd/cl/supervise.go:supervise"},
+		"cmd/cl/supervise.go:launch":            {"cmd/cl/console.go:start"},
+		"cmd/cl/console.go:start":               {"cmd/cl/console.go:stopChild"},
+		"internal/track/check.go:Check":         {"internal/track/check.go:stopChild"},
+		"cmd/aguard/io_bench.go:benchHold":      {"cmd/aguard/io_bench.go:runBenchHold"},
+		"cmd/aguard/io.go:ioDump":               {"cmd/aguard/io.go:ioSignal"},
 
 		"cmd/cl/supervise.go:watch":                       {"cmd/cl/supervise.go:signalChild"},
 		"cmd/aguard/io_bench.go:runBenchHold":             {"cmd/aguard/io_bench.go:Signal"},
 		"cmd/aguard/io_bench.go:runBenchTrial":            {"cmd/aguard/io_bench.go:Stop"},
 		"cmd/aguard/io_bench.go:runIOBench":               {"cmd/aguard/io_bench.go:runBenchTrial"},
-		"cmd/aguard/main.go:dispatch":                     {"cmd/aguard/main.go:run", "cmd/aguard/orphans.go:orphansCmd", "cmd/aguard/track.go:trackCmd", "cmd/aguard/io.go:ioCmd", "cmd/aguard/main.go:dispatchLate"},
+		"cmd/aguard/main.go:dispatch":                     {"cmd/aguard/main.go:run", "cmd/aguard/track.go:trackCmd", "cmd/aguard/io.go:ioCmd", "cmd/aguard/main.go:dispatchLate"},
 		"cmd/aguard/main.go:dispatchLate":                 {"cmd/aguard/forkguard.go:forkguardCmd"},
 		"cmd/aguard/forkguard.go:forkguardCmd":            {"cmd/aguard/forkguard.go:forkguardRun"},
 		"cmd/aguard/forkguard.go:forkguardRun":            {"cmd/aguard/forkguard.go:forkguardHandleResult", "cmd/aguard/forkguard_delivery.go:forkguardPCPoll"},
@@ -747,9 +740,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		}
 	}
 	wants := map[string]string{
-		"internal/orphans/stop.go:Stop":       "PidfdSendSignal",
-		"internal/orphans/stop.go:term":       "PidfdSendSignal",
-		"internal/orphans/stop.go:podmanStop": "CommandContext", "cmd/aguard/sigguard.go:sigguardSend": "sendUrgent",
+		"cmd/aguard/sigguard.go:sigguardSend":     "sendUrgent",
 		"cmd/aguard/ceiling.go:ceilingGoneNotice": "sendCeilingOOMNotice", "cmd/aguard/night_fallback.go:clean": "Command",
 		"cmd/aguard/io.go:ioSignal":                    "Command",
 		"cmd/aguard/io_bench.go:Stop":                  "CommandContext",
@@ -1075,10 +1066,9 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		}
 	}
 	allowedStop := map[string]map[string]bool{
-		"cmd/aguard/night_fallback.go:clean":  {"dynamic": true},
-		"cmd/aguard/io.go:ioSignal":           {"kill": true},
-		"cmd/aguard/io_bench.go:Stop":         {"stop": true},
-		"internal/orphans/stop.go:podmanStop": {"dynamic": true},
+		"cmd/aguard/night_fallback.go:clean": {"dynamic": true},
+		"cmd/aguard/io.go:ioSignal":          {"kill": true},
+		"cmd/aguard/io_bench.go:Stop":        {"stop": true},
 	}
 	for _, path := range goFiles(t, root, false) {
 		rel, _ := filepath.Rel(root, path)

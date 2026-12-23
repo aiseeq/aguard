@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/cpuwatch"
-	"github.com/aiseeq/aguard/internal/orphans"
+	"github.com/aiseeq/aguard/internal/graftqueue"
 )
 
 // Один настоящий запуск RemoteScript на искусственных /proc и HOME.
@@ -62,7 +62,7 @@ func pcSnapshot(t *testing.T, scenario string, la int) string {
 		add("load.lock", 1, true)
 	}
 	cpuWrite(t, filepath.Join(root, "proc/locks"), locks.String())
-	if got, err := orphans.ReadLiveGraftTickets(filepath.Join(root, "proc"), cache); err != nil || got != want {
+	if got, err := graftqueue.ReadLiveGraftTickets(filepath.Join(root, "proc"), cache); err != nil || got != want {
 		t.Fatalf("local queue=%d, want %d, err=%v", got, want, err)
 	}
 

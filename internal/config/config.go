@@ -1,5 +1,5 @@
 // Package config — единый конфиг aguard (~/.config/aguard/config.toml):
-// общие поля (лид, админы пространств) и разделы наблюдателей [orphans], [tmp],
+// общие поля (лид, админы пространств) и разделы наблюдателей [tmp],
 // [memory], [restart], [disk], [said], [bgtask], [cpu], [remote], [codex]. Перечитывается каждый проход.
 package config
 
@@ -26,7 +26,6 @@ import (
 	"github.com/aiseeq/aguard/internal/liveness"
 	"github.com/aiseeq/aguard/internal/memwatch"
 	"github.com/aiseeq/aguard/internal/night"
-	"github.com/aiseeq/aguard/internal/orphans"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/pressuredelete"
 	"github.com/aiseeq/aguard/internal/prune"
@@ -46,7 +45,6 @@ type Config struct {
 	SendAuth bool              `toml:"send_auth"` // слать peerToken первой строкой
 	Admins   map[string]string `toml:"admins"`    // префикс cwd сессии -> имя админа пространства
 
-	Orphans          orphans.Config          `toml:"orphans"`    // процессы умерших сессий (бывший procguard)
 	Tmp              policy.Config           `toml:"tmp"`        // записи в /tmp (бывший tmpguard)
 	Remove           RemoveConfig            `toml:"remove"`     // общее пакетное удаление с ожиданием давления
 	Memory           memwatch.Config         `toml:"memory"`     // пики памяти сессий
@@ -190,7 +188,6 @@ func Default(home string) Config {
 			filepath.Join(home, "work"): "work-admin",
 			filepath.Join(home, "git"):  "git-admin",
 		},
-		Orphans:          orphans.Default(home),
 		Tmp:              policy.Default(home),
 		Remove:           RemoveConfig{BatchFiles: 2000, DirtyBytes: 64 << 20, PSIFullAvg10: 1, WaitMax: policy.Duration(30 * time.Second)},
 		Memory:           memwatch.Default(),
@@ -267,7 +264,6 @@ func (c *Config) finish(home string, uid int) error {
 		admins[policy.ExpandHome(k, home)] = v
 	}
 	c.Admins = admins
-	c.Orphans.Lead, c.Orphans.SendAuth, c.Orphans.Admins = c.Lead, c.SendAuth, maps.Clone(admins)
 	c.Tmp.Lead, c.Tmp.SendAuth, c.Tmp.Escalation.Admins = c.Lead, c.SendAuth, maps.Clone(admins)
 	c.Tmp.Remove = c.Remove.Engine()
 	c.Bgtask.SendAuth = c.SendAuth
@@ -284,9 +280,6 @@ func (c *Config) finish(home string, uid int) error {
 	c.Liveness.Lead, c.Liveness.SendAuth = c.Lead, c.SendAuth
 	c.Sigguard.Lead, c.Sigguard.SendAuth = c.Lead, c.SendAuth
 	c.Selinux.Lead, c.Selinux.SendAuth = c.Lead, c.SendAuth
-	if err := c.Orphans.Compile(home); err != nil {
-		return fmt.Errorf("orphans: %w", err)
-	}
 	if err := c.Tmp.Validate(home); err != nil {
 		return fmt.Errorf("tmp: %w", err)
 	}

@@ -107,7 +107,6 @@ func (a *app) buildReport(cfg *config.Config, at time.Time) (*activity.Report, e
 // отчёте нет, и его сбои не видны (disk и said до 26.10: сбой disk 15:00–17:40 страница Сна не показала).
 func (a *app) reportSpecs(cfg *config.Config) []activity.Spec {
 	return []activity.Spec{
-		{Name: "orphans", Mode: cfg.Orphans.Mode, Looped: true},
 		{Name: "tmp", Mode: cfg.Tmp.Mode, Looped: true},
 		{Name: "memory", Looped: true, Extra: a.memoryLines},
 		{Name: "ceiling", Looped: true},

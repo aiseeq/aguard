@@ -46,7 +46,7 @@ func TestFlush(t *testing.T) {
 	}
 
 	// запись не удалась — накопленное остаётся и сливается с новым
-	r.Add("orphans", "would_reap", "node", "lead", 2, "", t0.Add(21*time.Minute))
+	r.Add("tmp", "removed", "node", "lead", 2, "", t0.Add(21*time.Minute))
 	blocker := filepath.Join(t.TempDir(), "file")
 	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -56,7 +56,7 @@ func TestFlush(t *testing.T) {
 		t.Fatal("слив в файл вместо папки прошёл")
 	}
 	r.store.Dir = dir
-	r.Add("orphans", "would_reap", "node", "lead", 5, "", t0.Add(31*time.Minute))
+	r.Add("tmp", "removed", "node", "lead", 5, "", t0.Add(31*time.Minute))
 	if err := r.Flush(t0.Add(40*time.Minute), 30*24*time.Hour); err != nil {
 		t.Fatal(err)
 	}
