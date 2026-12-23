@@ -175,9 +175,10 @@ func Run(ctx context.Context, c Config, h Hooks) (out Result, err error) {
 	}
 	out.Summary.Hidden = hidden
 	p := &pass{h: h, age: c.Age.D(), now: now, live: live, opened: opened, state: state, dirty: dirty, lastSave: time.Now(), out: out}
-	err = p.walk(ctx, files)
-	if err == nil && c.Mode == modeAct {
-		err = p.rotate(ctx, files, c.TrashAge.D())
+	if c.Mode == modeAct {
+		err = p.act(ctx, files, c.TrashAge.D())
+	} else {
+		err = p.walk(ctx, files)
 	}
 	h.Act.at("state")
 	err = errors.Join(err, p.flush(true))
@@ -230,6 +231,18 @@ type pass struct {
 	bytesRead    int64
 	unitsRead    int
 	out          Result
+}
+
+// act gives the comparison at most half of the budget: a long tail of unchecked files must not stop the removal.
+func (p *pass) act(ctx context.Context, files []transcriptdb.File, trashAge time.Duration) error {
+	budget := p.h.Budget
+	p.h.Budget = budget / 2
+	if err := p.walk(ctx, files); err != nil {
+		return err
+	}
+	p.h.Budget = max(budget/2, budget-p.bytesRead)
+	p.bytesRead = 0
+	return p.rotate(ctx, files, trashAge)
 }
 
 func (p *pass) walk(ctx context.Context, files []transcriptdb.File) error {

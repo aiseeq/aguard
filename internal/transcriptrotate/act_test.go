@@ -646,8 +646,26 @@ func TestPassLimitAndBudget(t *testing.T) {
 		t.Fatalf("%s", res.Act)
 	}
 	b := newActWorld(t)
-	b.hooks.Budget = 9 // main и sub — 9 байт сверки, на саму сессию предела уже нет
-	if res := b.mustPass(0); res.Summary.Match != 2 || res.Act.Stays[stayBudget] != 1 {
+	b.transcript(filepath.Join(filepath.Dir(b.main), "ffffffff-ffff-4fff-8fff-ffffffffffff.jsonl"), "claude", "-p", "ready\n")
+	b.hooks.Budget = 30 // 15 байт сверки трёх файлов, 15 — сессиям: первая идёт всегда, на вторую предела уже нет
+	if res := b.mustPass(0); res.Summary.Match != 3 || res.Act.Verified != 1 || res.Act.Stays[stayBudget] != 1 {
+		t.Fatalf("%+v %s", res.Summary, res.Act)
+	}
+}
+
+// Хвост непроверенных файлов длиннее предела чтения: готовая сессия переносится, срок корзины действует, сверка идёт дальше.
+func TestUncheckedTailDoesNotStopRemoval(t *testing.T) {
+	w := newActWorld(t)
+	w.verified()
+	for i := range 100 {
+		w.transcript(filepath.Join(filepath.Dir(w.main), fmt.Sprintf("00000000-3333-4333-8333-%012d.jsonl", i)), "claude", "-p", "x\n")
+	}
+	w.hooks.Budget = 40
+	res := w.mustPass(3 * time.Hour)
+	if res.Act.Moved != 1 || w.trashed()[w.main] == "" || res.Summary.Checked != 10 || res.Summary.Budget != 90 {
+		t.Fatalf("%+v %s", res.Summary, res.Act)
+	}
+	if res = w.mustPass(11 * time.Hour); res.Act.Deleted != len(w.files()) || res.Summary.Checked != 10 {
 		t.Fatalf("%+v %s", res.Summary, res.Act)
 	}
 }
@@ -663,9 +681,9 @@ func TestReadySessionGoesFirst(t *testing.T) {
 	for i := range maxUnits {
 		w.transcript(filepath.Join(filepath.Dir(w.main), fmt.Sprintf("33333333-3333-4333-8333-%012d.jsonl", i)), "claude", "-p", "x\n")
 	}
-	w.hooks.Budget = 2*maxUnits + 10 // сверка новых файлов, 6 байт готовой сессии и ещё две новых
+	w.hooks.Budget = 4 * maxUnits // половина — сверке новых файлов, вторая — 6 байт готовой сессии и новые, кроме трёх
 	res := w.mustPass(3 * time.Hour)
-	if w.trashed()[ready] == "" || res.Act.Moved != 1 || res.Act.Verified != 2 {
+	if w.trashed()[ready] == "" || res.Act.Moved != 1 || res.Act.Verified != maxUnits-3 {
 		t.Fatalf("%s", res.Act)
 	}
 }
