@@ -62,11 +62,13 @@ func (a *app) resourceRound(cfg *cpuwatch.Config) {
 	if journal == nil {
 		journal = resourceEnded
 	}
-	ended, err := journal()
-	if err != nil { // без итогов хвосты закрытых областей остаются у родителя, как и были
-		a.warn("resources", "итоги закрытых областей", "err", err)
-	}
-	local, err := resourcedays.Local(h.root, mount, block, ended)
+	local, err := resourcedays.Local(h.root, mount, block, func() string {
+		ended, err := journal()
+		if err != nil { // без итогов хвосты закрытых областей остаются у родителя, как и были
+			a.warn("resources", "итоги закрытых областей", "err", err)
+		}
+		return ended
+	})
 	if err != nil {
 		a.warn("resources", "снимок ноута", "err", err)
 	}

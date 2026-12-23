@@ -150,7 +150,7 @@ func TestMissingBlockTreeKeepsCPU(t *testing.T) {
 	root := filepath.Join(dir, "cgroup")
 	must(t, os.MkdirAll(root, 0700))
 	must(t, os.WriteFile(filepath.Join(root, "cpu.stat"), []byte("usage_usec 70000\n"), 0600))
-	s, err := Local(dir, root, filepath.Join(dir, "no-block"), "")
+	s, err := Local(dir, root, filepath.Join(dir, "no-block"), func() string { return "" })
 	if !errors.Is(err, os.ErrNotExist) || s.Groups["/"].CPU != 70000 || s.Groups["/"].IO != nil {
 		t.Fatalf("snapshot %+v, err %v", s, err)
 	}
