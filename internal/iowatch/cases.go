@@ -57,7 +57,7 @@ type Case struct {
 	Capped        bool  `json:"capped,omitempty"`
 	OutsideIdleMS int64 `json:"outside_idle_ms,omitempty"`
 	NeighborHarm  bool  `json:"neighbor_harm,omitempty"` // при упоре: вне него majflt или swapin достигли порога
-	// Waiting — диск занят малую долю случая, а cgroup провела в PSI full io не менее 60% окна деталей.
+	// Waiting — диск занят малую долю случая и меньше freezeBusyMS, а cgroup провела в PSI full io не менее 60% окна деталей.
 	// Это локальное ожидание cgroup, не фриз машины.
 	Waiting bool `json:"waiting,omitempty"`
 	// OtherBusyMS — занятость остальных дисков: сумма по шагам, на шаге — самый занятый. OtherDisk — системный диск простаивал, а другой
@@ -344,13 +344,13 @@ const caseTop = 5
 // NotFreeze — случай учтён отдельно и в письма не идёт: тихий, под потолком, на другом диске или ожидание одной cgroup.
 func (c *Case) NotFreeze() bool { return c.Quiet || c.Capped || c.OtherDisk || c.Waiting }
 
-// otherDiskMaxBusyMS — столько занятости системного диска уже могло быть фризом: доля одна прятала бы его в длинном случае.
-const otherDiskMaxBusyMS = 500
+// freezeBusyMS — столько занятости системного диска уже могло быть фризом: доля одна прятала бы его в длинном случае.
+const freezeBusyMS = 500
 
 // otherDiskCase — простой дал не системный диск: он занят меньше waitDiskBusyPercent длительности случая и меньше
-// otherDiskMaxBusyMS, а другой — не меньше половины случая.
+// freezeBusyMS, а другой — не меньше половины случая.
 func otherDiskCase(c *Case) bool {
-	return c.BusyMS*100 < c.DurMS*waitDiskBusyPercent && c.BusyMS < otherDiskMaxBusyMS && c.OtherBusyMS*2 >= c.DurMS && c.MemFullMS*100 < c.DurMS*waitMemoryFullPercent
+	return c.BusyMS*100 < c.DurMS*waitDiskBusyPercent && c.BusyMS < freezeBusyMS && c.OtherBusyMS*2 >= c.DurMS && c.MemFullMS*100 < c.DurMS*waitMemoryFullPercent
 }
 
 // Dur — длительность случая.
@@ -1020,7 +1020,7 @@ func resolveCaseMain(c *Case, sum *Culprits, wrappers []string) {
 		// Старые строки журнала не хранят окно деталей; восстановим номинальные 5 с контекста и хвоста.
 		windowMS = c.DurMS + 5_000 + 5_000 + 300 + 200
 	}
-	if !c.Quiet && !c.Capped && !c.NeighborHarm && c.DurMS > 0 && c.BusyMS*100 < c.DurMS*waitDiskBusyPercent &&
+	if !c.Quiet && !c.Capped && !c.NeighborHarm && c.DurMS > 0 && c.BusyMS*100 < c.DurMS*waitDiskBusyPercent && c.BusyMS < freezeBusyMS &&
 		c.MemFullMS*100 < c.DurMS*waitMemoryFullPercent {
 		if waiting := Rank(sum.cgroupIdle, 1); len(waiting) > 0 && waiting[0].Value*100 >= windowMS*waitIdleWindowPercent {
 			main = waiting[0].Name

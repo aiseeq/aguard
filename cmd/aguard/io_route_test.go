@@ -2313,7 +2313,16 @@ func TestOtherDiskCaseLabels(t *testing.T) {
 	if kind := closedCaseKind(&c); kind != "другой диск" {
 		t.Error(kind)
 	}
+	dir := t.TempDir()
+	a.act = activity.New(dir, time.Now())
 	s.finishClosedCase(c)
+	if err := a.act.Flush(time.Now(), activityKeep); err != nil {
+		t.Fatal(err)
+	}
+	var kinds []string
+	if _, err := activity.NewStore(dir).Read(time.Time{}, func(r *activity.Record) { kinds = append(kinds, r.Kind) }); err != nil || len(kinds) != 1 || kinds[0] != "другой диск" {
+		t.Errorf("журнал activity: %v, %v", kinds, err)
+	}
 }
 
 // TestUserFreezeLetterSummarisesCulpritNotFreeze: the letter about a user freeze carries the summaries of the machine
