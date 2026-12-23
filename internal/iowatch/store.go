@@ -301,25 +301,20 @@ func MergeCases(a, b []Case, since time.Time) []Case {
 
 // Summary — итог случаев за период: для агента и раздела Сна.
 type Summary struct {
-	JournalLagEvents   []JournalLagSummary `json:"journal_lag_events"`
-	JournalLagCoverage float64             `json:"journal_lag_coverage"`
-	JournalLagNegative int64               `json:"journal_lag_negative"`
-	JournalLagRestarts int64               `json:"journal_lag_restarts"`
-	JournalLagGaps     []JournalLagGap     `json:"journal_lag_gaps"`
-	Since              time.Time           `json:"since"`
-	Until              time.Time           `json:"until"`
-	Total              int                 `json:"total"`
-	UserFreezeTotal    int                 `json:"user_freeze_total"`
-	UserFreezeUnknown  int                 `json:"user_freeze_input_unknown"`
-	UserFreezeCases    []Case              `json:"user_freeze_cases"`
-	DeviceStalls       int                 `json:"device_stalls"`
-	IdleMS             int64               `json:"idle_ms"`
-	Buckets            []Bucket            `json:"buckets"`
-	Hours              []Hour              `json:"hours"`
-	Main               []RankedCases       `json:"main"` // все главные причины: счётчики покрывают случаи-фризы от min
-	Culprits           SumCulprit          `json:"culprits"`
-	Cases              []Case              `json:"cases"` // от min, по убыванию длительности
-	Min                int64               `json:"min_ms"`
+	Since             time.Time     `json:"since"`
+	Until             time.Time     `json:"until"`
+	Total             int           `json:"total"`
+	UserFreezeTotal   int           `json:"user_freeze_total"`
+	UserFreezeUnknown int           `json:"user_freeze_input_unknown"`
+	UserFreezeCases   []Case        `json:"user_freeze_cases"`
+	DeviceStalls      int           `json:"device_stalls"`
+	IdleMS            int64         `json:"idle_ms"`
+	Buckets           []Bucket      `json:"buckets"`
+	Hours             []Hour        `json:"hours"`
+	Main              []RankedCases `json:"main"` // все главные причины: счётчики покрывают случаи-фризы от min
+	Culprits          SumCulprit    `json:"culprits"`
+	Cases             []Case        `json:"cases"` // от min, по убыванию длительности
+	Min               int64         `json:"min_ms"`
 	// Тихие случаи (Case.Quiet) — отдельно и ни в одно поле выше не входят.
 	Quiet       int           `json:"quiet"`
 	QuietIdleMS int64         `json:"quiet_idle_ms"`
@@ -345,24 +340,6 @@ type Summary struct {
 	BtrfsWindow          string        `json:"btrfs_window,omitempty"`
 	// Coverage — за какую часть [Since, Until) замер шёл (Cover); `aguard io report` задаёт всегда.
 	Coverage *Coverage `json:"coverage,omitempty"`
-}
-
-// JournalLagSummary contains the journal delay events attached to an io report.
-type JournalLagSummary struct {
-	Start            time.Time `json:"start"`
-	End              time.Time `json:"end"`
-	MaxLagMS         int64     `json:"max_lag_ms"`
-	Lines            int       `json:"lines"`
-	Senders          int       `json:"senders"`
-	SingleSource     bool      `json:"single_source"`
-	BtrfsCommitMaxMS *int64    `json:"btrfs_commit_max_ms"`
-	ClockJump        bool      `json:"clock_jump"`
-}
-
-type JournalLagGap struct {
-	From time.Time `json:"from"`
-	To   time.Time `json:"to"`
-	Why  string    `json:"why"`
 }
 
 // Bucket — случаи с длительностью в [FromMS, ToMS); ToMS = 0 — без верхней границы.

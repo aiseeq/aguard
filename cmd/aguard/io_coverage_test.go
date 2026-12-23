@@ -244,57 +244,6 @@ func TestIOLoopModeOffCoverage(t *testing.T) {
 	}
 }
 
-func TestJournalLagCasesKeepReachesReader(t *testing.T) {
-	a, _ := testIOApp(t)
-	statePath := filepath.Join(a.dir("io"), "journal-lag.json")
-	old := time.Now().Add(-2 * time.Hour)
-	seed := journalLagState{Events: []journalLagEvent{{Start: old, End: old.Add(time.Second), Lines: 1}}}
-	if err := journalAtomicSave(statePath, seed); err != nil {
-		t.Fatal(err)
-	}
-	row := lagRow(time.Now(), 0, "journal", "svc", "1")
-	row.Cursor = "keep-update-checkpoint"
-	row.Monotonic = "200000000"
-	line, err := json.Marshal(row)
-	if err != nil {
-		t.Fatal(err)
-	}
-	binDir := t.TempDir()
-	journalctl := filepath.Join(binDir, "journalctl")
-	if err := os.WriteFile(journalctl, fmt.Appendf(nil, "#!/bin/sh\nprintf '%%s\\n' '%s'\nexec sleep 30\n", line), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
-	socket := filepath.Join(t.TempDir(), "io.sock")
-	if err := os.WriteFile(a.cfgPath, fmt.Appendf(nil, "[io]\nmode = \"log\"\ncases_keep = \"1h\"\nweekly_growth = 0\ndevice = \"no-such-device\"\nsocket = %q\n", socket), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	go func() { defer close(done); a.ioLoop(ctx, nil) }()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		b, readErr := os.ReadFile(statePath)
-		var got journalLagState
-		if readErr == nil && json.Unmarshal(b, &got) == nil && got.Cursor == row.Cursor {
-			if len(got.Events) != 0 {
-				t.Fatalf("CasesKeep=1h did not reach journal reader; retained old event: %+v", got.Events)
-			}
-			cancel()
-			select {
-			case <-done:
-			case <-time.After(5 * time.Second):
-				t.Fatal("ioLoop did not stop")
-			}
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	cancel()
-	<-done
-	t.Fatal("journal reader did not save its first cursor")
-}
-
 // Остановка службы пишет учёт в сроке cases_keep: интервалы глубже срезаны, начало учёта — на границе.
 func TestIOServiceCoverageSaveStopKeep(t *testing.T) {
 	a, _ := testIOApp(t)

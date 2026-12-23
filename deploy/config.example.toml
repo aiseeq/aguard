@@ -373,19 +373,6 @@ user_freeze_threshold = "2s" # PSI io/memory full или cpu full (some при �
 [io.tools]             # имя процесса → хозяин тикета инструмента; письма о вреде идут хозяину его cgroup
 tl = "akit-master"
 
-# Наблюдение за потоками интерфейса и рендерерами Chrome. Снимки — в ~/.local/state/aguard/gui.
-[gui]
-mode = "log"          # off | log; только наблюдение и запись
-interval = "250ms"    # шаг опроса главных процессов GUI
-renderer_every = "250ms"
-rediscover = "5s"
-min_stall = "1s"
-gap = "300ms"
-context = "5s"
-ring = "30s"
-keep = "336h"
-max_per_hour = 60
-max_bytes = 209715200
 
 # Сломанный путь graft на PC: событие из jsonl, письмо мастеру-владельцу и сводка лиду при нескольких мастерах.
 # Старый файл при первом проходе только отмечается; новые строки читаются с сохранённого смещения.

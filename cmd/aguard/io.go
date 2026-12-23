@@ -54,8 +54,6 @@ func (a *app) ioCmd(ctx context.Context, args []string) error {
 			return fmt.Errorf("aguard io report: неизвестный вид %q (user, machine)", *kind)
 		}
 		return a.ioReportKind(ctx, *file, *file == cases, from, to, *minDur, *who, *kind, *asJSON)
-	case "journal-lag":
-		return a.ioJournalLag(ctx, rest)
 	case "route":
 		fl := flag.NewFlagSet("io route", flag.ContinueOnError)
 		since := fl.Duration("since", 7*24*time.Hour, "глубина")

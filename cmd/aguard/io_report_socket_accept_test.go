@@ -16,9 +16,6 @@ func TestFixedWaitDefaults(t *testing.T) {
 	if ioAskTimeout != 1500*time.Millisecond {
 		t.Errorf("ioAskTimeout = %v, want 1.5s", ioAskTimeout)
 	}
-	if journalLagWaitDelay != 2*time.Second {
-		t.Errorf("journalLagWaitDelay = %v, want 2s", journalLagWaitDelay)
-	}
 	if queueExternalKillWait != 2*time.Second {
 		t.Errorf("queueExternalKillWait = %v, want 2s", queueExternalKillWait)
 	}

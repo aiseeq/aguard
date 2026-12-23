@@ -1,6 +1,6 @@
 # aguard
 
-`aguard` is a per-user daemon that watches Claude Code sessions and their child processes, along with the machine they run on. It records resource use and pressure, orphaned processes, `/tmp` usage, memory and disk growth, I/O and GUI stalls, forgotten background commands, agent waits and failures, context compaction, and scheduled overnight runs. It is designed to observe and report by default; it does not impose memory limits or routinely stop work. Alerts are sent as messages to agent sessions.
+`aguard` is a per-user daemon that watches Claude Code sessions and their child processes, along with the machine they run on. It records resource use and pressure, orphaned processes, `/tmp` usage, memory and disk growth, I/O stalls, forgotten background commands, agent waits and failures, context compaction, and scheduled overnight runs. It is designed to observe and report by default; it does not impose memory limits or routinely stop work. Alerts are sent as messages to agent sessions.
 
 The daemon runs as a [systemd user service](deploy/aguard.service). Shared session and process handling uses [`github.com/aiseeq/akit`](go.mod). The design and implementation notes are in [docs/design.md](docs/design.md) and [docs/spec.md](docs/spec.md) (in Russian).
 
@@ -44,7 +44,6 @@ Run `aguard` without arguments to print the full usage, flags, and subcommands.
 - `aguard agentwaits tick` processes agent-created waits; `report` summarizes them.
 - `aguard cpu tick` samples CPU pressure and runnable work on configured hosts.
 - `aguard io report`, `now`, `series`, and `profiles` inspect I/O stall cases and service data; `record`, `dump`, and `at` capture or inspect manual samples; `import` imports older observer data.
-- `aguard gui watch` samples GUI responsiveness for a bounded period; `report` reviews saved samples.
 - `aguard remote tick` processes remote graft failure events.
 - `aguard night tick` checks the configured overnight run and digest markers.
 - `aguard report` summarizes daemon activity and observer errors.
@@ -73,7 +72,6 @@ The daemon reads `~/.config/aguard/config.toml` and reloads it on each observer 
 - `[cpu]`: CPU pressure sampling and alert routing; alerts are enabled by default.
 - `[io]`: I/O and memory pressure stall sampling; freezes are routed to the culprit's owner (letter when harm is ongoing, otherwise a `tk` ticket in its project); `aguard io route` replays the routing over saved cases.
 - `[remove]`: shared batch size and Dirty+Writeback, PSI io full avg10, and wait limits used by automated and manual bulk deletion.
-- `[gui]`: KDE Plasma and Chrome responsiveness sampling; defaults to logging.
 - `[remote]`: detection of remote graft failures; alerts are enabled by default.
 - `[codex]`: Codex weekly limit forecast; notices the lead before an early 100% and at 100%; alerts are enabled by default.
 - `[night]`: overnight run and digest checks; alerts are enabled by default.
@@ -87,7 +85,7 @@ Nested tables configure observer details: `[orphans.mute_until]` and `[[orphans.
 - Session discovery, transcript parsing, and session messages target Claude Code. `agentwaits` also reads Codex transcripts.
 - `/tmp` ownership tracking depends on the root helper `aguard-track-helper`: without it the daemon logs the idle state once and retries. The daemon cannot read the working directory of root processes or measure directories closed to its user.
 - I/O attribution accounts for filesystem writeback, including btrfs metadata and transaction work; disk usage uses FIEMAP where available.
-- GUI sampling targets KDE Plasma (`kwin`, `plasmashell`) and Chrome processes, and collects matching user journal entries. Restart checks can read terminal content from tmux or KDE Konsole.
+- Restart checks can read terminal content from tmux or KDE Konsole.
 - Shared process and session support depends on [`github.com/aiseeq/akit`](go.mod).
 
 ## License
