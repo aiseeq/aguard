@@ -96,6 +96,7 @@ func (a *app) sendConfigNotice(good *config.Config, cause error) error {
 	}
 	to := waveMaster
 	if _, err := aliveSocket(alive, to); err != nil {
+		a.log.Info("aguard: письмо о негодной настройке идёт лиду", "err", err)
 		to = good.Lead
 	}
 	return a.sendAlive(alive, to, good.SendAuth, "config.invalid", message)

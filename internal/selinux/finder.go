@@ -411,10 +411,8 @@ func (f *Finder) chain(o *Origin, from Process) error {
 		}
 		if client {
 			o.Chain = append(o.Chain, parentPID)
-			for _, p := range seen {
-				if _, err := f.same(p, whyChanged); err != nil {
-					return err
-				}
+			if err := f.unchanged(seen); err != nil {
+				return err
 			}
 			return f.command(o, child, childStat, Process{PID: parentPID, Start: parent.Start}, parent)
 		}
@@ -433,6 +431,16 @@ func (f *Finder) chain(o *Origin, from Process) error {
 		seen = append(seen, child)
 	}
 	return refuse("слишком длинная цепочка предков")
+}
+
+// unchanged — каждый процесс пройденной цепочки жив и тот же.
+func (f *Finder) unchanged(seen []Process) error {
+	for _, p := range seen {
+		if _, err := f.same(p, whyChanged); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // orphaned — предки кончились; stray — клиент, который встретился по пути вне cgroup агентов.

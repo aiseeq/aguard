@@ -374,22 +374,6 @@ func (r *Recorder) Pressure() bool { return r.open != nil }
 // samples are available. After a restart or ring eviction, only add deltas
 // outside the saved sample range. The saved rankings may already be capped.
 
-// PendingCaseOverlap reports whether an open or detail-queued machine case may
-// overlap the supplied interval. Such cases have not yet been returned by Step.
-func (r *Recorder) PendingCaseOverlap(from, to time.Time) (open, queued bool) {
-	if r.open != nil && r.open.start.Before(to) && r.open.last.After(from) {
-		open = true
-	}
-	for i := range r.waiting {
-		c := &r.waiting[i]
-		if c.Start.Before(to) && c.End.After(from) {
-			queued = true
-			break
-		}
-	}
-	return open, queued
-}
-
 // Step кладёт быстрый шаг; готовые случаи (с виновниками) возвращаются.
 func (r *Recorder) Step(s Step) []Case {
 	r.ring.Add(Record{Kind: KindStep, Step: s})
@@ -984,11 +968,6 @@ func (c *Culprit) knownCgroupPaths() map[string]string {
 		rememberCgroupPath(paths, item.Name)
 	}
 	return paths
-}
-
-// CgroupPath returns the unique full path recorded for a displayed name in the case.
-func (c *Culprit) CgroupPath(name string) string {
-	return c.knownCgroupPaths()[name]
 }
 
 // FsyncOverage is the known btrfs transaction commit that io.stat charges to an fsync caller.
