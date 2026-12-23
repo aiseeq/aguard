@@ -1373,7 +1373,10 @@ func measureOutside(root string, targets procTargets, yield func(context.Context
 			if !ok {
 				return fmt.Errorf("mount ID %d for tree entry %s is absent from self mountinfo: %w", id.MountID, path, errMountIDUnknown)
 			}
-			if _, watched := targets.Inodes[inodeKey{Dev: dev, Ino: id.Ino}]; watched {
+			_, watched := targets.Inodes[inodeKey{Dev: dev, Ino: id.Ino}]
+			_, unmapped := targets.Unmapped[id.Ino]
+			_, socket := targets.Sockets[d.Name()]
+			if watched || unmapped || socket && d.Type()&fs.ModeSocket != 0 {
 				result.Busy = true
 			}
 		}

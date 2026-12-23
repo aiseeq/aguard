@@ -50,6 +50,28 @@ func testConfig() config {
 	}
 }
 
+// Строку роли, как её собирает cl, said узнаёт и не берёт в слова пользователя (said-skip-cl-lines-1223).
+func TestRoleLineIsOnlyCLLine(t *testing.T) {
+	c := testConfig()
+	c.Roles = append(c.Roles, role{Names: []string{"git-admin"}, Text: "Ты git-admin, админ пространства ~/git ({why}): правила — скилл work-supervisor.", OnStart: startAlways})
+	at := time.Date(2026, 12, 23, 22, 5, 0, 0, time.Local)
+	for _, name := range []string{"lead", "git-admin"} {
+		for _, resume := range []string{"", "/r/x.md"} {
+			for event, whys := range map[string][]string{
+				eventStart: {restart.RoleWhy(false, "2.1.355", time.Time{}), restart.RoleWhy(false, "2.1.355", at)},
+				eventReset: {restart.RoleWhy(true, "2.1.355", at)},
+			} {
+				for _, why := range whys {
+					line := c.roleLine(name, why, resume, event)
+					if silent := event == eventReset && resume == ""; (line == "") != silent || !silent && !restart.OnlyCLLine(line) {
+						t.Errorf("%s, %s, файл %q: %q", name, event, resume, line)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestRoleLine(t *testing.T) {
 	c := testConfig()
 	if got := c.roleLine("lead", "старт", "", eventStart); got != "Ты лид (старт)." {

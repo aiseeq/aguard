@@ -23,8 +23,8 @@ const quietHelp = `aguard quiet — тишина писем сторожа се�
 В тишине:
   идут сквозь неё (аварии): sigguard — отказ сигнала и неразобранные строки; selinux — отказ SELinux и остановка команды; ceiling — снятие процессов потолком памяти
   ждут её конца и уходят обычным повтором: queue, night, cpu, tmp, codex, disk, said
-  ждут её конца и повторяются: forkguard, orphans.busy
-  пропадают: bgtask, remote, orphans.summary, disk о быстрой убыли места
+  ждут её конца и повторяются: forkguard
+  пропадают: bgtask, remote, disk о быстрой убыли места
 
 Каждую ночь с 02:00 до 09:00 ([quiet] overload) молчат письма о перегрузке: cpu и предупреждения forkguard;
 об остановленной задаче forkguard пишет и ночью.
