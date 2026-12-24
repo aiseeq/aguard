@@ -16,13 +16,12 @@ import (
 
 // Mount — строка mountinfo.
 type Mount struct {
-	ID      uint64
-	Parent  uint64 // монтирование, поверх которого стоит это
-	Dev     uint64 // st_dev файловой системы; у btrfs — не у подтома
-	Root    string // папка файловой системы, видная в Point
-	Point   string
-	Source  string   // /dev/mapper/имя, /dev/раздел; у виртуальных — что угодно
-	Overlay []string // слои, upperdir и workdir overlayfs — путями того, кто подключал
+	ID     uint64
+	Parent uint64 // монтирование, поверх которого стоит это
+	Dev    uint64 // st_dev файловой системы; у btrfs — не у подтома
+	Root   string // папка файловой системы, видная в Point
+	Point  string
+	Source string // /dev/mapper/имя, /dev/раздел; у виртуальных — что угодно
 }
 
 // Read — все монтирования файла mountinfo по порядку: позднее накрывает раннее.
@@ -78,77 +77,20 @@ func Parse(line string) (Mount, error) {
 	for i, f := range fields[6:] {
 		if rest := fields[6+i:]; f == "-" && len(rest) > 2 {
 			m.Source = unescape(rest[2])
-			for option := range strings.SplitSeq(rest[len(rest)-1], ",") {
-				key, value, ok := strings.Cut(option, "=")
-				if !ok {
-					continue
-				}
-				switch key {
-				case "lowerdir":
-					m.Overlay = append(m.Overlay, overlayLayers(value)...)
-				case "lowerdir+", "datadir+", "upperdir", "workdir":
-					m.Overlay = append(m.Overlay, unescape(value))
-				}
-			}
 			break
 		}
 	}
 	return m, nil
 }
 
-// HostPaths — все пути, под которыми видна папка root файловой системы dev; раздел не подключён или папка вне его
-// корней — пусто.
-func HostPaths(list []Mount, dev uint64, root string) []string {
-	var paths []string
-	for _, m := range list {
-		if m.Dev != dev {
-			continue
-		}
-		if rel, ok := below(m.Root, root); ok {
-			paths = append(paths, filepath.Join(m.Point, rel))
-		}
-	}
-	return paths
-}
+// escapes — так ядро пишет в mountinfo пробел, табуляцию, перевод строки и обратную косую черту.
+var escapes = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
 
-// overlayLayers — слои из lowerdir=a:b::c. Двоеточие внутри пути overlayfs пишет как \:, а ядро в mountinfo — как \134:.
-func overlayLayers(value string) []string {
-	var layers []string
-	var layer strings.Builder
-	for value = unescape(value) + ":"; value != ""; value = value[1:] {
-		switch {
-		case value[0] == '\\' && len(value) > 2:
-			value = value[1:]
-			layer.WriteByte(value[0])
-		case value[0] != ':':
-			layer.WriteByte(value[0])
-		case layer.Len() > 0: // пустой — «::» перед слоями с одними данными
-			layers = append(layers, layer.String())
-			layer.Reset()
-		}
-	}
-	return layers
-}
-
-// unescape — ядро пишет в mountinfo пробел, запятую в параметрах и другие особые знаки как \ooo.
 func unescape(s string) string {
 	if !strings.Contains(s, `\`) { // почти все строки; prune разбирает их десятками тысяч
 		return s
 	}
-	var out strings.Builder
-	out.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\\' && i+3 < len(s) {
-			value, err := strconv.ParseUint(s[i+1:i+4], 8, 8)
-			if err == nil {
-				out.WriteByte(byte(value))
-				i += 3
-				continue
-			}
-		}
-		out.WriteByte(s[i])
-	}
-	return out.String()
+	return escapes.Replace(s)
 }
 
 // Holding — монтирование, на котором лежит абсолютный путь без ссылок. Идёт, как ядро: от корня к монтированию поверх
@@ -158,14 +100,14 @@ func Holding(list []Mount, path string) (Mount, bool) {
 	ids := map[uint64]bool{}
 	for _, m := range list {
 		ids[m.ID] = true
-		if _, ok := below(m.Point, path); ok {
+		if _, ok := Below(m.Point, path); ok {
 			over[m.Parent] = append(over[m.Parent], m)
 		}
 	}
 	var at Mount
 	found := false
 	for _, m := range list {
-		if _, ok := below(m.Point, path); ok && !ids[m.Parent] {
+		if _, ok := Below(m.Point, path); ok && !ids[m.Parent] {
 			at, found = m, true
 			break
 		}
@@ -185,8 +127,8 @@ func Common(list []Mount, a, b string) (viaA, viaB string, ok bool) {
 	if !okA || !okB || inA.Dev != inB.Dev {
 		return "", "", false
 	}
-	relA, _ := below(inA.Point, a)
-	relB, _ := below(inB.Point, b)
+	relA, _ := Below(inA.Point, a)
+	relB, _ := Below(inB.Point, b)
 	fsA, fsB := filepath.Join(inA.Root, relA), filepath.Join(inB.Root, relB)
 	for _, m := range list {
 		if m.Dev != inA.Dev {
@@ -203,7 +145,7 @@ func Common(list []Mount, a, b string) (viaA, viaB string, ok bool) {
 
 // shows — путь к файлу файловой системы через это монтирование, если его не накрывает другое.
 func (m *Mount) shows(list []Mount, inFS string) (string, bool) {
-	rel, ok := below(m.Root, inFS)
+	rel, ok := Below(m.Root, inFS)
 	if !ok {
 		return "", false
 	}
@@ -212,8 +154,8 @@ func (m *Mount) shows(list []Mount, inFS string) (string, bool) {
 	return path, ok && top.ID == m.ID
 }
 
-// below — путь относительно папки, если он в ней.
-func below(dir, path string) (string, bool) {
+// Below — путь относительно папки, если он в ней.
+func Below(dir, path string) (string, bool) {
 	rel, err := filepath.Rel(dir, path)
 	return rel, err == nil && filepath.IsLocal(rel)
 }
