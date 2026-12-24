@@ -80,6 +80,7 @@ type Detail struct {
 	Cmd        string
 	Login      bool          // процесс в живой местной сессии logind, а не в ушедшей и не в удалённой
 	LoginAge   time.Duration // возраст этой сессии
+	WorkerDesc string        // подпись области worker на PC: номер задания или дерево
 }
 
 // sessionAwk — возраст сессии logind в секундах по её файлу, если она живая и местная; иначе пусто.
@@ -93,6 +94,9 @@ const sessionLookup = `l=''
 		;;
 	esac
 `
+
+// workerDescLookup — подпись области worker из $worker_scope в $worker_desc: в ней номер задания или дерево.
+const workerDescLookup = `worker_desc=$(sed -n 's/^Description=//p' "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systemd/transient/$worker_scope" 2>/dev/null | tr '\t\n' '  ')`
 
 // StrayScript — один замер машины: свои процессы и подробности тех, чей родитель — init или systemd --user, кроме служб
 // (systemd за ними следит сам). Поля — через табуляцию; разбирает ParseStrays. Без временных файлов: на PC идёт по ssh.
@@ -112,7 +116,14 @@ printf '%s\n' "$all" | awk '$5=="systemd"{m[$1]=1} {p[NR]=$1; q[NR]=$2} END{for(
 	cl=$(printf '%s\n' "$e" | sed -n 's/^CLAUDE_PID=//p')
 	ss=$(printf '%s\n' "$e" | sed -n 's/^SSH_CONNECTION=//p')
 	c=$(tr '\0\t\n' '   ' </proc/$p/cmdline 2>/dev/null | cut -c1-200)
-	` + sessionLookup + `	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$p" "$st" "$g" "$w" "$cl" "$ss" "$c" "$l"
+	` + sessionLookup + `	worker_desc=
+	case "$g" in */worker-*.scope*)
+		worker_scope=worker-${g##*/worker-}
+		worker_scope=${worker_scope%%/*}
+		` + workerDescLookup + `
+		;;
+	esac
+	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$p" "$st" "$g" "$w" "$cl" "$ss" "$c" "$l" "$worker_desc"
 done
 echo '##end'
 `
@@ -173,10 +184,10 @@ func parseDetails(s string) ([]Detail, error) {
 			continue
 		}
 		f := strings.Split(l, "\t")
-		if len(f) != 8 {
+		if len(f) != 9 {
 			return nil, fmt.Errorf("замер процессов: строка %q", l)
 		}
-		d := Detail{Cgroup: f[2], Cwd: f[3], SSH: f[5], Cmd: f[6]}
+		d := Detail{Cgroup: f[2], Cwd: f[3], SSH: f[5], Cmd: f[6], WorkerDesc: strings.TrimSpace(f[8])}
 		var err error
 		if d.Pid, err = strconv.Atoi(f[0]); err != nil {
 			return nil, fmt.Errorf("замер процессов: %q: %w", l, err)

@@ -978,9 +978,11 @@ func projectRepo(cwd string) string {
 }
 
 // StrayOwner — чей процесс без родителя: владелец по scope и окружению, как у потока; его сессия ssh умерла — боец по
-// дереву в cwd, и завершённый: сирота переживает задание; затем мастер проекта по cwd.
+// дереву в cwd, и завершённый: сирота переживает задание; затем мастер проекта по cwd. Подпись области назвала задание
+// или дерево, а мастера по ней нет — по имени папки не гадаем: так находилось задание чужого проекта.
 func (r *Resolver) StrayOwner(remote bool, d *Detail, comm string) Owner {
-	t := &Task{Pid: d.Pid, Comm: comm, Cgroup: d.Cgroup, Claude: d.Claude, SSH: d.SSH}
+	t := &Task{Pid: d.Pid, Comm: comm, Cgroup: d.Cgroup, Claude: d.Claude, SSH: d.SSH, RemoteTree: WorkerScopeTree(d.WorkerDesc)}
+	t.RemoteJobID, _, _ = WorkerScopeJob(d.WorkerDesc)
 	var o Owner
 	if remote {
 		o = r.RemoteOwner(t)
@@ -993,9 +995,11 @@ func (r *Resolver) StrayOwner(remote bool, d *Detail, comm string) Owner {
 	if r.Jobs == nil {
 		return o
 	}
-	v, err := r.Jobs.ByPath(d.Cwd)
-	if !r.fail(err) && v != nil {
-		return Owner{Master: v.Master, Kind: KindWorker, Label: v.Task}
+	if t.RemoteJobID == "" && t.RemoteTree == "" {
+		v, err := r.Jobs.ByPath(d.Cwd)
+		if !r.fail(err) && v != nil {
+			return Owner{Master: v.Master, Kind: KindWorker, Label: v.Task}
+		}
 	}
 	if repo := projectRepo(d.Cwd); repo != "" {
 		if project, found, err := r.graftRepoOwner(repo, comm); found || err != nil {

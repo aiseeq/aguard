@@ -508,7 +508,7 @@ printf '\n##tasks\n'
 		repoout=$(printf '%s' "$repo" | tr '\t\n' '  ')
 	fi
 	if [ -n "$worker_scope" ]; then
-		worker_desc=$(sed -n 's/^Description=//p' "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systemd/transient/$worker_scope" 2>/dev/null | tr '\t\n' '  ')
+		` + workerDescLookup + `
 	fi
 	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$p" "$c" "$g" "$cl" "$ss" "$start" "$cpu" "$age" "$r" "$w" "$cmd" "$cwdout" "$kind" "$repoout" "$worker_desc"
 done
