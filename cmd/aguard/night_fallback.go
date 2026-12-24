@@ -142,7 +142,7 @@ func fallbackRound(cfg *night.Config, now time.Time, facts night.Facts, state fa
 		state[date] = fallbackRun{Unit: unit, At: now}
 		if err := save(state); err != nil {
 			delete(state, date)
-			return []night.Signal{{Key: "dream-night:" + date, To: []string{cfg.Lead}, Text: fmt.Sprintf(
+			return []night.Signal{{Key: "dream-night:" + date + ":save", To: []string{cfg.Lead}, Text: fmt.Sprintf(
 					"Ночь Сна не запущена: не удалось сохранить защиту от повтора (%v). Исправь файл состояния; запуск заблокирован.", err)}},
 				[]string{"не запустил " + unit + ": " + err.Error()}
 		}
@@ -199,7 +199,8 @@ func checkNightUnit(state fallbackState, date string, now time.Time, runner unit
 	return notes
 }
 
-// fallbackSignals — одно письмо лидеру только при сбое запуска или завершения.
+// fallbackSignals — одно письмо лидеру только при сбое запуска или завершения: они исключают друг друга. У писем о
+// состоянии, которые запуск только задержали, ключ свой (:read, :save): иначе они заглушили бы письмо о падении.
 func fallbackSignals(cfg *night.Config, date string, rec fallbackRun) []night.Signal {
 	var text string
 	if rec.Err != "" {

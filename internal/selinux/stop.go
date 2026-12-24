@@ -121,6 +121,9 @@ func (h *hold) freeze(roots []Process) error {
 			return fmt.Errorf("%w: %w", errRefused, errors.Join(err, h.sendAll(unix.SIGCONT)))
 		}
 		if late {
+			for pid, st := range tree { // появились после последнего обхода: не удержаны и попадут в остаток
+				h.seen[Process{PID: pid, Start: st.Start}] = true
+			}
 			return nil
 		}
 		fresh, moving := h.round(tree)

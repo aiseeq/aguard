@@ -244,15 +244,15 @@ func TestRunPrunesProjectFilesAndUndatedClosedTickets(t *testing.T) {
 		References: func(context.Context) (map[string]bool, error) {
 			return map[string]bool{"month/demo/open-ticket.txt": true}, nil
 		},
-		DirectoryTime: func(path string) (time.Time, time.Time, error) {
+		ChangeTime: func(path string) (time.Time, error) {
 			info, err := os.Stat(path)
 			if err != nil {
-				return time.Time{}, time.Time{}, err
+				return time.Time{}, err
 			}
 			if info.IsDir() {
-				return time.Time{}, now.Add(-oldAge), nil
+				return now.Add(-oldAge), nil
 			}
-			return time.Time{}, info.ModTime(), nil
+			return info.ModTime(), nil
 		},
 	})
 	if r.Err != nil {
@@ -446,21 +446,21 @@ func TestMovedTicketEntryUsesChangeTimeInsteadOfOldBirth(t *testing.T) {
 		t.Fatal(err)
 	}
 	change := now.Add(-time.Hour)
-	readTimes := func(path string) (time.Time, time.Time, error) {
+	readTimes := func(path string) (time.Time, error) {
 		if path == to {
-			return old, change, nil
+			return change, nil
 		}
 		info, err := os.Stat(path)
 		if err != nil {
-			return time.Time{}, time.Time{}, err
+			return time.Time{}, err
 		}
-		return info.ModTime(), info.ModTime(), nil
+		return info.ModTime(), nil
 	}
 	c := Config{
 		Root: root, Mode: ModeLog,
 		MonthAge: policy.Duration(30 * 24 * time.Hour), TicketAge: policy.Duration(time.Hour), TrashAge: policy.Duration(time.Hour),
 	}
-	r := Run(context.Background(), c, Hooks{Now: func() time.Time { return now }, DirectoryTime: readTimes})
+	r := Run(context.Background(), c, Hooks{Now: func() time.Time { return now }, ChangeTime: readTimes})
 	if r.Err != nil {
 		t.Fatal(r.Err)
 	}
@@ -594,5 +594,37 @@ func TestWorkAdminArchiveUsesUnresolvedSiblingPath(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("unresolved sibling archive %s absent from %#v", want, roots)
+	}
+}
+
+// Папка и файл с mtime 60-дневной давности только что появились в month (mv из старого места, cp -a, rsync -a):
+// ctime свежий, и срок идёт от него. Время папки читается настоящее, без подмены.
+func TestMovedEntryWithOldMtimeStays(t *testing.T) {
+	now := time.Now()
+	old := now.Add(-60 * 24 * time.Hour)
+	root := t.TempDir()
+	dir := filepath.Join(root, "month", "demo", "moved-1224")
+	single := filepath.Join(root, "month", "demo", "report.html")
+	inner := filepath.Join(dir, "a.txt")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{inner, single} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range []string{inner, single, dir} {
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := Config{Root: root, Mode: ModeAct, MonthAge: policy.Duration(30 * 24 * time.Hour), TicketAge: policy.Duration(14 * 24 * time.Hour), TrashAge: policy.Duration(7 * 24 * time.Hour)}
+	r := Run(context.Background(), c, Hooks{})
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	for _, it := range r.Items {
+		t.Errorf("убрано в корзину в день появления: %s (%s)", it.Path, it.Reason)
 	}
 }

@@ -18,7 +18,6 @@ import (
 	cleanupprune "github.com/aiseeq/aguard/internal/prune"
 	akitagentdata "github.com/aiseeq/akit/v2/agentdata"
 	"github.com/aiseeq/akit/v2/taskstate"
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -40,10 +39,10 @@ type Config struct {
 }
 
 type Hooks struct {
-	Now           func() time.Time
-	Yield         func(context.Context) error
-	References    func(context.Context) (map[string]bool, error)
-	DirectoryTime func(string) (birth, change time.Time, err error)
+	Now        func() time.Time
+	Yield      func(context.Context) error
+	References func(context.Context) (map[string]bool, error)
+	ChangeTime func(string) (time.Time, error) // ctime записи; в тестах — подмена
 }
 
 type Item struct {
@@ -161,7 +160,7 @@ func inspectEntry(ctx context.Context, c Config, now time.Time, term, project, n
 			return Item{}, false, err
 		}
 	}
-	expired, reason, err := entryExpiration(ctx, c, now, term, project, name, path, h.Yield, h.DirectoryTime)
+	expired, reason, err := entryExpiration(ctx, c, now, term, project, name, path, h.Yield, h.ChangeTime)
 	if err != nil || !expired {
 		return Item{}, false, err
 	}
@@ -179,7 +178,7 @@ func inspectEntry(ctx context.Context, c Config, now time.Time, term, project, n
 	return item, true, nil
 }
 
-func entryExpiration(ctx context.Context, c Config, now time.Time, term, project, name, path string, yield func(context.Context) error, directoryTime func(string) (time.Time, time.Time, error)) (bool, string, error) {
+func entryExpiration(ctx context.Context, c Config, now time.Time, term, project, name, path string, yield func(context.Context) error, changeTime func(string) (time.Time, error)) (bool, string, error) {
 	age, note := c.MonthAge.D(), ""
 	if term == "ticket" {
 		status, closed, found, err := ticketStatus(c, project, name)
@@ -196,7 +195,7 @@ func entryExpiration(ctx context.Context, c Config, now time.Time, term, project
 			age, note = c.TicketAge.D(), fmt.Sprintf("тикет %s закрыт, ", name)
 		}
 	}
-	latest, err := newestMtime(ctx, path, yield, directoryTime)
+	latest, err := newestMtime(ctx, path, yield, changeTime)
 	if err != nil {
 		return false, "", fmt.Errorf("inspect %s: %w", path, err)
 	}
@@ -206,8 +205,11 @@ func entryExpiration(ctx context.Context, c Config, now time.Time, term, project
 	return true, note + "последняя правка " + latest.Local().Format("02.01"), nil
 }
 
-func newestMtime(ctx context.Context, root string, yield func(context.Context) error, directoryTime func(string) (time.Time, time.Time, error)) (time.Time, error) {
-	latest, err := entryDirectoryAge(root, directoryTime)
+func newestMtime(ctx context.Context, root string, yield func(context.Context) error, changeTime func(string) (time.Time, error)) (time.Time, error) {
+	if changeTime == nil {
+		changeTime = readChangeTime
+	}
+	latest, err := changeTime(root)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -241,26 +243,17 @@ func newestMtime(ctx context.Context, root string, yield func(context.Context) e
 	return latest, err
 }
 
-func entryDirectoryAge(path string, readTimes func(string) (time.Time, time.Time, error)) (time.Time, error) {
-	if readTimes == nil {
-		readTimes = readDirectoryTimes
-	}
-	_, change, err := readTimes(path)
-	if err != nil {
-		return time.Time{}, err
-	}
-	return change, nil
-}
-
-func readDirectoryTimes(path string) (time.Time, time.Time, error) {
+// readChangeTime — ctime записи: перенос внутри файловой системы и cp -a сохраняют старый mtime, а ctime ставят новый.
+func readChangeTime(path string) (time.Time, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return time.Time{}, time.Time{}, fmt.Errorf("stat entry directory %s: %w", path, err)
+		return time.Time{}, fmt.Errorf("stat entry %s: %w", path, err)
 	}
-	if stat, ok := info.Sys().(*unix.Stat_t); ok {
-		return time.Time{}, time.Unix(stat.Ctim.Sec, stat.Ctim.Nsec), nil
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return time.Time{}, fmt.Errorf("stat entry %s: unexpected type %T", path, info.Sys())
 	}
-	return time.Time{}, info.ModTime(), nil
+	return time.Unix(stat.Ctim.Sec, stat.Ctim.Nsec), nil
 }
 
 func ticketRoots(c Config, project string) []string {

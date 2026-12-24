@@ -237,7 +237,7 @@ func (a *app) nightFallback(cfg *night.Config, now time.Time, facts night.Facts,
 	}
 	if facts.DreamPaused { // ночь снята: о ней не пишем; сбой прошлой ночи доходит и при паузе следующей
 		tonight := "dream-night:" + now.Format("2006-01-02")
-		signals = slices.DeleteFunc(signals, func(s night.Signal) bool { return s.Key == tonight })
+		signals = slices.DeleteFunc(signals, func(s night.Signal) bool { return strings.HasPrefix(s.Key, tonight) })
 	}
 	return signals
 }
@@ -254,7 +254,7 @@ func (a *app) fallbackStep(cfg *night.Config, now time.Time, facts night.Facts, 
 			a.log.Warn("aguard night: ночь Сна", "err", err)
 			var signals []night.Signal
 			if now.Before(night.FallbackEndAt(now, *cfg)) {
-				signals = append(signals, night.Signal{Key: "dream-night:" + date, To: []string{cfg.Lead}, Text: fmt.Sprintf(
+				signals = append(signals, night.Signal{Key: "dream-night:" + date + ":read", To: []string{cfg.Lead}, Text: fmt.Sprintf(
 					"Ночь Сна не запущена: состояние запусков не читается (%v). Исправь файл состояния; повторный запуск пока заблокирован.", err)})
 			}
 			return signals, nil

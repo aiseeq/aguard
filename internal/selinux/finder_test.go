@@ -236,6 +236,27 @@ func TestStopRechecksAfterDeadline(t *testing.T) {
 	}
 }
 
+// Дерево плодит процессы быстрее срока заморозки: не удержанный новый процесс назван в остатке, а не остановленным.
+func TestStopReportsProcessesBornAfterDeadline(t *testing.T) {
+	procs := session()
+	f := fakeFinder(t, procs...)
+	f.Freeze = time.Nanosecond
+	f.signal = func(p Process, sig unix.Signal) error {
+		switch sig {
+		case unix.SIGSTOP:
+			if p.PID == 103 {
+				writeFake(t, f.Root, fakeProc{pid: 110, ppid: 103, sid: 101, start: 3000, comm: "k.test", cgroup: agents + sessionUnit})
+			}
+		case unix.SIGKILL:
+			return os.RemoveAll(filepath.Join(f.Root, strconv.Itoa(p.PID)))
+		}
+		return nil
+	}
+	if r := f.Stop("", Process{PID: 101, Start: "1000"}); len(r.Left) != 1 || r.Left[0] != (Process{PID: 110, Start: "3000"}) || r.Stopped != 3 {
+		t.Errorf("новый процесс не назван в остатке: %+v", r)
+	}
+}
+
 // Сбой чтения /proc виден в причине, а не выдаётся за «другой процесс» или «это не вызов Bash».
 func TestInspectReadErrors(t *testing.T) {
 	for _, tc := range []struct {

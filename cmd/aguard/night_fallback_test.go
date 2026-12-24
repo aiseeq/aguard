@@ -192,7 +192,7 @@ func TestNightFallbackSaveFirst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(units.started) != 0 || len(signals) != 1 || signals[0].Key != "dream-night:2026-10-31" ||
+	if len(units.started) != 0 || len(signals) != 1 || signals[0].Key != "dream-night:2026-10-31:save" ||
 		!strings.Contains(signals[0].Text, "запуск заблокирован") || strings.Join(signals[0].To, ",") != "lead" {
 		t.Fatalf("запуск без записи: %v %+v", units.started, signals)
 	}
@@ -229,9 +229,56 @@ func TestNightFallbackBrokenState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(units.started) != 0 || len(signals) != 1 || signals[0].Key != "dream-night:2026-10-31" ||
+	if len(units.started) != 0 || len(signals) != 1 || signals[0].Key != "dream-night:2026-10-31:read" ||
 		!strings.Contains(signals[0].Text, "повторный запуск пока заблокирован") || strings.Join(signals[0].To, ",") != "lead" {
 		t.Fatalf("битое состояние: %v %+v", units.started, signals)
+	}
+}
+
+// Письмо о битом fallback.json не глушит письмо о падении ночи, запущенной после починки; повторы не приходят.
+func TestNightFailureReportedAfterFixedState(t *testing.T) {
+	units := &fakeUnits{st: unitStatus{Load: "loaded", Active: "active", Sub: "running"}}
+	a, cfg := fallbackApp(t, units)
+	path := filepath.Join(a.dir("night"), "fallback.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{обрезан"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var sent []string
+	state := nightState{}
+	round := func(clock string) {
+		signals := a.nightFallback(cfg, at(clock), night.Facts{}, false)
+		var failed []nightFailure
+		state, failed = dispatchNight(state, signals, cfg.Recipients(), at(clock), func(to, msg, _ string) error {
+			sent = append(sent, clock+" "+to+": "+msg)
+			return nil
+		})
+		if len(failed) != 0 {
+			t.Fatal(failed)
+		}
+	}
+	round("03:10")
+	round("03:11")
+	if len(sent) != 1 {
+		t.Fatalf("о битом файле ждали одно письмо: %v", sent)
+	}
+	if got := a.nightFallback(cfg, at("03:12"), night.Facts{DreamPaused: true}, false); len(got) != 0 {
+		t.Fatalf("письмо о битом файле при паузе: %+v", got)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	round("03:20")
+	units.st = unitStatus{Load: "loaded", Active: "failed", Sub: "failed", Result: "exit-code", Code: 1}
+	round("05:00")
+	round("05:01")
+	if len(units.started) != 1 {
+		t.Fatalf("ночь не запущена: %v", units.started)
+	}
+	if len(sent) != 2 || !strings.Contains(sent[1], "завершился с кодом 1") {
+		t.Errorf("ждали письма о битом файле и о падении ночи: %v", sent)
 	}
 }
 
