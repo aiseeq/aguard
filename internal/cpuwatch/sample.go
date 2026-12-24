@@ -43,6 +43,7 @@ type Task struct {
 	GraftKind   string // вид задачи из $XDG_RUNTIME_DIR/graft/heavy/<scope> на PC
 	RemoteRepo  string // имя репозитория, найденного по cwd процесса на PC
 	RemoteJobID string // id задания worker из Description его scope на PC
+	RemoteTree  string // дерево на ноутбуке из Description разового `worker pc`
 	Claude      int    // CLAUDE_PID из окружения: сессия Claude Code, под которой он запущен
 	SSH         string // SSH_CONNECTION из окружения: «адрес порт адрес порт» клиента и сервера
 	Remote      *RemoteStats
@@ -581,7 +582,9 @@ func parseRemoteTask(line string) (Task, error) {
 	}
 	t.Comm, t.Cgroup, t.SSH = f[2], f[3], f[5]
 	t.Cwd, t.GraftKind, t.RemoteRepo = f[12], strings.TrimSpace(f[13]), strings.TrimSpace(f[14])
-	t.RemoteJobID, _, _ = WorkerScopeJob(strings.TrimSpace(f[15]))
+	description := strings.TrimSpace(f[15])
+	t.RemoteJobID, _, _ = WorkerScopeJob(description)
+	t.RemoteTree = WorkerScopeTree(description)
 	if t.Claude, err = claudePid(f[4]); err != nil {
 		return Task{}, fmt.Errorf("замер: %q: %w", line, err)
 	}

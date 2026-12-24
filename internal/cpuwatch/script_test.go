@@ -564,6 +564,39 @@ func TestRemoteWorkerScopesUseLiveJobsByNameOrID(t *testing.T) {
 	}
 }
 
+// Разовый `worker pc` без номера задания называет дерево: хозяин — задание именно этого дерева, иначе мастер проекта.
+func TestRemoteTreeNamesOwner(t *testing.T) {
+	root := t.TempDir()
+	const id = "1218-0721-run"
+	unit := "worker-job-" + id
+	if err := os.MkdirAll(filepath.Join(root, "units", unit+".service"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(root, "jobs", id, "job.json"),
+		`{"id":"`+id+`","dir":"/home/alice/.cache/worktrees/shop/run","task":"fix","master":"lead","unit":"`+unit+`"}`)
+	r := &Resolver{Home: root, Jobs: &Jobs{Dir: filepath.Join(root, "jobs"), Units: []string{filepath.Join(root, "units")}},
+		MasterForRepo: func(repo string) (string, error) { return filepath.Base(repo) + "-master", nil }}
+	for _, dir := range []string{"git/shop", "git/demo"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for tree, want := range map[string]Owner{
+		"/home/alice/.cache/worktrees/shop/run":    {Master: "lead", Kind: KindWorker, Label: "fix"},
+		"/home/alice/.cache/worktrees/demo/run":    {Master: "demo-master", Kind: KindOther, Label: "worker pc run"},
+		"/tmp/claude-tmp/graft-merge-1/run":        {Kind: KindWorker, Label: "worker-run.793059c332a544f5-command.scope"},
+		"/home/alice/.cache/worktrees/nowhere/run": {Kind: KindWorker, Label: "worker-run.793059c332a544f5-command.scope"},
+	} {
+		task := Task{Cgroup: "/user.slice/worker-run.793059c332a544f5-command.scope", RemoteTree: tree}
+		if got := r.RemoteOwner(&task); got != want {
+			t.Errorf("%s: %+v, ожидалось %+v", tree, got, want)
+		}
+	}
+	if len(r.errs) > 0 {
+		t.Fatal(r.errs)
+	}
+}
+
 func TestRemoteScriptReadsOnlyExactWorkerDescription(t *testing.T) {
 	root := t.TempDir()
 	p := filepath.Join(root, "p")
@@ -578,6 +611,7 @@ func TestRemoteScriptReadsOnlyExactWorkerDescription(t *testing.T) {
 		{"worker-w-frontier-tort3.793059c332a544f5.scope", "[Unit]\nDescription=worker job 1215-1548-w-frontier-tort3\n\n[Scope]\n"},
 		{"worker-w-frontier-tort3.793059c332a544f5-command.scope", "Description=worker job 1215-1548-w-frontier-tort3 command\n"},
 		{"worker-aguard.41c8bad4ec6c421a.scope", "Description=worker pc\n"},
+		{"worker-aguard.41c8bad4ec6c421b-command.scope", "Description=worker pc tree=/home/aisee/git/aguard command\n"},
 	} {
 		pid := 51 + i
 		write(t, filepath.Join(p, fmt.Sprint(pid), "task", fmt.Sprint(pid), "stat"), fmt.Sprintf("%d (worker) R 1 2 3\n", pid))
@@ -594,13 +628,17 @@ func TestRemoteScriptReadsOnlyExactWorkerDescription(t *testing.T) {
 	if err != nil {
 		t.Fatalf("noisy worker description broke snapshot parsing: %v", err)
 	}
-	var ids []string
+	var ids, trees []string
 	for _, task := range sample.Tasks {
 		ids = append(ids, task.RemoteJobID)
+		trees = append(trees, task.RemoteTree)
 	}
-	want := []string{"1215-1623-w-explicit-defense", "", "", "1215-1548-w-frontier-tort3", "1215-1548-w-frontier-tort3", ""}
+	want := []string{"1215-1623-w-explicit-defense", "", "", "1215-1548-w-frontier-tort3", "1215-1548-w-frontier-tort3", "", ""}
 	if !slices.Equal(ids, want) {
 		t.Fatalf("worker job ids from transient descriptions: %q, want %q", ids, want)
+	}
+	if want := []string{"", "", "", "", "", "", "/home/aisee/git/aguard"}; !slices.Equal(trees, want) {
+		t.Fatalf("деревья из подписей worker pc: %q, ожидались %q", trees, want)
 	}
 }
 

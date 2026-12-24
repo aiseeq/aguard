@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -149,20 +148,17 @@ func (t *Tombs) messages(b []byte) {
 	}
 }
 
-// Instances — что и где слежение ведёт: /tmp и папки классов следов в ~/.cache и ~/.local/state.
-// Папки следов — не ~/.cache целиком: иначе полный замер обходил бы go-build и другие кэши.
+// Instances — экземпляры слежения: /tmp и папки классов следов. Папки второго даёт [[disk.traces]] (trackInstances), а не
+// ~/.cache целиком: иначе полный замер обходил бы go-build и другие кэши.
 func Instances(home string) []Config {
 	base := func(name string) Config {
 		return Config{Name: name, StateDir: record.TrackStateDir(home, name), RunDir: record.TrackRunDir(name), Full: 5 * time.Minute, Young: 15 * time.Minute,
-			YoungEvery: time.Minute, Persist: 30 * time.Minute, RotateBytes: 64 << 20}
+			YoungEvery: time.Minute, Persist: 30 * time.Minute, RotateBytes: 64 << 20, MinLife: time.Second}
 	}
 	tmp := base("track")
 	tmp.Roots, tmp.Containers = []string{"/tmp"}, []string{"/tmp/claude-tmp"}
 	tmp.Persist = 24 * time.Hour // /tmp — tmpfs: после сбоя питания записей нет, снимок с диска не нужен; при остановке пишется всегда
 	home2 := base("track-home")
 	home2.Full = 6 * time.Hour
-	for _, d := range []string{".cache/sc2go-scene-orders", ".cache/farm-hard", ".local/state/worker", ".cache/moment-frame"} {
-		home2.Containers = append(home2.Containers, filepath.Join(home, d))
-	}
 	return []Config{tmp, home2}
 }

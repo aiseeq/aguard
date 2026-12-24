@@ -16,7 +16,7 @@ func TestCollectAndPrint(t *testing.T) {
 	lead := &record.Session{Pid: 10, Name: "lead", ID: "l"}
 	owner := &record.Owner{Proc: record.Proc{Pid: 5, Comm: "go", UID: 1000}, Session: lead}
 	ev := []record.Event{
-		{T: now.Add(-2 * time.Hour), Ev: record.EvCreate, Path: "/tmp/a", Owner: owner},
+		{T: now.Add(-2 * time.Hour), Ev: record.EvRename, Path: "/tmp/a", Owner: owner},
 		{T: now.Add(-time.Hour), Ev: record.EvDelete, Path: "/tmp/a", Owner: owner, LifeS: 3600, MaxBytes: 2 << 30, Measured: true, ByteSec: 2 * policy.GiBMin * 60},
 		{T: now.Add(-time.Hour), Ev: record.EvDelete, Path: "/tmp/b", Owner: owner, LifeS: 0.5},
 		{T: now.Add(-time.Hour), Ev: record.EvGone, Path: "/tmp/c", LifeS: 5 * 86400, MaxBytes: 5 << 20, Measured: true},
