@@ -527,6 +527,9 @@ func TestOnlyApprovedDeliveryChannelsAndCommands(t *testing.T) {
 	commands := map[string]bool{"sh": true, "systemctl": true, "journalctl": true, "ssh": true, "git": true, "tmux": true, "systemd-run": true, "podman": true, "graft": true, "tl": true, "worker": true, "docker": true}
 	variableCommands := map[string]string{
 		"internal/testutil/agent_tree.go:StartAgentTreeOutput": "тестовый помощник: bash под именем claude",
+		"cmd/cl/dry.go:dryCommand":                             "installed claude in isolated dry-start pty without a prompt",
+		"cmd/aguard/dry_wave.go:dryWaveProbe":                  "installed cl in dry-start mode before a restart wave",
+		"cmd/aguard/dry_wave.go:dryClHelp":                     "installed cl capability check before dry-start",
 		"cmd/cl/supervise.go:compactSession":                   "configured systemd-run command",
 		"cmd/cl/supervise.go:start":                            "configured systemd-run command",
 		"cmd/aguard/ticket.go:findClassTicket":                 "configured tk executable",
@@ -656,6 +659,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		"io.dump_signal": {"cmd/aguard/io.go:ioSignal", "cmd/aguard/io.go:ioDump"}, "cl.supervise": {"cmd/cl/supervise.go:watch", "cmd/cl/supervise.go:compactSession", "cmd/cl/supervise.go:start"},
 		"cl.signal":  {"cmd/cl/supervise.go:watch", "cmd/cl/supervise.go:signalChild"},
 		"cl.console": {"cmd/cl/console.go:start", "cmd/cl/console.go:stopChild"}, "track.check.cleanup": {"internal/track/check.go:stopChild", "internal/track/check.go:Check"},
+		"restart.dry": {"cmd/cl/dry.go:stop", "cmd/aguard/dry_wave.go:dryWaveProbe", "cmd/aguard/dry_wave.go:dryClHelp"},
 		"child.timeout": {
 			"cmd/aguard/disk.go:diskFacts",
 			"cmd/aguard/ticket.go:findClassTicket", "cmd/aguard/ticket.go:tkRun", "cmd/aguard/codex.go:appServer",
@@ -706,7 +710,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 
 		"cmd/aguard/io_bench.go:ioBench":        {"cmd/aguard/io_bench.go:runIOBench"},
 		"cmd/aguard/io.go:ioCmd":                {"cmd/aguard/io.go:ioDump", "cmd/aguard/io_report.go:ioImport", "cmd/aguard/io_bench.go:ioBench", "cmd/aguard/io_bench.go:benchHold"},
-		"cmd/aguard/main.go:run":                {"cmd/aguard/main.go:watchers", "cmd/aguard/io_service.go:ioLoop", "cmd/aguard/selinux.go:selinuxLoop"},
+		"cmd/aguard/main.go:run":                {"cmd/aguard/main.go:watchers", "cmd/aguard/io_service.go:ioLoop", "cmd/aguard/selinux.go:selinuxLoop", "cmd/aguard/main.go:restartJudge"},
 		"cmd/aguard/selinux.go:selinuxLoop":     {"cmd/aguard/selinux.go:newSelinuxWatch"},
 		"cmd/aguard/selinux.go:newSelinuxWatch": {"cmd/aguard/forkguard.go:forkguardExecCommand"},
 		"internal/selinux/stop.go:Stop":         {"internal/selinux/stop.go:freeze", "internal/selinux/stop.go:sendAll"},
@@ -714,12 +718,17 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		"internal/selinux/stop.go:round":        {"internal/selinux/stop.go:send"},
 		"internal/selinux/stop.go:sendAll":      {"internal/selinux/stop.go:send"},
 		"cmd/cl/supervise.go:supervise":         {"cmd/cl/supervise.go:start", "cmd/cl/supervise.go:watch", "cmd/cl/supervise.go:compactSession"},
-		"cmd/cl/main.go:main":                   {"cmd/cl/supervise.go:supervise"},
+		"cmd/cl/main.go:main":                   {"cmd/cl/supervise.go:supervise", "cmd/cl/main.go:serviceMode"},
+		"cmd/cl/main.go:serviceMode":            {"cmd/cl/dry.go:dryMain"},
+		"cmd/cl/dry.go:dryMain":                 {"cmd/cl/dry.go:dryStart"},
+		"cmd/cl/dry.go:dryStart":                {"cmd/cl/dry.go:stop"},
 		"cmd/cl/supervise.go:launch":            {"cmd/cl/console.go:start"},
 		"cmd/cl/console.go:start":               {"cmd/cl/console.go:stopChild"},
 		"internal/track/check.go:Check":         {"internal/track/check.go:stopChild"},
 		"cmd/aguard/io_bench.go:benchHold":      {"cmd/aguard/io_bench.go:runBenchHold"},
 		"cmd/aguard/io.go:ioDump":               {"cmd/aguard/io.go:ioSignal"},
+		"cmd/aguard/main.go:restartJudge":       {"cmd/aguard/dry_wave.go:dryWaveProbe"},
+		"cmd/aguard/dry_wave.go:dryWaveProbe":   {"cmd/aguard/dry_wave.go:dryClHelp"},
 
 		"cmd/cl/supervise.go:watch":                       {"cmd/cl/supervise.go:signalChild"},
 		"cmd/aguard/io_bench.go:runBenchHold":             {"cmd/aguard/io_bench.go:Signal"},
@@ -749,6 +758,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		"cmd/cl/supervise.go:signalChild": "SignalChild", "cmd/cl/supervise.go:watch": "signalChild",
 		"cmd/cl/supervise.go:compactSession": "signalChild", "cmd/cl/console.go:start": "stopChild",
 		"cmd/cl/console.go:stopChild": "StopChild", "internal/track/check.go:Check": "stopChild",
+		"cmd/cl/dry.go:stop": "StopChild", "cmd/aguard/dry_wave.go:dryWaveProbe": "StopChild", "cmd/aguard/dry_wave.go:dryClHelp": "StopChild",
 		"internal/track/check.go:stopChild": "StopChild",
 	}
 	for loc, want := range wants {

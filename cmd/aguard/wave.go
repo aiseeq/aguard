@@ -58,9 +58,11 @@ func (a *app) waveLetter(cfg *config.Config, now time.Time) error {
 		}
 	}
 	key := fmt.Sprintf("wave:%s:%s:%s", wave.Version, b.Name, b.Lift.Format(time.RFC3339))
-	signal := night.Signal{Key: key, Text: fmt.Sprintf(
-		"Подъём на Claude Code %s сломан: сессия %s (%s) в %s — %s. Перезапуски и письма-паузы остановлены. Снять: %s",
-		wave.Version, b.Name, b.Session, b.Lift.Format("15:04:05"), b.Line, restart.WaveClearHint)}
+	text := fmt.Sprintf("Подъём на Claude Code %s сломан: сессия %s (%s) в %s — %s", wave.Version, b.Name, b.Session, b.Lift.Format("15:04:05"), b.Line)
+	if b.Name == "пустая проба" {
+		text = wave.Text()
+	}
+	signal := night.Signal{Key: key, Text: fmt.Sprintf("%s. Перезапуски и письма-паузы остановлены. Снять: %s", text, restart.WaveClearHint)}
 	alive, regErr := a.reg.Alive()
 	before := len(a.waveSent[key].Channels)
 	sent, failures := dispatchNight(nightState{key: a.waveSent[key]}, []night.Signal{signal}, nightAddressees([]string{cfg.Lead}, []string{waveMaster}), now,
@@ -119,12 +121,25 @@ func printWave(a *app, s restart.WaveState, now time.Time) {
 	if c := s.Cleared; c != nil {
 		fmt.Fprintf(a.out, "остановка снята %s: %s\n", stamp(c.At), c.Why)
 	}
+	switch {
+	case s.Broken != nil: // причина ниже; статус пробы мог остаться от прерванной
+	case s.DryStatus == "running":
+		fmt.Fprintln(a.out, "пустая проба идёт")
+	case s.DryStatus == "passed", s.DryStatus == "" && s.DryPassed:
+		fmt.Fprintln(a.out, "пустая проба прошла")
+	case s.DryStatus == "unavailable":
+		fmt.Fprintln(a.out, "пустая проба недоступна; используется живая проба")
+	}
 	switch p := s.Probe; {
 	case s.Version == "":
 		fmt.Fprintln(a.out, "подъёмов на новую версию ещё не было")
 	case s.Broken != nil:
-		fmt.Fprintf(a.out, "%s\nсессия %s, перезапуск %s; перезапуски и письма-паузы остановлены\nснять: %s\n",
-			s.Text(), s.Broken.Session, stamp(s.Broken.Lift), restart.WaveClearHint)
+		if s.Broken.Name == "пустая проба" {
+			fmt.Fprintf(a.out, "%s; перезапуски и письма-паузы остановлены\nснять: %s\n", s.Text(), restart.WaveClearHint)
+		} else {
+			fmt.Fprintf(a.out, "%s\nсессия %s, перезапуск %s; перезапуски и письма-паузы остановлены\nснять: %s\n",
+				s.Text(), s.Broken.Session, stamp(s.Broken.Lift), restart.WaveClearHint)
+		}
 	case p == nil:
 		fmt.Fprintf(a.out, "%s: удачного подъёма ещё не было, первой перезапустится одна сессия\n", s.Version)
 	case !p.Passed:
