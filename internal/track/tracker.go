@@ -51,7 +51,7 @@ type Config struct {
 
 type counters struct {
 	events, creates, deletes, renames, overflow int
-	vanished                                    int // исчезли до разбора события: без создателя и журнала
+	vanished                                    int // имени не было к разбору создания или переименования: без создателя и журнала
 	procOK, procReaped, procUnknown             int
 	sessPpid, sessCgroup, noSession             int
 	measurePauses                               int // пауз замера на занятой машине
@@ -676,8 +676,8 @@ func (t *Tracker) countOwner(o *record.Owner) {
 	}
 }
 
-// create заводит появившуюся запись. Исчезнувшую до разбора события не заводит и создателя её не ищет: места она не
-// занимает, а стоит дороже всего. 24.12 headless Chromium создавал и через 0,2 мс удалял в /tmp по 8 тыс. файлов в минуту:
+// create заводит появившуюся запись. Исчезнувшую до разбора события не заводит и создателя её не ищет: имени на
+// диске нет, замерить и убрать её слежение не может, а стоит она дороже всего. 24.12 headless Chromium создавал и через 0,2 мс удалял в /tmp по 8 тыс. файлов в минуту:
 // половина процессора службы, а журнал в 64 МБ вытеснялся за 4 минуты (track-vanished-1224).
 func (t *Tracker) create(path string, dir bool, owner func() *record.Owner, now time.Time) {
 	if old := t.entries[path]; old != nil {
@@ -1106,7 +1106,7 @@ func cloneState(s *record.State, es []*record.Entry) *record.State {
 func (t *Tracker) logStats() {
 	s := t.st
 	tombs, open := t.tombs.size()
-	t.log.Info(fmt.Sprintf("aguard слежение: за час событий %d (создано %d, из них исчезло до разбора %d, удалено %d, переименовано %d, переполнений %d); "+
+	t.log.Info(fmt.Sprintf("aguard слежение: за час событий %d (создано %d, имени не было к разбору %d, удалено %d, переименовано %d, переполнений %d); "+
 		"создатель: жив %d, восстановлен %d, неизвестен %d; сессия по ppid %d, по cgroup %d, нет %d; "+
 		"потерь proc connector %d, ошибок соединения %d; записей %d; надгробий %d (без выхода %d); пауз замера на занятой машине %d (%v)",
 		s.events, s.creates, s.vanished, s.deletes, s.renames, s.overflow, s.procOK, s.procReaped, s.procUnknown,

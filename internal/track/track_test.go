@@ -1338,6 +1338,12 @@ func TestCreateSkipsVanished(t *testing.T) {
 	if asked != 0 || len(tr.entries) != 0 || owners.size != 0 || tr.st.vanished != 2 {
 		t.Fatalf("исчезнувшая запись заведена: создателя искали %d раз, записей %d, журнал %d байт, исчезло %d", asked, len(tr.entries), owners.size, tr.st.vanished)
 	}
+	var logs bytes.Buffer
+	tr.log, tr.tombs = slog.New(slog.NewTextHandler(&logs, nil)), newTombs(time.Minute, logger)
+	tr.logStats()
+	if !strings.Contains(logs.String(), "имени не было к разбору 2,") {
+		t.Fatalf("часовая строка молчит об исчезнувших: %s", logs.String())
+	}
 	tr.entries[missing] = &record.Entry{Path: missing, Born: now.Add(-time.Hour)}
 	tr.create(missing, false, owner, now)
 	if len(tr.entries) != 0 || owners.size == 0 {
