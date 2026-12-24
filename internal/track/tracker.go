@@ -51,6 +51,7 @@ type Config struct {
 
 type counters struct {
 	events, creates, deletes, renames, overflow int
+	vanished                                    int // исчезли до разбора события: без создателя и журнала
 	procOK, procReaped, procUnknown             int
 	sessPpid, sessCgroup, noSession             int
 	measurePauses                               int // пауз замера на занятой машине
@@ -606,7 +607,7 @@ func (t *Tracker) handleRename(fe *fevent, owner func() *record.Owner, now time.
 	case ow:
 		t.remove(op, record.EvDelete, np, now)
 	case nw:
-		t.create(np, fe.isDir(), owner(), now)
+		t.create(np, fe.isDir(), owner, now)
 	}
 	return nil
 }
@@ -634,7 +635,7 @@ func (t *Tracker) handleCreateDelete(fe *fevent, owner func() *record.Owner, now
 	}
 	if fe.mask&unix.FAN_CREATE != 0 {
 		t.st.creates++
-		t.create(p, fe.isDir(), owner(), now)
+		t.create(p, fe.isDir(), owner, now)
 	}
 	// create и delete одного имени ядро может слить в одно событие
 	if fe.mask&unix.FAN_DELETE != 0 && !exists(p) {
@@ -675,16 +676,24 @@ func (t *Tracker) countOwner(o *record.Owner) {
 	}
 }
 
-func (t *Tracker) create(path string, dir bool, o *record.Owner, now time.Time) {
+// create заводит появившуюся запись. Исчезнувшую до разбора события не заводит и создателя её не ищет: места она не
+// занимает, а стоит дороже всего. 24.12 headless Chromium создавал и через 0,2 мс удалял в /tmp по 8 тыс. файлов в минуту:
+// половина процессора службы, а журнал в 64 МБ вытеснялся за 4 минуты (track-vanished-1224).
+func (t *Tracker) create(path string, dir bool, owner func() *record.Owner, now time.Time) {
 	if old := t.entries[path]; old != nil {
 		t.close(old, record.EvGone, "", now) // пропущенное удаление
 	}
+	m, err := statMeta(path)
+	if gone(err) {
+		t.st.vanished++
+		return
+	}
 	entry := record.NewEntry(path, dir, -1, 0, now)
 	e := &entry
-	e.Owner = o
-	if m, err := statMeta(path); err != nil { //nolint:silent-error-handling // записи на диске уже нет: uid берём у создателя
-		if o != nil {
-			e.UID = o.Proc.UID
+	e.Owner = owner()
+	if err != nil { //nolint:silent-error-handling // свойства не прочитаны: uid берём у создателя
+		if e.Owner != nil {
+			e.UID = e.Owner.Proc.UID
 		}
 	} else {
 		e.Dir, e.Ino, e.UID = dir || m.dir, m.ino, m.uid
@@ -703,7 +712,7 @@ func (t *Tracker) remove(path, ev, to string, now time.Time) {
 func (t *Tracker) rename(op, np string, dir bool, owner func() *record.Owner, now time.Time) {
 	e := t.entries[op]
 	if e == nil {
-		t.create(np, dir, owner(), now)
+		t.create(np, dir, owner, now)
 		return
 	}
 	if tgt := t.entries[np]; tgt != nil && tgt != e {
@@ -1097,10 +1106,10 @@ func cloneState(s *record.State, es []*record.Entry) *record.State {
 func (t *Tracker) logStats() {
 	s := t.st
 	tombs, open := t.tombs.size()
-	t.log.Info(fmt.Sprintf("aguard слежение: за час событий %d (создано %d, удалено %d, переименовано %d, переполнений %d); "+
+	t.log.Info(fmt.Sprintf("aguard слежение: за час событий %d (создано %d, из них исчезло до разбора %d, удалено %d, переименовано %d, переполнений %d); "+
 		"создатель: жив %d, восстановлен %d, неизвестен %d; сессия по ppid %d, по cgroup %d, нет %d; "+
 		"потерь proc connector %d, ошибок соединения %d; записей %d; надгробий %d (без выхода %d); пауз замера на занятой машине %d (%v)",
-		s.events, s.creates, s.deletes, s.renames, s.overflow, s.procOK, s.procReaped, s.procUnknown,
+		s.events, s.creates, s.vanished, s.deletes, s.renames, s.overflow, s.procOK, s.procReaped, s.procUnknown,
 		s.sessPpid, s.sessCgroup, s.noSession, t.tombs.overrun.Load(), t.tombs.connFailures.Load(), len(t.entries), tombs, open,
 		s.measurePauses, s.measurePaused.Round(time.Second)))
 	t.st = counters{}
