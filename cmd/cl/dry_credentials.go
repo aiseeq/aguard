@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 )
 
+const dryTokenExpires int64 = 4102444800000 // 2100-01-01, мс: обновлять поддельный токен claude не станет
+
 // dryCredentials retains only non-secret account metadata. The token cannot authenticate or refresh.
 func dryCredentials(home, dir string) error {
 	b, err := os.ReadFile(filepath.Join(home, ".claude", ".credentials.json"))
@@ -32,7 +34,7 @@ func dryCredentials(home, dir string) error {
 	}
 	oauth := map[string]any{
 		"accessToken":      "cl-dry-fake-access-token",
-		"expiresAt":        int64(4102444800000),
+		"expiresAt":        dryTokenExpires,
 		"scopes":           source.OAuth.Scopes,
 		"subscriptionType": source.OAuth.SubscriptionType,
 		"rateLimitTier":    source.OAuth.RateLimitTier,

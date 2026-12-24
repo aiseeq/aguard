@@ -200,18 +200,22 @@ func (w *Wave) awaitDry(a *Answer, s *WaveState) bool {
 	if w.dryUnavailable == s.Version || s.Broken != nil || s.Probe != nil || s.DryPassed {
 		return false
 	}
+	asked := a.Restart
+	a.refuseProbe(w.startDryLocked(s))
+	return asked
+}
+
+// startDryLocked запускает пустую пробу, если она ещё не идёт, и говорит, почему перезапуска пока нет.
+func (w *Wave) startDryLocked(s *WaveState) string {
 	if w.dryRunning == nil || w.dryRunning.version != s.Version {
 		s.DryStatus = "running"
 		if err := w.keep(*s, false); err != nil {
-			a.refuseProbe(err.Error())
-			return true
+			return err.Error()
 		}
 		w.dryRunning = &dryAttempt{version: s.Version}
 		go w.runDry(w.dryCtx, w.dryProbe, w.dryRunning)
 	}
-	asked := a.Restart
-	a.refuseProbe("пустой запуск новой версии проверяется")
-	return asked
+	return "пустой запуск новой версии проверяется"
 }
 
 // refuse снимает разрешение перезапуска.

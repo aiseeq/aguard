@@ -171,8 +171,10 @@ type dryResult struct {
 	panicValue any
 }
 
+const dryRows, dryCols = 40, 120 // экран пробы: окна Claude Code помещаются целиком
+
 func startDryRun(cmd *exec.Cmd, home string, flags []string, out io.Writer) (*dryRun, error) {
-	master, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 40, Cols: 120})
+	master, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: dryRows, Cols: dryCols})
 	if err != nil {
 		return nil, fmt.Errorf("запуск claude: %w", err)
 	}
