@@ -838,7 +838,7 @@ func (r *Resolver) RemoteOwner(t *Task) Owner {
 			return Owner{Kind: KindWorker, Label: u}
 		}
 		jobs, err := r.Jobs.ByTree(m[1])
-		r.fail(err) // что прочиталось — в ответе и при сбое
+		r.fail(err)             // что прочиталось — в ответе и при сбое
 		if t.RemoteTree != "" { // путь точен: задание другого дерева с тем же именем не подходит
 			jobs = slices.DeleteFunc(jobs, func(j *Job) bool { return filepath.Clean(j.Dir) != t.RemoteTree })
 			if repo := projectRepo(t.RemoteTree); len(jobs) == 0 && repo != "" {
