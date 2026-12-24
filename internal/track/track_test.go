@@ -268,8 +268,15 @@ func TestRunTracksCreateRenameDeleteOnTwoFilesystems(t *testing.T) {
 		if err := os.WriteFile(a, []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		// Запись, исчезнувшая до разбора события, в журнал не идёт: каждый шаг ждёт строку прошлого.
+		if !waitForJournalEvent(logPath, a, record.EvCreate, time.Now().Add(10*time.Second)) {
+			t.Fatalf("создание не дошло до журнала: %s; log=%s", a, trackLogs.String())
+		}
 		if err := os.Rename(a, b); err != nil {
 			t.Fatal(err)
+		}
+		if !waitForJournalEvent(logPath, b, record.EvRename, time.Now().Add(10*time.Second)) {
+			t.Fatalf("переименование не дошло до журнала: %s; log=%s", b, trackLogs.String())
 		}
 		if err := os.Remove(b); err != nil {
 			t.Fatal(err)
@@ -1307,6 +1314,56 @@ func TestHandleClosesPidfdWithoutOwner(t *testing.T) {
 	}
 }
 
+// Запись исчезла до разбора: создатель не ищется, журнал и таблица чисты; прежняя запись того же пути закрывается, а живой
+// файл и файл под нечитаемым путём заводятся с создателем.
+func TestCreateSkipsVanished(t *testing.T) {
+	dir := t.TempDir()
+	logger := slog.New(slog.DiscardHandler)
+	logPath := filepath.Join(t.TempDir(), record.OwnersFile)
+	owners, err := openEventLog(logPath, 0, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owners.close()
+	tr := &Tracker{owners: owners, log: logger, entries: map[string]*record.Entry{}}
+	asked := 0
+	owner := func() *record.Owner {
+		asked++
+		return &record.Owner{Proc: record.Proc{Pid: 7, UID: 42}}
+	}
+	now := time.Now()
+	missing := filepath.Join(dir, "missing")
+	tr.create(missing, false, owner, now)
+	tr.rename(filepath.Join(dir, "unknown"), missing, false, owner, now)
+	if asked != 0 || len(tr.entries) != 0 || owners.size != 0 || tr.st.vanished != 2 {
+		t.Fatalf("исчезнувшая запись заведена: создателя искали %d раз, записей %d, журнал %d байт, исчезло %d", asked, len(tr.entries), owners.size, tr.st.vanished)
+	}
+	var logs bytes.Buffer
+	tr.log, tr.tombs = slog.New(slog.NewTextHandler(&logs, nil)), newTombs(time.Minute, logger)
+	tr.logStats()
+	if !strings.Contains(logs.String(), "имени не было к разбору 2,") {
+		t.Fatalf("часовая строка молчит об исчезнувших: %s", logs.String())
+	}
+	tr.entries[missing] = &record.Entry{Path: missing, Born: now.Add(-time.Hour)}
+	tr.create(missing, false, owner, now)
+	if len(tr.entries) != 0 || owners.size == 0 {
+		t.Fatal("прежняя запись исчезнувшего пути не закрыта")
+	}
+	live := filepath.Join(dir, "live")
+	if err := os.WriteFile(live, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tr.create(live, false, owner, now)
+	if e := tr.entries[live]; asked != 1 || e == nil || e.Owner == nil || e.Owner.Proc.Pid != 7 {
+		t.Fatalf("живой файл не заведён с создателем: %+v, спрошено %d", tr.entries[live], asked)
+	}
+	unreadable := filepath.Join(dir, strings.Repeat("n", 300)) // ENAMETOOLONG: свойств нет, но и пропажа не доказана
+	tr.create(unreadable, false, owner, now)
+	if e := tr.entries[unreadable]; e == nil || e.UID != 42 {
+		t.Fatalf("запись с непрочитанными свойствами потеряна: %+v", e)
+	}
+}
+
 // Процесс другой учётки: закрытый реестр её сессий не повод для предупреждения на каждое событие.
 func TestSessionAtForeignUIDSilent(t *testing.T) {
 	logs := &bytes.Buffer{}
@@ -1636,7 +1693,10 @@ func TestTrackerNeverMutatesOwner(t *testing.T) {
 	want := deepOwner(owner)
 	path := filepath.Join(dir, "created")
 	now := time.Now()
-	tr.create(path, false, owner, now)
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tr.create(path, false, func() *record.Owner { return owner }, now)
 	entry := tr.entries[path]
 	checkOwner("create", entry.Owner, want)
 	tr.rename(path, path+"-renamed", false, func() *record.Owner { return nil }, now.Add(time.Second))

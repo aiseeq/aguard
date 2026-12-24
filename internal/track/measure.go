@@ -42,8 +42,11 @@ func statMeta(path string) (meta, error) {
 // чтобы не закрыть живую запись из-за сбоя).
 func exists(path string) bool {
 	_, err := statMeta(path)
-	return !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ENOTDIR) // ENOTDIR — папка стала файлом
+	return !gone(err)
 }
+
+// gone — ошибка statx говорит, что записи нет. ENOTDIR — папка стала файлом.
+func gone(err error) bool { return errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) }
 
 // usage — занятое место записи (блоки, то есть реальная память tmpfs) и число файлов.
 type usage struct {
