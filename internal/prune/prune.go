@@ -541,7 +541,7 @@ func (p *scanPass) keepReason(item *Candidate, slot outsideSlot, tree outsideTre
 		return "сомнение: ошибка чтения /proc: " + p.procErr.Error()
 	}
 	if tree.Busy {
-		return "открытый файл или cwd живого процесса"
+		return "открытый файл, cwd или подключение живого процесса"
 	}
 	return ""
 }

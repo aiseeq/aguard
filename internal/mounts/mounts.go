@@ -49,7 +49,7 @@ func Read(path string) ([]Mount, error) {
 
 // Parse — одна строка: ID, родитель, major:minor, корень, точка, опции, метки…, «-», тип, источник, опции.
 func Parse(line string) (Mount, error) {
-	fields := strings.Fields(line)
+	fields := strings.Split(line, " ")
 	bad := func(err error) (Mount, error) {
 		return Mount{}, fmt.Errorf("malformed mountinfo line %q: %w", line, err)
 	}
