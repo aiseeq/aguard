@@ -12,15 +12,15 @@ import (
 
 func TestParseEvents(t *testing.T) {
 	born := time.Date(2026, 10, 19, 22, 0, 0, 0, time.UTC)
-	create := Event{T: born, Ev: EvCreate, Path: "/tmp/claude-tmp/x", Dir: true, UID: 1000, Owner: &Owner{
+	renamed := Event{T: born, Ev: EvRename, Path: "/tmp/claude-tmp/x", Dir: true, UID: 1000, Owner: &Owner{
 		Proc:    Proc{Pid: 42, Comm: "mkdir", Args: "mkdir /tmp/claude-tmp/x", UID: 1000, State: ProcOK},
 		Chain:   []Link{{Pid: 41, Comm: "bash"}, {Pid: 40, Comm: "claude"}},
 		Session: &Session{Pid: 40, Name: "lead", Cwd: "/home/alice", ID: "abc", ProcStart: "123", Via: "ppid"},
 	}}
-	del := Event{T: born.Add(time.Hour), Ev: EvDelete, Path: "/tmp/claude-tmp/x", UID: 1000, Owner: create.Owner,
+	del := Event{T: born.Add(time.Hour), Ev: EvDelete, Path: "/tmp/claude-tmp/x", UID: 1000, Owner: renamed.Owner,
 		Born: born, LifeS: 3600, MaxBytes: 1 << 30, ByteSec: 1.5e12, Measured: true}
 	var sb strings.Builder
-	for _, e := range []Event{create, del} {
+	for _, e := range []Event{renamed, del} {
 		b, err := json.Marshal(e)
 		if err != nil {
 			t.Fatal(err)
@@ -39,13 +39,13 @@ func TestParseEvents(t *testing.T) {
 		t.Fatalf("bad=%d, событий %d", bad, len(got))
 	}
 	if got[0].Owner.Session.Name != "lead" || got[0].Owner.Chain[1].Comm != "claude" || got[0].Closed() {
-		t.Errorf("create разобран неверно: %+v", got[0])
+		t.Errorf("rename разобран неверно: %+v", got[0])
 	}
 	if !got[1].Closed() || got[1].MaxBytes != 1<<30 || !got[1].Born.Equal(born) || got[1].LifeS != 3600 {
 		t.Errorf("delete разобран неверно: %+v", got[1])
 	}
 	// пустой born не пишется в журнал
-	b, _ := json.Marshal(Event{Ev: EvCreate, Path: "/tmp/z"})
+	b, _ := json.Marshal(Event{Ev: EvRename, Path: "/tmp/z"})
 	if strings.Contains(string(b), "born") {
 		t.Errorf("пустой born в строке: %s", b)
 	}
