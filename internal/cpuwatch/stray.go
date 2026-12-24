@@ -415,16 +415,36 @@ func CleanCmd(cmd string) string {
 // strayShown — сколько процессов письмо называет: шторм сирот — одно письмо, а не сотни.
 const strayShown = 5
 
+// StrayHost — машина письма; Local — та, где работает демон и сессии.
+type StrayHost struct {
+	Name  string
+	Local bool
+}
+
+// graftCancels — процесс снимает `graft cancel`: он сам — команда graft, как её узнаёт readGraftRun в graft (имя программы и
+// команда после -C). Выкатку graft cancel узнаёт, но не снимает.
+func graftCancels(cmd string) bool {
+	args := strings.Fields(cmd)
+	if len(args) == 0 || filepath.Base(args[0]) != "graft" {
+		return false
+	}
+	args = args[1:]
+	for len(args) > 1 && args[0] == "-C" {
+		args = args[2:]
+	}
+	return len(args) > 0 && !slices.Contains([]string{"-C", "cancel", "reap", "deploy"}, args[0])
+}
+
 // StrayMessage — письмо о процессах без родителя на машине host, больше процессора — раньше; repeat — пишу не впервые;
 // absent — мастер, которому письмо шло бы, но его нет в живых.
-func StrayMessage(host string, strays []Stray, repeat bool, absent string) string {
+func StrayMessage(host StrayHost, strays []Stray, repeat bool, absent string) string {
 	sorted := make([]*Stray, len(strays))
 	for i := range strays {
 		sorted[i] = &strays[i]
 	}
 	slices.SortFunc(sorted, func(a, b *Stray) int { return cmp.Or(cmp.Compare(b.CPU, a.CPU), cmp.Compare(a.Pid, b.Pid)) })
 	var b strings.Builder
-	fmt.Fprintf(&b, "aguard: на %s процессы без родителя (%d)", host, len(sorted))
+	fmt.Fprintf(&b, "aguard: на %s процессы без родителя (%d)", host.Name, len(sorted))
 	if repeat {
 		b.WriteString(", пишу повторно")
 	}
@@ -440,6 +460,9 @@ func StrayMessage(host string, strays []Stray, repeat bool, absent string) strin
 		s := sorted[i]
 		fmt.Fprintf(&b, "\n- pid %d %s, живёт %s, процессора %s, сейчас %.0f %% ядра, потомков %d, cwd %s, %s: `%s`", s.Pid, s.Comm,
 			bgtask.Span(s.Age), bgtask.Span(time.Duration(s.CPU)*time.Second), s.Rate*100, s.Descend, s.Cwd, unitOf(s.Cgroup), CleanCmd(s.Cmd))
+		if host.Local && graftCancels(s.Cmd) { // graft cancel видит только свою машину и запуски своей сессии
+			fmt.Fprintf(&b, " — запуск graft: если он из твоей сессии, вместо сигналов `graft cancel %d`", s.Pid)
+		}
 	}
 	b.WriteString("\nНичего не снимаю. Не нужен и он из твоей сессии — сними дерево (TERM может держать, тогда KILL); из чужой или умершей сессии — передай PID пользователю: такой сигнал агенту не даст agent-signal-guard. Нужен как фон — запусти службой (`systemd-run --user`), о ней не пишу.")
 	return b.String()

@@ -260,13 +260,45 @@ func TestStrayMessageStorm(t *testing.T) {
 	for i := range 500 {
 		list = append(list, Stray{Detail: Detail{Pid: i + 1, Cgroup: sessionCg}, Comm: "x", CPU: float64(i)})
 	}
-	msg := StrayMessage("pc", list, false, "sc2demu-master")
+	msg := StrayMessage(StrayHost{Name: "pc"}, list, false, "sc2demu-master")
 	if !strings.Contains(msg, "передай PID пользователю") {
 		t.Fatalf("письмо не называет исполнителя снятия чужого дерева: %s", msg)
 	}
 	if !strings.Contains(msg, "(500)") || !strings.Contains(msg, "pid 500 ") || strings.Contains(msg, "pid 1 ") ||
 		!strings.Contains(msg, "… и ещё 495") || !strings.Contains(msg, "sc2demu-master нет в сессиях") {
 		t.Fatalf("%s", msg)
+	}
+}
+
+// Запуск graft на своей машине снимает graft cancel; на другой машине, у graft reap, выкатки и чужой программы совет прежний.
+func TestStrayMessageGraftCancel(t *testing.T) {
+	const hint = "если он из твоей сессии, вместо сигналов `graft cancel 7`"
+	for _, c := range []struct {
+		cmd   string
+		local bool
+		want  bool
+	}{
+		{"graft exec --heavy -- sh -c x", true, true},
+		{"/home/u/bin/graft gate", true, true},
+		{"graft -C /w/repo test ./...", true, true},
+		{"graft -C /w -C repo gate", true, true},
+		{"graft exec --heavy -- sh -c x", false, false},
+		{"graft reap -- worker run", true, false},
+		{"graft -C /w/repo reap -- worker run", true, false},
+		{"graft cancel 9", true, false},
+		{"graft deploy prod", true, false},
+		{"graft", true, false},
+		{"graft -C /w/repo", true, false},
+		{"bash -c graft gate", true, false},
+		{"", true, false},
+	} {
+		msg := StrayMessage(StrayHost{Name: "m", Local: c.local}, []Stray{{Detail: Detail{Pid: 7, Cgroup: sessionCg, Cmd: c.cmd}, Comm: "x"}}, false, "")
+		if strings.Contains(msg, hint) != c.want {
+			t.Errorf("%q, своя машина %v: ждали подсказку %v\n%s", c.cmd, c.local, c.want, msg)
+		}
+		if !strings.Contains(msg, "сними дерево (TERM может держать, тогда KILL)") {
+			t.Errorf("%q: общий совет пропал\n%s", c.cmd, msg)
+		}
 	}
 }
 

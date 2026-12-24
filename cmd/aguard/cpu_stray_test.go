@@ -65,6 +65,24 @@ func TestStrayLetterOnceAcrossRestart(t *testing.T) {
 	}
 }
 
+// graft cancel видит только свою машину: одинаковый запуск graft на ноуте и на PC — подсказка лишь в письме о ноуте.
+func TestStrayLetterGraftCancelLocalOnly(t *testing.T) {
+	a, logs, cfg := strayApp(t)
+	a.strayRead = func(_ context.Context, h *cpuHost) ([]byte, error) {
+		pid := "7"
+		if h.ssh == "" {
+			pid = "8"
+		}
+		return []byte("##procs\n " + pid + " 1 7200 3600 graft\n##strays\n" + pid +
+			"\t555\t/user.slice/user-1000.slice/session-1.scope\t/home/u/git/graft\t\t\tgraft gate\t\n##end\n"), nil
+	}
+	strayPass(a, cfg)
+	out := logs.String()
+	if !strings.Contains(out, "pid 7 graft") || !strings.Contains(out, "graft cancel 8") || strings.Contains(out, "graft cancel 7") {
+		t.Fatalf("%s", out)
+	}
+}
+
 // Срок между проходами: второй проход сразу — замера нет.
 func TestStrayEveryRespected(t *testing.T) {
 	a, _, cfg := strayApp(t)

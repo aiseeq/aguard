@@ -125,12 +125,12 @@ func (a *app) strayLetters(cfg *cpuwatch.Config, r *cpuwatch.Resolver, h *cpuHos
 	}
 	changed := false
 	for to, g := range byTo {
-		if err := a.cpuSend(cfg, alive, to, "cpu.stray", cpuwatch.StrayMessage(h.win.Name, g.list, repeat[to], g.absent), int64(len(g.list))); err != nil {
+		if err := a.cpuSend(cfg, alive, to, "cpu.stray", cpuwatch.StrayMessage(strayHost(h), g.list, repeat[to], g.absent), int64(len(g.list))); err != nil {
 			a.cpuFailed(to, int64(len(g.list)), err)
 			continue // отметки нет: следующий проход пробует снова
 		}
 		if repeat[to] && to != cfg.Lead {
-			msg := "копия, " + to + " не снял: " + cpuwatch.StrayMessage(h.win.Name, g.list, true, "")
+			msg := "копия, " + to + " не снял: " + cpuwatch.StrayMessage(strayHost(h), g.list, true, "")
 			if err := a.cpuSend(cfg, alive, cfg.Lead, "cpu.stray_copy", msg, int64(len(g.list))); err != nil {
 				a.cpuFailed(cfg.Lead, int64(len(g.list)), err)
 			}
@@ -141,6 +141,11 @@ func (a *app) strayLetters(cfg *cpuwatch.Config, r *cpuwatch.Resolver, h *cpuHos
 		changed = true
 	}
 	return changed
+}
+
+// strayHost — машина h для письма.
+func strayHost(h *cpuHost) cpuwatch.StrayHost {
+	return cpuwatch.StrayHost{Name: h.win.Name, Local: h.ssh == ""}
 }
 
 // strayAddress — кому письмо: мастер, если он в сессиях; иначе лид и имя отсутствующего мастера.
@@ -170,6 +175,6 @@ func (a *app) strayDry(ctx context.Context, cfg *cpuwatch.Config, r *cpuwatch.Re
 		fmt.Fprintf(a.out, "  без родителя: pid %d %s живёт %v, владелец %+v\n", s.Pid, s.Comm, s.Age, r.StrayOwner(h.ssh != "", &s.Detail, s.Comm))
 	}
 	if len(strays) > 0 {
-		fmt.Fprintf(a.out, "  письмо: %s\n", cpuwatch.StrayMessage(h.win.Name, strays, false, ""))
+		fmt.Fprintf(a.out, "  письмо: %s\n", cpuwatch.StrayMessage(strayHost(h), strays, false, ""))
 	}
 }
