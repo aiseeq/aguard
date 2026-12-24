@@ -56,7 +56,7 @@ func TestProbe3LiveMirrorLog(t *testing.T) {
 	for _, it := range r.Outside {
 		want := "удалил бы"
 		if busyPaths[it.Path] {
-			want = "открытый файл или cwd живого процесса"
+			want = "открытый файл, cwd или подключение живого процесса"
 		}
 		if it.Reason != want {
 			t.Errorf("%s: reason=%q, want %q", it.ID, it.Reason, want)
@@ -149,9 +149,9 @@ func TestOutsideSyntheticMirrorHolders(t *testing.T) {
 	}
 	for path, want := range map[string]string{
 		plain:        "удалил бы",
-		cwdRecord:    "открытый файл или cwd живого процесса",
-		fdRecord:     "открытый файл или cwd живого процесса",
-		socketRecord: "открытый файл или cwd живого процесса",
+		cwdRecord:    "открытый файл, cwd или подключение живого процесса",
+		fdRecord:     "открытый файл, cwd или подключение живого процесса",
+		socketRecord: "открытый файл, cwd или подключение живого процесса",
 	} {
 		if got := outsideReasonFor(r.Outside, path); got != want {
 			t.Errorf("%s: reason=%q, want %q", filepath.Base(path), got, want)

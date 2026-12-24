@@ -674,7 +674,7 @@ func TestOutsideLogReportsTicketAndProcessProtections(t *testing.T) {
 	if got := outsideReasonFor(r.Outside, linked); got != "ссылка из открытого тикета" {
 		t.Fatalf("ticket log reason=%q", got)
 	}
-	if got := outsideReasonFor(r.Outside, busy); got != "открытый файл или cwd живого процесса" {
+	if got := outsideReasonFor(r.Outside, busy); got != "открытый файл, cwd или подключение живого процесса" {
 		t.Fatalf("busy log reason=%q", got)
 	}
 }
@@ -709,7 +709,7 @@ func TestOutsideTaskCwdAndMapsProtectInLog(t *testing.T) {
 		if !exists(t, path) {
 			t.Fatalf("proc target did not protect %s: %+v", path, r.Outside)
 		}
-		if got := outsideReasonFor(r.Outside, path); got != "открытый файл или cwd живого процесса" {
+		if got := outsideReasonFor(r.Outside, path); got != "открытый файл, cwd или подключение живого процесса" {
 			t.Errorf("%s reason=%q", filepath.Base(path), got)
 		}
 	}
@@ -736,7 +736,7 @@ func TestOutsideRootAndExeProtectInLog(t *testing.T) {
 		t.Fatal(r.Err)
 	}
 	for _, path := range []string{rootRecord, exeRecord} {
-		if !exists(t, path) || outsideReasonFor(r.Outside, path) != "открытый файл или cwd живого процесса" {
+		if !exists(t, path) || outsideReasonFor(r.Outside, path) != "открытый файл, cwd или подключение живого процесса" {
 			t.Fatalf("root/exe did not protect %s: %+v", path, r.Outside)
 		}
 	}
@@ -931,7 +931,7 @@ func TestOutsideUnixSocketInodeProtectsRecord(t *testing.T) {
 		t.Fatal("live unix socket did not protect its containing record")
 	}
 	for _, item := range r.Outside {
-		if item.Path == path && item.Reason != "открытый файл или cwd живого процесса" {
+		if item.Path == path && item.Reason != "открытый файл, cwd или подключение живого процесса" {
 			t.Fatalf("socket reason=%q", item.Reason)
 		}
 	}
@@ -967,7 +967,7 @@ func TestOutsidePreflightRefreshesProcSnapshot(t *testing.T) {
 		t.Fatalf("proc change during preflight was missed: %+v", r.Outside)
 	}
 	for _, item := range r.Outside {
-		if item.Path == path && item.Reason != "открытый файл или cwd живого процесса" {
+		if item.Path == path && item.Reason != "открытый файл, cwd или подключение живого процесса" {
 			t.Fatalf("reason=%q", item.Reason)
 		}
 	}
@@ -1023,7 +1023,7 @@ func TestOutsideFreshProcSnapshotFindsLateUnixSocket(t *testing.T) {
 	if !planted || !exists(t, path) {
 		t.Fatalf("fresh /proc/net/unix snapshot missed late socket: %+v", r.Outside)
 	}
-	if got := outsideReasonFor(r.Outside, path); got != "открытый файл или cwd живого процесса" {
+	if got := outsideReasonFor(r.Outside, path); got != "открытый файл, cwd или подключение живого процесса" {
 		t.Fatalf("late socket reason=%q", got)
 	}
 }
@@ -1074,13 +1074,17 @@ func TestOutsideHeldMounts(t *testing.T) {
 	}
 }
 
-// Чужой процесс, чья таблица исчезла или закрыта, проход не останавливает, а длинная строка overlay читается целиком.
+// Процесс, чья таблица исчезла или закрыта, проход не останавливает, cwd своего при этом виден; длинная строка overlay
+// читается целиком.
 func TestForeignProcessMounts(t *testing.T) {
 	proc, scope := emptyProcRoot(t), t.TempDir()
 	for _, pid := range []string{"101", "102", "103"} {
 		addTestProc(t, proc, pid, os.Getuid()+1)
 	}
 	if err := os.Remove(filepath.Join(proc, "101", "mountinfo")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(scope, filepath.Join(addTestProc(t, proc, "104", os.Getuid()), "cwd")); err != nil {
 		t.Fatal(err)
 	}
 	self, err := os.ReadFile(filepath.Join(proc, "self", "mountinfo"))
@@ -1094,14 +1098,14 @@ func TestForeignProcessMounts(t *testing.T) {
 	}
 	oldOpen := openMountInfo
 	openMountInfo = func(path string) (*os.File, error) {
-		if path == filepath.Join(proc, "102", "mountinfo") {
+		if path == filepath.Join(proc, "102", "mountinfo") || path == filepath.Join(proc, "104", "mountinfo") {
 			return nil, &fs.PathError{Op: "open", Path: path, Err: syscall.EACCES}
 		}
 		return oldOpen(path)
 	}
 	t.Cleanup(func() { openMountInfo = oldOpen })
 	targets, err := collectProcTargets(context.Background(), proc, scope, os.Getuid(), nil)
-	if err != nil || !mountHeld(filepath.Join(scope, "old"), targets.HeldMounts) || len(targets.Inodes) != 0 {
+	if err != nil || !mountHeld(filepath.Join(scope, "old"), targets.HeldMounts) || len(targets.Inodes) != 1 {
 		t.Fatalf("подключено %v, номеров %d, %v", targets.HeldMounts, len(targets.Inodes), err)
 	}
 }
@@ -1170,7 +1174,7 @@ func TestOutsideDeletedSuffixDirectoryIsProtected(t *testing.T) {
 	if r.Err != nil || !exists(t, path) {
 		t.Fatalf("cwd in directory ending with ' (deleted)' was not protected: %+v", r)
 	}
-	if got := outsideReasonFor(r.Outside, path); got != "открытый файл или cwd живого процесса" {
+	if got := outsideReasonFor(r.Outside, path); got != "открытый файл, cwd или подключение живого процесса" {
 		t.Fatalf("reason=%q", got)
 	}
 }
@@ -1271,7 +1275,7 @@ func testOutsideProcBindAliasChild(t *testing.T, role string) {
 	if r.Err != nil || !exists(t, path) {
 		t.Fatalf("%s through bind alias did not protect source record: %+v", role, r)
 	}
-	if got := outsideReasonFor(r.Outside, path); got != "открытый файл или cwd живого процесса" {
+	if got := outsideReasonFor(r.Outside, path); got != "открытый файл, cwd или подключение живого процесса" {
 		t.Fatalf("%s alias reason=%q", role, got)
 	}
 }
@@ -2149,7 +2153,7 @@ func TestScratchpadScanRemovesOldAndProtectsLiveCwd(t *testing.T) {
 	for _, item := range logged.Items {
 		reasons[item.ID] = item.Reason
 	}
-	if reasons["claude-1000/s/"+deadID] != "удалил бы" || reasons["claude-1000/s/"+liveID] != "открытый файл или cwd живого процесса" {
+	if reasons["claude-1000/s/"+deadID] != "удалил бы" || reasons["claude-1000/s/"+liveID] != "открытый файл, cwd или подключение живого процесса" {
 		t.Fatalf("log pass must see the live cwd at selection: %+v", logged.Items)
 	}
 	c.Mode = ModeAct
@@ -2176,7 +2180,7 @@ func TestScratchpadScanRemovesOldAndProtectsLiveCwd(t *testing.T) {
 			sawDead = item.Removed && item.Bytes > 0
 		}
 		if item.ID == "claude-1000/s/"+liveID {
-			sawLive = item.Reason == "открытый файл или cwd живого процесса"
+			sawLive = item.Reason == "открытый файл, cwd или подключение живого процесса"
 		}
 	}
 	if !sawDead || !sawLive {
