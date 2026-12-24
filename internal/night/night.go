@@ -19,7 +19,7 @@ type Config struct {
 	Interval    policy.Duration `toml:"interval"`
 	DreamPaused string          `toml:"dream_paused"`
 	// DreamPauseCheck — статус паузы за ночь {date}: dreamstats -pause-check печатает одно из четырёх слов (PauseHolds),
-	// код 2 при битом файле (~/git/dream/docs/night-pause.md). Разбор дат один — в dream; зовётся, только если файл есть.
+	// код 2 при битом файле (ParseNightPause в ~/git/dream/internal/night/night_pause.go). Разбор дат один — в dream; зовётся, только если файл есть.
 	DreamPauseCheck []string        `toml:"dream_pause_check"`
 	DigestBy        string          `toml:"digest_by"`
 	DigestMarker    string          `toml:"digest_marker"`
