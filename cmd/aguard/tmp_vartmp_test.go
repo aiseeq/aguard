@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -1063,6 +1064,27 @@ func TestTrackInstancesUsesConfiguredTmpRoots(t *testing.T) {
 	instances := a.trackInstances()
 	if len(instances) == 0 || instances[0].Name != "track" || len(instances[0].Roots) != 1 || instances[0].Roots[0] != "/tmp" {
 		t.Fatalf("корни tracker = %+v; ожидался только /tmp", instances)
+	}
+}
+
+// Слежение за следами берёт папки из [[disk.traces]]: список в коде отстал бы от настройки, как с переездом
+// sc2go-scene-orders в /var/tmp. Справочные строки не отслеживаются.
+func TestTrackInstancesUsesConfiguredTraces(t *testing.T) {
+	home := t.TempDir()
+	configPath := filepath.Join(home, "config.toml")
+	row := "[[disk.traces]]\ndir = %q\nkind = \"прогон\"\nwhat = \"следы\"\nowner = \"lead\"\ncleanup = \"сам\"\n%s\n"
+	text := fmt.Sprintf(row, "/var/tmp/runs", `lifetime = "24h"`) + fmt.Sprintf(row, "~/.cache/runs", `lifetime = "24h"`) +
+		fmt.Sprintf(row, "~/.npm", "reference = true")
+	if err := os.WriteFile(configPath, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := &app{home: home, cfgPath: configPath, stateDir: filepath.Join(home, "state"), uid: os.Getuid(), log: slog.Default()}
+	got := map[string][]string{}
+	for _, c := range a.trackInstances() {
+		got[c.Name] = c.Containers
+	}
+	if want := []string{"/var/tmp/runs", filepath.Join(home, ".cache/runs")}; !slices.Equal(got["track-home"], want) {
+		t.Fatalf("папки следов = %v; ожидались %v", got, want)
 	}
 }
 

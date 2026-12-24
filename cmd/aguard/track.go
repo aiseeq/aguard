@@ -93,6 +93,13 @@ func (a *app) trackInstances() []track.Config {
 				insts[i].Containers = []string{"/tmp/claude-tmp"}
 			}
 		}
+		if insts[i].Name == "track-home" {
+			for j := range cfg.Disk.Traces {
+				if t := &cfg.Disk.Traces[j]; !t.Reference {
+					insts[i].Containers = append(insts[i].Containers, t.Dir)
+				}
+			}
+		}
 		name := insts[i].Name
 		insts[i].Yield = a.pressureYielder("track", func(err error) {
 			a.warn("track", "замер машины для паузы замера", "name", name, "err", err)
