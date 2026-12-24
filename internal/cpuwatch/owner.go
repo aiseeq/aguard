@@ -839,6 +839,15 @@ func (r *Resolver) RemoteOwner(t *Task) Owner {
 		}
 		jobs, err := r.Jobs.ByTree(m[1])
 		r.fail(err) // что прочиталось — в ответе и при сбое
+		if t.RemoteTree != "" { // путь точен: задание другого дерева с тем же именем не подходит
+			jobs = slices.DeleteFunc(jobs, func(j *Job) bool { return filepath.Clean(j.Dir) != t.RemoteTree })
+			if repo := projectRepo(t.RemoteTree); len(jobs) == 0 && repo != "" {
+				o, ok, err := r.remoteGraftRepoOwner(repo, filepath.Base(t.RemoteTree))
+				if !r.fail(err) && ok {
+					return Owner{Master: o.Master, Kind: KindWorker, Label: o.Label}
+				}
+			}
+		}
 		masters := map[string]bool{}
 		for _, v := range jobs {
 			masters[v.Master] = true

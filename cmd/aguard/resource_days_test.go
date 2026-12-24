@@ -382,6 +382,47 @@ func TestDiskSpaceFromWalk(t *testing.T) {
 	}
 }
 
+// Обход диска начался до полуночи, а кончился после неё: место записывается в новые сутки, а не пропадает.
+func TestDiskSpaceAfterMidnight(t *testing.T) {
+	a := resourceApp(t)
+	now := time.Date(2026, 12, 23, 23, 59, 0, 0, time.Local)
+	a.now = func() time.Time { return now }
+	for range 2 {
+		snap := map[string]resourcedays.Snapshot{"laptop": {Boot: "boot", Groups: map[string]resourcedays.Group{"/": {Inode: 1}}}}
+		if err := a.resources.store.Tick(now, snap, func(string, string) resourcedays.Owner { return resourcedays.Owner{} }); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(2 * time.Minute)
+	}
+	a.resourceWalk(&disk.Owners{}, map[string]disk.Usage{"/other": {Bytes: 2e9}})
+	if r := resourceRows(t, a, "laptop")["*"]; r.Day != "2026-12-24" || r.Disk == nil || *r.Disk != 2 {
+		t.Fatalf("место после полуночи: %+v", r)
+	}
+}
+
+// Номер процесса на ноутбуке занял другой: его cgroup не та, папка чужого проекта не берётся.
+func TestLocalReusedPIDGivesNoProject(t *testing.T) {
+	a := resourceApp(t)
+	repo := filepath.Join(a.home, "git/demo")
+	cpuWrite(t, filepath.Join(repo, ".git/HEAD"), "")
+	cfg := cpuwatch.Default(a.home)
+	p := a.resourceProjects()
+	p.resolver = a.cpuResolver(&cfg)
+	p.resolver.ProcRoot = t.TempDir()
+	const scope = "/agents.slice/graft-heavy-98.scope"
+	dir := filepath.Join(p.resolver.ProcRoot, "98")
+	cpuWrite(t, filepath.Join(dir, "cgroup"), "0::"+scope+"\n")
+	if err := os.Symlink(repo, filepath.Join(dir, "cwd")); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.processProject(scope, 98); got != "git/demo" {
+		t.Fatalf("свой процесс: %q", got)
+	}
+	if got := p.processProject("/agents.slice/graft-heavy-99.scope", 98); got != "" {
+		t.Fatalf("чужой процесс дал проект %q", got)
+	}
+}
+
 func TestResourceWorkerTreeNeedsOneCheckout(t *testing.T) {
 	a := resourceApp(t)
 	cfg := cpuwatch.Default(a.home)
