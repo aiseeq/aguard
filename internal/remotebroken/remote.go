@@ -268,7 +268,7 @@ var queueReasons = expectedReasons[:2]
 // queueTimeoutCode — код статуса worker (llmark cmd/worker/pc.go, pcStatusFromResponse), который graft с {status}
 // пишет в журнал вместо текста: очередь PC не впустила задачу за срок. Прочие коды: ok — не отказ; cleanup, usage,
 // worker, transfer, connect, control — поломка; tree смешивает go.work вне дерева (штатно) с ошибкой пути и брокером без
-// WORKER_PC_TREES (поломка). graft с 2.172.0 пишет «tree (текст отказа)», и штатный отказ узнаётся по тексту; голое tree
+// WORKER_PC_TREES (поломка). graft с 2.169.0 пишет «tree (текст отказа)», и штатный отказ узнаётся по тексту; голое tree
 // из старых версий считаем поломкой.
 const queueTimeoutCode = "queue_timeout"
 

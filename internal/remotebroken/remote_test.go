@@ -282,7 +282,7 @@ func TestReadNewWaitsForLineEnd(t *testing.T) {
 	}
 }
 
-// graft с 2.172.0 пишет код tree вместе с текстом отказа: go.work вне дерева — штатный отказ, остальное — поломка.
+// graft с 2.169.0 пишет код tree вместе с текстом отказа: go.work вне дерева — штатный отказ, остальное — поломка.
 func TestExpectedTreeRefusalText(t *testing.T) {
 	for reason, want := range map[string]bool{
 		"tree (go.work /var/tmp/x/go.work вне дерева: на PC не переносится)":              true,
