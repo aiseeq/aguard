@@ -963,8 +963,8 @@ func (r *Resolver) resolveGraftRepoOwner(repo, label string) (Owner, bool, error
 	return Owner{Master: master, Kind: KindOther, Label: label, GraftHeavy: true}, true, nil
 }
 
-// projectDir — проект в git/work или в worktree cache; мастер проекта — <проект>-master.
-var projectDir = regexp.MustCompile(`^/home/[^/]+/(?:git|work)/([^/]+)|^/home/[^/]+/\.cache/worktrees/([^/]+)(?:/|$)`)
+// projectDir — проект в git/work, в worktree cache или в папке материалов агентов; мастер проекта — <проект>-master.
+var projectDir = regexp.MustCompile(`^/home/[^/]+/(?:git|work)/([^/]+)|^/home/[^/]+/(?:\.cache/worktrees|agent-data/(?:ticket|month))/([^/]+)(?:/|$)`)
 
 func projectRepo(cwd string) string {
 	cwd = strings.TrimSpace(cwd)
@@ -995,11 +995,15 @@ func (r *Resolver) StrayOwner(remote bool, d *Detail, comm string) Owner {
 	if r.Jobs == nil {
 		return o
 	}
-	if t.RemoteJobID == "" && t.RemoteTree == "" {
-		v, err := r.Jobs.ByPath(d.Cwd)
-		if !r.fail(err) && v != nil {
-			return Owner{Master: v.Master, Kind: KindWorker, Label: v.Task}
-		}
+	var v *Job
+	var err error
+	if t.RemoteJobID != "" { // область задания рядом с graft-heavy: RemoteOwner смотрит только на graft-heavy
+		v, err = r.Jobs.ByID(t.RemoteJobID)
+	} else if t.RemoteTree == "" {
+		v, err = r.Jobs.ByPath(d.Cwd)
+	}
+	if !r.fail(err) && v != nil {
+		return Owner{Master: v.Master, Kind: KindWorker, Label: v.Task}
 	}
 	if repo := projectRepo(d.Cwd); repo != "" {
 		if project, found, err := r.graftRepoOwner(repo, comm); found || err != nil {

@@ -378,11 +378,16 @@ func TestStrayOwnerByWorkerDescription(t *testing.T) {
 		{"worker job 1224-0901-unknown", "/home/u/git/graft/run", "graft-master"}, // проект по пути остаётся
 		{"worker job 1224-0900-run ssh", "/home/u/run/other", "shop-master"},
 		{"worker pc", "/home/u/run/run", "shop-master"},
+		{"worker pc tree=/home/alice/agent-data/ticket/demo/fix/run", "/home/u/run/run", "demo-master"},
 	} {
 		d := &Detail{Pid: 7, Cwd: c.cwd, Cgroup: "/user.slice/worker-run.41c8bad4ec6c421a.scope", WorkerDesc: c.desc}
 		if o := r.StrayOwner(true, d, "bash"); o.Master != c.want {
 			t.Errorf("%q, %s: %+v, ожидался %q", c.desc, c.cwd, o, c.want)
 		}
+	}
+	heavy := &Detail{Pid: 7, Cwd: "/home/u/x", Cgroup: "/user.slice/worker-run.41c8bad4ec6c421a.scope/graft-heavy-45.scope", WorkerDesc: "worker job 1224-0900-run"}
+	if o := r.StrayOwner(true, heavy, "bash"); o.Master != "shop-master" {
+		t.Errorf("graft-heavy внутри области задания: %+v", o)
 	}
 	if err := r.Err(); err != nil {
 		t.Fatal(err)
@@ -649,6 +654,42 @@ func TestStrayScriptCgroupFilter(t *testing.T) {
 				t.Errorf("%s: подпись области %q", cg, got)
 			}
 		}
+	}
+}
+
+// Подпись берётся из самой глубокой области worker, в том числе у подпапки, и не переходит следующему процессу.
+func TestStrayScriptWorkerDescription(t *testing.T) {
+	realSed, err := exec.LookPath("sed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, runtimeDir := t.TempDir(), t.TempDir()
+	const outer, inner = "worker-a.41c8bad4ec6c421a.scope", "worker-b.41c8bad4ec6c421b.scope"
+	for scope, tree := range map[string]string{outer: "/w/a", inner: "/w/b"} {
+		write(t, filepath.Join(runtimeDir, "systemd", "transient", scope), "[Unit]\nDescription=worker pc tree="+tree+"\n")
+	}
+	pids := []int{os.Getpid(), os.Getppid()}
+	write(t, filepath.Join(dir, "ps"), fmt.Sprintf("#!/bin/sh\nprintf '%%s 1 7200 0 bash\\n' %d %d\n", pids[0], pids[1]))
+	write(t, filepath.Join(dir, "sed"), fmt.Sprintf("#!/bin/sh\ncase \"$3\" in /proc/%d/cgroup) echo /user.slice/%s/%s/sub ;; /proc/*/cgroup) echo /user.slice/session-5.scope ;; *) exec %s \"$@\" ;; esac\n",
+		pids[0], outer, inner, realSed))
+	for _, f := range []string{"ps", "sed"} {
+		if err := os.Chmod(filepath.Join(dir, f), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := exec.Command("sh", "-s")
+	c.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "XDG_RUNTIME_DIR="+runtimeDir)
+	c.Stdin = strings.NewReader(StrayScript)
+	out, err := c.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ds, err := ParseStrays(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ds) != 2 || ds[0].WorkerDesc != "worker pc tree=/w/b" || ds[1].WorkerDesc != "" {
+		t.Fatalf("подписи: %+v", ds)
 	}
 }
 
