@@ -583,7 +583,7 @@ func TestRemoteTreeNamesOwner(t *testing.T) {
 	}
 	for tree, want := range map[string]Owner{
 		"/home/alice/.cache/worktrees/shop/run":    {Master: "lead", Kind: KindWorker, Label: "fix"},
-		"/home/alice/.cache/worktrees/demo/run":    {Master: "demo-master", Kind: KindWorker, Label: "run"},
+		"/home/alice/.cache/worktrees/demo/run":    {Master: "demo-master", Kind: KindOther, Label: "worker pc run"},
 		"/tmp/claude-tmp/graft-merge-1/run":        {Kind: KindWorker, Label: "worker-run.793059c332a544f5-command.scope"},
 		"/home/alice/.cache/worktrees/nowhere/run": {Kind: KindWorker, Label: "worker-run.793059c332a544f5-command.scope"},
 	} {

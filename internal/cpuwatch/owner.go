@@ -844,7 +844,7 @@ func (r *Resolver) RemoteOwner(t *Task) Owner {
 			if repo := projectRepo(t.RemoteTree); len(jobs) == 0 && repo != "" {
 				o, ok, err := r.remoteGraftRepoOwner(repo, filepath.Base(t.RemoteTree))
 				if !r.fail(err) && ok {
-					return Owner{Master: o.Master, Kind: KindWorker, Label: o.Label}
+					return Owner{Master: o.Master, Kind: KindOther, Label: "worker pc " + o.Label} // бойца могло не быть: мастер гонял сам
 				}
 			}
 		}

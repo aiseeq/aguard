@@ -83,7 +83,7 @@ func (a *app) trackInstances() []track.Config {
 	insts := track.Instances(a.home)
 	cfg, cfgErr := a.config()
 	if cfgErr != nil {
-		a.warn("track", "конфиг для письма о pressure", "err", cfgErr)
+		a.warn("track", "настройка не прочитана, папки следов не отслеживаются до перезапуска службы", "err", cfgErr)
 	}
 	for i := range insts {
 		if cfgErr == nil && insts[i].Name == "track" {
@@ -93,7 +93,7 @@ func (a *app) trackInstances() []track.Config {
 				insts[i].Containers = []string{"/tmp/claude-tmp"}
 			}
 		}
-		if insts[i].Name == "track-home" {
+		if cfgErr == nil && insts[i].Name == "track-home" {
 			for j := range cfg.Disk.Traces {
 				if t := &cfg.Disk.Traces[j]; !t.Reference {
 					insts[i].Containers = append(insts[i].Containers, t.Dir)
