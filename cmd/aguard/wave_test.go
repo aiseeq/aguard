@@ -138,14 +138,7 @@ func TestWaveCommand(t *testing.T) {
 	done := make(chan struct{})
 	go func() { a.restartServe(ctx, j); close(done) }()
 	defer func() { cancel(); <-done }()
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
-		if _, err := os.Stat(socket); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("сокет не открылся")
-		}
-	}
+	acceptWaitSocket(t, socket)
 	if s := show("-clear", "-why", "cl жмёт окно"); !strings.Contains(s, "cl жмёт окно") || !strings.Contains(s, "первой перезапустится одна сессия") {
 		t.Errorf("после снятия %q", s)
 	}

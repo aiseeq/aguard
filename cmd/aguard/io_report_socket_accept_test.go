@@ -25,10 +25,12 @@ func TestFixedWaitDefaults(t *testing.T) {
 
 var _ = iowatch.QueryCases
 
+// acceptWaitSocket ждёт, пока сокет начнёт слушать. Файл появляется раньше, ещё при bind, и запрос в этот промежуток
+// получил бы «служба не запущена»; права 0600 linesock.Listen ставит уже после listen.
 func acceptWaitSocket(t *testing.T, socket string) {
 	t.Helper()
-	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if _, err := os.Stat(socket); err == nil {
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		if info, err := os.Stat(socket); err == nil && info.Mode().Perm() == 0o600 {
 			return
 		}
 		if time.Now().After(deadline) {

@@ -53,14 +53,7 @@ func TestIOSocketNowAndSeries(t *testing.T) {
 	}
 	go s.serve()
 	go s.wait(time.Minute) // горутина цикла: исполняет extra
-	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if _, err := os.Stat(socket); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("сокет не открылся")
-		}
-	}
+	acceptWaitSocket(t, socket)
 	if info, _ := os.Stat(socket); info.Mode().Perm() != 0o600 {
 		t.Fatalf("права сокета %v", info.Mode().Perm())
 	}
