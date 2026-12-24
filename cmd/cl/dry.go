@@ -239,8 +239,8 @@ func (r *dryRun) stop() (waitErr, stopErr error) {
 	return waitErr, errors.Join(stopErr, r.master.Close())
 }
 
-// dryVerdict turns the outcome into the exit code. A signal means a foreign death only when claude ended by itself:
-// a claude that outlives SIGTERM is killed by StopChild, and that says nothing about the version.
+// dryVerdict turns the outcome into the exit code. A signal counts only when claude ended by itself: a claude that
+// outlives SIGTERM is killed by StopChild, and that says nothing about the version.
 func dryVerdict(got *dryResult, waitErr error, windows []string, out io.Writer) int {
 	if got.panicValue != nil {
 		fmt.Fprintln(out, "dry: ошибка разбора окна:", got.panicValue)
@@ -250,7 +250,11 @@ func dryVerdict(got *dryResult, waitErr error, windows []string, out io.Writer) 
 	if got.eof && errors.As(waitErr, &exit) {
 		if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
 			fmt.Fprintln(out, "dry: claude завершён сигналом", status.Signal())
-			return restart.DryStartUnavailable
+			switch status.Signal() {
+			case syscall.SIGKILL, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGINT:
+				return restart.DryStartUnavailable
+			}
+			return restart.DryStartFailed // SIGSEGV, SIGABRT, SIGILL и подобное — упала сама версия
 		}
 	}
 	if got.screen == "" {

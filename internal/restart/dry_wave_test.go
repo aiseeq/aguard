@@ -301,3 +301,34 @@ func TestDryStartsOnBusyQuestion(t *testing.T) {
 	close(release)
 	waitDry(t, w.wave)
 }
+
+// Версию сменили и вернули, пока шла её проба: исход прежней не попадает в новую, и вечного отказа нет.
+func TestWaveDryProbeVersionChange(t *testing.T) {
+	w := newWaveWorld(t)
+	started, first, second := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var runs atomic.Int32
+	w.wave.SetDryProbe(context.Background(), func() (string, error, bool) {
+		if runs.Add(1) == 1 {
+			close(started)
+			<-first
+			return "окно прежней версии", errors.New("bad"), false
+		}
+		<-second
+		return "", nil, false
+	})
+	const other = "2.1.999"
+	wantAnswer(t, "первая", w.ask("a", waveStart), false, waveProbeCode)
+	<-started
+	wantAnswer(t, "сменили", w.askOn(other, "a", waveStart.Add(time.Second)), false, waveProbeCode)
+	close(first)
+	time.Sleep(20 * time.Millisecond) // исход первой пробы успевает прийти раньше второй
+	if a := w.askOn(other, "a", waveStart.Add(2*time.Second)); a.Wave != "" {
+		t.Fatalf("поломка прежней версии записана новой: %s", a.Wave)
+	}
+	close(second)
+	waitDry(t, w.wave)
+	wantAnswer(t, "новая проверена", w.askOn(other, "a", waveStart.Add(3*time.Second)), true, "")
+	wantAnswer(t, "вернули", w.ask("a", waveStart.Add(4*time.Second)), false, waveProbeCode)
+	waitDry(t, w.wave)
+	wantAnswer(t, "вернули и проверили", w.ask("a", waveStart.Add(5*time.Second)), true, "")
+}
