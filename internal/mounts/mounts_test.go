@@ -3,6 +3,7 @@ package mounts
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -32,13 +33,57 @@ func table(t *testing.T, text string) []Mount {
 
 func TestParse(t *testing.T) {
 	got, err := Parse(`36 35 98:2 /a\040b /mnt/x\134y rw,noatime master:1 propagate_from:2 - ext3 /dev/root\040disk rw`)
-	if want := (Mount{ID: 36, Parent: 35, Dev: unix.Mkdev(98, 2), Root: "/a b", Point: `/mnt/x\y`, Source: "/dev/root disk"}); err != nil || got != want {
+	if want := (Mount{ID: 36, Parent: 35, Dev: unix.Mkdev(98, 2), Root: "/a b", Point: `/mnt/x\y`, Source: "/dev/root disk"}); err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("%+v %v", got, err)
 	}
 	for _, bad := range []string{"", "not-a-mountinfo-line", "x 0 1:2 / / rw", "1 x 1:2 / / rw", "1 0 1 / / rw", "1 0 1:x / / rw", "1 0 1:2 /"} {
 		if _, err := Parse(bad); err == nil {
 			t.Errorf("%q разобрана", bad)
 		}
+	}
+}
+
+// Строки сняты с настоящих overlay и bind на ядре 7.3 (24.12.2026), пути сокращены.
+func TestParseOverlay(t *testing.T) {
+	for options, want := range map[string][]string{
+		`lowerdir+=/u/low2,lowerdir+=/u/c:d,redirect_dir=on`:       {"/u/low2", "/u/c:d"},
+		`lowerdir=/u/a\054b:/u/low2,redirect_dir=on`:               {"/u/a,b", "/u/low2"},
+		`lowerdir=/u/c\134:d:/u/low2,redirect_dir=on`:              {"/u/c:d", "/u/low2"},
+		`lowerdir=/l/a:/l/b::/l/c,upperdir=/up,workdir=/work,xino`: {"/l/a", "/l/b", "/l/c", "/up", "/work"},
+		`lowerdir+=/l/a,datadir+=/l/data`:                          {"/l/a", "/l/data"},
+		`lowerdir=/l/x\134`:                                        {`/l/x\`},
+	} {
+		m, err := Parse(`3915 3700 0:148 / /m rw,relatime - overlay overlay ro,seclabel,` + options)
+		if err != nil || !reflect.DeepEqual(m.Overlay, want) {
+			t.Errorf("%s: слои %q, %v; нужно %q", options, m.Overlay, err, want)
+		}
+	}
+}
+
+func TestParseRealBind(t *testing.T) {
+	for line, root := range map[string]string{
+		`3725 1905 252:1 /home/u/.cache/claude-tmp /var/tmp/w/xfs rw,noatime - xfs /dev/mapper/agents rw,seclabel,inode64,logbufs=8,logbsize=32k,noquota`:         "/home/u/.cache/claude-tmp",
+		`3725 1905 0:38 /root/var/tmp/w/source /var/tmp/w/bind rw,noatime - btrfs /dev/mapper/luks-1 rw,seclabel,compress=zstd:1,ssd,space_cache=v2,subvol=/root`: "/root/var/tmp/w/source",
+	} {
+		if m, err := Parse(line); err != nil || m.Root != root || m.Overlay != nil {
+			t.Errorf("%+v, %v", m, err)
+		}
+	}
+}
+
+// Папка раздела видна в нескольких местах, и более точное подключение не отменяет остальных.
+func TestHostPaths(t *testing.T) {
+	list := table(t, `1 0 0:41 / /disk rw - btrfs disk rw
+2 1 0:41 /home/u/.cache /home/u/.cache rw - btrfs disk rw
+3 1 0:41 /home/u/.cache/claude-tmp/session /srv/data rw - btrfs disk rw
+4 1 0:42 / /mnt/xfs rw - xfs disk2 rw
+`)
+	const session = "/home/u/.cache/claude-tmp/session"
+	if got, want := HostPaths(list, unix.Mkdev(0, 41), session), []string{"/disk" + session, session, "/srv/data"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("пути %q, нужно %q", got, want)
+	}
+	if got := HostPaths(list, unix.Mkdev(0, 99), session); got != nil {
+		t.Errorf("чужой раздел: %q", got)
 	}
 }
 
