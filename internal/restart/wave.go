@@ -98,7 +98,7 @@ type Wave struct {
 	dryCtx         context.Context
 	dryProbe       func() (string, error, bool)
 	dryRunning     *dryAttempt
-	dryUnavailable bool
+	dryUnavailable string // версия, для которой механизм пробы не сработал
 }
 
 type dryAttempt struct{ version string }
@@ -146,17 +146,13 @@ func (w *Wave) Apply(a *Answer, now time.Time, dry bool) {
 	if a.Installed == "" {
 		return
 	}
-	if !dry && !w.readOnly && w.dryCtx != nil && w.dryCtx.Err() != nil {
-		if a.Restart {
-			a.refuse(waveProbeCode, "служба останавливается")
-		}
+	probing := !dry && !w.readOnly && w.dryProbe != nil // вопрос может запустить пустую пробу
+	if probing && w.dryCtx.Err() != nil {
+		a.refuseProbe("служба останавливается")
 		return
 	}
 	s := w.state
 	if s.Version != a.Installed {
-		if !dry && !w.readOnly {
-			w.dryRunning, w.dryUnavailable = nil, false
-		}
 		s = WaveState{Version: a.Installed, Since: now}
 	}
 	lifts, err := w.cl.Lifts(w.journal, s.Since.Add(-waveSkew))
@@ -165,23 +161,8 @@ func (w *Wave) Apply(a *Answer, now time.Time, dry bool) {
 	} else {
 		s = s.settle(lifts, now)
 	}
-	if s.Broken == nil && s.Probe == nil && !s.DryPassed && !w.dryUnavailable && w.dryProbe != nil && !dry && !w.readOnly && w.dryCtx.Err() == nil {
-		if w.dryRunning == nil || w.dryRunning.version != s.Version {
-			s.DryStatus = "running"
-			if err := w.keep(s, false); err != nil {
-				if a.Restart {
-					a.refuse(waveProbeCode, err.Error())
-				}
-				return
-			}
-			attempt := &dryAttempt{version: s.Version}
-			w.dryRunning = attempt
-			go w.runDry(w.dryCtx, w.dryProbe, attempt)
-		}
-		if a.Restart {
-			a.refuse(waveProbeCode, "пустой запуск новой версии проверяется")
-			return
-		}
+	if probing && w.awaitDry(a, &s) {
+		return
 	}
 	a.Wave = s.Text()
 	switch other := s.Probe != nil && (s.Probe.Session != a.SessionID || s.Probe.Name != a.Name); {
@@ -201,9 +182,36 @@ func (w *Wave) Apply(a *Answer, now time.Time, dry bool) {
 	case !s.Probe.Passed && other:
 		a.refuse(waveProbeCode, fmt.Sprintf("первый подъём на %s проверяется: %s", s.Version, s.Probe.Name))
 	}
-	if err := w.keep(s, dry); err != nil && a.Restart {
-		a.refuse(waveProbeCode, err.Error())
+	if err := w.keep(s, dry); err != nil {
+		a.refuseProbe(err.Error())
 	}
+}
+
+// refuseProbe снимает разрешение до исхода пробы; отказ оставляет как есть.
+func (a *Answer) refuseProbe(text string) {
+	if a.Restart {
+		a.refuse(waveProbeCode, text)
+	}
+}
+
+// awaitDry запускает пустую пробу, если версию ещё никто не проверил: ни пустая, ни живая. true — ответ готов: до её
+// исхода перезапуска нет.
+func (w *Wave) awaitDry(a *Answer, s *WaveState) bool {
+	if w.dryUnavailable == s.Version || s.Broken != nil || s.Probe != nil || s.DryPassed {
+		return false
+	}
+	if w.dryRunning == nil || w.dryRunning.version != s.Version {
+		s.DryStatus = "running"
+		if err := w.keep(*s, false); err != nil {
+			a.refuseProbe(err.Error())
+			return true
+		}
+		w.dryRunning = &dryAttempt{version: s.Version}
+		go w.runDry(w.dryCtx, w.dryProbe, w.dryRunning)
+	}
+	asked := a.Restart
+	a.refuseProbe("пустой запуск новой версии проверяется")
+	return asked
 }
 
 // refuse снимает разрешение перезапуска.
@@ -322,7 +330,7 @@ func (w *Wave) clear(why string, now time.Time) error {
 		return err
 	}
 	w.state, w.unsaved = s, false
-	w.dryRunning, w.dryUnavailable = nil, false
+	w.dryRunning, w.dryUnavailable = nil, ""
 	return nil
 }
 
@@ -343,11 +351,11 @@ func (w *Wave) runDry(ctx context.Context, probe func() (string, error, bool), a
 	}()
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.dryRunning != attempt || w.state.Version != attempt.version {
+	if w.dryRunning != attempt {
 		return
 	}
 	w.dryRunning = nil
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || w.state.Version != attempt.version {
 		return
 	}
 	s := w.state
@@ -356,8 +364,8 @@ func (w *Wave) runDry(ctx context.Context, probe func() (string, error, bool), a
 	}
 	switch {
 	case infra:
-		w.lg.Warn("aguard restart: пустая проба недоступна", "err", err)
-		w.dryUnavailable = true
+		w.lg.Warn("aguard restart: пустая проба недоступна", "err", err, "output", text)
+		w.dryUnavailable = s.Version
 		s.DryStatus = "unavailable"
 	case err != nil:
 		now := time.Now()

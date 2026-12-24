@@ -25,41 +25,39 @@ import (
 
 	"github.com/aiseeq/aguard/internal/ceiling"
 	"github.com/aiseeq/aguard/internal/names"
-	"github.com/aiseeq/aguard/internal/restart"
 	"github.com/aiseeq/akit/v2/session"
 )
+
+// serviceMode — режимы cl без консоли: список сессий и пустой запуск; ok — это один из них.
+func serviceMode(args []string) (code int, ok bool) {
+	switch {
+	case len(args) > 0 && args[0] == listFlag:
+		home, err := os.UserHomeDir()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cl: %v\n", err)
+			return 2, true
+		}
+		return runList(args[1:], session.ForHome(home), os.Stdout, os.Stderr), true
+	case len(args) == 1 && args[0] == "--cl-dry-start":
+		return dryMain(os.Stderr), true
+	}
+	return 0, false
+}
 
 func main() {
 	if dispatchEarlyArgs(os.Args[0], os.Args[1:], os.Stdout, os.Stderr, runOOMPrefix) {
 		return
 	}
-	if len(os.Args) > 1 && os.Args[1] == listFlag {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "cl: %v\n", err)
-			os.Exit(2)
-		}
-		os.Exit(runList(os.Args[2:], session.ForHome(home), os.Stdout, os.Stderr))
+	if code, ok := serviceMode(os.Args[1:]); ok {
+		os.Exit(code)
 	}
-	dryMode := len(os.Args) == 2 && os.Args[1] == "--cl-dry-start"
 	home, err := os.UserHomeDir()
 	if err != nil {
-		if dryMode {
-			fmt.Fprintln(os.Stderr, "dry setup:", err)
-			os.Exit(restart.DryStartUnavailable)
-		}
 		fail(err)
 	}
 	claude, err := lookClaude()
 	if err != nil {
-		if dryMode {
-			fmt.Fprintln(os.Stderr, "dry setup:", err)
-			os.Exit(restart.DryStartUnavailable)
-		}
 		fail(err)
-	}
-	if dryMode {
-		os.Exit(dryStart(claude, home, restart.WaveWait, os.Stderr))
 	}
 	// CL_CONFIG — другой конфиг: проверка перезапуска на тестовой сессии, не трогая общий.
 	configFile := ceiling.ClConfigPath(home)

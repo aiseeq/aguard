@@ -32,6 +32,8 @@ func TestDryStart(t *testing.T) {
 	}{
 		{"banner", "printf 'Claude Code v2.1.0\\n'; sleep 10", "баннер", 0, time.Second},
 		{"unknown", "printf 'unknown dialog\\n'; sleep 10", "unknown dialog", restart.DryStartFailed, 100 * time.Millisecond},
+		{"unknown ignores SIGTERM", "trap '' TERM; printf 'unknown dialog\\n'; exec sleep 10", "unknown dialog", restart.DryStartFailed, 100 * time.Millisecond},
+		{"banner ignores SIGTERM", "trap '' TERM; printf 'Claude Code v2.1.0\\n'; exec sleep 10", "баннер", 0, time.Second},
 		{"early exit", "exit 1", "claude завершился", restart.DryStartFailed, time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -259,7 +261,12 @@ func TestDryRuntimeCleanedOnSIGTERM(t *testing.T) {
 	}
 	cmd := exec.Command(os.Args[0], "--cl-dry-start")
 	cmd.Env = []string{"CL_TEST_RUN_MAIN=1", "HOME=" + home, "PATH=" + home, "XDG_RUNTIME_DIR=" + runtimeDir, "DRY_TEST_READY=" + fifo}
-	if err := cmd.Start(); err != nil {
+	reader, stderr, err := os.Pipe() // служба вышла раньше cl: читать его вывод уже некому
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = stderr
+	if err := errors.Join(cmd.Start(), stderr.Close(), reader.Close()); err != nil {
 		t.Fatal(err)
 	}
 	defer func() {
@@ -333,7 +340,7 @@ func TestDryScreenSanitizesControls(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	home := t.TempDir()
 	bin := filepath.Join(home, "fake")
-	script := "#!/bin/sh\nprintf '\\001\\033[4C%s' '" + strings.Repeat("я", 600) + "'\nexit 1\n"
+	script := "#!/bin/sh\nprintf '%s\\001\\033[4Cя' '" + strings.Repeat("я", 600) + "'\nexit 1\n"
 	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -412,7 +419,7 @@ func TestDryClaudeKilledBySignalIsUnavailable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := proc.StopChild(pid, 0, p.Kill); err != nil {
+	if _, err := proc.StopChild(pid, 0, func() error { return p.Kill() }); err != nil {
 		t.Fatal(err)
 	}
 	select {

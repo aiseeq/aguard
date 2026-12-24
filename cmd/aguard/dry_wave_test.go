@@ -190,6 +190,12 @@ func TestDryWaveStatusOutput(t *testing.T) {
 			t.Fatalf("%s: %s", tc.status, out.String())
 		}
 	}
+	out.Reset()
+	broken := &restart.WaveBroken{Name: "master", Session: "s1", Line: "окно"}
+	printWave(a, restart.WaveState{Version: "2.1.999", DryStatus: "running", Broken: broken}, time.Now())
+	if strings.Contains(out.String(), "пустая проба идёт") {
+		t.Fatalf("сломанная волна: %s", out.String())
+	}
 }
 
 func TestDryWaveProbeCanceled(t *testing.T) {
@@ -248,7 +254,7 @@ func TestDryWaveProbeKilledClIsUnavailable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := proc.StopChild(pid, 0, p.Kill); err != nil {
+	if _, err := proc.StopChild(pid, 0, func() error { return p.Kill() }); err != nil {
 		t.Fatal(err)
 	}
 	select {

@@ -68,7 +68,7 @@ func dryClHelp(cl string) ([]byte, error) {
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	if err := cmd.Start(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("запуск %s: %w", cl, err)
 	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()

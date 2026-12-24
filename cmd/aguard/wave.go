@@ -121,17 +121,14 @@ func printWave(a *app, s restart.WaveState, now time.Time) {
 	if c := s.Cleared; c != nil {
 		fmt.Fprintf(a.out, "остановка снята %s: %s\n", stamp(c.At), c.Why)
 	}
-	switch s.DryStatus {
-	case "running":
+	switch {
+	case s.Broken != nil: // причина ниже; статус пробы мог остаться от прерванной
+	case s.DryStatus == "running":
 		fmt.Fprintln(a.out, "пустая проба идёт")
-	case "passed":
+	case s.DryStatus == "passed", s.DryStatus == "" && s.DryPassed:
 		fmt.Fprintln(a.out, "пустая проба прошла")
-	case "unavailable":
+	case s.DryStatus == "unavailable":
 		fmt.Fprintln(a.out, "пустая проба недоступна; используется живая проба")
-	default:
-		if s.DryPassed {
-			fmt.Fprintln(a.out, "пустая проба прошла")
-		}
 	}
 	switch p := s.Probe; {
 	case s.Version == "":

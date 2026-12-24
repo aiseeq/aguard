@@ -15,7 +15,7 @@ func dryCredentials(home, dir string) error {
 		return nil
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("файл входа: %w", err)
 	}
 	var source struct {
 		OAuth *struct {
@@ -39,7 +39,10 @@ func dryCredentials(home, dir string) error {
 	}
 	out, err := json.Marshal(map[string]any{"claudeAiOauth": oauth})
 	if err != nil {
-		return err
+		return fmt.Errorf("вход пробы: %w", err)
 	}
-	return os.WriteFile(filepath.Join(dir, ".credentials.json"), out, 0o600)
+	if err := os.WriteFile(filepath.Join(dir, ".credentials.json"), out, 0o600); err != nil {
+		return fmt.Errorf("вход пробы: %w", err)
+	}
+	return nil
 }
