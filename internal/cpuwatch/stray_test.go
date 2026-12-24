@@ -133,7 +133,7 @@ func TestSessionAwk(t *testing.T) {
 
 func TestParseStrays(t *testing.T) {
 	raw := "##procs\n  400697       1  113760  113000 bash\n 12 400697 10 5 Web Content\n##strays\n" +
-		"400697\t555\t" + sessionCg + "\t/home/u/run/t\t\t10.0.0.1 1 10.0.0.2 22\tbash -c x\t\n##end\n"
+		"400697\t555\t" + sessionCg + "\t/home/u/run/t\t\t10.0.0.1 1 10.0.0.2 22\tbash -c x\t\t\n##end\n"
 	ps, ds, err := ParseStrays([]byte(raw))
 	if err != nil {
 		t.Fatal(err)
@@ -361,6 +361,39 @@ func TestJobsByPathAndStrayOwner(t *testing.T) {
 	}
 }
 
+// Подпись области точнее имени папки: задание чужого проекта с тем же именем дерева хозяином не становится — ни вместо
+// мастера проекта из подписи, ни когда по подписи хозяина нет.
+func TestStrayOwnerByWorkerDescription(t *testing.T) {
+	dir, home := t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, "git", "demo"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeJob(t, dir, "1224-0900-run", "run", "shop-master", time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC))
+	r := &Resolver{Home: home, Jobs: &Jobs{Dir: dir, Units: []string{home}}, ProcRoot: t.TempDir(),
+		MasterForRepo: func(dir string) (string, error) { return names.For(dir, home, nil), nil }}
+	for _, c := range []struct{ desc, cwd, want string }{
+		{"worker pc tree=/home/alice/.cache/worktrees/demo/run", "/home/u/run/run/x", "demo-master"},
+		{"worker pc tree=/tmp/claude-tmp/graft-merge-1/run", "/home/u/run/run", ""},
+		{"worker job 1224-0901-unknown", "/home/u/run/run", ""},
+		{"worker job 1224-0901-unknown", "/home/u/git/graft/run", "graft-master"}, // проект по пути остаётся
+		{"worker job 1224-0900-run ssh", "/home/u/run/other", "shop-master"},
+		{"worker pc", "/home/u/run/run", "shop-master"},
+		{"worker pc tree=/home/alice/agent-data/ticket/demo/fix/run", "/home/u/run/run", "demo-master"},
+	} {
+		d := &Detail{Pid: 7, Cwd: c.cwd, Cgroup: "/user.slice/worker-run.41c8bad4ec6c421a.scope", WorkerDesc: c.desc}
+		if o := r.StrayOwner(true, d, "bash"); o.Master != c.want {
+			t.Errorf("%q, %s: %+v, ожидался %q", c.desc, c.cwd, o, c.want)
+		}
+	}
+	heavy := &Detail{Pid: 7, Cwd: "/home/u/x", Cgroup: "/user.slice/worker-run.41c8bad4ec6c421a.scope/graft-heavy-45.scope", WorkerDesc: "worker job 1224-0900-run"}
+	if o := r.StrayOwner(true, heavy, "bash"); o.Master != "shop-master" {
+		t.Errorf("graft-heavy внутри области задания: %+v", o)
+	}
+	if err := r.Err(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestStrayProjectOwnerIsNotGraftHeavy(t *testing.T) {
 	home := t.TempDir()
 	project := filepath.Join(home, "git", "sc2demu")
@@ -550,11 +583,11 @@ func TestStrayKeyIdentity(t *testing.T) {
 
 // Битая строка замера — ошибка, не тишина: иначе сломанный ps выглядел бы как «процессов нет» и снимал отметки.
 func TestParseStraysLogin(t *testing.T) {
-	_, ds, err := ParseStrays([]byte("##procs\n 7 1 7200 0 bash\n8 1 7200 0 bash\n##strays\n7\t1\t/c\t/w\t\t\tcmd\t3600\n8\t1\t/c\t/w\t\t\tcmd\t\n##end\n"))
+	_, ds, err := ParseStrays([]byte("##procs\n 7 1 7200 0 bash\n8 1 7200 0 bash\n##strays\n7\t1\t/c\t/w\t\t\tcmd\t3600\t\n8\t1\t/c\t/w\t\t\tcmd\t\tworker pc tree=/w/t \n##end\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !ds[0].Login || ds[0].LoginAge != time.Hour || ds[1].Login {
+	if !ds[0].Login || ds[0].LoginAge != time.Hour || ds[1].Login || ds[1].WorkerDesc != "worker pc tree=/w/t" {
 		t.Fatalf("%+v", ds)
 	}
 }
@@ -565,10 +598,10 @@ func TestParseStraysMalformed(t *testing.T) {
 		"##procs\n1 2 3\n##strays\n##end\n",
 		"##procs\n x 1 7200 0 bash\n##strays\n##end\n",
 		"##procs\n 7 1 7200 0 bash\n##strays\n7\t1\t/c\n##end\n",
-		"##procs\n 7 1 7200 0 bash\n##strays\nx\t1\t/c\t/w\t\t\tcmd\t\n##end\n",
-		"##procs\n 7 1 7200 0 bash\n##strays\n7\tx\t/c\t/w\t\t\tcmd\t\n##end\n",
-		"##procs\n 7 1 7200 0 bash\n##strays\n7\t1\t/c\t/w\t\t\tcmd\tx\n##end\n",
-		"##procs\n 7 1 7200 0 bash\n##strays\n7\t1\t/c\t/w\t\t\tcmd\n##end\n",
+		"##procs\n 7 1 7200 0 bash\n##strays\nx\t1\t/c\t/w\t\t\tcmd\t\t\n##end\n",
+		"##procs\n 7 1 7200 0 bash\n##strays\n7\tx\t/c\t/w\t\t\tcmd\t\t\n##end\n",
+		"##procs\n 7 1 7200 0 bash\n##strays\n7\t1\t/c\t/w\t\t\tcmd\tx\t\n##end\n",
+		"##procs\n 7 1 7200 0 bash\n##strays\n7\t1\t/c\t/w\t\t\tcmd\t\n##end\n",
 		"##procs\n 7 1 7200 0 bash\n##strays\n",
 	} {
 		if _, _, err := ParseStrays([]byte(raw)); err == nil {
@@ -584,7 +617,11 @@ func TestStrayScriptCgroupFilter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	runtimeDir := t.TempDir()
+	const workerScope = "worker-run.41c8bad4ec6c421a.scope"
+	write(t, filepath.Join(runtimeDir, "systemd", "transient", workerScope), "[Unit]\nDescription=worker pc tree=/w/run\n")
 	for cg, want := range map[string]int{
+		"/user.slice/" + workerScope:                                        1,
 		"/user.slice/user-1000.slice/user@1000.service/app.slice/x.service": 0,
 		"/init.scope": 0,
 		"/user.slice/user-1000.slice/session-5.scope":                         1,
@@ -599,7 +636,7 @@ func TestStrayScriptCgroupFilter(t *testing.T) {
 			}
 		}
 		c := exec.Command("sh", "-s")
-		c.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+		c.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "XDG_RUNTIME_DIR="+runtimeDir)
 		c.Stdin = strings.NewReader(StrayScript)
 		out, err := c.Output()
 		if err != nil {
@@ -612,6 +649,47 @@ func TestStrayScriptCgroupFilter(t *testing.T) {
 		if len(ds) != want {
 			t.Errorf("%s: %+v, ждали %d", cg, ds, want)
 		}
+		for i := range ds {
+			if got := ds[i].WorkerDesc; (got == "worker pc tree=/w/run") != strings.HasSuffix(cg, workerScope) {
+				t.Errorf("%s: подпись области %q", cg, got)
+			}
+		}
+	}
+}
+
+// Подпись берётся из самой глубокой области worker, в том числе у подпапки, и не переходит следующему процессу.
+func TestStrayScriptWorkerDescription(t *testing.T) {
+	realSed, err := exec.LookPath("sed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, runtimeDir := t.TempDir(), t.TempDir()
+	const outer, inner = "worker-a.41c8bad4ec6c421a.scope", "worker-b.41c8bad4ec6c421b.scope"
+	for scope, tree := range map[string]string{outer: "/w/a", inner: "/w/b"} {
+		write(t, filepath.Join(runtimeDir, "systemd", "transient", scope), "[Unit]\nDescription=worker pc tree="+tree+"\n")
+	}
+	pids := []int{os.Getpid(), os.Getppid()}
+	write(t, filepath.Join(dir, "ps"), fmt.Sprintf("#!/bin/sh\nprintf '%%s 1 7200 0 bash\\n' %d %d\n", pids[0], pids[1]))
+	write(t, filepath.Join(dir, "sed"), fmt.Sprintf("#!/bin/sh\ncase \"$3\" in /proc/%d/cgroup) echo /user.slice/%s/%s/sub ;; /proc/*/cgroup) echo /user.slice/session-5.scope ;; *) exec %s \"$@\" ;; esac\n",
+		pids[0], outer, inner, realSed))
+	for _, f := range []string{"ps", "sed"} {
+		if err := os.Chmod(filepath.Join(dir, f), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := exec.Command("sh", "-s")
+	c.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "XDG_RUNTIME_DIR="+runtimeDir)
+	c.Stdin = strings.NewReader(StrayScript)
+	out, err := c.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ds, err := ParseStrays(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ds) != 2 || ds[0].WorkerDesc != "worker pc tree=/w/b" || ds[1].WorkerDesc != "" {
+		t.Fatalf("подписи: %+v", ds)
 	}
 }
 

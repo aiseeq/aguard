@@ -14,7 +14,7 @@ import (
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 )
 
-const strayPC = "##procs\n 7 1 7200 3600 bash\n##strays\n7\t555\t/user.slice/user-1000.slice/session-1.scope\t/home/u/git/graft\t\t\tbash -c x\t\n##end\n"
+const strayPC = "##procs\n 7 1 7200 3600 bash\n##strays\n7\t555\t/user.slice/user-1000.slice/session-1.scope\t/home/u/git/graft\t\t\tbash -c x\t\t\n##end\n"
 
 // strayApp — машина pc с одним процессом без родителя в проекте graft; ноут без них; лид есть, мастера graft — по live.
 func strayApp(t *testing.T) (*app, *strings.Builder, *cpuwatch.Config) {
@@ -74,7 +74,7 @@ func TestStrayLetterGraftCancelLocalOnly(t *testing.T) {
 			pid = "8"
 		}
 		return []byte("##procs\n " + pid + " 1 7200 3600 graft\n##strays\n" + pid +
-			"\t555\t/user.slice/user-1000.slice/session-1.scope\t/home/u/git/graft\t\t\tgraft gate\t\n##end\n"), nil
+			"\t555\t/user.slice/user-1000.slice/session-1.scope\t/home/u/git/graft\t\t\tgraft gate\t\t\n##end\n"), nil
 	}
 	strayPass(a, cfg)
 	out := logs.String()
@@ -190,7 +190,7 @@ func TestStrayAddress(t *testing.T) {
 // Спокойный процесс тоже держит отметку: иначе дерево, занятое рывками, писало бы каждые 30 мин, а не раз в repeat.
 func TestStrayRestartKeepsLiveMark(t *testing.T) {
 	a, logs, cfg := strayApp(t)
-	const other = "##procs\n 7 1 7200 3600 bash\n##strays\n7\t555\t/user.slice/user-1000.slice/user@1000.service/app.slice/run-r1.scope\t/home/u/git/graft\t\t\tbash -c x\t\n##end\n"
+	const other = "##procs\n 7 1 7200 3600 bash\n##strays\n7\t555\t/user.slice/user-1000.slice/user@1000.service/app.slice/run-r1.scope\t/home/u/git/graft\t\t\tbash -c x\t\t\n##end\n"
 	a.strayRead = func(_ context.Context, h *cpuHost) ([]byte, error) {
 		if h.ssh == "" {
 			return []byte("##procs\n##strays\n##end\n"), nil
