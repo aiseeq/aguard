@@ -46,7 +46,7 @@ func TestKeepReasonConditions(t *testing.T) {
 			tree.Modified = now.Add(-age)
 		}, ""},
 		{"unreadable proc", func(p *scanPass, _ *outsideTree) { p.procErr = os.ErrPermission }, "сомнение: ошибка чтения /proc: permission denied"},
-		{"unreadable projects", func(p *scanPass, _ *outsideTree) { p.cfg.Projects += "/none" }, "сомнение: open "},
+		{"unreadable projects", func(p *scanPass, _ *outsideTree) { p.cfg.Projects += "/none" }, "сомнение: read projects "},
 		{"deletable", func(_ *scanPass, _ *outsideTree) {}, ""},
 	}
 	for _, tc := range tests {

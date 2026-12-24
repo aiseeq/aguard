@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -577,7 +578,7 @@ func (p *scanPass) ownerTranscriptFresh(id string) (bool, error) {
 func (p *scanPass) projectDirs() ([]string, error) {
 	entries, err := os.ReadDir(p.cfg.Projects)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read projects %s: %w", p.cfg.Projects, err)
 	}
 	var paths []string
 	for _, entry := range entries {
@@ -1334,7 +1335,13 @@ func normalizeOutsideMtime(modified, ctime, now time.Time) time.Time {
 	return modified
 }
 
+// mountHeld — подключена сама запись root или папка внутри неё.
+func mountHeld(root string, held []string) bool {
+	return slices.ContainsFunc(held, func(path string) bool { return withinOrEqual(root, path) })
+}
+
 func measureOutside(root string, targets procTargets, yield func(context.Context) error, ctx context.Context, now time.Time) (result outsideTree, retErr error) {
+	result.Busy = mountHeld(root, targets.HeldMounts)
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return fmt.Errorf("walk %s: %w", path, walkErr)
