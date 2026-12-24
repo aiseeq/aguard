@@ -11,10 +11,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"slices"
 	"strings"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/mounts"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/pressuredelete"
 	"golang.org/x/sys/unix"
@@ -1336,8 +1336,13 @@ func normalizeOutsideMtime(modified, ctime, now time.Time) time.Time {
 }
 
 // mountHeld — подключена сама запись root или папка внутри неё.
-func mountHeld(root string, held []string) bool {
-	return slices.ContainsFunc(held, func(path string) bool { return withinOrEqual(root, path) })
+func mountHeld(root string, held map[string]struct{}) bool {
+	for path := range held {
+		if _, ok := mounts.Below(root, path); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func measureOutside(root string, targets procTargets, yield func(context.Context) error, ctx context.Context, now time.Time) (result outsideTree, retErr error) {

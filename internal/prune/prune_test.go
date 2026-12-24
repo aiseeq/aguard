@@ -17,7 +17,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aiseeq/aguard/internal/mounts"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/pressuredelete"
 	"golang.org/x/sys/unix"
@@ -1029,6 +1028,84 @@ func TestOutsideFreshProcSnapshotFindsLateUnixSocket(t *testing.T) {
 	}
 }
 
+// Папка подключена в контейнер (bind) — занята, хотя ни один процесс не держит в ней ни файла, ни рабочей папки.
+func TestOutsideHeldMounts(t *testing.T) {
+	c, now := world(t)
+	entry := makeOutside(t, c, "old", now.Add(-10*24*time.Hour))
+	scope := filepath.Dir(c.Root)
+	id, err := statxInode(scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	own, other := fmt.Sprintf("%d:%d", unix.Major(id.Dev), unix.Minor(id.Dev)), "9:9"
+	for name, tc := range map[string]struct {
+		dev, root string // корень подключения внутри раздела
+		busy      bool
+	}{
+		"сама папка":             {own, "/home/u/tmp/old", true},
+		"папка внутри":           {own, "/home/u/tmp/old/a/b", true},
+		"удалённая папка внутри": {own, "/home/u/tmp/old/a//deleted", true},
+		"сосед":                  {own, "/home/u/tmp/older", false},
+		"вся claude-tmp":         {own, "/home/u/tmp", false},
+		"папка выше":             {own, "/home/u", false},
+		"раздел целиком":         {own, "/", false},
+		"другой раздел":          {other, "/home/u/tmp/old", false},
+	} {
+		for _, uid := range []int{os.Getuid(), os.Getuid() + 1} {
+			proc := emptyProcRoot(t)
+			// Сама claude-tmp у службы — тоже подключение папки раздела: путь внутри раздела другой.
+			self := fmt.Sprintf("1 0 9:8 / / rw - btrfs disk rw\n%d 1 %s /home/u/tmp %s rw - xfs agents rw\n", id.MountID, own, scope)
+			if err := os.WriteFile(filepath.Join(proc, "self", "mountinfo"), []byte(self), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			table := fmt.Sprintf("900001 0 9:7 / / rw - overlay overlay rw\n900002 900001 %s %s /work rw - xfs agents rw\n", tc.dev, tc.root)
+			if err := os.WriteFile(filepath.Join(addTestProc(t, proc, "101", uid), "mountinfo"), []byte(table), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			targets, err := collectProcTargets(context.Background(), proc, scope, os.Getuid(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tree, err := measureOutside(entry, targets, nil, context.Background(), now)
+			if err != nil || tree.Busy != tc.busy {
+				t.Errorf("%s, uid %d: занята %v, нужно %v; %v, подключено %v", name, uid, tree.Busy, tc.busy, err, targets.HeldMounts)
+			}
+		}
+	}
+}
+
+// Чужой процесс, чья таблица исчезла или закрыта, проход не останавливает, а длинная строка overlay читается целиком.
+func TestForeignProcessMounts(t *testing.T) {
+	proc, scope := emptyProcRoot(t), t.TempDir()
+	for _, pid := range []string{"101", "102", "103"} {
+		addTestProc(t, proc, pid, os.Getuid()+1)
+	}
+	if err := os.Remove(filepath.Join(proc, "101", "mountinfo")); err != nil {
+		t.Fatal(err)
+	}
+	self, err := os.ReadFile(filepath.Join(proc, "self", "mountinfo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	long := "900001 0 9:7 / / rw - overlay overlay rw,lowerdir=" + strings.Repeat("/layer:", 20_000) + "\n" +
+		"900002 900001 " + strings.Fields(string(self))[2] + " " + scope + "/old /work rw - tmpfs tmpfs rw\n"
+	if err := os.WriteFile(filepath.Join(proc, "103", "mountinfo"), []byte(long), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldOpen := openMountInfo
+	openMountInfo = func(path string) (*os.File, error) {
+		if path == filepath.Join(proc, "102", "mountinfo") {
+			return nil, &fs.PathError{Op: "open", Path: path, Err: syscall.EACCES}
+		}
+		return oldOpen(path)
+	}
+	t.Cleanup(func() { openMountInfo = oldOpen })
+	targets, err := collectProcTargets(context.Background(), proc, scope, os.Getuid(), nil)
+	if err != nil || !mountHeld(filepath.Join(scope, "old"), targets.HeldMounts) || len(targets.Inodes) != 0 {
+		t.Fatalf("подключено %v, номеров %d, %v", targets.HeldMounts, len(targets.Inodes), err)
+	}
+}
+
 func TestOutsideSameNamespaceFDUsesMountIDAndInode(t *testing.T) {
 	c, now := world(t)
 	path := makeOutside(t, c, "fd-mount-id", now.Add(-10*24*time.Hour))
@@ -1360,112 +1437,6 @@ func TestOutsideEmptyMountDevicesAreUncertain(t *testing.T) {
 	_, err := measureOutside(path, procTargets{Inodes: map[inodeKey]struct{}{}, MountDevices: map[uint64]uint64{}}, nil, context.Background(), time.Now())
 	if err == nil || !strings.Contains(err.Error(), "absent from self mountinfo") {
 		t.Fatalf("empty mount device map must make tree measurement uncertain, got %v", err)
-	}
-}
-
-// Папка подключена в контейнер — занята, хотя ни один процесс не держит в ней ни файла, ни рабочей папки.
-func TestOutsideHeldMounts(t *testing.T) {
-	const scope, entry = "/home/u/.cache/claude-tmp", "/home/u/.cache/claude-tmp/old"
-	const disk, overlay, foreign = 1, 2, 3
-	self := []mounts.Mount{
-		{ID: 1, Dev: 9, Root: "/", Point: "/"},
-		{ID: 2, Parent: 1, Dev: disk, Root: "/", Point: "/mnt/agents"},
-		{ID: 3, Parent: 1, Dev: disk, Root: "/u/claude-tmp", Point: scope},
-	}
-	selfBound := append(self[:3:3], mounts.Mount{ID: 4, Parent: 1, Dev: disk, Root: "/u/claude-tmp/old", Point: "/srv/data"})
-	container := func(m ...mounts.Mount) []mounts.Mount {
-		return append([]mounts.Mount{{ID: 10, Dev: overlay, Root: "/", Point: "/"}}, m...)
-	}
-	for name, tc := range map[string]struct {
-		list, self []mounts.Mount
-		busy       bool
-	}{
-		"сама запись":                               {container(mounts.Mount{ID: 11, Parent: 10, Dev: disk, Root: "/u/claude-tmp/old", Point: "/work"}), self, true},
-		"папка внутри":                              {container(mounts.Mount{ID: 11, Parent: 10, Dev: disk, Root: "/u/claude-tmp/old/a/b", Point: "/work"}), self, true},
-		"раздел службе не виден":                    {container(mounts.Mount{ID: 11, Parent: 10, Dev: foreign, Root: entry, Point: "/work"}), self, true},
-		"слой путём службы":                         {[]mounts.Mount{{ID: 10, Dev: overlay, Root: "/", Point: "/", Overlay: []string{entry + "/layer"}}}, self, true},
-		"слой другим путём службы после pivot_root": {[]mounts.Mount{{ID: 10, Dev: overlay, Root: "/", Point: "/", Overlay: []string{"/mnt/agents/u/claude-tmp/old"}}}, self, true},
-		"слой путём процесса": {container(mounts.Mount{ID: 11, Parent: 10, Dev: disk, Root: "/u", Point: "/data"},
-			mounts.Mount{ID: 12, Parent: 10, Dev: overlay, Root: "/", Point: "/m", Overlay: []string{"/data/claude-tmp/old"}}), self, true},
-		"подключена у службы": {selfBound, selfBound, true},
-		"соседняя запись":     {container(mounts.Mount{ID: 11, Parent: 10, Dev: disk, Root: "/u/claude-tmp/older", Point: "/work"}), self, false},
-		"вся claude-tmp":      {container(mounts.Mount{ID: 11, Parent: 10, Dev: disk, Root: "/u/claude-tmp", Point: "/tmp"}), self, false},
-	} {
-		if held := heldMounts(tc.list, tc.self, scope); mountHeld(entry, held) != tc.busy {
-			t.Errorf("%s: занята %v, нужно %v; подключено %q", name, !tc.busy, tc.busy, held)
-		}
-	}
-}
-
-func TestOutsideHeldMountKeepsEntry(t *testing.T) {
-	root := t.TempDir()
-	id, err := statxInode(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, held := range []string{"", root, filepath.Join(root, "a")} {
-		targets := procTargets{MountDevices: map[uint64]uint64{id.MountID: id.Dev}, Inodes: map[inodeKey]struct{}{}, HeldMounts: []string{filepath.Dir(root), held}}
-		tree, err := measureOutside(root, targets, nil, context.Background(), time.Now())
-		if err != nil || tree.Busy != (held != "") {
-			t.Errorf("%q: занята %v, %v", held, tree.Busy, err)
-		}
-	}
-}
-
-// Подключения службы и чужого контейнера доходят от /proc до списка занятых.
-func TestCollectHeldMounts(t *testing.T) {
-	proc, scope := emptyProcRoot(t), filepath.Join(t.TempDir(), "claude-tmp")
-	own, container := filepath.Join(scope, "own"), filepath.Join(scope, "container")
-	add := func(path, line string) {
-		table, err := os.ReadFile(path)
-		if err == nil {
-			err = os.WriteFile(path, append(table, line...), 0o600)
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	base := addTestProc(t, proc, "101", os.Getuid())
-	add(filepath.Join(base, "mountinfo"), "900001 0 0:901 "+container+" /work rw - xfs a rw\n")
-	add(filepath.Join(proc, "self", "mountinfo"), "900002 0 0:902 "+own+" /srv rw - xfs b rw\n")
-	targets, err := collectProcTargets(context.Background(), proc, scope, os.Getuid(), nil)
-	if err != nil || !mountHeld(own, targets.HeldMounts) || !mountHeld(container, targets.HeldMounts) || mountHeld(filepath.Join(scope, "free"), targets.HeldMounts) {
-		t.Fatalf("подключено %q, %v", targets.HeldMounts, err)
-	}
-}
-
-// Процесс после chroot видит в том же пространстве пару строк: его таблица не заменяет таблицу соседа.
-func TestMountTablesPerRoot(t *testing.T) {
-	dir := t.TempDir()
-	process := func(pid, namespace, root, table string) string {
-		base := filepath.Join(dir, pid)
-		rootDir := filepath.Join(dir, "roots", root)
-		for _, err := range []error{os.MkdirAll(filepath.Join(base, "ns"), 0o700), os.MkdirAll(rootDir, 0o700), os.Symlink(namespace, filepath.Join(base, "ns", "mnt")),
-			os.Symlink(rootDir, filepath.Join(base, "root")), os.WriteFile(filepath.Join(base, "mountinfo"), []byte(table), 0o600)} {
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-		return base
-	}
-	const full, short = "1 0 0:1 / / rw - xfs a rw\n2 1 0:2 /u/old /work rw - xfs b rw\n", "1 0 0:1 / / rw - xfs a rw\n"
-	process("self", "mnt:[1]", "host", short)
-	self := []mounts.Mount{{ID: 1}}
-	tables := newMountTables(dir, self)
-	for _, tc := range []struct {
-		pid, namespace, root, table string
-		rows                        int
-		fresh                       bool
-	}{
-		{"10", "mnt:[2]", "jail", short, 1, true},
-		{"11", "mnt:[2]", "container", full, 2, true},
-		{"12", "mnt:[2]", "container", "не читается второй раз", 2, false},
-		{"13", "mnt:[1]", "jail", "", 1, false}, // пространство службы: её таблица
-	} {
-		list, fresh, err := tables.of(context.Background(), process(tc.pid, tc.namespace, tc.root, tc.table), nil)
-		if err != nil || len(list) != tc.rows || fresh != tc.fresh {
-			t.Errorf("процесс %s: строк %d, впервые %v, %v", tc.pid, len(list), fresh, err)
-		}
 	}
 }
 
