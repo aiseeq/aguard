@@ -2,8 +2,6 @@
 // (~/.config/aguard/config.toml) следит за всеми сессиями агентов и машиной.
 // Наблюдатели идут каждый со своим интервалом:
 //
-//   - orphans — процессы умерших сессий Claude Code (бывший procguard);
-//
 //   - tmp — записи в /tmp по снимку слежения и сводки владельцам (бывший tmpguard); слежение (internal/track) — тоже здесь;
 //
 //   - memory — пики памяти сессий;
@@ -24,7 +22,6 @@
 //     и когда лимит кончился на всех учётках; сброс по «да» на окно; письмо лиду — только об отклонённой строке «да».
 //
 //     aguard run                                         демон (user-сервис)
-//     aguard orphans tick [-dry-run] [-min-dead 0s]      один проход сирот
 //     aguard tmp tick [-dry-run] | report [-since 24h] | send-test [-to lead] [-dry-run]
 //     aguard memory tick [-dry-run] | report [-since 168h]
 //     aguard memory ceiling [размер] | --default
@@ -68,7 +65,6 @@ import (
 	"github.com/aiseeq/aguard/internal/guide"
 	"github.com/aiseeq/aguard/internal/journal"
 	"github.com/aiseeq/aguard/internal/memwatch"
-	"github.com/aiseeq/aguard/internal/orphans"
 	"github.com/aiseeq/aguard/internal/prune"
 	"github.com/aiseeq/aguard/internal/queue"
 	"github.com/aiseeq/aguard/internal/restart"
@@ -107,13 +103,6 @@ type app struct {
 	dockerPS                   func() ([]byte, error) // nil — docker ps
 	resourceEnded              func() (string, error) // nil — journalctl с EndedArgs
 	cpuRoundSample             func(context.Context, *cpuHost, time.Time, bool, *cpuwatch.Config) (*cpuwatch.Sample, error)
-	orphansNow                 func() time.Time
-	orphansAwake               func() time.Duration
-	orphansSnapshot            func(string, int, time.Time) (*proc.Snapshot, error)
-	orphansIO                  func(string, *cpuwatch.Process) error
-	orphansAlive               func() (map[string]session.Info, error)
-	orphansBusySend            func(session.Info, bool, string) error
-	orphansStop                func(context.Context, []*orphans.Tree, time.Duration, string) []orphans.Outcome
 	procDir                    string // подменяется в тестах потолка; пусто — /proc
 	bgtaskSnapshot             func(string, int, time.Time) (*proc.Snapshot, error)
 	bgtaskOriginCache          bgtask.OriginCache
@@ -179,10 +168,8 @@ type app struct {
 	queueNext                  map[string]queueNextResult
 	queueWorkers               func() ([]string, error)
 	namesMem                   namesMemory // таблица имён cl: прошлая удачная и письмо лиду о битой
-	graftExecutable            func() (orphans.GraftExecutable, error)
-	graftIdentities            []orphans.GraftIdentity
-	varTmpLastScan             time.Time // последний редкий обход /var/tmp
-	varTmpRootDir              string    // подменяется в тестах; пусто — /var/tmp
+	varTmpLastScan             time.Time   // последний редкий обход /var/tmp
+	varTmpRootDir              string      // подменяется в тестах; пусто — /var/tmp
 	varTmpStateLoaded          bool
 	varTmpStateMissing         bool
 	varTmpState                varTmpPersistentState
@@ -246,9 +233,6 @@ func main() {
 		codexApproved: defaultCodexApprovals(),
 		codexNote:     noteTicket,
 	}
-	if _, err := a.refreshGraftExecutable(); err != nil {
-		lg.Warn("graft executable identity unavailable", "err", err)
-	}
 	a.strayRead = a.readStrays
 	if len(os.Args) < 2 {
 		usage()
@@ -272,8 +256,6 @@ func (a *app) dispatch(ctx context.Context, cmd string, args []string) error {
 	switch cmd {
 	case "run":
 		return a.run(ctx)
-	case "orphans":
-		return a.orphansCmd(ctx, args)
 	case "tmp":
 		return a.tmpCmd(ctx, args)
 	case "track":
@@ -337,7 +319,6 @@ func usage() {
   aguard rm [флаги] PATH...                         пакетное удаление с ожиданием давления; только ваш HOME, /tmp, /var/tmp
   aguard forkguard run [-for duration] | tick
   aguard guide [вид|наблюдатель]
-  aguard orphans tick [-dry-run] [-min-dead 0s]
   aguard tmp tick [-dry-run] | report [-since 24h] | send-test [-to lead] [-dry-run]
   aguard track check
   aguard memory tick [-dry-run] | report [-since 168h]
@@ -590,7 +571,7 @@ func (a *app) run(ctx context.Context) error {
 	defer signal.Stop(usr1)
 	signal.Notify(usr2, syscall.SIGUSR2)
 	defer signal.Stop(usr2)
-	for _, n := range []string{"orphans", "tmp", "memory", "ceiling", "disk", "claude-tmp", "said", "bgtask", "cpu", "io", "remote", "codex", "transcript-rotate", "queue", "night", "liveness", "sigguard", "activity", "restart"} {
+	for _, n := range []string{"tmp", "memory", "ceiling", "disk", "claude-tmp", "said", "bgtask", "cpu", "io", "remote", "codex", "transcript-rotate", "queue", "night", "liveness", "sigguard", "activity", "restart"} {
 		if err := os.MkdirAll(a.dir(n), 0o700); err != nil {
 			return fmt.Errorf("папка состояния: %w", err)
 		}
@@ -665,8 +646,6 @@ func (a *app) restartScanCacheLoop(ctx context.Context, judge *restart.Judge, in
 // watchers — наблюдатели демона по кругу; каждому нужна строка в reportSpecs.
 func (a *app) watchers(mw *memwatch.Watcher, judge *restart.Judge) []watcher {
 	return []watcher{
-		{"orphans", func(ctx context.Context, c *config.Config) error { return a.orphansRound(ctx, &c.Orphans, false) },
-			func(c *config.Config) time.Duration { return c.Orphans.Interval.D() }},
 		{"tmp", func(ctx context.Context, c *config.Config) error { return a.tmpRoundContext(ctx, &c.Tmp, false) },
 			func(c *config.Config) time.Duration { return c.Tmp.Interval.D() }},
 		{"memory", func(_ context.Context, c *config.Config) error { return a.memoryRound(mw, &c.Memory, false) },

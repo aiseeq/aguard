@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 
 	"net"
 	"os"
@@ -1361,8 +1362,176 @@ func TestOutsideEmptyMountDevicesAreUncertain(t *testing.T) {
 	}
 }
 
+// Раздел отцеплен (pasta от podman, 23.12: её exe остановил всю уборку) — устройство неизвестно, запись держит номер inode.
+func TestOutsideDetachedMountComparesInode(t *testing.T) {
+	const detached = 999999
+	for _, link := range []string{"exe", "cwd", "task/7923/cwd", "fd/3"} {
+		for _, inside := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s в записи %t", link, inside), func(t *testing.T) {
+				c, now := world(t)
+				c.Mode, c.OutsideMode = ModeAct, ModeAct
+				path := makeOutside(t, c, "detached", now.Add(-10*24*time.Hour))
+				held := filepath.Join(path, "data")
+				if !inside {
+					held = filepath.Join(t.TempDir(), "other")
+					if err := os.WriteFile(held, nil, 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				id, err := statxInode(held)
+				if err != nil {
+					t.Fatal(err)
+				}
+				proc := emptyProcRoot(t)
+				base := addTestProc(t, proc, "7923", os.Getuid())
+				if err := os.MkdirAll(filepath.Join(base, "task", "7923"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("/data", filepath.Join(base, link)); err != nil { // путь от корня отцепленного раздела
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(base, "fdinfo", "3"), fmt.Appendf(nil, "mnt_id:\t%d\nino:\t%d\n", detached, id.Ino), 0600); err != nil {
+					t.Fatal(err)
+				}
+				old := openProcTarget
+				openProcTarget = func(p string) (Inode, error) {
+					if p == filepath.Join(base, link) {
+						return Inode{Ino: id.Ino, MountID: detached}, nil
+					}
+					return old(p)
+				}
+				t.Cleanup(func() { openProcTarget = old })
+				h := outsideHooks(baseHooks(t, now), now)
+				h.ProcRoot = proc
+				r := Run(context.Background(), c, h)
+				if r.Err != nil || exists(t, path) != inside {
+					t.Fatalf("осталась %t: %q %v", exists(t, path), outsideReasonFor(r.Outside, path), r.Err)
+				}
+			})
+		}
+	}
+}
+
+// Процесс на отцепленном разделе: пути отображений и сокетов идут от его корня (приёмка 23.12, воспроизведено на xfs и btrfs).
+func TestOutsideDetachedProcessMapsAndSockets(t *testing.T) {
+	const detached = 999999
+	for _, tc := range []struct {
+		name   string
+		setup  func(t *testing.T, base, path string, data Inode)
+		kept   bool
+		thread bool
+	}{
+		{"отображённый файл папки", func(t *testing.T, base, _ string, data Inode) {
+			writeTestFile(t, filepath.Join(base, "maps"), fmt.Sprintf("1000-2000 r-xp 00000000 fd:01 %d   /work/data\n", data.Ino))
+		}, true, false},
+		{"на отцепленном разделе только cwd потока", func(t *testing.T, base, _ string, data Inode) {
+			writeTestFile(t, filepath.Join(base, "maps"), fmt.Sprintf("1000-2000 r-xp 00000000 fd:01 %d   /work/data\n", data.Ino))
+		}, true, true},
+		{"отображённый чужой файл", func(t *testing.T, base, _ string, data Inode) {
+			writeTestFile(t, filepath.Join(base, "maps"), fmt.Sprintf("1000-2000 r-xp 00000000 fd:01 %d   /work/data\n", data.Ino+1<<40))
+		}, false, false},
+		{"отображённый memfd с тем же номером", func(t *testing.T, base, _ string, data Inode) {
+			writeTestFile(t, filepath.Join(base, "maps"), fmt.Sprintf("1000-2000 rw-s 00000000 00:01 %d   /memfd:x (deleted)\n", data.Ino))
+		}, false, false},
+		{"сокет папки", func(t *testing.T, base, path string, _ Inode) { testSocket(t, base, path, "/work/s", "7001") }, true, false},
+		{"сокет с другим именем", func(t *testing.T, base, path string, _ Inode) { testSocket(t, base, path, "/work/other", "7001") }, false, false},
+		{"сокет другого процесса", func(t *testing.T, base, path string, _ Inode) { testSocket(t, base, path, "/work/s", "7002") }, false, false},
+		{"обычный файл с именем чужого сокета", func(t *testing.T, base, path string, _ Inode) {
+			testSocket(t, base, path, "/work/data", "7001")
+		}, false, false},
+		{"таблица сокетов не читается", func(t *testing.T, base, path string, _ Inode) {
+			testSocket(t, base, path, "/work/other", "7001")
+			if err := os.Chmod(filepath.Join(base, "net", "unix"), 0); err != nil {
+				t.Fatal(err)
+			}
+		}, true, false},
+		{"отображения не читаются", func(t *testing.T, base, _ string, _ Inode) {
+			writeTestFile(t, filepath.Join(base, "maps"), "")
+			if err := os.Chmod(filepath.Join(base, "maps"), 0); err != nil {
+				t.Fatal(err)
+			}
+		}, true, false},
+		{"открытый memfd с тем же номером", func(t *testing.T, base, _ string, data Inode) {
+			testLink(t, "/memfd:x (deleted)", filepath.Join(base, "fd", "3"))
+			writeTestFile(t, filepath.Join(base, "fdinfo", "3"), fmt.Sprintf("mnt_id:\t%d\nino:\t%d\n", detached, data.Ino))
+		}, false, false},
+		{"открытый dmabuf с тем же номером", func(t *testing.T, base, _ string, data Inode) {
+			testLink(t, "/dmabuf:", filepath.Join(base, "fd", "3"))
+			writeTestFile(t, filepath.Join(base, "fdinfo", "3"), fmt.Sprintf("mnt_id:\t%d\nino:\t%d\n", detached, data.Ino))
+		}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, now := world(t)
+			c.Mode, c.OutsideMode = ModeAct, ModeAct
+			path := makeOutside(t, c, "detached", now.Add(-10*24*time.Hour))
+			data, err := statxInode(filepath.Join(path, "data"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			proc := emptyProcRoot(t)
+			base := addTestProc(t, proc, "7924", os.Getuid())
+			link := filepath.Join(base, "exe")
+			if tc.thread {
+				link = filepath.Join(base, "task", "7924", "cwd")
+				if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			testLink(t, "/", link)
+			tc.setup(t, base, path, data)
+			for _, p := range []string{filepath.Join(path, "s"), path} {
+				if err := os.Chtimes(p, now.Add(-10*24*time.Hour), now.Add(-10*24*time.Hour)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					t.Fatal(err)
+				}
+			}
+			old := openProcTarget
+			openProcTarget = func(p string) (Inode, error) {
+				if p == link {
+					return Inode{Ino: 1 << 50, MountID: detached}, nil
+				}
+				return old(p)
+			}
+			t.Cleanup(func() { openProcTarget = old })
+			h := outsideHooks(baseHooks(t, now), now)
+			h.ProcRoot = proc
+			r := Run(context.Background(), c, h)
+			if r.Err != nil || exists(t, path) != tc.kept {
+				t.Fatalf("осталась %t: %q %v", exists(t, path), outsideReasonFor(r.Outside, path), r.Err)
+			}
+		})
+	}
+}
+
+// testSocket — файл сокета s в папке path и процесс base с сокетом 7001; в таблице его пространства bound привязан к number.
+func testSocket(t *testing.T, base, path, bound, number string) {
+	t.Helper()
+	if err := syscall.Mknod(filepath.Join(path, "s"), syscall.S_IFSOCK|0600, 0); err != nil {
+		t.Fatal(err)
+	}
+	testLink(t, "socket:[7001]", filepath.Join(base, "fd", "4"))
+	writeTestFile(t, filepath.Join(base, "fdinfo", "4"), "mnt_id:\t999998\nino:\t7001\n")
+	if err := os.MkdirAll(filepath.Join(base, "net"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(base, "net", "unix"), "Num       RefCount Protocol Flags    Type St Inode Path\n0000000000000000: 00000002 00000000 00010000 0001 01 "+number+" "+bound+"\n")
+}
+
+func testLink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeTestFile(t *testing.T, path, text string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestOutsideProcFailureBranchesFailClosed(t *testing.T) {
-	for _, name := range []string{"unknown-cwd-mount", "mountinfo-eio", "self-fdinfo-eio", "scoped-path-unknown-mount", "malformed-fdinfo", "malformed-mountinfo"} {
+	for _, name := range []string{"mountinfo-eio", "self-fdinfo-eio", "scoped-path-unknown-mount", "malformed-fdinfo", "malformed-mountinfo"} {
 		t.Run(name, func(t *testing.T) {
 			c, now := world(t)
 			c.Mode, c.OutsideMode = ModeAct, ModeAct
@@ -1372,18 +1541,6 @@ func TestOutsideProcFailureBranchesFailClosed(t *testing.T) {
 			target := filepath.Join(path, "data")
 			restore := func() {}
 			switch name {
-			case "unknown-cwd-mount":
-				if err := os.Symlink(path, filepath.Join(base, "cwd")); err != nil {
-					t.Fatal(err)
-				}
-				old := openProcTarget
-				openProcTarget = func(p string) (Inode, error) {
-					if strings.HasSuffix(p, "/cwd") {
-						return Inode{Ino: 99, MountID: 999999}, nil
-					}
-					return old(p)
-				}
-				restore = func() { openProcTarget = old }
 			case "mountinfo-eio":
 				old := openMountInfo
 				openMountInfo = func(p string) (*os.File, error) {

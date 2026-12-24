@@ -1,6 +1,6 @@
 # aguard
 
-`aguard` is a per-user daemon that watches Claude Code sessions and their child processes, along with the machine they run on. It records resource use and pressure, orphaned processes, `/tmp` usage, memory and disk growth, I/O stalls, forgotten background commands, and scheduled overnight runs. It is designed to observe and report by default; it does not impose memory limits or routinely stop work. Alerts are sent as messages to agent sessions.
+`aguard` is a per-user daemon that watches Claude Code sessions and their child processes, along with the machine they run on. It records resource use and pressure, `/tmp` usage, memory and disk growth, I/O stalls, forgotten background commands, and scheduled overnight runs. It is designed to observe and report by default; it does not impose memory limits or routinely stop work. Alerts are sent as messages to agent sessions.
 
 The daemon runs as a [systemd user service](deploy/aguard.service). Shared session and process handling uses [`github.com/aiseeq/akit`](go.mod). The design and implementation notes are in [docs/design.md](docs/design.md) and [docs/spec.md](docs/spec.md) (in Russian).
 
@@ -29,7 +29,6 @@ Run `aguard` without arguments to print the full usage, flags, and subcommands.
 
 - `aguard run` starts the daemon; systemd normally runs this command.
 - `aguard quiet`, `aguard quiet on --until <time> [--why <text>] [--by <name>]` (missing `--why`/`--by` or a term beyond 7 days print a finding, not an error), and `aguard quiet off` inspect, enable, or disable quiet mode.
-- `aguard orphans tick` checks for processes left by ended Claude Code sessions. Run with `-dry-run` to inspect a pass.
 - `aguard tmp tick`, `report`, and `send-test` check `/tmp`, summarize recorded usage, or verify message delivery.
 - `aguard rm [--batch N] [--dirty BYTES] [--psi PERCENT] [--wait DURATION] PATH...` removes only the named paths in batches and waits for IO pressure; it refuses `/`, `$HOME` and its ancestors, paths outside `$HOME`, `/tmp`, and `/var/tmp`, and requires every entry to belong to the current uid. Defaults come from `[remove]` (2000 files, 64 MiB Dirty+Writeback, PSI io full avg10 below 1%, at most 30 s per wait).
 - `aguard memory tick` samples session memory; `report` reviews the recorded peaks.
@@ -57,7 +56,6 @@ The repository also includes [`cl`](cmd/cl/README.md), a Claude Code session lau
 The daemon reads `~/.config/aguard/config.toml` and reloads it on each observer pass. The [example configuration](deploy/config.example.toml) documents all available fields and defaults. The main sections are:
 
 - `[admins]`: maps working-directory prefixes to session names that receive notices.
-- `[orphans]`: policy for processes left by ended sessions; defaults to `observe`.
 - `[tmp]`: `/tmp` ownership summaries and shared-cache cleanup; defaults to `observe`.
 - `[memory]`: records session memory peaks without enforcing a limit.
 - `[restart]`: restart decision settings used by `cl`; defaults to `log`.
@@ -72,7 +70,7 @@ The daemon reads `~/.config/aguard/config.toml` and reloads it on each observer 
 - `[night]`: overnight run and digest checks; alerts are enabled by default.
 - `[said]`: transcript message classification; defaults to logging without writing the index.
 
-Nested tables configure observer details: `[orphans.mute_until]` and `[[orphans.exclude]]` control orphan notices and exclusions; `[tmp.policy]`, `[tmp.pressure]`, `[tmp.escalation]`, and `[tmp.cache]` tune `/tmp` thresholds and cleanup; `[disk.owners]` maps paths to sessions, and `[[disk.traces]]` describes retained work traces. Unknown keys are errors. Most observers keep their state under `~/.local/state/aguard/`.
+Nested tables configure observer details: `[tmp.policy]`, `[tmp.pressure]`, `[tmp.escalation]`, and `[tmp.cache]` tune `/tmp` thresholds and cleanup; `[disk.owners]` maps paths to sessions, and `[[disk.traces]]` describes retained work traces. Unknown keys are errors. Most observers keep their state under `~/.local/state/aguard/`.
 
 ## Limitations
 

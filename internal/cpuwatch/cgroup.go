@@ -410,13 +410,6 @@ func readUsageWithFound(path string, isRoot bool, readFile func(string) ([]byte,
 	return 0, true, false, nil
 }
 
-// ReadCgroupUsage reads usage_usec from one cgroup's cpu.stat. ok is false when
-// the file or its usage_usec counter is absent.
-func ReadCgroupUsage(path string) (int64, bool, error) {
-	use, ok, found, err := readUsageWithFound(path, false, os.ReadFile)
-	return use, ok && found, err
-}
-
 func vanishedCgroup(err error) bool {
 	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENODEV)
 }

@@ -20,7 +20,7 @@ import (
 	"github.com/aiseeq/aguard/internal/daily"
 	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/noatime"
-	"github.com/aiseeq/aguard/internal/orphans"
+	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/queue"
 	"github.com/aiseeq/aguard/internal/restart"
 	"github.com/aiseeq/akit/v2/queuegate"
@@ -727,7 +727,7 @@ func queueView(ctx context.Context, c *config.Config, alive map[string]session.I
 		Session:    func(name string) string { return alive[name].SessionID },
 		Cwd:        func(name string) string { return alive[name].Cwd },
 		TurnAfter:  turnAfter,
-		AdminFor:   func(dir string) string { _, admin := orphans.LongestPrefix(c.Admins, dir); return admin },
+		AdminFor:   func(dir string) string { _, admin := policy.LongestPrefix(c.Admins, dir); return admin },
 		WorkerJobs: readLiveWorkerJobs,
 		AdminNext: func(name, dir string) (queue.Ticket, bool, error) {
 			return a.nextForAdmin(ctx, cfg.Tk, name, dir, now)
@@ -934,7 +934,7 @@ func queueOwners(dir, home, lead string, table, admins map[string]string) (maste
 	if master == "" {
 		master = lead
 	}
-	_, admin = orphans.LongestPrefix(admins, dir)
+	_, admin = policy.LongestPrefix(admins, dir)
 	if admin == "" {
 		admin = lead
 	}

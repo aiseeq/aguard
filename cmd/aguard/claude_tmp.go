@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/config"
-	"github.com/aiseeq/aguard/internal/orphans"
 	"github.com/aiseeq/aguard/internal/prune"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/yield"
@@ -75,27 +74,47 @@ func (a *app) claudeTmpHooks(cfg *config.Config) prune.Hooks {
 	return prune.Hooks{
 		Now: time.Now, SetIdle: prune.SetThreadIdle,
 		Yield:   func(ctx context.Context) error { return yielder.WaitSafe(ctx) },
-		Live:    func(context.Context) (map[string]bool, error) { return a.claudeTmpLive(cfg) },
+		Live:    func(context.Context) (map[string]bool, error) { return a.claudeTmpLive() },
 		Tickets: prune.NewReferences(c.Home).Links,
 	}
 }
 
-func (a *app) claudeTmpLive(cfg *config.Config) (map[string]bool, error) {
-	snap, err := proc.ReadSnapshot(procRoot, a.uid, time.Now())
+// runningSessions — сессии, которые называет хоть один процесс, чей CLAUDE_PID жив. Процесс, переживший свою сессию
+// (ksecretd), её не держит: pid сессии нет или его занял процесс моложе её потомков. Процесс без CLAUDE_PID проверить
+// нечем, его сессия считается живой.
+func runningSessions(s *proc.Snapshot) map[string]bool {
+	type key struct {
+		pid int
+		id  string
+	}
+	first := map[key]uint64{}
+	for _, p := range s.Procs {
+		k := key{p.Session, p.SessionID}
+		if v, ok := first[k]; !ok || p.Start < v {
+			first[k] = p.Start
+		}
+	}
+	ids := map[string]bool{}
+	for _, p := range s.Procs {
+		if p.SessionID == "" {
+			continue
+		}
+		if p.Session != 0 {
+			if holder := s.Holder(p); holder == nil || holder.Start > first[key{p.Session, p.SessionID}] {
+				continue
+			}
+		}
+		ids[strings.ToLower(p.SessionID)] = true
+	}
+	return ids
+}
+
+func (a *app) claudeTmpLive() (map[string]bool, error) {
+	snap, err := proc.ReadSnapshot(a.procRoot(), a.uid, time.Now())
 	if snap == nil || err != nil {
 		return nil, err
 	}
-	dead := map[string]bool{}
-	trees := orphans.Plan(snap, &cfg.Orphans, map[string]time.Time{})
-	for i := range trees {
-		dead[strings.ToLower(trees[i].Session.ID)] = true
-	}
-	ids := map[string]bool{}
-	for _, p := range snap.Procs {
-		if p.SessionID != "" && !dead[strings.ToLower(p.SessionID)] {
-			ids[strings.ToLower(p.SessionID)] = true
-		}
-	}
+	ids := runningSessions(snap)
 	infos, err := a.reg.List()
 	if err != nil {
 		return nil, fmt.Errorf("session registry: %w", err)
