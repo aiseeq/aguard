@@ -268,9 +268,9 @@ func TestRunTracksCreateRenameDeleteOnTwoFilesystems(t *testing.T) {
 		if err := os.WriteFile(a, []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		// Запись, исчезнувшая до разбора события, в журнал не идёт: каждый шаг ждёт строку прошлого.
-		if !waitForJournalEvent(logPath, a, record.EvCreate, time.Now().Add(10*time.Second)) {
-			t.Fatalf("создание не дошло до журнала: %s; log=%s", a, trackLogs.String())
+		// Запись, исчезнувшая до разбора события, в журнал не идёт: каждый шаг ждёт следа прошлого.
+		if !waitForEntry(cfg.RunDir, a, time.Now().Add(10*time.Second)) {
+			t.Fatalf("созданная запись не появилась в снимке с создателем: %s; log=%s", a, trackLogs.String())
 		}
 		if err := os.Rename(a, b); err != nil {
 			t.Fatal(err)
@@ -287,7 +287,6 @@ func TestRunTracksCreateRenameDeleteOnTwoFilesystems(t *testing.T) {
 		}
 		// Повторяем разные имена до события: оно подтверждает, что метка
 		// появившегося контейнера уже установлена.
-		want[a] = map[string]bool{record.EvCreate: false}
 		want[b] = map[string]bool{record.EvRename: false, record.EvDelete: false}
 		deadline := time.Now().Add(10 * time.Second)
 		for attempt := 0; ; attempt++ {
@@ -305,8 +304,7 @@ func TestRunTracksCreateRenameDeleteOnTwoFilesystems(t *testing.T) {
 			if window.After(deadline) {
 				window = deadline
 			}
-			if waitForJournalEvent(logPath, inner, record.EvCreate, window) {
-				want[inner] = map[string]bool{record.EvCreate: false}
+			if waitForEntry(cfg.RunDir, inner, window) {
 				break
 			}
 			if time.Now().After(deadline) {
@@ -416,7 +414,6 @@ func TestRunTracksThirdFilesystem(t *testing.T) {
 	go func() {
 		res <- RunShared(ctx, cfg, pair.Fan, tombs, unprivFan, lg)
 	}()
-	logPath := filepath.Join(cfg.StateDir, record.OwnersFile)
 	if !waitForTrackerStart(&logs, time.Now().Add(10*time.Second)) {
 		t.Fatalf("сторож не поднялся: %s", logs.String())
 	}
@@ -425,8 +422,8 @@ func TestRunTracksThirdFilesystem(t *testing.T) {
 		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if !waitForJournalEvent(logPath, p, record.EvCreate, time.Now().Add(10*time.Second)) {
-			t.Fatalf("нет create для %s", p)
+		if !waitForEntry(cfg.RunDir, p, time.Now().Add(10*time.Second)) {
+			t.Fatalf("нет записи с создателем для %s", p)
 		}
 		container := filepath.Join(root, "third-fs-late-container")
 		if err := os.Mkdir(container, 0o700); err != nil {
@@ -442,7 +439,7 @@ func TestRunTracksThirdFilesystem(t *testing.T) {
 			if window.After(deadline) {
 				window = deadline
 			}
-			if waitForJournalEvent(logPath, inner, record.EvCreate, window) {
+			if waitForEntry(cfg.RunDir, inner, window) {
 				break
 			}
 			if time.Now().After(deadline) {
@@ -600,13 +597,12 @@ func runGroupOpenedLater(t *testing.T, fails int32) {
 	if err := os.Symlink(other, late); err != nil {
 		t.Fatal(err)
 	}
-	journal := filepath.Join(cfg.StateDir, record.OwnersFile)
 	for attempt := range 100 { // метка ставится по событию: файл, созданный раньше неё, событием не придёт
 		name := fmt.Sprintf("inner-%d", attempt)
 		if err := os.WriteFile(filepath.Join(other, name), nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if waitForJournalEvent(journal, filepath.Join(late, name), record.EvCreate, time.Now().Add(100*time.Millisecond)) {
+		if waitForEntry(cfg.RunDir, filepath.Join(late, name), time.Now().Add(100*time.Millisecond)) {
 			return
 		}
 	}
@@ -760,7 +756,6 @@ func TestLegacyFanHelperSkipsSecondFilesystem(t *testing.T) {
 		res <- RunShared(ctx, cfg, pair.Fan, newTombs(time.Minute, slog.New(slog.DiscardHandler)),
 			func() (int, error) { return -1, errors.New("helper does not support F") }, lg)
 	}()
-	logPath := filepath.Join(cfg.StateDir, record.OwnersFile)
 	if !waitForTrackerStart(&logs, time.Now().Add(10*time.Second)) {
 		t.Fatalf("сторож со старым helper не поднялся: %s", logs.String())
 	}
@@ -768,7 +763,7 @@ func TestLegacyFanHelperSkipsSecondFilesystem(t *testing.T) {
 	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if !waitForJournalEvent(logPath, p, record.EvCreate, time.Now().Add(10*time.Second)) {
+	if !waitForEntry(cfg.RunDir, p, time.Now().Add(10*time.Second)) {
 		t.Fatalf("первая ФС не отслеживается старым helper; log=%s", logs.String())
 	}
 	cancel()
@@ -784,6 +779,19 @@ func TestLegacyFanHelperSkipsSecondFilesystem(t *testing.T) {
 	if !strings.Contains(logs.String(), "папка без метки") {
 		t.Fatalf("корень второй ФС не пропущен с WARN: %s", logs.String())
 	}
+}
+
+// waitForEntry ждёт в снимке запись target, созданную этим процессом.
+func waitForEntry(runDir, target string, deadline time.Time) bool {
+	for time.Now().Before(deadline) {
+		if s := Snapshot(runDir); s != nil && slices.ContainsFunc(s.Entries, func(e record.Entry) bool {
+			return e.Path == target && e.Owner != nil && e.Owner.Proc.Pid == os.Getpid()
+		}) {
+			return true
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return false
 }
 
 func waitForJournalEvent(path, target, kind string, deadline time.Time) bool {
@@ -1230,15 +1238,8 @@ func TestRunStopsOnCancelAndSingleWriter(t *testing.T) {
 	if err := os.WriteFile(entry, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for end := time.Now().Add(10 * time.Second); ; {
-		b, err := os.ReadFile(filepath.Join(cfg.StateDir, record.OwnersFile))
-		if err == nil && strings.Contains(string(b), "created") {
-			break
-		}
-		if time.Now().After(end) {
-			t.Fatalf("создание не в журнале: %q, %v", b, err)
-		}
-		time.Sleep(10 * time.Millisecond)
+	if !waitForEntry(cfg.RunDir, entry, time.Now().Add(10*time.Second)) {
+		t.Fatal("созданной записи нет в снимке")
 	}
 	cancel()
 	select {
@@ -1311,6 +1312,53 @@ func TestHandleClosesPidfdWithoutOwner(t *testing.T) {
 	tr.handle(&ev)
 	if _, err := unix.FcntlInt(uintptr(p[0]), unix.F_GETFD, 0); !errors.Is(err, unix.EBADF) {
 		t.Fatalf("pidfd события не закрыт: %v", err)
+	}
+}
+
+// Удалённая моложе MinLife только считается, прожившая дольше закрывается строкой с создателем и сроком жизни; пропажа без
+// события пишется при любом возрасте: сколько запись жила, неизвестно.
+func TestCloseSkipsBrief(t *testing.T) {
+	logger := slog.New(slog.DiscardHandler)
+	logPath := filepath.Join(t.TempDir(), record.OwnersFile)
+	owners, err := openEventLog(logPath, 0, logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owners.close()
+	tr := &Tracker{cfg: Config{MinLife: time.Second}, owners: owners, log: logger, entries: map[string]*record.Entry{}, tombs: newTombs(time.Minute, logger)}
+	born := time.Now()
+	dir := t.TempDir()
+	for name, life := range map[string]time.Duration{"brief": time.Second - 1, "long": time.Second} {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tr.create(p, false, func() *record.Owner { return &record.Owner{Proc: record.Proc{Pid: 7}} }, born)
+		tr.remove(p, record.EvDelete, "", born.Add(life))
+	}
+	lost := &record.Entry{Path: filepath.Join(dir, "lost"), Born: born}
+	tr.entries[lost.Path] = lost
+	tr.close(lost, record.EvGone, "", born)
+	var got []string
+	f, err := os.Open(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	bad, err := record.ParseEvents(f, func(e record.Event) {
+		got = append(got, e.Ev+" "+filepath.Base(e.Path))
+		if e.Ev == record.EvDelete && (e.Owner == nil || e.Owner.Proc.Pid != 7 || e.LifeS != 1 || !e.Born.Equal(born)) {
+			t.Errorf("строка закрытия неполна: %+v", e)
+		}
+	})
+	if err != nil || bad != 0 || !slices.Equal(got, []string{"delete long", "gone lost"}) || len(tr.entries) != 0 {
+		t.Fatalf("журнал %v, битых %d, записей %d, ошибка %v", got, bad, len(tr.entries), err)
+	}
+	var logs bytes.Buffer
+	tr.log = slog.New(slog.NewTextHandler(&logs, nil))
+	tr.logStats()
+	if !strings.Contains(logs.String(), "из них моложе 1s и без строки в журнале 1,") {
+		t.Fatalf("часовая строка молчит о коротких: %s", logs.String())
 	}
 }
 

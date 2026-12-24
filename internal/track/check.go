@@ -154,7 +154,7 @@ func (t *Tombs) messages(b []byte) {
 func Instances(home string) []Config {
 	base := func(name string) Config {
 		return Config{Name: name, StateDir: record.TrackStateDir(home, name), RunDir: record.TrackRunDir(name), Full: 5 * time.Minute, Young: 15 * time.Minute,
-			YoungEvery: time.Minute, Persist: 30 * time.Minute, RotateBytes: 64 << 20}
+			YoungEvery: time.Minute, Persist: 30 * time.Minute, RotateBytes: 64 << 20, MinLife: time.Second}
 	}
 	tmp := base("track")
 	tmp.Roots, tmp.Containers = []string{"/tmp"}, []string{"/tmp/claude-tmp"}

@@ -41,6 +41,7 @@ type Config struct {
 	YoungEvery  time.Duration // частота замера молодых записей
 	Persist     time.Duration // как часто копировать снимок на диск
 	RotateBytes int64         // размер owners.jsonl до ротации
+	MinLife     time.Duration // удалённые моложе этого в журнал не пишутся, только считаются
 	// Yield — уступка занятой машине в замере (internal/yield): зовётся перед каждой записью и папкой-контейнером и
 	// каждые yieldEvery записей каталога внутри обхода; ошибка замера обрывает неполный замер. nil — без уступки.
 	// Зовётся из горутины замера; замеры одного экземпляра идут по одному и при перезапуске цикла (stopMeasure).
@@ -52,6 +53,7 @@ type Config struct {
 type counters struct {
 	events, creates, deletes, renames, overflow int
 	vanished                                    int // имени не было к разбору создания или переименования: без создателя и журнала
+	brief                                       int // удалены моложе MinLife: в журнале их нет
 	procOK, procReaped, procUnknown             int
 	sessPpid, sessCgroup, noSession             int
 	measurePauses                               int // пауз замера на занятой машине
@@ -677,8 +679,10 @@ func (t *Tracker) countOwner(o *record.Owner) {
 }
 
 // create заводит появившуюся запись. Исчезнувшую до разбора события не заводит и создателя её не ищет: имени на
-// диске нет, замерить и убрать её слежение не может, а стоит она дороже всего. 24.12 headless Chromium создавал и через 0,2 мс удалял в /tmp по 8 тыс. файлов в минуту:
-// половина процессора службы, а журнал в 64 МБ вытеснялся за 4 минуты (track-vanished-1224).
+// диске нет, замерить и убрать её слежение не может, а стоит она дороже всего. 24.12 headless Chromium создавал и через
+// 0,2 мс удалял в /tmp по 8 тыс. файлов в минуту: половина процессора службы, а журнал в 64 МБ вытеснялся за 4 минуты
+// (track-vanished-1224). О создании в журнал не пишется: живая запись видна в снимке, а у закрытой создатель и время
+// рождения стоят в строке закрытия.
 func (t *Tracker) create(path string, dir bool, owner func() *record.Owner, now time.Time) {
 	if old := t.entries[path]; old != nil {
 		t.close(old, record.EvGone, "", now) // пропущенное удаление
@@ -700,7 +704,6 @@ func (t *Tracker) create(path string, dir bool, owner func() *record.Owner, now 
 	}
 	t.entries[path] = e
 	t.dirty = true
-	t.owners.write(e.Event(now, record.EvCreate))
 }
 
 func (t *Tracker) remove(path, ev, to string, now time.Time) {
@@ -728,9 +731,13 @@ func (t *Tracker) rename(op, np string, dir bool, owner func() *record.Owner, no
 }
 
 func (t *Tracker) close(e *record.Entry, ev, to string, now time.Time) {
-	line := e.Event(now, ev)
-	line.To = to
-	t.owners.write(line)
+	if ev == record.EvDelete && now.Sub(e.Born) < t.cfg.MinLife {
+		t.st.brief++
+	} else {
+		line := e.Event(now, ev)
+		line.To = to
+		t.owners.write(line)
+	}
 	delete(t.entries, e.Path)
 	t.dirty = true
 }
@@ -1106,10 +1113,10 @@ func cloneState(s *record.State, es []*record.Entry) *record.State {
 func (t *Tracker) logStats() {
 	s := t.st
 	tombs, open := t.tombs.size()
-	t.log.Info(fmt.Sprintf("aguard слежение: за час событий %d (создано %d, имени не было к разбору %d, удалено %d, переименовано %d, переполнений %d); "+
+	t.log.Info(fmt.Sprintf("aguard слежение: за час событий %d (создано %d, имени не было к разбору %d, удалено %d, из них моложе %v и без строки в журнале %d, переименовано %d, переполнений %d); "+
 		"создатель: жив %d, восстановлен %d, неизвестен %d; сессия по ppid %d, по cgroup %d, нет %d; "+
 		"потерь proc connector %d, ошибок соединения %d; записей %d; надгробий %d (без выхода %d); пауз замера на занятой машине %d (%v)",
-		s.events, s.creates, s.vanished, s.deletes, s.renames, s.overflow, s.procOK, s.procReaped, s.procUnknown,
+		s.events, s.creates, s.vanished, s.deletes, t.cfg.MinLife, s.brief, s.renames, s.overflow, s.procOK, s.procReaped, s.procUnknown,
 		s.sessPpid, s.sessCgroup, s.noSession, t.tombs.overrun.Load(), t.tombs.connFailures.Load(), len(t.entries), tombs, open,
 		s.measurePauses, s.measurePaused.Round(time.Second)))
 	t.st = counters{}
