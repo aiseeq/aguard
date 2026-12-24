@@ -156,7 +156,7 @@ func (f *Finder) statAt(pid int, at time.Time) (st proc.Stat, ok bool, err error
 	if err != nil {
 		return proc.Stat{}, false, fmt.Errorf("stat pid %d: %w", pid, err)
 	}
-	if dead(st) {
+	if st.Ended() {
 		return proc.Stat{}, false, nil
 	}
 	born, err := f.born(st.Start)
@@ -165,8 +165,6 @@ func (f *Finder) statAt(pid int, at time.Time) (st proc.Stat, ok bool, err error
 	}
 	return st, !born.After(at.Add(bornSlack)), nil
 }
-
-func dead(st proc.Stat) bool { return st.State == "Z" || st.State == "X" }
 
 // Inspect находит unit и команду виновника. Команда — процесс, который клиент агента (claude, codex) запустил одним
 // вызовом своего Bash: прямой потомок клиента, лидер своего сеанса и с приметой вызова (isCommand). Хуки, statusline

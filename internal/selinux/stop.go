@@ -142,6 +142,7 @@ func (h *hold) round(tree map[int]proc.Stat) (fresh, moving bool) {
 	for _, pid := range slices.Sorted(maps.Keys(tree)) {
 		p := Process{PID: pid, Start: tree[pid].Start}
 		if _, ok := h.pins[p]; ok {
+			// Процесс без главного потока и остановленный показывает Z: его ждём до срока.
 			moving = moving || tree[pid].State != "T" && tree[pid].State != "t"
 			continue
 		}
@@ -216,7 +217,7 @@ func (f *Finder) alive(p Process) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("stat pid %d: %w", p.PID, err)
 	}
-	return st.Start == p.Start && !dead(st), nil
+	return st.Start == p.Start && !st.Ended(), nil
 }
 
 // After складывает итог попытки с итогом прежних.
@@ -255,7 +256,7 @@ func (f *Finder) tree(roots ...Process) (map[int]proc.Stat, error) {
 			}
 			continue
 		}
-		if dead(st) {
+		if st.Ended() {
 			continue
 		}
 		all[pid] = st

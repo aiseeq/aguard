@@ -33,7 +33,7 @@ func waitTree(t *testing.T, f *Finder, pid, n int) (Process, map[int]proc.Stat) 
 
 func running(p int, start string) bool {
 	st, err := proc.ReadStat("/proc", p)
-	return err == nil && st.Start == start && !dead(st)
+	return err == nil && st.Start == start && !st.Ended()
 }
 
 // Своё дерево процессов: команда с потомками (не слушает SIGTERM, свой сеанс, сирота) остановлена, клиент и соседняя
@@ -125,7 +125,7 @@ func TestStopForkingCommand(t *testing.T) {
 		if pid == 0 {
 			continue
 		}
-		if st, err := proc.ReadStat("/proc", pid); err == nil && st.Sid == root.PID && !dead(st) {
+		if st, err := proc.ReadStat("/proc", pid); err == nil && st.Sid == root.PID && !st.Ended() {
 			pids = append(pids, pid)
 		}
 	}
