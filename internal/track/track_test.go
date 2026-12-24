@@ -1315,8 +1315,8 @@ func TestHandleClosesPidfdWithoutOwner(t *testing.T) {
 	}
 }
 
-// Удалённая моложе MinLife только считается, прожившая дольше закрывается строкой с создателем и сроком жизни; пропажа без
-// события пишется при любом возрасте: сколько запись жила, неизвестно.
+// Удалённая моложе MinLife только считается, прожившая дольше закрывается строкой с создателем и сроком жизни. Вынос и
+// пропажа без события пишутся при любом возрасте: файл жив в другой папке или срок его жизни неизвестен.
 func TestCloseSkipsBrief(t *testing.T) {
 	logger := slog.New(slog.DiscardHandler)
 	logPath := filepath.Join(t.TempDir(), record.OwnersFile)
@@ -1336,6 +1336,9 @@ func TestCloseSkipsBrief(t *testing.T) {
 		tr.create(p, false, func() *record.Owner { return &record.Owner{Proc: record.Proc{Pid: 7}} }, born)
 		tr.remove(p, record.EvDelete, "", born.Add(life))
 	}
+	moved := &record.Entry{Path: filepath.Join(dir, "moved"), Born: born}
+	tr.entries[moved.Path] = moved
+	tr.remove(moved.Path, record.EvDelete, "/elsewhere/moved", born) // файл жив в другой папке
 	lost := &record.Entry{Path: filepath.Join(dir, "lost"), Born: born}
 	tr.entries[lost.Path] = lost
 	tr.close(lost, record.EvGone, "", born)
@@ -1347,17 +1350,22 @@ func TestCloseSkipsBrief(t *testing.T) {
 	defer f.Close()
 	bad, err := record.ParseEvents(f, func(e record.Event) {
 		got = append(got, e.Ev+" "+filepath.Base(e.Path))
-		if e.Ev == record.EvDelete && (e.Owner == nil || e.Owner.Proc.Pid != 7 || e.LifeS != 1 || !e.Born.Equal(born)) {
+		if filepath.Base(e.Path) == "long" && (e.Owner == nil || e.Owner.Proc.Pid != 7 || e.LifeS != 1 || !e.Born.Equal(born)) {
 			t.Errorf("строка закрытия неполна: %+v", e)
 		}
 	})
-	if err != nil || bad != 0 || !slices.Equal(got, []string{"delete long", "gone lost"}) || len(tr.entries) != 0 {
+	if err != nil || bad != 0 || !slices.Equal(got, []string{"delete long", "delete moved", "gone lost"}) || len(tr.entries) != 0 {
 		t.Fatalf("журнал %v, битых %d, записей %d, ошибка %v", got, bad, len(tr.entries), err)
+	}
+	for _, c := range Instances(t.TempDir()) {
+		if c.MinLife != time.Second {
+			t.Errorf("служба, %s: MinLife %v", c.Name, c.MinLife)
+		}
 	}
 	var logs bytes.Buffer
 	tr.log = slog.New(slog.NewTextHandler(&logs, nil))
 	tr.logStats()
-	if !strings.Contains(logs.String(), "из них моложе 1s и без строки в журнале 1,") {
+	if !strings.Contains(logs.String(), "исчезло моложе 1s и без строки в журнале 1)") {
 		t.Fatalf("часовая строка молчит о коротких: %s", logs.String())
 	}
 }

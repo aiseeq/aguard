@@ -53,7 +53,7 @@ type Config struct {
 type counters struct {
 	events, creates, deletes, renames, overflow int
 	vanished                                    int // имени не было к разбору создания или переименования: без создателя и журнала
-	brief                                       int // удалены моложе MinLife: в журнале их нет
+	brief                                       int // удалены или перезаписаны переименованием моложе MinLife: в журнале их нет
 	procOK, procReaped, procUnknown             int
 	sessPpid, sessCgroup, noSession             int
 	measurePauses                               int // пауз замера на занятой машине
@@ -731,7 +731,7 @@ func (t *Tracker) rename(op, np string, dir bool, owner func() *record.Owner, no
 }
 
 func (t *Tracker) close(e *record.Entry, ev, to string, now time.Time) {
-	if ev == record.EvDelete && now.Sub(e.Born) < t.cfg.MinLife {
+	if ev == record.EvDelete && to == "" && now.Sub(e.Born) < t.cfg.MinLife {
 		t.st.brief++
 	} else {
 		line := e.Event(now, ev)
@@ -1113,10 +1113,10 @@ func cloneState(s *record.State, es []*record.Entry) *record.State {
 func (t *Tracker) logStats() {
 	s := t.st
 	tombs, open := t.tombs.size()
-	t.log.Info(fmt.Sprintf("aguard слежение: за час событий %d (создано %d, имени не было к разбору %d, удалено %d, из них моложе %v и без строки в журнале %d, переименовано %d, переполнений %d); "+
+	t.log.Info(fmt.Sprintf("aguard слежение: за час событий %d (создано %d, имени не было к разбору %d, удалено %d, переименовано %d, переполнений %d, исчезло моложе %v и без строки в журнале %d); "+
 		"создатель: жив %d, восстановлен %d, неизвестен %d; сессия по ppid %d, по cgroup %d, нет %d; "+
 		"потерь proc connector %d, ошибок соединения %d; записей %d; надгробий %d (без выхода %d); пауз замера на занятой машине %d (%v)",
-		s.events, s.creates, s.vanished, s.deletes, t.cfg.MinLife, s.brief, s.renames, s.overflow, s.procOK, s.procReaped, s.procUnknown,
+		s.events, s.creates, s.vanished, s.deletes, s.renames, s.overflow, t.cfg.MinLife, s.brief, s.procOK, s.procReaped, s.procUnknown,
 		s.sessPpid, s.sessCgroup, s.noSession, t.tombs.overrun.Load(), t.tombs.connFailures.Load(), len(t.entries), tombs, open,
 		s.measurePauses, s.measurePaused.Round(time.Second)))
 	t.st = counters{}

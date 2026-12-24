@@ -123,7 +123,7 @@ func creatorName(o *record.Owner) string {
 func Print(w io.Writer, d Data) error {
 	fmt.Fprintf(w, "aguard tmp report: закрытых записей %d (с %s по %s), живых %d (снимок %s)\n",
 		len(d.Closed), d.From.Format("2006-01-02 15:04"), d.To.Format("2006-01-02 15:04"), len(d.Live), d.TrackSeen.Format("15:04:05"))
-	fmt.Fprintln(w, "удалённые моложе секунды в журнал не пишутся: их число — в часовой строке слежения («за час событий»)")
+	fmt.Fprintln(w, "удалённых моложе секунды с 24.12.2026 в журнале нет: их число — в часовой строке слежения («за час событий»)")
 	if d.BadLines > 0 {
 		fmt.Fprintf(w, "битых строк журнала: %d\n", d.BadLines)
 	}
