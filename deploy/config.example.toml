@@ -163,11 +163,11 @@ tell = ["git-admin"]            # дополнительно к lead; повто
 # reference = true показывает место в `aguard disk traces --all`: его дети не обходятся как следы и не дают находок
 # или тикетов; если папка лежит в корне обхода (~/.cache/go-build), она остаётся там обычной записью.
 [[disk.traces]]
-dir = "~/.cache/sc2go-scene-orders"
+dir = "/var/tmp/sc2go-scene-orders"
 kind = "неудача"
 what = "материалы неудачной сверки приказов сцен (tools/repo/scene-orders.sh)"
 owner = "sc2go-master"
-cleanup = "scene-orders.sh при следующей неудаче удаляет старше 2 суток"
+cleanup = "scene-orders.sh при следующей неудаче удаляет старше суток"
 lifetime = "48h"
 
 [[disk.traces]]
