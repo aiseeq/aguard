@@ -48,6 +48,9 @@ func TestStopProcessWithoutMainThread(t *testing.T) {
 	if o.Process != (Process{PID: pid, Start: st.Start}) || o.Command == nil || *o.Command != root {
 		t.Errorf("виновник %d или его команда %+v не найдены: %+v", pid, root, o)
 	}
+	if alive, err := f.alive(Process{PID: pid, Start: st.Start}); err != nil || !alive {
+		t.Errorf("процесс %d без главного потока сочтён завершённым: %v", pid, err)
+	}
 	r := f.Stop("", root)
 	if r.Err != nil || len(r.Left) != 0 || r.Stopped != 2 {
 		t.Errorf("остановка: %+v, процессов было 2", r)
