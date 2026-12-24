@@ -54,7 +54,7 @@ func changeTimes(leases []*lease) []int64 {
 	times := make([]int64, 0, len(leases))
 	for _, l := range leases {
 		st, err := l.file.Stat()
-		if err != nil {
+		if err != nil { //nolint:silent-error-handling // время неизвестно: файлы перечитываются целиком
 			return nil
 		}
 		times = append(times, changeTime(st))

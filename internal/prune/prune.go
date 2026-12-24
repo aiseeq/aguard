@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/mounts"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/pressuredelete"
 	"golang.org/x/sys/unix"
@@ -540,7 +541,7 @@ func (p *scanPass) keepReason(item *Candidate, slot outsideSlot, tree outsideTre
 		return "сомнение: ошибка чтения /proc: " + p.procErr.Error()
 	}
 	if tree.Busy {
-		return "открытый файл или cwd живого процесса"
+		return "открытый файл, cwd или подключение живого процесса"
 	}
 	return ""
 }
@@ -577,7 +578,7 @@ func (p *scanPass) ownerTranscriptFresh(id string) (bool, error) {
 func (p *scanPass) projectDirs() ([]string, error) {
 	entries, err := os.ReadDir(p.cfg.Projects)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read projects %s: %w", p.cfg.Projects, err)
 	}
 	var paths []string
 	for _, entry := range entries {
@@ -1334,7 +1335,18 @@ func normalizeOutsideMtime(modified, ctime, now time.Time) time.Time {
 	return modified
 }
 
+// mountHeld — подключена сама запись root или папка внутри неё.
+func mountHeld(root string, held map[string]struct{}) bool {
+	for path := range held {
+		if _, ok := mounts.Below(root, path); ok {
+			return true
+		}
+	}
+	return false
+}
+
 func measureOutside(root string, targets procTargets, yield func(context.Context) error, ctx context.Context, now time.Time) (result outsideTree, retErr error) {
+	result.Busy = mountHeld(root, targets.HeldMounts)
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return fmt.Errorf("walk %s: %w", path, walkErr)

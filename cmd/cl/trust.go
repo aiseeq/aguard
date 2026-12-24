@@ -58,6 +58,7 @@ type trustWatchCallbacks struct {
 	pathError   trustPathError
 	scanLimit   func(int)
 	processed   func()
+	observed    func(trustWindow)
 	blockAddDir bool
 }
 
@@ -89,6 +90,7 @@ type trustWatch struct {
 	pathError        trustPathError
 	scanLimit        func(int)
 	processed        func()
+	observed         func(trustWindow)
 	blockAddDir      bool
 }
 
@@ -111,6 +113,7 @@ func newTrustWatchWithCallbacks(home string, addDirs []string, onWindow func(tru
 		pathError:   callback.pathError,
 		scanLimit:   callback.scanLimit,
 		processed:   callback.processed,
+		observed:    callback.observed,
 		blockAddDir: callback.blockAddDir,
 		seen:        make(map[string]bool),
 		windows:     make(chan trustWindow, 128),
@@ -399,6 +402,9 @@ func (w *trustWatch) queueWindows(windows []trustWindow) {
 			continue
 		}
 		w.seen[key] = true
+		if w.observed != nil {
+			w.observed(win)
+		}
 		select {
 		case w.windows <- win:
 		case <-w.stop:

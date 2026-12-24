@@ -40,6 +40,8 @@ type procTargets struct {
 	Unmapped map[uint64]struct{}
 	// Sockets — имена файлов unix-сокетов таких процессов: путь привязки идёт от их корня, номера inode файла ядро не даёт.
 	Sockets map[string]struct{}
+	// HeldMounts — папки внутри scopeRoot, подключённые куда-то процессом любого пользователя: в контейнере docker он чужой.
+	HeldMounts map[string]struct{}
 }
 
 func statxInode(path string) (Inode, error) {
@@ -100,13 +102,17 @@ func collectProcTargets(ctx context.Context, procRoot, scopeRoot string, uid int
 	if procRoot == "" {
 		procRoot = "/proc"
 	}
-	targets := procTargets{Inodes: map[inodeKey]struct{}{}, MountDevices: map[uint64]uint64{}, Unmapped: map[uint64]struct{}{}, Sockets: map[string]struct{}{}}
+	targets := procTargets{Inodes: map[inodeKey]struct{}{}, MountDevices: map[uint64]uint64{}, Unmapped: map[uint64]struct{}{}, Sockets: map[string]struct{}{}, HeldMounts: map[string]struct{}{}}
 	selfMountInfo := filepath.Join(procRoot, "self", "mountinfo")
-	devices, err := readMountDevices(ctx, selfMountInfo, yield)
+	self, err := readMounts(ctx, selfMountInfo, yield)
 	if err != nil {
 		return targets, err
 	}
-	targets.MountDevices = devices
+	targets.MountDevices = mountDevices(self)
+	scope, ok := mounts.Holding(self, scopeRoot)
+	if !ok {
+		return targets, fmt.Errorf("%s: %s is on no mount", selfMountInfo, scopeRoot)
+	}
 	paths := map[string]struct{}{}
 	procs, err := os.ReadDir(procRoot)
 	if err != nil {
@@ -132,10 +138,15 @@ func collectProcTargets(ctx context.Context, procRoot, scopeRoot string, uid int
 		if err != nil {
 			return targets, fmt.Errorf("read process uid %s: %w", base, err)
 		}
-		if processUID != uid {
+		table, alive, err := processMounts(ctx, base, yield)
+		if err != nil {
+			return targets, err
+		}
+		addHeldMounts(table, scope, scopeRoot, targets.HeldMounts)
+		if !alive || processUID != uid {
 			continue
 		}
-		if err := collectProcessTargets(ctx, base, scopeRoot, targets, paths, yield); err != nil {
+		if err := collectProcessTargets(ctx, base, scopeRoot, targets, paths, mountDevices(table), yield); err != nil {
 			return targets, err
 		}
 	}
@@ -218,19 +229,19 @@ func statusUID(status []byte) (int, error) {
 	return 0, errors.New("uid field is missing")
 }
 
-func collectProcessTargets(ctx context.Context, base, scopeRoot string, targets procTargets, paths map[string]struct{}, yield func(context.Context) error) error {
-	processMountInfo := filepath.Join(base, "mountinfo")
-	processDevices, err := readMountDevices(ctx, processMountInfo, yield)
+// processMounts — таблица монтирования процесса; alive=false — процесса уже нет.
+func processMounts(ctx context.Context, base string, yield func(context.Context) error) (table []mounts.Mount, alive bool, err error) {
+	table, err = readMounts(ctx, filepath.Join(base, "mountinfo"), yield)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return nil, false, nil
 	}
 	if errors.Is(err, syscall.EINVAL) {
 		exited, xerr := processSurelyExited(base)
 		if xerr != nil {
-			return fmt.Errorf("read process mountinfo %s: %w; %w", base, err, xerr)
+			return nil, false, fmt.Errorf("read process mountinfo %s: %w; %w", base, err, xerr)
 		}
 		if !exited {
-			return fmt.Errorf("read process mountinfo %s: %w", base, err)
+			return nil, false, fmt.Errorf("read process mountinfo %s: %w", base, err)
 		}
 		// Ядро отдаёт EINVAL на mountinfo (fs/proc_namespace.c, mounts_open_common), когда задачи нет или у главного
 		// потока nsproxy уже NULL: в do_exit exit_files и exit_fs идут раньше exit_nsproxy_namespaces (v7.2).
@@ -238,15 +249,33 @@ func collectProcessTargets(ctx context.Context, base, scopeRoot string, targets 
 		// и status поток может сделать exec (de_thread меняет tid с главным) или породить новый поток — второй
 		// проход тогда видит живой поток.
 		// Случай 23.11 02:16: один такой pid сделал «сомнением» все 20 созревших записей вне claude-1000.
-		return nil
+		return nil, false, nil
 	}
 	if isProcInvisible(err) {
 		// cwd/root/exe resolution may still use the daemon's mountinfo. FD
 		// entries require the process's own mountinfo and will be skipped below.
-		processDevices = map[uint64]uint64{}
-	} else if err != nil {
-		return fmt.Errorf("read process mountinfo %s: %w", base, err)
+		return nil, true, nil
 	}
+	if err != nil {
+		return nil, false, fmt.Errorf("read process mountinfo %s: %w", base, err)
+	}
+	return table, true, nil
+}
+
+// addHeldMounts — папки внутри scopeRoot, которые таблица подключает куда-то (bind): контейнер работает в папке, даже
+// когда ни один процесс не держит в ней файла. scope — монтирование службы, на котором лежит scopeRoot. Подключение
+// самой scopeRoot или папки выше записей не держит (mountHeld): иначе уборка встала бы целиком.
+func addHeldMounts(table []mounts.Mount, scope mounts.Mount, scopeRoot string, held map[string]struct{}) {
+	rel, _ := mounts.Below(scope.Point, scopeRoot)
+	root := filepath.Join(scope.Root, rel)
+	for _, m := range table {
+		if inside, ok := mounts.Below(root, m.Root); ok && m.Dev == scope.Dev {
+			held[filepath.Join(scopeRoot, inside)] = struct{}{}
+		}
+	}
+}
+
+func collectProcessTargets(ctx context.Context, base, scopeRoot string, targets procTargets, paths map[string]struct{}, processDevices map[uint64]uint64, yield func(context.Context) error) error {
 	own := targets
 	own.Unmapped = map[uint64]struct{}{}
 	for _, name := range []string{"cwd", "root", "exe"} {
@@ -399,14 +428,15 @@ func parseFDInfo(data []byte) (mountID uint64, inode uint64, retErr error) {
 	return mountID, inode, nil
 }
 
-func readMountDevices(ctx context.Context, path string, yield func(context.Context) error) (map[uint64]uint64, error) {
+func readMounts(ctx context.Context, path string, yield func(context.Context) error) ([]mounts.Mount, error) {
 	f, err := openMountInfo(path)
 	if err != nil {
 		return nil, fmt.Errorf("open mountinfo %s: %w", path, err)
 	}
 	defer f.Close()
-	devices := map[uint64]uint64{}
+	var table []mounts.Mount
 	s := bufio.NewScanner(f)
+	s.Buffer(nil, 1<<20) // у overlay с десятками слоёв строка длиннее обычного предела
 	for s.Scan() {
 		if err := Yield(ctx, yield); err != nil {
 			return nil, err
@@ -415,12 +445,20 @@ func readMountDevices(ctx context.Context, path string, yield func(context.Conte
 		if err != nil {
 			return nil, err
 		}
-		devices[m.ID] = m.Dev
+		table = append(table, m)
 	}
 	if err := s.Err(); err != nil {
 		return nil, fmt.Errorf("read mountinfo %s: %w", path, err)
 	}
-	return devices, nil
+	return table, nil
+}
+
+func mountDevices(table []mounts.Mount) map[uint64]uint64 {
+	devices := make(map[uint64]uint64, len(table))
+	for _, m := range table {
+		devices[m.ID] = m.Dev
+	}
+	return devices
 }
 
 // collectMapPaths — отображённые файлы: пути внутри scopeRoot, а при unmapped не nil — номера inode всех файлов.

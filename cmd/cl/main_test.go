@@ -145,6 +145,7 @@ restart.resume_max_age_hours. Если роль получает строку и
 
 Аргументы Claude Code передаются через cl. Справка Claude Code: claude --help.
 cl --cl-ls [--under <папка>] [--json] [--timers] — живые сессии; --timers показывает их таймеры CronCreate.
+cl --cl-dry-start — служебный пустой запуск для проверки новой версии.
 `
 	if stdout.String() != want {
 		t.Fatalf("cl --cl-help = %q, want %q", stdout.String(), want)

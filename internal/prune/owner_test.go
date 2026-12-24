@@ -38,7 +38,7 @@ func TestKeepReasonConditions(t *testing.T) {
 			_ = os.WriteFile(filepath.Join(project, "owner.jsonl"), []byte("{}"), 0600)
 			p.owners = map[string]map[string]bool{item.ID: {"owner": true}}
 		}, "свежий транскрипт хозяина"},
-		{"busy process", func(_ *scanPass, tree *outsideTree) { tree.Busy = true }, "открытый файл или cwd живого процесса"},
+		{"busy process", func(_ *scanPass, tree *outsideTree) { tree.Busy = true }, "открытый файл, cwd или подключение живого процесса"},
 		{"open ticket", func(p *scanPass, _ *outsideTree) { p.links["outside:"+item.ID] = true }, "ссылка из открытого тикета"},
 		{"young record", func(_ *scanPass, tree *outsideTree) { tree.Modified = now.Add(-time.Hour) }, "свежее порога"},
 		{"old mtime despite recent ctime", func(_ *scanPass, tree *outsideTree) {
@@ -46,7 +46,7 @@ func TestKeepReasonConditions(t *testing.T) {
 			tree.Modified = now.Add(-age)
 		}, ""},
 		{"unreadable proc", func(p *scanPass, _ *outsideTree) { p.procErr = os.ErrPermission }, "сомнение: ошибка чтения /proc: permission denied"},
-		{"unreadable projects", func(p *scanPass, _ *outsideTree) { p.cfg.Projects += "/none" }, "сомнение: open "},
+		{"unreadable projects", func(p *scanPass, _ *outsideTree) { p.cfg.Projects += "/none" }, "сомнение: read projects "},
 		{"deletable", func(_ *scanPass, _ *outsideTree) {}, ""},
 	}
 	for _, tc := range tests {

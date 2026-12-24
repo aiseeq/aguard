@@ -49,7 +49,7 @@ func Read(path string) ([]Mount, error) {
 
 // Parse — одна строка: ID, родитель, major:minor, корень, точка, опции, метки…, «-», тип, источник, опции.
 func Parse(line string) (Mount, error) {
-	fields := strings.Fields(line)
+	fields := strings.Split(line, " ")
 	bad := func(err error) (Mount, error) {
 		return Mount{}, fmt.Errorf("malformed mountinfo line %q: %w", line, err)
 	}
@@ -100,14 +100,14 @@ func Holding(list []Mount, path string) (Mount, bool) {
 	ids := map[uint64]bool{}
 	for _, m := range list {
 		ids[m.ID] = true
-		if _, ok := below(m.Point, path); ok {
+		if _, ok := Below(m.Point, path); ok {
 			over[m.Parent] = append(over[m.Parent], m)
 		}
 	}
 	var at Mount
 	found := false
 	for _, m := range list {
-		if _, ok := below(m.Point, path); ok && !ids[m.Parent] {
+		if _, ok := Below(m.Point, path); ok && !ids[m.Parent] {
 			at, found = m, true
 			break
 		}
@@ -127,8 +127,8 @@ func Common(list []Mount, a, b string) (viaA, viaB string, ok bool) {
 	if !okA || !okB || inA.Dev != inB.Dev {
 		return "", "", false
 	}
-	relA, _ := below(inA.Point, a)
-	relB, _ := below(inB.Point, b)
+	relA, _ := Below(inA.Point, a)
+	relB, _ := Below(inB.Point, b)
 	fsA, fsB := filepath.Join(inA.Root, relA), filepath.Join(inB.Root, relB)
 	for _, m := range list {
 		if m.Dev != inA.Dev {
@@ -145,7 +145,7 @@ func Common(list []Mount, a, b string) (viaA, viaB string, ok bool) {
 
 // shows — путь к файлу файловой системы через это монтирование, если его не накрывает другое.
 func (m *Mount) shows(list []Mount, inFS string) (string, bool) {
-	rel, ok := below(m.Root, inFS)
+	rel, ok := Below(m.Root, inFS)
 	if !ok {
 		return "", false
 	}
@@ -154,8 +154,8 @@ func (m *Mount) shows(list []Mount, inFS string) (string, bool) {
 	return path, ok && top.ID == m.ID
 }
 
-// below — путь относительно папки, если он в ней.
-func below(dir, path string) (string, bool) {
+// Below — путь относительно папки, если он в ней.
+func Below(dir, path string) (string, bool) {
 	rel, err := filepath.Rel(dir, path)
 	return rel, err == nil && filepath.IsLocal(rel)
 }

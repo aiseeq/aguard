@@ -551,6 +551,13 @@ func startWatcherLoops(wg *sync.WaitGroup, ctx context.Context, a *app, watchers
 	startWatcherLoops(wg, ctx, a, watchers[1:])
 }
 
+func (a *app) restartJudge(ctx context.Context) *restart.Judge {
+	judge := restart.NewJudge(a.home)
+	judge.Wave = a.newWave(false)
+	judge.Wave.SetDryProbe(ctx, func() (string, error, bool) { return a.dryWaveProbe(ctx) })
+	return judge
+}
+
 // run — демон: наблюдатели в своих горутинах. Конфиг перечитывается каждый
 // проход; негодный заменяет последний годный. Не было и годного — проход
 // пропускается, пауза — по умолчанию.
@@ -571,8 +578,7 @@ func (a *app) run(ctx context.Context) error {
 	}
 	mw := memwatch.NewWatcher(a.reg)
 	defer a.closeWatcher(mw)
-	judge := restart.NewJudge(a.home) // общий разбор транскриптов для ответов cl и сжатия
-	judge.Wave = a.newWave(false)
+	judge := a.restartJudge(ctx) // общий разбор транскриптов для ответов cl и сжатия
 	initialCfg := config.Default(a.home)
 	if loadedCfg, err := a.config(); err != nil {
 		a.log.Warn("aguard restart: кеш будет сохраняться с интервалом по умолчанию", "err", err)

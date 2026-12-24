@@ -35,6 +35,10 @@ func TestParse(t *testing.T) {
 	if want := (Mount{ID: 36, Parent: 35, Dev: unix.Mkdev(98, 2), Root: "/a b", Point: `/mnt/x\y`, Source: "/dev/root disk"}); err != nil || got != want {
 		t.Fatalf("%+v %v", got, err)
 	}
+	// Неразрывный пробел и \r ядро не экранирует: поля делит только обычный пробел.
+	if got, err := Parse("36 35 98:2 /nb\u00a0sp/c\rr /m rw - xfs d rw"); err != nil || got.Root != "/nb\u00a0sp/c\rr" || got.Point != "/m" {
+		t.Fatalf("%+v %v", got, err)
+	}
 	for _, bad := range []string{"", "not-a-mountinfo-line", "x 0 1:2 / / rw", "1 x 1:2 / / rw", "1 0 1 / / rw", "1 0 1:x / / rw", "1 0 1:2 /"} {
 		if _, err := Parse(bad); err == nil {
 			t.Errorf("%q разобрана", bad)

@@ -304,17 +304,8 @@ func (p *pass) unready(u *unit, backup time.Time) (string, error) {
 	if reason, err := p.taskHolds(u); err != nil || reason != "" {
 		return reason, err
 	}
-	for i := range files {
-		f := &files[i]
-		if p.now.Sub(time.Unix(0, f.id.MTime)) < p.age {
-			return stayYoung, nil
-		}
-		if checked := p.state.Files[f.path]; f.transcript && (!checked.Match || checked.Identity != f.id) {
-			return stayUnchecked, nil
-		}
-		if p.opened[f.key] {
-			return stayOpen, nil
-		}
+	if reason := p.fileHolds(files); reason != "" {
+		return reason, nil
 	}
 	if p.live[u.session()] {
 		return stayLive, nil
@@ -335,6 +326,23 @@ func (p *pass) unready(u *unit, backup time.Time) (string, error) {
 		return stayBudget, nil
 	}
 	return "", nil
+}
+
+// fileHolds is the reason one of the files keeps its session: it is young, not compared yet or open.
+func (p *pass) fileHolds(files []unitFile) string {
+	for i := range files {
+		f := &files[i]
+		if p.now.Sub(time.Unix(0, f.id.MTime)) < p.age {
+			return stayYoung
+		}
+		if checked := p.state.Files[f.path]; f.transcript && (!checked.Match || checked.Identity != f.id) {
+			return stayUnchecked
+		}
+		if p.opened[f.key] {
+			return stayOpen
+		}
+	}
+	return ""
 }
 
 // taskHolds: a rollout goes only when its task is finished and shrunk by worker prune. Without the mark pruned
@@ -562,8 +570,8 @@ func (p *pass) compare(u *unit, leases []*lease, changed []int64, stored []Store
 	for _, s := range stored {
 		want[s.Path] = s
 	}
-	if sums, ok := p.state.Units[u.path].known(leases, changed, want); ok {
-		return sums, ""
+	if known, ok := p.state.Units[u.path].known(leases, changed, want); ok {
+		return known, ""
 	}
 	p.bytesRead += u.size()
 	for _, l := range leases {
