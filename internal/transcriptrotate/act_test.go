@@ -1054,7 +1054,11 @@ func TestChangeTimes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.release() //nolint:errcheck // чтение окончено
+	t.Cleanup(func() {
+		if err := l.release(); err != nil {
+			t.Error(err)
+		}
+	})
 	before := changeTimes([]*lease{l})
 	if err := os.Chmod(path, 0o400); err != nil {
 		t.Fatal(err)
