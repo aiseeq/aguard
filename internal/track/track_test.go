@@ -1848,7 +1848,11 @@ func TestRev2FailedStartKeepsRunSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer release()
+	t.Cleanup(func() {
+		if err := release(); err != nil {
+			t.Error(err)
+		}
+	})
 	if err := runWithTombs(t.Context(), cfg, -1, nil, nil, nil, lg); err == nil {
 		t.Fatal("second writer started under a held lock")
 	}
@@ -1960,10 +1964,14 @@ func TestLockWriterReleasedDespiteForkedCopy(t *testing.T) {
 	if !copied {
 		t.Fatal("дескриптор замка не найден")
 	}
-	release()
+	if err := release(); err != nil {
+		t.Fatal(err)
+	}
 	again, err := lockWriter(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	again()
+	if err := again(); err != nil {
+		t.Fatal(err)
+	}
 }
