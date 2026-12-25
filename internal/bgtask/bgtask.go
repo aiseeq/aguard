@@ -185,6 +185,7 @@ type cachedOrigin struct {
 type originFile struct {
 	info   os.FileInfo
 	offset int64
+	tail   []byte                // последние байты перед offset: по ним видно, что файл переписан на месте
 	calls  map[string]originCall // по id фоновой задачи
 }
 
@@ -194,6 +195,10 @@ type originCall struct {
 	auto  bool
 	at    int64
 }
+
+// tailSize — сколько байт перед смещением сверяется до дочитки: в них попадает конец последней записи с её uuid и
+// временем.
+const tailSize = 512
 
 // callWindow — вызов ищется сначала в стольких байтах по обе стороны от строки результата, затем по всему файлу.
 const callWindow = 8 << 20
@@ -255,7 +260,15 @@ func (c *OriginCache) index(file string, r *lineReader) (*originFile, error) {
 		return nil, fmt.Errorf("транскрипт %s: %w", file, err)
 	}
 	f := c.files[file]
-	if f == nil || !os.SameFile(f.info, info) || info.Size() < f.offset {
+	known := f != nil && os.SameFile(f.info, info) && info.Size() >= f.offset
+	if known && (info.Size() != f.info.Size() || !info.ModTime().Equal(f.info.ModTime())) {
+		tail, err := readTail(file, f.offset)
+		if err != nil {
+			return nil, err
+		}
+		known = bytes.Equal(tail, f.tail)
+	}
+	if !known {
 		f = &originFile{calls: map[string]originCall{}}
 		if c.files == nil {
 			c.files = map[string]*originFile{}
@@ -286,7 +299,29 @@ func (c *OriginCache) index(file string, r *lineReader) (*originFile, error) {
 		}
 		return true
 	})
+	if err != nil {
+		return f, err
+	}
+	f.tail, err = readTail(file, f.offset)
 	return f, err
+}
+
+// readTail — до tailSize байт файла перед offset; файл исчез или стал короче — сколько есть.
+func readTail(file string, offset int64) ([]byte, error) {
+	f, err := os.Open(file)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("транскрипт: %w", err)
+	}
+	defer f.Close()
+	tail := make([]byte, min(offset, tailSize))
+	n, err := f.ReadAt(tail, offset-int64(len(tail)))
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("транскрипт %s: %w", file, err)
+	}
+	return tail[:n], nil
 }
 
 // FindOrigin ищет вызов в беседе из пути вывода и в беседах из снимка процессов задачи; у каждой проверяет

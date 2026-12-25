@@ -111,3 +111,55 @@ func TestOriginReadReusesBuffer(t *testing.T) {
 		t.Errorf("на 16 МБ транскрипта выделено %d МиБ", n>>20)
 	}
 }
+
+// Транскрипт укоротили на месте, и до следующего поиска он вырос дальше прежнего: переписанная часть читается заново.
+func TestOriginRewrittenInPlaceAndGrown(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "project", "s1.jsonl")
+	cache := &OriginCache{}
+	memoFile(t, path, indexPad(5000)+indexCall(1)+indexResult(1))
+	memoFind(t, root, indexTask(1), cache, true, "cmd1")
+	memoFile(t, path, indexPad(100)+indexCall(2)+indexResult(2)+indexPad(9000))
+	memoFind(t, root, indexTask(2), cache, true, "cmd2")
+	if _, ok := cache.files[path].calls["b1"]; ok {
+		t.Error("в указателе остался вызов из переписанной части")
+	}
+}
+
+// Найденный вызов переписан другим той же длины, конец файла прежний: указатель файла строится заново.
+func TestOriginFoundCallRewritten(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "project", "s1.jsonl")
+	cache := &OriginCache{}
+	memoFile(t, path, indexCall(1)+indexResult(1)+indexPad(2*tailSize))
+	memoFind(t, root, indexTask(1), cache, true, "cmd1")
+	memoFile(t, path, indexCall(2)+indexResult(2)+indexPad(2*tailSize))
+	later := time.Now().Add(time.Minute)
+	if err := os.Chtimes(path, later, later); err != nil {
+		t.Fatal(err)
+	}
+	memoFind(t, root, indexTask(1), cache, false, "")
+	memoFind(t, root, indexTask(2), cache, true, "cmd2")
+}
+
+// Два результата с одним id: верен первый.
+func TestOriginFirstResultWins(t *testing.T) {
+	root := t.TempDir()
+	second := strings.Replace(indexResult(2), `"b2"`, `"b1"`, 1)
+	memoFile(t, filepath.Join(root, "project", "s1.jsonl"), indexCall(1)+indexResult(1)+indexCall(2)+second)
+	memoFind(t, root, indexTask(1), &OriginCache{}, true, "cmd1")
+}
+
+// Команда ищется рядом с результатом, а не с начала файла.
+func TestOriginCallReadsWindow(t *testing.T) {
+	root := t.TempDir()
+	memoFile(t, filepath.Join(root, "project", "s1.jsonl"), strings.Repeat(indexPad(1<<20), 24)+indexCall(1)+indexResult(1))
+	cache := &OriginCache{}
+	memoFind(t, root, indexTask(3), cache, false, "")
+	start, overhead := readChars(t)
+	memoFind(t, root, indexTask(1), cache, true, "cmd1")
+	end, _ := readChars(t)
+	if n := end - start - overhead; n > callWindow+2<<20 {
+		t.Errorf("ради одной команды прочитано %d МиБ", n>>20)
+	}
+}
