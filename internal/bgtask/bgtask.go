@@ -20,6 +20,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -162,10 +163,11 @@ type Origin struct {
 	Agent       string // id суб-агента, если задачу запустил он; пусто — сама сессия
 }
 
-// OriginCache keeps per-task transcript positions and found origins in memory.
-// It is intentionally in-memory: a daemon restart searches from the beginning.
+// OriginCache — указатель фоновых вызовов прочитанных транскриптов и уже найденные ответы. Файл читается один раз,
+// дальше только дописанное, сколько бы задач о нём ни спросили. Живёт в памяти: после перезапуска службы файлы
+// читаются с начала.
 type OriginCache struct {
-	files   map[originKey]map[string]originPosition
+	files   map[string]*originFile // по пути транскрипта
 	origins map[originKey]cachedOrigin
 }
 
@@ -179,12 +181,25 @@ type cachedOrigin struct {
 	info   os.FileInfo
 }
 
-type originPosition struct {
+// originFile — фоновые вызовы одного транскрипта, прочитанного до offset.
+type originFile struct {
 	info   os.FileInfo
 	offset int64
+	calls  map[string]originCall // по id фоновой задачи
 }
 
-// RetainTasks drops cached data belonging to tasks that are no longer running.
+// originCall — результат вызова, увёдшего задачу в фон; at — смещение его строки.
+type originCall struct {
+	useID string
+	auto  bool
+	at    int64
+}
+
+// callWindow — вызов ищется сначала в стольких байтах по обе стороны от строки результата, затем по всему файлу.
+const callWindow = 8 << 20
+
+// RetainTasks забывает ответы о завершённых задачах и указатели удалённых транскриптов. Указатель живого файла
+// остаётся: о нём спросит следующая задача той же беседы.
 func (c *OriginCache) RetainTasks(tasks []Task) {
 	if c == nil {
 		return
@@ -193,41 +208,16 @@ func (c *OriginCache) RetainTasks(tasks []Task) {
 	for _, t := range tasks {
 		active[originKey{t.ID, t.Output}] = struct{}{}
 	}
-	for id := range c.files {
-		if _, ok := active[id]; !ok {
-			delete(c.files, id)
-		}
-	}
 	for id := range c.origins {
 		if _, ok := active[id]; !ok {
 			delete(c.origins, id)
 		}
 	}
-}
-
-func (c *OriginCache) position(taskID originKey, file string) (int64, os.FileInfo, error) {
-	info, err := os.Stat(file)
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil, nil
+	for file := range c.files {
+		if _, err := os.Stat(file); errors.Is(err, os.ErrNotExist) {
+			delete(c.files, file)
+		}
 	}
-	if err != nil {
-		return 0, nil, fmt.Errorf("транскрипт %s: %w", file, err)
-	}
-	pos, ok := c.files[taskID][file]
-	if !ok || !os.SameFile(pos.info, info) || info.Size() < pos.offset {
-		return 0, info, nil
-	}
-	return pos.offset, info, nil
-}
-
-func (c *OriginCache) savePosition(taskID originKey, file string, info os.FileInfo, offset int64) {
-	if c.files == nil {
-		c.files = make(map[originKey]map[string]originPosition)
-	}
-	if c.files[taskID] == nil {
-		c.files[taskID] = make(map[string]originPosition)
-	}
-	c.files[taskID][file] = originPosition{info: info, offset: offset}
 }
 
 func (c *OriginCache) origin(key originKey) (Origin, bool, error) {
@@ -250,19 +240,64 @@ func (c *OriginCache) origin(key originKey) (Origin, bool, error) {
 		return o, true, nil
 	}
 	delete(c.origins, key)
-	delete(c.files[key], saved.file)
+	delete(c.files, saved.file)
 	return Origin{}, false, nil
 }
 
-// FindOrigin ищет вызов в беседе из пути вывода и в беседах из снимка процессов задачи; у каждой проверяет
-// транскрипт и суб-агентов.
-func FindOrigin(projects string, t *Task, cache *OriginCache) (Origin, error) {
-	key := originKey{t.ID, t.Output}
-	if cache != nil {
-		o, ok, err := cache.origin(key)
-		if err != nil || ok {
-			return o, err
+// index дочитывает транскрипт и возвращает его указатель; файла нет — nil.
+func (c *OriginCache) index(file string, r *lineReader) (*originFile, error) {
+	info, err := os.Stat(file)
+	if errors.Is(err, os.ErrNotExist) {
+		delete(c.files, file)
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("транскрипт %s: %w", file, err)
+	}
+	f := c.files[file]
+	if f == nil || !os.SameFile(f.info, info) || info.Size() < f.offset {
+		f = &originFile{calls: map[string]originCall{}}
+		if c.files == nil {
+			c.files = map[string]*originFile{}
 		}
+		c.files[file] = f
+	}
+	f.info = info
+	if info.Size() == f.offset {
+		return f, nil
+	}
+	parser := transcript.NewParser()
+	f.offset, err = r.each(file, f.offset, math.MaxInt64, []byte(`"backgroundTaskId":"`), func(line []byte, at int64) bool {
+		events, err := parser.Parse(line)
+		if err != nil { //nolint:error-masking,silent-error-handling // битая JSONL строка пропускается; ищем дальше
+			return true
+		}
+		for i := range events {
+			var res struct {
+				ID       string `json:"backgroundTaskId"`
+				TimedOut int64  `json:"timedOutAfterMs"`
+			}
+			if events[i].Role != transcript.Out || json.Unmarshal(events[i].Result, &res) != nil || res.ID == "" {
+				continue
+			}
+			if _, ok := f.calls[res.ID]; !ok { // первый результат главнее повтора
+				f.calls[res.ID] = originCall{useID: events[i].CallID, auto: res.TimedOut > 0, at: at}
+			}
+		}
+		return true
+	})
+	return f, err
+}
+
+// FindOrigin ищет вызов в беседе из пути вывода и в беседах из снимка процессов задачи; у каждой проверяет
+// транскрипт и суб-агентов, от недавно изменённых к старым: живая задача обычно запущена недавно.
+func FindOrigin(projects string, t *Task, cache *OriginCache) (Origin, error) {
+	if cache == nil {
+		cache = &OriginCache{}
+	}
+	key := originKey{t.ID, t.Output}
+	if o, ok, err := cache.origin(key); err != nil || ok {
+		return o, err
 	}
 	sessionDir := filepath.Dir(filepath.Dir(t.Output))
 	project, session := filepath.Base(filepath.Dir(sessionDir)), filepath.Base(sessionDir)
@@ -286,107 +321,114 @@ func FindOrigin(projects string, t *Task, cache *OriginCache) (Origin, error) {
 		if len(subs) == 0 {
 			paths = append(paths, subPattern)
 		} else {
-			files = append(files, subs...)
 			paths = append(paths, subs...)
+			files = append(files, newestFirst(subs)...)
 		}
 	}
-	for _, f := range files {
-		o, complete, err := findOriginInFile(f, key, cache)
+	var r lineReader
+	for _, file := range files {
+		f, err := cache.index(file, &r)
 		if err != nil {
 			return Origin{Paths: paths}, err
 		}
-		if o.Found {
-			o.Paths = paths
-			if strings.Contains(f, string(filepath.Separator)+"subagents"+string(filepath.Separator)) {
-				o.Agent = strings.TrimPrefix(strings.TrimSuffix(filepath.Base(f), ".jsonl"), "agent-")
-			}
-			if cache != nil && complete {
-				if cache.origins == nil {
-					cache.origins = make(map[originKey]cachedOrigin)
-				}
-				stored := o
-				stored.Paths = slices.Clone(o.Paths)
-				cache.origins[key] = cachedOrigin{origin: stored, file: f, info: cache.files[key][f].info}
-			}
-			return o, nil
+		if f == nil {
+			continue
 		}
+		call, ok := f.calls[t.ID]
+		if !ok {
+			continue
+		}
+		o := Origin{Found: true, Auto: call.auto, Paths: paths}
+		complete, err := findCall(file, call, &r, &o)
+		if err != nil {
+			return Origin{Paths: paths}, err
+		}
+		if strings.Contains(file, string(filepath.Separator)+"subagents"+string(filepath.Separator)) {
+			o.Agent = strings.TrimPrefix(strings.TrimSuffix(filepath.Base(file), ".jsonl"), "agent-")
+		}
+		if complete {
+			if cache.origins == nil {
+				cache.origins = make(map[originKey]cachedOrigin)
+			}
+			stored := o
+			stored.Paths = slices.Clone(o.Paths)
+			cache.origins[key] = cachedOrigin{origin: stored, file: file, info: f.info}
+		}
+		return o, nil
 	}
 	return Origin{Paths: paths}, nil
 }
 
-// findOriginInFile ищет результат задачи id, затем её вызов по tool_use id.
-func findOriginInFile(file string, key originKey, cache *OriginCache) (Origin, bool, error) {
-	id := key.id
-	complete := false
-	var o Origin
-	var useID string
-	from := int64(0)
-	var info os.FileInfo
-	if cache != nil {
-		var err error
-		from, info, err = cache.position(key, file)
-		if err != nil {
-			return o, false, err
-		}
-		if info == nil {
-			return o, false, nil
+// newestFirst — те же файлы от недавно изменённых к старым; исчезнувшие — в конце.
+func newestFirst(files []string) []string {
+	mod := make(map[string]time.Time, len(files))
+	for _, f := range files {
+		if info, err := os.Stat(f); err == nil {
+			mod[f] = info.ModTime()
 		}
 	}
-	parser := transcript.NewParser()
-	next, err := eachLine(file, from, []byte(`"backgroundTaskId":"`+id+`"`), func(line []byte) bool {
-		events, err := parser.Parse(line)
-		if err != nil { //nolint:error-masking,silent-error-handling // битая JSONL строка пропускается; ищем дальше
-			return true
-		}
-		var res struct {
-			ID       string `json:"backgroundTaskId"`
-			TimedOut int64  `json:"timedOutAfterMs"`
-		}
-		for i := range events {
-			event := &events[i]
-			if event.Role != transcript.Out || json.Unmarshal(event.Result, &res) != nil || res.ID != id {
-				continue
+	out := slices.Clone(files)
+	slices.SortStableFunc(out, func(a, b string) int { return mod[b].Compare(mod[a]) })
+	return out
+}
+
+// findCall дописывает в o команду и описание вызова по id его tool_use; false — вызова в файле ещё нет.
+func findCall(file string, call originCall, r *lineReader, o *Origin) (bool, error) {
+	for _, span := range [][2]int64{{max(0, call.at-callWindow), call.at + callWindow}, {0, math.MaxInt64}} {
+		found := false
+		parser := transcript.NewParser()
+		_, err := r.each(file, span[0], span[1], []byte(`"id":"`+call.useID+`"`), func(line []byte, _ int64) bool {
+			events, err := parser.Parse(line)
+			if err != nil { //nolint:error-masking,silent-error-handling // битая JSONL строка пропускается; ищем дальше
+				return true
 			}
-			o.Found, o.Auto, useID = true, res.TimedOut > 0, event.CallID
-			return false
-		}
-		return true
-	})
-	if cache != nil && info != nil {
-		cache.savePosition(key, file, info, next)
-	}
-	if err != nil || !o.Found {
-		return o, false, err
-	}
-	parser = transcript.NewParser()
-	_, err = eachLine(file, 0, []byte(`"id":"`+useID+`"`), func(line []byte) bool {
-		events, err := parser.Parse(line)
-		if err != nil { //nolint:error-masking,silent-error-handling // битая JSONL строка пропускается; ищем дальше
-			return true
-		}
-		for i := range events {
-			event := &events[i]
-			if event.Role == transcript.Cmd && event.CallID == useID {
+			for i := range events {
+				if events[i].Role != transcript.Cmd || events[i].CallID != call.useID {
+					continue
+				}
 				var input struct {
 					Command     string `json:"command"`
 					Description string `json:"description"`
 				}
-				if json.Unmarshal(event.Raw, &input) != nil {
+				if json.Unmarshal(events[i].Raw, &input) != nil {
 					return true
 				}
-				o.Description, o.Command = input.Description, input.Command
-				complete = true
+				o.Description, o.Command, found = input.Description, input.Command, true
 				return false
 			}
+			return true
+		})
+		if found || err != nil {
+			return found, err
 		}
-		return true
-	})
-	return o, complete, err
+	}
+	return false, nil
 }
 
-// eachLine читает с from, отдаёт fn строки с want и возвращает смещение после полных строк.
-// Если fn вернул false, смещение остаётся перед этой строкой. Последнюю строку без '\n' тоже проверяет.
-func eachLine(file string, from int64, want []byte, fn func([]byte) bool) (int64, error) {
+// lineReader читает строки файлов в одни и те же буферы: транскрипты занимают гигабайты, а нужны из них единицы строк.
+type lineReader struct {
+	r    *bufio.Reader
+	long []byte // строка длиннее буфера r
+}
+
+// next — следующая строка вместе с '\n'; живёт до следующего вызова. Последнюю строку без '\n' отдаёт с io.EOF.
+func (l *lineReader) next() ([]byte, error) {
+	line, err := l.r.ReadSlice('\n')
+	if !errors.Is(err, bufio.ErrBufferFull) {
+		return line, err
+	}
+	l.long = append(l.long[:0], line...)
+	for errors.Is(err, bufio.ErrBufferFull) {
+		line, err = l.r.ReadSlice('\n')
+		l.long = append(l.long, line...)
+	}
+	return l.long, err
+}
+
+// each читает строки, начинающиеся в [from, to), отдаёт fn те, где есть want, с их смещением и возвращает смещение
+// после полных строк. Если fn вернул false, смещение остаётся перед этой строкой. Последнюю строку без '\n' тоже
+// проверяет.
+func (l *lineReader) each(file string, from, to int64, want []byte, fn func(line []byte, at int64) bool) (int64, error) {
 	f, err := os.Open(file)
 	if errors.Is(err, os.ErrNotExist) {
 		return from, nil
@@ -398,14 +440,17 @@ func eachLine(file string, from int64, want []byte, fn func([]byte) bool) (int64
 	if _, err := f.Seek(from, io.SeekStart); err != nil {
 		return from, fmt.Errorf("транскрипт %s: %w", file, err)
 	}
-	r := bufio.NewReaderSize(f, 1<<20)
-	for {
-		line, err := r.ReadBytes('\n')
-		complete := len(line) > 0 && line[len(line)-1] == '\n'
-		if bytes.Contains(line, want) && !fn(line) {
+	if l.r == nil {
+		l.r = bufio.NewReaderSize(f, 1<<20)
+	} else {
+		l.r.Reset(f)
+	}
+	for from < to {
+		line, err := l.next()
+		if bytes.Contains(line, want) && !fn(bytes.Clone(line), from) {
 			return from, nil
 		}
-		if complete {
+		if len(line) > 0 && line[len(line)-1] == '\n' {
 			from += int64(len(line))
 		}
 		if errors.Is(err, io.EOF) {
@@ -415,6 +460,7 @@ func eachLine(file string, from int64, want []byte, fn func([]byte) bool) (int64
 			return from, fmt.Errorf("транскрипт %s: %w", file, err)
 		}
 	}
+	return from, nil
 }
 
 // Message — письмо сессии-владельцу об уведённой по таймауту задаче, одной строкой.
