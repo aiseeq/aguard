@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1843,11 +1844,11 @@ func TestRev2FailedStartKeepsRunSnapshot(t *testing.T) {
 	live := &Tracker{cfg: cfg, owners: ownerLog, log: lg, entries: map[string]*record.Entry{}, watched: map[string]string{}, started: time.Now()}
 	live.entries["/tmp/a"] = &record.Entry{Path: "/tmp/a", Born: time.Now().Add(-time.Hour)}
 	live.save(true)
-	lock, err := lockWriter(runDir)
+	release, err := lockWriter(runDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lock.Close()
+	defer release()
 	if err := runWithTombs(t.Context(), cfg, -1, nil, nil, nil, lg); err == nil {
 		t.Fatal("second writer started under a held lock")
 	}
@@ -1927,4 +1928,42 @@ func TestContainerMarkCleanupFailurePropagatesToFreshGroup(t *testing.T) {
 	if err := tr.restore(); !errors.Is(err, errFanMarkCleanup) {
 		t.Fatalf("container cleanup failure during restore did not request a fresh group: %v", err)
 	}
+}
+
+// Копию дескриптора замка на миг держит и процесс между fork и exec: после release слежение поднимается сразу.
+func TestLockWriterReleasedDespiteForkedCopy(t *testing.T) {
+	dir := t.TempDir()
+	release, err := lockWriter(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fds, err := filepath.Glob("/proc/self/fd/*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied := false
+	for _, link := range fds {
+		if target, err := os.Readlink(link); err != nil || target != filepath.Join(dir, "writer.lock") {
+			continue
+		}
+		fd, err := strconv.Atoi(filepath.Base(link))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dup, err := unix.Dup(fd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = unix.Close(dup) })
+		copied = true
+	}
+	if !copied {
+		t.Fatal("дескриптор замка не найден")
+	}
+	release()
+	again, err := lockWriter(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again()
 }

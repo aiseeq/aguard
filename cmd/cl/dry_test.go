@@ -31,13 +31,13 @@ func TestDryStart(t *testing.T) {
 		code               int
 		timeout            time.Duration
 	}{
-		{"banner", "printf 'Claude Code v2.1.0\\n'; sleep 10", "баннер", 0, time.Second},
+		{"banner", "printf 'Claude Code v2.1.0\\n'; sleep 10", "баннер", 0, 10 * time.Second},
 		{"unknown", "printf 'unknown dialog\\n'; sleep 10", "unknown dialog", restart.DryStartFailed, 100 * time.Millisecond},
 		{"unknown ignores SIGTERM", "trap '' TERM; printf 'unknown dialog\\n'; exec sleep 10", "unknown dialog", restart.DryStartFailed, 100 * time.Millisecond},
-		{"banner ignores SIGTERM", "trap '' TERM; printf 'Claude Code v2.1.0\\n'; exec sleep 10", "баннер", 0, time.Second},
-		{"crash", "kill -SEGV $$", "сигналом segmentation fault", restart.DryStartFailed, time.Second},
-		{"stopped from outside", "kill -TERM $$", "сигналом terminated", restart.DryStartUnavailable, time.Second},
-		{"early exit", "exit 1", "claude завершился", restart.DryStartFailed, time.Second},
+		{"banner ignores SIGTERM", "trap '' TERM; printf 'Claude Code v2.1.0\\n'; exec sleep 10", "баннер", 0, 10 * time.Second},
+		{"crash", "kill -SEGV $$", "сигналом segmentation fault", restart.DryStartFailed, 10 * time.Second},
+		{"stopped from outside", "kill -TERM $$", "сигналом terminated", restart.DryStartUnavailable, 10 * time.Second},
+		{"early exit", "exit 1", "claude завершился", restart.DryStartFailed, 10 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

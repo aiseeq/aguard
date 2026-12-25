@@ -179,7 +179,7 @@ func pollable(fd int, name string) (*os.File, error) {
 }
 
 // lockWriter — один писатель снимка и журнала: второй экземпляр затёр бы снимок своей неполной таблицей.
-func lockWriter(dir string) (*os.File, error) {
+func lockWriter(dir string) (release func(), err error) {
 	f, err := os.OpenFile(filepath.Join(dir, "writer.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("блокировка писателя: %w", err)
@@ -188,7 +188,11 @@ func lockWriter(dir string) (*os.File, error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("в %s уже пишет другой экземпляр: %w", dir, err)
 	}
-	return f, nil
+	return func() {
+		// Одного закрытия мало: копию дескриптора мог унаследовать процесс, который сейчас запускает другая горутина.
+		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+		_ = f.Close()
+	}, nil
 }
 
 // Run работает на паре дескрипторов до отмены ctx и закрывает её. Ошибка — сторож не поднялся или дальше работать не
@@ -250,11 +254,11 @@ func runWithTombs(ctx context.Context, cfg Config, fanFD int, fan *os.File, tomb
 	if err := os.MkdirAll(cfg.RunDir, 0o755); err != nil {
 		return fmt.Errorf("папка частого снимка: %w", err)
 	}
-	lock, err := lockWriter(cfg.RunDir)
+	release, err := lockWriter(cfg.RunDir)
 	if err != nil {
 		return err
 	}
-	defer lock.Close()
+	defer release()
 	if t.owners, err = openEventLog(filepath.Join(cfg.StateDir, record.OwnersFile), cfg.RotateBytes, lg); err != nil {
 		return err
 	}

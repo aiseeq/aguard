@@ -458,7 +458,7 @@ func TestSelinuxFighterNotRemoved(t *testing.T) {
 	tries := 0
 	r.w.stopFighter = func(context.Context, string) error {
 		tries++
-		time.Sleep(300 * time.Millisecond)
+		r.wait("первое письмо", func() bool { return len(r.letters) > 0 }) // иначе письмо о снятии сольётся с ним
 		return errors.New("worker сломан")
 	}
 	r.start()

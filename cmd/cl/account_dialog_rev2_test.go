@@ -68,7 +68,10 @@ var rv2FourItems = []string{"Exit Claude Code", "Change login", "Copy to a@examp
 var rv2ThreeItems = []string{"Exit Claude Code", "Change login",
 	"Continue, and don't ask again for b@example.com → a@example.com"}
 
-func rv2Run(t *testing.T, items []string, style string, redraw func(int, int, []string, string) string) rv2Result {
+const rv2Closed = "\x1b[2J\x1b[HClaude Code v2.1.340\r\n❯ "
+
+// rv2Run — окно с пунктами items; на стрелку оно отвечает redraw, на Enter — afterEnter.
+func rv2Run(t *testing.T, items []string, style, afterEnter string, redraw func(int, int, []string, string) string) rv2Result {
 	t.Helper()
 	reader, writer, err := os.Pipe()
 	if err != nil {
@@ -116,7 +119,7 @@ func rv2Run(t *testing.T, items []string, style string, redraw func(int, int, []
 					mu.Lock()
 					result.entered = sel
 					mu.Unlock()
-					_, _ = serialWrite(w, []byte("\x1b[2J\x1b[HClaude Code v2.1.340\r\n❯ "))
+					_, _ = serialWrite(w, []byte(afterEnter))
 				default:
 					pending = pending[1:]
 				}
@@ -137,7 +140,7 @@ func TestAccountDialogIndentedFramesChooseOnlyPersistentContinue(t *testing.T) {
 			for redrawName, redraw := range map[string]func(int, int, []string, string) string{"colored": rv2Colored, "cursor-only": rv2Minimal} {
 				t.Run(style+"/"+itemCount+"/"+redrawName, func(t *testing.T) {
 					t.Parallel()
-					got := rv2Run(t, items, style, redraw)
+					got := rv2Run(t, items, style, rv2Closed, redraw)
 					if redrawName == "cursor-only" {
 						if !got.detected || got.entered != -1 || got.downs != 1 {
 							t.Fatalf("без видимого текста выбранного пункта Enter запрещён: %+v", got)
@@ -335,10 +338,30 @@ func TestAccountDialogQuotedFieldRedrawsNeverEnter(t *testing.T) {
 	}
 }
 
+// Enter нажат, а окно осталось: в журнале — неудача, а не «сам выбрал».
+func TestAccountDialogStillOpenAfterEnterIsNotConfirmed(t *testing.T) {
+	t.Parallel()
+	for name, afterEnter := range map[string]string{"тишина": "", "то же окно": rv2Frame(rv2FourItems, "spaces"),
+		"подсказка": "To add it, press ↓ to Yes, then Enter\r\n"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			got := rv2Run(t, rv2FourItems, "spaces", afterEnter, rv2Colored)
+			if got.entered != len(rv2FourItems)-1 || len(got.notes) == 0 {
+				t.Fatalf("Enter не дошёл или журнал пуст: %+v", got)
+			}
+			for _, n := range got.notes {
+				if strings.Contains(n, "сам выбрал") {
+					t.Fatalf("окно не ушло, а в журнале выбор: %q", got.notes)
+				}
+			}
+		})
+	}
+}
+
 func TestAccountDialogDoesNotEnterWhenFinalHighlightDisagrees(t *testing.T) {
 	t.Parallel()
 	items := rv2FourItems
-	got := rv2Run(t, items, "spaces", func(prev, next int, items []string, _ string) string {
+	got := rv2Run(t, items, "spaces", rv2Closed, func(prev, next int, items []string, _ string) string {
 		if next == len(items)-1 {
 			return "\x1b[1B\x1b[38;2;177;185;249m❯ Copy to a@example.com and continue\x1b[39m\r\n"
 		}

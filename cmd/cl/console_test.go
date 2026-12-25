@@ -200,3 +200,13 @@ func TestTypeIntoNoConsole(t *testing.T) {
 		t.Errorf("журнал: %q %v", data, err)
 	}
 }
+
+// Рабочие сроки: Enter раньше чем через 0,4 с после текста TUI мог бы принять за часть вставки (проба в tmux 26.10),
+// тесты же берут свои короткие.
+func TestDefaultPauses(t *testing.T) {
+	want := pauses{selectWait: 10 * time.Second, focusWait: 3 * time.Second, enterWait: time.Second,
+		settle: 500 * time.Millisecond, retryPause: time.Second, beforeEnter: 400 * time.Millisecond}
+	if got := (&console{}).pace(); got != want {
+		t.Fatalf("сроки консоли: %+v, нужны %+v", got, want)
+	}
+}
