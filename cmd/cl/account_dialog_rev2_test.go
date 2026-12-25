@@ -70,9 +70,6 @@ var rv2ThreeItems = []string{"Exit Claude Code", "Change login",
 
 func rv2Run(t *testing.T, items []string, style string, redraw func(int, int, []string, string) string) rv2Result {
 	t.Helper()
-	oldWait, oldSettle, oldEnter := trustSelectWait, trustSettle, trustEnterWait
-	trustSelectWait, trustSettle, trustEnterWait = 700*time.Millisecond, 10*time.Millisecond, 300*time.Millisecond
-	t.Cleanup(func() { trustSelectWait, trustSettle, trustEnterWait = oldWait, oldSettle, oldEnter })
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -81,7 +78,7 @@ func rv2Run(t *testing.T, items []string, style string, redraw func(int, int, []
 	defer writer.Close()
 	var mu sync.Mutex
 	result := rv2Result{entered: -1}
-	c := &console{master: writer, note: func(s string) { mu.Lock(); result.notes = append(result.notes, s); mu.Unlock() }}
+	c := &console{pauses: &pauses{selectWait: 700 * time.Millisecond, settle: 10 * time.Millisecond, enterWait: 300 * time.Millisecond}, master: writer, note: func(s string) { mu.Lock(); result.notes = append(result.notes, s); mu.Unlock() }}
 	got := make(chan trustWindow, 4)
 	w := newTrustWatch("", nil, func(win trustWindow) { got <- win })
 	defer w.close()
@@ -134,10 +131,12 @@ func rv2Run(t *testing.T, items []string, style string, redraw func(int, int, []
 }
 
 func TestAccountDialogIndentedFramesChooseOnlyPersistentContinue(t *testing.T) {
+	t.Parallel()
 	for _, style := range []string{"spaces", "gsep"} {
 		for itemCount, items := range map[string][]string{"4": rv2FourItems, "3": rv2ThreeItems} {
 			for redrawName, redraw := range map[string]func(int, int, []string, string) string{"colored": rv2Colored, "cursor-only": rv2Minimal} {
 				t.Run(style+"/"+itemCount+"/"+redrawName, func(t *testing.T) {
+					t.Parallel()
 					got := rv2Run(t, items, style, redraw)
 					if redrawName == "cursor-only" {
 						if !got.detected || got.entered != -1 || got.downs != 1 {
@@ -160,9 +159,7 @@ func TestAccountDialogIndentedFramesChooseOnlyPersistentContinue(t *testing.T) {
 }
 
 func TestAccountDialogQuotedConversationNeverEntersAndCanRecover(t *testing.T) {
-	oldWait, oldSettle := trustSelectWait, trustSettle
-	trustSelectWait, trustSettle = 120*time.Millisecond, 10*time.Millisecond
-	defer func() { trustSelectWait, trustSettle = oldWait, oldSettle }()
+	t.Parallel()
 	for name, titlePrefix := range map[string]string{"assistant": "  ", "tool": "  ⎿  "} {
 		t.Run(name, func(t *testing.T) {
 			reader, writer, err := os.Pipe()
@@ -171,7 +168,7 @@ func TestAccountDialogQuotedConversationNeverEntersAndCanRecover(t *testing.T) {
 			}
 			defer reader.Close()
 			defer writer.Close()
-			c := &console{master: writer}
+			c := &console{master: writer, pauses: &pauses{selectWait: 120 * time.Millisecond, settle: 10 * time.Millisecond, enterWait: defaultPauses.enterWait}}
 			detected := make(chan trustWindow, 4)
 			var w *trustWatch
 			w = newTrustWatch("", nil, func(win trustWindow) {
@@ -250,9 +247,7 @@ func TestAccountDialogQuotedConversationNeverEntersAndCanRecover(t *testing.T) {
 }
 
 func TestAccountDialogQuotedFieldRedrawsNeverEnter(t *testing.T) {
-	oldWait, oldSettle, oldEnter := trustSelectWait, trustSettle, trustEnterWait
-	trustSelectWait, trustSettle, trustEnterWait = 350*time.Millisecond, 10*time.Millisecond, 200*time.Millisecond
-	defer func() { trustSelectWait, trustSettle, trustEnterWait = oldWait, oldSettle, oldEnter }()
+	t.Parallel()
 	redraws := map[string]string{
 		"no redraw":                  "",
 		"only cursor down":           "\x1b[1B",
@@ -263,13 +258,14 @@ func TestAccountDialogQuotedFieldRedrawsNeverEnter(t *testing.T) {
 	for _, prefix := range []string{"  ", "  ⎿  "} {
 		for name, redraw := range redraws {
 			t.Run(strings.TrimSpace(prefix)+"/"+name, func(t *testing.T) {
+				t.Parallel()
 				reader, writer, err := os.Pipe()
 				if err != nil {
 					t.Fatal(err)
 				}
 				var mu sync.Mutex
 				downs, enters := 0, 0
-				c := &console{master: writer}
+				c := &console{master: writer, pauses: &pauses{selectWait: 350 * time.Millisecond, settle: 10 * time.Millisecond, enterWait: 200 * time.Millisecond}}
 				var w *trustWatch
 				done := make(chan struct{}, 1)
 				w = newTrustWatch("", nil, func(win trustWindow) {
@@ -340,6 +336,7 @@ func TestAccountDialogQuotedFieldRedrawsNeverEnter(t *testing.T) {
 }
 
 func TestAccountDialogDoesNotEnterWhenFinalHighlightDisagrees(t *testing.T) {
+	t.Parallel()
 	items := rv2FourItems
 	got := rv2Run(t, items, "spaces", func(prev, next int, items []string, _ string) string {
 		if next == len(items)-1 {
@@ -353,6 +350,7 @@ func TestAccountDialogDoesNotEnterWhenFinalHighlightDisagrees(t *testing.T) {
 }
 
 func TestAccountDialogCannotConfirmFromCursorPositionAlone(t *testing.T) {
+	t.Parallel()
 	if accountDialogCanConfirm(false, rv2FourItems, len(rv2FourItems)-1) {
 		t.Fatal("a cursor position without a visible selected line must not authorize Enter")
 	}

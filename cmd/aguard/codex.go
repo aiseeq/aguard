@@ -302,7 +302,8 @@ func codexLock(path string) (release func(), err error) {
 		return nil, errors.Join(fmt.Errorf("блокировка codex: %w", err), closeErr)
 	}
 	return func() {
-		if err := f.Close(); err != nil { // закрытие снимает flock
+		// Одного закрытия мало: копию дескриптора мог унаследовать процесс, который сейчас запускает другая горутина.
+		if err := errors.Join(syscall.Flock(int(f.Fd()), syscall.LOCK_UN), f.Close()); err != nil {
 			fmt.Fprintln(os.Stderr, "aguard codex: блокировка:", err)
 		}
 	}, nil

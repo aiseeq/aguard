@@ -123,8 +123,10 @@ func shortDenials(t *testing.T, log string, n int) []shortDenial {
 // П. 1: каждая программа цикла вышла раньше записи журнала. Команда остановлена, боец и соседняя команда живы, на
 // двадцати отказах боец снят; отказ чужой rg в общую серию не попадает.
 func TestSelinuxShortLivedCulprit(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ denials, removed int }{{1, 0}, {19, 0}, {60, 1}} {
 		t.Run(strconv.Itoa(tc.denials), func(t *testing.T) {
+			t.Parallel()
 			r := newSelinuxRig(t, selinuxFighter1, nil)
 			r.w.journal.since = time.Now()
 			command, log := shortLived(t)
@@ -187,6 +189,7 @@ func seriesDenials(t *testing.T, r *selinuxRig) (total int64) {
 
 // Команды бойца завершились сами раньше записи журнала: причины он не видел, поэтому вторая — не повтор. Одно письмо на серию.
 func TestSelinuxEndedCommandsKeepFighter(t *testing.T) {
+	t.Parallel()
 	r := newSelinuxRig(t, selinuxFighter1, nil)
 	r.w.journal.since = time.Now()
 	dir := t.TempDir()
@@ -220,6 +223,7 @@ func TestSelinuxEndedCommandsKeepFighter(t *testing.T) {
 // П. 1 и 4: слежение включилось позже запуска команды и её корня не знает. После остановки отказы вышедших программ всё
 // равно остаются в её серии.
 func TestSelinuxShortLivedTrackedLate(t *testing.T) {
+	t.Parallel()
 	r := newSelinuxRig(t, selinuxSession, nil)
 	r.w.journal.since = time.Now()
 	command, log := shortLived(t)
@@ -249,6 +253,7 @@ func TestSelinuxShortLivedTrackedLate(t *testing.T) {
 
 // Команда пережила остановку: попыток не больше трёх, потом письмо, что не вышло. Причина пишется один раз.
 func TestSelinuxStopRetriesLimited(t *testing.T) {
+	t.Parallel()
 	r := newSelinuxRig(t, selinuxSession, nil)
 	tree := testutil.StartAgentTree(t, "sleep 89; true")
 	root, _, pid := selinuxCommand(t, tree.Commands[0])
@@ -277,6 +282,7 @@ func TestSelinuxStopRetriesLimited(t *testing.T) {
 
 // П. 1: без слежения отказы вышедших программ разных сессий не глушат друг друга.
 func TestSelinuxUnknownCulpritsNotSilenced(t *testing.T) {
+	t.Parallel()
 	r := newSelinuxRig(t, selinuxSession, nil)
 	r.start()
 	r.deny("rg", 1<<30)
@@ -334,6 +340,7 @@ func findSleep(t *testing.T, seconds string) (int, string) {
 
 // П. 2: процесс из сеанса с вышедшим лидером тоже остановлен.
 func TestSelinuxStopsOrphanedSession(t *testing.T) {
+	t.Parallel()
 	seconds := fmt.Sprintf("87.%d", os.Getpid()) // срок свой у каждого прогона: процесс ищется по всей машине
 	testutil.StartAgentTree(t, strings.Replace(orphanedSession, "SECONDS", seconds, 1))
 	pid, start := findSleep(t, seconds)
@@ -348,6 +355,7 @@ func TestSelinuxStopsOrphanedSession(t *testing.T) {
 
 // П. 3: причина остановки видна в выводе команды — и в трубе, и в файле.
 func TestSelinuxTellsCommand(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name, redirect string
 		pipe           bool
@@ -385,6 +393,7 @@ func TestSelinuxTellsCommand(t *testing.T) {
 
 // П. 4: отказ другой программы той же команды, разобранный после остановки, — хвост её серии.
 func TestSelinuxTailOfStoppedCommand(t *testing.T) {
+	t.Parallel()
 	r := newSelinuxRig(t, selinuxSession, nil)
 	tree := testutil.StartAgentTree(t, "sleep 86; true")
 	root, _, pid := selinuxCommand(t, tree.Commands[0])
@@ -398,6 +407,7 @@ func TestSelinuxTailOfStoppedCommand(t *testing.T) {
 
 // П. 5: двадцать отказов, идущих реже раза в минуту, — не серия.
 func TestSelinuxSparseDenialsKeepFighter(t *testing.T) {
+	t.Parallel()
 	r := newSelinuxRig(t, selinuxFighter1, nil)
 	tree := testutil.StartAgentTree(t, "sleep 88; true")
 	_, _, pid := selinuxCommand(t, tree.Commands[0])

@@ -26,9 +26,20 @@ import (
 	"golang.org/x/term"
 )
 
-// typePause — между текстом и Enter: пачку байт с \r на конце TUI мог бы принять за вставку (проба в tmux
-// 26.10: «/clear», 0,4 с, «\r» — команда).
-var typePause = 400 * time.Millisecond
+// pauses — сроки набора и окон запуска; свои задают только тесты.
+type pauses struct {
+	selectWait  time.Duration // подтверждение выбора «Yes»
+	focusWait   time.Duration
+	enterWait   time.Duration
+	settle      time.Duration
+	retryPause  time.Duration // перед повторным Down после явной подсказки Claude Code
+	beforeEnter time.Duration // между текстом и Enter: пачку байт с \r на конце TUI мог бы принять за вставку (проба в tmux 26.10: «/clear», 0,4 с, «\r» — команда)
+}
+
+var defaultPauses = pauses{
+	selectWait: 10 * time.Second, focusWait: 3 * time.Second, enterWait: time.Second,
+	settle: 500 * time.Millisecond, retryPause: time.Second, beforeEnter: 400 * time.Millisecond,
+}
 
 const (
 	// drainTimeout — сколько ждать остаток вывода claude после его выхода: последний кадр экрана.
@@ -60,6 +71,15 @@ type console struct {
 	noted atomic.Bool
 	// trustProcessed — test synchronization after trustWatch has examined output from the PTY.
 	trustProcessed func()
+	// pauses — сроки этой консоли; nil — defaultPauses.
+	pauses *pauses
+}
+
+func (c *console) pace() pauses {
+	if c.pauses == nil {
+		return defaultPauses
+	}
+	return *c.pauses
 }
 
 // openConsole — консоль на терминале cl; ввод не терминал (cl из скрипта) — nil: claude получает терминал напрямую.
@@ -308,13 +328,13 @@ func accountDialogScreenText(raw []byte) bool {
 
 // confirmAccountDialog walks the visible options and confirms only the persistent Continue choice.
 func (c *console) confirmAccountDialog(w *trustWatch) {
-	deadline := time.NewTimer(trustSelectWait)
+	deadline := time.NewTimer(c.pace().selectWait)
 	defer deadline.Stop()
 	w.selectMu.Lock()
 	items, frameOK := parseAccountDialog(w.accountBuf)
 	w.selectMu.Unlock()
 	if !frameOK {
-		c.failAccountDialog(w, trustSelectWait)
+		c.failAccountDialog(w, c.pace().selectWait)
 		return
 	}
 	w.selectMu.Lock()
@@ -336,18 +356,18 @@ func (c *console) confirmAccountDialog(w *trustWatch) {
 		w.finishAccountDialog()
 		return
 	}
-	timer := time.NewTimer(trustEnterWait)
+	timer := time.NewTimer(c.pace().enterWait)
 	defer timer.Stop()
 	select {
 	case result := <-entered:
 		w.stopSelecting(entered)
 		if result != trustSelectionGone {
-			c.failAccountDialog(w, trustEnterWait)
+			c.failAccountDialog(w, c.pace().enterWait)
 			return
 		}
 	case <-timer.C:
 		w.stopSelecting(entered)
-		c.failAccountDialog(w, trustEnterWait)
+		c.failAccountDialog(w, c.pace().enterWait)
 		return
 	case <-w.stop:
 		w.stopSelecting(entered)
@@ -368,7 +388,7 @@ func (c *console) walkAccountDialogChoices(w *trustWatch, items []string, deadli
 	selectedRow := 0 // экранный снимок начинается с Exit выделенного
 	for steps := 0; selectedRow < len(items)-1 && steps < maxAccountDialogSteps; steps++ {
 		if steps > 0 {
-			time.Sleep(trustSettle)
+			time.Sleep(c.pace().settle)
 		}
 		event := c.armTrustSelection(w, nil, false, false, nil)
 		if err := c.write(keyDown); err != nil {
@@ -382,26 +402,26 @@ func (c *console) walkAccountDialogChoices(w *trustWatch, items []string, deadli
 			w.selectMu.Unlock()
 			w.stopSelecting(event)
 			if result != trustSelectionRedrawn {
-				c.failAccountDialog(w, trustSelectWait)
+				c.failAccountDialog(w, c.pace().selectWait)
 				return false, nil
 			}
 			nextRow := selectedRow + 1
 			lineSelected := accountDialogSelectedLine(trustScreenText(redraw), items[nextRow])
 			if !lineSelected {
-				c.failAccountDialog(w, trustSelectWait)
+				c.failAccountDialog(w, c.pace().selectWait)
 				return false, nil
 			}
 			selectedRow = nextRow // строка выбранного пункта видна прямо в перерисовке
 			if selectedRow == len(items)-1 {
 				if !accountDialogCanConfirm(lineSelected, items, selectedRow) {
-					c.failAccountDialog(w, trustSelectWait)
+					c.failAccountDialog(w, c.pace().selectWait)
 					return false, nil
 				}
 				return true, nil
 			}
 		case <-deadline.C:
 			w.stopSelecting(event)
-			c.failAccountDialog(w, trustSelectWait)
+			c.failAccountDialog(w, c.pace().selectWait)
 			return false, nil
 		case <-w.stop:
 			w.stopSelecting(event)
@@ -409,7 +429,7 @@ func (c *console) walkAccountDialogChoices(w *trustWatch, items []string, deadli
 			return false, nil
 		}
 	}
-	c.failAccountDialog(w, trustSelectWait)
+	c.failAccountDialog(w, c.pace().selectWait)
 	return false, nil
 }
 
@@ -557,7 +577,7 @@ func (c *console) typeLine(text string) error {
 	if err := c.write(text); err != nil {
 		return err
 	}
-	time.Sleep(typePause)
+	time.Sleep(c.pace().beforeEnter)
 	if err := c.write("\r"); err != nil {
 		return err
 	}

@@ -7,7 +7,9 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -80,9 +82,49 @@ func TestCodexReadAllMarksApprovalCheckUnavailable(t *testing.T) {
 	}
 }
 
+// Копию дескриптора замка на миг держит и чужой процесс между fork и exec: замок снимает release, а не последнее
+// закрытие, иначе следующий проход пропускается зря.
+func TestCodexLockReleasedDespiteForkedCopy(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pass.lock")
+	release, err := codexLock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied := false
+	for _, e := range fds {
+		if target, err := os.Readlink("/proc/self/fd/" + e.Name()); err != nil || target != path {
+			continue
+		}
+		fd, err := strconv.Atoi(e.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dup, err := syscall.Dup(fd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = syscall.Close(dup) })
+		copied = true
+	}
+	if !copied {
+		t.Fatal("дескриптор замка не найден")
+	}
+	release()
+	again, err := codexLock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again()
+}
+
 // Сквозной проход на подставном app-server (testdata/fake-codex): readCodex через akit/codexlimit, три окна —
 // быстрый расход (warn, затем full), медленный (уведомлений нет), без досрочного сброса (строка журнала).
 func TestCodexFakeAppServer(t *testing.T) {
+	t.Parallel()
 	fake := fakeCodexPath(t)
 	start := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
 	resets := start.Add(6 * 24 * time.Hour)
@@ -99,14 +141,13 @@ func TestCodexFakeAppServer(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
 			var logs strings.Builder
 			a := &app{home: dir, stateDir: filepath.Join(dir, "state"), log: slog.New(slog.NewTextHandler(&logs, nil))}
 			if err := os.MkdirAll(a.dir("codex"), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			answer := filepath.Join(dir, "answer.json")
-			t.Setenv("FAKE_CODEX_ANSWER", answer)
 			at := start
 			noArming(a)
 			a.codexRead = func(ctx context.Context, codex, home string, _ time.Time) (codexwatch.Reading, error) {
@@ -114,6 +155,7 @@ func TestCodexFakeAppServer(t *testing.T) {
 			}
 			cfg := oneAccount(dir)
 			cfg.Mode, cfg.Codex, cfg.Lead = codexwatch.ModeLog, fake, "lead"
+			answer := fakeAnswerPath(t, cfg)
 			for ; at.Before(start.Add(8 * time.Hour)); at = at.Add(30 * time.Minute) {
 				writeFakeAnswer(t, answer, min(100, float64(int(70+tc.perHour*at.Sub(start).Hours()))), resets, tc.credits)
 				if err := a.codexRound(context.Background(), &cfg, false); err != nil {
@@ -143,6 +185,7 @@ func TestCodexFakeAppServer(t *testing.T) {
 
 // Подставной app-server, живой лид: письмо 1 о быстром расходе и фактическое письмо «100%» приходят в сокет по одному разу и по порядку.
 func TestCodexWarnAndFullDelivered(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	var logs strings.Builder
 	a := &app{home: dir, stateDir: filepath.Join(dir, "state"), log: slog.New(slog.NewTextHandler(&logs, nil))}
@@ -150,8 +193,6 @@ func TestCodexWarnAndFullDelivered(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := liveLead(t, a)
-	answer := filepath.Join(dir, "answer.json")
-	t.Setenv("FAKE_CODEX_ANSWER", answer)
 	start := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
 	resets := start.Add(6 * 24 * time.Hour)
 	at := start
@@ -161,6 +202,7 @@ func TestCodexWarnAndFullDelivered(t *testing.T) {
 	}
 	cfg := oneAccount(dir)
 	cfg.Mode, cfg.Codex, cfg.Lead = codexwatch.ModeAlert, fakeCodexPath(t), "lead"
+	answer := fakeAnswerPath(t, cfg)
 	for ; at.Before(start.Add(8 * time.Hour)); at = at.Add(30 * time.Minute) {
 		writeFakeAnswer(t, answer, min(100, float64(int(70+4.5*at.Sub(start).Hours()))), resets, 1)
 		if err := a.codexRound(context.Background(), &cfg, false); err != nil {
@@ -209,6 +251,16 @@ func fakeCodexPath(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return fake
+}
+
+// fakeAnswerPath — файл ответа fake-codex в CODEX_HOME первой учётки: переменная окружения одна на все тесты, а папка своя.
+func fakeAnswerPath(t *testing.T, cfg codexwatch.Config) string {
+	t.Helper()
+	home := cfg.Accounts[0].Home
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(home, "answer.json")
 }
 
 // writeFakeAnswer — ответ подставного app-server на чтение лимита; обычная работа разрешена, пока used < 100.

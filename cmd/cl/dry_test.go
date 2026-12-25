@@ -25,6 +25,7 @@ import (
 )
 
 func TestDryStart(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	for _, tc := range []struct {
 		name, script, want string
 		code               int
@@ -39,7 +40,7 @@ func TestDryStart(t *testing.T) {
 		{"early exit", "exit 1", "claude завершился", restart.DryStartFailed, time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+			t.Parallel()
 			home := t.TempDir()
 			bin := filepath.Join(home, "fake")
 			if err := os.WriteFile(bin, []byte("#!/bin/sh\n"+tc.script+"\n"), 0700); err != nil {

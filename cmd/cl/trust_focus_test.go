@@ -40,11 +40,11 @@ func trustFiles(t *testing.T, dir string) (frame, focus, selected, hint string) 
 // readKey — sh: прочесть n байт ввода за срок s; пусто — ничего не пришло.
 const readKey = `key() { timeout --foreground "$2" dd bs=1 count="$1" 2>/dev/null | od -An -tx1 | tr -d ' \n'; }; `
 
-func runTrustScript(t *testing.T, dir, script string, args ...string) (*screen, []string) {
-	return runTrustScriptMarked(t, dir, script, "", args...)
+func runTrustScript(t *testing.T, pace *pauses, dir, script string, args ...string) (*screen, []string) {
+	return runTrustScriptMarked(t, pace, dir, script, "", args...)
 }
 
-func runTrustScriptMarked(t *testing.T, dir, script, markerNote string, args ...string) (*screen, []string) {
+func runTrustScriptMarked(t *testing.T, pace *pauses, dir, script, markerNote string, args ...string) (*screen, []string) {
 	t.Helper()
 	typer, tty, shown := outerTerminal(t)
 	var mu sync.Mutex
@@ -60,6 +60,7 @@ func runTrustScriptMarked(t *testing.T, dir, script, markerNote string, args ...
 			}
 		}
 	})
+	c.pauses = pace
 	if markerNote == "processed" {
 		c.trustProcessed = func() {
 			if err := os.WriteFile(marker, nil, 0o600); err != nil {
@@ -91,14 +92,13 @@ func runTrustScriptMarked(t *testing.T, dir, script, markerNote string, args ...
 
 // Down — только после кадра фокуса: окно без «❯» ещё не принимает клавиши.
 func TestTrustDownWaitsForFocus(t *testing.T) {
-	setTrustTiming(t, 10*time.Second, 20*time.Millisecond)
-	trustFocusWait = 3 * time.Second
-	oldEnterWait := trustEnterWait
-	trustEnterWait = 20 * time.Millisecond
-	t.Cleanup(func() { trustEnterWait = oldEnterWait })
+	t.Parallel()
+	pace := trustPauses(10*time.Second, 20*time.Millisecond)
+	pace.focusWait = 3 * time.Second
+	pace.enterWait = 20 * time.Millisecond
 	dir := filepath.Join(t.TempDir(), "shared")
 	frame, focus, selected, _ := trustFiles(t, dir)
-	shown, notes := runTrustScript(t, dir,
+	shown, notes := runTrustScript(t, pace, dir,
 		`cat "$0"; key 32 2 >/dev/null; k=$(key 3 1); [ -z "$k" ] || { echo "DONE-EARLY-$k"; exit 0; }; `+
 			`cat "$1"; k=$(key 3 5); [ "$k" = 1b5b42 ] || { echo "DONE-NO-DOWN-$k"; exit 0; }; `+
 			`cat "$2"; v=$(key 1 5); [ "$v" = 0d ] || { echo "DONE-NO-ENTER-$v"; exit 0; }; sleep 0.05; echo DONE-OK`,
@@ -114,13 +114,14 @@ func TestTrustDownWaitsForFocus(t *testing.T) {
 // Enter не принят (после него снова подсказка и «❯ No») — cl повторяет Down и Enter, а «подтвердил» пишет только
 // после окна, которое ушло.
 func TestTrustRetriesWhenEnterNotTaken(t *testing.T) {
-	setTrustTiming(t, 15*time.Second, 20*time.Millisecond)
+	t.Parallel()
+	pace := trustPauses(15*time.Second, 20*time.Millisecond)
 	// Тест подаёт подсказку повтора через PTY после чтения Enter. Длинное окно
 	// ожидания не даёт задержке планировщика превратить подсказку в ложное подтверждение.
-	trustEnterWait = 5 * time.Second
+	pace.enterWait = 5 * time.Second
 	dir := filepath.Join(t.TempDir(), "shared")
 	frame, focus, selected, hint := trustFiles(t, dir)
-	shown, notes := runTrustScript(t, dir,
+	shown, notes := runTrustScript(t, pace, dir,
 		`cat "$0" "$1"; key 32 2 >/dev/null; k=$(key 3 5); [ "$k" = 1b5b42 ] || { echo "DONE-NO-DOWN-$k"; exit 0; }; `+
 			`cat "$2"; v=$(key 1 5); [ "$v" = 0d ] || { echo "DONE-NO-ENTER-$v"; exit 0; }; `+
 			`cat "$3" "$1"; k=$(key 3 10); [ "$k" = 1b5b42 ] || { echo "DONE-NO-RETRY-$k"; exit 0; }; `+
@@ -137,16 +138,17 @@ func TestTrustRetriesWhenEnterNotTaken(t *testing.T) {
 
 // Курсор поля ввода после закрытия окна не означает, что выбор «Yes» не встал.
 func TestTrustEnterIgnoresInputCursor(t *testing.T) {
-	setTrustTiming(t, 10*time.Second, 20*time.Millisecond)
-	trustFocusWait = 3 * time.Second
-	trustEnterWait = time.Second
+	t.Parallel()
+	pace := trustPauses(10*time.Second, 20*time.Millisecond)
+	pace.focusWait = 3 * time.Second
+	pace.enterWait = time.Second
 	dir := filepath.Join(t.TempDir(), "shared")
 	frame, focus, selected, _ := trustFiles(t, dir)
 	cursor := filepath.Join(t.TempDir(), "cursor.raw")
 	if err := os.WriteFile(cursor, []byte("\x1b[1B❯Claude Code input"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	shown, notes := runTrustScript(t, dir,
+	shown, notes := runTrustScript(t, pace, dir,
 		`cat "$0" "$1"; key 32 2 >/dev/null; k=$(key 3 5); [ "$k" = 1b5b42 ] || { echo "DONE-NO-DOWN-$k"; exit 0; }; `+
 			`cat "$2"; v=$(key 1 5); [ "$v" = 0d ] || { echo "DONE-NO-ENTER-$v"; exit 0; }; `+
 			`cat "$3"; k=$(key 1 1.5); [ -z "$k" ] && echo DONE-OK || echo DONE-EXTRA-KEY-$k`,
@@ -180,9 +182,10 @@ func countNotes(notes []string, want string) int {
 // После принятого Enter на последнем окне claude рисует баннер и историю беседы (--resume); текст окна в истории
 // («❯ No, exit», подсказка, та же папка) — не окно: cl не шлёт клавиш в беседу и пишет «подтвердил».
 func TestTrustEnterIgnoresReplHistory(t *testing.T) {
-	setTrustTiming(t, 10*time.Second, 20*time.Millisecond)
-	trustFocusWait = 3 * time.Second
-	trustEnterWait = time.Second
+	t.Parallel()
+	pace := trustPauses(10*time.Second, 20*time.Millisecond)
+	pace.focusWait = 3 * time.Second
+	pace.enterWait = time.Second
 	for name, history := range map[string]string{
 		"focus": "● Экран вкладки: выбрано «❯ No, exit», окно висит.",
 		"hint":  "● Окно «Adding a new directory: %s», внизу «Esc to exit · To add it, press ↓ to Yes, then Enter»",
@@ -195,7 +198,7 @@ func TestTrustEnterIgnoresReplHistory(t *testing.T) {
 			if err := os.WriteFile(repl, []byte(body), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			shown, notes := runTrustScriptMarked(t, dir,
+			shown, notes := runTrustScriptMarked(t, pace, dir,
 				`cat "$0" "$1"; key 32 2 >/dev/null; k=$(key 3 5); [ "$k" = 1b5b42 ] || { echo "DONE-NO-DOWN-$k"; exit 0; }; `+
 					`cat "$2"; v=$(key 1 5); [ "$v" = 0d ] || { echo "DONE-NO-ENTER-$v"; exit 0; }; `+
 					`rm -f "$4"; cat "$3"; i=0; while [ ! -e "$4" ] && [ "$i" -lt 1000 ]; do sleep 0.01; i=$((i+1)); done; `+
@@ -215,11 +218,10 @@ func TestTrustEnterIgnoresReplHistory(t *testing.T) {
 // Второе окно (сбой chooks был на втором): фокус первого окна в выводе не разрешает Down во второе, пока у второго
 // не встал свой «❯ No».
 func TestTrustSecondWindowWaitsForItsFocus(t *testing.T) {
-	setTrustTiming(t, 10*time.Second, 20*time.Millisecond)
-	trustFocusWait = 3 * time.Second
-	old := trustEnterWait
-	trustEnterWait = 20 * time.Millisecond
-	t.Cleanup(func() { trustEnterWait = old })
+	t.Parallel()
+	pace := trustPauses(10*time.Second, 20*time.Millisecond)
+	pace.focusWait = 3 * time.Second
+	pace.enterWait = 20 * time.Millisecond
 	one, two := filepath.Join(t.TempDir(), "one"), filepath.Join(t.TempDir(), "two")
 	frame1, focus, selected, _ := trustFiles(t, one)
 	frame2 := filepath.Join(t.TempDir(), "frame2.raw")
@@ -230,6 +232,7 @@ func TestTrustSecondWindowWaitsForItsFocus(t *testing.T) {
 	var mu sync.Mutex
 	var notes []string
 	c := openConsole(tty, tty, func(s string) { mu.Lock(); notes = append(notes, s); mu.Unlock() })
+	c.pauses = pace
 	cmd := exec.Command("sh", "-c", "stty raw -echo; "+readKey+
 		`cat "$0" "$1"; key 32 2 >/dev/null; k=$(key 3 5); [ "$k" = 1b5b42 ] || { echo "DONE-NO-DOWN-$k"; exit 0; }; `+
 		`cat "$2"; v=$(key 1 5); [ "$v" = 0d ] || { echo "DONE-NO-ENTER-$v"; exit 0; }; `+
@@ -259,14 +262,13 @@ func TestTrustSecondWindowWaitsForItsFocus(t *testing.T) {
 
 // claude вышел сразу после Enter — принятие не доказано: строки «подтвердил» нет.
 func TestTrustNoConfirmWhenClaudeExitsAfterEnter(t *testing.T) {
-	setTrustTiming(t, 10*time.Second, 20*time.Millisecond)
-	trustFocusWait = 3 * time.Second
-	old := trustEnterWait
-	trustEnterWait = 3 * time.Second
-	t.Cleanup(func() { trustEnterWait = old })
+	t.Parallel()
+	pace := trustPauses(10*time.Second, 20*time.Millisecond)
+	pace.focusWait = 3 * time.Second
+	pace.enterWait = 3 * time.Second
 	dir := filepath.Join(t.TempDir(), "shared")
 	frame, focus, selected, _ := trustFiles(t, dir)
-	_, notes := runTrustScript(t, dir,
+	_, notes := runTrustScript(t, pace, dir,
 		`cat "$0" "$1"; key 32 2 >/dev/null; k=$(key 3 5); [ "$k" = 1b5b42 ] || { echo "DONE-NO-DOWN-$k"; exit 0; }; `+
 			`cat "$2"; v=$(key 1 5); echo "DONE-EXIT-$v"`,
 		frame, focus, selected)
@@ -279,13 +281,14 @@ func TestTrustNoConfirmWhenClaudeExitsAfterEnter(t *testing.T) {
 // Claude Code); окно сменилось или поднялась беседа — клавиш нет; ответ терминала окна не меняет — Enter уходит
 // (ревью 1222-0746 и 1222-0821).
 func TestTrustEnterFollowsScreen(t *testing.T) {
+	t.Parallel()
 	banner := filepath.Join(t.TempDir(), "banner.raw")
 	if err := os.WriteFile(banner, []byte("\r\nClaude Code v2.1.355\r\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	setTrustTiming(t, 5*time.Second, 20*time.Millisecond)
-	typePause = 600 * time.Millisecond // клавиша человека должна прийти раньше Enter от cl
-	trustEnterWait = time.Second       // под нагрузкой скрипт перерисовывает окно не сразу
+	pace := trustPauses(5*time.Second, 20*time.Millisecond)
+	pace.beforeEnter = 600 * time.Millisecond // клавиша человека должна прийти раньше Enter от cl
+	pace.enterWait = time.Second              // под нагрузкой скрипт перерисовывает окно не сразу
 	const selected = `cat "$0"; key 3 5 >/dev/null; cat "$1"; echo READY; `
 	for _, tc := range []struct{ name, script, human, want string }{
 		{"человек нажал ↑", selected + `key 3 2 >/dev/null; cat "$0"; echo "DONE-$(key 3 5)-"`, "\x1b[A", "DONE-1b5b42-"},
@@ -302,6 +305,7 @@ func TestTrustEnterFollowsScreen(t *testing.T) {
 			t.Parallel()
 			human, tty, shown := outerTerminal(t)
 			c := openConsole(tty, tty, nil)
+			c.pauses = pace
 			cmd := exec.Command("sh", "-c", "stty raw -echo; "+readKey+tc.script, "testdata/trust-home-2.1.355.raw", "testdata/trust-home-down-2.1.355.raw", banner)
 			finish, err := c.start(cmd, "/home/alice", false)
 			if err != nil {

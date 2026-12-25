@@ -38,10 +38,6 @@ func TestAccountDialogRecognitionAndSelection(t *testing.T) {
 		}
 	}
 
-	oldWait, oldSettle, oldEnter := trustSelectWait, trustSettle, trustEnterWait
-	trustSelectWait, trustSettle, trustEnterWait = time.Second, 0, time.Second
-	t.Cleanup(func() { trustSelectWait, trustSettle, trustEnterWait = oldWait, oldSettle, oldEnter })
-
 	reader, writer, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -49,7 +45,7 @@ func TestAccountDialogRecognitionAndSelection(t *testing.T) {
 	defer reader.Close()
 	defer writer.Close()
 	var notes []string
-	c := &console{master: writer, note: func(s string) { notes = append(notes, s) }}
+	c := &console{pauses: &pauses{selectWait: time.Second, enterWait: time.Second}, master: writer, note: func(s string) { notes = append(notes, s) }}
 	w := newTrustWatch("", nil, func(trustWindow) {})
 	defer w.close()
 	if _, err := w.Write([]byte(accountDialogScreen)); err != nil {
@@ -139,16 +135,9 @@ func readTrust(t *testing.T, name string) []byte {
 	return b
 }
 
-func setTrustTiming(t *testing.T, wait, retryPause time.Duration) {
-	t.Helper()
-	oldWait, oldPause, oldFocusWait, oldEnterWait := trustSelectWait, trustRetryPause, trustFocusWait, trustEnterWait
-	oldSettle, oldTypePause := trustSettle, typePause
-	trustSelectWait, trustRetryPause, trustFocusWait, trustEnterWait = wait, retryPause, retryPause, retryPause
-	trustSettle, typePause = retryPause, retryPause
-	t.Cleanup(func() {
-		trustSelectWait, trustRetryPause, trustFocusWait, trustEnterWait = oldWait, oldPause, oldFocusWait, oldEnterWait
-		trustSettle, typePause = oldSettle, oldTypePause
-	})
+// trustPauses — короткие сроки окон для теста.
+func trustPauses(wait, pause time.Duration) *pauses {
+	return &pauses{selectWait: wait, focusWait: pause, enterWait: pause, settle: pause, retryPause: pause, beforeEnter: pause}
 }
 
 func trackTrustFinish(t *testing.T, finish func()) func() {
@@ -382,7 +371,8 @@ func TestTrustWrappedPathStaysForUser(t *testing.T) {
 }
 
 func TestTrustSelectionPromptRetry(t *testing.T) {
-	setTrustTiming(t, 5*time.Second, 20*time.Millisecond)
+	t.Parallel()
+	pace := trustPauses(5*time.Second, 20*time.Millisecond)
 	if raw := readTrust(t, "testdata/trust-dialog-retry-live3.raw"); !trustRetryPrompt(compactText(escSeq.ReplaceAll(raw, nil))) {
 		t.Fatal("частичная перерисовка подсказки без начальной E не распознана")
 	}
@@ -414,6 +404,7 @@ func TestTrustSelectionPromptRetry(t *testing.T) {
 			var mu sync.Mutex
 			var notes []string
 			c := openConsole(tty, tty, func(s string) { mu.Lock(); notes = append(notes, s); mu.Unlock() })
+			c.pauses = pace
 			cmd := exec.Command("sh", "-c",
 				`stty raw -echo; cat "$0"; dd bs=1 count=32 of=/dev/null 2>/dev/null; k=$(dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \n'); [ "$k" = 1b5b42 ] || { echo FIRST-DOWN-$k; exit 0; }; cat "$1"; k=$(dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \n'); [ "$k" = 1b5b42 ] || { echo RETRY-DOWN-$k; exit 0; }; cat "$2"; v=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n'); [ "$v" = 0d ] && sleep 0.05 && echo RETRY-ENTER-OK`,
 				dialogFile, promptFile, selectedFile)
@@ -446,7 +437,8 @@ func TestTrustSelectionPromptRetry(t *testing.T) {
 }
 
 func TestTrustSelectionRetriesAtMostThreeTimes(t *testing.T) {
-	setTrustTiming(t, 750*time.Millisecond, 20*time.Millisecond)
+	t.Parallel()
+	pace := trustPauses(750*time.Millisecond, 20*time.Millisecond)
 	raw := readTrust(t, "testdata/trust-dialog-retry-live5.raw")
 	promptAt := bytes.Index(raw, []byte("Esc to exit"))
 	if promptAt < 0 {
@@ -471,6 +463,7 @@ func TestTrustSelectionRetriesAtMostThreeTimes(t *testing.T) {
 	var mu sync.Mutex
 	var notes []string
 	c := openConsole(tty, tty, func(s string) { mu.Lock(); notes = append(notes, s); mu.Unlock() })
+	c.pauses = pace
 	cmd := exec.Command("sh", "-c",
 		`stty raw -echo; cat "$0"; dd bs=1 count=32 of=/dev/null 2>/dev/null; k=$(dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \n'); [ "$k" = 1b5b42 ] || { echo BAD-FIRST-$k; exit 0; }; i=0; while [ "$i" -lt 3 ]; do cat "$1"; k=$(timeout --foreground 3 dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \n'); [ "$k" = 1b5b42 ] || { echo BAD-RETRY-$i-$k; exit 0; }; i=$((i+1)); done; cat "$1"; k=$(timeout --foreground 1 dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n'); [ -z "$k" ] && echo MAX-RETRIES || echo EXTRA-DOWN-$k`,
 		dialogFile, promptFile)
@@ -710,7 +703,8 @@ func TestUserAddDirBlocksRecordedWindows(t *testing.T) {
 }
 
 func TestConfirmAddDirSelects(t *testing.T) {
-	setTrustTiming(t, 2*time.Second, 20*time.Millisecond)
+	t.Parallel()
+	pace := trustPauses(2*time.Second, 20*time.Millisecond)
 	raw := firstScreen(readTrust(t, "testdata/trust-dialog-2.1.326.raw"))
 	dir := filepath.Join(t.TempDir(), "shared")
 	raw = replaceAddDir(t, raw, dir)
@@ -726,6 +720,7 @@ func TestConfirmAddDirSelects(t *testing.T) {
 	var mu sync.Mutex
 	var notes []string
 	c := openConsole(tty, tty, func(s string) { mu.Lock(); notes = append(notes, s); mu.Unlock() })
+	c.pauses = pace
 	cmd := exec.Command("sh", "-c",
 		`stty raw -echo; cat "$0"; dd bs=1 count=32 of=/dev/null 2>/dev/null; k=$(dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \n'); [ "$k" = 1b5b42 ] || { echo "BAD-KEY-$k"; exit 0; }; cat "$1"; v=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n'); [ "$v" = 0d ] && sleep 0.05 && echo ENTER-OK`, recorded, selected)
 	finish, err := c.start(cmd, "", false, dir)
@@ -744,7 +739,8 @@ func TestConfirmAddDirSelects(t *testing.T) {
 }
 
 func TestConfirmTwoAddDirsSelects(t *testing.T) {
-	setTrustTiming(t, 2*time.Second, 20*time.Millisecond)
+	t.Parallel()
+	pace := trustPauses(2*time.Second, 20*time.Millisecond)
 	raw := firstScreen(readTrust(t, "testdata/trust-dialog-2.1.326.raw"))
 	one, two := filepath.Join(t.TempDir(), "shared-one"), filepath.Join(t.TempDir(), "shared-two")
 	first, second := replaceAddDir(t, raw, one), replaceAddDir(t, raw, two)
@@ -762,6 +758,7 @@ func TestConfirmTwoAddDirsSelects(t *testing.T) {
 	var mu sync.Mutex
 	var notes []string
 	c := openConsole(tty, tty, func(s string) { mu.Lock(); notes = append(notes, s); mu.Unlock() })
+	c.pauses = pace
 	cmd := exec.Command("sh", "-c",
 		`stty raw -echo; cat "$0"; dd bs=1 count=32 of=/dev/null 2>/dev/null; k=$(dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \n'); [ "$k" = 1b5b42 ] || { echo "BAD-DOWN-$k"; exit 0; }; cat "$2"; v=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n'); [ "$v" = 0d ] || { echo "BAD-ENTER-$v"; exit 0; }; cat "$1"; k=$(dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \n'); [ "$k" = 1b5b42 ] || { echo "BAD-DOWN-$k"; exit 0; }; cat "$2"; v=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n'); [ "$v" = 0d ] || { echo "BAD-ENTER-$v"; exit 0; }; sleep 0.05; echo TWO-ENTER-OK`,
 		firstFile, secondFile, selected)
@@ -782,7 +779,8 @@ func TestConfirmTwoAddDirsSelects(t *testing.T) {
 }
 
 func TestSecondTrustWindowNeedsNewSelection(t *testing.T) {
-	setTrustTiming(t, 300*time.Millisecond, 20*time.Millisecond)
+	t.Parallel()
+	pace := trustPauses(300*time.Millisecond, 20*time.Millisecond)
 	raw := firstScreen(readTrust(t, "testdata/trust-dialog-2.1.326.raw"))
 	one, two := filepath.Join(t.TempDir(), "one"), filepath.Join(t.TempDir(), "two")
 	d1, d2 := replaceAddDir(t, raw, one), replaceAddDir(t, raw, two)
@@ -805,6 +803,7 @@ func TestSecondTrustWindowNeedsNewSelection(t *testing.T) {
 	var mu sync.Mutex
 	var notes []string
 	c := openConsole(tty, tty, func(s string) { mu.Lock(); notes = append(notes, s); mu.Unlock() })
+	c.pauses = pace
 	cmd := exec.Command("sh", "-c",
 		`stty raw -echo; cat "$0"; dd bs=1 count=32 of=/dev/null 2>/dev/null; k=$(dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \n'); [ "$k" = 1b5b42 ] || exit 2; cat "$2"; dd bs=1 count=1 of=/dev/null 2>/dev/null; cat "$1"; k=$(dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \n'); [ "$k" = 1b5b42 ] || exit 3; cat "$3"; k=$(timeout --foreground 1 dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n'); [ -z "$k" ] && echo SECOND-NO-KEY || echo SECOND-EXTRA-KEY-$k`, first, second, selected, noise)
 	finish, err := c.start(cmd, "", false, one, two)
@@ -837,11 +836,12 @@ func TestConfirmTrustSelects(t *testing.T) {
 
 func confirmTrustSelects(t *testing.T, window, selected string) {
 	t.Helper()
-	setTrustTiming(t, 2*time.Second, 20*time.Millisecond)
+	pace := trustPauses(2*time.Second, 20*time.Millisecond)
 	_, tty, shown := outerTerminal(t)
 	var mu sync.Mutex
 	var notes []string
 	c := openConsole(tty, tty, func(s string) { mu.Lock(); notes = append(notes, s); mu.Unlock() })
+	c.pauses = pace
 	cmd := exec.Command("sh", "-c",
 		`stty raw -echo; cat "$0"; dd bs=1 count=3 of=/dev/null 2>/dev/null; cat "$1"; y=$(dd bs=1 count=1 2>/dev/null | od -An -tu1 | tr -d ' '); [ "$y" = 13 ] && sleep 0.05 && echo ENTER-OK`,
 		window, selected)
@@ -858,11 +858,13 @@ func confirmTrustSelects(t *testing.T, window, selected string) {
 }
 
 func TestConfirmTrustDoesNotSelect(t *testing.T) {
-	setTrustTiming(t, 100*time.Millisecond, 20*time.Millisecond)
+	t.Parallel()
+	pace := trustPauses(100*time.Millisecond, 20*time.Millisecond)
 	_, tty, shown := outerTerminal(t)
 	var mu sync.Mutex
 	var notes []string
 	c := openConsole(tty, tty, func(s string) { mu.Lock(); notes = append(notes, s); mu.Unlock() })
+	c.pauses = pace
 	cmd := exec.Command("sh", "-c",
 		`stty raw -echo; cat "$0"; k=$(dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \n'); [ "$k" = 1b5b42 ] || { echo BAD-FIRST-DOWN-$k; exit 0; }; k=$(timeout --foreground 1 dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n'); [ -z "$k" ] && echo NO-RETRY || echo UNEXPECTED-RETRY-$k`,
 		"testdata/trust-dialog-2.1.316.raw")
@@ -883,7 +885,8 @@ func TestConfirmTrustDoesNotSelect(t *testing.T) {
 }
 
 func TestConfirmTrustDoesNotRetryOnUnrelatedOutput(t *testing.T) {
-	setTrustTiming(t, 1500*time.Millisecond, 20*time.Millisecond)
+	t.Parallel()
+	pace := trustPauses(1500*time.Millisecond, 20*time.Millisecond)
 	noise := filepath.Join(t.TempDir(), "noise.raw")
 	if err := os.WriteFile(noise, []byte("unrelated screen redraw\r\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -903,6 +906,7 @@ func TestConfirmTrustDoesNotRetryOnUnrelatedOutput(t *testing.T) {
 			}
 		}
 	})
+	c.pauses = pace
 	c.trustProcessed = func() {
 		if err := os.WriteFile(marker, nil, 0o600); err != nil {
 			t.Errorf("mark processed trust screen: %v", err)
@@ -928,7 +932,8 @@ func TestConfirmTrustDoesNotRetryOnUnrelatedOutput(t *testing.T) {
 }
 
 func TestConfirmTrustScreenReader(t *testing.T) {
-	setTrustTiming(t, 500*time.Millisecond, 20*time.Millisecond)
+	t.Parallel()
+	pace := trustPauses(500*time.Millisecond, 20*time.Millisecond)
 	for _, tc := range []struct {
 		echo, want, note string
 		timeout          string
@@ -950,6 +955,7 @@ func TestConfirmTrustScreenReader(t *testing.T) {
 			var mu sync.Mutex
 			var notes []string
 			c := openConsole(tty, tty, func(s string) { mu.Lock(); notes = append(notes, s); mu.Unlock() })
+			c.pauses = pace
 			cmd := exec.Command("sh", "-c",
 				`stty raw -echo; cat "$0"; k=$(dd bs=1 count=1 2>/dev/null); [ "$k" = y ] || { echo KEY-$k; exit 0; }; cat "$1"; v=$(timeout --foreground "$2" dd bs=1 count=1 2>/dev/null | od -An -tu1 | tr -d ' '); [ "$v" = 13 ] && { echo ENTER-OK; sleep 0.3; } || echo NO-ENTER`,
 				"testdata/trust-dialog-sr-2.1.322.raw", echo, tc.timeout)

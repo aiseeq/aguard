@@ -12,7 +12,8 @@ import (
 )
 
 func TestSuperviseWiresUserAddDirBlock(t *testing.T) {
-	setTrustTiming(t, 2*time.Second, 20*time.Millisecond)
+	t.Parallel()
+	pace := trustPauses(2*time.Second, 20*time.Millisecond)
 	for _, tc := range []struct {
 		name       string
 		userArgs   []string
@@ -75,6 +76,7 @@ fi
 				notes = append(notes, s)
 				noteMu.Unlock()
 			})
+			c.pauses = pace
 			if tc.wantMarker == "NO-KEY" {
 				c.trustProcessed = func() {
 					if err := os.WriteFile(blocked, nil, 0o600); err != nil {

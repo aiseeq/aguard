@@ -19,9 +19,6 @@ type probeResult struct {
 
 func runAccountProbe(t *testing.T, items []string, redraw func(prev, next int, items []string) string) probeResult {
 	t.Helper()
-	oldWait, oldSettle, oldEnter := trustSelectWait, trustSettle, trustEnterWait
-	trustSelectWait, trustSettle, trustEnterWait = 700*time.Millisecond, 10*time.Millisecond, 300*time.Millisecond
-	defer func() { trustSelectWait, trustSettle, trustEnterWait = oldWait, oldSettle, oldEnter }()
 
 	reader, writer, err := os.Pipe()
 	if err != nil {
@@ -31,7 +28,7 @@ func runAccountProbe(t *testing.T, items []string, redraw func(prev, next int, i
 	defer writer.Close()
 	var mu sync.Mutex
 	res := probeResult{entered: -1}
-	c := &console{master: writer, note: func(s string) { mu.Lock(); res.notes = append(res.notes, s); mu.Unlock() }}
+	c := &console{pauses: &pauses{selectWait: 700 * time.Millisecond, settle: 10 * time.Millisecond, enterWait: 300 * time.Millisecond}, master: writer, note: func(s string) { mu.Lock(); res.notes = append(res.notes, s); mu.Unlock() }}
 	got := make(chan trustWindow, 4)
 	w := newTrustWatch("", nil, func(win trustWindow) { got <- win })
 	defer w.close()
@@ -113,24 +110,28 @@ var threeItems = []string{"Exit Claude Code", "Change login",
 	"Continue, and don't ask again for b@example.com → a@example.com"}
 
 func TestReviewProbeRealFourColored(t *testing.T) {
+	t.Parallel()
 	r := runAccountProbe(t, realItems, colored)
 	if r.entered != len(realItems)-1 || r.downs != len(realItems)-1 {
 		t.Fatalf("4 пункта, цвет: %+v", r)
 	}
 }
 func TestReviewProbeRealFourMinimal(t *testing.T) {
+	t.Parallel()
 	r := runAccountProbe(t, realItems, minimal)
 	if r.entered != -1 || r.downs != 1 {
 		t.Fatalf("4 пункта, только курсор не должен подтверждать без видимого пункта: %+v", r)
 	}
 }
 func TestReviewProbeThreeColored(t *testing.T) {
+	t.Parallel()
 	r := runAccountProbe(t, threeItems, colored)
 	if r.entered != len(threeItems)-1 || r.downs != len(threeItems)-1 {
 		t.Fatalf("3 пункта, цвет: %+v", r)
 	}
 }
 func TestReviewProbeThreeMinimal(t *testing.T) {
+	t.Parallel()
 	r := runAccountProbe(t, threeItems, minimal)
 	if r.entered != -1 || r.downs != 1 {
 		t.Fatalf("3 пункта, только курсор не должен подтверждать без видимого пункта: %+v", r)
@@ -155,6 +156,7 @@ func TestAccountDialogRedrawFixturesMatchClaudeTrustCaptures(t *testing.T) {
 }
 
 func TestAccountDialogDoesNotEnterWrongHighlightedItem(t *testing.T) {
+	t.Parallel()
 	r := runAccountProbe(t, realItems, func(_, _ int, _ []string) string {
 		return "\x1b[1B\x1b[38;2;177;185;249m❯\x1b[4GCopy to a@example.com and continue\x1b[39m\r\n"
 	})

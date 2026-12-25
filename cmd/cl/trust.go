@@ -20,15 +20,6 @@ import (
 	"github.com/aiseeq/aguard/internal/cllog"
 )
 
-// trustSelectWait — сколько ждать подтверждения выбора «Yes»; переменная, чтобы тесты могли задать короткий срок.
-var trustSelectWait = 10 * time.Second
-var trustFocusWait = 3 * time.Second
-var trustEnterWait = time.Second
-var trustSettle = 500 * time.Millisecond
-
-// trustRetryPause — задержка перед повторным Down после явной подсказки Claude Code.
-var trustRetryPause = time.Second
-
 const (
 	trustScanMax        = 64 << 10 // Широкие терминалы могут вывести несколько окон до баннера REPL.
 	keyDown             = "\x1b[B" // По умолчанию выбран отрицательный пункт («No, exit», «No, start without it»).
@@ -756,14 +747,14 @@ func (w *trustWatch) stopSelecting(event chan trustSelectionEvent) {
 
 func (c *console) confirmTrust(win trustWindow, w *trustWatch) {
 	dir := win.dir
-	timer := time.NewTimer(trustSettle)
+	timer := time.NewTimer(c.pace().settle)
 	select {
 	case <-timer.C:
 	case <-w.stop:
 		timer.Stop()
 		return
 	}
-	deadline := time.NewTimer(trustSelectWait)
+	deadline := time.NewTimer(c.pace().selectWait)
 	defer deadline.Stop()
 	key := keyDown
 	if win.reader {
@@ -801,7 +792,7 @@ func (c *console) confirmTrust(win trustWindow, w *trustWatch) {
 			}
 		case <-deadline.C:
 			w.stopSelecting(event)
-			c.say(cllog.TrustNotSelected(dir, trustSelectWait))
+			c.say(cllog.TrustNotSelected(dir, c.pace().selectWait))
 			return
 		case <-w.stop:
 			w.stopSelecting(event)
@@ -826,13 +817,13 @@ const (
 	enterRetry                    // Enter не принят: снова Down
 )
 
-// enterTrust — Enter на выбранном «Yes» и проверка, что окно ушло: заголовок другого окна или тишина trustEnterWait
+// enterTrust — Enter на выбранном «Yes» и проверка, что окно ушло: заголовок другого окна или тишина pauses.enterWait
 // без «❯ No» и подсказки — «подтвердил»; выход claude (stop) — без строки: принятие не доказано.
 // Экран смотрим и всю паузу до Enter: выбор вернулся на «No, exit» (человек нажал ↑, claude перерисовал окно) — Enter
 // закрыл бы Claude Code, окно сменилось — ушёл бы в следующее.
 func (c *console) enterTrust(win trustWindow, w *trustWatch, event chan trustSelectionEvent, deadline *time.Timer) enterResult {
 	defer w.stopSelecting(event)
-	pause := time.NewTimer(typePause)
+	pause := time.NewTimer(c.pace().beforeEnter)
 	defer pause.Stop()
 	select {
 	case <-pause.C:
@@ -851,7 +842,7 @@ func (c *console) enterTrust(win trustWindow, w *trustWatch, event chan trustSel
 		c.say(cllog.TrustWriteFailed(win.dir, err))
 		return enterDone
 	}
-	enterTimer := time.NewTimer(trustEnterWait)
+	enterTimer := time.NewTimer(c.pace().enterWait)
 	defer enterTimer.Stop()
 	select {
 	case result := <-event:
@@ -860,7 +851,7 @@ func (c *console) enterTrust(win trustWindow, w *trustWatch, event chan trustSel
 		}
 	case <-enterTimer.C:
 	case <-deadline.C:
-		c.say(cllog.TrustNotSelected(win.dir, trustSelectWait))
+		c.say(cllog.TrustNotSelected(win.dir, c.pace().selectWait))
 		return enterDone
 	case <-w.stop:
 		return enterDone
@@ -898,7 +889,7 @@ func (c *console) waitTrustFocus(w *trustWatch, dir string) bool {
 	if focused {
 		return true
 	}
-	focusTimer := time.NewTimer(trustFocusWait)
+	focusTimer := time.NewTimer(c.pace().focusWait)
 	defer focusTimer.Stop()
 	for {
 		event := c.armTrustSelection(w, nil, true, false, compactText([]byte(dir)))
@@ -920,17 +911,17 @@ func (c *console) waitTrustFocus(w *trustWatch, dir string) bool {
 
 func (c *console) retryTrustSelection(dir string, w *trustWatch, deadline *time.Timer, retries *int) bool {
 	if *retries >= 3 {
-		c.say(cllog.TrustNotSelected(dir, trustSelectWait))
+		c.say(cllog.TrustNotSelected(dir, c.pace().selectWait))
 		return false
 	}
-	retry := time.NewTimer(trustRetryPause)
+	retry := time.NewTimer(c.pace().retryPause)
 	select {
 	case <-retry.C:
 		*retries++
 		return true
 	case <-deadline.C:
 		retry.Stop()
-		c.say(cllog.TrustNotSelected(dir, trustSelectWait))
+		c.say(cllog.TrustNotSelected(dir, c.pace().selectWait))
 		return false
 	case <-w.stop:
 		retry.Stop()

@@ -197,7 +197,7 @@ func handedPty(t *testing.T, cmd *exec.Cmd, tty *os.File) (fd int) {
 // Прежний cl не узнал окно доверия, claude на нём стоит: новый cl после подхвата просит кадр заново и подтверждает.
 // Беседа уже поднялась (запись о сессии есть) — тот же текст на экране не окно, клавиш нет.
 func TestAdoptConfirmsTrustWindow(t *testing.T) {
-	setTrustTiming(t, 10*time.Second, 20*time.Millisecond)
+	pace := trustPauses(10*time.Second, 20*time.Millisecond)
 	selected, err := filepath.Abs("testdata/trust-home-down-2.1.355.raw")
 	if err != nil {
 		t.Fatal(err)
@@ -216,14 +216,14 @@ func TestAdoptConfirmsTrustWindow(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			redrawn := fmt.Sprintf("%d %d", size.Rows, size.Cols) // кадр — только после смены размера и возврата
+			redrawn, wait := fmt.Sprintf("%d %d", size.Rows, size.Cols), "3" // кадр — только после смены размера и возврата
 			if running {
-				redrawn = ""
+				redrawn, wait = "", "1"
 			}
 			cmd := exec.Command("sh", "-c", "stty raw -echo; "+readKey+
 				`until_size() { i=0; while [ $i -lt 100 ]; do [ "$(stty size)" $1 "$2" ] && return; i=$((i+1)); sleep 0.02; done; echo "DONE-NO-RESIZE-"; exit; }; `+
 				`[ -z "$2" ] || { until_size != "$2"; until_size = "$2"; }; cat "$0"; `+
-				`k=$(key 3 3); [ "$k" = 1b5b42 ] || { echo "DONE-KEYS-$k-"; exit 0; }; cat "$1"; echo "DONE-ENTER-$(key 1 3)-"`, frame, selected, redrawn)
+				`k=$(key 3 "$3"); [ "$k" = 1b5b42 ] || { echo "DONE-KEYS-$k-"; exit 0; }; cat "$1"; echo "DONE-ENTER-$(key 1 3)-"`, frame, selected, redrawn, wait)
 			u := upgrade{Master: handedPty(t, cmd, tty), Clean: true}
 			u.Pid = cmd.Process.Pid
 			if running {
@@ -235,7 +235,9 @@ func TestAdoptConfirmsTrustWindow(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			_, finish, err := launcher{home: home, console: openConsole(tty, tty, nil)}.adopt(u, false)
+			c := openConsole(tty, tty, nil)
+			c.pauses = pace
+			_, finish, err := launcher{home: home, console: c}.adopt(u, false)
 			if err != nil {
 				t.Fatal(err)
 			}

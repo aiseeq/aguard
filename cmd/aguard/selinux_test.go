@@ -257,6 +257,7 @@ func has(t *testing.T, msg string, parts ...string) {
 
 // k.test: 2006 отказов одной команды сессии — команда остановлена, письмо одно, клиент и соседняя команда живы.
 func TestSelinuxAvalancheStopsSessionCommand(t *testing.T) {
+	t.Parallel()
 	tree := testutil.StartAgentTree(t, "sleep 71; true", "sleep 72; true")
 	root, child, pid := selinuxCommand(t, tree.Commands[0])
 	next, _, _ := selinuxCommand(t, tree.Commands[1])
@@ -295,6 +296,7 @@ func TestSelinuxAvalancheStopsSessionCommand(t *testing.T) {
 
 // rg и wfor у бойца: команда остановлена, боец жив, письмо его мастеру.
 func TestSelinuxSingleDenialKeepsFighter(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ comm, action string }{{"rg", "map"}, {"wfor", "watch"}} {
 		t.Run(tc.comm, func(t *testing.T) {
 			tree := testutil.StartAgentTree(t, "sleep 73; true")
@@ -320,6 +322,7 @@ func TestSelinuxSingleDenialKeepsFighter(t *testing.T) {
 
 // dbus-broker: системная служба пишет в файл задачи machine-master — только письмо лиду, с названной сессией.
 func TestSelinuxSystemServiceOnlyLetter(t *testing.T) {
+	t.Parallel()
 	r := newSelinuxRig(t, selinuxSession, nil)
 	r.w.finder.Cgroup = func(int) (string, error) { return "/system.slice/dbus-broker.service", nil }
 	r.w.stop = func(_ string, p selinux.Process, _ ...selinux.Process) selinux.Report {
@@ -337,6 +340,7 @@ func TestSelinuxSystemServiceOnlyLetter(t *testing.T) {
 
 // Процесс исчез до обработки или его pid занял процесс моложе отказа: письмо лиду, никто не остановлен.
 func TestSelinuxGoneOrReusedPID(t *testing.T) {
+	t.Parallel()
 	tree := testutil.StartAgentTree(t, "sleep 74; true")
 	root, child, pid := selinuxCommand(t, tree.Commands[0])
 	for name, tc := range map[string]struct {
@@ -365,6 +369,7 @@ func TestSelinuxGoneOrReusedPID(t *testing.T) {
 
 // Процесс исчез, но цель отказа лежит во временной папке живой сессии: письмо ей (отказ pasta 23.12.2026 14:48).
 func TestSelinuxGoneNamesScratchpadSession(t *testing.T) {
+	t.Parallel()
 	r := newSelinuxRig(t, selinuxSession, nil)
 	r.start()
 	const number = "295765928301" // sha256 от id machine-master, посчитано отдельно
@@ -379,6 +384,7 @@ func TestSelinuxGoneNamesScratchpadSession(t *testing.T) {
 
 // Отказы одной программы в папках двух сессий — два письма; исчезнувшая системная служба — письмо лиду.
 func TestSelinuxGoneLettersPerSession(t *testing.T) {
+	t.Parallel()
 	r := newSelinuxRig(t, selinuxSession, nil)
 	alive := r.w.a.sigAlive
 	r.w.a.sigAlive = func() (map[string]session.Info, error) {
@@ -404,6 +410,7 @@ func TestSelinuxGoneLettersPerSession(t *testing.T) {
 
 // Серия бойца: на пороге он снимается целиком, один раз и одним письмом.
 func TestSelinuxFighterSeries(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ denials, removed int }{{19, 0}, {20, 1}, {200, 1}} {
 		tree := testutil.StartAgentTree(t, "sleep 75; true")
 		_, _, pid := selinuxCommand(t, tree.Commands[0])
@@ -421,6 +428,7 @@ func TestSelinuxFighterSeries(t *testing.T) {
 
 // Повтор: команда начата после остановки прежней — боец снят. Две команды разом — один случай, боец жив.
 func TestSelinuxFighterRepeat(t *testing.T) {
+	t.Parallel()
 	r := newSelinuxRig(t, selinuxFighter1, nil)
 	r.start()
 	both := testutil.StartAgentTree(t, "sleep 76; true", "sleep 77; true")
@@ -445,6 +453,7 @@ func TestSelinuxFighterRepeat(t *testing.T) {
 
 // Боец не снялся: две попытки и отдельное письмо.
 func TestSelinuxFighterNotRemoved(t *testing.T) {
+	t.Parallel()
 	r := newSelinuxRig(t, selinuxFighter1, nil)
 	tries := 0
 	r.w.stopFighter = func(context.Context, string) error {
@@ -467,6 +476,7 @@ func TestSelinuxFighterNotRemoved(t *testing.T) {
 
 // Обрыв журнала: чтение продолжается с курсора, повторно отданные записи не дают ни писем, ни отказов в счёте.
 func TestSelinuxJournalRestart(t *testing.T) {
+	t.Parallel()
 	r := newSelinuxRig(t, selinuxSession, nil)
 	stop := r.start()
 	old := r.record("rg", 1<<30, time.Now().Add(-time.Hour)) // старше старта демона
@@ -494,6 +504,7 @@ func TestSelinuxJournalRestart(t *testing.T) {
 
 // worker-*-command.scope — вся команда бойца в своём unit: он и останавливается, через systemd.
 func TestSelinuxCommandScope(t *testing.T) {
+	t.Parallel()
 	r := newSelinuxRig(t, "worker-7-command.scope", nil)
 	var units []string
 	r.w.stopUnit = func(_ context.Context, unit string) error { units = append(units, unit); return nil }
@@ -512,6 +523,7 @@ func TestSelinuxCommandScope(t *testing.T) {
 
 // Тишина: команда остановлена сразу, письмо прошло сквозь неё в сокет сессии.
 func TestSelinuxPassesQuiet(t *testing.T) {
+	t.Parallel()
 	r := newSelinuxRig(t, selinuxSession, nil)
 	writeQuietState(t, r.a, time.Now().Add(time.Hour))
 	got := liveNamed(t, r.a, "demo-master")["demo-master"]
@@ -534,6 +546,7 @@ func TestSelinuxPassesQuiet(t *testing.T) {
 
 // Письмо хозяину не дошло — уходит лиду.
 func TestSelinuxLetterFallsBackToLead(t *testing.T) {
+	t.Parallel()
 	r := newSelinuxRig(t, selinuxSession, nil)
 	r.sendErr["demo-master"] = errors.New("сокет закрыт")
 	tree := testutil.StartAgentTree(t, "sleep 81; true")
@@ -548,6 +561,7 @@ func TestSelinuxLetterFallsBackToLead(t *testing.T) {
 }
 
 func TestSelinuxModes(t *testing.T) {
+	t.Parallel()
 	for mode, letters := range map[string]int{selinux.ModeAlert: 1, selinux.ModeLog: 0} {
 		tree := testutil.StartAgentTree(t, "sleep 82; true")
 		root, _, pid := selinuxCommand(t, tree.Commands[0])
