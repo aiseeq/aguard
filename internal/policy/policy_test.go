@@ -1229,3 +1229,25 @@ func TestCreatorTextNamesSession(t *testing.T) {
 		}
 	}
 }
+
+// Команда создателя уходит в письмо: значений секретов в ней нет, и обрезка не оставляет их части.
+func TestCreatorTextHidesSecrets(t *testing.T) {
+	const value = "vydumano1"
+	text := func(args string) string {
+		return CreatorText(&record.Owner{Proc: record.Proc{Pid: 5, Args: args, UID: me}})
+	}
+	for _, c := range []struct{ args, want string }{
+		{"sshpass -p " + value + " ssh host", "sshpass -p [скрыто:password] ssh host (pid 5)"},
+		{"curl -u bot:" + value + " https://x", "curl -u bot:[скрыто:password] https://x (pid 5)"},
+		{"tar -cf a.tar dir", "tar -cf a.tar dir (pid 5)"},
+	} {
+		if got := text(c.args); got != c.want {
+			t.Errorf("CreatorText = %q, want %q", got, c.want)
+		}
+	}
+	for pad := 60; pad < 90; pad++ {
+		if got := text(strings.Repeat("я", pad) + " sshpass -p " + value + " ssh host"); strings.Contains(got, value[:3]) {
+			t.Errorf("после %d символов видна часть секрета: %q", pad, got)
+		}
+	}
+}

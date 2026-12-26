@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/secretmask"
 )
 
 // Class — класс создателя записи.
@@ -316,6 +317,7 @@ func CreatorText(o *record.Owner) string {
 	if cmd == "" {
 		cmd = "?"
 	}
+	cmd, _ = secretmask.Mask(cmd) // до обрезки: разрезанный секрет маска не узнает
 	if r := []rune(cmd); len(r) > 90 {
 		cmd = string(r[:90]) + "…"
 	}

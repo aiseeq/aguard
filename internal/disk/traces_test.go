@@ -571,3 +571,18 @@ func TestScratchpadOutlivesConfiguredLife(t *testing.T) {
 		})
 	}
 }
+
+// Строка следа уходит в тикет и заметку: команда создателя — без значений секретов.
+func TestTraceLineHidesSecrets(t *testing.T) {
+	const value = "vydumano1"
+	for _, c := range []struct{ command, want string }{
+		{"sshpass -p " + value + " ssh host", "(sshpass -p [скрыто:password] ssh host)"},
+		{"curl -u bot:" + value + " https://x", "(curl -u bot:[скрыто:password] https://x)"},
+		{"mv /tmp/s-1 /home/u/.cache/scene/", "(mv /tmp/s-1 /home/u/.cache/scene/)"},
+	} {
+		r := Record{Kind: KindTrace, Path: "/home/u/x", Trace: &Trace{Kind: "след", Command: c.command}}
+		if got := r.Line("/home/u"); !strings.Contains(got, c.want) || strings.Contains(got, value) {
+			t.Errorf("строка следа %q, ждали %q", got, c.want)
+		}
+	}
+}

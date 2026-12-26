@@ -254,6 +254,34 @@ func TestCleanCmd(t *testing.T) {
 	}
 }
 
+// Формы, которые знает общая маска: значения выдуманы, ключи собраны из кусков, чтобы файл не нёс похожего на ключ.
+func TestCleanCmdSharedMask(t *testing.T) {
+	const value = "vydumano1"
+	for _, c := range []struct{ before, secret, kind, after string }{
+		{"sshpass -p ", value, "password", " ssh host"},
+		{"curl -u bot:", value, "password", " https://x"},
+		{"mysql -p", value, "password", " db"},
+		{"run ", "github_pat_" + strings.Repeat("a1B2", 20), "github", " x"},
+		{"run ", "AIza" + strings.Repeat("a1B2c", 7), "google", " x"},
+		{"run ", "AKIA" + strings.Repeat("A1B2", 4), "aws", " x"},
+	} {
+		// Секрет стоит и до границы обрезки, и на ней, и за ней: в письме только метка, целая или обрезанная.
+		for pad := range cmdMax + 1 {
+			lead := strings.Repeat("я", pad)
+			want := []rune(lead + " " + c.before + "[скрыто:" + c.kind + "]" + c.after)
+			if pad == 0 {
+				want = want[1:]
+			}
+			if len(want) > cmdMax {
+				want = append(want[:cmdMax:cmdMax], '…')
+			}
+			if got := CleanCmd(lead + " " + c.before + c.secret + c.after); got != string(want) {
+				t.Errorf("%s… после %d символов: %q, ждали %q", c.before, pad, got, string(want))
+			}
+		}
+	}
+}
+
 // Шторм: одно письмо, названы самые дорогие, остальные — числом.
 func TestStrayMessageStorm(t *testing.T) {
 	var list []Stray

@@ -32,6 +32,7 @@ import (
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/akit/v2/proc"
+	"github.com/aiseeq/akit/v2/secretmask"
 	"github.com/aiseeq/akit/v2/shellcmd"
 	"github.com/aiseeq/akit/v2/transcript"
 	"github.com/aiseeq/akit/v2/transcript/waits"
@@ -516,7 +517,8 @@ func title(t *Task, o *Origin) string {
 	what := t.ID
 	label := o.Description
 	if label == "" {
-		label = short(o.Command)
+		command, _ := secretmask.Mask(o.Command) // до обрезки: разрезанный секрет маска не узнает
+		label = short(command)
 	}
 	if label != "" {
 		what += " «" + label + "»"

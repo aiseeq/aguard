@@ -18,6 +18,7 @@ import (
 	"github.com/aiseeq/aguard/internal/bgtask"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/secretmask"
 )
 
 // Процессы без родителя (тикет stray-processes, задание лида 03.11 14:15 CET: сирота теста 31,6 ч ела 100 % ядра на PC, а
@@ -409,8 +410,11 @@ var secret = regexp.MustCompile(`(?i)((?:token|secret|passw(?:or)?d|api[-_]?key|
 // cmdMax — сколько символов строки запуска в письме: узнать процесс, а не читать аргументы.
 const cmdMax = 100
 
-// CleanCmd — начало строки запуска без значений секретов.
+// CleanCmd — начало строки запуска без значений секретов. Регулярка secret временная: она добирает формы, которых общая
+// маска в строке запуска не скрывает (голый bearer, «password значение», ключи без цифр), пока их не умеет akit
+// (cleancmd-secretmask-1226).
 func CleanCmd(cmd string) string {
+	cmd, _ = secretmask.Mask(cmd)
 	cmd = secret.ReplaceAllStringFunc(cmd, func(m string) string {
 		if g := secret.FindStringSubmatch(m); g[1] != "" {
 			return g[1] + "***"

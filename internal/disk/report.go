@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/akit/v2/secretmask"
 )
 
 // FormatBytes formats a disk entry size and marks FIEMAP lengths reported before compression.
@@ -81,7 +82,8 @@ func traceLine(r *Record, path string) string {
 		fmt.Fprintf(&b, ", ветка %s", t.Branch)
 	}
 	if t.Command != "" {
-		fmt.Fprintf(&b, " (%s)", t.Command)
+		command, _ := secretmask.Mask(t.Command) // строка уходит в тикет и заметку
+		fmt.Fprintf(&b, " (%s)", command)
 	}
 	if !t.Born.IsZero() {
 		fmt.Fprintf(&b, ", с %s", t.Born.Local().Format("02.01 15:04"))

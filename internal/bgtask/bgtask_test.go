@@ -338,6 +338,30 @@ func TestMessage(t *testing.T) {
 	}
 }
 
+// Начало команды в письме — без значений секретов, и обрезка не оставляет их части.
+func TestMessageHidesSecrets(t *testing.T) {
+	const value = "vydumano1"
+	now := time.Date(2026, 10, 27, 11, 0, 0, 0, time.UTC)
+	task := &Task{ID: "b1", Start: now.Add(-time.Hour), Written: now.Add(-time.Hour)}
+	for _, c := range []struct{ command, want string }{
+		{"sshpass -p " + value + " ssh host", "«sshpass -p [скрыто:password] ssh host»"},
+		{"curl -u bot:" + value + "  https://x", "«curl -u bot:[скрыто:password] https://x»"},
+		{"until test -e x; do sleep 60; done", "«until test -e x; do sleep 60; done»"},
+	} {
+		for _, got := range []string{Message(task, &Origin{Command: c.command}, now), WaitMessage(task, &Origin{Command: c.command}, now, Default())} {
+			if !strings.Contains(got, c.want) || strings.Contains(got, value) {
+				t.Errorf("письмо %q, ждали %q", got, c.want)
+			}
+		}
+	}
+	for pad := 30; pad < 60; pad++ {
+		got := Message(task, &Origin{Command: strings.Repeat("я", pad) + " sshpass -p " + value + " ssh host"}, now)
+		if strings.Contains(got, value[:3]) {
+			t.Errorf("после %d символов видна часть секрета: %q", pad, got)
+		}
+	}
+}
+
 // Ожидание или прогон — по команде, а запуск скрипта — по его тексту (примеры — из замера 20–27.10).
 func TestWaitHow(t *testing.T) {
 	home := t.TempDir()
