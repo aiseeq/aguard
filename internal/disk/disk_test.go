@@ -284,6 +284,14 @@ func TestOwners(t *testing.T) {
 		Lead:     "lead",
 		Live:     []Session{{Name: "aguard-master", ID: "s1", Cwd: filepath.Join(home, "git/aguard")}, {Name: "sc2go-master", ID: "s2", Cwd: repo}, {Name: "aisee-c0", ID: "s3", Cwd: home}},
 		Projects: map[string]string{ProjectKey(home): "lead", ProjectKey(filepath.Join(home, "git/life")): "life-master"},
+		Scratchpads: func() (map[string]map[string]string, error) {
+			return map[string]map[string]string{
+				"claude-1000/s/000000000001": {"s1": ProjectKey(filepath.Join(home, "git/life"))}, // имя живой сессии важнее её папки
+				"claude-1000/s/000000000002": {"old": ProjectKey(filepath.Join(home, "git/life"))},
+				"claude-1000/s/000000000003": {"old": ProjectKey(filepath.Join(home, "git/hedwig"))},
+				"claude-1000/s/000000000004": {"a-old": ProjectKey(filepath.Join(home, "git/life")), "s2": ProjectKey(repo)},
+			}, nil
+		},
 	}
 	cases := []struct{ path, owner, why string }{
 		{filepath.Join(home, ".cache/farm-hard/sub"), "llmark-master", "config"},
@@ -292,6 +300,11 @@ func TestOwners(t *testing.T) {
 		{filepath.Join(pads, ProjectKey(filepath.Join(home, "git/life")), "old"), "life-master", "names"},
 		{filepath.Join(pads, ProjectKey(home), "old"), "lead", "names"},
 		{filepath.Join(pads, ProjectKey(filepath.Join(home, "git/hedwig")), "old"), "git-admin", "admin"},
+		{filepath.Join(pads, "s/000000000001"), "aguard-master", "session"},
+		{filepath.Join(pads, "s/000000000002"), "life-master", "names"},
+		{filepath.Join(pads, "s/000000000003"), "git-admin", "admin"},
+		{filepath.Join(pads, "s/000000000004"), "sc2go-master", "session"},
+		{filepath.Join(pads, "s/000000000009"), "lead", "lead"},
 		{wt, "sc2go-master", "worktree"},
 		{other, "git-admin", "admin"},
 		{filepath.Join(home, ".cache/gotmp"), "lead", "lead"},
@@ -301,6 +314,14 @@ func TestOwners(t *testing.T) {
 		if owner, why := o.Of(c.path); owner != c.owner || why != c.why {
 			t.Errorf("Of(%s) = %s, %s; want %s, %s", c.path, owner, why, c.owner, c.why)
 		}
+	}
+}
+
+// Папки сессий не прочитались: сигнал о s/<N> уходит лиду с причиной.
+func TestOwnersScratchpadsUnread(t *testing.T) {
+	o := &Owners{Lead: "lead", Scratchpads: func() (map[string]map[string]string, error) { return nil, os.ErrPermission }}
+	if owner, why := o.Of("/home/u/.cache/claude-tmp/claude-1000/s/000000000001"); owner != "lead" || why != "lead: "+os.ErrPermission.Error() {
+		t.Errorf("Of = %s, %s", owner, why)
 	}
 }
 

@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/cpuwatch"
+	"github.com/aiseeq/aguard/internal/disk"
+	"github.com/aiseeq/aguard/internal/prune"
 	"github.com/aiseeq/akit/v2/pressure"
 	"github.com/aiseeq/akit/v2/session"
 )
@@ -735,6 +737,39 @@ func TestLoadLimitPastLoadMtimeClockSkew(t *testing.T) {
 	}
 	if len(result.Rows) != 1 || result.Rows[0].Project != "project" {
 		t.Fatalf("record lost due to mtime skew: %+v", result.Rows)
+	}
+}
+
+// Допуск из временной папки сессии относится к её проекту: в папке s/<N> — по сессии номера, в прежней — по имени папки.
+func TestPastLoadProjectOfClaudeTmp(t *testing.T) {
+	const id = "44444444-4444-4444-8444-444444444444"
+	home := t.TempDir()
+	project := filepath.Join(home, "git", "demo.app")
+	sessions := filepath.Join(home, ".claude", "projects", disk.ProjectKey(project))
+	for _, dir := range []string{project, sessions} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(sessions, id+".jsonl"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	known, err := knownProjectPaths(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := filepath.Join(home, ".cache", "claude-tmp", "claude-1000")
+	for path, want := range map[string]string{
+		filepath.Join(tmp, "s", prune.ScratchpadNumber(id), "scratchpad", "tree"): "demo.app",
+		filepath.Join(tmp, "s", "000000000000", "scratchpad"):                    "",
+		filepath.Join(tmp, "s"): "",
+		filepath.Join(tmp, disk.ProjectKey(project), id, "scratchpad"): "demo.app",
+		filepath.Join(tmp, "-home-x-git-other", id):                    "",
+	} {
+		got, err := projectName(home, path, "", known)
+		if err != nil || got != want {
+			t.Errorf("projectName(%s) = %q, %v; want %q", path, got, err, want)
+		}
 	}
 }
 

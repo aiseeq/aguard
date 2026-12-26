@@ -22,6 +22,9 @@ type Owners struct {
 	Live   []Session
 	// Projects — папка проекта в кодировке Claude Code -> имя сессии по таблице cl (internal/names).
 	Projects map[string]string
+	// Scratchpads — «claude-1000/s/<N>» -> id сессии -> папка её проекта (prune.ScratchpadOwners). Зовётся, когда
+	// нужен хозяин такой папки: проход без обхода диска папки сессий не читает.
+	Scratchpads func() (map[string]map[string]string, error)
 }
 
 // ProjectKey — папка проекта cwd в кодировке Claude Code: так названы папки scratchpad и ~/.claude/projects.

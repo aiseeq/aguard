@@ -101,8 +101,9 @@ const (
 	slack = 24 * time.Hour
 )
 
-// AddScratchpads — живость и имена папок s/<N>: их имя — не id сессии, а число от него («s/<N>» → id сессий).
-func (f *Facts) AddScratchpads(owners map[string]map[string]bool) {
+// AddScratchpads — живость и имена папок s/<N>: их имя — не id сессии, а число от него («s/<N>» → id сессии → папка
+// её проекта).
+func (f *Facts) AddScratchpads(owners map[string]map[string]string) {
 	f.Owned = map[string]bool{}
 	for ref, sessions := range owners {
 		id := filepath.Base(ref)

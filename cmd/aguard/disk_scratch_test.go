@@ -34,11 +34,22 @@ func TestDiskFactsDerivesScratchpadOwnersFromDiskNames(t *testing.T) {
 	cfg.ClaudeTmp.Projects = filepath.Join(home, ".claude", "projects")
 	a, _ := quietObservedApp(t)
 	a.home = home
-	owners := &disk.Owners{Live: []disk.Session{{ID: live, Name: "alpha"}}, Lead: "lead"}
+	owners, err := a.diskOwners(&cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owners.Live = []disk.Session{{ID: live, Name: "alpha"}}
+	owners.Projects = map[string]string{"-x": "x-master"}
 	f := a.diskFacts(context.Background(), &cfg, owners, nil)
 	liveScratch, deadScratch := prune.ScratchpadNumber(live), prune.ScratchpadNumber(dead)
 	if !f.Owned[liveScratch] || !f.Owned[deadScratch] || !f.Live[liveScratch] || f.Live[deadScratch] {
 		t.Fatalf("owners %v, live %v", f.Owned, f.Live)
+	}
+	pads := filepath.Join(home, ".cache", "claude-tmp", "claude-1000", "s")
+	for number, want := range map[string]string{liveScratch: "alpha", deadScratch: "x-master", "000000000000": cfg.Lead} {
+		if owner, why := owners.Of(filepath.Join(pads, number)); owner != want {
+			t.Errorf("хозяин s/%s — %s (%s), want %s", number, owner, why, want)
+		}
 	}
 }
 
@@ -73,7 +84,11 @@ func TestDiskFactsNamesFromSaid(t *testing.T) {
 	if err := st.Save(filepath.Join(a.dir("said"), "state.json")); err != nil {
 		t.Fatal(err)
 	}
-	if f := a.diskFacts(context.Background(), &cfg, &disk.Owners{Lead: "lead"}, nil); f.Names[id] != "beta" {
+	owners, err := a.diskOwners(&cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f := a.diskFacts(context.Background(), &cfg, owners, nil); f.Names[id] != "beta" {
 		t.Fatalf("имена %v, журнал %s", f.Names, log)
 	}
 }

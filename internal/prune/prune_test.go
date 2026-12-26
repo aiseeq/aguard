@@ -207,7 +207,7 @@ func TestRemoveRootEntryPacesTopLevelRegularFile(t *testing.T) {
 		ReadMemInfo: func() (int64, error) { return 0, nil }, ReadPSI: func() (float64, error) { return 0, nil },
 	})
 	item := &Candidate{ID: "candidate"}
-	pass := scanPass{ctx: context.Background(), hooks: Hooks{Live: func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }}, pacer: pc, owners: map[string]map[string]bool{}}
+	pass := scanPass{ctx: context.Background(), hooks: Hooks{Live: func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }}, pacer: pc, owners: map[string]map[string]string{}}
 	err := removeRootEntryPaced(root, "one-file", func(context.Context) error { return nil }, context.Background(), nil, pass.afterUnlinkFor(item))
 	if err != nil {
 		t.Fatal(err)
