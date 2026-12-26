@@ -83,12 +83,13 @@ func BenchmarkAnswerSeriesMaterializedVsStream(b *testing.B) {
 // Большой ответ не собирается целиком: самая большая одна запись — меньше десятой части ответа
 // (json.Marshal всего ответа — одна запись размером с ответ). Ряд и сводки — оба большие списки демона.
 func TestAnswerStreamMemory(t *testing.T) {
-	cases := make([]Case, 20000)
+	const n = 2000
+	cases := make([]Case, n)
 	for i := range cases {
 		cases[i] = Case{Culprits: &Culprit{Main: strings.Repeat("k", 200)}, Start: time.Unix(int64(i), 0).UTC()}
 	}
-	rows := make([]MachineSecondFileRow, 20000)
-	seriesSource := make(SeriesRows, 20000)
+	rows := make([]MachineSecondFileRow, n)
+	seriesSource := make(SeriesRows, n)
 	for name, a := range map[string]Answer{
 		"cases":         {V: ProtoVersion, Cases: cases, Coverage: &CoverRecord{}},
 		"series":        {V: ProtoVersion, Series: rows},

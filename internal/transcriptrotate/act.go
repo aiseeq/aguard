@@ -1,6 +1,7 @@
 package transcriptrotate
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -37,7 +38,8 @@ type Act struct {
 	// List is `tl restore SESSION --list` for the path of a transcript; an error means the list is unknown.
 	List func(ctx context.Context, path string) ([]Stored, error)
 
-	step func(string) // tests end the pass here as a kill would
+	step     func(string) // tests end the pass here as a kill would
+	maxMoves int          // tests: maxUnits smaller than in production; 0 — maxUnits
 }
 
 func (a *Act) validate() error {
@@ -46,6 +48,9 @@ func (a *Act) validate() error {
 	}
 	return nil
 }
+
+// moveLimit — sessions moved in one pass.
+func (a *Act) moveLimit() int { return cmp.Or(a.maxMoves, maxUnits) }
 
 func (a *Act) at(step string) {
 	if a.step != nil {
@@ -320,7 +325,7 @@ func (p *pass) unready(u *unit, backup time.Time) (string, error) {
 		return stayList, nil
 	case !record.At.IsZero() && !record.ready(backup):
 		return stayBackup, nil
-	case record.ready(backup) && p.out.Act.Moved >= maxUnits, p.h.Limit > 0 && p.unitsRead >= p.h.Limit:
+	case record.ready(backup) && p.out.Act.Moved >= p.h.Act.moveLimit(), p.h.Limit > 0 && p.unitsRead >= p.h.Limit:
 		return stayLimit, nil
 	case p.spent() && !sameTimes(record.Changed, times):
 		return stayBudget, nil

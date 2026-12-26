@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/aiseeq/aguard/internal/testutil"
 )
 
 var reviewVocab = []string{
@@ -25,8 +27,11 @@ var reviewVocab = []string{
 
 func TestReviewTrustStateDifferential(t *testing.T) {
 	r := rand.New(rand.NewSource(1))
-	diffs := 0
-	for range 20000 {
+	diffs, logs := 0, 20000
+	if testutil.Race {
+		logs = 2000 // разбор однопоточный: гонок нет, а под -race он в семь раз дороже; весь перебор — в гейте без -race
+	}
+	for range logs {
 		var b strings.Builder
 		n := 1 + r.Intn(8)
 		for i := range n {

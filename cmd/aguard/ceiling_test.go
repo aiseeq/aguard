@@ -727,12 +727,19 @@ func TestCeilingIterationReadsInputsOnce(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	cancel()
+	oldPoll := ceilingPoll
+	t.Cleanup(func() { ceilingPoll = oldPoll })
+	var polls []int // мс каждого ожидания; настоящий poll проверяет TestCeilingEventWakesLongPause
+	ceilingPoll = func(_ []unix.PollFd, ms int) (int, error) { polls = append(polls, ms); return 0, nil }
 	a := scenarioApp(home)
 	if err := a.ceilingIteration(ctx, context.Background(), slice, time.Second, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.ceilingIteration(context.Background(), context.Background(), slice, time.Millisecond, nil); err != nil {
 		t.Fatal(err)
+	}
+	if !slices.Equal(polls, []int{int(ceilingFarPause.Milliseconds())}) {
+		t.Fatalf("ожидания %v мс, want одно на %s", polls, ceilingFarPause)
 	}
 	if dirReads != 2 || stateReads != 1 || eventOpens != 2 || eventReads != 2 {
 		t.Fatalf("reads per iteration: directory=%d state=%d memory.events opens=%d reads=%d", dirReads, stateReads, eventOpens, eventReads)

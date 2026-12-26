@@ -266,14 +266,14 @@ func TestForkguardPCEventsAndGapAreDeliveredInNumberOrder(t *testing.T) {
 
 func TestForkguardPCRotationRetainsUnreadEvents(t *testing.T) {
 	dir := t.TempDir()
-	if err := appendForkguardEvents(dir, numberedLogEvents(1, 30000)); err != nil {
+	if err := appendForkguardEvents(dir, numberedLogEvents(1, 5000)); err != nil {
 		t.Fatal(err)
 	}
 	old, err := os.Stat(filepath.Join(dir, "decisions.jsonl.1"))
 	if err != nil || old.Size() > forkguardDecisionLogLimit {
 		t.Fatalf("old rotation stat=%v err=%v", old, err)
 	}
-	if err := appendForkguardEvents(dir, numberedLogEvents(30001, 31000)); err != nil {
+	if err := appendForkguardEvents(dir, numberedLogEvents(5001, 5500)); err != nil {
 		t.Fatal(err)
 	}
 	oldFile, err := os.Open(filepath.Join(dir, "decisions.jsonl.1"))
@@ -290,7 +290,7 @@ func TestForkguardPCRotationRetainsUnreadEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if batch.Current != 31000 || len(batch.Events) != int(31000-firstOld.Number+1) || batch.Events[0].Number != firstOld.Number || batch.Events[len(batch.Events)-1].Number != 31000 {
+	if batch.Current != 5500 || firstOld.Number != 1 || len(batch.Events) != int(5500-firstOld.Number+1) || batch.Events[0].Number != firstOld.Number || batch.Events[len(batch.Events)-1].Number != 5500 {
 		t.Fatalf("rotation lost rows: current=%d count=%d first/last=%d/%d", batch.Current, len(batch.Events), batch.Events[0].Number, batch.Events[len(batch.Events)-1].Number)
 	}
 }
@@ -397,13 +397,13 @@ func TestForkguardPCUpgradeDeliversAfterUnsupportedOldPC(t *testing.T) {
 
 func TestForkguardPCGapReadAcrossRotations(t *testing.T) {
 	dir := t.TempDir()
-	if err := appendForkguardEvents(dir, numberedLogEvents(1, 30000)); err != nil {
+	if err := appendForkguardEvents(dir, bulkLogEvents(1, 1500)); err != nil {
 		t.Fatal(err)
 	}
-	if err := appendForkguardEvents(dir, numberedLogEvents(30001, 60000)); err != nil {
+	if err := appendForkguardEvents(dir, bulkLogEvents(1501, 3000)); err != nil {
 		t.Fatal(err)
 	}
-	if err := appendForkguardEvents(dir, numberedLogEvents(60001, 61000)); err != nil {
+	if err := appendForkguardEvents(dir, bulkLogEvents(3001, 3050)); err != nil {
 		t.Fatal(err)
 	}
 	batch, err := readForkguardDecisionFiles(dir, 1)
@@ -1123,6 +1123,16 @@ func numberedLogEvents(first, last uint64) []forkguardEvent {
 	events := make([]forkguardEvent, 0, last-first+1)
 	for number := first; number <= last; number++ {
 		events = append(events, forkguardEvent{Number: number, Line: "test decision"})
+	}
+	return events
+}
+
+// bulkLogEvents — события со строкой около 1 КиБ: ротация журнала (forkguardDecisionLogLimit) наступает через тысячу
+// строк, а не через десятки тысяч, и каждая строка — своё открытие файла.
+func bulkLogEvents(first, last uint64) []forkguardEvent {
+	events := numberedLogEvents(first, last)
+	for i := range events {
+		events[i].Line = strings.Repeat("d", 900)
 	}
 	return events
 }

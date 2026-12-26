@@ -637,6 +637,9 @@ func TestFailingTrashEntryDoesNotStopPass(t *testing.T) {
 
 // Предел maxUnits — только на переносы, сверку держит бюджет чтения.
 func TestPassLimitAndBudget(t *testing.T) {
+	if got := (&Act{}).moveLimit(); got != maxUnits {
+		t.Errorf("рабочий предел переносов %d, want %d", got, maxUnits)
+	}
 	w := newActWorld(t)
 	for i := range maxUnits {
 		w.transcript(filepath.Join(filepath.Dir(w.main), fmt.Sprintf("33333333-3333-4333-8333-%012d.jsonl", i)), "claude", "-p", "x\n")
@@ -645,7 +648,9 @@ func TestPassLimitAndBudget(t *testing.T) {
 		t.Fatalf("%s", res.Act)
 	}
 	w.backup(w.start.Add(time.Hour))
-	if res := w.mustPass(3 * time.Hour); res.Act.Moved != maxUnits || res.Act.Stays[stayLimit] != 1 {
+	const limit = 20 // перенос в разы дороже сверки
+	w.hooks.Act.maxMoves = limit
+	if res := w.mustPass(3 * time.Hour); res.Act.Moved != limit || res.Act.Stays[stayLimit] != maxUnits+1-limit {
 		t.Fatalf("%s", res.Act)
 	}
 	b := newActWorld(t)

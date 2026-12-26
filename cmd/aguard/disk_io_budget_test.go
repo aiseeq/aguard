@@ -44,8 +44,9 @@ func selfIOBytes(t *testing.T) int64 {
 }
 
 // TestDiskRoundWithoutWalkKeepsStateIOSmall — мера тикетов self-io и state-json-rewrite: проход disk без обхода
-// (раз в минуту) не перечитывает и не переписывает большой state.json. Состояние — ~6 МБ размеров и следов (как на
-// машине 01.11: 9 МБ), обход был только что; 10 проходов — бюджет 64 КБ чтения и записи на проход (было ~18 МБ).
+// (раз в минуту) не перечитывает и не переписывает большой state.json. Состояние — ~1,2 МБ размеров (на
+// машине 01.11 — 9 МБ). Бюджет — 16 КБ на проход: 10 проходов вместе тратят около 10 КБ, а чтение даже седьмой части
+// состояния один раз за все проходы его превышает.
 // После — размеры записей на месте, а свежие точки свободного места переживают перезапуск: новое состояние,
 // загруженное заново, видит их все.
 func TestDiskRoundWithoutWalkKeepsStateIOSmall(t *testing.T) {
@@ -58,9 +59,10 @@ func TestDiskRoundWithoutWalkKeepsStateIOSmall(t *testing.T) {
 	if err := os.MkdirAll(a.dir("disk"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	const entries = 1000
 	now := time.Now()
 	st := &disk.State{Sizes: map[string][]disk.Point{}, Told: map[string]time.Time{}, LastWalk: now}
-	for i := range 4000 {
+	for i := range entries {
 		pts := make([]disk.Point, 20)
 		for j := range pts {
 			pts[j] = disk.Point{At: now.Add(-time.Duration(j) * time.Hour), Bytes: int64(i*1000 + j)}
@@ -87,15 +89,15 @@ func TestDiskRoundWithoutWalkKeepsStateIOSmall(t *testing.T) {
 	}
 	spent := selfIOBytes(t) - before
 	t.Logf("state %d КБ, %d rounds without walk: IO %d КБ", info.Size()>>10, rounds, spent>>10)
-	if budget := int64(rounds * 64 << 10); spent > budget {
+	if budget := int64(rounds * 16 << 10); spent > budget {
 		t.Fatalf("IO on %d rounds without walk = %d КБ, budget %d КБ (state %d КБ)", rounds, spent>>10, budget>>10, info.Size()>>10)
 	}
 	got, err := disk.Load(statePath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got.Sizes) != 4000 {
-		t.Fatalf("sizes after rounds: %d entries, want 4000", len(got.Sizes))
+	if len(got.Sizes) != entries {
+		t.Fatalf("sizes after rounds: %d entries, want %d", len(got.Sizes), entries)
 	}
 	if len(got.Free) < rounds {
 		t.Fatalf("free points after reload: %d, want >= %d", len(got.Free), rounds)

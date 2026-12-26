@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -133,12 +134,11 @@ func interfaceType(t types.Type) (*types.Interface, bool) {
 }
 
 type listedPackage struct {
-	ImportPath      string
-	Dir             string
-	Export          string
-	CompiledGoFiles []string
-	GoFiles         []string
-	CgoFiles        []string
+	ImportPath string
+	Name       string
+	Dir        string
+	GoFiles    []string
+	CgoFiles   []string
 }
 
 type sourcePackage struct {
@@ -150,20 +150,27 @@ type sourcePackage struct {
 // modulePath — путь модуля aguard: пакеты модуля проверяются из исходников, остальные — из export data.
 const modulePath = "github.com/aiseeq/aguard"
 
-func goTypePackages(t *testing.T, root string) ([]sourcePackage, map[string]string, map[string]string) {
+func goList(t *testing.T, root string, args ...string) []byte {
 	t.Helper()
-
-	cmd := exec.Command("go", "list", "-export", "-deps", "-json", "./...")
+	cmd := exec.Command("go", append([]string{"list"}, args...)...)
 	cmd.Dir = root
 	out, err := cmd.Output()
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
-			t.Fatalf("go list -export -deps -json ./...: %v: %s", err, exitErr.Stderr)
+			t.Fatalf("go list %s: %v: %s", args[0], err, exitErr.Stderr)
 		}
-		t.Fatalf("go list -export -deps -json ./...: %v", err)
+		t.Fatalf("go list %s: %v", args[0], err)
 	}
-	decoder := json.NewDecoder(bytes.NewReader(out))
-	exports := map[string]string{}
+	return out
+}
+
+// goTypePackages — пакеты модуля из исходников и export data всех пакетов, кроме программ: программу никто не
+// импортирует, а её export data — это отдельная компиляция cmd/aguard и cmd/cl после каждой правки, секунды процессора.
+func goTypePackages(t *testing.T, root string) ([]sourcePackage, map[string]string, map[string]string) {
+	t.Helper()
+
+	decoder := json.NewDecoder(bytes.NewReader(goList(t, root, "-deps", "-json=ImportPath,Name,Dir,GoFiles,CgoFiles", "./...")))
+	exportArgs := []string{"-export", "-f", "{{.ImportPath}}={{.Export}}"}
 	packageDirs := map[string]string{}
 	var packages []sourcePackage
 	for decoder.More() {
@@ -171,8 +178,8 @@ func goTypePackages(t *testing.T, root string) ([]sourcePackage, map[string]stri
 		if err := decoder.Decode(&listed); err != nil {
 			t.Fatalf("decode go list output: %v", err)
 		}
-		if listed.Export != "" {
-			exports[listed.ImportPath] = listed.Export
+		if listed.Name != "main" {
+			exportArgs = append(exportArgs, listed.ImportPath)
 		}
 		if listed.ImportPath != modulePath && !strings.HasPrefix(listed.ImportPath, modulePath+"/") {
 			continue
@@ -186,16 +193,17 @@ func goTypePackages(t *testing.T, root string) ([]sourcePackage, map[string]stri
 			dir = ""
 		}
 		packageDirs[listed.ImportPath] = dir
-		files := listed.CompiledGoFiles
-		if len(files) == 0 {
-			files = append(append([]string(nil), listed.GoFiles...), listed.CgoFiles...)
-			for i := range files {
-				if !filepath.IsAbs(files[i]) {
-					files[i] = filepath.Join(listed.Dir, files[i])
-				}
-			}
+		files := slices.Concat(listed.GoFiles, listed.CgoFiles)
+		for i := range files {
+			files[i] = filepath.Join(listed.Dir, files[i])
 		}
 		packages = append(packages, sourcePackage{listed.ImportPath, dir, files})
+	}
+	exports := map[string]string{}
+	for line := range strings.Lines(string(goList(t, root, exportArgs...))) {
+		if path, file, ok := strings.Cut(strings.TrimSpace(line), "="); ok && file != "" {
+			exports[path] = file
+		}
 	}
 	return packages, exports, packageDirs
 }

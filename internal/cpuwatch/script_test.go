@@ -365,12 +365,21 @@ func TestRemoteGraftHeavyScriptToRecipients(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				for pid := 1; pid <= 24; pid++ {
-					base := filepath.Join(p, fmt.Sprint(700000+pid))
-					write(t, filepath.Join(base, "task", fmt.Sprint(700000+pid), "stat"), fmt.Sprintf("%d (idle) R 1 2 3\n", 700000+pid))
+				// 24 чужих потока. Доля считается по потокам, а каждый процесс стоит скрипту десятков запусков утилит, поэтому
+				// по процессу на поток — в одном случае (снимок из 29 процессов доходит целиком), в остальных процессов два.
+				idle := []int{23, 1}
+				if withKind && runnable == 8 {
+					idle = slices.Repeat([]int{1}, 24)
+				}
+				for i, threads := range idle {
+					pid := 700001 + 100*i
+					base := filepath.Join(p, fmt.Sprint(pid))
+					for tid := pid; tid < pid+threads; tid++ {
+						write(t, filepath.Join(base, "task", fmt.Sprint(tid), "stat"), fmt.Sprintf("%d (idle) R 1 2 3\n", tid))
+					}
 					write(t, filepath.Join(base, "comm"), "idle\n")
 					write(t, filepath.Join(base, "cgroup"), "0::/system.slice/unowned.service\n")
-					write(t, filepath.Join(base, "stat"), fmt.Sprintf("%d (idle) R 1 2 3 4 5 6 7 8 9 10 1200 300 15 16 17 18 19 20 1000\n", 700000+pid))
+					write(t, filepath.Join(base, "stat"), fmt.Sprintf("%d (idle) R 1 2 3 4 5 6 7 8 9 10 1200 300 15 16 17 18 19 20 1000\n", pid))
 					write(t, filepath.Join(base, "cmdline"), "idle\x00")
 				}
 				sampleData, err := ParseRemote(runScript(t, root, "tasks"), time.Now())
@@ -379,8 +388,15 @@ func TestRemoteGraftHeavyScriptToRecipients(t *testing.T) {
 				}
 				sampleData.OverloadRatio = DefaultOverloadRatio
 				tasks := sampleData.Tasks
-				if len(tasks) != 29 {
-					t.Fatalf("parsed %d task rows, want 29", len(tasks))
+				if want := 5 + len(idle); len(tasks) != want {
+					t.Fatalf("parsed %d task rows, want %d", len(tasks), want)
+				}
+				threads := 0
+				for _, task := range tasks {
+					threads += task.N
+				}
+				if threads != 24+runnable {
+					t.Fatalf("потоков в снимке %d, want %d", threads, 24+runnable)
 				}
 				for _, task := range tasks {
 					if task.Comm == "lines.test" {

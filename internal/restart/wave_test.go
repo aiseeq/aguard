@@ -424,6 +424,7 @@ var (
 type replayLine struct {
 	at         time.Time
 	name, text string
+	ready      []string // разбор reReady; nil — строка не о готовности
 }
 
 func readReplay(t *testing.T, file string) []replayLine {
@@ -440,7 +441,7 @@ func readReplay(t *testing.T, file string) []replayLine {
 			t.Fatal(err)
 		}
 		name, _, _ := strings.Cut(text, " pid=")
-		lines = append(lines, replayLine{at, name, text})
+		lines = append(lines, replayLine{at, name, text, reReady.FindStringSubmatch(text)})
 	}
 	return lines
 }
@@ -452,7 +453,7 @@ func after(lines []replayLine, i int) []replayLine {
 		if l.name != lines[i].name {
 			continue
 		}
-		if reReady.MatchString(l.text) {
+		if l.ready != nil {
 			break
 		}
 		if !reLetter.MatchString(l.text) {
@@ -477,14 +478,14 @@ func replay(t *testing.T, file string) ([]replayYes, []replayPause) {
 	installed := func(at time.Time) string {
 		v := ""
 		for _, l := range lines {
-			if m := reReady.FindStringSubmatch(l.text); m != nil && (v == "" || !l.at.After(at)) {
+			if m := l.ready; m != nil && (v == "" || !l.at.After(at)) {
 				v = m[3]
 			}
 		}
 		return v
 	}
 	for i, l := range lines {
-		if m := reReady.FindStringSubmatch(l.text); m != nil {
+		if m := l.ready; m != nil {
 			events = append(events, event{at: l.at, ask: &replayYes{name: l.name, version: m[3], ready: l.at}, lift: after(lines, i)})
 		}
 		if reLetter.MatchString(l.text) {
