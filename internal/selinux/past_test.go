@@ -80,6 +80,25 @@ func TestInspectPast(t *testing.T) {
 	}
 }
 
+// В записи только преамбула вызова Bash, до eval она обрезана: команда неизвестна, остальное о ней названо.
+func TestInspectPastCutBeforeCommand(t *testing.T) {
+	full := strings.TrimRight(strings.ReplaceAll(bashArgs, "\x00", " "), " ")
+	preamble, _, ok := strings.Cut(full, "&& eval ")
+	if !ok {
+		t.Fatalf("в образце нет eval: %q", full)
+	}
+	past := map[int]track.Past{
+		500: {Ppid: 499, Comm: "rg", Born: at(1999), Exited: at(2001)},
+		499: {Ppid: 100, Comm: "bash", Born: at(1990), Exited: at(2002), Args: preamble},
+	}
+	f := fakeFinder(t, session()...)
+	f.Past = func(pid int) (track.Past, bool) { p, ok := past[pid]; return p, ok }
+	o := f.Inspect(Denial{PID: 500, Comm: "rg", At: at(2000)})
+	if o.Line != "" || o.Ended == nil || o.Ended.PID != 499 || !o.Born.Equal(at(1990)) || o.Unit != sessionUnit {
+		t.Errorf("завершившаяся команда: %+v, строка %q, начата %v, unit %q", o.Ended, o.Line, o.Born, o.Unit)
+	}
+}
+
 // Событие выхода приходит чуть позже отказа: поиск его дожидается.
 func TestInspectPastWaitsForExit(t *testing.T) {
 	f := fakeFinder(t, session()...)

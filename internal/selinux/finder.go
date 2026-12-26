@@ -306,7 +306,8 @@ func (f *Finder) ended(o *Origin, pid int, p track.Past, client Process, comm st
 		return err
 	}
 	o.Born, o.Ended = p.Born, &Ended{PID: pid, At: p.Exited}
-	if comm == "claude" {
+	// Слежение хранит начало строки, и сама команда в него попадает не всегда: преамбулу claude за неё не выдаём.
+	if comm == "claude" && strings.Contains(p.Args, "&& eval ") {
 		o.Line, _ = bashLine(p.Args)
 	}
 	return refuse("команда завершилась до обработки отказа")
