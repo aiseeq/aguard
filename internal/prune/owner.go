@@ -15,23 +15,27 @@ import (
 var scratchpadDirectoryRE = regexp.MustCompile(`"scratchpadDirectory"\s*:\s*"[^"\n]*/` + regexp.QuoteMeta(strings.TrimSuffix(scratchpadRefPrefix, "s/")) +
 	`(?:s/([0-9]{12})|-[^/"\n]*/([0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}))(?:/[^"\n]*)?"`)
 
-// ScratchpadOwners derives owners from UUID directory names and transcript filenames on disk.
-func ScratchpadOwners(projects string) (map[string]map[string]bool, error) {
-	owners := map[string]map[string]bool{}
+// ScratchpadOwners derives owners from UUID directory names and transcript filenames on disk: a claude-1000/s/<N> folder
+// gives its sessions, a session gives its project folder. That is the folder of its transcript; a session without one
+// may have folders in several projects, then the first by name.
+func ScratchpadOwners(projects string) (map[string]map[string]string, error) {
+	owners := map[string]map[string]string{}
 	entries, err := os.ReadDir(projects)
 	if err != nil {
 		return nil, fmt.Errorf("read projects for scratchpad owners: %w", err)
 	}
-	add := func(id string) {
+	add := func(id, project string, transcript bool) {
 		id = strings.ToLower(id)
 		if !uuidRE.MatchString(id) {
 			return
 		}
 		key := scratchpadRefPrefix + ScratchpadNumber(id)
 		if owners[key] == nil {
-			owners[key] = map[string]bool{}
+			owners[key] = map[string]string{}
 		}
-		owners[key][id] = true
+		if owners[key][id] == "" || transcript {
+			owners[key][id] = project
+		}
 	}
 	for _, project := range entries {
 		if !project.IsDir() || !strings.HasPrefix(project.Name(), "-") {
@@ -45,10 +49,10 @@ func ScratchpadOwners(projects string) (map[string]map[string]bool, error) {
 		for _, file := range files {
 			name := strings.ToLower(file.Name())
 			if file.IsDir() && uuidRE.MatchString(name) {
-				add(name)
+				add(name, project.Name(), false)
 			}
 			if file.Type().IsRegular() && strings.HasSuffix(name, ".jsonl") {
-				add(strings.TrimSuffix(name, ".jsonl"))
+				add(strings.TrimSuffix(name, ".jsonl"), project.Name(), true)
 			}
 		}
 	}

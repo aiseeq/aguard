@@ -36,7 +36,7 @@ func TestKeepReasonConditions(t *testing.T) {
 			project := filepath.Join(p.cfg.Projects, "-fixture")
 			_ = os.Mkdir(project, 0700)
 			_ = os.WriteFile(filepath.Join(project, "owner.jsonl"), []byte("{}"), 0600)
-			p.owners = map[string]map[string]bool{item.ID: {"owner": true}}
+			p.owners = map[string]map[string]string{item.ID: {"owner": "-fixture"}}
 		}, "свежий транскрипт хозяина"},
 		{"busy process", func(_ *scanPass, tree *outsideTree) { tree.Busy = true }, "открытый файл, cwd или подключение живого процесса"},
 		{"open ticket", func(p *scanPass, _ *outsideTree) { p.links["outside:"+item.ID] = true }, "ссылка из открытого тикета"},

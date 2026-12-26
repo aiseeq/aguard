@@ -19,6 +19,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -119,7 +120,8 @@ func (a *app) diskOwners(cfg *config.Config) (*disk.Owners, error) {
 	if err != nil {
 		return nil, err
 	}
-	o := &disk.Owners{Table: cfg.Disk.Owners, Admins: cfg.Admins, Lead: cfg.Lead, Projects: projects}
+	o := &disk.Owners{Table: cfg.Disk.Owners, Admins: cfg.Admins, Lead: cfg.Lead, Projects: projects,
+		Scratchpads: sync.OnceValues(func() (map[string]map[string]string, error) { return prune.ScratchpadOwners(cfg.ClaudeTmp.Projects) })}
 	infos, err := a.reg.List()
 	if err != nil { // часть реестра не прочиталась: хозяева — по остальным
 		a.warn("disk", "реестр сессий", "err", err)
@@ -696,7 +698,7 @@ func (a *app) diskFacts(ctx context.Context, cfg *config.Config, owners *disk.Ow
 			}
 		}
 	}
-	if scratchpads, err := prune.ScratchpadOwners(cfg.ClaudeTmp.Projects); err != nil {
+	if scratchpads, err := owners.Scratchpads(); err != nil {
 		a.warn("disk", "хозяева s/<N>", "err", err)
 	} else {
 		f.AddScratchpads(scratchpads)

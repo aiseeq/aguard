@@ -101,8 +101,9 @@ const (
 	slack = 24 * time.Hour
 )
 
-// AddScratchpads — живость и имена папок s/<N>: их имя — не id сессии, а число от него («s/<N>» → id сессий).
-func (f *Facts) AddScratchpads(owners map[string]map[string]bool) {
+// AddScratchpads — живость и имена папок s/<N>: их имя — не id сессии, а число от него («s/<N>» → id сессии → папка
+// её проекта).
+func (f *Facts) AddScratchpads(owners map[string]map[string]string) {
 	f.Owned = map[string]bool{}
 	for ref, sessions := range owners {
 		id := filepath.Base(ref)
@@ -121,7 +122,8 @@ func (f *Facts) AddScratchpads(owners map[string]map[string]bool) {
 // copyName — имя файла транскрипта Claude Code: сессия (uuid) или суб-агент.
 var copyName = regexp.MustCompile(`^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|agent-[0-9a-f]+)\.jsonl$`)
 
-// isScratchpad — путь — scratchpad сессии: …/claude-tmp/claude-<uid>/<папка проекта>/<сессия>.
+// isScratchpad — путь — scratchpad сессии: …/claude-tmp/claude-<uid>/<папка проекта>/<сессия>
+// или …/claude-tmp/claude-<uid>/s/<N>.
 func isScratchpad(path string) bool {
 	parent := filepath.Dir(path)
 	return strings.HasPrefix(filepath.Base(filepath.Dir(parent)), "claude-") &&

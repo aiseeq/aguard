@@ -278,7 +278,7 @@ type scanPass struct {
 	links       map[string]bool
 	liveKeys    map[string]bool // live session IDs and the folders they use
 	transcripts ownerTranscripts
-	owners      map[string]map[string]bool
+	owners      map[string]map[string]string
 	procTargets procTargets
 	procErr     error
 	pacer       *pressuredelete.Pacer

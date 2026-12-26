@@ -15,10 +15,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/cpuwatch"
+	"github.com/aiseeq/aguard/internal/disk"
 	"github.com/aiseeq/aguard/internal/noatime"
+	"github.com/aiseeq/aguard/internal/prune"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/akit/v2/session"
 )
@@ -630,7 +633,7 @@ func pastLoadSummaryWithOpen(admissionsPath, statsPath, home string, since, unti
 	if err != nil {
 		return pastLoadResult{}, fmt.Errorf("ротации stats: %w", err)
 	}
-	known, err := knownProjectPaths(home)
+	paths, err := newProjectPaths(home)
 	if err != nil {
 		return pastLoadResult{}, fmt.Errorf("пути проектов: %w", err)
 	}
@@ -638,7 +641,7 @@ func pastLoadSummaryWithOpen(admissionsPath, statsPath, home string, since, unti
 	if err != nil {
 		return pastLoadResult{}, fmt.Errorf("индексация stats: %w", err)
 	}
-	counts, err := pastAdmissionCounts(admissions, byRun, known, home)
+	counts, err := pastAdmissionCounts(admissions, byRun, paths)
 	if err != nil {
 		return pastLoadResult{}, fmt.Errorf("подсчёт admissions: %w", err)
 	}
@@ -720,6 +723,24 @@ func containsNeededRun(line []byte, needed map[string]bool) bool {
 	return false
 }
 
+// projectPaths — по чему путь запуска относят к проекту.
+type projectPaths struct {
+	home  string
+	known []string // папки проектов (knownProjectPaths)
+	// scratchpads — «claude-1000/s/<N>» -> id сессии -> папка её проекта; читается, когда встретился такой путь.
+	scratchpads func() (map[string]map[string]string, error)
+}
+
+func newProjectPaths(home string) (*projectPaths, error) {
+	known, err := knownProjectPaths(home)
+	if err != nil {
+		return nil, err
+	}
+	return &projectPaths{home: home, known: known, scratchpads: sync.OnceValues(func() (map[string]map[string]string, error) {
+		return prune.ScratchpadOwners(filepath.Join(home, ".claude", "projects"))
+	})}, nil
+}
+
 func knownProjectPaths(home string) ([]string, error) {
 	var known []string
 	for _, base := range []string{"git", "work"} {
@@ -741,13 +762,13 @@ func knownProjectPaths(home string) ([]string, error) {
 	return known, nil
 }
 
-func pastAdmissionCounts(admissions []windowAdmission, byRun map[string]pastStat, known []string, home string) (map[string]int, error) {
+func pastAdmissionCounts(admissions []windowAdmission, byRun map[string]pastStat, paths *projectPaths) (map[string]int, error) {
 	counts := map[string]int{}
 	for _, admission := range admissions {
 		name := ""
 		if stat, ok := byRun[admission.Run]; ok {
 			var err error
-			name, err = projectName(home, stat.Repo, stat.Project, known)
+			name, err = paths.projectName(stat.Repo, stat.Project)
 			if err != nil {
 				return nil, fmt.Errorf("проект для run %q: %w", admission.Run, err)
 			}
@@ -779,21 +800,23 @@ func sortedPastRows(counts map[string]int) []pastLoadRow {
 	return rows
 }
 
-func projectName(home, repo, project string, known []string) (string, error) {
+func (p *projectPaths) projectName(repo, project string) (string, error) {
 	for _, path := range []string{repo, project} {
 		if path == "" {
 			continue
 		}
 		path = strings.TrimSuffix(path, "/.git")
-		if name, ok, err := worktreeProject(home, path); err != nil {
+		if name, ok, err := worktreeProject(p.home, path); err != nil {
 			return "", err
 		} else if ok {
 			return name, nil
 		}
-		if name := claudeTmpProject(home, path, known); name != "" {
+		if name, err := p.claudeTmpProject(path); err != nil {
+			return "", err
+		} else if name != "" {
 			return name, nil
 		}
-		if name := gitWorkProject(path, known); name != "" {
+		if name := gitWorkProject(path, p.known); name != "" {
 			return name, nil
 		}
 	}
@@ -812,21 +835,33 @@ func worktreeProject(home, path string) (string, bool, error) {
 	return strings.Split(rel, string(os.PathSeparator))[0], true, nil
 }
 
-func claudeTmpProject(home, path string, known []string) string {
-	root := filepath.Join(home, ".cache", "claude-tmp") + string(os.PathSeparator)
-	if !strings.HasPrefix(path, root) {
-		return ""
+// claudeTmpProject — проект временной папки сессии: claude-<uid>/<папка проекта>/<сессия> или claude-<uid>/s/<N>.
+func (p *projectPaths) claudeTmpProject(path string) (string, error) {
+	rel, ok := strings.CutPrefix(path, filepath.Join(p.home, ".cache", "claude-tmp")+string(os.PathSeparator))
+	if !ok {
+		return "", nil
 	}
-	parts := strings.Split(filepath.ToSlash(path), "/")
-	if len(parts) <= 6 {
-		return ""
+	parts := strings.Split(rel, string(os.PathSeparator))
+	if len(parts) < 2 {
+		return "", nil
 	}
-	for _, project := range known {
-		if parts[6] == strings.ReplaceAll(project, "/", "-") {
-			return filepath.Base(project)
+	folders := []string{parts[1]}
+	if parts[1] == "s" {
+		if len(parts) < 3 {
+			return "", nil
+		}
+		pads, err := p.scratchpads()
+		if err != nil {
+			return "", err
+		}
+		folders = slices.Collect(maps.Values(pads[filepath.Join(parts[:3]...)]))
+	}
+	for _, project := range p.known {
+		if slices.Contains(folders, disk.ProjectKey(project)) {
+			return filepath.Base(project), nil
 		}
 	}
-	return ""
+	return "", nil
 }
 
 func gitWorkProject(path string, known []string) string {

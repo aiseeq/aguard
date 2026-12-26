@@ -1,8 +1,10 @@
 package disk
 
 import (
+	"maps"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/aiseeq/aguard/internal/worktree"
@@ -22,6 +24,9 @@ type Owners struct {
 	Live   []Session
 	// Projects — папка проекта в кодировке Claude Code -> имя сессии по таблице cl (internal/names).
 	Projects map[string]string
+	// Scratchpads — «claude-1000/s/<N>» -> id сессии -> папка её проекта (prune.ScratchpadOwners). Зовётся, когда
+	// нужен хозяин такой папки: проход без обхода диска папки сессий не читает.
+	Scratchpads func() (map[string]map[string]string, error)
 }
 
 // ProjectKey — папка проекта cwd в кодировке Claude Code: так названы папки scratchpad и ~/.claude/projects.
@@ -46,10 +51,11 @@ func (o *Owners) Of(path string) (owner, why string) {
 	if best != "" {
 		return o.Table[best], "config"
 	}
-	// scratchpad сессии: …/claude-tmp/claude-<uid>/<папка проекта>/<сессия>
-	if parent := filepath.Dir(path); strings.HasPrefix(filepath.Base(filepath.Dir(parent)), "claude-") &&
-		filepath.Base(filepath.Dir(filepath.Dir(parent))) == "claude-tmp" {
-		return o.scratchpad(filepath.Base(path), filepath.Base(parent))
+	if isNumbered(path) {
+		return o.numbered(path)
+	}
+	if isScratchpad(path) {
+		return o.scratchpad(filepath.Base(path), filepath.Base(filepath.Dir(path)))
 	}
 	repo, err := worktree.Repo(path)
 	if err != nil {
@@ -59,6 +65,26 @@ func (o *Owners) Of(path string) (owner, why string) {
 		return o.worktree(repo)
 	}
 	return o.Lead, "lead"
+}
+
+// numbered — хозяин scratchpad s/<N>: живая сессия этого номера, иначе хозяин проекта сессии.
+func (o *Owners) numbered(path string) (string, string) {
+	pads, err := o.Scratchpads()
+	if err != nil {
+		return o.Lead, "lead: " + err.Error()
+	}
+	user := filepath.Dir(filepath.Dir(path))
+	sessions := pads[filepath.Join(filepath.Base(user), "s", filepath.Base(path))]
+	for _, s := range o.Live {
+		if sessions[s.ID] != "" {
+			return s.Name, "session"
+		}
+	}
+	ids := slices.Sorted(maps.Keys(sessions))
+	if len(ids) == 0 {
+		return o.Lead, "lead"
+	}
+	return o.scratchpad(ids[0], sessions[ids[0]])
 }
 
 // scratchpad — хозяин scratchpad сессии id в папке проекта project.

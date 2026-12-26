@@ -78,7 +78,7 @@ func TestDiskFactsStopsWaitingForGrandchildStdoutOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	cfg := config.Default(tmp)
-	owners := &disk.Owners{Live: nil}
+	owners := &disk.Owners{Scratchpads: func() (map[string]map[string]string, error) { return nil, nil }}
 	done := make(chan struct{})
 	var childPID int
 	cleanup := func() {
