@@ -515,7 +515,7 @@ func WaitMessage(t *Task, o *Origin, now time.Time, cfg Config) string {
 // title — id задачи, её описание или начало команды и суб-агент.
 func title(t *Task, o *Origin) string {
 	what := t.ID
-	label := o.Description
+	label, _ := secretmask.Mask(o.Description)
 	if label == "" {
 		command, _ := secretmask.Mask(o.Command) // до обрезки: разрезанный секрет маска не узнает
 		label = short(command)

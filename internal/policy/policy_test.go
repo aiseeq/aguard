@@ -1245,8 +1245,9 @@ func TestCreatorTextHidesSecrets(t *testing.T) {
 			t.Errorf("CreatorText = %q, want %q", got, c.want)
 		}
 	}
+	key := "AKIA" + strings.Repeat("A1B2", 4) // такой ключ маска узнаёт только целиком: после обрезки она бы его пропустила
 	for pad := 60; pad < 90; pad++ {
-		if got := text(strings.Repeat("я", pad) + " sshpass -p " + value + " ssh host"); strings.Contains(got, value[:3]) {
+		if got := text(strings.Repeat("я", pad) + " run " + key + " x"); strings.Contains(got, key[:2]) {
 			t.Errorf("после %d символов видна часть секрета: %q", pad, got)
 		}
 	}

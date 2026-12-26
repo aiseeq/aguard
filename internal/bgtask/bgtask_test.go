@@ -354,9 +354,13 @@ func TestMessageHidesSecrets(t *testing.T) {
 			}
 		}
 	}
+	if got := Message(task, &Origin{Description: "Проверка sshpass -p " + value + " ssh host"}, now); strings.Contains(got, value) {
+		t.Errorf("описание задачи в письме несёт секрет: %q", got)
+	}
+	key := "AKIA" + strings.Repeat("A1B2", 4) // такой ключ маска узнаёт только целиком: после обрезки она бы его пропустила
 	for pad := 30; pad < 60; pad++ {
-		got := Message(task, &Origin{Command: strings.Repeat("я", pad) + " sshpass -p " + value + " ssh host"}, now)
-		if strings.Contains(got, value[:3]) {
+		got := Message(task, &Origin{Command: strings.Repeat("я", pad) + " run " + key + " x"}, now)
+		if strings.Contains(got, key[:2]) {
 			t.Errorf("после %d символов видна часть секрета: %q", pad, got)
 		}
 	}
