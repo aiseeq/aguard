@@ -773,6 +773,57 @@ func TestPastLoadProjectOfClaudeTmp(t *testing.T) {
 	}
 }
 
+// Папки сессий не прочитались: допуск из s/<N> остаётся в сводке без проекта, соседний — со своим, причина названа.
+func TestPastLoadSessionsUnread(t *testing.T) {
+	home, dir := t.TempDir(), t.TempDir()
+	project := filepath.Join(home, "git", "demo")
+	if err := os.MkdirAll(project, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	adm, stats := filepath.Join(dir, "admissions.jsonl"), filepath.Join(dir, "stats.jsonl")
+	since := time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
+	var admissions, runs []byte
+	for run, repo := range map[string]string{"r1": filepath.Join(home, ".cache", "claude-tmp", "claude-1000", "s", "000000000001"), "r2": project} {
+		admissions = fmt.Appendf(admissions, "{\"time\":\"2026-11-27T12:00:00Z\",\"run\":%q,\"kind\":\"x:y\",\"verdict\":\"admitted\",\"past_load\":\"reason\"}\n", run)
+		runs = fmt.Appendf(runs, "{\"run\":%q,\"repo\":%q}\n", run, repo)
+	}
+	for path, data := range map[string][]byte{adm: admissions, stats: runs} {
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result, err := pastLoadSummary(adm, stats, home, since, since.Add(24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	projects := map[string]int{}
+	for _, row := range result.Rows {
+		projects[row.Project] += row.Count
+	}
+	if !errors.Is(result.ProjectsErr, os.ErrNotExist) || len(result.Rows) != 2 || projects["demo"] != 1 {
+		t.Fatalf("%+v, ошибка %v", result.Rows, result.ProjectsErr)
+	}
+}
+
+// Непрочитанные папки сессий суточное письмо не срывают: оно уходит, причина — в журнале.
+func TestLoadLimitDaySentWithoutScratchpadProjects(t *testing.T) {
+	var logs strings.Builder
+	a := &app{home: t.TempDir(), stateDir: t.TempDir(), log: slog.New(slog.NewTextHandler(&logs, nil))}
+	h, sent := &cpuHost{}, 0
+	a.cpuDayOps = dayOps(map[string]session.Info{"lead": {SocketPath: "sock"}}, func(string, string, string, time.Time, time.Time) (pastLoadResult, error) {
+		return pastLoadResult{ProjectsErr: errors.New("нет чтения")}, nil
+	}, func(string, string) error { sent++; return nil }, func(*cpuHost) error { return nil })
+	start := time.Date(2026, 11, 27, 0, 0, 0, 0, time.FixedZone("CET", 3600))
+	for minute := range 60 {
+		if err := runDay(t, a, h, start.Add(time.Duration(minute)*time.Minute), 20, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if sent != 1 || !strings.Contains(logs.String(), "нет чтения") {
+		t.Fatalf("писем %d, журнал %s", sent, logs.String())
+	}
+}
+
 func TestLoadLimitPastLoadJSONMarshalFilter(t *testing.T) {
 	type admRecord struct {
 		Time     string `json:"time"`

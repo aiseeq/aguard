@@ -222,6 +222,9 @@ func (a *app) cpuLoadLimitDayWithOps(cfg *cpuwatch.Config, h *cpuHost, s *cpuwat
 	if err != nil {
 		return fmt.Errorf("сводка --past-load: %w", err)
 	}
+	if past.ProjectsErr != nil {
+		a.warn("cpu", "сводка --past-load: проекты папок s/<N>", "err", past.ProjectsErr)
+	}
 	message := h.day.message(past.Rows, past.Skipped)
 	send := func(to, body string) error { return ops.send(cfg, alive, to, body, int64(h.day.Minutes)) }
 	err = dispatchLoadLimitRecipientsAt(&h.day, recipients, message, now, send, func() error { return ops.persist(h) })
@@ -606,6 +609,8 @@ type pastLoadResult struct {
 	Rows        []pastLoadRow
 	Skipped     int
 	IndexedRuns int
+	// ProjectsErr — хозяева папок s/<N> не прочитались: допуски из них остались без проекта, остальная сводка верна.
+	ProjectsErr error
 }
 
 type windowAdmission struct {
@@ -645,7 +650,7 @@ func pastLoadSummaryWithOpen(admissionsPath, statsPath, home string, since, unti
 	if err != nil {
 		return pastLoadResult{}, fmt.Errorf("подсчёт admissions: %w", err)
 	}
-	return pastLoadResult{Rows: sortedPastRows(counts), Skipped: skipped + badStats, IndexedRuns: len(byRun)}, nil
+	return pastLoadResult{Rows: sortedPastRows(counts), Skipped: skipped + badStats, IndexedRuns: len(byRun), ProjectsErr: paths.err}, nil
 }
 
 func windowAdmissions(files []string, since, until time.Time, open func(string) (io.ReadCloser, error)) ([]windowAdmission, map[string]bool, int, error) {
@@ -729,6 +734,7 @@ type projectPaths struct {
 	known []string // папки проектов (knownProjectPaths)
 	// scratchpads — «claude-1000/s/<N>» -> id сессии -> папка её проекта; читается, когда встретился такой путь.
 	scratchpads func() (map[string]map[string]string, error)
+	err         error // почему scratchpads не прочитались
 }
 
 func newProjectPaths(home string) (*projectPaths, error) {
@@ -811,9 +817,7 @@ func (p *projectPaths) projectName(repo, project string) (string, error) {
 		} else if ok {
 			return name, nil
 		}
-		if name, err := p.claudeTmpProject(path); err != nil {
-			return "", err
-		} else if name != "" {
+		if name := p.claudeTmpProject(path); name != "" {
 			return name, nil
 		}
 		if name := gitWorkProject(path, p.known); name != "" {
@@ -836,32 +840,33 @@ func worktreeProject(home, path string) (string, bool, error) {
 }
 
 // claudeTmpProject — проект временной папки сессии: claude-<uid>/<папка проекта>/<сессия> или claude-<uid>/s/<N>.
-func (p *projectPaths) claudeTmpProject(path string) (string, error) {
+func (p *projectPaths) claudeTmpProject(path string) string {
 	rel, ok := strings.CutPrefix(path, filepath.Join(p.home, ".cache", "claude-tmp")+string(os.PathSeparator))
 	if !ok {
-		return "", nil
+		return ""
 	}
 	parts := strings.Split(rel, string(os.PathSeparator))
 	if len(parts) < 2 {
-		return "", nil
+		return ""
 	}
 	folders := []string{parts[1]}
 	if parts[1] == "s" {
 		if len(parts) < 3 {
-			return "", nil
+			return ""
 		}
 		pads, err := p.scratchpads()
 		if err != nil {
-			return "", err
+			p.err = err
+			return ""
 		}
 		folders = slices.Collect(maps.Values(pads[filepath.Join(parts[:3]...)]))
 	}
 	for _, project := range p.known {
 		if slices.Contains(folders, disk.ProjectKey(project)) {
-			return filepath.Base(project), nil
+			return filepath.Base(project)
 		}
 	}
-	return "", nil
+	return ""
 }
 
 func gitWorkProject(path string, known []string) string {
@@ -913,6 +918,9 @@ func (a *app) cpuPastLoad(args []string) error {
 	rows, err := pastLoadSummary(*adm, *stats, home, start, end)
 	if err != nil {
 		return fmt.Errorf("сводка --past-load: %w", err)
+	}
+	if rows.ProjectsErr != nil {
+		fmt.Fprintf(os.Stderr, "aguard cpu past-load: проекты папок s/<N> не прочитаны: %v\n", rows.ProjectsErr)
 	}
 	for _, r := range rows.Rows {
 		fmt.Fprintf(a.writer(), "%s\t%d\t%s\n", r.Project, r.Count, r.Reason)

@@ -17,6 +17,32 @@ func TestScratchpadNumberKnownPair(t *testing.T) {
 	}
 }
 
+// Проект сессии — папка её транскрипта; без транскрипта — первая папка, где осталась папка сессии.
+func TestScratchpadOwnersProject(t *testing.T) {
+	projects := t.TempDir()
+	for _, dir := range []string{
+		"-only/" + oldID,
+		"-a/" + thirdID, "-m", "-z/" + thirdID,
+		"-b/" + fourthID, "-c/" + fourthID,
+	} {
+		if err := os.MkdirAll(filepath.Join(projects, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(projects, "-m", thirdID+".jsonl"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	owners, err := ScratchpadOwners(projects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{oldID: "-only", thirdID: "-m", fourthID: "-b"} {
+		if got := owners["claude-1000/s/"+ScratchpadNumber(id)]; len(got) != 1 || got[id] != want {
+			t.Errorf("%s: %v, want папку %s", id, got, want)
+		}
+	}
+}
+
 func TestKeepReasonConditions(t *testing.T) {
 	now := time.Now()
 	age := 8 * 24 * time.Hour

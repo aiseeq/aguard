@@ -290,6 +290,7 @@ func TestOwners(t *testing.T) {
 				"claude-1000/s/000000000002": {"old": ProjectKey(filepath.Join(home, "git/life"))},
 				"claude-1000/s/000000000003": {"old": ProjectKey(filepath.Join(home, "git/hedwig"))},
 				"claude-1000/s/000000000004": {"a-old": ProjectKey(filepath.Join(home, "git/life")), "s2": ProjectKey(repo)},
+				"claude-1000/s/000000000005": {"a-old": ProjectKey(filepath.Join(home, "git/hedwig")), "b-old": ProjectKey(filepath.Join(home, "git/life"))},
 			}, nil
 		},
 	}
@@ -304,6 +305,7 @@ func TestOwners(t *testing.T) {
 		{filepath.Join(pads, "s/000000000002"), "life-master", "names"},
 		{filepath.Join(pads, "s/000000000003"), "git-admin", "admin"},
 		{filepath.Join(pads, "s/000000000004"), "sc2go-master", "session"},
+		{filepath.Join(pads, "s/000000000005"), "git-admin", "admin"}, // обе сессии умерли: первая по id
 		{filepath.Join(pads, "s/000000000009"), "lead", "lead"},
 		{wt, "sc2go-master", "worktree"},
 		{other, "git-admin", "admin"},
