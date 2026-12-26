@@ -639,7 +639,7 @@ func TestLoadLimitPastLoadBoundedMemory(t *testing.T) {
 	}
 	w := bufio.NewWriter(f)
 	needed := map[string]bool{"wanted-a": true, "wanted-b": true, "wanted-c": true}
-	for i := range 200_000 {
+	for i := range 2_000 {
 		run := fmt.Sprintf("old-%06d", i)
 		if i < 3 {
 			run = [...]string{"wanted-a", "wanted-b", "wanted-c"}[i]

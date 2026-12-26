@@ -81,7 +81,7 @@ func TestTrustStateLongLineErrorDoesNotReplayParsedLines(t *testing.T) {
 // (21 МБ) оставался в tail до конца работы демона, 20 МиБ живой кучи (rss-growth-1118).
 func TestTrustStateTailDropsChunkCapacity(t *testing.T) {
 	var b strings.Builder
-	for b.Len() < 4<<20 {
+	for b.Len() < 4*tailKeep {
 		b.WriteString("2026-10-28T10:05:00+01:00 other pid=1 2.1.1→2.1.1 act: ok\n")
 	}
 	for _, lead := range []string{"", "2026-10-28T10:05:00+01:00 other "} {

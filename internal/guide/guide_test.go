@@ -62,12 +62,22 @@ func goFiles(t *testing.T, dir string, includeTests bool) []string {
 	return out
 }
 
-func parseFile(t *testing.T, fset *token.FileSet, path string) *ast.File {
+// Исходники за время прогона не меняются: каждый файл разбирается один раз на все тесты пакета, деревья только читаются.
+var (
+	sourceSet   = token.NewFileSet()
+	sourceFiles = map[string]*ast.File{}
+)
+
+func parseFile(t *testing.T, path string) *ast.File {
 	t.Helper()
-	f, err := parser.ParseFile(fset, path, nil, 0)
+	if f := sourceFiles[path]; f != nil {
+		return f
+	}
+	f, err := parser.ParseFile(sourceSet, path, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
+	sourceFiles[path] = f
 	return f
 }
 
@@ -230,7 +240,7 @@ func TestCodexLetterNextText(t *testing.T) {
 
 func TestLetterRegistryMatchesSendCalls(t *testing.T) {
 	root := moduleRoot(t)
-	fset := token.NewFileSet()
+	fset := sourceSet
 	known := map[string]bool{}
 	for _, x := range Letters() {
 		known[string(x.Kind)] = true
@@ -238,9 +248,9 @@ func TestLetterRegistryMatchesSendCalls(t *testing.T) {
 	used := map[string]bool{}
 	calledMaps := map[string]bool{}
 	mapFns := map[string]bool{"queueGuideKind": true, "nightGuideKind": true, "codexGuideKind": true, "remoteGuideKind": true, "bgtaskGuideKind": true, "sigguardGuideKind": true, "claudeTmpGuideKind": true, "btrfsGuideKind": true, "livenessGuideKind": true, "forkguardLetterKind": true}
-	named := namedKinds(t, fset, filepath.Join(root, "cmd", "aguard"))
+	named := namedKinds(t, filepath.Join(root, "cmd", "aguard"))
 	for _, path := range goFiles(t, filepath.Join(root, "cmd", "aguard"), false) {
-		file := parseFile(t, fset, path)
+		file := parseFile(t, path)
 		enclosing := ""
 		var enclosingBody *ast.BlockStmt
 		nightMapped := false
@@ -404,7 +414,7 @@ func TestLetterRegistryMatchesSendCalls(t *testing.T) {
 		}
 	}
 	for _, path := range goFiles(t, filepath.Join(root, "cmd", "aguard"), false) {
-		file := parseFile(t, fset, path)
+		file := parseFile(t, path)
 		function := ""
 		ast.Inspect(file, func(n ast.Node) bool {
 			if fn, ok := n.(*ast.FuncDecl); ok {
@@ -449,11 +459,11 @@ func TestLetterRegistryMatchesSendCalls(t *testing.T) {
 }
 
 // namedKinds — виды писем, заведённые в папке константами типа guide.Kind.
-func namedKinds(t *testing.T, fset *token.FileSet, dir string) map[string]string {
+func namedKinds(t *testing.T, dir string) map[string]string {
 	t.Helper()
 	out := map[string]string{}
 	for _, path := range goFiles(t, dir, false) {
-		ast.Inspect(parseFile(t, fset, path), func(n ast.Node) bool {
+		ast.Inspect(parseFile(t, path), func(n ast.Node) bool {
 			spec, ok := n.(*ast.ValueSpec)
 			if !ok {
 				return true
@@ -559,7 +569,7 @@ func TestOnlyApprovedDeliveryChannelsAndCommands(t *testing.T) {
 	knownVariableCalls := map[string]bool{}
 	for _, path := range goFiles(t, root, false) {
 		rel, _ := filepath.Rel(root, path)
-		file := parseFile(t, token.NewFileSet(), path)
+		file := parseFile(t, path)
 		imports := map[string]string{}
 		for _, imp := range file.Imports {
 			name, _ := strconv.Unquote(imp.Path.Value)
@@ -631,16 +641,8 @@ func TestOnlyApprovedDeliveryChannelsAndCommands(t *testing.T) {
 
 func TestInterruptionRegistryMatchesCode(t *testing.T) {
 	root := moduleRoot(t)
-	fset := token.NewFileSet()
-	parsed := make(map[string]*ast.File)
-	parse := func(path string) *ast.File {
-		if f := parsed[path]; f != nil {
-			return f
-		}
-		f := parseFile(t, fset, path)
-		parsed[path] = f
-		return f
-	}
+	fset := sourceSet
+	parse := func(path string) *ast.File { return parseFile(t, path) }
 	functionsByPath := make(map[string]map[string]*ast.FuncDecl)
 	function := func(path, name string) *ast.FuncDecl {
 		byName := functionsByPath[path]
