@@ -1,6 +1,7 @@
 package track
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -101,11 +102,7 @@ func readProcFields(pid int, withCwd bool) (procData, error) {
 		}
 	}
 	if len(cmdline) > argsMax {
-		limit := argsMax
-		for limit > 0 && !utf8.RuneStart(cmdline[limit]) {
-			limit--
-		}
-		cmdline = cmdline[:limit]
+		cmdline = cutWords(cmdline, argsMax)
 	}
 	var args strings.Builder
 	args.Grow(len(cmdline))
@@ -125,6 +122,22 @@ func readProcFields(pid int, withCwd bool) (procData, error) {
 		d.cwd = string(cwd[:n])
 	}
 	return d, nil
+}
+
+// cutWords обрезает строку длиннее limit без последнего неполного слова: разрезанный секрет маска не узнаёт.
+// Одно слово длиннее limit — это путь программы, от него остаётся начало.
+func cutWords(line []byte, limit int) []byte {
+	const spaces = " \t\n\r"
+	if strings.IndexByte(spaces, line[limit]) >= 0 {
+		return line[:limit]
+	}
+	if i := bytes.LastIndexAny(line[:limit], spaces); i >= 0 {
+		return line[:i+1]
+	}
+	for limit > 0 && !utf8.RuneStart(line[limit]) {
+		limit--
+	}
+	return line[:limit]
 }
 
 // readProcFile читает небольшой proc-файл в заранее выделенный буфер.

@@ -194,3 +194,21 @@ func TestTellHasDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Слежение режет строку по словам: от команды остаётся начало, а граница сразу после eval даёт пустой текст.
+func TestBashLineFromCutArgs(t *testing.T) {
+	const head = "/bin/bash -c source /home/u/.claude/shell-snapshots/snapshot-bash-1.sh 2>/dev/null || true && "
+	for _, c := range []struct {
+		args, want string
+		ok         bool
+	}{
+		{head + "eval 'rg x /home ", "rg x /home", true},
+		{head + "eval ", "", true},
+		{head, "source " + strings.TrimPrefix(head, "/bin/bash -c source "), true},
+		{"/bin/bash -c source ", "", false},
+	} {
+		if got, ok := bashLine(c.args); got != c.want || ok != c.ok {
+			t.Errorf("bashLine(%q) = %q, %v; ждали %q, %v", c.args, got, ok, c.want, c.ok)
+		}
+	}
+}

@@ -15,6 +15,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/aiseeq/aguard/internal/disk"
+	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/akit/v2/proc"
 	"golang.org/x/sys/unix"
@@ -137,6 +139,57 @@ func TestReadProcUTF8CutBoundaries(t *testing.T) {
 		for at := 196; at <= 204; at++ {
 			child := startReadProcChild(t, script, "n", strings.Repeat("x", at-base), strings.Repeat(runeText, 5))
 			assertReadProcMatchesLegacy(t, fmt.Sprintf("rune %q at byte %d", runeText, at), child.pid)
+		}
+	}
+}
+
+func TestCutWords(t *testing.T) {
+	for _, c := range []struct{ name, line, want string }{
+		{"слово на границе", "ab cdef gh", "ab "},
+		{"слово кончилось на границе", "ab cd ef", "ab cd"},
+		{"новое слово с границы", "ab c def", "ab c "},
+		{"перевод строки", "ab\ncdef gh", "ab\n"},
+		{"пустые аргументы", "ab      gh", "ab   "},
+		{"знак UTF-8 на границе", "a ééé", "a "},
+		{"одно слово", "abcdefgh", "abcde"},
+		{"одно слово, знак UTF-8 на границе", "abcdé", "abcd"},
+	} {
+		if got := string(cutWords([]byte(c.line), 5)); got != c.want {
+			t.Errorf("%s: %q, ждали %q", c.name, got, c.want)
+		}
+	}
+}
+
+// Граница обрезки проходит по каждому знаку секрета: ни след на диске, ни сводка временных файлов его часть не несут.
+// Длинный секрет в начале маска сокращает, и хвост строки попадает в видимую часть CreatorText. Значения выдуманы.
+func TestCutArgsHideSecrets(t *testing.T) {
+	head := "app --token=" + strings.Repeat("a1B2", 34) + " "
+	for _, c := range []struct{ kept, word, secret, after string }{
+		{"psql ", "postgres://bot:", "vydumano1vydumano2", "@host/db"},
+		{"run ", "", "ghp_" + strings.Repeat("a1B2", 9), " x"},
+		{"run ", "", "AKIA" + strings.Repeat("A1B2", 4), " x"},
+		{"sshpass -p ", "'", "vydumano1vydumano2", "' ssh host"},
+		{"curl -u ", "'bot:", "vydumano1vydumano2", "' https://x"},
+	} {
+		for shown := 1; shown <= len(c.secret); shown++ {
+			pad := argsMax - len(head) - len(c.kept) - len(c.word) - shown - 1
+			if pad < 0 {
+				continue
+			}
+			tail := strings.Repeat("x", pad) + " " + c.kept
+			line := head + tail + c.word + c.secret + c.after
+			if shown == len(c.secret) && c.after[0] == ' ' {
+				continue // слово целиком: его скрывает маска
+			}
+			args := string(cutWords([]byte(line), argsMax))
+			trace := disk.Record{Kind: disk.KindTrace, Path: "/home/u/x", Trace: &disk.Trace{Kind: "след", Command: args}}
+			if got := trace.Line("/home/u"); !strings.Contains(got, "] "+tail+")") {
+				t.Errorf("след, видно %d знаков из %s%s…: %q", shown, c.kept, c.word, got)
+			}
+			owner := &record.Owner{Proc: record.Proc{Pid: 5, Args: args, UID: os.Getuid()}}
+			if got := policy.CreatorText(owner); !strings.HasSuffix(got, "] "+strings.TrimSpace(tail)+" (pid 5)") {
+				t.Errorf("сводка, видно %d знаков из %s%s…: %q", shown, c.kept, c.word, got)
+			}
 		}
 	}
 }
@@ -336,13 +389,17 @@ func legacyReadProc(pid int) (procData, error) {
 	return d, nil
 }
 
-// truncate — тестовая копия прежнего правила границы UTF-8.
+// truncate — прежнее правило границы UTF-8 без последнего неполного слова.
 func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
+	whole := strings.ContainsRune(" \t\n\r", rune(s[n]))
 	for n > 0 && !utf8.RuneStart(s[n]) {
 		n--
+	}
+	if last := strings.LastIndexAny(s[:n], " \t\n\r"); !whole && last >= 0 {
+		return s[:last+1]
 	}
 	return s[:n]
 }
