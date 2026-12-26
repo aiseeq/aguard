@@ -81,8 +81,10 @@ func TestTrustStateLongLineErrorDoesNotReplayParsedLines(t *testing.T) {
 // (21 МБ) оставался в tail до конца работы демона, 20 МиБ живой кучи (rss-growth-1118).
 func TestTrustStateTailDropsChunkCapacity(t *testing.T) {
 	var b strings.Builder
-	for b.Len() < 4*tailKeep {
-		b.WriteString("2026-10-28T10:05:00+01:00 other pid=1 2.1.1→2.1.1 act: ok\n")
+	// Строки длинные: важен размер фрагмента, а не их число, и разбор стоит дешевле.
+	line := "2026-10-28T10:05:00+01:00 other pid=1 2.1.1→2.1.1 act: ok" + strings.Repeat(" ", 4000) + "\n"
+	for b.Len() < 4<<20 {
+		b.WriteString(line)
 	}
 	for _, lead := range []string{"", "2026-10-28T10:05:00+01:00 other "} {
 		var s TrustState
@@ -99,9 +101,7 @@ func TestTrustStateTailDropsChunkCapacity(t *testing.T) {
 			t.Fatalf("начало %q: ёмкость остатка %d после фрагмента %d, ждали ≤ %d", lead, cap(s.tail), len(chunk), tailKeep)
 		}
 		// Остаток — копия: вызывающий может переиспользовать свой буфер.
-		for i := range chunk {
-			chunk[i] = 'x'
-		}
+		clear(chunk)
 		if got, want := string(s.tail), "2026-10-28T10:06:00+01:00 s1: подтвердил"; got != want {
 			t.Fatalf("начало %q: остаток %q, ждали %q", lead, got, want)
 		}

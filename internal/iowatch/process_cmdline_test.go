@@ -11,7 +11,7 @@ import (
 // Процесс, переписавший свой заголовок, отдаёт cmdline с длинным хвостом нулей: в кэше остаётся только сама строка.
 func TestProcessCommandDoesNotRetainPadding(t *testing.T) {
 	root := t.TempDir()
-	const size = 2 << 20
+	const size = 8 << 20
 	writeFile(t, filepath.Join(root, "41", "cmdline"), "worker"+strings.Repeat("\x00", size))
 	if err := os.Symlink("/", filepath.Join(root, "41", "cwd")); err != nil {
 		t.Fatal(err)
