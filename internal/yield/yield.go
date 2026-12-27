@@ -103,7 +103,7 @@ func (y *Yielder) WaitSafe(ctx context.Context) error {
 
 func (y *Yielder) pauseFor(ctx context.Context) {
 	start := time.Now()
-	_ = pause.For(ctx, y.pause) // отмену видит WaitSafe по ctx, простой считается и при ней
+	_ = pause.For(ctx, y.pause) //nolint:ignored-error // ошибка здесь — только отмена: вызывающий видит её по ctx, простой считается и при ней
 	y.Pauses++
 	y.Paused += time.Since(start)
 	y.last = time.Now()

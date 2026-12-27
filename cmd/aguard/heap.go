@@ -57,7 +57,7 @@ func (a *app) cpuProfile(ctx context.Context, now time.Time, d time.Duration) {
 		a.log.Error("aguard cpu: профиль не начат", "err", err)
 		return
 	}
-	_ = pause.For(ctx, d) // при остановке демона пишется то, что успело набраться
+	_ = pause.For(ctx, d) //nolint:ignored-error // ошибка здесь — только отмена: при остановке демона пишется то, что успело набраться
 	pprof.StopCPUProfile()
 	dir := a.dir("debug")
 	path := filepath.Join(dir, "cpu-"+now.Format("20060102-150405")+".pprof")

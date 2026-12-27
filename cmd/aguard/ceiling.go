@@ -1041,7 +1041,7 @@ func (a *app) waitCeiling(ctx context.Context, pause time.Duration, watches []*o
 	}
 }
 func waitCeilingContext(ctx context.Context, d time.Duration) {
-	_ = pause.For(ctx, d) // отмену вызывающий видит по ctx
+	_ = pause.For(ctx, d) //nolint:ignored-error // ошибка здесь — только отмена, вызывающий видит её по ctx
 }
 
 func (a *app) sendCeilingOOMNotice(st ceiling.State, victims []oomVictim, count, current, shmem int64, alive map[string]session.Info, aliveErr error) error {
