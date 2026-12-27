@@ -459,7 +459,7 @@ func MasterMessage(host string, v *Verdict, m *Master, now time.Time, first bool
 		if host != HostLocal {
 			machine = " на " + host
 		}
-		fmt.Fprintf(&b, "\nДолгий процесс без заметного ввода-вывода%s: pid %d, работает %d мин (с %s), команда `%s`, rchar %s, wchar %s.", machine, s.Pid, int(s.Age.Minutes()), s.StartedAt.Format("15:04"), CleanCmd(s.Cmd), humanBytes(s.Rchar), humanBytes(s.Wchar))
+		fmt.Fprintf(&b, "\nДолгий процесс без заметного ввода-вывода%s: pid %d, работает %d мин (с %s), команда `%s`, rchar %s, wchar %s.", machine, s.Pid, int(s.Age.Minutes()), s.StartedAt.Format("15:04"), CleanCmd(s.Cmd), policy.HumanBytes(s.Rchar), policy.HumanBytes(s.Wchar))
 	}
 	return b.String()
 }
@@ -669,17 +669,6 @@ func russianCount(n int, one, few, many string) string {
 		return few
 	default:
 		return many
-	}
-}
-
-func humanBytes(n int64) string {
-	switch {
-	case n >= 1<<20:
-		return fmt.Sprintf("%.1f МБ", float64(n)/(1<<20))
-	case n >= 1<<10:
-		return fmt.Sprintf("%.0f КБ", float64(n)/(1<<10))
-	default:
-		return fmt.Sprintf("%d Б", n)
 	}
 }
 

@@ -767,14 +767,6 @@ func TestSpinnerRemainderUsesRussianPlural(t *testing.T) {
 	}
 }
 
-func TestHumanBytesThresholds(t *testing.T) {
-	for n, want := range map[int64]string{1023: "1023 Б", 1024: "1 КБ", 1 << 20: "1.0 МБ"} {
-		if got := humanBytes(n); got != want {
-			t.Errorf("humanBytes(%d)=%q, want %q", n, got, want)
-		}
-	}
-}
-
 func TestReadProcessesUsesProcRoot(t *testing.T) {
 	root := t.TempDir()
 	write(t, filepath.Join(root, "stat"), "btime 1000\n")

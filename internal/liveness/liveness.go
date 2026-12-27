@@ -29,6 +29,8 @@ var PIDAlive = func(pid int) bool {
 }
 
 // Check returns whether a decoded state describes a stuck process. Invalid JSON is stuck.
+// It decides only whether to write to the owner of the process: whether the data the process writes can be read or its
+// originals deleted is for the reader of that data to check (for tlfeed, akit/transcriptdb and transcriptrotate).
 func Check(state []byte, now time.Time, maxAge time.Duration) (bool, string) {
 	var s State
 	if err := json.Unmarshal(state, &s); err != nil {

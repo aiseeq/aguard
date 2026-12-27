@@ -13,9 +13,8 @@ import (
 	"github.com/aiseeq/akit/v2/session"
 )
 
-// scratchpadDirectoryRE: a session folder is <root>/s/<number> or, in the older layout, <root>/-<project>/<UUID>.
-var scratchpadDirectoryRE = regexp.MustCompile(`"scratchpadDirectory"\s*:\s*"[^"\n]*/` + regexp.QuoteMeta(strings.TrimSuffix(scratchpadRefPrefix, "s/")) +
-	`(?:s/([0-9]{12})|-[^/"\n]*/([0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}))(?:/[^"\n]*)?"`)
+// scratchpadDirectoryRE finds the record in which a session names its scratchpad.
+var scratchpadDirectoryRE = regexp.MustCompile(`"scratchpadDirectory"\s*:\s*"([^"\n]*)"`)
 
 // ownerRecordOverlap covers a scratchpadDirectory record split between two reads: a path is at most PATH_MAX.
 const ownerRecordOverlap = 4096 + 64
@@ -100,10 +99,11 @@ func (t ownerTranscripts) scan(path string, keys map[string]bool) (err error) {
 			known.read += int64(n)
 			data := buf[:kept+n]
 			for _, match := range scratchpadDirectoryRE.FindAllSubmatch(data, -1) {
-				if len(match[1]) > 0 {
-					known.keys[scratchpadRefPrefix+string(match[1])] = true
-				} else {
-					known.keys[strings.ToLower(string(match[2]))] = true
+				switch pad, _ := session.ParseScratchpad(string(match[1])); {
+				case pad.Number != "":
+					known.keys[scratchpadRefPrefix+pad.Number] = true
+				case pad.ID != "":
+					known.keys[pad.ID] = true
 				}
 			}
 			if readErr == io.EOF {
