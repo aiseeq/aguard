@@ -177,6 +177,22 @@ func TestCPUResolverUsesNamesTable(t *testing.T) {
 	}
 }
 
+// Папка проектов не читается — ошибка, а не пустой ответ: проход без карты попадёт в журнал, а не в учёт «без проекта».
+func TestCPUResolverProjectUnreadHome(t *testing.T) {
+	var logs strings.Builder
+	a := cpuApp(t, &logs)
+	projects := filepath.Join(a.home, "git")
+	cpuWrite(t, filepath.Join(projects, "demo", "README"), "")
+	if err := os.Chmod(projects, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(projects, 0o700) })
+	cfg := cpuwatch.Default(a.home)
+	if got, err := a.cpuResolver(&cfg).Project(a.home); err == nil {
+		t.Errorf("закрытая папка проектов: %+v без ошибки", got)
+	}
+}
+
 // Процесс без родителя на ноутбуке относится к тому же проекту, что и в учёте ресурсов: по .git рабочего дерева и по
 // сессии временной папки. У процесса PC виден только путь.
 func TestStrayOwnerUsesProjectMap(t *testing.T) {
