@@ -177,7 +177,7 @@ func TestCPUResolverUsesNamesTable(t *testing.T) {
 	}
 }
 
-// Папка проектов не читается — ошибка, а не пустой ответ: проход без карты попадёт в журнал, а не в учёт «без проекта».
+// Папка проектов не читается — ошибка, а не пустой ответ: иначе процесс без родителя сошёл бы за «без проекта».
 func TestCPUResolverProjectUnreadHome(t *testing.T) {
 	var logs strings.Builder
 	a := cpuApp(t, &logs)

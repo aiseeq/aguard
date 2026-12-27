@@ -174,8 +174,9 @@ func TestReadQueueTransfersBrokenLines(t *testing.T) {
 		{`{"slug":"a","stem":"s-a","key":"TRK-1"}
 не json
 {"slug":"nokey","stem":"s-n"}
+{"slug":"nostem","key":"TRK-3"}
 {"slug":"b","stem":"s-b","key":"TRK-2"}
-{"slug":"c","stem":"s-c","ke`, []string{"a", "b"}, []string{"line=2", "line=5", "slug=nokey"}},
+{"slug":"c","stem":"s-c","ke`, []string{"a", "b"}, []string{"line=2", "line=6", "slug=nokey", "slug=nostem"}},
 	} {
 		if err := os.WriteFile(path, []byte(c.body), 0o644); err != nil {
 			t.Fatal(err)

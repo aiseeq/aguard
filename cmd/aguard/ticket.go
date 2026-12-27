@@ -126,12 +126,12 @@ func (a *app) classTrackedTicket(t classTicket, who, redirect string, res tkSign
 // когда у класса был закрытый тикет.
 type tkSignalResult struct{ outcome, slug, path string }
 
-// noteArg — заметка, которую tk примет: он отказывает на управляющих знаках и битом UTF-8 (бывают в именах файлов), а
+// noteArg — заметка, которую tk примет: он отказывает на управляющих знаках, кроме табуляции, и битом UTF-8 (бывают в именах файлов), а
 // ядро — на аргументе от 128 КиБ. Отказ оставил бы находки без тикета навсегда: заметка идёт и с --text.
 func noteArg(note string) string {
 	const limit = 32 << 10
 	note = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || unicode.In(r, unicode.Zl, unicode.Zp) {
+		if r != '\t' && unicode.IsControl(r) || unicode.In(r, unicode.Zl, unicode.Zp) {
 			return unicode.ReplacementChar
 		}
 		return r

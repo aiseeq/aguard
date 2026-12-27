@@ -152,24 +152,34 @@ func dayOf(name string) (day string, gz, ok bool) {
 
 func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 
-// compress сжимает файл дня в .gz и удаляет исходный. День уже сжат (записи пришли задним числом) — кусок дописывается.
+// compress сжимает файл дня в .gz и удаляет исходный. День уже сжат (записи пришли задним числом) — к прежнему сжатому
+// добавляется ещё один член gzip: gzip.Reader читает такие файлы целиком. День заменяется целым файлом: дописанный на
+// месте при нехватке места остался бы с половиной члена и дальше неё не читался. Сбой между заменой и удалением .jsonl
+// даст повтор записей при следующем сжатии — лучше повтор, чем потеря.
 func compress(path string) error {
 	in, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("сжатие: %w", err)
 	}
 	defer in.Close()
-	fill := func(w io.Writer) error {
+	gz := path + ".gz"
+	packed, err := os.Open(gz)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("сжатый день: %w", err)
+	}
+	if err == nil {
+		defer packed.Close()
+	}
+	err = atomicfile.WriteFunc(gz, 0o600, func(w io.Writer) error {
+		if packed != nil {
+			if _, err := io.Copy(w, packed); err != nil {
+				return err
+			}
+		}
 		zw := gzip.NewWriter(w)
 		_, err := io.Copy(zw, in)
 		return errors.Join(err, zw.Close())
-	}
-	gz := path + ".gz"
-	if _, serr := os.Stat(gz); errors.Is(serr, os.ErrNotExist) {
-		err = atomicfile.WriteFunc(gz, 0o600, fill)
-	} else {
-		err = appendTo(gz, fill)
-	}
+	})
 	if err != nil {
 		return fmt.Errorf("сжатие %s: %w", path, err)
 	}
@@ -235,32 +245,4 @@ func (s Store[T]) readFile(path string, from time.Time, fn func(*T)) (bad int, e
 		return bad, fmt.Errorf("%s: %w", path, err)
 	}
 	return bad, nil
-}
-
-// appendTo дописывает в сжатый день ещё один член gzip: gzip.Reader читает такие файлы целиком. Кусок сначала целиком
-// пишется рядом: сбой сжатия не оставит в дне половину члена. Сбой между дописыванием и удалением .jsonl даст повтор
-// записей этого куска при следующем сжатии — лучше повтор, чем потеря.
-func appendTo(gz string, fill func(io.Writer) error) (err error) {
-	tmp, err := os.CreateTemp(filepath.Dir(gz), filepath.Base(gz)+".*.tmp")
-	if err != nil {
-		return fmt.Errorf("сжатый кусок: %w", err)
-	}
-	defer func() { err = errors.Join(err, tmp.Close(), os.Remove(tmp.Name())) }()
-	if err := fill(tmp); err != nil {
-		return err
-	}
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		return fmt.Errorf("сжатый кусок: %w", err)
-	}
-	out, err := os.OpenFile(gz, os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return fmt.Errorf("сжатый день: %w", err)
-	}
-	if _, err := io.Copy(out, tmp); err != nil {
-		return fmt.Errorf("дописать %s: %w", gz, errors.Join(err, out.Close()))
-	}
-	if err := out.Close(); err != nil {
-		return fmt.Errorf("дописать %s: %w", gz, err)
-	}
-	return nil
 }

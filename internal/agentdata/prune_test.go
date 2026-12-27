@@ -316,6 +316,25 @@ func TestParseTicketFindsClosingRecord(t *testing.T) {
 	}
 }
 
+func TestTicketLookupClosedStatuses(t *testing.T) {
+	closed := time.Date(2026, 11, 1, 10, 0, 0, 0, time.Local)
+	for status, want := range map[string]time.Time{"готово": closed, "отклонён": closed, "в работе": {}} {
+		home := t.TempDir()
+		root := filepath.Join(home, "git", "demo", "docs", "tasks")
+		if err := os.MkdirAll(root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		body := "Статус: " + status + "\n\n## Журнал\n- 2026-11-01 10:00 " + status + " — a — x\n"
+		if err := os.WriteFile(filepath.Join(root, "20261030-1000-LOW-DO-fixture.md"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, at, found, err := ticketStatus(Config{Home: home}, "demo", "fixture")
+		if err != nil || !found || got != status || !at.Equal(want) {
+			t.Errorf("%s: %q %s %v %v, ждали %s", status, got, at, found, err, want)
+		}
+	}
+}
+
 func TestTicketLookupMatchesWholeSlugAndAllFiles(t *testing.T) {
 	now := time.Date(2026, 12, 8, 0, 30, 0, 0, time.Local)
 	root := t.TempDir()

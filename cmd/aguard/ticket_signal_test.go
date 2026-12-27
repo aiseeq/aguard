@@ -119,7 +119,7 @@ func TestClassTicketSignalActivity(t *testing.T) {
 			a, _ := diskRouteApp(t)
 			liveNamed(t, a, "lead")
 			a.act = activity.New(filepath.Join(a.home, "act"), time.Now())
-			tk, _ := fakeTk(t, t.TempDir(), `[{"slug":"disk-grew-2","status":"готово"}]`)
+			tk, calls := fakeTk(t, t.TempDir(), `[{"slug":"disk-grew-2","status":"готово"}]`)
 			prev := filepath.Join(a.home, "docs/tasks/disk-grew-2.md")
 			if err := os.MkdirAll(filepath.Dir(prev), 0o700); err != nil {
 				t.Fatal(err)
@@ -133,11 +133,14 @@ func TestClassTicketSignalActivity(t *testing.T) {
 			}
 			text := func(string, string) string { return "новая находка\n" }
 			if err := a.classTicket(context.Background(), classTicket{watcher: "disk", owner: "lead", lead: "lead", tk: tk,
-				base: "disk-grew", note: "заметка", title: "Рост", count: 5, unit: "records", text: text,
+				base: "disk-grew", note: "замет\x1bка", title: "Рост", count: 5, unit: "records", text: text,
 				fresh: func(time.Time, string) (int64, func(string, string) string, string) {
 					return 2, text, "три пути"
 				}}); err != nil {
 				t.Fatal(err)
+			}
+			if sent, err := os.ReadFile(calls); err != nil || !strings.Contains(string(sent), "замет\uFFFDка") || strings.Contains(string(sent), "\x1b") {
+				t.Fatalf("tk получил %q, %v", sent, err)
 			}
 			if err := a.act.Flush(time.Now(), activityKeep); err != nil {
 				t.Fatal(err)
@@ -157,7 +160,7 @@ func TestClassTicketSignalActivity(t *testing.T) {
 
 // Имя файла с переводом строки, битым UTF-8 и очень длинная заметка не лишают находку тикета.
 func TestNoteArg(t *testing.T) {
-	if got := noteArg("рост ~/a\nb\x1b/\xff\u2028; всё"); got != "рост ~/a\uFFFDb\uFFFD/\uFFFD\uFFFD; всё" {
+	if got := noteArg("рост ~/a\nb\tc\x1b/\xff\u2028; всё"); got != "рост ~/a\uFFFDb\tc\uFFFD/\uFFFD\uFFFD; всё" {
 		t.Errorf("знаки: %q", got)
 	}
 	plain := "aguard disk: ещё 1: ~/папка (1 ГБ);"

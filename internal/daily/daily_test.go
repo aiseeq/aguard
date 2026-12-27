@@ -1,6 +1,7 @@
 package daily
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"slices"
@@ -47,11 +48,14 @@ func TestDayOf(t *testing.T) {
 	}
 }
 
-// TestAppendToCompressedDay — запись задним числом в уже сжатый день не теряет прежние записи.
+// TestAppendToCompressedDay — запись задним числом в уже сжатый день не теряет прежние записи, а сам день заменяется целым
+// файлом: дописанный на месте при нехватке места остался бы оборванным.
 func TestAppendToCompressedDay(t *testing.T) {
 	st := Store[rec]{Dir: t.TempDir(), What: "записи", At: func(r *rec) time.Time { return r.At }}
 	day1 := time.Date(2026, 10, 24, 12, 0, 0, 0, time.Local)
 	now := day1.Add(30 * time.Hour)
+	gz, before := filepath.Join(st.Dir, day1.Format(dayForm)+".jsonl.gz"), filepath.Join(t.TempDir(), "before.gz")
+	var packed []byte
 	for _, n := range []int{1, 2} {
 		if err := st.Append([]rec{{At: day1, N: n}}); err != nil {
 			t.Fatal(err)
@@ -59,8 +63,23 @@ func TestAppendToCompressedDay(t *testing.T) {
 		if err := st.Rotate(now, 30*24*time.Hour); err != nil {
 			t.Fatal(err)
 		}
+		if n == 1 {
+			var err error
+			if packed, err = os.ReadFile(gz); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Link(gz, before); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	var got []int
+	if after, err := os.ReadFile(before); err != nil || !bytes.Equal(after, packed) {
+		t.Errorf("сжатый день дописан на месте: было %d байт, стало %d, %v", len(packed), len(after), err)
+	}
+	if info, err := os.Stat(gz); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("права сжатого дня: %v, %v", info, err)
+	}
 	if _, err := st.Read(day1.Add(-time.Hour), func(r *rec) { got = append(got, r.N) }); err != nil || !slices.Equal(got, []int{1, 2}) {
 		t.Errorf("после двух сжатий: %v, %v", got, err)
 	}

@@ -21,6 +21,7 @@ func TestWaitingNowFindsShellScript(t *testing.T) {
 		"bash -oe pipefail run.sh":           false,
 		"bash -oe pipefail run.sh wait-x.sh": false, // это параметр скрипта
 		"bash -c wait-ci.sh":                 true,
+		"bash -c run.sh":                     true,
 		"bash":                               true,
 	} {
 		snap := &proc.Snapshot{Procs: map[int]*proc.Proc{
