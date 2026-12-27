@@ -18,25 +18,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-)
 
-func moduleRoot(t *testing.T) string {
-	t.Helper()
-	dir, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for {
-		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
-			return dir
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			t.Fatal("не найден корень Go-модуля")
-		}
-		dir = parent
-	}
-}
+	"github.com/aiseeq/aguard/internal/testutil"
+)
 
 func goFiles(t *testing.T, dir string, includeTests bool) []string {
 	t.Helper()
@@ -239,7 +223,7 @@ func TestCodexLetterNextText(t *testing.T) {
 }
 
 func TestLetterRegistryMatchesSendCalls(t *testing.T) {
-	root := moduleRoot(t)
+	root := testutil.ModuleRoot(t)
 	fset := sourceSet
 	known := map[string]bool{}
 	for _, x := range Letters() {
@@ -540,7 +524,7 @@ func TestLettersUseOnlyThreeQuietOutcomes(t *testing.T) {
 }
 
 func TestOnlyApprovedDeliveryChannelsAndCommands(t *testing.T) {
-	root := moduleRoot(t)
+	root := testutil.ModuleRoot(t)
 	allowedNet := map[string]bool{"internal/restart/serve.go": true, "internal/linesock/linesock.go": true, "internal/trackfd/trackfd.go": true, "cmd/aguard/forkguard.go": true, "cmd/aguard/main.go": true}
 	commands := map[string]bool{"sh": true, "systemctl": true, "journalctl": true, "ssh": true, "git": true, "tmux": true, "systemd-run": true, "podman": true, "graft": true, "tl": true, "worker": true, "docker": true}
 	variableCommands := map[string]string{
@@ -639,7 +623,7 @@ func TestOnlyApprovedDeliveryChannelsAndCommands(t *testing.T) {
 }
 
 func TestInterruptionRegistryMatchesCode(t *testing.T) {
-	root := moduleRoot(t)
+	root := testutil.ModuleRoot(t)
 	fset := sourceSet
 	parse := func(path string) *ast.File { return parseFile(t, path) }
 	functionsByPath := make(map[string]map[string]*ast.FuncDecl)

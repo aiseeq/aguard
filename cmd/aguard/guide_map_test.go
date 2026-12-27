@@ -13,25 +13,8 @@ import (
 
 	"github.com/aiseeq/aguard/internal/guide"
 	"github.com/aiseeq/aguard/internal/remotebroken"
+	"github.com/aiseeq/aguard/internal/testutil"
 )
-
-func sourceRoot(t *testing.T) string {
-	t.Helper()
-	dir, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for {
-		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
-			return dir
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			t.Fatal("module root not found")
-		}
-		dir = parent
-	}
-}
 
 func parseSource(t *testing.T, path string) *ast.File {
 	t.Helper()
@@ -266,7 +249,7 @@ func remoteNoticeSamples(t *testing.T, root string) []remotebroken.Notice {
 }
 
 func TestGuideMapsCoverSourceValues(t *testing.T) {
-	root := sourceRoot(t)
+	root := testutil.ModuleRoot(t)
 	for _, value := range declaredStringConstants(t, filepath.Join(root, "internal/queue"), "Kind") {
 		kind := queueGuideKind(value)
 		if _, ok := guide.Lookup(kind); !ok || kind == "queue.other" {
@@ -298,7 +281,7 @@ func TestGuideMapsCoverSourceValues(t *testing.T) {
 
 func TestGuideMapReturnsOnlyLiteralKinds(t *testing.T) {
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, filepath.Join(sourceRoot(t), "cmd/aguard/guide_map.go"), nil, 0)
+	file, err := parser.ParseFile(fset, filepath.Join(testutil.ModuleRoot(t), "cmd/aguard/guide_map.go"), nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
