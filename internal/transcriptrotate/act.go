@@ -180,8 +180,8 @@ func (u *unit) session() string {
 // rotate is the part of a pass that moves and deletes: the trash, then the sessions ready to move, then the check of
 // the others. An error of the registry or of the list of the database ends it, a failure of one trash entry does not.
 func (p *pass) rotate(ctx context.Context, files []transcriptdb.File, trashAge time.Duration) error {
-	if why := loaderReady(p.h.Act.LoaderState, p.h.Now()); why != "" {
-		p.out.Act.Stop = why
+	if err := transcriptdb.CheckComplete(p.h.Act.LoaderState, p.h.Now()); err != nil {
+		p.out.Act.Stop = "загрузчик: " + err.Error()
 		return nil
 	}
 	backup, err := backupMoment(p.h.Act.BackupStart, p.h.Now())

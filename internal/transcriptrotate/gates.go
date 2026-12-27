@@ -2,7 +2,6 @@ package transcriptrotate
 
 import (
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -56,42 +55,6 @@ func ParseStored(out string) ([]Stored, error) {
 func isSHA256(s string) bool {
 	b, err := hex.DecodeString(s)
 	return err == nil && len(b) == 32 && s == strings.ToLower(s)
-}
-
-// loaderStale — a heartbeat of tlfeed older than it says nothing about the database now.
-const loaderStale = 10 * time.Minute
-
-// loaderReady gives the reason not to trust the database as complete: "" when tlfeed has stored everything.
-func loaderReady(path string, now time.Time) string {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return "загрузчик: " + err.Error()
-	}
-	var st struct {
-		Heartbeat time.Time `json:"heartbeat"`
-		Lag       *int64    `json:"lag_bytes"`
-		Error     *string   `json:"error"`
-		BlobsLeft *int      `json:"blobs_left"`
-		BlobError *string   `json:"blob_error"`
-	}
-	if err := json.Unmarshal(b, &st); err != nil {
-		return "загрузчик: состояние не разобрано: " + err.Error()
-	}
-	switch {
-	case st.Lag == nil || st.Error == nil || st.BlobError == nil:
-		return "загрузчик: в состоянии нет lag_bytes, error или blob_error"
-	case st.BlobsLeft == nil:
-		return "загрузчик: blobs_left ещё не подсчитан"
-	case now.Sub(st.Heartbeat) > loaderStale || st.Heartbeat.Sub(now) > time.Minute:
-		return "загрузчик: heartbeat " + st.Heartbeat.Format(time.RFC3339)
-	case *st.Error != "":
-		return "загрузчик: " + *st.Error
-	case *st.BlobError != "":
-		return "загрузчик: " + *st.BlobError
-	case *st.BlobsLeft != 0 || *st.Lag != 0:
-		return fmt.Sprintf("загрузчик: blobs_left=%d lag_bytes=%d", *st.BlobsLeft, *st.Lag)
-	}
-	return ""
 }
 
 // backupMoment gives the start of the last good backup, zero when there is no proof of one. home-backup notes the time
