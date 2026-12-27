@@ -14,8 +14,6 @@ import (
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 )
 
-const strayPC = "##procs\n 7 1 7200 3600 bash\n##strays\n7\t555\t/user.slice/user-1000.slice/session-1.scope\t/home/u/git/graft\t\t\tbash -c x\t\t\n##end\n"
-
 // strayApp — машина pc с одним процессом без родителя в проекте graft; ноут без них; лид есть, мастера graft — по live.
 func strayApp(t *testing.T) (*app, *strings.Builder, *cpuwatch.Config) {
 	t.Helper()
@@ -30,7 +28,8 @@ func strayApp(t *testing.T) (*app, *strings.Builder, *cpuwatch.Config) {
 		if h.ssh == "" {
 			return []byte("##procs\n##strays\n##end\n"), nil
 		}
-		return []byte(strayPC), nil
+		cwd := filepath.Join(a.home, "git", "graft")
+		return []byte("##procs\n 7 1 7200 3600 bash\n##strays\n7\t555\t/user.slice/user-1000.slice/session-1.scope\t" + cwd + "\t\t\tbash -c x\t\t\n##end\n"), nil
 	}
 	cfg := cpuwatch.Default(dir)
 	cfg.Mode, cfg.Lead = cpuwatch.ModeLog, "lead"
@@ -58,7 +57,7 @@ func TestStrayLetterOnceAcrossRestart(t *testing.T) {
 	if n := strings.Count(out, "написал бы"); n != 1 {
 		t.Fatalf("писем %d, журнал:\n%s", n, out)
 	}
-	for _, want := range []string{"session=lead", "graft-master нет в сессиях", "pid 7 bash", "cwd /home/u/git/graft", "Ничего не снимаю"} {
+	for _, want := range []string{"session=lead", "graft-master нет в сессиях", "pid 7 bash", "cwd " + filepath.Join(a.home, "git", "graft"), "Ничего не снимаю"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("нет %q:\n%s", want, out)
 		}
@@ -74,7 +73,7 @@ func TestStrayLetterGraftCancelLocalOnly(t *testing.T) {
 			pid = "8"
 		}
 		return []byte("##procs\n " + pid + " 1 7200 3600 graft\n##strays\n" + pid +
-			"\t555\t/user.slice/user-1000.slice/session-1.scope\t/home/u/git/graft\t\t\tgraft gate\t\t\n##end\n"), nil
+			"\t555\t/user.slice/user-1000.slice/session-1.scope\t" + filepath.Join(a.home, "git", "graft") + "\t\t\tgraft gate\t\t\n##end\n"), nil
 	}
 	strayPass(a, cfg)
 	out := logs.String()
@@ -233,7 +232,7 @@ func TestStrayRepeatCopiesLead(t *testing.T) {
 	}
 	h := a.cpuHosts(cfg)[1]
 	now := time.Now()
-	s := cpuwatch.Stray{Detail: cpuwatch.Detail{Pid: 7, Start: 555, Cwd: "/home/u/git/graft"}}
+	s := cpuwatch.Stray{Detail: cpuwatch.Detail{Pid: 7, Start: 555, Cwd: filepath.Join(a.home, "git", "graft")}}
 	st := cpuwatch.StrayState{Told: map[string]time.Time{s.Key(h.win.Name): now.Add(-7 * time.Hour)}}
 	a.strayLetters(cfg, a.cpuResolver(cfg), h, []cpuwatch.Stray{s}, &st, now)
 	if !strings.Contains(logs.String(), "session=graft-master") || !strings.Contains(logs.String(), "session=lead") {

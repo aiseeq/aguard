@@ -18,6 +18,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/graftowner"
 	"github.com/aiseeq/aguard/internal/procscan"
+	"github.com/aiseeq/aguard/internal/projectdir"
 	"github.com/aiseeq/akit/v2/proc"
 )
 
@@ -841,7 +842,7 @@ func (r *Resolver) RemoteOwner(t *Task) Owner {
 		r.fail(err)             // что прочиталось — в ответе и при сбое
 		if t.RemoteTree != "" { // путь точен: задание другого дерева с тем же именем не подходит
 			jobs = slices.DeleteFunc(jobs, func(j *Job) bool { return filepath.Clean(j.Dir) != t.RemoteTree })
-			if repo := projectRepo(t.RemoteTree); len(jobs) == 0 && repo != "" {
+			if repo := projectdir.Remote(r.Home, t.RemoteTree, ""); len(jobs) == 0 && repo != "" {
 				o, ok, err := r.remoteGraftRepoOwner(repo, filepath.Base(t.RemoteTree))
 				if !r.fail(err) && ok {
 					return Owner{Master: o.Master, Kind: KindOther, Label: "worker pc " + o.Label} // бойца могло не быть: мастер гонял сам
@@ -900,10 +901,7 @@ func (r *Resolver) remoteGraftHeavyOwner(t *Task) Owner {
 	if ok {
 		return o
 	}
-	repo := t.RemoteRepo
-	if repo == "" {
-		repo = projectRepo(t.Cwd)
-	}
+	repo := projectdir.Remote(r.Home, strings.TrimSpace(t.Cwd), strings.TrimSpace(t.RemoteRoot))
 	if repo != "" {
 		if o, ok, err := r.remoteGraftRepoOwner(repo, t.Comm); ok || err != nil {
 			r.fail(err)
@@ -963,20 +961,6 @@ func (r *Resolver) resolveGraftRepoOwner(repo, label string) (Owner, bool, error
 	return Owner{Master: master, Kind: KindOther, Label: label, GraftHeavy: true}, true, nil
 }
 
-// projectDir — проект в git/work, в worktree cache или в папке материалов агентов; мастер проекта — <проект>-master.
-var projectDir = regexp.MustCompile(`^/home/[^/]+/(?:git|work)/([^/]+)|^/home/[^/]+/(?:\.cache/worktrees|agent-data/(?:ticket|month))/([^/]+)(?:/|$)`)
-
-func projectRepo(cwd string) string {
-	cwd = strings.TrimSpace(cwd)
-	if m := projectDir.FindStringSubmatch(cwd); m != nil {
-		if m[1] != "" {
-			return m[1]
-		}
-		return m[2]
-	}
-	return ""
-}
-
 // StrayOwner — чей процесс без родителя: владелец по scope и окружению, как у потока; его сессия ssh умерла — боец по
 // дереву в cwd, и завершённый: сирота переживает задание; затем мастер проекта по cwd. Подпись области назвала задание
 // или дерево, а мастера по ней нет — по имени папки не гадаем: так находилось задание чужого проекта.
@@ -1005,7 +989,7 @@ func (r *Resolver) StrayOwner(remote bool, d *Detail, comm string) Owner {
 	if !r.fail(err) && v != nil {
 		return Owner{Master: v.Master, Kind: KindWorker, Label: v.Task}
 	}
-	if repo := projectRepo(d.Cwd); repo != "" {
+	if repo := projectdir.Remote(r.Home, d.Cwd, ""); repo != "" {
 		if project, found, err := r.graftRepoOwner(repo, comm); found || err != nil {
 			r.fail(err)
 			if found {

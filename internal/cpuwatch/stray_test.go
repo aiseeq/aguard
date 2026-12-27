@@ -368,7 +368,7 @@ func TestJobsByPathAndStrayOwner(t *testing.T) {
 	writeJob(t, dir, "1102-0516-w-lease", "w-lease", "old-master", at)
 	writeJob(t, dir, "1102-0616-w-lease", "w-lease", "sc2demu-master", at.Add(time.Hour))
 	writeJob(t, dir, "1102-0716-x-tools", "x-tools", "wrong-master", at)
-	r := &Resolver{Jobs: &Jobs{Dir: dir}, ProcRoot: t.TempDir(), Sessions: func(int) (string, error) { return "", nil }}
+	r := &Resolver{Home: "/home/u", Jobs: &Jobs{Dir: dir}, ProcRoot: t.TempDir(), Sessions: func(int) (string, error) { return "", nil }}
 	for _, c := range []struct {
 		cwd, want string
 	}{
@@ -401,13 +401,13 @@ func TestStrayOwnerByWorkerDescription(t *testing.T) {
 	r := &Resolver{Home: home, Jobs: &Jobs{Dir: dir, Units: []string{home}}, ProcRoot: t.TempDir(),
 		MasterForRepo: func(dir string) (string, error) { return names.For(dir, home, nil), nil }}
 	for _, c := range []struct{ desc, cwd, want string }{
-		{"worker pc tree=/home/alice/.cache/worktrees/demo/run", "/home/u/run/run/x", "demo-master"},
+		{"worker pc tree=" + filepath.Join(home, ".cache/worktrees/demo/run"), filepath.Join(home, "run/run/x"), "demo-master"},
 		{"worker pc tree=/tmp/claude-tmp/graft-merge-1/run", "/home/u/run/run", ""},
-		{"worker job 1224-0901-unknown", "/home/u/run/run", ""},
-		{"worker job 1224-0901-unknown", "/home/u/git/graft/run", "graft-master"}, // проект по пути остаётся
-		{"worker job 1224-0900-run ssh", "/home/u/run/other", "shop-master"},
-		{"worker pc", "/home/u/run/run", "shop-master"},
-		{"worker pc tree=/home/alice/agent-data/ticket/demo/fix/run", "/home/u/run/run", "demo-master"},
+		{"worker job 1224-0901-unknown", filepath.Join(home, "run/run"), ""},
+		{"worker job 1224-0901-unknown", filepath.Join(home, "git/graft/run"), "graft-master"}, // проект по пути остаётся
+		{"worker job 1224-0900-run ssh", filepath.Join(home, "run/other"), "shop-master"},
+		{"worker pc", filepath.Join(home, "run/run"), "shop-master"},
+		{"worker pc tree=" + filepath.Join(home, "agent-data/ticket/demo/fix/run"), filepath.Join(home, "run/run"), "demo-master"},
 	} {
 		d := &Detail{Pid: 7, Cwd: c.cwd, Cgroup: "/user.slice/worker-run.41c8bad4ec6c421a.scope", WorkerDesc: c.desc}
 		if o := r.StrayOwner(true, d, "bash"); o.Master != c.want {
@@ -436,7 +436,7 @@ func TestStrayProjectOwnerIsNotGraftHeavy(t *testing.T) {
 			return names.For(dir, home, nil), nil
 		},
 	}
-	got := r.StrayOwner(true, &Detail{Pid: 44, Cwd: "/home/aisee/git/sc2demu/tool", Cgroup: sessionCg}, "bash")
+	got := r.StrayOwner(true, &Detail{Pid: 44, Cwd: filepath.Join(home, "git/sc2demu/tool"), Cgroup: sessionCg}, "bash")
 	if got.Master != "sc2demu-master" || got.GraftHeavy || got.Kind != KindOther {
 		t.Fatalf("ordinary stray project owner = %+v", got)
 	}

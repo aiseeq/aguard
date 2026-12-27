@@ -18,6 +18,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/disk"
+	"github.com/aiseeq/aguard/internal/projectdir"
 	"github.com/aiseeq/aguard/internal/prune"
 	"github.com/aiseeq/akit/v2/pressure"
 	"github.com/aiseeq/akit/v2/session"
@@ -755,7 +756,7 @@ func TestPastLoadProjectOfClaudeTmp(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sessions, id+".jsonl"), []byte("{}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	paths, err := newProjectPaths(home)
+	places, err := projectdir.New(home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -767,9 +768,9 @@ func TestPastLoadProjectOfClaudeTmp(t *testing.T) {
 		filepath.Join(tmp, disk.ProjectKey(project), id, "scratchpad"): "demo.app",
 		filepath.Join(tmp, "-home-x-git-other", id):                    "",
 	} {
-		got, err := paths.projectName(path, "")
-		if err != nil || got != want {
-			t.Errorf("projectName(%s) = %q, %v; want %q", path, got, err, want)
+		place, err := places.Of(path)
+		if err != nil || place.Name != want {
+			t.Errorf("Of(%s) = %+v, %v; want %q", path, place, err, want)
 		}
 	}
 }

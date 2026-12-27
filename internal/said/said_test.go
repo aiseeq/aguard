@@ -15,6 +15,7 @@ import (
 	"github.com/aiseeq/akit/v2/price"
 	"github.com/aiseeq/akit/v2/transcript"
 
+	"github.com/aiseeq/aguard/internal/projectdir"
 	"github.com/aiseeq/aguard/internal/restart"
 )
 
@@ -601,10 +602,11 @@ func TestSaidInputListsExistingProjectsInOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	projects, err := projectScopes(home)
+	places, err := projectdir.New(home)
 	if err != nil {
 		t.Fatal(err)
 	}
+	projects := visibleProjects(places, home)
 	input := Input(&Pending{Event: Event{Text: "реплика"}}, "~", nil, projects)
 	want := "Проекты: ~/git/alpha, ~/git/zeta, ~/work/beta\n"
 	if !strings.Contains(input, want) || strings.Contains(input, ".hidden") {
@@ -617,8 +619,11 @@ func TestSaidInputReturnsProjectRootReadError(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "git"), []byte("not a directory"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := projectScopes(home); err == nil {
-		t.Fatal("projectScopes accepted an unreadable project root")
+	c := Default()
+	rec, entries := c.Classify(context.Background(), fake("", errors.New("модель не должна вызываться")),
+		&Pending{Event: Event{At: time.Now(), Text: "реплика", Cwd: home, Session: "session01"}}, home, nil, time.Now())
+	if !rec.Down || !strings.Contains(rec.Err, filepath.Join(home, "git")) || entries != nil {
+		t.Fatalf("непрочитанный список проектов: %+v, %+v", rec, entries)
 	}
 }
 
@@ -710,11 +715,12 @@ func TestWorktreeProject(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			want := tilde(tc.want, home)
 			p := &Pending{Event: Event{At: time.Now(), Text: "правило", Cwd: tc.cwd, Session: "0123456789ab", Name: "x", Line: 1}}
-			projects, err := projectScopes(home)
+			places, err := projectdir.New(home)
 			if err != nil {
 				t.Fatal(err)
 			}
-			project, err := sessionProject(&p.Event, home, projects)
+			projects := visibleProjects(places, home)
+			project, err := sessionProject(places, &p.Event, home)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -728,6 +734,36 @@ func TestWorktreeProject(t *testing.T) {
 				t.Errorf("project: got %+v, want %q", entries, want)
 			}
 		})
+	}
+}
+
+// Папка сессии относится к тому же проекту, что в остальных отчётах; репозиторий вне git и work — тоже проект.
+func TestSessionProjectFolders(t *testing.T) {
+	home := t.TempDir()
+	for _, dir := range []string{"git/alpha/third/lib/.git", "git/alpha/docs", ".claude/.git", ".claude/skills", "agent-data/ticket/alpha/x",
+		"agent-data/ticket/lead/x", ".cache/worktrees/alpha"} {
+		if err := os.MkdirAll(filepath.Join(home, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	places, err := projectdir.New(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for cwd, want := range map[string]string{
+		"git/alpha/docs":              "~/git/alpha",
+		"git/alpha/third/lib":         "~/git/alpha", // вложенный репозиторий
+		"agent-data/ticket/alpha/x":   "~/git/alpha",
+		".cache/worktrees/alpha/gone": "~/git/alpha", // снятое дерево
+		".cache/worktrees/gone/old":   "~",
+		"git/gone":                    "~",
+		".claude/skills":              "~/.claude",
+		"agent-data/ticket/lead/x":    "~/agent-data/ticket/lead/x",
+		"":                            "~",
+	} {
+		if got, err := sessionProject(places, &Event{Cwd: filepath.Join(home, cwd)}, home); err != nil || got != want {
+			t.Errorf("%s: %q, %v; ждали %q", cwd, got, err, want)
+		}
 	}
 }
 

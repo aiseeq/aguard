@@ -9,11 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/projectdir"
 	"github.com/aiseeq/aguard/internal/worktree"
 	"github.com/aiseeq/akit/v2/oneshot"
 	"github.com/aiseeq/akit/v2/price"
@@ -82,33 +82,32 @@ func tilde(path, home string) string {
 	return path
 }
 
-// projectDir resolves a cwd inside a worktree to the repository folder, and a cwd inside an ordinary repository to its
-// root: a session working in a subfolder speaks for the whole project (said.tsv 12.12: 31 records of llmark-master
-// with project ~/git/llmark/tool/cmd/worker).
-func projectDir(cwd string) string {
-	for dir := cwd; ; dir = filepath.Dir(dir) {
-		repo, err := worktree.Repo(dir)
+// repoDir — основной репозиторий рабочего дерева или корень обычного репозитория, в котором лежит dir; репозитория
+// нет — сама папка.
+func repoDir(dir string) string {
+	for d := dir; ; d = filepath.Dir(d) {
+		repo, err := worktree.Repo(d)
 		if err == nil && repo != "" {
 			return repo
 		}
 		// A .git directory or a malformed .git file marks the repository root.
-		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
-			return dir
+		if _, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
+			return d
 		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return cwd
+		if d == filepath.Dir(d) {
+			return dir
 		}
 	}
 }
 
-// sessionProject — проект сессии ev с ~: репозиторий её cwd (projectDir). Сессия ушла во временную папку (scratchpad
-// в ~/.cache/claude-tmp, /tmp) — репозиторий первой рабочей папки из транскрипта: временная папка — не проект, по ней
-// не найти ни кандидатов, ни области (said.tsv 12.12: 219 записей из 2725). Папки нет (снятый worktree
-// ~/.cache/worktrees/<имя>/…) — проект с тем же именем из projects, если он один. Не нашлось — дом «~». Ошибка —
-// сбой чтения (не отсутствие): реплика остаётся в очереди.
-func sessionProject(ev *Event, home string, projects []string) (string, error) {
-	dir := projectDir(ev.Cwd)
+// sessionProject — проект сессии ev с ~. Его называет общая карта: сессия в подпапке говорит обо всём проекте (said.tsv
+// 12.12: 31 запись llmark-master с проектом ~/git/llmark/tool/cmd/worker). Остальное — свои правила said. Репозиторий
+// вне ~/git и ~/work (например ~/.claude) тоже проект. Сессия ушла во временную папку (scratchpad в
+// ~/.cache/claude-tmp, /tmp) — проект первой рабочей папки из транскрипта: временная папка — не проект, по ней не найти
+// ни кандидатов, ни области (said.tsv 12.12: 219 записей из 2725). Папки нет — дом «~». Ошибка — сбой чтения (не
+// отсутствие): реплика остаётся в очереди.
+func sessionProject(m *projectdir.Map, ev *Event, home string) (string, error) {
+	dir := repoDir(ev.Cwd)
 	if tempDir(dir, home) {
 		t, err := session.Describe(session.ProjectsDir(home), ev.Session)
 		switch {
@@ -119,30 +118,38 @@ func sessionProject(ev *Event, home string, projects []string) (string, error) {
 		case t.Cwd == "" || tempDir(t.Cwd, home):
 			return "~", nil
 		}
-		dir = projectDir(t.Cwd)
+		dir = repoDir(t.Cwd)
 	}
-	_, err := os.Stat(dir)
-	if err == nil {
-		return tilde(dir, home), nil
+	if _, err := isDir(dir); err != nil { // закрытая папка проектом по одному имени не становится
+		return "", fmt.Errorf("папка сессии: %w", err)
 	}
-	if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+	place, err := m.Of(dir)
+	if err != nil {
+		return "", fmt.Errorf("проект папки сессии: %w", err)
+	}
+	if key := place.Key(); key != "" {
+		dir = filepath.Join(home, key)
+	}
+	ok, err := isDir(dir)
+	if err != nil {
 		return "", fmt.Errorf("папка проекта сессии: %w", err)
 	}
-	rel, ok := strings.CutPrefix(dir, filepath.Join(home, ".cache", "worktrees")+"/")
 	if !ok {
 		return "~", nil
 	}
-	name, _, _ := strings.Cut(rel, "/")
-	var found []string
-	for _, p := range projects {
-		if filepath.Base(p) == name {
-			found = append(found, p)
-		}
+	return tilde(dir, home), nil
+}
+
+// isDir — есть ли такая папка. Ошибка — сбой чтения, а не ответ «нет».
+func isDir(path string) (bool, error) {
+	info, err := os.Stat(path)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return false, nil
 	}
-	if len(found) == 1 {
-		return found[0], nil
+	if err != nil {
+		return false, err
 	}
-	return "~", nil
+	return info.IsDir(), nil
 }
 
 // tempDir — путь во временной папке: claude-tmp Claude Code в доме или системная вне дома (дом под /tmp — в тестах).
@@ -156,26 +163,15 @@ func tempDir(path, home string) bool {
 // within — path и есть root или лежит в нём.
 func within(path, root string) bool { return path == root || strings.HasPrefix(path, root+"/") }
 
-// projectScopes lists currently existing, visible project directories in the two project roots.
-func projectScopes(home string) ([]string, error) {
+// visibleProjects — репозитории ~/git и ~/work с ~, без скрытых папок: они областью не бывают.
+func visibleProjects(m *projectdir.Map, home string) []string {
 	var projects []string
-	for _, root := range []string{"git", "work"} {
-		path := filepath.Join(home, root)
-		entries, err := os.ReadDir(path)
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return nil, fmt.Errorf("read project root %s: %w", path, err)
-		}
-		for _, entry := range entries {
-			if entry.IsDir() && !strings.HasPrefix(entry.Name(), ".") {
-				projects = append(projects, "~/"+root+"/"+entry.Name())
-			}
+	for _, dir := range m.Known() {
+		if !strings.HasPrefix(filepath.Base(dir), ".") {
+			projects = append(projects, tilde(dir, home))
 		}
 	}
-	sort.Strings(projects)
-	return projects, nil
+	return projects
 }
 
 // validScope — допустима ли область «~/…»: «~», корень ~/git или ~/work, проект из списка или папка внутри него, и
@@ -191,14 +187,11 @@ func validScope(scope, home string, projects []string) (bool, error) {
 	if rel != "git" && rel != "work" && !inProjectScope(scope, projects) {
 		return false, nil
 	}
-	info, err := os.Stat(filepath.Join(home, rel))
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-		return false, nil
-	}
+	exists, err := isDir(filepath.Join(home, rel))
 	if err != nil {
 		return false, fmt.Errorf("проверка области %s: %w", scope, err)
 	}
-	return info.IsDir(), nil
+	return exists, nil
 }
 
 func inProjectScope(scope string, projects []string) bool {
@@ -311,12 +304,13 @@ func (c *Config) Classify(ctx context.Context, model Model, p *Pending, home str
 	ref := Ref(ev.Session, ev.Line)
 	rec := Record{At: now, Said: ev.At, Session: ev.Session, Name: ev.Name, Ref: ref, Chars: len([]rune(ev.Text)),
 		Attempt: p.Attempts}
-	projects, err := projectScopes(home)
+	places, err := projectdir.New(home)
 	if err != nil {
 		rec.Err, rec.Down = err.Error(), true
 		return rec, nil
 	}
-	project, err := sessionProject(ev, home, projects)
+	projects := visibleProjects(places, home)
+	project, err := sessionProject(places, ev, home)
 	if err != nil {
 		rec.Err, rec.Down = err.Error(), true
 		return rec, nil

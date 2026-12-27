@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/names"
+	"github.com/aiseeq/aguard/internal/projectdir"
 )
 
 // classTicket — тикет класса в папке хозяина (наблюдатели io и disk, «одна логика на действие»): заметка в открытый
@@ -257,9 +258,12 @@ func (a *app) sessionDir(watcher, who, lead string) (string, error) {
 		}
 	}
 	if p, ok := strings.CutSuffix(who, "-master"); ok && p != "" {
-		for _, space := range []string{"git", "work"} {
-			dir := filepath.Join(a.home, space, p)
-			if st, err := os.Stat(dir); err == nil && st.IsDir() && names.For(dir, a.home, table) == who {
+		places, err := projectdir.New(a.home)
+		if err != nil {
+			return "", err
+		}
+		for _, dir := range places.Known() {
+			if filepath.Base(dir) == p && names.For(dir, a.home, table) == who {
 				return dir, nil
 			}
 		}

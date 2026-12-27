@@ -15,13 +15,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/cpuwatch"
-	"github.com/aiseeq/aguard/internal/disk"
-	"github.com/aiseeq/aguard/internal/noatime"
-	"github.com/aiseeq/aguard/internal/prune"
+	"github.com/aiseeq/aguard/internal/projectdir"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/akit/v2/session"
 )
@@ -638,7 +635,7 @@ func pastLoadSummaryWithOpen(admissionsPath, statsPath, home string, since, unti
 	if err != nil {
 		return pastLoadResult{}, fmt.Errorf("ротации stats: %w", err)
 	}
-	paths, err := newProjectPaths(home)
+	places, err := projectdir.New(home)
 	if err != nil {
 		return pastLoadResult{}, fmt.Errorf("пути проектов: %w", err)
 	}
@@ -646,11 +643,8 @@ func pastLoadSummaryWithOpen(admissionsPath, statsPath, home string, since, unti
 	if err != nil {
 		return pastLoadResult{}, fmt.Errorf("индексация stats: %w", err)
 	}
-	counts, err := pastAdmissionCounts(admissions, byRun, paths)
-	if err != nil {
-		return pastLoadResult{}, fmt.Errorf("подсчёт admissions: %w", err)
-	}
-	return pastLoadResult{Rows: sortedPastRows(counts), Skipped: skipped + badStats, IndexedRuns: len(byRun), ProjectsErr: paths.err}, nil
+	counts, unread := pastAdmissionCounts(admissions, byRun, places)
+	return pastLoadResult{Rows: sortedPastRows(counts), Skipped: skipped + badStats, IndexedRuns: len(byRun), ProjectsErr: unread}, nil
 }
 
 func windowAdmissions(files []string, since, until time.Time, open func(string) (io.ReadCloser, error)) ([]windowAdmission, map[string]bool, int, error) {
@@ -728,55 +722,21 @@ func containsNeededRun(line []byte, needed map[string]bool) bool {
 	return false
 }
 
-// projectPaths — по чему путь запуска относят к проекту.
-type projectPaths struct {
-	home  string
-	known []string // папки проектов (knownProjectPaths)
-	// scratchpads — «claude-1000/s/<N>» -> id сессии -> папка её проекта; читается, когда встретился такой путь.
-	scratchpads func() (map[string]map[string]string, error)
-	err         error // почему scratchpads не прочитались
-}
-
-func newProjectPaths(home string) (*projectPaths, error) {
-	known, err := knownProjectPaths(home)
-	if err != nil {
-		return nil, err
-	}
-	return &projectPaths{home: home, known: known, scratchpads: sync.OnceValues(func() (map[string]map[string]string, error) {
-		return prune.ScratchpadOwners(filepath.Join(home, ".claude", "projects"))
-	})}, nil
-}
-
-func knownProjectPaths(home string) ([]string, error) {
-	var known []string
-	for _, base := range []string{"git", "work"} {
-		root := filepath.Join(home, base)
-		entries, err := noatime.ReadDir(root)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return nil, fmt.Errorf("список проектов %s: %w", root, err)
-		}
-		for _, entry := range entries {
-			if entry.IsDir() {
-				known = append(known, filepath.Join(root, entry.Name()))
-			}
-		}
-	}
-	sort.Strings(known)
-	return known, nil
-}
-
-func pastAdmissionCounts(admissions []windowAdmission, byRun map[string]pastStat, paths *projectPaths) (map[string]int, error) {
+// pastAdmissionCounts — допуски по проектам. Непрочитанная папка проекта допуск из сводки не убирает: он остаётся без
+// проекта, а первая причина возвращается ошибкой рядом с числами.
+func pastAdmissionCounts(admissions []windowAdmission, byRun map[string]pastStat, places *projectdir.Map) (map[string]int, error) {
 	counts := map[string]int{}
+	var unread error
 	for _, admission := range admissions {
 		name := ""
-		if stat, ok := byRun[admission.Run]; ok {
-			var err error
-			name, err = paths.projectName(stat.Repo, stat.Project)
-			if err != nil {
-				return nil, fmt.Errorf("проект для run %q: %w", admission.Run, err)
+		stat := byRun[admission.Run]
+		for _, dir := range []string{strings.TrimSuffix(stat.Repo, "/.git"), strings.TrimSuffix(stat.Project, "/.git")} {
+			place, err := places.Of(dir)
+			if err != nil && unread == nil {
+				unread = err
+			}
+			if name = place.Name; name != "" {
+				break
 			}
 		}
 		if name == "" {
@@ -785,7 +745,7 @@ func pastAdmissionCounts(admissions []windowAdmission, byRun map[string]pastStat
 		}
 		counts[name+"\x00"+admission.PastLoad]++
 	}
-	return counts, nil
+	return counts, unread
 }
 
 func sortedPastRows(counts map[string]int) []pastLoadRow {
@@ -804,78 +764,6 @@ func sortedPastRows(counts map[string]int) []pastLoadRow {
 		return rows[i].Reason < rows[j].Reason
 	})
 	return rows
-}
-
-func (p *projectPaths) projectName(repo, project string) (string, error) {
-	for _, path := range []string{repo, project} {
-		if path == "" {
-			continue
-		}
-		path = strings.TrimSuffix(path, "/.git")
-		if name, ok, err := worktreeProject(p.home, path); err != nil {
-			return "", err
-		} else if ok {
-			return name, nil
-		}
-		if name := p.claudeTmpProject(path); name != "" {
-			return name, nil
-		}
-		if name := gitWorkProject(path, p.known); name != "" {
-			return name, nil
-		}
-	}
-	return "", nil
-}
-
-func worktreeProject(home, path string) (string, bool, error) {
-	root := filepath.Join(home, ".cache", "worktrees")
-	if !strings.HasPrefix(path, root+string(os.PathSeparator)) {
-		return "", false, nil
-	}
-	rel, err := filepath.Rel(root, path)
-	if err != nil {
-		return "", false, fmt.Errorf("путь worktree %q: %w", path, err)
-	}
-	return strings.Split(rel, string(os.PathSeparator))[0], true, nil
-}
-
-// claudeTmpProject — проект временной папки сессии: claude-<uid>/<папка проекта>/<сессия> или claude-<uid>/s/<N>.
-func (p *projectPaths) claudeTmpProject(path string) string {
-	rel, ok := strings.CutPrefix(path, filepath.Join(p.home, ".cache", "claude-tmp")+string(os.PathSeparator))
-	if !ok {
-		return ""
-	}
-	parts := strings.Split(rel, string(os.PathSeparator))
-	if len(parts) < 2 {
-		return ""
-	}
-	folders := []string{parts[1]}
-	if parts[1] == "s" {
-		if len(parts) < 3 {
-			return ""
-		}
-		pads, err := p.scratchpads()
-		if err != nil {
-			p.err = err
-			return ""
-		}
-		folders = slices.Collect(maps.Values(pads[filepath.Join(parts[:3]...)]))
-	}
-	for _, project := range p.known {
-		if slices.Contains(folders, disk.ProjectKey(project)) {
-			return filepath.Base(project)
-		}
-	}
-	return ""
-}
-
-func gitWorkProject(path string, known []string) string {
-	for _, project := range known {
-		if path == project || strings.HasPrefix(path, project+string(os.PathSeparator)) {
-			return filepath.Base(project)
-		}
-	}
-	return ""
 }
 
 func (a *app) cpuPastLoad(args []string) error {

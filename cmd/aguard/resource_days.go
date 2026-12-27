@@ -21,8 +21,8 @@ import (
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/aguard/internal/projectdir"
 	"github.com/aiseeq/aguard/internal/resourcedays"
-	"github.com/aiseeq/aguard/internal/worktree"
 	"github.com/aiseeq/akit/v2/proc"
 )
 
@@ -110,6 +110,7 @@ func (a *app) saveResources() {
 type resourceProjects struct {
 	liveJobs                   func() ([]*cpuwatch.Job, error)
 	home                       string
+	projects                   *projectdir.Map
 	resolver                   *cpuwatch.Resolver
 	services, byName, sessions map[string]string
 	byFolder                   map[string]string // имя папки проекта строчными -> проект
@@ -125,9 +126,13 @@ func (p *resourceProjects) failed(err error) {
 }
 
 func (a *app) resourceProjects() *resourceProjects {
-	p := &resourceProjects{home: a.home, byName: map[string]string{}, sessions: map[string]string{}, byFolder: map[string]string{}}
-	paths, err := knownProjectPaths(a.home)
+	projects, err := projectdir.New(a.home)
+	p := &resourceProjects{home: a.home, projects: projects, byName: map[string]string{}, sessions: map[string]string{}, byFolder: map[string]string{}}
 	p.failed(err)
+	var paths []string
+	if projects != nil {
+		paths = projects.Known()
+	}
 	table, err := a.namesTable("resources")
 	p.failed(err)
 	if err == nil {
@@ -159,35 +164,14 @@ func addProject(m map[string]string, name, key string) {
 	m[name] = key
 }
 
-func (p *resourceProjects) checkout(dir string) string {
-	for _, root := range []string{"git", "work"} {
-		if rel, ok := strings.CutPrefix(dir, filepath.Join(p.home, root)+"/"); ok {
-			repo, _, _ := strings.Cut(rel, "/")
-			return root + "/" + repo
-		}
-	}
-	return ""
-}
-
+// folder — ключ проекта папки; непрочитанный список репозиториев уже назван в p.err.
 func (p *resourceProjects) folder(dir string) string {
-	if dir == "" {
+	if p.projects == nil {
 		return ""
 	}
-	dir = filepath.Clean(dir)
-	for d := dir; d != p.home && d != filepath.Dir(d); d = filepath.Dir(d) {
-		repo, err := worktree.Repo(d)
-		p.failed(err)
-		if repo != "" {
-			return p.checkout(filepath.Clean(repo))
-		}
-		if key := p.checkout(d); key != "" {
-			return key
-		}
-	}
-	if name, ok, err := worktreeProject(p.home, dir); ok && err == nil {
-		return p.graft(name + ":")
-	}
-	return ""
+	place, err := p.projects.Of(dir)
+	p.failed(err)
+	return place.Key()
 }
 
 func (p *resourceProjects) named(name string) string {
@@ -202,7 +186,7 @@ func (p *resourceProjects) graft(kind string) string {
 	if !ok || !filepath.IsLocal(repo) || repo == "." || filepath.Base(repo) != repo {
 		return ""
 	}
-	project, _, err := graftowner.Resolve(kind, p.home, func(dir string) (string, error) { return p.checkout(dir), nil })
+	project, _, err := graftowner.Resolve(kind, p.home, func(dir string) (string, error) { return p.folder(dir), nil })
 	p.failed(err)
 	return project
 }
@@ -213,7 +197,7 @@ func (p *resourceProjects) testProject(host, path string) string {
 		if key := p.graft(hint.Kind); key != "" {
 			return key
 		}
-		return p.graft(hint.Repo + ":")
+		return p.graft(projectdir.Remote(p.home, hint.Cwd, hint.Root) + ":")
 	}
 	b, err := os.ReadFile(filepath.Join(p.resolver.GraftHeavyDir, filepath.Base(path)))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {

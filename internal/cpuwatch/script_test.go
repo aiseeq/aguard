@@ -184,7 +184,8 @@ func TestRemoteGraftHeavySnapshotWithoutKindUsesCwd(t *testing.T) {
 	write(t, filepath.Join(p, "stat"), "cpu  1 2 3\nprocs_running 1\n")
 	write(t, filepath.Join(p, "loadavg"), "1.00 1.00 1.00 1/1 1\n")
 	write(t, filepath.Join(p, "uptime"), "7200.00 100.00\n")
-	pid, scope, cwd := "429523", "graft-heavy-429523.scope", "/home/aisee/git/sc2go/bot/lines"
+	home := t.TempDir()
+	pid, scope, cwd := "429523", "graft-heavy-429523.scope", filepath.Join(home, "git/sc2go/bot/lines")
 	write(t, filepath.Join(p, pid, "task", pid, "stat"), pid+" (lines.test) R 1 2 3")
 	write(t, filepath.Join(p, pid, "comm"), "lines.test\n")
 	write(t, filepath.Join(p, pid, "cgroup"), "0::/user.slice/app-graft.slice/"+scope+"\n")
@@ -201,7 +202,6 @@ func TestRemoteGraftHeavySnapshotWithoutKindUsesCwd(t *testing.T) {
 		t.Fatal(err)
 	}
 	parsed := sample.Tasks
-	home := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(home, "git", "sc2go"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +255,7 @@ func TestRemoteGraftHeavyRepoUsesNamesTableAndKindStillResolves(t *testing.T) {
 		return "", nil
 	}}
 	for _, task := range []Task{
-		{Cgroup: "/app-graft.slice/graft-heavy-12.scope", Cwd: "/home/aisee/git/sc2demu", RemoteRepo: "sc2demu"},
+		{Cgroup: "/app-graft.slice/graft-heavy-12.scope", Cwd: "/home/aisee/git/sc2demu", RemoteRoot: "/home/aisee/git/sc2demu"},
 		{Cgroup: "/app-graft.slice/graft-heavy-13.scope/child", GraftKind: "sc2demu:exec:bash"},
 	} {
 		if got := r.RemoteOwner(&task); got.Master != "demu-master" || !got.GraftHeavy {
@@ -270,9 +270,10 @@ func TestRemoteGraftHeavyLFcwdDoesNotBreakNeighbor(t *testing.T) {
 	write(t, filepath.Join(p, "stat"), "cpu 1\nprocs_running 2\n")
 	write(t, filepath.Join(p, "loadavg"), "1 1 1 2/2 1\n")
 	write(t, filepath.Join(p, "uptime"), "100 0\n")
+	home := t.TempDir()
 	for _, item := range []struct{ pid, cgroup, cwd string }{
-		{"41", "/app-graft.slice/graft-heavy-41.scope", "/home/aisee/git/bad\nname"},
-		{"42", "/app-graft.slice/graft-heavy-42.scope", "/home/aisee/git/sc2go"},
+		{"41", "/app-graft.slice/graft-heavy-41.scope", home + "/git/bad\nname"},
+		{"42", "/app-graft.slice/graft-heavy-42.scope", home + "/git/sc2go"},
 	} {
 		write(t, filepath.Join(p, item.pid, "task", item.pid, "stat"), item.pid+" (task) R 1 2 3")
 		write(t, filepath.Join(p, item.pid, "comm"), "task\n")
@@ -291,10 +292,9 @@ func TestRemoteGraftHeavyLFcwdDoesNotBreakNeighbor(t *testing.T) {
 	if len(tasks) != 2 {
 		t.Fatalf("snapshot with LF cwd: tasks=%+v err=%v", tasks, err)
 	}
-	if tasks[0].Cwd != "/home/aisee/git/bad name" || tasks[1].Pid != 42 {
+	if tasks[0].Cwd != home+"/git/bad name" || tasks[1].Pid != 42 {
 		t.Fatalf("sanitized task rows: %+v", tasks)
 	}
-	home := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(home, "git", "sc2go"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -400,8 +400,8 @@ func TestRemoteGraftHeavyScriptToRecipients(t *testing.T) {
 				}
 				for _, task := range tasks {
 					if task.Comm == "lines.test" {
-						if task.RemoteRepo != "sc2go" {
-							t.Errorf("15th field repo for pid %d = %q", task.Pid, task.RemoteRepo)
+						if want := strings.TrimSuffix(task.Cwd, "/bot/lines"); task.RemoteRoot != want || filepath.Base(want) != "sc2go" {
+							t.Errorf("15th field root for pid %d = %q", task.Pid, task.RemoteRoot)
 						}
 						wantKind := ""
 						if withKind {
@@ -459,7 +459,7 @@ func TestRemoteGraftHeavyRepoFromWorkAndUnknownFallsThroughToSSH(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.ProcRoot = laptop
-	unknown := Task{Cgroup: "/app-graft.slice/graft-heavy-42.scope", GraftKind: "unknown:exec:env", RemoteRepo: "unknown", SSH: "10.0.0.1 40000 10.0.0.2 22"}
+	unknown := Task{Cgroup: "/app-graft.slice/graft-heavy-42.scope", GraftKind: "unknown:exec:env", RemoteRoot: "/home/aisee/git/unknown", SSH: "10.0.0.1 40000 10.0.0.2 22"}
 	if got := r.RemoteOwner(&unknown); got.Master != "shop-master" || got.Kind != KindSession {
 		t.Fatalf("unknown repo SSH fallback = %+v", got)
 	}
@@ -473,8 +473,8 @@ func TestRemoteGraftHeavyInheritsSingleOwnerWithinScope(t *testing.T) {
 	r := &Resolver{Home: home, MasterForRepo: func(string) (string, error) { return "sc2go-master", nil }}
 	tasks := []Task{
 		{Pid: 101, N: 1, Comm: "compile", Cgroup: "/app-graft.slice/graft-heavy-42.scope/child"},
-		{Pid: 102, N: 1, Comm: "lines.test", Cgroup: "/app-graft.slice/graft-heavy-42.scope/child", RemoteRepo: "sc2go"},
-		{Pid: 105, N: 1, Comm: "linker", Cgroup: "/app-graft.slice/graft-heavy-42.scope/child", RemoteRepo: "sc2go"},
+		{Pid: 102, N: 1, Comm: "lines.test", Cgroup: "/app-graft.slice/graft-heavy-42.scope/child", RemoteRoot: "/home/aisee/git/sc2go"},
+		{Pid: 105, N: 1, Comm: "linker", Cgroup: "/app-graft.slice/graft-heavy-42.scope/child", RemoteRoot: "/home/aisee/git/sc2go"},
 	}
 	loads := Owners(tasks, r.RemoteOwnerFor(tasks))
 	var total int
@@ -513,8 +513,8 @@ func TestRemoteGraftHeavyDoesNotInheritAcrossDifferentMasters(t *testing.T) {
 	}}
 	tasks := []Task{
 		{Pid: 111, N: 1, Comm: "compile", Cgroup: "/user.slice/app-graft.slice/graft-heavy-44.scope/child"},
-		{Pid: 112, N: 1, Comm: "lines.test", Cgroup: "/user.slice/app-graft.slice/graft-heavy-44.scope/child", RemoteRepo: "sc2go"},
-		{Pid: 113, N: 1, Comm: "demu.test", Cgroup: "/user.slice/app-graft.slice/graft-heavy-44.scope/child", RemoteRepo: "sc2demu"},
+		{Pid: 112, N: 1, Comm: "lines.test", Cgroup: "/user.slice/app-graft.slice/graft-heavy-44.scope/child", RemoteRoot: "/home/aisee/git/sc2go"},
+		{Pid: 113, N: 1, Comm: "demu.test", Cgroup: "/user.slice/app-graft.slice/graft-heavy-44.scope/child", RemoteRoot: "/home/aisee/git/sc2demu"},
 	}
 	loads := Owners(tasks, r.RemoteOwnerFor(tasks))
 	if len(loads) != 3 {
@@ -583,25 +583,26 @@ func TestRemoteWorkerScopesUseLiveJobsByNameOrID(t *testing.T) {
 // Разовый `worker pc` без номера задания называет дерево: хозяин — задание именно этого дерева, иначе мастер проекта.
 func TestRemoteTreeNamesOwner(t *testing.T) {
 	root := t.TempDir()
+	home := filepath.Join(root, "home", "alice")
 	const id = "1218-0721-run"
 	unit := "worker-job-" + id
 	if err := os.MkdirAll(filepath.Join(root, "units", unit+".service"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	write(t, filepath.Join(root, "jobs", id, "job.json"),
-		`{"id":"`+id+`","dir":"/home/alice/.cache/worktrees/shop/run","task":"fix","master":"lead","unit":"`+unit+`"}`)
-	r := &Resolver{Home: root, Jobs: &Jobs{Dir: filepath.Join(root, "jobs"), Units: []string{filepath.Join(root, "units")}},
+		`{"id":"`+id+`","dir":"`+filepath.Join(home, ".cache/worktrees/shop/run")+`","task":"fix","master":"lead","unit":"`+unit+`"}`)
+	r := &Resolver{Home: home, Jobs: &Jobs{Dir: filepath.Join(root, "jobs"), Units: []string{filepath.Join(root, "units")}},
 		MasterForRepo: func(repo string) (string, error) { return filepath.Base(repo) + "-master", nil }}
 	for _, dir := range []string{"git/shop", "git/demo"} {
-		if err := os.MkdirAll(filepath.Join(root, dir), 0o700); err != nil {
+		if err := os.MkdirAll(filepath.Join(home, dir), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for tree, want := range map[string]Owner{
-		"/home/alice/.cache/worktrees/shop/run":    {Master: "lead", Kind: KindWorker, Label: "fix"},
-		"/home/alice/.cache/worktrees/demo/run":    {Master: "demo-master", Kind: KindOther, Label: "worker pc run"},
-		"/tmp/claude-tmp/graft-merge-1/run":        {Kind: KindWorker, Label: "worker-run.793059c332a544f5-command.scope"},
-		"/home/alice/.cache/worktrees/nowhere/run": {Kind: KindWorker, Label: "worker-run.793059c332a544f5-command.scope"},
+		filepath.Join(home, ".cache/worktrees/shop/run"):    {Master: "lead", Kind: KindWorker, Label: "fix"},
+		filepath.Join(home, ".cache/worktrees/demo/run"):    {Master: "demo-master", Kind: KindOther, Label: "worker pc run"},
+		"/tmp/claude-tmp/graft-merge-1/run":                 {Kind: KindWorker, Label: "worker-run.793059c332a544f5-command.scope"},
+		filepath.Join(home, ".cache/worktrees/nowhere/run"): {Kind: KindWorker, Label: "worker-run.793059c332a544f5-command.scope"},
 	} {
 		task := Task{Cgroup: "/user.slice/worker-run.793059c332a544f5-command.scope", RemoteTree: tree}
 		if got := r.RemoteOwner(&task); got != want {
@@ -664,7 +665,7 @@ func TestRemoteGraftHeavyProjectRepoTrimsTrailingNewlineFromCwd(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := &Resolver{Home: home, MasterForRepo: func(string) (string, error) { return "sc2go-master", nil }}
-	task := Task{Cgroup: "/app-graft.slice/graft-heavy-45.scope", Cwd: "/home/aisee/git/sc2go\n"}
+	task := Task{Cgroup: "/app-graft.slice/graft-heavy-45.scope", Cwd: filepath.Join(home, "git/sc2go") + "\n"}
 	if got := r.RemoteOwner(&task); got.Master != "sc2go-master" {
 		t.Fatalf("trailing newline in cwd prevented repo attribution: %+v", got)
 	}
@@ -699,7 +700,7 @@ func TestParseRemoteEndMarkerIsStandaloneAtEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	tasks := sample.Tasks
-	if len(tasks) != 1 || tasks[0].RemoteRepo != "name##end" {
+	if len(tasks) != 1 || tasks[0].RemoteRoot != "name##end" {
 		t.Fatalf("embedded marker row = %+v, %v", tasks, err)
 	}
 	if _, err := ParseRemote(bytes.TrimSuffix(full, []byte("##end\n")), time.Now()); err == nil {
@@ -731,7 +732,7 @@ func TestRemoteScriptFindsGitRootBeforeSanitizingTab(t *testing.T) {
 		t.Fatal(err)
 	}
 	tasks := sample.Tasks
-	if len(tasks) != 1 || tasks[0].RemoteRepo != "sc2go" || !strings.Contains(tasks[0].Cwd, "tab parent") {
+	if len(tasks) != 1 || tasks[0].RemoteRoot != filepath.Join(root, "tab parent", "sc2go") || !strings.Contains(tasks[0].Cwd, "tab parent") {
 		t.Fatalf("TAB cwd metadata = %+v, %v", tasks, err)
 	}
 }
@@ -771,7 +772,7 @@ func TestRemoteScriptCgroupScopeMatchDoesNotExpandGlobs(t *testing.T) {
 	if len(tasks) != 1 {
 		t.Fatalf("snapshot = %+v, %v", tasks, err)
 	}
-	if tasks[0].RemoteRepo != "" {
+	if tasks[0].RemoteRoot != "" {
 		t.Fatalf("invalid scope caused graft-only repo search: task=%+v", tasks[0])
 	}
 	if _, ok := graftowner.ScopePID(tasks[0].Cgroup); ok {

@@ -41,7 +41,7 @@ type Task struct {
 	Cgroup      string // путь cgroup v2
 	Cwd         string // рабочий каталог процесса; в удалённом снимке PC
 	GraftKind   string // вид задачи из $XDG_RUNTIME_DIR/graft/heavy/<scope> на PC
-	RemoteRepo  string // имя репозитория, найденного по cwd процесса на PC
+	RemoteRoot  string // корень ближайшего репозитория на PC
 	RemoteJobID string // id задания worker из Description его scope на PC
 	RemoteTree  string // дерево на ноутбуке из Description разового `worker pc`
 	Claude      int    // CLAUDE_PID из окружения: сессия Claude Code, под которой он запущен
@@ -489,7 +489,7 @@ printf '\n##tasks\n'
 	cpu=$(awk -v u="$ut" -v s="$sy" -v h="$hz" 'BEGIN {printf "%.3f", (u+s)/h}')
 	r=; w=; io=$(cat /proc/$p/io 2>/dev/null) && { r=$(printf '%s\n' "$io" | sed -n 's/^rchar:[[:space:]]*//p'); w=$(printf '%s\n' "$io" | sed -n 's/^wchar:[[:space:]]*//p'); }
 	cmd=$(head -c 300 /proc/$p/cmdline 2>/dev/null | tr '\000\t\n' '   ')
-	cwd=; cwdout=; kind=; repo=; repoout=; scope=; worker_scope=; worker_desc=
+	cwd=; cwdout=; kind=; root=; rootout=; scope=; worker_scope=; worker_desc=
 	rest=${g#/}
 	while [ -n "$rest" ]; do
 		part=${rest%%/*}
@@ -501,16 +501,15 @@ printf '\n##tasks\n'
 		cwd=$(readlink -n /proc/$p/cwd 2>/dev/null)
 		if [ -n "$XDG_RUNTIME_DIR" ] && [ -n "$scope" ]; then kind=$(cat "$XDG_RUNTIME_DIR/graft/heavy/$scope" 2>/dev/null | tr '\t\n' '  '); fi
 		if [ -n "$cwd" ]; then
-			case "$cwd" in "$HOME"/.cache/worktrees/*) rest=${cwd#"$HOME"/.cache/worktrees/}; repo=${rest%%/*} ;; *) d=$cwd; while [ "$d" != / ] && [ ! -e "$d/.git" ]; do d=${d%/*}; [ -n "$d" ] || d=/; done; [ -e "$d/.git" ] && repo=${d##*/} ;;
-			esac
+			d=$cwd; while [ "$d" != / ] && [ ! -e "$d/.git" ]; do d=${d%/*}; [ -n "$d" ] || d=/; done; [ -e "$d/.git" ] && root=$d
 		fi
 		cwdout=$(printf '%s' "$cwd" | tr '\t\n' '  ')
-		repoout=$(printf '%s' "$repo" | tr '\t\n' '  ')
+		rootout=$(printf '%s' "$root" | tr '\t\n' '  ')
 	fi
 	if [ -n "$worker_scope" ]; then
 		` + workerDescLookup + `
 	fi
-	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$p" "$c" "$g" "$cl" "$ss" "$start" "$cpu" "$age" "$r" "$w" "$cmd" "$cwdout" "$kind" "$repoout" "$worker_desc"
+	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$p" "$c" "$g" "$cl" "$ss" "$start" "$cpu" "$age" "$r" "$w" "$cmd" "$cwdout" "$kind" "$rootout" "$worker_desc"
 done
 echo '##end'
 `
@@ -581,7 +580,7 @@ func parseRemoteTask(line string) (Task, error) {
 		return Task{}, fmt.Errorf("замер: %q: %w", line, err)
 	}
 	t.Comm, t.Cgroup, t.SSH = f[2], f[3], f[5]
-	t.Cwd, t.GraftKind, t.RemoteRepo = f[12], strings.TrimSpace(f[13]), strings.TrimSpace(f[14])
+	t.Cwd, t.GraftKind, t.RemoteRoot = f[12], strings.TrimSpace(f[13]), strings.TrimSpace(f[14])
 	description := strings.TrimSpace(f[15])
 	t.RemoteJobID, _, _ = WorkerScopeJob(description)
 	t.RemoteTree = WorkerScopeTree(description)

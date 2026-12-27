@@ -305,7 +305,7 @@ func TestProjectOfTestWorkerSession(t *testing.T) {
 		"/worker-tree.scope":    {Description: "worker pc tree=" + tree + " command"},
 		"/worker-bare.scope":    {Description: "worker pc command"},
 		"worker-short.scope":    {Description: "worker pc tree=" + tree},
-		"/graft-heavy-88.scope": {Kind: "B:test", Repo: "A"},
+		"/graft-heavy-88.scope": {Kind: "B:test", Root: filepath.Join(a.home, "git", "A")},
 	}
 	// Тесты в копии репозитория: папка проекта не даёт, решает запустивший — сессия, боец или (терминал) никто.
 	clone := t.TempDir()
@@ -492,7 +492,7 @@ func TestRemoteReusedPIDGivesNoRepo(t *testing.T) {
 	if err := a.resources.parsePC(bytes.TrimPrefix(section, []byte("\n")), a.warnResources); err != nil {
 		t.Fatal(err)
 	}
-	if h := a.resources.hints; h["/graft-heavy-98.scope"].Repo != "demo" || h["/graft-heavy-99.scope"].Repo != "" {
+	if h := a.resources.hints; h["/graft-heavy-98.scope"].Root != repo || h["/graft-heavy-99.scope"].Root != "" {
 		t.Fatalf("папки тестов: %+v", h)
 	}
 }

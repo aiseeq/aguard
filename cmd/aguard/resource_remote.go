@@ -56,16 +56,14 @@ def visit(path, key):
         if unit.startswith('graft-heavy-') and unit.endswith('.scope'):
             kind = optional(runtime/'graft/heavy'/unit) or ''
             pid = unit[len('graft-heavy-'):-len('.scope')]
-            repo = ''
+            cwd, root = '', ''
             if pid.isdigit() and optional(Path('/proc/'+pid+'/cgroup')) == '0::'+key+'\n':
-                cwd = Path(os.path.realpath('/proc/'+pid+'/cwd'))
-                for p in [cwd, *cwd.parents]:
-                    if p.parent == Path.home()/'.cache/worktrees':
-                        repo = p.name
+                cwd = os.path.realpath('/proc/'+pid+'/cwd')
+                for p in [Path(cwd), *Path(cwd).parents]:
+                    if (p/'.git').exists():
+                        root = str(p)
                         break
-                    if not repo and (p/'.git').exists():
-                        repo = p.name
-            hints[key] = dict(Kind=kind.strip(), Repo=repo)
+            hints[key] = dict(Kind=kind.strip(), Cwd=cwd, Root=root)
         if unit.startswith('docker-') and unit.endswith('.scope'):
             containers[unit[len('docker-'):-len('.scope')]] = ''
         if unit.startswith('worker-') and unit.endswith('.scope'):
@@ -107,7 +105,7 @@ print('##resources/end')
 PY
 `
 
-type resourceHint struct{ Kind, Repo, Description string }
+type resourceHint struct{ Kind, Cwd, Root, Description string }
 
 func (a *app) cpuScript(host string, tasks bool) string {
 	if a.resources != nil && host == "pc" && !tasks {
