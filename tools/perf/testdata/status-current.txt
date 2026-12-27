@@ -1,3 +1,0 @@
-Name:	aguard
-VmPeak:	300000 kB
-VmHWM:	256000 kB

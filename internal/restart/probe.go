@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/screen"
+	"github.com/aiseeq/akit/v2/gitroot"
 	"github.com/aiseeq/akit/v2/hookstate"
 	"github.com/aiseeq/akit/v2/session"
 )
@@ -102,8 +103,12 @@ func pathsFor(home string, cfg *Config) paths {
 // репозитории — тоже пусто: незакоммиченного нет (папки админов ~/git, ~/work и лида ~ — не репозитории; до 27.10
 // ошибка git держала сброс git-admin: шесть отказов «tree» за день, вместо сброса cl сжал беседу в 12:27 CET).
 func gitStatus(dir string) ([]string, error) {
+	env, err := gitroot.CleanLocalEnv(os.Environ()) // GIT_DIR родителя увёл бы git в другой репозиторий
+	if err != nil {
+		return nil, fmt.Errorf("git status %s: %w", dir, err)
+	}
 	cmd := exec.Command("git", "-C", dir, "status", "--porcelain")
-	cmd.Env = append(os.Environ(), "LC_ALL=C") // notRepo читает сообщение git по-английски
+	cmd.Env = append(env, "LC_ALL=C") // notRepo читает сообщение git по-английски
 	out, err := cmd.Output()
 	if ee, ok := errors.AsType[*exec.ExitError](err); ok && notRepo(ee.Stderr) {
 		return nil, nil

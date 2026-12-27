@@ -156,6 +156,69 @@ func TestQueueTransfers(t *testing.T) {
 	}
 }
 
+// Битая строка в середине и оборванная последняя: целые записи прочитаны, предупреждение называет строку; без key —
+// slug. Пустой и отсутствующий файл — пусто без ошибки.
+func TestReadQueueTransfersBrokenLines(t *testing.T) {
+	b := newQueueBench(t, "[]", "[]")
+	log := b.captureLog()
+	path := filepath.Join(t.TempDir(), ".transferred.jsonl")
+	if got, err := b.a.readQueueTransfers(path); err != nil || len(got) != 0 {
+		t.Fatalf("файла нет: %+v %v", got, err)
+	}
+	for _, c := range []struct {
+		body  string
+		slugs []string
+		warns []string
+	}{
+		{"", nil, nil},
+		{`{"slug":"a","stem":"s-a","key":"TRK-1"}
+не json
+{"slug":"nokey","stem":"s-n"}
+{"slug":"b","stem":"s-b","key":"TRK-2"}
+{"slug":"c","stem":"s-c","ke`, []string{"a", "b"}, []string{"line=2", "line=5", "slug=nokey"}},
+	} {
+		if err := os.WriteFile(path, []byte(c.body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		log.Reset()
+		got, err := b.a.readQueueTransfers(path)
+		var slugs []string
+		for _, r := range got {
+			slugs = append(slugs, r.Slug)
+		}
+		if err != nil || !slices.Equal(slugs, c.slugs) {
+			t.Errorf("%q: %v %v, нужно %v", c.body, slugs, err, c.slugs)
+		}
+		if n := strings.Count(log.String(), "битая строка переноса"); n != len(c.warns) {
+			t.Errorf("%q: предупреждений %d: %s", c.body, n, log)
+		}
+		for _, w := range c.warns {
+			if !strings.Contains(log.String(), w) || !strings.Contains(log.String(), path) {
+				t.Errorf("%q: нет %q: %s", c.body, w, log)
+			}
+		}
+	}
+}
+
+// GIT_DIR и GIT_INDEX_FILE чужого репозитория в окружении ответа о своём тикете не меняют.
+func TestTicketFileTrackedIgnoresForeignRepoVariables(t *testing.T) {
+	dir, foreign := t.TempDir(), t.TempDir()
+	file := filepath.Join(dir, "ticket.md")
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"init", "-q", dir}, {"init", "-q", foreign}, {"-C", dir, "add", "ticket.md"}} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	t.Setenv("GIT_DIR", filepath.Join(foreign, ".git"))
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(foreign, ".git", "index"))
+	if ok, err := ticketFileTracked(context.Background(), dir, file); err != nil || !ok {
+		t.Fatalf("свой тикет отслеживается: %v %v", ok, err)
+	}
+}
+
 func TestQueueTasksProject(t *testing.T) {
 	dirs := []string{"/h/docs"}
 	for tasks, want := range map[string]string{

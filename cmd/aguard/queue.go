@@ -22,10 +22,12 @@ import (
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/queue"
 	"github.com/aiseeq/aguard/internal/restart"
+	"github.com/aiseeq/akit/v2/gitroot"
 	"github.com/aiseeq/akit/v2/queuegate"
 	"github.com/aiseeq/akit/v2/session"
 	"github.com/aiseeq/akit/v2/sessionname"
 	"github.com/aiseeq/akit/v2/taskroots"
+	"github.com/aiseeq/akit/v2/taskstate"
 	"github.com/aiseeq/akit/v2/timearg"
 )
 
@@ -837,7 +839,12 @@ func (a *app) writeQueueTicketNote(ctx context.Context, tk string, t *queue.Tick
 
 // ticketFileTracked — файл тикета отслеживается git в репо проекта. Папка не репо — не отслеживается.
 func ticketFileTracked(ctx context.Context, dir, path string) (bool, error) {
+	env, err := gitroot.CleanLocalEnv(os.Environ()) // GIT_DIR родителя увёл бы git в другой репозиторий
+	if err != nil {
+		return false, fmt.Errorf("git ls-files %s: %w", path, err)
+	}
 	cmd := exec.CommandContext(ctx, "git", "-C", dir, "ls-files", "--error-unmatch", "--", path)
+	cmd.Env = env
 	cmd.WaitDelay = queueExternalKillWait
 	output, err := cmd.CombinedOutput()
 	if err == nil {
@@ -1075,16 +1082,6 @@ func queueTicketPath(project string, rootMode bool, tkPath string) (string, erro
 	return filepath.Join(rel, filepath.Base(filepath.FromSlash(tkPath))), nil
 }
 
-// queueTransferLine — строка .transferred.jsonl, которую tk дописывает до удаления перенесённого тикета.
-type queueTransferLine struct {
-	Slug string `json:"slug"`
-	Stem string `json:"stem"`
-	Back string `json:"back"`
-	Key  string `json:"key"`
-	URL  string `json:"url"`
-	By   string `json:"by"`
-}
-
 // queueTransfers — перенесённые во внешний трекер тикеты с заказчиком как закрытые: доставка, однократность и потеря — те же, что у строки о закрытом.
 // Файл читается с тикетами: tk удаляет файл тикета, папка меняется, отпечаток видит перенос. Ошибка чтения — как сбой tk ls: прошлый список цел, отметки доставки не стираются.
 func (a *app) queueTransfers(c *config.Config, table map[string]string) ([]queue.Ticket, error) {
@@ -1136,7 +1133,7 @@ func (a *app) queueTransfersProject(c *config.Config, table map[string]string, p
 	return out, nil
 }
 
-func (a *app) queueTransferTicket(c *config.Config, project string, line queueTransferLine, table map[string]string) (queue.Ticket, bool) {
+func (a *app) queueTransferTicket(c *config.Config, project string, line taskstate.TransferRecord, table map[string]string) (queue.Ticket, bool) {
 	key := queueKey(filepath.Base(project), line.Slug, line.Stem)
 	if key == "" {
 		a.warn("queue", "строка переноса", "stem", line.Stem)
@@ -1158,27 +1155,23 @@ func queueTasksProject(tasks string, dirs []string) string {
 	return parent
 }
 
-func (a *app) readQueueTransfers(path string) ([]queueTransferLine, error) {
-	b, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
+// readQueueTransfers — записи .transferred.jsonl, которые tk дописывает до удаления перенесённого тикета. Битая строка и
+// запись без stem или key — предупреждение, остальные читаются дальше.
+func (a *app) readQueueTransfers(path string) ([]taskstate.TransferRecord, error) {
+	records, bad, err := taskstate.ReadTransferLedger(path)
 	if err != nil {
 		return nil, fmt.Errorf("чтение переносов: %w", err)
 	}
-	var out []queueTransferLine
-	for raw := range strings.SplitSeq(string(b), "\n") {
-		if raw == "" {
-			continue
-		}
-		var line queueTransferLine
-		if err := json.Unmarshal([]byte(raw), &line); err != nil || line.Stem == "" || line.Key == "" {
-			a.warn("queue", "битая строка переноса", "path", path, "err", err)
-			continue
-		}
-		out = append(out, line)
+	for _, line := range bad {
+		a.warn("queue", "битая строка переноса", "path", path, "line", line.Number, "err", line.Err)
 	}
-	return out, nil
+	return slices.DeleteFunc(records, func(r taskstate.TransferRecord) bool {
+		if r.Stem != "" && r.Key != "" {
+			return false
+		}
+		a.warn("queue", "битая строка переноса", "path", path, "slug", r.Slug, "err", "нет stem или key")
+		return true
+	}), nil
 }
 
 type queueRecord struct {

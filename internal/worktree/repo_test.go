@@ -8,6 +8,12 @@ import (
 
 func TestRepo(t *testing.T) {
 	root := t.TempDir()
+	headless := filepath.Join(root, "headless", ".git", "worktrees", "headless-wt")
+	for _, dir := range []string{headless, filepath.Join(root, "git-dir", ".git")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, tc := range []struct {
 		name, folder, gitFile, want string
 		gitDir                      bool
@@ -29,6 +35,19 @@ func TestRepo(t *testing.T) {
 			folder:  filepath.Join(root, "main", "modules", "sm"),
 			gitFile: "gitdir: ../../.git/modules/sm\n",
 		},
+		{
+			name:    "removed repository",
+			folder:  filepath.Join(root, "orphan-wt"),
+			gitFile: "gitdir: " + filepath.Join(root, "removed", ".git", "worktrees", "orphan") + "\n",
+			want:    filepath.Join(root, "removed"),
+		},
+		{
+			name:    "git directory without HEAD",
+			folder:  filepath.Join(root, "headless-wt"),
+			gitFile: "gitdir: " + headless + "\n",
+			want:    filepath.Join(root, "headless"),
+		},
+		{name: "folder inside a repository", folder: filepath.Join(root, "git-dir", "sub")},
 		{name: "git directory", folder: filepath.Join(root, "git-dir"), gitDir: true},
 		{name: "malformed git file", folder: filepath.Join(root, "malformed"), gitFile: "not a gitdir"},
 		{name: "missing git file", folder: filepath.Join(root, "missing")},
@@ -38,7 +57,7 @@ func TestRepo(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.gitDir {
-				if err := os.Mkdir(filepath.Join(tc.folder, ".git"), 0o700); err != nil {
+				if err := os.MkdirAll(filepath.Join(tc.folder, ".git"), 0o700); err != nil {
 					t.Fatal(err)
 				}
 			} else if tc.gitFile != "" {

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -432,5 +433,22 @@ func TestDryClaudeKilledBySignalIsUnavailable(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("dry probe did not stop")
+	}
+}
+
+// Проба не наследует следов сессии-родителя; остальные переменные на месте.
+func TestDryEnvWithoutParentSession(t *testing.T) {
+	marks := []string{"CLAUDE_CODE_SESSION_NAME", "CLAUDE_PID", "CLAUDE_CODE_SESSION_ID", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"}
+	for _, name := range append([]string{"CL_TEST_KEPT"}, marks...) {
+		t.Setenv(name, "parent")
+	}
+	env := dryEnv(t.TempDir())
+	for _, name := range marks {
+		if i := slices.IndexFunc(env, func(e string) bool { return strings.HasPrefix(e, name+"=") }); i >= 0 {
+			t.Errorf("в окружении пробы осталось %s", env[i])
+		}
+	}
+	if !slices.Contains(env, "CL_TEST_KEPT=parent") {
+		t.Error("чужая переменная пропала")
 	}
 }

@@ -10,14 +10,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-)
 
-// subcommands — подкоманды claude (claude --help, 2.1.302): им флаги сессии не нужны.
-var subcommands = map[string]bool{
-	"agents": true, "attach": true, "auth": true, "auto-mode": true, "doctor": true, "gateway": true,
-	"import": true, "install": true, "logs": true, "mcp": true, "plugin": true, "plugins": true, "purge": true,
-	"respawn": true, "rm": true, "setup-token": true, "stop": true, "kill": true, "update": true, "upgrade": true,
-}
+	"github.com/aiseeq/akit/v2/session"
+)
 
 func lookClaude() (string, error) {
 	return exec.LookPath("claude")
@@ -79,7 +74,7 @@ func sessionFlags(home string) []string {
 // printArgs — аргументы разового запуска: -p получает те же grep и find и общие папки, что и сессия, подкоманды —
 // как есть.
 func printArgs(home string, args []string) []string {
-	if len(args) > 0 && subcommands[args[0]] {
+	if len(args) > 0 && session.Subcommand(args[0]) {
 		return args
 	}
 	return append(append([]string{searchToolsFlag}, addDirFlags(home)...), args...)
@@ -87,7 +82,7 @@ func printArgs(home string, args []string) []string {
 
 // interactive — запуск сессии, а не подкоманда и не разовый -p.
 func interactive(args []string) bool {
-	if len(args) > 0 && subcommands[args[0]] {
+	if len(args) > 0 && session.Subcommand(args[0]) {
 		return false
 	}
 	for _, a := range args {

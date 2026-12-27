@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/aiseeq/aguard/internal/restart"
+	"github.com/aiseeq/akit/v2/oneshot"
 	"github.com/aiseeq/akit/v2/proc"
 	"github.com/creack/pty"
 )
@@ -143,9 +144,9 @@ func dryEnv(dir string) []string {
 		"CLAUDE_CODE_CHILD_SESSION": "1", "CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
 		"TERM": "xterm-256color",
 	}
-	env := slices.DeleteFunc(os.Environ(), func(e string) bool {
+	env := slices.DeleteFunc(oneshot.CleanEnv(os.Environ()), func(e string) bool {
 		key, _, _ := strings.Cut(e, "=")
-		return set[key] != "" || slices.Contains([]string{"CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_PID", "CLAUDECODE"}, key)
+		return set[key] != "" || key == "CLAUDE_CODE_ENTRYPOINT" // откуда запущен родитель; проба повторяет чистый старт cl
 	})
 	for _, key := range slices.Sorted(maps.Keys(set)) {
 		env = append(env, key+"="+set[key])

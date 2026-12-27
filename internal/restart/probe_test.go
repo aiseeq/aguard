@@ -503,6 +503,23 @@ func TestGitStatus(t *testing.T) {
 	}
 }
 
+// GIT_DIR и GIT_INDEX_FILE чужого репозитория в окружении ответа о своей папке не меняют.
+func TestGitStatusIgnoresForeignRepoVariables(t *testing.T) {
+	dir, foreign := t.TempDir(), t.TempDir()
+	for _, d := range []string{dir, foreign} {
+		if out, err := exec.Command("git", "init", "-q", d).CombinedOutput(); err != nil {
+			t.Fatalf("git init: %v %s", err, out)
+		}
+	}
+	write(t, filepath.Join(dir, "own"), "x")
+	t.Setenv("GIT_DIR", filepath.Join(foreign, ".git"))
+	t.Setenv("GIT_WORK_TREE", foreign)
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(foreign, ".git", "index"))
+	if got, err := gitStatus(dir); err != nil || !slices.Equal(got, []string{"?? own"}) {
+		t.Fatalf("status: %v %v", got, err)
+	}
+}
+
 // Серая подсказка Claude Code: в поле текст, но ввода в терминал после отправки последней реплики typed не было —
 // набрать его было нечем. Ввод после реплики, реплика queued или от сессии — набранный текст, держит экран.
 func TestProbeSuggestion(t *testing.T) {

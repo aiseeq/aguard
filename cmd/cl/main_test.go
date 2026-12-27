@@ -285,6 +285,8 @@ func TestMainArgs(t *testing.T) {
 		{[]string{"-n", "свой"}, []string{"--dangerously-skip-permissions", "--allowedTools=Grep,Glob", "-n", "свой"}},
 		{[]string{"-p", "привет"}, []string{"--allowedTools=Grep,Glob", "-p", "привет"}},
 		{[]string{"mcp", "list"}, []string{"mcp", "list"}},
+		{[]string{"ultrareview"}, []string{"ultrareview"}},
+		{[]string{"accept-program"}, []string{"accept-program"}},
 	}
 	for _, c := range cases {
 		if got := runMain(t, home, proj, c.args...); !slices.Equal(got, c.want) {

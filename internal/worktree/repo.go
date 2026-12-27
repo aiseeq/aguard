@@ -15,6 +15,9 @@ import (
 // file. A missing .git, a .git directory, a path that is a file, and permission
 // errors (a foreign closed folder such as systemd-private-* in /var/tmp) mean the
 // path is not a worktree; other read errors are returned.
+//
+// Not gitroot.Read of akit: the owner is wanted also when the git directory of the worktree is gone or incomplete, and
+// only for the folder itself. gitroot.Read wants valid metadata, resolves symlinks and climbs to the parents.
 func Repo(path string) (string, error) {
 	b, err := os.ReadFile(filepath.Join(path, ".git"))
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EISDIR) ||

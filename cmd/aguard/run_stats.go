@@ -12,8 +12,7 @@ import (
 )
 
 // logRunSummary — строка журнала «итог запуска» при остановке: байты диска своей cgroup и пик RSS. systemd их
-// не сохраняет как надо (IOReadBytes складывает диск и dm поверх него), а tools/perf/unit-day.sh считает по ней
-// read, write и rss за сутки.
+// не сохраняет как надо: IOReadBytes складывает диск и dm поверх него.
 func (a *app) logRunSummary(started time.Time) {
 	attrs := []any{"started", started.Format(time.RFC3339)}
 	stats := collectRunStats(procRoot, "/sys/fs/cgroup", filepath.Join(procRoot, "self", "status"))
