@@ -88,18 +88,18 @@ func TestUnderloadNeedsEveryConditionAndTracksAfterRepeatAndGap(t *testing.T) {
 
 func TestRemoteUnderloadErrorsPreserveOver(t *testing.T) {
 	raw := reviewRemoteSnapshotV2()
-	base, _, _ := strings.Cut(raw, "##underload/v2\n")
+	base, _, _ := strings.Cut(raw, "##underload/v3\n")
 	for name, bad := range map[string]string{
 		"quiet read failure": replaceSection(raw, "quiet-until", "ERROR", ""),
 		"empty quiet":        replaceSection(raw, "quiet-until", "OK", ""),
 		"empty half":         replaceSection(raw, "half-until", "OK", ""),
 		"missing sections":   base + "##tasks\n##end\n",
-		"missing locks":      replaceSection(raw, "locks", "ABSENT", ""),
-		"bad locks":          replaceSection(raw, "locks", "OK", "1: FLOCK ADVISORY WRITE -1 00:00:bad 0 EOF\n"),
-		"bad tickets":        replaceSection(raw, "tickets", "OK", "bad row\n"),
-		"invalid base64":     strings.Replace(raw, "tickets\tOK\t", "tickets\tOK\t!", 1),
+		"missing queue":      replaceSection(raw, "queue", "ABSENT", ""),
+		"bad queue":          replaceSection(raw, "queue", "OK", "bad json"),
+		"missing waits":      replaceSection(raw, "queue", "OK", `{}`),
+		"invalid base64":     strings.Replace(raw, "queue\tOK\t", "queue\tOK\t!", 1),
 		"duplicate":          strings.Replace(raw, "##tasks\n", "half-until\tABSENT\t\n##tasks\n", 1),
-		"unexpected marker":  strings.Replace(raw, "tickets\tOK", "##tasks\ntickets\tOK", 1),
+		"unexpected marker":  strings.Replace(raw, "queue\tOK", "##tasks\nqueue\tOK", 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			prev, err := ParseRemote([]byte(raw), time.Now())
@@ -155,10 +155,9 @@ func reviewRemoteSnapshotV2() string {
 	}
 	raw.WriteString("procs_running 1\nprocs_blocked 0\n")
 	// Keep this fixture above the default 1.5 × 32 overload threshold.
-	raw.WriteString("##loadavg\n49.00 0 0 1/2 1\n##underload/v2\n")
+	raw.WriteString("##loadavg\n49.00 0 0 1/2 1\n##underload/v3\n")
 	for _, record := range [][3]string{
-		{"locks", "OK", "1: FLOCK ADVISORY WRITE -1 00:00:4242 0 EOF\n"},
-		{"tickets", "OK", "4242\tload.lock.queue.00000000000000000001.ab12cd34.lticket\n"},
+		{"queue", "OK", `{"waits":[{"kind":"ticket","alive":true}]}`},
 		{"quiet-until", "ABSENT", ""},
 		{"half-until", "ABSENT", ""},
 	} {

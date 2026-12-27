@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -10,7 +11,9 @@ import (
 	"io"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -25,10 +28,10 @@ import (
 
 const loadLimitMinutes = 30
 const loadLimitRetryInterval = 10 * time.Minute
-const loadLimitMaxLine = 8 * 1024 * 1024
-const loadLimitEpisodeGap = 2 * time.Minute
 
-var errSkipMalformedJSONLine = errors.New("пропущена битая строка JSONL")
+// graftJournalTimeout — срок чтения журнала graft: сутки читаются за секунду, две недели — за шесть (26.12.2026).
+const graftJournalTimeout = time.Minute
+const loadLimitEpisodeGap = 2 * time.Minute
 
 type loadLimitDay struct {
 	Date           string               `json:"date,omitempty"`
@@ -170,7 +173,7 @@ func (a *app) cpuLoadLimitDay(cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Samp
 
 type cpuDayOperations struct {
 	alive   func() (map[string]session.Info, error)
-	past    func(string, string, string, time.Time, time.Time) (pastLoadResult, error)
+	past    func(home string, since, until time.Time) (pastLoadResult, error)
 	send    func(*cpuwatch.Config, map[string]session.Info, string, string, int64) error
 	persist func(*cpuHost) error
 }
@@ -213,9 +216,8 @@ func (a *app) cpuLoadLimitDayWithOps(cfg *cpuwatch.Config, h *cpuHost, s *cpuwat
 		return nil
 	}
 	home := a.home
-	cache := filepath.Join(home, ".cache", "graft")
 	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	past, err := ops.past(filepath.Join(cache, "admissions.jsonl"), filepath.Join(cache, "stats.jsonl"), home, dayStart, now.Add(time.Nanosecond))
+	past, err := ops.past(home, dayStart, now.Add(time.Nanosecond))
 	if err != nil {
 		return fmt.Errorf("сводка --past-load: %w", err)
 	}
@@ -446,7 +448,7 @@ func (d loadLimitDay) message(past []pastLoadRow, skipped int) string {
 	for _, r := range past {
 		fmt.Fprintf(&b, "%s\t%d\t%s\n", r.Project, r.Count, r.Reason)
 	}
-	fmt.Fprintf(&b, "Битых строк среди отобранных admissions/stats: %d\n", skipped)
+	fmt.Fprintf(&b, "Битых строк admissions/stats: %d\n", skipped)
 	return strings.TrimSpace(b.String())
 }
 
@@ -471,7 +473,6 @@ type pastLoadRow struct {
 	Reason  string
 }
 type pastAdmission struct {
-	Time     string `json:"time"`
 	Run      string `json:"run"`
 	Kind     string `json:"kind"`
 	Verdict  string `json:"verdict"`
@@ -483,129 +484,9 @@ type pastStat struct {
 	Project string `json:"project"`
 }
 
-// Graft records admissions through internal/loadgate/admission.go:writeAdmission and
-// stats through internal/stats.Append; both use encoding/json's compact Marshal output.
-// Their keys, separators and ASCII run values therefore have the compact encoding searched below.
-
-func rotationFilesSince(path string, since time.Time) ([]string, error) {
-	matches, err := filepath.Glob(path + ".*")
-	if err != nil {
-		return nil, fmt.Errorf("поиск ротаций %s: %w", path, err)
-	}
-	var files []string
-	candidates := append([]string{path}, matches...)
-	for _, p := range candidates {
-		if p != path {
-			suffix := strings.TrimPrefix(p, path+".")
-			if suffix == "" {
-				continue
-			}
-			if _, e := strconv.Atoi(suffix); e != nil {
-				continue
-			}
-		}
-		info, e := os.Stat(p)
-		if errors.Is(e, os.ErrNotExist) {
-			continue
-		}
-		if e != nil {
-			return nil, fmt.Errorf("проверка файла %s: %w", p, e)
-		}
-		if !info.ModTime().Before(since.Add(-24 * time.Hour)) {
-			files = append(files, p)
-		}
-	}
-	sort.Slice(files, func(i, j int) bool {
-		if files[i] == path {
-			return false
-		}
-		if files[j] == path {
-			return true
-		}
-		iSuffix := strings.TrimPrefix(files[i], path+".")
-		jSuffix := strings.TrimPrefix(files[j], path+".")
-		iNum, iErr := strconv.Atoi(iSuffix)
-		jNum, jErr := strconv.Atoi(jSuffix)
-		if iErr != nil || jErr != nil {
-			return files[i] < files[j]
-		}
-		return iNum > jNum
-	})
-	return files, nil
-}
-
-func scanJSONLines(paths []string, open func(string) (io.ReadCloser, error), fn func([]byte) error) (int, error) {
-	skipped := 0
-	for _, p := range paths {
-		f, e := open(p)
-		if e != nil {
-			if errors.Is(e, os.ErrNotExist) {
-				continue
-			}
-			return skipped, e
-		}
-		r := bufio.NewReaderSize(f, 64*1024)
-		var line []byte
-		tooLong := false
-		for {
-			part, readErr := r.ReadSlice('\n')
-			complete := len(part) > 0 && part[len(part)-1] == '\n'
-			if !tooLong {
-				if len(line)+len(part) > loadLimitMaxLine {
-					tooLong = true
-					line = nil
-				} else {
-					line = append(line, part...)
-				}
-			}
-			if errors.Is(readErr, bufio.ErrBufferFull) {
-				continue
-			}
-			if readErr != nil && !errors.Is(readErr, io.EOF) {
-				_ = f.Close()
-				return skipped, readErr
-			}
-			if complete {
-				bad := tooLong
-				var lineErr error
-				if !tooLong {
-					bad, lineErr = processJSONLine(bytes.TrimSuffix(line, []byte{'\n'}), fn)
-				}
-				if bad {
-					skipped++
-				}
-				if lineErr != nil {
-					_ = f.Close()
-					return skipped, lineErr
-				}
-			}
-			line = nil
-			tooLong = false
-			if errors.Is(readErr, io.EOF) {
-				// Unterminated suffix may still be in the writer's buffer; only LF commits a JSONL record.
-				break
-			}
-		}
-		ce := f.Close()
-		if ce != nil {
-			return skipped, ce
-		}
-	}
-	return skipped, nil
-}
-
-func processJSONLine(line []byte, fn func([]byte) error) (bool, error) {
-	err := fn(line)
-	if errors.Is(err, errSkipMalformedJSONLine) {
-		return true, nil
-	}
-	return false, err
-}
-
 type pastLoadResult struct {
-	Rows        []pastLoadRow
-	Skipped     int
-	IndexedRuns int
+	Rows    []pastLoadRow
+	Skipped int
 	// ProjectsErr — проект части папок не прочитался (.git или папки сессий): допуски из них могли остаться без проекта,
 	// остальная сводка верна.
 	ProjectsErr error
@@ -615,93 +496,118 @@ type windowAdmission struct {
 	Run, Kind, PastLoad string
 }
 
-func pastLoadSummary(admissionsPath, statsPath, home string, since, until time.Time) (pastLoadResult, error) {
-	open := func(path string) (io.ReadCloser, error) { return os.Open(path) }
-	return pastLoadSummaryWithOpen(admissionsPath, statsPath, home, since, until, open)
-}
-
-func pastLoadSummaryWithOpen(admissionsPath, statsPath, home string, since, until time.Time, open func(string) (io.ReadCloser, error)) (pastLoadResult, error) {
-	admFiles, err := rotationFilesSince(admissionsPath, since)
+// pastLoadSummary — допуски graft в обход нагрузки за [since, until) по проектам.
+func pastLoadSummary(home string, since, until time.Time) (pastLoadResult, error) {
+	admissions, skipped, err := windowAdmissions(since, until)
 	if err != nil {
-		return pastLoadResult{}, fmt.Errorf("ротации admissions: %w", err)
+		return pastLoadResult{}, err
 	}
-	admissions, neededRuns, skipped, err := windowAdmissions(admFiles, since, until, open)
+	needed := map[string]bool{}
+	for _, admission := range admissions {
+		if admission.Run != "" {
+			needed[admission.Run] = true
+		}
+	}
+	byRun, badStats, err := statsByRun(needed, since)
 	if err != nil {
-		return pastLoadResult{}, fmt.Errorf("чтение admissions: %w", err)
-	}
-	var statsFiles []string
-	if len(neededRuns) > 0 {
-		statsFiles, err = rotationFilesSince(statsPath, since)
-	}
-	if err != nil {
-		return pastLoadResult{}, fmt.Errorf("ротации stats: %w", err)
+		return pastLoadResult{}, err
 	}
 	places, err := projectdir.New(home)
 	if err != nil {
 		return pastLoadResult{}, fmt.Errorf("пути проектов: %w", err)
 	}
-	byRun, badStats, err := statsByRun(statsFiles, neededRuns, open)
-	if err != nil {
-		return pastLoadResult{}, fmt.Errorf("индексация stats: %w", err)
-	}
 	counts, unread := pastAdmissionCounts(admissions, byRun, places)
-	return pastLoadResult{Rows: sortedPastRows(counts), Skipped: skipped + badStats, IndexedRuns: len(byRun), ProjectsErr: unread}, nil
+	return pastLoadResult{Rows: sortedPastRows(counts), Skipped: skipped + badStats, ProjectsErr: unread}, nil
 }
 
-func windowAdmissions(files []string, since, until time.Time, open func(string) (io.ReadCloser, error)) ([]windowAdmission, map[string]bool, int, error) {
+func windowAdmissions(since, until time.Time) ([]windowAdmission, int, error) {
 	var admissions []windowAdmission
-	needed := map[string]bool{}
-	longLines, err := scanJSONLines(files, open, func(line []byte) error {
-		if !bytes.Contains(line, []byte{'"', 'p', 'a', 's', 't', '_', 'l', 'o', 'a', 'd', '"', ':'}) {
+	skipped, err := graftJournal("admissions", since, until, func(line []byte) error {
+		if !bytes.Contains(line, []byte(`"past_load":`)) {
 			return nil
 		}
 		var admission pastAdmission
 		if err := json.Unmarshal(line, &admission); err != nil {
-			return errSkipMalformedJSONLine
+			return err
 		}
-		if admission.Verdict != "admitted" || admission.PastLoad == "" {
-			return nil
-		}
-		at, err := time.Parse(time.RFC3339Nano, admission.Time)
-		if err != nil {
-			return errSkipMalformedJSONLine
-		}
-		if at.Before(since) || !at.Before(until) {
-			return nil
-		}
-		admissions = append(admissions, windowAdmission{admission.Run, admission.Kind, admission.PastLoad})
-		if admission.Run != "" {
-			needed[admission.Run] = true
+		if admission.Verdict == "admitted" && admission.PastLoad != "" {
+			admissions = append(admissions, windowAdmission{admission.Run, admission.Kind, admission.PastLoad})
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, nil, longLines, fmt.Errorf("скан admissions: %w", err)
-	}
-	return admissions, needed, longLines, nil
+	return admissions, skipped, err
 }
 
-func statsByRun(files []string, needed map[string]bool, open func(string) (io.ReadCloser, error)) (map[string]pastStat, int, error) {
+// statsByRun — первая запись каждого нужного прогона. Время записи — конец прогона, поэтому верхней границы нет:
+// допущенный перед концом периода прогон записан уже после него. Запас в сутки снизу — для прерванного прогона,
+// у которого есть только записи шагов до начала периода.
+func statsByRun(needed map[string]bool, since time.Time) (map[string]pastStat, int, error) {
 	byRun := map[string]pastStat{}
-	longLines, err := scanJSONLines(files, open, func(line []byte) error {
+	if len(needed) == 0 {
+		return byRun, 0, nil
+	}
+	skipped, err := graftJournal("stats", since.Add(-24*time.Hour), time.Time{}, func(line []byte) error {
 		if !containsNeededRun(line, needed) {
 			return nil
 		}
 		var stat pastStat
 		if err := json.Unmarshal(line, &stat); err != nil {
-			return errSkipMalformedJSONLine
+			return err
 		}
-		if stat.Run != "" && needed[stat.Run] {
-			if _, exists := byRun[stat.Run]; !exists {
-				byRun[stat.Run] = stat
-			}
+		if _, exists := byRun[stat.Run]; !exists && needed[stat.Run] {
+			byRun[stat.Run] = stat
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, longLines, fmt.Errorf("чтение stats: %w", err)
+	return byRun, skipped, err
+}
+
+// graftUntimed — сообщение graft о строках, которые он не отнёс ни к какому периоду.
+var graftUntimed = regexp.MustCompile(`(\d+) line\(s\) without a readable time`)
+
+// graftJournal отдаёт fn строки журнала graft за [since, until), старые первыми; нулевой until — без верхней границы.
+// skipped — строки, которые не разобрал graft или отвергла fn.
+func graftJournal(journal string, since, until time.Time, fn func(line []byte) error) (skipped int, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), graftJournalTimeout)
+	defer cancel()
+	args := []string{"stats", "--journal", journal, "--since", since.Format(time.RFC3339Nano)}
+	if !until.IsZero() {
+		args = append(args, "--until", until.Format(time.RFC3339Nano))
 	}
-	return byRun, longLines, nil
+	cmd := exec.CommandContext(ctx, "graft", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return 0, fmt.Errorf("graft stats --journal %s: %w", journal, err)
+	}
+	if err := cmd.Start(); err != nil {
+		return 0, fmt.Errorf("graft stats --journal %s: %w", journal, err)
+	}
+	lines := bufio.NewReaderSize(stdout, 64*1024)
+	var readErr error
+	for readErr == nil {
+		var line []byte
+		if line, readErr = lines.ReadBytes('\n'); readErr == nil && fn(line) != nil {
+			skipped++
+		}
+	}
+	if errors.Is(readErr, io.EOF) {
+		readErr = nil
+	} else {
+		cancel()
+	}
+	if err := errors.Join(readErr, cmd.Wait()); err != nil {
+		return 0, fmt.Errorf("graft stats --journal %s: %w: %s", journal, errors.Join(ctx.Err(), err), strings.TrimSpace(stderr.String()))
+	}
+	for _, found := range graftUntimed.FindAllStringSubmatch(stderr.String(), -1) {
+		n, err := strconv.Atoi(found[1])
+		if err != nil {
+			return 0, fmt.Errorf("graft stats --journal %s: %w", journal, err)
+		}
+		skipped += n
+	}
+	return skipped, nil
 }
 
 func containsNeededRun(line []byte, needed map[string]bool) bool {
@@ -769,8 +675,6 @@ func sortedPastRows(counts map[string]int) []pastLoadRow {
 
 func (a *app) cpuPastLoad(args []string) error {
 	fs := flag.NewFlagSet("cpu past-load", flag.ContinueOnError)
-	adm := fs.String("admissions", "", "admissions.jsonl")
-	stats := fs.String("stats", "", "stats.jsonl")
 	lo := fs.String("since", "", "начало окна RFC3339")
 	hi := fs.String("until", "", "конец окна RFC3339")
 	if err := fs.Parse(args); err != nil {
@@ -779,13 +683,6 @@ func (a *app) cpuPastLoad(args []string) error {
 	home := a.home
 	if home == "" {
 		return errors.New("домашняя папка не задана")
-	}
-	cache := filepath.Join(home, ".cache")
-	if *adm == "" {
-		*adm = filepath.Join(cache, "graft", "admissions.jsonl")
-	}
-	if *stats == "" {
-		*stats = filepath.Join(cache, "graft", "stats.jsonl")
 	}
 	now := time.Now()
 	loc := now.Location()
@@ -804,7 +701,7 @@ func (a *app) cpuPastLoad(args []string) error {
 			return fmt.Errorf("--until: %w", err)
 		}
 	}
-	rows, err := pastLoadSummary(*adm, *stats, home, start, end)
+	rows, err := pastLoadSummary(home, start, end)
 	if err != nil {
 		return fmt.Errorf("сводка --past-load: %w", err)
 	}
@@ -814,7 +711,7 @@ func (a *app) cpuPastLoad(args []string) error {
 	for _, r := range rows.Rows {
 		fmt.Fprintf(a.writer(), "%s\t%d\t%s\n", r.Project, r.Count, r.Reason)
 	}
-	fmt.Fprintf(os.Stderr, "aguard cpu past-load: битых строк среди отобранных admissions/stats: %d\n", rows.Skipped)
+	fmt.Fprintf(os.Stderr, "aguard cpu past-load: битых строк admissions/stats: %d\n", rows.Skipped)
 	return nil
 }
 

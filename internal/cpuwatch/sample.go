@@ -435,9 +435,9 @@ func claudePid(s string) (int, error) {
 // (`sh -s tasks`) — ещё и готовые потоки и метрики процесса построчно. Аргументы ограничены 300 байтами.
 // Разбирает ParseRemote.
 const RemoteScript = `for f in stat loadavg; do echo "##$f"; cat /proc/$f; done
-echo '##underload/v2'
+echo '##underload/v3'
 python3 - <<'PY'
-import base64, os
+import base64, os, subprocess
 
 def emit(name, status, data=b''):
     print(name + '\t' + status + '\t' + base64.b64encode(data).decode('ascii'))
@@ -453,20 +453,12 @@ def read(name, path, optional=False):
     else:
         emit(name, 'OK', data)
 
-read('locks', '/proc/locks')
 try:
-    qdir = os.path.join(os.environ['HOME'], '.cache', 'graft')
-    names = sorted(n for n in os.listdir(qdir) if n.startswith('load.lock.queue.') and n.endswith('.lticket'))
-    tickets = []
-    for name in names:
-        try:
-            st = os.stat(os.path.join(qdir, name))
-        except FileNotFoundError:
-            continue
-        tickets.append(str(st.st_ino) + '\t' + name + '\n')
-    emit('tickets', 'OK', ''.join(tickets).encode())
-except OSError:
-    emit('tickets', 'ERROR')
+    emit('queue', 'OK', subprocess.run(['graft', 'queue', '--json'], capture_output=True, timeout=2, check=True).stdout)
+except subprocess.CalledProcessError as e:
+    emit('queue', 'ERROR', str(e).encode() + b': ' + e.stderr)
+except (OSError, subprocess.TimeoutExpired) as e:
+    emit('queue', 'ERROR', str(e).encode())
 state = os.environ.get('XDG_STATE_HOME') or os.path.join(os.environ['HOME'], '.local', 'state')
 read('quiet-until', os.path.join(state, 'akit', 'quiet-until'), True)
 read('half-until', os.path.join(state, 'akit', 'half-until'), True)

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/graftowner"
+	"github.com/aiseeq/aguard/internal/testutil"
 	"github.com/aiseeq/akit/v2/sessionname"
 )
 
@@ -31,7 +32,7 @@ func runScriptEnv(t *testing.T, root, arg string, extra []string) []byte {
 	if err := os.MkdirAll(filepath.Join(runtimeDir, "graft", "heavy"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	cmd.Env = append(os.Environ(), "XDG_RUNTIME_DIR="+runtimeDir)
+	cmd.Env = append(os.Environ(), "XDG_RUNTIME_DIR="+runtimeDir, "PATH="+testutil.FakeCommand(t, "graft", `echo '{"waits":[]}'`))
 	cmd.Env = append(cmd.Env, extra...)
 	script := strings.ReplaceAll(RemoteScript, "/proc/", "./p/")
 	cmd.Stdin = strings.NewReader(script)
@@ -51,12 +52,8 @@ func TestRemoteScriptReportsUnreadableAkitFilesAsErrors(t *testing.T) {
 			root := t.TempDir()
 			home := filepath.Join(root, "home")
 			state := filepath.Join(root, "state")
-			if err := os.MkdirAll(filepath.Join(home, ".cache", "graft"), 0o700); err != nil {
-				t.Fatal(err)
-			}
 			write(t, filepath.Join(root, "p", "stat"), "cpu 1 0 0 1 0 0 0 0 0 0\nprocs_running 1\nprocs_blocked 0\n")
 			write(t, filepath.Join(root, "p", "loadavg"), "11.00 0 0 1/2 1\n")
-			write(t, filepath.Join(root, "p", "locks"), "")
 			path, blocked := filepath.Join(state, "akit", name), filepath.Join(state, "akit")
 			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 				t.Fatal(err)
@@ -93,9 +90,6 @@ func TestRemoteScriptFramesAkitContents(t *testing.T) {
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
 	state := filepath.Join(root, "state")
-	if err := os.MkdirAll(filepath.Join(home, ".cache", "graft"), 0o700); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.MkdirAll(filepath.Join(state, "akit"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +102,6 @@ func TestRemoteScriptFramesAkitContents(t *testing.T) {
 	stat.WriteString("procs_running 1\nprocs_blocked 0\n")
 	write(t, filepath.Join(root, "p", "stat"), stat.String())
 	write(t, filepath.Join(root, "p", "loadavg"), "49.00 0 0 1/2 1\n")
-	write(t, filepath.Join(root, "p", "locks"), "")
 	raw := runScriptEnv(t, root, "load", []string{"HOME=" + home, "XDG_STATE_HOME=" + state})
 	sample, err := ParseRemote(raw, time.Now())
 	if err == nil {

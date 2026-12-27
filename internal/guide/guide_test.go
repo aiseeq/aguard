@@ -703,6 +703,8 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 			}
 		}
 	}
+	allowed["internal/cpuwatch/underload.go:graftQueue"] = true
+	allowed["cmd/aguard/cpu_day.go:graftJournal"] = true
 	for caller, targets := range map[string][]string{
 		"cmd/cl/supervise.go:compactSession":          {"cmd/cl/supervise.go:signalChild"},
 		"cmd/aguard/track.go:trackCmd":                {"internal/track/check.go:Check"},
@@ -743,7 +745,12 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		"cmd/aguard/io_bench.go:runBenchHold":             {"cmd/aguard/io_bench.go:Signal"},
 		"cmd/aguard/io_bench.go:runBenchTrial":            {"cmd/aguard/io_bench.go:Stop"},
 		"cmd/aguard/io_bench.go:runIOBench":               {"cmd/aguard/io_bench.go:runBenchTrial"},
-		"cmd/aguard/main.go:dispatch":                     {"cmd/aguard/main.go:run", "cmd/aguard/track.go:trackCmd", "cmd/aguard/io.go:ioCmd", "cmd/aguard/main.go:dispatchLate"},
+		"cmd/aguard/main.go:dispatch":                     {"cmd/aguard/main.go:run", "cmd/aguard/track.go:trackCmd", "cmd/aguard/io.go:ioCmd", "cmd/aguard/main.go:dispatchLate", "cmd/aguard/cpu.go:cpuCmd"},
+		"cmd/aguard/cpu.go:cpuCmd":                        {"cmd/aguard/cpu_day.go:cpuPastLoad"},
+		"cmd/aguard/cpu_day.go:cpuPastLoad":               {"cmd/aguard/cpu_day.go:pastLoadSummary"},
+		"cmd/aguard/cpu_day.go:pastLoadSummary":           {"cmd/aguard/cpu_day.go:statsByRun", "cmd/aguard/cpu_day.go:windowAdmissions"},
+		"cmd/aguard/cpu_day.go:statsByRun":                {"cmd/aguard/cpu_day.go:graftJournal"},
+		"cmd/aguard/cpu_day.go:windowAdmissions":          {"cmd/aguard/cpu_day.go:graftJournal"},
 		"cmd/aguard/main.go:dispatchLate":                 {"cmd/aguard/forkguard.go:forkguardCmd"},
 		"cmd/aguard/forkguard.go:forkguardCmd":            {"cmd/aguard/forkguard.go:forkguardRun"},
 		"cmd/aguard/forkguard.go:forkguardRun":            {"cmd/aguard/forkguard.go:forkguardHandleResult", "cmd/aguard/forkguard_delivery.go:forkguardPCPoll"},
@@ -763,6 +770,8 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		"cmd/aguard/io.go:ioSignal":                    "Command",
 		"cmd/aguard/io_bench.go:Stop":                  "CommandContext",
 		"cmd/aguard/forkguard.go:forkguardExecCommand": "CommandContext",
+		"cmd/aguard/cpu_day.go:graftJournal":           "CommandContext",
+		"internal/cpuwatch/underload.go:graftQueue":    "CommandContext",
 
 		"cmd/cl/supervise.go:signalChild": "SignalChild", "cmd/cl/supervise.go:watch": "signalChild",
 		"cmd/cl/supervise.go:compactSession": "signalChild", "cmd/cl/console.go:start": "stopChild",

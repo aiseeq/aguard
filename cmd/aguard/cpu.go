@@ -297,7 +297,7 @@ func (a *app) cpuSample(ctx context.Context, h *cpuHost, now time.Time, all bool
 			}
 		}
 	}
-	s.Underload, s.UnderloadErr = s.LocalUnderload(h.root, a.home)
+	s.Underload, s.UnderloadErr = s.LocalUnderload(ctx)
 	return s, nil
 }
 

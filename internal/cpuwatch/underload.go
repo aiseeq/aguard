@@ -1,26 +1,38 @@
 package cpuwatch
 
 import (
+	"bytes"
+	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
-	"github.com/aiseeq/aguard/internal/graftqueue"
 	"github.com/aiseeq/akit/v2/pressure"
 )
+
+// graftQueueTimeout — срок ответа graft об очереди: он ждёт её общий замок без предела. На PC тот же срок стоит в
+// RemoteScript.
+const graftQueueTimeout = 2 * time.Second
 
 type akitPaths struct {
 	quiet, half string
 }
 
 // LocalUnderload дополняет уже снятый LA1 данными этой машины.
-func (s *Sample) LocalUnderload(procRoot, home string) (UnderloadSample, error) {
-	queued, err := graftqueue.ReadLiveGraftTickets(procRoot, filepath.Join(home, ".cache", "graft"))
+func (s *Sample) LocalUnderload(ctx context.Context) (UnderloadSample, error) {
+	answer, err := graftQueue(ctx)
 	if err != nil {
-		return UnderloadSample{}, fmt.Errorf("read live graft queue: %w", err)
+		return UnderloadSample{}, err
+	}
+	queued, err := liveTickets(answer)
+	if err != nil {
+		return UnderloadSample{}, err
 	}
 	var paths akitPaths
 	if paths.quiet, err = pressure.QuietPath(); err != nil {
@@ -30,6 +42,42 @@ func (s *Sample) LocalUnderload(procRoot, home string) (UnderloadSample, error) 
 		return UnderloadSample{}, fmt.Errorf("find akit half state: %w", err)
 	}
 	return s.underload(queued, paths)
+}
+
+func graftQueue(ctx context.Context) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, graftQueueTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "graft", "queue", "--json")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	answer, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("graft queue --json: %w: %s", errors.Join(ctx.Err(), err), strings.TrimSpace(stderr.String()))
+	}
+	return answer, nil
+}
+
+// liveTickets — сколько живых билетов load.lock в ответе `graft queue --json`; придержки rush в счёт не идут.
+func liveTickets(answer []byte) (int, error) {
+	var queue struct {
+		Waits []struct {
+			Kind  string `json:"kind"`
+			Alive bool   `json:"alive"`
+		} `json:"waits"`
+	}
+	if err := json.Unmarshal(answer, &queue); err != nil {
+		return 0, fmt.Errorf("decode graft queue: %w", err)
+	}
+	if queue.Waits == nil {
+		return 0, errors.New("decode graft queue: no waits")
+	}
+	n := 0
+	for _, wait := range queue.Waits {
+		if wait.Kind == "ticket" && wait.Alive {
+			n++
+		}
+	}
+	return n, nil
 }
 
 func (s *Sample) underload(queued int, paths akitPaths) (UnderloadSample, error) {
@@ -50,9 +98,9 @@ func (s *Sample) remoteUnderload(body string) (UnderloadSample, error) {
 	if err != nil {
 		return UnderloadSample{}, err
 	}
-	queued, err := graftqueue.CountLiveGraftTicketManifest(sections["locks"], sections["tickets"])
+	queued, err := liveTickets(sections["queue"])
 	if err != nil {
-		return UnderloadSample{}, fmt.Errorf("count remote graft tickets: %w", err)
+		return UnderloadSample{}, fmt.Errorf("remote underload section queue: %w", err)
 	}
 
 	// Только akit требует пути. При ABSENT файла нет,
@@ -77,11 +125,11 @@ func (s *Sample) remoteUnderload(body string) (UnderloadSample, error) {
 // В порядке RemoteScript. Пустая строка данных при OK отличается от ABSENT.
 func underloadSections(body string) (map[string][]byte, error) {
 	header, body, _ := strings.Cut(body, "\n")
-	if header != "##underload/v2" {
+	if header != "##underload/v3" {
 		return nil, errors.New("missing remote underload snapshot")
 	}
 	sections := make(map[string][]byte)
-	for _, name := range []string{"locks", "tickets", "quiet-until", "half-until"} {
+	for _, name := range []string{"queue", "quiet-until", "half-until"} {
 		var line string
 		line, body, _ = strings.Cut(body, "\n")
 		fields := strings.Split(line, "\t")
@@ -99,6 +147,12 @@ func underloadSections(body string) (map[string][]byte, error) {
 			if fields[2] != "" || name != "quiet-until" && name != "half-until" {
 				return nil, fmt.Errorf("invalid ABSENT for underload section %s", name)
 			}
+		case "ERROR":
+			reason, err := base64.StdEncoding.DecodeString(fields[2])
+			if err != nil {
+				return nil, fmt.Errorf("decode underload section %s: %w", name, err)
+			}
+			return nil, fmt.Errorf("remote underload section %s: ERROR %s", name, reason)
 		default:
 			return nil, fmt.Errorf("remote underload section %s: %s", name, fields[1])
 		}

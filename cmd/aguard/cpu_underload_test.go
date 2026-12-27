@@ -8,63 +8,50 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/cpuwatch"
-	"github.com/aiseeq/aguard/internal/graftqueue"
+	"github.com/aiseeq/aguard/internal/testutil"
 )
+
+// fakeQueue — тело graft, который отвечает на `queue --json` очередью сценария.
+func fakeQueue(scenario string) string {
+	const live = `{"kind":"ticket","pid":4001,"alive":true,"holder":"demo test, pid 4001"}`
+	const dead = `{"kind":"ticket","pid":4002,"alive":false,"holder":"demo exec, pid 4002"}`
+	const rush = `{"kind":"rush","pid":4003,"alive":true,"project":"demo"}`
+	waits := live
+	switch strings.TrimPrefix(scenario, "over_") {
+	case "empty":
+		waits = ""
+	case "dead":
+		waits = dead
+	case "rush-only":
+		waits = rush
+	case "mixed":
+		waits = strings.Join([]string{live, live, dead, rush}, ",")
+	case "graft_fails":
+		return "echo '{\"waits\":[" + live + "]}'; echo 'очередь занята' >&2; exit 1"
+	case "graft_hangs": // без срока ответ пришёл бы, хоть и поздно
+		return "sleep 4; echo '{\"waits\":[" + live + "]}'"
+	case "graft_garbage":
+		return "echo '{}'"
+	}
+	return `[ "$*" = "queue --json" ] && echo '{"waits":[` + waits + `]}'`
+}
 
 // Один настоящий запуск RemoteScript на искусственных /proc и HOME.
 // Ответ воспроизводим в каждом тике, включая повторный запрос задач при Over.
 func pcSnapshot(t *testing.T, scenario string, la int) string {
 	t.Helper()
 	root := t.TempDir()
-	var stat, locks strings.Builder
+	var stat strings.Builder
 	for i := range 32 {
 		fmt.Fprintf(&stat, "cpu%d 1 0 0 1\n", i)
 	}
 	cpuWrite(t, filepath.Join(root, "proc/stat"), stat.String()+"procs_running 1\n")
 	cpuWrite(t, filepath.Join(root, "proc/loadavg"), fmt.Sprintf("%d.00 0 0 1/2 1\n", la))
-	cache := filepath.Join(root, ".cache/graft")
-	if err := os.MkdirAll(cache, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	add := func(base string, n int, held bool) {
-		path := filepath.Join(cache, fmt.Sprintf("%s.queue.%020d.id.lticket", base, n))
-		cpuWrite(t, path, "")
-		info, err := os.Stat(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if held {
-			fmt.Fprintf(&locks, "%d: FLOCK ADVISORY WRITE -1 00:00:%d 0 EOF\n", n, info.Sys().(*syscall.Stat_t).Ino)
-		}
-	}
-	want := 1
-	switch scenario {
-	case "empty":
-		want = 0
-	case "dead":
-		add("load.lock", 1, false)
-		want = 0
-	case "settle-only":
-		add("load.settle.lock", 1, true)
-		want = 0
-	case "mixed":
-		add("load.lock", 1, true)
-		add("load.lock", 2, true)
-		add("load.lock", 3, false)
-		add("load.settle.lock", 4, true)
-		want = 2
-	default:
-		add("load.lock", 1, true)
-	}
-	cpuWrite(t, filepath.Join(root, "proc/locks"), locks.String())
-	if got, err := graftqueue.ReadLiveGraftTickets(filepath.Join(root, "proc"), cache); err != nil || got != want {
-		t.Fatalf("local queue=%d, want %d, err=%v", got, want, err)
-	}
+	path := testutil.FakeCommand(t, "graft", fakeQueue(scenario))
 
 	quiet := filepath.Join(root, "state/akit/quiet-until")
 	half := filepath.Join(root, "state/akit/half-until")
@@ -102,15 +89,10 @@ func pcSnapshot(t *testing.T, scenario string, la int) string {
 	}
 	cmd := exec.Command("sh", "-s", "load")
 	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "HOME="+root, "XDG_STATE_HOME="+root+"/state")
+	cmd.Env = append(os.Environ(), "HOME="+root, "XDG_STATE_HOME="+root+"/state", "PATH="+path)
 	if strings.HasSuffix(scenario, "python_dies") {
 		// Python упал посреди первой записи, не закончив строку.
-		bin := filepath.Join(root, "bin")
-		cpuWrite(t, filepath.Join(bin, "python3"), "#!/bin/sh\nprintf 'locks\\tOK\\tMCw'\nexit 1\n")
-		if err := os.Chmod(filepath.Join(bin, "python3"), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		cmd.Env = append(cmd.Env, "PATH="+bin+":"+os.Getenv("PATH"))
+		cmd.Env = append(cmd.Env, "PATH="+testutil.FakeCommand(t, "python3", "printf 'queue\\tOK\\tMCw'\nexit 1"))
 	}
 	script := strings.ReplaceAll(cpuwatch.RemoteScript, "/proc/", "./proc/")
 	cmd.Stdin = strings.NewReader(script)
@@ -126,7 +108,7 @@ func TestCPUUnderloadReview(t *testing.T) {
 		name            string
 		la, under, over int
 	}{
-		{"positive", 7, 1, 0}, {"settle-only", 7, 0, 0}, {"mixed", 7, 1, 0},
+		{"positive", 7, 1, 0}, {"rush-only", 7, 0, 0}, {"mixed", 7, 1, 0},
 		{"empty", 7, 0, 0}, {"dead", 7, 0, 0}, {"quiet", 7, 0, 0}, {"half", 7, 0, 0},
 		{"expired", 7, 1, 0}, {"quiet_read_failure", 7, 0, 0}, {"empty_quiet", 7, 0, 0},
 		{"empty_half", 7, 0, 0}, {"missing_sections", 7, 0, 0}, {"missing_middle", 7, 0, 0},
@@ -136,6 +118,7 @@ func TestCPUUnderloadReview(t *testing.T) {
 		{"over_middle", 49, 0, 1}, {"interrupted", 7, 0, 0},
 		{"over_python_dies", 49, 0, 1}, {"no_access_quiet_dir", 7, 0, 0},
 		{"over_store_error", 49, 0, 1}, {"over_marker", 49, 0, 1},
+		{"graft_fails", 7, 0, 0}, {"graft_garbage", 7, 0, 0}, {"over_graft_hangs", 49, 0, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs strings.Builder
@@ -168,20 +151,20 @@ func TestCPUUnderloadReview(t *testing.T) {
 					case "ssh_error":
 						sshErr = errors.New("ssh failed")
 					case "missing_sections", "over_missing":
-						base, _, _ := strings.Cut(raw, "##underload/v2\n")
+						base, _, _ := strings.Cut(raw, "##underload/v3\n")
 						raw = base + "##tasks\n##end\n"
 					case "missing_middle", "over_middle":
-						before, tickets, _ := strings.Cut(raw, "tickets\t")
+						before, tickets, _ := strings.Cut(raw, "quiet-until\t")
 						_, after, _ := strings.Cut(tickets, "\n")
 						raw = before + after
 					case "interrupted":
-						raw = strings.Replace(raw, "locks\tOK", "locks\tERROR", 1)
+						raw = strings.Replace(raw, "queue\tOK", "queue\tERROR", 1)
 					}
 				}
 				a.cpuRoundHost(t.Context(), &cfg, &cpuwatch.Resolver{}, h)
 				sshErr = nil
 				if tc.name == "interrupted" {
-					raw = strings.Replace(raw, "locks\tERROR", "locks\tOK", 1)
+					raw = strings.Replace(raw, "queue\tERROR", "queue\tOK", 1)
 				}
 				now = now.Add(time.Minute)
 			}
@@ -196,7 +179,8 @@ func TestCPUUnderloadReview(t *testing.T) {
 			failed, recovered := 0, 0
 			switch tc.name {
 			case "quiet_read_failure", "empty_quiet", "empty_half", "python_dies", "no_access_quiet_dir", "missing_sections",
-				"missing_middle", "over_quiet_dir", "over_quiet", "over_missing", "over_middle", "over_python_dies", "over_marker":
+				"missing_middle", "over_quiet_dir", "over_quiet", "over_missing", "over_middle", "over_python_dies", "over_marker",
+				"graft_fails", "graft_garbage", "over_graft_hangs":
 				failed = 1
 			case "interrupted":
 				failed, recovered = 1, 1
@@ -206,6 +190,36 @@ func TestCPUUnderloadReview(t *testing.T) {
 			}
 			if tc.name == "mixed" && !strings.Contains(log, "живых талонов 2") {
 				t.Fatalf("remote queue differs from local\n%s", log)
+			}
+		})
+	}
+}
+
+// Очередь ноутбука — живые билеты из ответа graft. Нет ответа — ошибка только недогрузки: перегрузка видна и без него.
+func TestCPULocalQueue(t *testing.T) {
+	for scenario, want := range map[string]int{
+		"positive": 1, "empty": 0, "dead": 0, "rush-only": 0, "mixed": 2, "graft_fails": -1, "graft_garbage": -1, "graft_hangs": -1,
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			var logs strings.Builder
+			a := cpuApp(t, &logs)
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			cfg := cpuwatch.Default(a.home)
+			local := a.cpuHosts(&cfg)[0]
+			local.root = t.TempDir()
+			cpuWrite(t, filepath.Join(local.root, "stat"), "cpu0 1\nprocs_running 1\n")
+			cpuWrite(t, filepath.Join(local.root, "loadavg"), "49.00 0 0 1/1 1\n")
+			t.Setenv("PATH", testutil.FakeCommand(t, "graft", fakeQueue(scenario)))
+			s, err := a.cpuSample(t.Context(), local, time.Now(), false, &cfg)
+			if err != nil || !s.Over() || s.Load.Avg1 != 49 {
+				t.Fatalf("%+v, %v", s, err)
+			}
+			if want < 0 {
+				if s.UnderloadErr == nil || !strings.Contains(s.UnderloadErr.Error(), "graft queue") {
+					t.Fatalf("ошибка graft не названа: %+v, %v", s.Underload, s.UnderloadErr)
+				}
+			} else if s.UnderloadErr != nil || s.Underload.Queued != want {
+				t.Fatalf("очередь %+v, %v; ждали %d", s.Underload, s.UnderloadErr, want)
 			}
 		})
 	}
@@ -244,13 +258,6 @@ func TestCPUUnderloadDryUsesFirstPCReply(t *testing.T) {
 	local.root = t.TempDir()
 	cpuWrite(t, filepath.Join(local.root, "stat"), "cpu0 1\nprocs_running 1\n")
 	cpuWrite(t, filepath.Join(local.root, "loadavg"), "0.00 0 0 1/1 1\n")
-	cpuWrite(t, filepath.Join(local.root, "locks"), "")
-	if err := os.MkdirAll(filepath.Join(local.root, ".cache/graft"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(a.home, ".cache/graft"), 0o700); err != nil {
-		t.Fatal(err)
-	}
 
 	good := pcSnapshot(t, "positive", 7)
 	first := strings.Replace(good, "7.00", "49.00", 1)
@@ -268,7 +275,7 @@ func TestCPUUnderloadDryUsesFirstPCReply(t *testing.T) {
 		t.Fatalf("diagnostics: %s", out.String())
 	}
 	out.Reset()
-	second = strings.Replace(good, "tickets\tOK", "tickets\tERROR", 1)
+	second = strings.Replace(good, "queue\tOK", "queue\tERROR", 1)
 	if err := a.cpuUnderloadDry(t.Context(), &cfg); err != nil {
 		t.Fatal(err)
 	}
