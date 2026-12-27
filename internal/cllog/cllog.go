@@ -22,9 +22,12 @@ func Path(home string) string {
 	return filepath.Join(home, ".local", "state", "cl", "restart.log")
 }
 
+// newlines — перевод строки с отступами вокруг: подпись задачи или промпт в тексте бывают из нескольких строк.
+var newlines = regexp.MustCompile(`[ \t]*[\r\n]\s*`)
+
 // Line — строка журнала: время и текст.
 func Line(at time.Time, text string) string {
-	return at.Format(TimeFormat) + " " + text + "\n"
+	return at.Format(TimeFormat) + " " + newlines.ReplaceAllString(text, " ") + "\n"
 }
 
 // Тела строк о сделанном. Начало строки — «<имя> pid=<N> act: » у Compact, Reset и Typing, «<имя> pid=<N>: » у

@@ -209,3 +209,12 @@ func TestTrustEventsBadPIDCountsAndSkipsWindow(t *testing.T) {
 		t.Fatalf("события=%+v bad=%d err=%v", events, bad, err)
 	}
 }
+
+// Подпись фоновой задачи бывает из нескольких строк: запись журнала остаётся одной строкой.
+func TestLineIsOneLine(t *testing.T) {
+	at := time.Date(2026, 12, 27, 19, 27, 0, 0, time.UTC)
+	got := Line(at, "x-master pid=1: фоновые задачи: Bash «git commit -m \"\n\r\n  test: a…» b1")
+	if want := at.Format(TimeFormat) + " x-master pid=1: фоновые задачи: Bash «git commit -m \" test: a…» b1\n"; got != want {
+		t.Errorf("%q, want %q", got, want)
+	}
+}
