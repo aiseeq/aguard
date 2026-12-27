@@ -24,6 +24,7 @@ import (
 	"github.com/aiseeq/aguard/internal/forkguard"
 	"github.com/aiseeq/aguard/internal/guide"
 	"github.com/aiseeq/aguard/internal/unitname"
+	"github.com/aiseeq/akit/v2/pause"
 	"github.com/aiseeq/akit/v2/proc"
 	"github.com/aiseeq/akit/v2/session"
 )
@@ -150,15 +151,11 @@ func (a *app) forkguardRun(ctx context.Context, c *config.ForkguardConfig) error
 			a.forkguardHandleResult(ctx, c, r, attempts, active, disappeared, &actionMu)
 			pendingDecisionEvents = a.forkguardAppendPending(ctx, pendingDecisionEvents, r)
 		}
-		t := time.NewTimer(c.Interval.D())
-		select {
-		case <-ctx.Done():
-			t.Stop()
+		if pause.For(ctx, c.Interval.D()) != nil {
 			if pcPollDone != nil {
 				<-pcPollDone
 			}
 			return nil
-		case <-t.C:
 		}
 	}
 }

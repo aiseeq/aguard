@@ -21,6 +21,7 @@ import (
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/akit/v2/filelock"
+	"github.com/aiseeq/akit/v2/pause"
 	"github.com/aiseeq/akit/v2/pressure"
 	"github.com/aiseeq/akit/v2/proc"
 	"golang.org/x/sys/unix"
@@ -190,14 +191,7 @@ var benchUnitSequence atomic.Uint64
 
 func (realBenchBackend) Now() time.Time { return time.Now() }
 func (realBenchBackend) Wait(ctx context.Context, d time.Duration) error {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
+	return pause.For(ctx, d)
 }
 func (b realBenchBackend) ReadMeminfo() ([]byte, error) {
 	return os.ReadFile(filepath.Join(b.procRoot, "meminfo"))

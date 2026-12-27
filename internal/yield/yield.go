@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/aiseeq/akit/v2/pause"
 	"github.com/aiseeq/akit/v2/pressure"
 )
 
@@ -102,10 +103,7 @@ func (y *Yielder) WaitSafe(ctx context.Context) error {
 
 func (y *Yielder) pauseFor(ctx context.Context) {
 	start := time.Now()
-	select {
-	case <-ctx.Done():
-	case <-time.After(y.pause):
-	}
+	_ = pause.For(ctx, y.pause) // отмену видит WaitSafe по ctx, простой считается и при ней
 	y.Pauses++
 	y.Paused += time.Since(start)
 	y.last = time.Now()

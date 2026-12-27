@@ -18,6 +18,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/akit/v2/atomicfile"
+	"github.com/aiseeq/akit/v2/pause"
 )
 
 // cpuProfileFor — длина профиля CPU по SIGUSR1; переменная, чтобы тест не ждал минуту.
@@ -55,12 +56,7 @@ func (a *app) cpuProfile(ctx context.Context, now time.Time, d time.Duration) {
 		a.log.Error("aguard cpu: профиль не начат", "err", err)
 		return
 	}
-	t := time.NewTimer(d)
-	select {
-	case <-ctx.Done():
-	case <-t.C:
-	}
-	t.Stop()
+	_ = pause.For(ctx, d) // при остановке демона пишется то, что успело набраться
 	pprof.StopCPUProfile()
 	dir := a.dir("debug")
 	path := filepath.Join(dir, "cpu-"+now.Format("20060102-150405")+".pprof")

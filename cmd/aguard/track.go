@@ -17,6 +17,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/track"
 	"github.com/aiseeq/aguard/internal/trackfd"
+	"github.com/aiseeq/akit/v2/pause"
 )
 
 // trackRetry — пауза перед новой парой: помощник ещё не поднялся или экземпляр упал.
@@ -120,10 +121,8 @@ func (a *app) trackLoop(ctx context.Context, cfg *track.Config, retry time.Durat
 			a.log.Error("aguard слежение: простой", "name", cfg.Name, "err", err, "retry", retry.String())
 			last = text
 		}
-		select {
-		case <-ctx.Done():
+		if pause.For(ctx, retry) != nil {
 			return
-		case <-time.After(retry):
 		}
 	}
 }

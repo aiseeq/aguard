@@ -22,6 +22,7 @@ import (
 	"github.com/aiseeq/aguard/internal/sigguard"
 	"github.com/aiseeq/aguard/internal/unitname"
 	"github.com/aiseeq/akit/v2/atomicfile"
+	"github.com/aiseeq/akit/v2/pause"
 	"github.com/aiseeq/akit/v2/session"
 )
 
@@ -181,14 +182,7 @@ func (a *app) pauseSigguard(ctx context.Context, delay time.Duration) bool {
 	if a.sigPause != nil {
 		return a.sigPause(ctx, delay)
 	}
-	t := time.NewTimer(delay)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-t.C:
-		return true
-	}
+	return pause.For(ctx, delay) == nil
 }
 
 func (a *app) sigguardCursorPath() string { return filepath.Join(a.dir("sigguard"), "cursor") }

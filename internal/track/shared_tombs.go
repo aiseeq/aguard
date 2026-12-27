@@ -6,6 +6,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/aiseeq/akit/v2/pause"
 )
 
 // SharedTombs owns the connector and its table while at least one tracker uses it.
@@ -124,12 +126,8 @@ func startSharedConnectorRetry(t *Tombs, open func() (*os.File, error), retry ti
 				t.log.Warn("aguard слежение: proc connector недоступен, повтор через 1 с", "err", err)
 				lastFailure = reason
 			}
-			timer := time.NewTimer(retry)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
+			if pause.For(ctx, retry) != nil {
 				return
-			case <-timer.C:
 			}
 		}
 	}()

@@ -23,6 +23,7 @@ import (
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/meminfo"
 	"github.com/aiseeq/aguard/internal/noatime"
+	"github.com/aiseeq/akit/v2/pause"
 	"github.com/aiseeq/akit/v2/proc"
 	"github.com/aiseeq/akit/v2/session"
 	"golang.org/x/sys/unix"
@@ -1040,12 +1041,7 @@ func (a *app) waitCeiling(ctx context.Context, pause time.Duration, watches []*o
 	}
 }
 func waitCeilingContext(ctx context.Context, d time.Duration) {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-	case <-t.C:
-	}
+	_ = pause.For(ctx, d) // отмену вызывающий видит по ctx
 }
 
 func (a *app) sendCeilingOOMNotice(st ceiling.State, victims []oomVictim, count, current, shmem int64, alive map[string]session.Info, aliveErr error) error {

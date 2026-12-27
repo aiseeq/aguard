@@ -71,6 +71,7 @@ import (
 	"github.com/aiseeq/aguard/internal/said"
 	"github.com/aiseeq/aguard/internal/track"
 	"github.com/aiseeq/aguard/internal/trackfd"
+	"github.com/aiseeq/akit/v2/pause"
 	"github.com/aiseeq/akit/v2/proc"
 	"github.com/aiseeq/akit/v2/session"
 )
@@ -682,11 +683,8 @@ func (a *app) watchers(mw *memwatch.Watcher, judge *restart.Judge) []watcher {
 
 func (a *app) loop(ctx context.Context, w watcher) {
 	for {
-		pause := a.safePass(ctx, w)
-		select {
-		case <-ctx.Done():
+		if pause.For(ctx, a.safePass(ctx, w)) != nil {
 			return
-		case <-time.After(pause):
 		}
 	}
 }
