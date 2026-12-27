@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 const gb = int64(1) << 30
@@ -265,6 +266,12 @@ func TestWhatEncodedBytes(t *testing.T) {
 }
 
 func TestOwners(t *testing.T) {
+	const (
+		s1    = "11111111-1111-4111-8111-111111111111"
+		s2    = "22222222-2222-4222-8222-222222222222"
+		old   = "33333333-3333-4333-8333-333333333333"
+		older = "44444444-4444-4444-8444-444444444444"
+	)
 	home := t.TempDir()
 	repo := filepath.Join(home, "git/sc2go")
 	wt := filepath.Join(home, ".cache/worktrees/sc2go/w-x")
@@ -282,30 +289,31 @@ func TestOwners(t *testing.T) {
 		Table:    map[string]string{filepath.Join(home, ".cache/farm-hard"): "llmark-master"},
 		Admins:   map[string]string{filepath.Join(home, "git"): "git-admin"},
 		Lead:     "lead",
-		Live:     []Session{{Name: "aguard-master", ID: "s1", Cwd: filepath.Join(home, "git/aguard")}, {Name: "sc2go-master", ID: "s2", Cwd: repo}, {Name: "aisee-c0", ID: "s3", Cwd: home}},
-		Projects: map[string]string{ProjectKey(home): "lead", ProjectKey(filepath.Join(home, "git/life")): "life-master"},
-		Scratchpads: func() (map[string]map[string]string, error) {
-			return map[string]map[string]string{
-				"claude-1000/s/000000000001": {"s1": ProjectKey(filepath.Join(home, "git/life"))}, // имя живой сессии важнее её папки
-				"claude-1000/s/000000000002": {"old": ProjectKey(filepath.Join(home, "git/life"))},
-				"claude-1000/s/000000000003": {"old": ProjectKey(filepath.Join(home, "git/hedwig"))},
-				"claude-1000/s/000000000004": {"a-old": ProjectKey(filepath.Join(home, "git/life")), "s2": ProjectKey(repo)},
-				"claude-1000/s/000000000005": {"a-old": ProjectKey(filepath.Join(home, "git/hedwig")), "b-old": ProjectKey(filepath.Join(home, "git/life"))},
+		Live:     []Session{{Name: "aguard-master", ID: s1, Cwd: filepath.Join(home, "git/aguard")}, {Name: "sc2go-master", ID: s2, Cwd: repo}, {Name: "aisee-c0", ID: "s3", Cwd: home}},
+		Projects: map[string]string{session.ProjectFolder(home): "lead", session.ProjectFolder(filepath.Join(home, "git/life")): "life-master"},
+		Scratchpads: func() (session.Scratchpads, error) {
+			life, hedwig := session.ProjectFolder(filepath.Join(home, "git/life")), session.ProjectFolder(filepath.Join(home, "git/hedwig"))
+			return session.Scratchpads{
+				"000000000001": {{ID: s1, Project: life}}, // имя живой сессии важнее её папки
+				"000000000002": {{ID: old, Project: life}},
+				"000000000003": {{ID: old, Project: hedwig}},
+				"000000000004": {{ID: old, Project: life}, {ID: s2, Project: session.ProjectFolder(repo)}},
+				"000000000005": {{ID: old, Project: hedwig}, {ID: older, Project: life}},
 			}, nil
 		},
 	}
 	cases := []struct{ path, owner, why string }{
 		{filepath.Join(home, ".cache/farm-hard/sub"), "llmark-master", "config"},
-		{filepath.Join(pads, ProjectKey(filepath.Join(home, "git/aguard")), "s1"), "aguard-master", "session"},
-		{filepath.Join(pads, ProjectKey(filepath.Join(home, "git/aguard")), "old"), "aguard-master", "project"},
-		{filepath.Join(pads, ProjectKey(filepath.Join(home, "git/life")), "old"), "life-master", "names"},
-		{filepath.Join(pads, ProjectKey(home), "old"), "lead", "names"},
-		{filepath.Join(pads, ProjectKey(filepath.Join(home, "git/hedwig")), "old"), "git-admin", "admin"},
+		{filepath.Join(pads, session.ProjectFolder(filepath.Join(home, "git/aguard")), s1), "aguard-master", "session"},
+		{filepath.Join(pads, session.ProjectFolder(filepath.Join(home, "git/aguard")), old), "aguard-master", "project"},
+		{filepath.Join(pads, session.ProjectFolder(filepath.Join(home, "git/life")), old), "life-master", "names"},
+		{filepath.Join(pads, session.ProjectFolder(home), old), "lead", "names"},
+		{filepath.Join(pads, session.ProjectFolder(filepath.Join(home, "git/hedwig")), old), "git-admin", "admin"},
 		{filepath.Join(pads, "s/000000000001"), "aguard-master", "session"},
 		{filepath.Join(pads, "s/000000000002"), "life-master", "names"},
 		{filepath.Join(pads, "s/000000000003"), "git-admin", "admin"},
 		{filepath.Join(pads, "s/000000000004"), "sc2go-master", "session"},
-		{filepath.Join(pads, "s/000000000005"), "git-admin", "admin"}, // обе сессии умерли: первая по id
+		{filepath.Join(pads, "s/000000000005"), "git-admin", "admin"}, // обе сессии умерли: последняя
 		{filepath.Join(pads, "s/000000000009"), "lead", "lead"},
 		{wt, "sc2go-master", "worktree"},
 		{other, "git-admin", "admin"},
@@ -321,7 +329,7 @@ func TestOwners(t *testing.T) {
 
 // Папки сессий не прочитались: сигнал о s/<N> уходит лиду с причиной.
 func TestOwnersScratchpadsUnread(t *testing.T) {
-	o := &Owners{Lead: "lead", Scratchpads: func() (map[string]map[string]string, error) { return nil, os.ErrPermission }}
+	o := &Owners{Lead: "lead", Scratchpads: func() (session.Scratchpads, error) { return nil, os.ErrPermission }}
 	if owner, why := o.Of("/home/u/.cache/claude-tmp/claude-1000/s/000000000001"); owner != "lead" || why != "lead: "+os.ErrPermission.Error() {
 		t.Errorf("Of = %s, %s", owner, why)
 	}

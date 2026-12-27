@@ -17,9 +17,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/cpuwatch"
-	"github.com/aiseeq/aguard/internal/disk"
 	"github.com/aiseeq/aguard/internal/projectdir"
-	"github.com/aiseeq/aguard/internal/prune"
 	"github.com/aiseeq/akit/v2/pressure"
 	"github.com/aiseeq/akit/v2/session"
 )
@@ -747,7 +745,7 @@ func TestPastLoadProjectOfClaudeTmp(t *testing.T) {
 	const id = "44444444-4444-4444-8444-444444444444"
 	home := t.TempDir()
 	project := filepath.Join(home, "git", "demo.app")
-	sessions := filepath.Join(home, ".claude", "projects", disk.ProjectKey(project))
+	sessions := filepath.Join(home, ".claude", "projects", session.ProjectFolder(project))
 	for _, dir := range []string{project, sessions} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
@@ -762,11 +760,11 @@ func TestPastLoadProjectOfClaudeTmp(t *testing.T) {
 	}
 	tmp := filepath.Join(home, ".cache", "claude-tmp", "claude-1000")
 	for path, want := range map[string]string{
-		filepath.Join(tmp, "s", prune.ScratchpadNumber(id), "scratchpad", "tree"): "demo.app",
-		filepath.Join(tmp, "s", "000000000000", "scratchpad"):                     "",
+		filepath.Join(tmp, "s", session.ScratchpadNumber(id), "scratchpad", "tree"): "demo.app",
+		filepath.Join(tmp, "s", "000000000000", "scratchpad"):                       "",
 		filepath.Join(tmp, "s"): "",
-		filepath.Join(tmp, disk.ProjectKey(project), id, "scratchpad"): "demo.app",
-		filepath.Join(tmp, "-home-x-git-other", id):                    "",
+		filepath.Join(tmp, session.ProjectFolder(project), id, "scratchpad"): "demo.app",
+		filepath.Join(tmp, "-home-x-git-other", id):                          "",
 	} {
 		place, err := places.Of(path)
 		if err != nil || place.Name != want {

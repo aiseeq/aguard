@@ -15,6 +15,7 @@ import (
 	"github.com/aiseeq/aguard/internal/disk"
 	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/said"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // Тикет names-table-all-observers: прошлую таблицу имён при битой names.tsv держит не только очередь, а все места демона.
@@ -31,7 +32,7 @@ func namesPlaces(t *testing.T, b *queueBench, p string) map[string]string {
 	if projects, err := b.a.diskProjects(); err != nil {
 		got["disk"] = "ERR"
 	} else {
-		got["disk"] = projects[disk.ProjectKey(p)]
+		got["disk"] = projects[session.ProjectFolder(p)]
 	}
 	evs := []said.Event{{Cwd: p, Session: "нет-в-реестре"}}
 	if err := b.a.saidNames(evs); err != nil {

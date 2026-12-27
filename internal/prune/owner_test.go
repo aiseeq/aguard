@@ -9,39 +9,8 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/akit/v2/session"
 )
-
-func TestScratchpadNumberKnownPair(t *testing.T) {
-	if got := ScratchpadNumber("00000000-0000-4000-8000-000000000001"); got != "646178507792" {
-		t.Fatalf("ScratchpadNumber() = %s", got)
-	}
-}
-
-// Проект сессии — папка её транскрипта; без транскрипта — первая папка, где осталась папка сессии.
-func TestScratchpadOwnersProject(t *testing.T) {
-	projects := t.TempDir()
-	for _, dir := range []string{
-		"-only/" + oldID,
-		"-a/" + thirdID, "-m", "-z/" + thirdID,
-		"-b/" + fourthID, "-c/" + fourthID,
-	} {
-		if err := os.MkdirAll(filepath.Join(projects, dir), 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(projects, "-m", thirdID+".jsonl"), []byte("{}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	owners, err := ScratchpadOwners(projects)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for id, want := range map[string]string{oldID: "-only", thirdID: "-m", fourthID: "-b"} {
-		if got := owners["claude-1000/s/"+ScratchpadNumber(id)]; len(got) != 1 || got[id] != want {
-			t.Errorf("%s: %v, want папку %s", id, got, want)
-		}
-	}
-}
 
 func TestKeepReasonConditions(t *testing.T) {
 	now := time.Now()
@@ -62,7 +31,7 @@ func TestKeepReasonConditions(t *testing.T) {
 			project := filepath.Join(p.cfg.Projects, "-fixture")
 			_ = os.Mkdir(project, 0700)
 			_ = os.WriteFile(filepath.Join(project, "owner.jsonl"), []byte("{}"), 0600)
-			p.owners = map[string]map[string]string{item.ID: {"owner": "-fixture"}}
+			p.owners = session.Scratchpads{"123456789012": {{ID: "other", Project: "-fixture"}, {ID: "owner", Project: "-fixture"}}}
 		}, "свежий транскрипт хозяина"},
 		{"busy process", func(_ *scanPass, tree *outsideTree) { tree.Busy = true }, "открытый файл, cwd или подключение живого процесса"},
 		{"open ticket", func(p *scanPass, _ *outsideTree) { p.links["outside:"+item.ID] = true }, "ссылка из открытого тикета"},
@@ -120,7 +89,7 @@ func TestLiveScratchpadKeysReadOwnerOfLiveFork(t *testing.T) {
 	if !keys[strings.ToLower(parent)] {
 		t.Fatal("live fork's parent folder of the project layout was not protected")
 	}
-	if !keys["claude-1000/s/"+ScratchpadNumber(id)] {
+	if !keys["claude-1000/s/"+session.ScratchpadNumber(id)] {
 		t.Fatal("live fork's derived scratchpad was not protected")
 	}
 }

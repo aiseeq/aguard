@@ -9,7 +9,6 @@ import (
 	"io"
 	"maps"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,7 +17,6 @@ import (
 	"github.com/aiseeq/aguard/internal/activity"
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/forkguard"
-	"github.com/aiseeq/aguard/internal/prune"
 	"github.com/aiseeq/aguard/internal/selinux"
 	"github.com/aiseeq/aguard/internal/sigguard"
 	"github.com/aiseeq/aguard/internal/track"
@@ -426,7 +424,8 @@ func selinuxKey(d selinux.Denial, o selinux.Origin) string {
 	case o.Command != nil:
 		return fmt.Sprintf("команда %d/%s", o.Command.PID, o.Command.Start)
 	case o.Unknown:
-		return strings.TrimSpace("без хозяина " + d.Comm + " " + scratchDir(d)) // у каждой сессии своё письмо
+		pad := scratchOwner(d)
+		return strings.TrimSpace("без хозяина " + d.Comm + " " + cmp.Or(pad.Number, pad.ID)) // у каждой сессии своё письмо
 	}
 	return "программа " + d.Comm + " " + cmp.Or(o.Unit, o.Place)
 }
@@ -735,7 +734,7 @@ func (w *selinuxWatch) recipient(l *selinux.Letter, lead string, alive map[strin
 		l.Owner = "боец " + l.Job
 		return to
 	case unit == "":
-		if name := scratchSession(scratchDir(l.First), alive); l.Origin.Unknown && name != "" {
+		if name := scratchSession(scratchOwner(l.First), alive); l.Origin.Unknown && name != "" {
 			l.Session = true
 			return name
 		}
@@ -756,33 +755,25 @@ func (w *selinuxWatch) recipient(l *selinux.Letter, lead string, alive map[strin
 	return name
 }
 
-// sessionTmp — временная папка сессии по прежнему пути, с UUID.
-var sessionTmp = regexp.MustCompile(`/claude-tmp/claude-\d+/(-[^/ ]+)/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:/|$| )`)
-
-// scratchNumber — временная папка сессии: …/claude-tmp/claude-<uid>/s/<номер>/.
-var scratchNumber = regexp.MustCompile(`/claude-tmp/claude-\d+/s/(\d{12})(?:/|$)`)
-
-// scratchDir — временная папка сессии в цели отказа, если его дала программа пользователя: вместо хозяина, который не
-// нашёлся. Системная служба (dbus-broker) сама пишет в файлы сессий, и сессия её не остановит.
-func scratchDir(d selinux.Denial) string {
-	if !strings.HasPrefix(d.SContext, "unconfined_u:unconfined_r:") {
-		return ""
-	}
-	return cmp.Or(scratchNumber.FindString(d.Target), sessionTmp.FindString(d.Target))
+// scratchpad — временная папка сессии, в которой лежит target. Ядро дописывает к удалённому файлу « (deleted)».
+func scratchpad(target string) session.Scratchpad {
+	pad, _ := session.ParseScratchpad(strings.TrimSuffix(target, " (deleted)"))
+	return pad
 }
 
-// scratchSession — живая сессия, в чьей временной папке лежит target; пусто — такой нет.
-func scratchSession(target string, alive map[string]session.Info) string {
-	number, id := "", ""
-	if m := scratchNumber.FindStringSubmatch(target); m != nil {
-		number = m[1]
-	} else if m := sessionTmp.FindStringSubmatch(target); m != nil {
-		id = m[2]
-	} else {
-		return ""
+// scratchOwner — временная папка сессии в цели отказа, если его дала программа пользователя: вместо хозяина, который не
+// нашёлся. Системная служба (dbus-broker) сама пишет в файлы сессий, и сессия её не остановит.
+func scratchOwner(d selinux.Denial) session.Scratchpad {
+	if !strings.HasPrefix(d.SContext, "unconfined_u:unconfined_r:") {
+		return session.Scratchpad{}
 	}
+	return scratchpad(d.Target)
+}
+
+// scratchSession — живая сессия с временной папкой pad; пусто — такой нет.
+func scratchSession(pad session.Scratchpad, alive map[string]session.Info) string {
 	for _, name := range slices.Sorted(maps.Keys(alive)) {
-		if s := alive[name].SessionID; s != "" && (s == id || prune.ScratchpadNumber(s) == number) {
+		if s := alive[name].SessionID; s != "" && (s == pad.ID || session.ScratchpadNumber(s) == pad.Number) {
 			return name
 		}
 	}
@@ -791,11 +782,12 @@ func scratchSession(target string, alive map[string]session.Info) string {
 
 // hint — чей файл назван в отказе: сессия по её временной папке или задание бойца.
 func (w *selinuxWatch) hint(target string, alive map[string]session.Info) string {
-	if name := scratchSession(target, alive); name != "" {
+	pad := scratchpad(target)
+	if name := scratchSession(pad, alive); name != "" {
 		return "файл сессии " + name
 	}
-	if m := sessionTmp.FindStringSubmatch(target); m != nil {
-		return "файл сессии " + m[2] + " проекта " + m[1] + ", среди живых её нет"
+	if pad.ID != "" {
+		return "файл сессии " + pad.ID + " проекта " + pad.Project + ", среди живых её нет"
 	}
 	jobs := w.a.workerJobs()
 	if rest, ok := strings.CutPrefix(target, filepath.Clean(jobs.Dir)+"/"); ok {

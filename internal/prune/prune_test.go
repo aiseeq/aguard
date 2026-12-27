@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/pressuredelete"
+	"github.com/aiseeq/akit/v2/session"
 	"golang.org/x/sys/unix"
 )
 
@@ -207,7 +209,7 @@ func TestRemoveRootEntryPacesTopLevelRegularFile(t *testing.T) {
 		ReadMemInfo: func() (int64, error) { return 0, nil }, ReadPSI: func() (float64, error) { return 0, nil },
 	})
 	item := &Candidate{ID: "candidate"}
-	pass := scanPass{ctx: context.Background(), hooks: Hooks{Live: func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }}, pacer: pc, owners: map[string]map[string]string{}}
+	pass := scanPass{ctx: context.Background(), hooks: Hooks{Live: func(context.Context) (map[string]bool, error) { return map[string]bool{}, nil }}, pacer: pc, owners: session.Scratchpads{}}
 	err := removeRootEntryPaced(root, "one-file", func(context.Context) error { return nil }, context.Background(), nil, pass.afterUnlinkFor(item))
 	if err != nil {
 		t.Fatal(err)
@@ -241,7 +243,7 @@ func TestAfterUnlinkMatchesLowercaseLiveOwner(t *testing.T) {
 		Now: func() time.Time { return now }, ReadMemInfo: func() (int64, error) { return dirty, nil }, ReadPSI: func() (float64, error) { return psi, nil },
 		Sleep: func(_ context.Context, d time.Duration) error { now = now.Add(d); dirty, psi = 0, 0; return nil },
 	})
-	item := &Candidate{ID: scratchpadRefPrefix + ScratchpadNumber(thirdID)}
+	item := &Candidate{ID: scratchpadRefPrefix + session.ScratchpadNumber(thirdID)}
 	pass := scanPass{ctx: context.Background(), cfg: Config{Projects: t.TempDir()}, yield: func(context.Context) error { return nil },
 		hooks: Hooks{Live: func(context.Context) (map[string]bool, error) {
 			return map[string]bool{strings.ToUpper(thirdID): true}, nil
@@ -2194,7 +2196,7 @@ func TestLiveForkScratchpadAfterOneMiBIsRecheckedInAct(t *testing.T) {
 	old := now.Add(-10 * 24 * time.Hour)
 	parentScratchpad := filepath.Join(c.Root, "s", "123456789012")
 	forkID := "00000000-0000-4000-8000-000000000002"
-	forkScratchpad := filepath.Join(c.Root, "s", ScratchpadNumber(forkID))
+	forkScratchpad := filepath.Join(c.Root, "s", session.ScratchpadNumber(forkID))
 	unrelated := filepath.Join(c.Root, "s", "210987654321")
 	projectParent := filepath.Join(c.Root, "-project", oldID)
 	for _, path := range []string{parentScratchpad, forkScratchpad, unrelated, projectParent} {
@@ -2496,6 +2498,39 @@ const deadSession = "44444444-4444-4444-8444-444444444444"
 
 func scratchpadAttachment(n string) string {
 	return `{"type":"attachment","attachment":{"scratchpadDirectory":"/home/u/.cache/claude-tmp/claude-1000/s/` + n + `/scratchpad"}}` + "\n"
+}
+
+// Папку s/<N> умершей сессии держит свежий транскрипт любой сессии этого номера; при старом транскрипте она удаляется.
+func TestScratchpadKeptByFreshOwnerTranscript(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		age    time.Duration
+		reason string
+	}{
+		{"свежий транскрипт", time.Hour, "свежий транскрипт хозяина"},
+		{"старый транскрипт", 8 * 24 * time.Hour, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cfg, now := world(t)
+			number := session.ScratchpadNumber(deadSession)
+			dir := filepath.Join(cfg.Root, "s", number)
+			makeProbe(t, dir, now.Add(-10*24*time.Hour))
+			future := now.Add(10 * 24 * time.Hour) // ctime папки в тесте не состарить
+			writeTranscript(t, cfg, deadSession, "{}\n", future.Add(-c.age))
+			cfg.Mode, cfg.Window = ModeAct, windowAround(future)
+			r := Run(context.Background(), cfg, baseHooks(t, future))
+			if r.Err != nil {
+				t.Fatal(r.Err)
+			}
+			if kept := c.reason != ""; exists(t, dir) != kept {
+				t.Fatalf("папка осталась: %v, ждали %v; %+v", !kept, kept, r.Items)
+			}
+			i := slices.IndexFunc(r.Items, func(item Candidate) bool { return item.ID == "claude-1000/s/"+number })
+			if i < 0 || c.reason != "" && r.Items[i].Reason != c.reason || r.Items[i].Removed != (c.reason == "") {
+				t.Fatalf("запись о папке: %+v", r.Items)
+			}
+		})
+	}
 }
 
 // ownScratchpads writes the main transcript of session that records each scratchpad as its scratchpadDirectory.

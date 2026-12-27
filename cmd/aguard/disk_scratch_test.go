@@ -8,8 +8,8 @@ import (
 
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/disk"
-	"github.com/aiseeq/aguard/internal/prune"
 	"github.com/aiseeq/aguard/internal/said"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // Хозяев s/<N> проход диска выводит из имён папок и транскриптов сессий.
@@ -41,7 +41,7 @@ func TestDiskFactsDerivesScratchpadOwnersFromDiskNames(t *testing.T) {
 	owners.Live = []disk.Session{{ID: live, Name: "alpha"}}
 	owners.Projects = map[string]string{"-x": "x-master"}
 	f := a.diskFacts(context.Background(), &cfg, owners, nil)
-	liveScratch, deadScratch := prune.ScratchpadNumber(live), prune.ScratchpadNumber(dead)
+	liveScratch, deadScratch := session.ScratchpadNumber(live), session.ScratchpadNumber(dead)
 	if !f.Owned[liveScratch] || !f.Owned[deadScratch] || !f.Live[liveScratch] || f.Live[deadScratch] {
 		t.Fatalf("owners %v, live %v", f.Owned, f.Live)
 	}

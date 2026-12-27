@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 func traceConfig(t *testing.T, home string) *Config {
@@ -494,7 +495,7 @@ func TestAdminOf(t *testing.T) {
 		Admins:   map[string]string{"/home/u/git": "git-admin", "/home/u/work": "work-admin"},
 		Lead:     "lead",
 		Live:     []Session{{Name: "aguard-master", Cwd: "/home/u/git/aguard"}},
-		Projects: map[string]string{ProjectKey("/home/u/work/ledger"): "ledger-master"},
+		Projects: map[string]string{session.ProjectFolder("/home/u/work/ledger"): "ledger-master"},
 	}
 	for owner, want := range map[string]string{"aguard-master": "git-admin", "ledger-master": "work-admin",
 		"git-admin": "lead", "lead": "", "chto-to": "lead"} {
@@ -513,8 +514,7 @@ func TestScratchpadOfLiveSessionIsNotOutlived(t *testing.T) {
 	live, dead := filepath.Join(home, "claude-tmp/claude-1000/s/111111111111"), filepath.Join(home, "claude-tmp/claude-1000/s/222222222222")
 	old := Usage{Bytes: 2 * gb, Changed: now.Add(-16 * 24 * time.Hour)}
 	f := &Facts{Live: map[string]bool{"id-live": true}, Names: map[string]string{"id-live": "alpha", "id-dead": "beta"}}
-	f.AddScratchpads(map[string]map[string]string{"claude-1000/s/111111111111": {"id-dead": "-home-x", "id-live": "-home-x"},
-		"claude-1000/s/222222222222": {"id-dead": "-home-x"}})
+	f.AddScratchpads(session.Scratchpads{"111111111111": {{ID: "id-dead"}, {ID: "id-live"}}, "222222222222": {{ID: "id-dead"}}})
 	owner := func(string) (string, string) { return "owner", "test" }
 	traces := c.FindTraces(now, []string{live, dead}, map[string]Usage{live: old, dead: old}, f, owner)
 	if len(traces) != 1 || traces[0].Path != dead || !traces[0].Outlived || traces[0].Producer != "beta" {
@@ -529,12 +529,12 @@ func TestScratchpadOfLiveSessionIsNotOutlived(t *testing.T) {
 // сессии: до срока она не след, а если папки сессий не прочитаны — никогда.
 func TestScratchpadOutlivesConfiguredLife(t *testing.T) {
 	const day = 24 * time.Hour
-	owned := map[string]map[string]string{"claude-1000/s/333333333333": {"id-dead": "-home-x"}}
+	owned := session.Scratchpads{"333333333333": {{ID: "id-dead"}}}
 	for _, c := range []struct {
 		name            string
 		dir             string
 		age             time.Duration
-		owners          map[string]map[string]string // nil — папки сессий не прочитаны
+		owners          session.Scratchpads // nil — папки сессий не прочитаны
 		trace, outlived bool
 	}{
 		{"старше 7 суток, срок не вышел", "s/333333333333", 10 * day, owned, true, false},

@@ -30,12 +30,12 @@ import (
 	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/projectdir"
-	"github.com/aiseeq/aguard/internal/prune"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/said"
 	"github.com/aiseeq/aguard/internal/statefile"
 	"github.com/aiseeq/aguard/internal/track"
 	"github.com/aiseeq/aguard/internal/yield"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 type diskFileMtime = statefile.FileStamp
@@ -121,7 +121,7 @@ func (a *app) diskOwners(cfg *config.Config) (*disk.Owners, error) {
 		return nil, err
 	}
 	o := &disk.Owners{Table: cfg.Disk.Owners, Admins: cfg.Admins, Lead: cfg.Lead, Projects: projects,
-		Scratchpads: sync.OnceValues(func() (map[string]map[string]string, error) { return prune.ScratchpadOwners(cfg.ClaudeTmp.Projects) })}
+		Scratchpads: sync.OnceValues(func() (session.Scratchpads, error) { return session.ReadScratchpads(cfg.ClaudeTmp.Projects) })}
 	infos, err := a.reg.List()
 	if err != nil { // часть реестра не прочиталась: хозяева — по остальным
 		a.warn("disk", "реестр сессий", "err", err)
@@ -152,7 +152,7 @@ func (a *app) diskProjects() (map[string]string, error) {
 	out := make(map[string]string, len(dirs))
 	for _, d := range dirs {
 		if name := names.For(d, a.home, table); name != "" {
-			out[disk.ProjectKey(d)] = name
+			out[session.ProjectFolder(d)] = name
 		}
 	}
 	return out, nil

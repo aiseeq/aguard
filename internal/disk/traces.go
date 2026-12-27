@@ -3,7 +3,6 @@ package disk
 import (
 	"cmp"
 	"fmt"
-	"maps"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -11,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 // Следы работы агентов (задание лида 26.10 по реплике пользователя 13:42:17 CET в транскрипте лида: «вот всё такое
@@ -101,19 +101,17 @@ const (
 	slack = 24 * time.Hour
 )
 
-// AddScratchpads — живость и имена папок s/<N>: их имя — не id сессии, а число от него («s/<N>» → id сессии → папка
-// её проекта).
-func (f *Facts) AddScratchpads(owners map[string]map[string]string) {
+// AddScratchpads — живость и имена папок s/<N>: их имя — не id сессии, а число от него.
+func (f *Facts) AddScratchpads(pads session.Scratchpads) {
 	f.Owned = map[string]bool{}
-	for ref, sessions := range owners {
-		id := filepath.Base(ref)
-		f.Owned[id] = true
-		for _, session := range slices.Sorted(maps.Keys(sessions)) {
-			if f.Live[session] {
-				f.Live[id] = true
+	for number, sessions := range pads {
+		f.Owned[number] = true
+		for _, s := range sessions {
+			if f.Live[s.ID] {
+				f.Live[number] = true
 			}
-			if name := f.Names[session]; name != "" && (f.Names[id] == "" || f.Live[session]) {
-				f.Names[id] = name
+			if name := f.Names[s.ID]; name != "" && (f.Names[number] == "" || f.Live[s.ID]) {
+				f.Names[number] = name
 			}
 		}
 	}

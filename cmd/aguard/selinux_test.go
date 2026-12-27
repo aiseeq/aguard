@@ -620,3 +620,34 @@ func TestSelinuxLetterHidesSecrets(t *testing.T) {
 		t.Errorf("строка запуска в письме: %q", got)
 	}
 }
+
+// Отказ по файлу из временной папки сессии: серия своя у каждой сессии, а письмо называет сессию — живую по имени,
+// умершую по id, если он есть в пути.
+func TestSelinuxScratchpadSession(t *testing.T) {
+	const live, dead = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+	const user, service = "unconfined_u:unconfined_r:container_t:s0", "system_u:system_r:system_dbusd_t:s0"
+	tmp := "/home/u/.cache/claude-tmp/claude-1000/"
+	alive := map[string]session.Info{"alpha-master": {SessionID: live}, "без-id": {}}
+	w := &selinuxWatch{a: &app{home: t.TempDir()}}
+	for _, c := range []struct{ name, context, target, key, owner, hint string }{
+		{"номер живой сессии", user, tmp + "s/" + session.ScratchpadNumber(live) + "/scratchpad/x", session.ScratchpadNumber(live), "alpha-master", "файл сессии alpha-master"},
+		{"номер умершей", user, tmp + "s/" + session.ScratchpadNumber(dead) + "/x", session.ScratchpadNumber(dead), "", ""},
+		{"прежняя раскладка, живая", user, tmp + "-home-u-git-alpha/" + live + "/x", live, "alpha-master", "файл сессии alpha-master"},
+		{"прежняя раскладка, умершая", user, tmp + "-home-u-git-alpha/" + dead + "/x", dead, "", "файл сессии " + dead + " проекта -home-u-git-alpha, среди живых её нет"},
+		{"удалённая папка", user, tmp + "-home-u-git-alpha/" + dead + " (deleted)", dead, "", "файл сессии " + dead + " проекта -home-u-git-alpha, среди живых её нет"},
+		{"системная служба", service, tmp + "s/" + session.ScratchpadNumber(live) + "/x", "", "", "файл сессии alpha-master"},
+		{"папка проекта без сессии", user, tmp + "-home-u-git-alpha/x", "", "", ""},
+		{"чужой файл", user, "/home/u/x", "", "", ""},
+	} {
+		d := selinux.Denial{Comm: "cat", SContext: c.context, Target: c.target}
+		if got, want := selinuxKey(d, selinux.Origin{Unknown: true}), strings.TrimSpace("без хозяина cat "+c.key); got != want {
+			t.Errorf("%s: серия %q, ждали %q", c.name, got, want)
+		}
+		if got := scratchSession(scratchOwner(d), alive); got != c.owner {
+			t.Errorf("%s: хозяин %q, ждали %q", c.name, got, c.owner)
+		}
+		if got := w.hint(c.target, alive); got != c.hint {
+			t.Errorf("%s: подсказка %q, ждали %q", c.name, got, c.hint)
+		}
+	}
+}

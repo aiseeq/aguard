@@ -17,6 +17,7 @@ import (
 	"github.com/aiseeq/aguard/internal/mounts"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/pressuredelete"
+	"github.com/aiseeq/akit/v2/session"
 	"golang.org/x/sys/unix"
 )
 
@@ -278,7 +279,7 @@ type scanPass struct {
 	links       map[string]bool
 	liveKeys    map[string]bool // live session IDs and the folders they use
 	transcripts ownerTranscripts
-	owners      map[string]map[string]string
+	owners      session.Scratchpads
 	procTargets procTargets
 	procErr     error
 	pacer       *pressuredelete.Pacer
@@ -548,12 +549,10 @@ func (p *scanPass) keepReason(item *Candidate, slot outsideSlot, tree outsideTre
 
 func (p *scanPass) ownerTranscriptFresh(id string) (bool, error) {
 	ids := []string{id}
-	if strings.HasPrefix(id, scratchpadRefPrefix) {
+	if number, ok := strings.CutPrefix(id, scratchpadRefPrefix); ok {
 		ids = nil
-		for owner := range p.owners[id] {
-			if owner != "" {
-				ids = append(ids, strings.ToLower(owner))
-			}
+		for _, owner := range p.owners[number] { // все сессии номера: свежий транскрипт любой оставляет папку
+			ids = append(ids, owner.ID)
 		}
 	}
 	projects, err := p.projectDirs()
@@ -696,7 +695,8 @@ func (p *scanPass) refreshLive() error {
 	if err != nil {
 		return fmt.Errorf("live sessions: %w", err)
 	}
-	if p.owners, err = ScratchpadOwners(p.cfg.Projects); err != nil {
+	// Папку проекта, пропавшую во время чтения, список пропускает: её транскриптов всё равно уже нет.
+	if p.owners, err = session.ReadScratchpads(p.cfg.Projects); err != nil {
 		return fmt.Errorf("scratchpad owners: %w", err)
 	}
 	if p.liveKeys, err = p.transcripts.liveKeys(p.cfg.Projects, live, func() error { return p.yield(p.ctx) }); err != nil {
