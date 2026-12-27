@@ -4,14 +4,17 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/statefile"
+	"github.com/aiseeq/akit/v2/transcript/waits"
 )
 
 func TestScanCacheReviewRoundTripAtEveryLineCut(t *testing.T) {
@@ -90,6 +93,7 @@ func TestScanCacheReviewRoundTripAtEveryLineCut(t *testing.T) {
 					t.Fatalf("facts отличаются от полного разбора\ngot: %+v\nwant: %+v", gotFacts, wantFacts)
 				}
 				r.scan.scan.since = r.scan.scan.since.In(full.since.Location())
+				r.scan.scan.tasks.Since = r.scan.scan.tasks.Since.In(full.since.Location())
 				if !reflect.DeepEqual(r.scan.scan, full) {
 					got, _ := json.Marshal(r.scan.scan.state())
 					t.Fatalf("transcriptScan отличается от полного разбора\ngot: %s\nwant: %s", got, wantState)
@@ -300,8 +304,10 @@ func assertReviewFields(t *testing.T, s *transcriptScan) {
 			}
 			return false
 		}(),
-		"tasks": len(s.tasks) > 0, "agents": len(s.agents) > 0, "closed": len(s.closed) > 0,
-		"expires": len(s.expires) > 0, "crons": len(s.crons) >= 3, "oldCronDeletes": len(s.oldCronDeletes) > 0,
+		"tasks.Calls": len(s.tasks.Calls) > 0, "tasks.Closed": len(s.tasks.Closed) > 0, "tasks.Noticed": len(s.tasks.Noticed) > 0,
+		"tasks.Items": slices.ContainsFunc(slices.Collect(maps.Values(s.tasks.Items)), func(t waits.Task) bool { return t.Agent }) &&
+			slices.ContainsFunc(slices.Collect(maps.Values(s.tasks.Items)), func(t waits.Task) bool { return !t.Expires.IsZero() }),
+		"crons": len(s.crons) >= 3, "oldCronDeletes": len(s.oldCronDeletes) > 0,
 		"fired": len(s.fired) > 0, "wakeup": !s.wakeup.IsZero(), "Compacted": !s.context.Compacted.IsZero(),
 		"Human": s.context.Human != "", "requests": len(s.requests) > 0,
 	}

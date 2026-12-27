@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -23,8 +22,8 @@ type transcriptFacts struct {
 	// Pending — вызовы инструментов без результата: инструмент идёт или ждёт ответа человека.
 	Pending      []string
 	PendingWaits int
-	// Tasks — фоновые команды, мониторы и суб-агенты без уведомления о завершении; Agents — суб-агенты и workflow
-	// среди них: держат и сброс набором /clear.
+	// Tasks — идущие фоновые команды, мониторы и суб-агенты по правилу akit (waits.Tasks); Agents — суб-агенты и
+	// workflow среди них: держат и сброс набором /clear.
 	Tasks  []string
 	Agents []string
 	// Crons — живые таймеры CronCreate: живут только в процессе и пропали бы с ним.
@@ -133,7 +132,6 @@ type block struct {
 	Name      string          `json:"name"`
 	Input     json.RawMessage `json:"input"`
 	ToolUseID string          `json:"tool_use_id"`
-	Content   json.RawMessage `json:"content"`
 	Text      string          `json:"text"`
 }
 
@@ -143,14 +141,6 @@ type toolUse struct {
 	at    time.Time
 	wait  bool
 }
-
-var (
-	monitorStarted = regexp.MustCompile(`Monitor started \(task ([A-Za-z0-9_-]+)(?:, expires in (\d+[smh]))?`)
-	notifyTaskID   = regexp.MustCompile(`<task-id>([^<]+)</task-id>`)
-	notifyStatus   = regexp.MustCompile(`<status>([a-z_]+)</status>`)
-	// notifySummary — подпись уведомления: фразу ожидания ищем только в ней, отчёт суб-агента в <result> может её цитировать.
-	notifySummary = regexp.MustCompile(`(?s)<summary>(.*?)</summary>`)
-)
 
 // markers — строки без них транскрипт-скан не разбирает: в них нет ни вызовов, ни уведомлений, ни таймеров, ни
 // запросов и сжатий.
@@ -162,11 +152,7 @@ type transcriptScan struct {
 	since   time.Time
 	uses    map[string]toolUse
 	pending map[string]string
-	tasks   map[string]string
-	agents  map[string]bool // суб-агенты и workflow среди tasks
-	closed  map[string]bool
-	// expires — срок монитора: после него Claude Code монитор снимает, а уведомление об этом приходит не всегда.
-	expires map[string]time.Time
+	tasks   *waits.Tasks // фоновые задачи, запущенные с since
 
 	crons          map[string]cronJob
 	oldCronDeletes map[string]struct{}
@@ -178,16 +164,14 @@ type transcriptScan struct {
 }
 
 // transcriptScanState is the versioned JSON representation used by the restart scan cache.
-// toolUse.wait не хранится: при загрузке он пересчитывается из input.command текущим waits.CommandHow,
-// поэтому смена akit не делает сохранённый разбор устаревшим (сторож scan_cache_version_test.go).
+// toolUse.wait не хранится: при загрузке он пересчитывается из input.command текущим waits.CommandHow. Tasks —
+// накопленный разбор akit: сменилось правило transcript/waits — сохранённый разбор устарел, и scanCacheVersion надо
+// поднять (сторож scan_cache_version_test.go).
 type transcriptScanState struct {
 	Since          time.Time                         `json:"since"`
 	Uses           map[string]transcriptToolUseState `json:"uses"`
 	Pending        map[string]string                 `json:"pending"`
-	Tasks          map[string]string                 `json:"tasks"`
-	Agents         map[string]bool                   `json:"agents"`
-	Closed         map[string]bool                   `json:"closed"`
-	Expires        map[string]time.Time              `json:"expires"`
+	Tasks          *waits.Tasks                      `json:"tasks"`
 	Crons          map[string]transcriptCronState    `json:"crons"`
 	OldCronDeletes map[string]struct{}               `json:"old_cron_deletes"`
 	Fired          map[string]bool                   `json:"fired"`
@@ -220,9 +204,8 @@ func (s *transcriptScan) state() transcriptScanState {
 	for id, cron := range s.crons {
 		crons[id] = transcriptCronState{ID: cron.ID, Cron: cron.Cron, Prompt: cron.Prompt, Recurring: cron.Recurring, Own: cron.Own}
 	}
-	return transcriptScanState{Since: s.since, Uses: uses, Pending: s.pending, Tasks: s.tasks, Agents: s.agents,
-		Closed: s.closed, Expires: s.expires, Crons: crons, OldCronDeletes: s.oldCronDeletes, Fired: s.fired,
-		Wakeup: s.wakeup, UserAt: s.userAt, Context: s.context, Requests: s.requests}
+	return transcriptScanState{Since: s.since, Uses: uses, Pending: s.pending, Tasks: s.tasks,
+		Crons: crons, OldCronDeletes: s.oldCronDeletes, Fired: s.fired, Wakeup: s.wakeup, UserAt: s.userAt, Context: s.context, Requests: s.requests}
 }
 
 // commandWaits — вызов Bash, который ждёт (sleep, wfor и подобные): такой незакрытый вызов считается в PendingWaits.
@@ -240,9 +223,8 @@ func scanFromState(s transcriptScanState) *transcriptScan {
 	for id, cron := range s.Crons {
 		crons[id] = cronJob{ID: cron.ID, Cron: cron.Cron, Prompt: cron.Prompt, Recurring: cron.Recurring, Own: cron.Own}
 	}
-	return &transcriptScan{since: s.Since, uses: uses, pending: s.Pending, tasks: s.Tasks, agents: s.Agents,
-		closed: s.Closed, expires: s.Expires, crons: crons, oldCronDeletes: s.OldCronDeletes, fired: s.Fired,
-		wakeup: s.Wakeup, userAt: s.UserAt, context: s.Context, requests: s.Requests}
+	return &transcriptScan{since: s.Since, uses: uses, pending: s.Pending, tasks: s.Tasks,
+		crons: crons, oldCronDeletes: s.OldCronDeletes, fired: s.Fired, wakeup: s.Wakeup, userAt: s.UserAt, context: s.Context, requests: s.Requests}
 }
 
 // scanTranscript разбирает транскрипт процесса, начавшегося в since; незакрытое на момент now — s.facts(now).
@@ -256,9 +238,8 @@ func scanTranscript(r io.Reader, since time.Time) (*transcriptScan, error) {
 }
 
 func newScan(since time.Time) *transcriptScan {
-	return &transcriptScan{since: since, uses: map[string]toolUse{}, pending: map[string]string{}, tasks: map[string]string{},
-		agents: map[string]bool{}, closed: map[string]bool{}, expires: map[string]time.Time{},
-		crons: map[string]cronJob{}, oldCronDeletes: map[string]struct{}{}, fired: map[string]bool{}}
+	return &transcriptScan{since: since, uses: map[string]toolUse{}, pending: map[string]string{},
+		tasks: waits.NewTasks(since), crons: map[string]cronJob{}, oldCronDeletes: map[string]struct{}{}, fired: map[string]bool{}}
 }
 
 // feed разбирает строки до конца r; n — сколько байт целых строк разобрано: с этого места продолжит следующий feed.
@@ -288,10 +269,8 @@ func (s *transcriptScan) line(line []byte) error {
 	if err != nil {
 		return err
 	}
-	// Уведомление закрывает задачу, чьё бы время у записи ни стояло: закрыть задачу прошлого процесса безвредно —
-	// её запуск до since и так не считается.
-	if bytes.Contains(line, []byte("<task-notification>")) {
-		s.notifications(string(line))
+	if err := s.tasks.FeedLine(line); err != nil {
+		return fmt.Errorf("транскрипт: фоновые задачи: %w", err)
 	}
 	at, err := recordTime(rec)
 	if err != nil {
@@ -498,36 +477,7 @@ func recordTime(rec object) (time.Time, error) {
 	return at, nil
 }
 
-// notifications отмечают по уведомлениям, закрыта ли задача; решает последнее. Закрывают итоговый статус
-// (completed, failed, killed) и истечение монитора («[Monitor expired after 30m…]»). Не закрывают события монитора и
-// «Agent … is waiting on its own background work»: статус у него completed, но суб-агент ждёт свою фоновую работу и
-// вернётся с тем же task-id. Конец такой работы родителю приходит уведомлением «finished» (Claude Code 2.1.329: пробы
-// Сна 20.11, ~/.claude/improve/runs/2026-11-20/workarounds.md, cc-subagent-monitor-silent), транскрипт суб-агента
-// не разбираем.
-func (s *transcriptScan) notifications(text string) {
-	for _, chunk := range strings.Split(text, "<task-notification>")[1:] {
-		chunk, _, _ = strings.Cut(chunk, "</task-notification>")
-		id := notifyTaskID.FindStringSubmatch(chunk)
-		if id == nil {
-			continue
-		}
-		status := notifyStatus.FindStringSubmatch(chunk)
-		summary := ""
-		if m := notifySummary.FindStringSubmatch(chunk); m != nil {
-			summary = m[1]
-		}
-		switch {
-		case strings.Contains(summary, "is waiting on its own background work"):
-			s.closed[id[1]] = false
-		case strings.Contains(chunk, "[Monitor expired after"):
-			s.closed[id[1]] = true
-		case status != nil && status[1] != "running":
-			s.closed[id[1]] = true
-		}
-	}
-}
-
-// result — результат вызова: запуск фоновой задачи или суб-агента, снятие задачи, таймеры.
+// result — результат вызова: он больше не ждёт; таймеры.
 func (s *transcriptScan) result(b block, raw json.RawMessage) error {
 	delete(s.pending, b.ToolUseID)
 	use, known := s.uses[b.ToolUseID]
@@ -539,22 +489,7 @@ func (s *transcriptScan) result(b block, raw json.RawMessage) error {
 	if err != nil {
 		return err
 	}
-	label := s.started(use, res)
 	switch use.name {
-	case "Monitor":
-		if m := monitorStarted.FindStringSubmatch(string(b.Content)); m != nil {
-			s.tasks[m[1]] = label
-			if ttl, err := time.ParseDuration(m[2]); err == nil {
-				s.expires[m[1]] = use.at.Add(ttl)
-			}
-		}
-	case "TaskStop":
-		if id := res.str("task_id"); id != "" && strings.Contains(res.str("message"), "Successfully") {
-			s.closed[id] = true
-		}
-		if id := use.input.str("task_id"); taskGone(b.Content, id) {
-			s.closed[id] = true
-		}
 	case "CronCreate":
 		if id := res.str("id"); id != "" {
 			s.crons[id] = cronJob{ID: id, Cron: use.input.str("cron"), Prompt: use.input.str("prompt"), Recurring: res.flag("recurring"), Own: true}
@@ -570,32 +505,6 @@ func (s *transcriptScan) result(b block, raw json.RawMessage) error {
 		}
 	}
 	return nil
-}
-
-// started — вызов запустил фоновую задачу или суб-агента либо поднял законченного; возвращает подпись вызова.
-func (s *transcriptScan) started(use toolUse, res object) string {
-	label := use.name + " «" + short(firstNonEmpty(use.input.str("description"), use.input.str("prompt"), use.input.str("command"), use.input.str("summary"))) + "»"
-	if id := res.str("backgroundTaskId"); id != "" {
-		s.tasks[id] = label
-		s.agents[id] = use.name == "Workflow"
-	}
-	if id := res.str("agentId"); id != "" && res.flag("isAsync") {
-		s.tasks[id], s.agents[id] = label, true
-	}
-	if id := res.str("resumedAgentId"); id != "" { // SendMessage поднял законченного: конец снова придёт уведомлением
-		s.tasks[id], s.agents[id], s.closed[id] = firstNonEmpty(s.tasks[id], label), true, false
-	}
-	return label
-}
-
-// taskGone — TaskStop ответил ошибкой, что задача id ему неизвестна или уже не идёт: завершение в транскрипт не попало.
-func taskGone(content json.RawMessage, id string) bool {
-	var text string
-	if id == "" || json.Unmarshal(content, &text) != nil {
-		return false
-	}
-	return text == "<tool_use_error>No task found with ID: "+id+"</tool_use_error>" ||
-		strings.HasPrefix(text, "<tool_use_error>Task "+id+" is not running (status: ")
 }
 
 // cronList — снимок таймеров целиком.
@@ -661,16 +570,16 @@ func (s *transcriptScan) facts(now time.Time) transcriptFacts {
 			f.PendingWaits++
 		}
 	}
-	for id, label := range s.tasks {
-		if s.closed[id] {
-			continue
-		}
-		if s.ended(id, now) {
-			continue
-		}
-		f.Tasks = append(f.Tasks, label+" "+id)
-		if s.agents[id] {
-			f.Agents = append(f.Agents, label+" "+id)
+	active, err := s.tasks.Active(now)
+	if err != nil { // идут ли задачи, неизвестно: считаем, что идут
+		unknown := "не узнать, идут ли фоновые задачи: " + err.Error()
+		f.Tasks, f.Agents = []string{unknown}, []string{unknown}
+	}
+	for _, t := range active {
+		label := t.Tool + " «" + short(t.Description) + "» " + t.ID
+		f.Tasks = append(f.Tasks, label)
+		if t.Agent {
+			f.Agents = append(f.Agents, label)
 		}
 	}
 	f.Requests = slices.Clone(s.requests[max(0, len(s.requests)-requestsKept):])
@@ -690,12 +599,6 @@ func (s *transcriptScan) facts(now time.Time) transcriptFacts {
 	slices.Sort(f.Agents)
 	slices.SortFunc(f.Crons, func(a, b cronJob) int { return strings.Compare(a.ID, b.ID) })
 	return f
-}
-
-// ended — задача без уведомления о конце, но кончилась: монитор после своего срока.
-func (s *transcriptScan) ended(id string, now time.Time) bool {
-	exp, ok := s.expires[id]
-	return ok && !now.Before(exp)
 }
 
 // blocks — содержимое сообщения массивом блоков; строка (простой текст) блоков не даёт.

@@ -90,19 +90,18 @@ func TestScanCacheContinueMatchesFullScan(t *testing.T) {
 	if !reflect.DeepEqual(restored.scan, want) {
 		gotJSON, _ := json.Marshal(restored.scan.state())
 		wantJSON, _ := json.Marshal(want.state())
-		t.Fatalf("состояние после продолжения отличается от полного разбора (since=%v userAt=%v context=%v maps=%v/%v/%v/%v/%v/%v/%v/%v/%v requests=%v)\ngot: %s\nwant: %s",
+		t.Fatalf("состояние после продолжения отличается от полного разбора (since=%v userAt=%v context=%v maps=%v/%v/%v/%v/%v/%v requests=%v)\ngot: %s\nwant: %s",
 			reflect.DeepEqual(restored.scan.since, want.since), reflect.DeepEqual(restored.scan.userAt, want.userAt),
 			reflect.DeepEqual(restored.scan.context, want.context), reflect.DeepEqual(restored.scan.uses, want.uses),
 			reflect.DeepEqual(restored.scan.pending, want.pending), reflect.DeepEqual(restored.scan.tasks, want.tasks),
-			reflect.DeepEqual(restored.scan.agents, want.agents), reflect.DeepEqual(restored.scan.closed, want.closed),
-			reflect.DeepEqual(restored.scan.expires, want.expires), reflect.DeepEqual(restored.scan.crons, want.crons),
+			reflect.DeepEqual(restored.scan.crons, want.crons),
 			reflect.DeepEqual(restored.scan.oldCronDeletes, want.oldCronDeletes), reflect.DeepEqual(restored.scan.fired, want.fired),
 			reflect.DeepEqual(restored.scan.requests, want.requests), gotJSON, wantJSON)
 	}
 }
 
 func TestScanCacheRestoreRejectsUncertainState(t *testing.T) {
-	for _, tc := range []string{"format-version", "truncated-file", "older-mtime", "negative-offset", "offset-past-size", "expired"} {
+	for _, tc := range []string{"format-version", "truncated-file", "older-mtime", "negative-offset", "offset-past-size", "no-tasks", "broken-tasks", "expired"} {
 		t.Run(tc, func(t *testing.T) {
 			dir := t.TempDir()
 			file := filepath.Join(dir, "session.jsonl")
@@ -148,7 +147,7 @@ func TestScanCacheRestoreRejectsUncertainState(t *testing.T) {
 				if err := statefile.Save(statePath, stateBytes); err != nil {
 					t.Fatal(err)
 				}
-			case "negative-offset", "offset-past-size":
+			case "negative-offset", "offset-past-size", "no-tasks":
 				stateBytes, err := statefile.Load(statePath)
 				if err != nil {
 					t.Fatal(err)
@@ -157,16 +156,31 @@ func TestScanCacheRestoreRejectsUncertainState(t *testing.T) {
 				if err := json.Unmarshal(stateBytes, &state); err != nil {
 					t.Fatal(err)
 				}
-				if tc == "negative-offset" {
+				switch tc {
+				case "negative-offset":
 					state.Caches[91].Offset = -1
-				} else {
+				case "offset-past-size":
 					state.Caches[91].Offset = state.Caches[91].Size + 1
+				default:
+					state.Caches[91].Scan.Tasks = nil
 				}
 				stateBytes, err = json.Marshal(state)
 				if err != nil {
 					t.Fatal(err)
 				}
 				if err := statefile.Save(statePath, stateBytes); err != nil {
+					t.Fatal(err)
+				}
+			case "broken-tasks": // снимок задач другой версии akit отвергает
+				stateBytes, err := statefile.Load(statePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				broken := bytes.Replace(stateBytes, []byte(`"tasks":{"version":1,`), []byte(`"tasks":{"version":99,`), 1)
+				if bytes.Equal(broken, stateBytes) {
+					t.Fatalf("в снимке нет версии задач: %s", stateBytes)
+				}
+				if err := statefile.Save(statePath, broken); err != nil {
 					t.Fatal(err)
 				}
 			case "truncated-file":

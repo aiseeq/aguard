@@ -23,8 +23,16 @@ func result(ts, id, content, toolUseResult string) string {
 	return `{"type":"user","timestamp":"` + ts + `","message":{"content":[{"type":"tool_result","tool_use_id":"` + id + `","content":"` + content + `"}]},"toolUseResult":` + toolUseResult + `}`
 }
 
+// notice — уведомление о фоновой задаче: queue-operation — его поставили в очередь, user — прочитала сессия,
+// attachment — прочитала посреди хода.
 func notice(ts, typ, body string) string {
-	return `{"type":"` + typ + `","timestamp":"` + ts + `","content":"<task-notification>\n` + body + `\n</task-notification>"}`
+	text := `"<task-notification>\n` + body + `\n</task-notification>"`
+	field := map[string]string{
+		"queue-operation": `"operation":"enqueue","content":` + text,
+		"user":            `"message":{"role":"user","content":` + text + `}`,
+		"attachment":      `"attachment":{"type":"queued_command","commandMode":"task-notification","prompt":` + text + `}`,
+	}[typ]
+	return `{"type":"` + typ + `","timestamp":"` + ts + `",` + field + `}`
 }
 
 func scanLines(t *testing.T, since, now time.Time, lines ...string) transcriptFacts {
@@ -155,6 +163,71 @@ func TestScanTranscriptResumedAgent(t *testing.T) {
 	done := notice(tsNew, "queue-operation", `<task-id>agent-id</task-id><status>completed</status>`)
 	if f := scanLines(t, since, since.Add(time.Hour), append(lines, done)...); len(f.Tasks) != 0 || len(f.Agents) != 0 {
 		t.Errorf("поднятый и законченный: Tasks %q, Agents %q", f.Tasks, f.Agents)
+	}
+}
+
+// Уведомление закрывает задачу, в какой бы записи ни пришло.
+func TestScanTranscriptNoticeKinds(t *testing.T) {
+	since := mustTime(t, tsNew)
+	started := []string{
+		use(tsNew, "t1", "Bash", `{"command":"make","description":"сборка","run_in_background":true}`),
+		result(tsNew, "t1", "Command running in background with ID: b1", `{"backgroundTaskId":"b1"}`),
+	}
+	if f := scanLines(t, since, since.Add(time.Hour), started...); !slices.Equal(f.Tasks, []string{"Bash «сборка» b1"}) || len(f.Agents) != 0 {
+		t.Fatalf("до уведомления: Tasks %q, Agents %q", f.Tasks, f.Agents)
+	}
+	for _, typ := range []string{"queue-operation", "user", "attachment"} {
+		done := notice(tsNew, typ, `<task-id>b1</task-id>\n<status>completed</status>\n<summary>Background command \"сборка\" completed (exit code 0)</summary>`)
+		if f := scanLines(t, since, since.Add(time.Hour), append(slices.Clone(started), done)...); len(f.Tasks) != 0 {
+			t.Errorf("%s: Tasks %q", typ, f.Tasks)
+		}
+	}
+}
+
+// Транскрипт повторяет уведомление, когда его читает сессия: повтор «finished» прежнего запуска поднятого агента не
+// закрывает (случай 24.12.2026).
+func TestScanTranscriptNoticeRepeatedAfterResume(t *testing.T) {
+	since := mustTime(t, tsNew)
+	finished := `<task-id>a1</task-id>\n<status>completed</status>\n<summary>Agent \"части\" finished</summary>`
+	lines := []string{
+		use(tsNew, "t1", "Agent", `{"description":"части"}`),
+		result(tsNew, "t1", "Async agent launched", `{"isAsync":true,"agentId":"a1"}`),
+		notice(tsNew, "queue-operation", finished),
+		use(tsNew, "t2", "SendMessage", `{"to":"a1","summary":"ещё"}`),
+		result(tsNew, "t2", "Resuming agent", `{"success":true,"resumedAgentId":"a1"}`),
+		notice(tsNew, "user", finished),
+	}
+	want := []string{"Agent «части» a1"}
+	if f := scanLines(t, since, since.Add(time.Hour), lines...); !slices.Equal(f.Tasks, want) || !slices.Equal(f.Agents, want) {
+		t.Errorf("поднятый агент идёт: Tasks %q, Agents %q", f.Tasks, f.Agents)
+	}
+}
+
+// Конец команды виден и по её файлу вывода; файл не прочитать — считаем, что задача идёт.
+func TestScanTranscriptTaskOutput(t *testing.T) {
+	since := mustTime(t, tsNew)
+	dir := t.TempDir()
+	out := filepath.Join(dir, "b1.output")
+	lines := []string{
+		use(tsNew, "t1", "Bash", `{"command":"make","description":"сборка","run_in_background":true}`),
+		result(tsNew, "t1", "Command running in background with ID: b1", `{"backgroundTaskId":"b1","backgroundOutputPath":"`+out+`"}`),
+	}
+	tasks := func() transcriptFacts { return scanLines(t, since, since.Add(time.Hour), lines...) }
+	if f := tasks(); len(f.Tasks) != 0 {
+		t.Errorf("файла вывода нет — задача кончилась: %q", f.Tasks)
+	}
+	write(t, out, "ok 12 tests\n")
+	if f := tasks(); !slices.Equal(f.Tasks, []string{"Bash «сборка» b1"}) {
+		t.Errorf("вывод без метки конца — задача идёт: %q", f.Tasks)
+	}
+	write(t, out, "ok 12 tests\n[exited with code 0]\n")
+	if f := tasks(); len(f.Tasks) != 0 {
+		t.Errorf("вывод с меткой конца: %q", f.Tasks)
+	}
+	out = dir // папку не прочитать как файл
+	lines[1] = result(tsNew, "t1", "Command running in background with ID: b1", `{"backgroundTaskId":"b1","backgroundOutputPath":"`+out+`"}`)
+	if f := tasks(); len(f.Tasks) != 1 || len(f.Agents) != 1 || !strings.Contains(f.Tasks[0], "не узнать") {
+		t.Errorf("вывод не прочитать — задачи считаем идущими: Tasks %q, Agents %q", f.Tasks, f.Agents)
 	}
 }
 

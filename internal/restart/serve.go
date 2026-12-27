@@ -107,10 +107,11 @@ type Judge struct {
 }
 
 // scanCacheVersion — версия сохранённого разбора транскриптов: другая версия в файле — разбор с нуля.
-// scanCacheLogicSHA256 — хеш файлов, от которых зависит состояние разбора (сейчас transcript.go): сторож
-// TestScanCacheLogicFingerprint краснеет при их правке, чтобы версию подняли вместе с логикой разбора.
-const scanCacheVersion = 8
-const scanCacheLogicSHA256 = "5010246290d402de175cb1ced0ef5edc201e67f06508fda6754569da01b0a2a1"
+// scanCacheLogicSHA256 — хеш файлов, от которых зависит состояние разбора (сейчас transcript.go и пакет akit
+// transcript/waits): сторож TestScanCacheLogicFingerprint краснеет при их правке, чтобы версию подняли вместе с
+// логикой разбора.
+const scanCacheVersion = 9
+const scanCacheLogicSHA256 = "0ba115c928b5bb2a912afa9f86e955b3bbacb147adf7eba9e7429f7399c14e96"
 
 type savedScanCache struct {
 	Version int                 `json:"version"`
@@ -209,7 +210,7 @@ func restoreSavedCache(entry *savedCache, now time.Time) (*cached, bool, error) 
 		return nil, false, nil
 	}
 	scan := scanFromState(entry.Scan)
-	if scan.uses == nil || scan.pending == nil || scan.tasks == nil || scan.agents == nil || scan.closed == nil || scan.expires == nil || scan.crons == nil || scan.oldCronDeletes == nil || scan.fired == nil {
+	if scan.uses == nil || scan.pending == nil || scan.tasks == nil || scan.crons == nil || scan.oldCronDeletes == nil || scan.fired == nil {
 		return nil, false, nil
 	}
 	return &cached{used: entry.Used, scan: scanCache{pathSession: entry.PathSession, path: entry.Path, file: entry.File,

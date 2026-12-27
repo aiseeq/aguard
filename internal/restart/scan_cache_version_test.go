@@ -11,6 +11,7 @@ import (
 	"go/types"
 	"os"
 	"path"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -25,25 +26,39 @@ var scanStateRoots = []string{"newScan", "scanFromState", "transcriptScan"}
 // поэтому их внешние зависимости (akit) сторожу не нужны.
 var scanRecomputed = map[string]bool{"commandWaits": true}
 
-// TestScanCacheLogicFingerprint — сторож версии кеша разбора: хеш файлов пакета, от которых зависит состояние
-// transcriptScan, сверяется со scanCacheLogicSHA256. Файлы выводятся из кода: объявления пакета, достижимые
-// из scanStateRoots. Ключ хеша — «import path/имя файла», поэтому место checkout на хеш не влияет.
+// tasksPkg — пакет akit, чьё накопленное состояние снимок хранит: только waits.Tasks. Поэтому исходники пакета входят
+// в хеш, и смена правила в akit тоже требует поднять scanCacheVersion.
+const tasksPkg = "github.com/aiseeq/akit/v2/transcript/waits"
+
+// scanStored — имена tasksPkg, которые разрешены достижимому коду.
+var scanStored = map[string]bool{"Tasks": true, "NewTasks": true}
+
+// TestScanCacheLogicFingerprint — сторож версии кеша разбора: хеш файлов, от которых зависит состояние
+// transcriptScan, сверяется со scanCacheLogicSHA256. Файлы своего пакета выводятся из кода: объявления, достижимые
+// из scanStateRoots; к ним — исходники tasksPkg. Ключ хеша — «import path/имя файла», поэтому место checkout и
+// кеша модулей на хеш не влияет.
 func TestScanCacheLogicFingerprint(t *testing.T) {
-	pkgPath := reflect.TypeFor[transcriptScan]().PkgPath()
-	files := scanCacheLogicFiles(t)
-	t.Logf("файлы разбора: %v", files)
-	hash := sha256.New()
-	for _, name := range files {
-		b, err := os.ReadFile(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		fmt.Fprintf(hash, "%s\x00%d\x00", path.Join(pkgPath, name), len(b))
-		hash.Write(b)
+	tasks, err := build.Import(tasksPkg, ".", 0)
+	if err != nil {
+		t.Fatalf("исходники %s: %v", tasksPkg, err)
 	}
+	hash := sha256.New()
+	add := func(pkgPath, dir string, files []string) {
+		t.Logf("файлы разбора %s: %v", pkgPath, files)
+		for _, name := range files {
+			b, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			fmt.Fprintf(hash, "%s\x00%d\x00", path.Join(pkgPath, name), len(b))
+			hash.Write(b)
+		}
+	}
+	add(reflect.TypeFor[transcriptScan]().PkgPath(), ".", scanCacheLogicFiles(t))
+	add(tasksPkg, tasks.Dir, tasks.GoFiles)
 	got := hex.EncodeToString(hash.Sum(nil))
 	if got != scanCacheLogicSHA256 {
-		t.Fatalf("логика разбора изменилась: подними scanCacheVersion и обнови хеш (sha256=%s)", got)
+		t.Fatalf("логика разбора (здесь или в akit transcript/waits) изменилась: подними scanCacheVersion и обнови хеш (sha256=%s)", got)
 	}
 }
 
@@ -58,7 +73,7 @@ type scanDecl struct {
 // scanCacheLogicFiles — файлы пакета (тест идёт в его папке) с объявлениями, достижимыми из scanStateRoots.
 // Ссылки разрешает go/types по исходникам одного пакета: импорты — пустые пакеты, ошибки типов от этого
 // пропускаются, имена и методы своего пакета разрешаются точно. Вызов пакета вне стандартной библиотеки из
-// достижимого кода — ошибка: его результат попал бы в снимок мимо сторожа.
+// достижимого кода, кроме scanStored, — ошибка: его результат попал бы в снимок мимо сторожа.
 func scanCacheLogicFiles(t *testing.T) []string {
 	t.Helper()
 	fset, files, names := parseScanPackage(t)
@@ -91,6 +106,13 @@ func scanCacheLogicFiles(t *testing.T) []string {
 			continue
 		}
 		ast.Inspect(d.node, func(n ast.Node) bool {
+			if sel, ok := n.(*ast.SelectorExpr); ok && scanStored[sel.Sel.Name] {
+				if x, ok := sel.X.(*ast.Ident); ok {
+					if name, ok := info.Uses[x].(*types.PkgName); ok && name.Imported().Path() == tasksPkg {
+						return false
+					}
+				}
+			}
 			id, ok := n.(*ast.Ident)
 			if !ok {
 				return true
