@@ -440,6 +440,8 @@ func TestTmpMarkHoldersCountsLiveGraftMerge(t *testing.T) {
 		{name: "pid у другой программы", owner: "4243\n/repo/.git\n", comm: "make", afterBoot: 3500},
 		{name: "часы перевели вперёд на полминуты", owner: "4243\n/repo/.git\n", comm: "graft", afterBoot: 3630, busy: true},
 		{name: "pid достался позднему graft", owner: "4243\n/repo/.git\n", comm: "graft", afterBoot: 3700},
+		{name: "время старта то же", owner: "4243\n/repo/.git\n350000\n", comm: "graft", afterBoot: 3500, busy: true},
+		{name: "время старта другое", owner: "4243\n/repo/.git\n349999\n", comm: "graft", afterBoot: 3500},
 		{name: "файла владельца нет", comm: "graft", afterBoot: 3500},
 		{name: "создатель известен и завершился", owner: "4243\n/repo/.git\n", comm: "graft", afterBoot: 3500, creator: true},
 	} {
@@ -505,7 +507,8 @@ func TestTmpGraftMergeOwnerWarnsOnce(t *testing.T) {
 	if err := os.Symlink(filepath.Join(good.Entry.Path, ".graft-merge-owner"), filepath.Join(link.Entry.Path, ".graft-merge-owner")); err != nil {
 		t.Fatal(err)
 	}
-	groups := []policy.Group{{Items: []policy.Item{bad, good, link}}}
+	cut := fakeGraftMerge(t, root, "4", "4243\n/repo/.git", boot.Add(time.Hour))
+	groups := []policy.Group{{Items: []policy.Item{bad, good, link, cut}}}
 	a, log := quietObservedApp(t)
 	cfg := policy.Default(t.TempDir())
 	pass := func(want int) {
@@ -518,15 +521,31 @@ func TestTmpGraftMergeOwnerWarnsOnce(t *testing.T) {
 			t.Fatalf("строк %d, ждали %d: %s", got, want, log)
 		}
 	}
-	pass(2)
+	pass(3)
 	if groups[0].Items[0].Busy || !groups[0].Items[1].Busy || groups[0].Items[2].Busy {
 		t.Fatalf("занятость: %+v", groups[0].Items)
+	}
+	action := func(it policy.Item, unverified bool) {
+		t.Helper()
+		msg := cfg.Message(&policy.Summary{Lines: []policy.Line{{Item: it}}}, time.Now(), false)
+		if strings.Contains(msg, "убедиться, что graft merge в ней не идёт, потом убрать") != unverified || unverified && strings.Contains(msg, "rm -rf") {
+			t.Fatalf("владелец не проверен = %v, сводка: %s", unverified, msg)
+		}
+	}
+	for i, unverified := range []bool{true, false, true, true} {
+		action(groups[0].Items[i], unverified)
 	}
 	pass(0)
 	if err := os.WriteFile(filepath.Join(procRoot, "stat"), []byte("cpu 1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	pass(1)
+	action(groups[0].Items[1], true)
+	if err := os.Remove(filepath.Join(bad.Entry.Path, ".graft-merge-owner")); err != nil {
+		t.Fatal(err)
+	}
+	pass(0)
+	action(groups[0].Items[0], false) // метки нет — обычный порядок
 }
 
 type tmpCreatorLive struct{ tmpInUseLive }

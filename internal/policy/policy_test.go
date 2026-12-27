@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -598,6 +599,26 @@ func TestPlanEscalation(t *testing.T) {
 	st.Forget(nil)
 	if len(st.Alerts) != 0 {
 		t.Errorf("состояние убранной записи не забыто: %v", st.Alerts)
+	}
+}
+
+// Владелец graft merge не проверен — запись поднимается по ступеням, как незанятая, но готового rm в сводке нет.
+func TestPlanEscalatesUnverifiedMergeOwner(t *testing.T) {
+	c := cfg()
+	e := entry("/tmp/graft-merge-7", gib, time.Hour, sessionOwner(sess(11, "shop-master", home+"/work/shop"), "go"))
+	groups := c.Over(t0, c.Items([]record.Entry{e}, me), 1)
+	groups[0].Items[0].OwnerUnverified = errors.New("нет перевода строки")
+	st, now := &UserState{}, t0
+	for round, want := range []string{"shop-master", "shop-master", "work-admin"} {
+		sums, _ := c.Plan(now, groups, newLive(tLead, tShop, tAdmin), st, 1)
+		if got := targets(sums); len(got) != 1 || got[0] != want {
+			t.Fatalf("сводка %d: адресаты %v, ждали %s", round+1, got, want)
+		}
+		msg := c.Message(&sums[0], now, false)
+		if strings.Contains(msg, "rm -rf") || !strings.Contains(msg, "владелец graft merge не проверен (нет перевода строки): убедиться") {
+			t.Fatalf("сводка %d: %s", round+1, msg)
+		}
+		now = now.Add(5 * time.Minute)
 	}
 }
 

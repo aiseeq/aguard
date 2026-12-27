@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/procscan"
@@ -110,47 +109,17 @@ func graftMergeName(name string) bool {
 	return ok && digits != "" && strings.Trim(digits, "0123456789") == ""
 }
 
-// graftMergeClockSlack — время старта считается от btime, а тот сдвигается, когда часы переводят после старта процесса.
-const graftMergeClockSlack = time.Minute
-
-// graftMergeHolder — живой graft из .graft-merge-owner (pid и папка git), запущенный не позже записи этого файла: так
-// чужой процесс с тем же pid не примут за владельца. false — файла нет или владелец завершился.
+// graftMergeHolder — живой graft, чья метка владельца лежит в папке. false — метки нет или владелец завершился.
 func graftMergeHolder(procRoot, dir string) (tmpHolder, bool, error) {
-	file := filepath.Join(dir, ".graft-merge-owner")
-	info, err := os.Lstat(file)
+	marker, err := proc.ReadOwnerMarker(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return tmpHolder{}, false, nil
 	}
 	if err != nil {
-		return tmpHolder{}, false, fmt.Errorf("владелец graft merge: %w", err)
+		return tmpHolder{}, false, err
 	}
-	if !info.Mode().IsRegular() {
-		return tmpHolder{}, false, fmt.Errorf("%s: не обычный файл", file)
-	}
-	data, err := os.ReadFile(file)
-	if err != nil {
-		return tmpHolder{}, false, fmt.Errorf("владелец graft merge: %w", err)
-	}
-	first, _, _ := strings.Cut(string(data), "\n")
-	pid, err := strconv.Atoi(first)
-	if err != nil {
-		return tmpHolder{}, false, fmt.Errorf("%s: pid: %w", file, err)
-	}
-	boot, err := proc.BootTime(procRoot)
-	if err != nil {
-		return tmpHolder{}, false, fmt.Errorf("владелец graft merge: %w", err)
-	}
-	p, err := proc.Read(procRoot, pid, -1, boot) // -1: окружение и cgroup не нужны
-	if proc.Gone(err) {
-		return tmpHolder{}, false, nil
-	}
-	if err != nil {
-		return tmpHolder{}, false, fmt.Errorf("владелец graft merge: %w", err)
-	}
-	if p.Comm != "graft" || p.StartAt.After(info.ModTime().Add(graftMergeClockSlack)) {
-		return tmpHolder{}, false, nil
-	}
-	return tmpHolder{command: p.Comm, pid: pid}, true, nil
+	alive, err := proc.OwnerMarkerAlive(procRoot, marker)
+	return tmpHolder{command: "graft", pid: marker.PID}, alive, err
 }
 
 func findTmpProcessHolders(procDir string, pid int, paths, tmpPaths, varTmpPaths []string,
@@ -413,8 +382,15 @@ func (a *app) markTmpHoldersExceptRoot(procRoot string, groups []policy.Group, e
 		a.warn("tmp", "занятость записей не проверена", "err", err)
 		return
 	}
-	a.warnMergeOwners(addGraftMergeHolders(procRoot, entries, holders))
+	unverified := addGraftMergeHolders(procRoot, entries, holders)
+	a.warnMergeOwners(unverified)
 	markTmpHolders(groups, holders)
+	for gi := range groups {
+		for ii := range groups[gi].Items {
+			it := &groups[gi].Items[ii]
+			it.OwnerUnverified = unverified[filepath.Clean(it.Entry.Path)]
+		}
+	}
 }
 
 // warnMergeOwners — строка о непроверенном владельце при смене причины: проход частый.
@@ -423,7 +399,7 @@ func (a *app) warnMergeOwners(failed map[string]error) {
 	for path, err := range failed {
 		now[path] = err.Error()
 		if a.mergeOwnerFailed[path] != now[path] {
-			a.warn("tmp", "владелец graft merge не проверен", "err", err)
+			a.warn("tmp", "владелец graft merge не проверен", "path", path, "err", err)
 		}
 	}
 	a.mergeOwnerFailed = now

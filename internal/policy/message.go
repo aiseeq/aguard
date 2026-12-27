@@ -226,6 +226,9 @@ func action(l *Line) string {
 	if l.Item.Busy {
 		return "не удалять, пока занята"
 	}
+	if err := l.Item.OwnerUnverified; err != nil {
+		return fmt.Sprintf("владелец graft merge не проверен (%v): убедиться, что graft merge в ней не идёт, потом убрать", err)
+	}
 	switch l.Rel {
 	case RelOtherUID:
 		return "проверить, нужна ли; если нет — sudo rm -rf " + q

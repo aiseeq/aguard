@@ -113,6 +113,7 @@ type Item struct {
 	Busy              bool
 	BusyCommand       string
 	BusyPid           int
+	OwnerUnverified   error // папка graft merge: почему не узнать, жив ли её graft
 	ThresholdKnown    bool
 	HoldsThreshold    bool
 	OwnerGBMin        float64
