@@ -611,3 +611,12 @@ func TestSelinuxStopLatency(t *testing.T) {
 		t.Errorf("остановка заняла %s, цель до 2 с", worst)
 	}
 }
+
+// Строка запуска уходит в письмо SELinux без значений секретов.
+func TestSelinuxLetterHidesSecrets(t *testing.T) {
+	const value = "vydumano1"
+	s := &selinuxSeries{origin: selinux.Origin{Line: "tool bearer " + value + " x"}}
+	if got := (&selinuxWatch{}).letter(s).Command; got != "tool bearer [скрыто:token] x" {
+		t.Errorf("строка запуска в письме: %q", got)
+	}
+}
