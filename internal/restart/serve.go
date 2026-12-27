@@ -92,6 +92,18 @@ type Answer struct {
 	LetterSent bool `json:"letter_sent,omitempty"`
 }
 
+// Cause — ради чего перезапуск: установленная версия, а при свежей — расхождение аргументов запуска; пусто — незачем
+// или версия не прочитана.
+func (a Answer) Cause() string {
+	switch {
+	case a.Running == "" || a.Installed == "":
+		return ""
+	case a.Running != a.Installed:
+		return a.Installed
+	}
+	return a.Stale
+}
+
 // cacheTTL — сколько держать разбор транскрипта сессии, о которой не спрашивают: cl спрашивает раз в минуту.
 const cacheTTL = 10 * time.Minute
 

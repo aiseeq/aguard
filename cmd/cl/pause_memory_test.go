@@ -266,6 +266,7 @@ func TestPauseMemoryRestarts(t *testing.T) {
 				`","pause_mode":"act","pause_names":["x-*"],"pause_repeat_hours":24}}`)
 			run := fakeTool(t, filepath.Join(d, "bin"), "systemd-run", "D='"+d+"'\n"+`n=1; while [ -e "$D/run$n" ]; do n=$((n+1)); done
 printf '%s\n' "$@" > "$D/run$n.tmp"; mv "$D/run$n.tmp" "$D/run$n"
+[ $n -gt `+strconv.Itoa(tc.runs)+` ] && exit 4 # лишний перезапуск: дальше не крутить
 exec sleep 3`)
 			var letters []string
 			linked := map[int]bool{}
@@ -308,6 +309,47 @@ exec sleep 3`)
 			}
 			if len(letters) != 1 || !strings.Contains(letters[0], "700 МБ") {
 				t.Errorf("письма %q", letters)
+			}
+		})
+	}
+}
+
+// Повод «память» в ответе aguard — не расхождение настроек: их отсчёт он не сбивает.
+func TestPauseMemoryIsNotStaleArgs(t *testing.T) {
+	w := newPauseWorld(t, modeAct, 100*day)
+	w.memory(t, 700)
+	now := time.Now()
+	w.l.pauseTick(w.cfg, now, 7, freshAnswer("s1"))
+	w.l.pauseTick(w.cfg, now.Add(time.Minute), 7, w.pausedFresh("tasks"))
+	if !w.l.pause.Waiting || w.l.pause.Stale != "" || !w.l.pause.StaleAt.IsZero() {
+		t.Errorf("отсчёт настроек: %+v", w.l.pause)
+	}
+}
+
+// Волна остановила паузу: «продолжай» сразу, а сутки до письма о памяти считаются и от этой попытки. Пауза ради памяти
+// не возвращает и письмо о версии, которое этой беседе уже было.
+func TestPauseMemoryWave(t *testing.T) {
+	now := time.Now()
+	broken := busyAnswer("tasks")
+	broken.Wave = "сломана"
+	for name, tc := range map[string]struct {
+		pause  pauseNote
+		answer restart.Answer // после снятия волны
+	}{
+		"пауза ради версии": {pauseNote{Session: "s1", Version: "2.1.310", Mode: modeAct, At: now.Add(-time.Minute), Waiting: true}, freshAnswer("s1")},
+		"пауза ради памяти": {pauseNote{Session: "s1", Version: "2.1.310", Memory: "память 700 МБ при пороге 500 МБ", Mode: modeAct,
+			At: now.Add(-time.Minute), Tried: now.Add(-time.Minute), Waiting: true, Over: true}, busyAnswer("tasks")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newPauseWorld(t, modeAct, 100*day)
+			w.memory(t, 700)
+			*w.l.pause = tc.pause
+			w.l.pauseTick(w.cfg, now, 7, broken)
+			for at := time.Minute; at < day-2*time.Minute; at += 7 * time.Minute {
+				w.l.pauseTick(w.cfg, now.Add(at), 7, tc.answer)
+			}
+			if len(w.letters) != 1 || !strings.Contains(w.letters[0], "продолжай") {
+				t.Errorf("письма %q", w.letters)
 			}
 		})
 	}

@@ -46,7 +46,7 @@ const (
 // pauseNote — письмо-пауза беседе Session; нулевое — письма не было.
 type pauseNote struct {
 	Session string    `json:"session,omitempty"`
-	Version string    `json:"version,omitempty"` // ради чего письмо (pauseCause)
+	Version string    `json:"version,omitempty"` // ради чего письмо (restart.Answer.Cause)
 	Mode    string    `json:"mode,omitempty"`    // log — «отправил бы»
 	At      time.Time `json:"at,omitzero"`
 	// Memory — письмо о памяти: чем процесс велик, этот же текст — повод в вопросе aguard (Request.Stale). Version при
@@ -85,25 +85,13 @@ func (p *pauseNote) waits(session string) bool {
 	return p != nil && p.Waiting && session != "" && p.Session == session
 }
 
-// pauseCause — ради чего перезапуск: установленная версия, а при свежей — расхождение аргументов запуска; пусто — незачем
-// или версия не прочитана.
-func pauseCause(a restart.Answer) string {
-	switch {
-	case a.Running == "" || a.Installed == "":
-		return ""
-	case a.Running != a.Installed:
-		return a.Installed
-	}
-	return a.Stale
-}
-
 // due — пора писать: причина перезапуска стоит (с since) дольше pauseWait, этой беседе о ней не писали или письмо не
 // дошло.
 func (p *pauseNote) due(mode string, a restart.Answer, since, now time.Time) bool {
-	if a.SessionID == "" || pauseCause(a) == "" || now.Sub(since) < pauseWait {
+	if a.SessionID == "" || a.Cause() == "" || now.Sub(since) < pauseWait {
 		return false
 	}
-	same := p.Session == a.SessionID && p.Version == pauseCause(a)
+	same := p.Session == a.SessionID && p.Version == a.Cause()
 	if same && p.Over { // пауза этой беседы на эту версию кончилась — смена режима её не повторяет (ревью 1218-0019)
 		return false
 	}
@@ -133,7 +121,7 @@ func (l launcher) ownMemoryMB(pid int) (int64, error) {
 	}
 	data, err := os.ReadFile(filepath.Join(l.registry.ProcRoot, strconv.Itoa(pid), "status"))
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("status процесса: %w", err)
 	}
 	anon, err := procstatus.KB(data, "RssAnon")
 	if err != nil {
@@ -146,31 +134,44 @@ func (l launcher) ownMemoryMB(pid int) (int64, error) {
 	return (anon + swap) >> 10, nil
 }
 
-// memoryNote — письмо о памяти, если она выше порога и срок подошёл; не прочиталась — письма нет, причина в журнале
-// один раз.
-func (l launcher) memoryNote(cfg config, mode string, pid int, a restart.Answer, now time.Time, say func(string)) (note pauseNote, letter string, ok bool) {
+// memoryNote — письмо о памяти, если она выше порога и срок подошёл; иначе letter пуст.
+func (l launcher) memoryNote(cfg config, mode string, pid int, a restart.Answer, now time.Time) (note pauseNote, letter string, err error) {
 	if !l.pause.memoryDue(mode, cfg.Restart, a, now) {
-		return note, "", false
+		return note, "", nil
 	}
 	mb, err := l.ownMemoryMB(pid)
-	if err != nil {
-		if text := err.Error(); text != l.pause.memoryErr {
-			l.pause.memoryErr = text
-			say("память claude не прочитана, письма о ней нет: " + text)
-		}
-		return note, "", false
-	}
-	l.pause.memoryErr = ""
 	limit := cfg.Restart.PauseMemoryMB
-	if mb <= limit {
-		return note, "", false
+	if err != nil || mb <= limit {
+		return note, "", err
 	}
 	note = l.pause.next(a.SessionID, mode, now)
 	note.Memory = fmt.Sprintf("память %d МБ при пороге %d МБ", mb, limit)
 	if l.pause.Over && l.pause.Session == a.SessionID { // пауза ради версии уже кончилась: о ней снова не писать
 		note.Version, note.Over = l.pause.Version, true
 	}
-	return note, fmt.Sprintf("%sконсоли, которая заняла %d МБ памяти при пороге %d МБ%s", pauseHead, mb, limit, pauseTail), true
+	return note, fmt.Sprintf("%sконсоли, которая заняла %d МБ памяти при пороге %d МБ%s", pauseHead, mb, limit, pauseTail), nil
+}
+
+// memoryUnread — сбой замера памяти в журнал: одна строка, пока причина та же; nil — замер снова удался.
+func (p *pauseNote) memoryUnread(err error, say func(string)) {
+	text := ""
+	if err != nil {
+		text = err.Error()
+	}
+	if text != "" && text != p.memoryErr {
+		say("память claude не прочитана, письма о ней нет: " + text)
+	}
+	p.memoryErr = text
+}
+
+// memoryCleared — /clear посреди паузы ради памяти: новая беседа о ней не знает, и повод «память» её не перезапускает.
+func (l launcher) memoryCleared(a restart.Answer) restart.Answer {
+	l.pause.Waiting = false
+	if a.ArgsStale && a.Stale == l.pause.Memory {
+		a.Restart = false
+		a.Against = append(a.Against, restart.Reason{Code: "session", Text: "письмо о памяти получила прежняя беседа"})
+	}
+	return a
 }
 
 // pauseMode — режим письма для сессии name: вне pause_names — off; без перезапусков (restart.mode=log) писать незачем.
@@ -196,38 +197,29 @@ func (l launcher) pauseTick(cfg config, now time.Time, pid int, a restart.Answer
 	if l.pause.waits(a.SessionID) {
 		return l.pausedTick(cfg, now, pid, name, a, say)
 	}
-	if l.pause.Waiting && l.pause.Memory != "" && a.SessionID != "" { // /clear посреди паузы: новая беседа о ней не знает
-		l.pause.Waiting = false
-		if a.Stale == l.pause.Memory {
-			if a.ArgsStale {
-				a.Restart = false
-				a.Against = append(a.Against, restart.Reason{Code: "session", Text: "письмо о памяти получила прежняя беседа"})
-			}
-			return a
-		}
+	if l.pause.Waiting && l.pause.Memory != "" && a.SessionID != "" {
+		return l.memoryCleared(a)
 	}
 	mode := cfg.pauseMode(name)
 	if mode == modeOff || a.Wave != "" || a.Restart || a.Compact || a.Reset {
 		return a
 	}
-	since, why := l.pause.StaleAt, a.Stale
+	since, why, letter := l.pause.StaleAt, a.Stale, pauseHead+"с новыми настройками запуска ("+a.Stale+")"+pauseTail
 	if a.Running != a.Installed {
 		info, err := os.Lstat(l.claude) // ссылка на бинарник версии меняется при установке новой
 		if err != nil {
 			say(fmt.Sprintf("письмо-пауза: %v", err))
 			return a
 		}
-		since, why = info.ModTime(), a.Running+" → "+a.Installed
-	}
-	letter := pauseLetter
-	if a.Running == a.Installed {
-		letter = pauseHead + "с новыми настройками запуска (" + a.Stale + ")" + pauseTail
+		since, why, letter = info.ModTime(), a.Running+" → "+a.Installed, pauseLetter
 	}
 	note := l.pause.next(a.SessionID, mode, now)
-	note.Version = pauseCause(a)
+	note.Version = a.Cause()
 	if !l.pause.due(mode, a, since, now) {
-		var ok bool
-		if note, letter, ok = l.memoryNote(cfg, mode, pid, a, now, say); !ok {
+		var err error
+		note, letter, err = l.memoryNote(cfg, mode, pid, a, now)
+		l.pause.memoryUnread(err, say)
+		if letter == "" {
 			return a
 		}
 		why = note.Memory
