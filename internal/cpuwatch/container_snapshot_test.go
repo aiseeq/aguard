@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/testutil"
+
+	"github.com/aiseeq/akit/v2/pressure"
 )
 
 var (
@@ -245,7 +247,7 @@ func TestRemoteContainerConfiguredMaster(t *testing.T) {
 // Доля CPU контейнера требует имён только в перегрузку: иначе docker спрашивали бы на каждом проходе.
 func TestHasContainersByCPUShare(t *testing.T) {
 	for load, want := range map[float64]bool{1: false, 100: true} {
-		s := &Sample{Load1: load, Threads: 4, OverloadRatio: 1.5, CPULoads: []Load{{Owner: Owner{Kind: KindDocker, Label: boxID}}}}
+		s := &Sample{Load: pressure.LoadAvg{Avg1: load}, Threads: 4, OverloadRatio: 1.5, CPULoads: []Load{{Owner: Owner{Kind: KindDocker, Label: boxID}}}}
 		if got := s.HasContainers(); got != want {
 			t.Errorf("load average %v: %v, ждали %v", load, got, want)
 		}
