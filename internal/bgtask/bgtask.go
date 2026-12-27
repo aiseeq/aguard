@@ -517,7 +517,7 @@ func title(t *Task, o *Origin) string {
 	what := t.ID
 	label, _ := secretmask.Mask(o.Description)
 	if label == "" {
-		command, _ := secretmask.Mask(o.Command) // до обрезки: разрезанный секрет маска не узнает
+		command := secretmask.MaskCommand(o.Command) // до обрезки: разрезанный секрет маска не узнает
 		label = short(command)
 	}
 	if label != "" {

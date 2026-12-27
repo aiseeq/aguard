@@ -116,7 +116,7 @@ func TestSpinnerFirstPassAgeCPUAndIO(t *testing.T) {
 	v := cpuwatch.Verdict{Spinners: got}
 	m := cpuwatch.Master{Name: "alpha-master"}
 	letter := cpuwatch.MasterMessage("ноут", &v, &m, now.Add(time.Minute), true)
-	for _, want := range []string{"pid 101", "работает 12 мин (с 03:34)", "15 КБ", "wchar 0 Б", "token=***", "ничего не останавливает"} {
+	for _, want := range []string{"pid 101", "работает 12 мин (с 03:34)", "15 КБ", "wchar 0 Б", "token=[скрыто:token]", "ничего не останавливает"} {
 		if !strings.Contains(letter, want) {
 			t.Errorf("letter lacks %q: %s", want, letter)
 		}

@@ -578,6 +578,7 @@ func TestTraceLineHidesSecrets(t *testing.T) {
 	for _, c := range []struct{ command, want string }{
 		{"sshpass -p " + value + " ssh host", "(sshpass -p [скрыто:password] ssh host)"},
 		{"curl -u bot:" + value + " https://x", "(curl -u bot:[скрыто:password] https://x)"},
+		{"tool bearer " + value + " x", "(tool bearer [скрыто:token] x)"},
 		{"mv /tmp/s-1 /home/u/.cache/scene/", "(mv /tmp/s-1 /home/u/.cache/scene/)"},
 	} {
 		r := Record{Kind: KindTrace, Path: "/home/u/x", Trace: &Trace{Kind: "след", Command: c.command}}

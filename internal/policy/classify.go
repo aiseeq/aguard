@@ -317,7 +317,7 @@ func CreatorText(o *record.Owner) string {
 	if cmd == "" {
 		cmd = "?"
 	}
-	cmd, _ = secretmask.Mask(cmd) // до обрезки: разрезанный секрет маска не узнает
+	cmd = secretmask.MaskCommand(cmd) // до обрезки: разрезанный секрет маска не узнает
 	if r := []rune(cmd); len(r) > 90 {
 		cmd = string(r[:90]) + "…"
 	}

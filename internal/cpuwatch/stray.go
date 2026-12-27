@@ -404,23 +404,12 @@ func (st *StrayState) Forget(host string, present []Detail) bool {
 	return changed
 }
 
-// secret — значение после слова-признака секрета в строке запуска: письмо и журнал его не несут.
-var secret = regexp.MustCompile(`(?i)((?:token|secret|passw(?:or)?d|api[-_]?key|auth)[a-z_-]*[=: ]+(?:(?:bearer|basic) +)?|\bbearer +)\S+|\b(?:sk|ghp|gho|glpat|xox[bp])-?[a-z0-9_-]{16,}`)
-
 // cmdMax — сколько символов строки запуска в письме: узнать процесс, а не читать аргументы.
 const cmdMax = 100
 
-// CleanCmd — начало строки запуска без значений секретов. Регулярка secret временная: она добирает формы, которых общая
-// маска в строке запуска не скрывает (голый bearer, «password значение», ключи без цифр), пока их не умеет akit
-// (cleancmd-secretmask-1226).
+// CleanCmd — начало строки запуска без значений секретов.
 func CleanCmd(cmd string) string {
-	cmd, _ = secretmask.Mask(cmd)
-	cmd = secret.ReplaceAllStringFunc(cmd, func(m string) string {
-		if g := secret.FindStringSubmatch(m); g[1] != "" {
-			return g[1] + "***"
-		}
-		return "***"
-	})
+	cmd = secretmask.MaskCommand(cmd) // до обрезки: разрезанный секрет маска не узнает
 	if r := []rune(strings.TrimSpace(cmd)); len(r) > cmdMax {
 		return string(r[:cmdMax]) + "…"
 	}

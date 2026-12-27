@@ -1239,6 +1239,7 @@ func TestCreatorTextHidesSecrets(t *testing.T) {
 	for _, c := range []struct{ args, want string }{
 		{"sshpass -p " + value + " ssh host", "sshpass -p [скрыто:password] ssh host (pid 5)"},
 		{"curl -u bot:" + value + " https://x", "curl -u bot:[скрыто:password] https://x (pid 5)"},
+		{"tool bearer " + value + " x", "tool bearer [скрыто:token] x (pid 5)"},
 		{"tar -cf a.tar dir", "tar -cf a.tar dir (pid 5)"},
 	} {
 		if got := text(c.args); got != c.want {

@@ -690,7 +690,7 @@ func (w *selinuxWatch) sendLetter(s *selinuxSeries) {
 }
 
 func (w *selinuxWatch) letter(s *selinuxSeries) selinux.Letter {
-	command, _ := secretmask.Mask(s.origin.Line)
+	command := secretmask.MaskCommand(s.origin.Line)
 	var culprits []int
 	if s.origin.Unknown {
 		culprits = w.cases.culprits(s)

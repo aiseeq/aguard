@@ -236,14 +236,15 @@ func TestStrayRateFirstPassAndNewChild(t *testing.T) {
 
 func TestCleanCmd(t *testing.T) {
 	for in, want := range map[string]string{
-		"curl --token=abc123 https://x":             "curl --token=*** https://x",
-		"app API_KEY: qwe rest":                     "app API_KEY: *** rest",
-		"x password hunter2 y":                      "x password *** y",
-		"run sk-abcdefghijklmnopqrstuv":             "run ***",
-		"bash -c 'while :; do :; done'":             "bash -c 'while :; do :; done'",
-		"curl -H Authorization: Bearer secretvalue": "curl -H Authorization: Bearer ***",
-		"curl -H 'authorization: basic dXNlcjpw'":   "curl -H 'authorization: basic ***",
-		"tool bearer secretvalue x":                 "tool bearer *** x",
+		"curl --token=abc123 https://x":                 "curl --token=[скрыто:token] https://x",
+		"app API_KEY: qwe rest":                         "app API_KEY: [скрыто:token] rest",
+		"x password hunter2 y":                          "x password [скрыто:password] y",
+		"run sk-abcdefghijklmnopqrstuv":                 "run [скрыто:sk]",
+		"run glpat-" + strings.Repeat("a1B2", 5) + " x": "run [скрыто:gitlab] x",
+		"bash -c 'while :; do :; done'":                 "bash -c 'while :; do :; done'",
+		"curl -H Authorization: Bearer secretvalue":     "curl -H Authorization: Bearer [скрыто:authorization]",
+		"curl -H 'authorization: basic dXNlcjpw'":       "curl -H 'authorization: basic [скрыто:authorization]'",
+		"tool bearer secretvalue x":                     "tool bearer [скрыто:token] x",
 	} {
 		if got := CleanCmd(in); got != want {
 			t.Errorf("%q → %q, ждали %q", in, got, want)

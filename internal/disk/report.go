@@ -82,7 +82,7 @@ func traceLine(r *Record, path string) string {
 		fmt.Fprintf(&b, ", ветка %s", t.Branch)
 	}
 	if t.Command != "" {
-		command, _ := secretmask.Mask(t.Command) // строка уходит в тикет и заметку
+		command := secretmask.MaskCommand(t.Command) // строка уходит в тикет и заметку
 		fmt.Fprintf(&b, " (%s)", command)
 	}
 	if !t.Born.IsZero() {

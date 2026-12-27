@@ -346,6 +346,7 @@ func TestMessageHidesSecrets(t *testing.T) {
 	for _, c := range []struct{ command, want string }{
 		{"sshpass -p " + value + " ssh host", "«sshpass -p [скрыто:password] ssh host»"},
 		{"curl -u bot:" + value + "  https://x", "«curl -u bot:[скрыто:password] https://x»"},
+		{"tool bearer " + value + " x", "«tool bearer [скрыто:token] x»"},
 		{"until test -e x; do sleep 60; done", "«until test -e x; do sleep 60; done»"},
 	} {
 		for _, got := range []string{Message(task, &Origin{Command: c.command}, now), WaitMessage(task, &Origin{Command: c.command}, now, Default())} {
