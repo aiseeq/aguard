@@ -36,7 +36,8 @@ func TestDryStart(t *testing.T) {
 		{"unknown", "printf 'unknown dialog\\n'; sleep 10", "unknown dialog", restart.DryStartFailed, 100 * time.Millisecond},
 		{"unknown ignores SIGTERM", "trap '' TERM; printf 'unknown dialog\\n'; exec sleep 10", "unknown dialog", restart.DryStartFailed, 100 * time.Millisecond},
 		{"banner ignores SIGTERM", "trap '' TERM; printf 'Claude Code v2.1.0\\n'; exec sleep 10", "баннер", 0, 10 * time.Second},
-		{"crash", "kill -SEGV $$", "сигналом segmentation fault", restart.DryStartFailed, 10 * time.Second},
+		// USR1, а не SEGV: сигнал без дампа памяти не будит systemd-coredump и окно сбоев KDE.
+		{"crash", "kill -USR1 $$", "сигналом user defined signal 1", restart.DryStartFailed, 10 * time.Second},
 		{"stopped from outside", "kill -TERM $$", "сигналом terminated", restart.DryStartUnavailable, 10 * time.Second},
 		{"early exit", "exit 1", "claude завершился", restart.DryStartFailed, 10 * time.Second},
 	} {
