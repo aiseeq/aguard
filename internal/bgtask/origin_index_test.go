@@ -131,9 +131,9 @@ func TestOriginFoundCallRewritten(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "project", "s1.jsonl")
 	cache := &OriginCache{}
-	memoFile(t, path, indexCall(1)+indexResult(1)+indexPad(2*tailSize))
+	memoFile(t, path, indexCall(1)+indexResult(1)+indexPad(1024))
 	memoFind(t, root, indexTask(1), cache, true, "cmd1")
-	memoFile(t, path, indexCall(2)+indexResult(2)+indexPad(2*tailSize))
+	memoFile(t, path, indexCall(2)+indexResult(2)+indexPad(1024))
 	later := time.Now().Add(time.Minute)
 	if err := os.Chtimes(path, later, later); err != nil {
 		t.Fatal(err)

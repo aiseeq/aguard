@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aiseeq/akit/v2/grown"
 	"github.com/aiseeq/akit/v2/transcript/waits"
 )
 
@@ -681,17 +682,19 @@ func (c *scanCache) read(file string, info os.FileInfo, since, now time.Time) (t
 		return transcriptFacts{}, fmt.Errorf("транскрипт: %w", err)
 	}
 	defer f.Close()
-	if same && (info.Size() < c.offset || info.ModTime().Before(c.mtime)) {
-		same = false
+	info, err = f.Stat()
+	if err != nil {
+		return transcriptFacts{}, fmt.Errorf("транскрипт: %w", err)
 	}
 	if same {
-		inode, prefixHash, err := transcriptPrefix(file, c.offset)
+		state, err := grown.Check(f, c.inode, c.offset, func(r io.ReaderAt) (bool, error) {
+			sum, ok, err := tailHash(r, c.offset)
+			return ok && sum == c.prefixHash, err
+		})
 		if err != nil {
 			return transcriptFacts{}, fmt.Errorf("транскрипт: отпечаток: %w", err)
 		}
-		if inode != c.inode || prefixHash != c.prefixHash {
-			same = false
-		}
+		same = state == grown.Appended && !info.ModTime().Before(c.mtime)
 	}
 	if !same {
 		*c = scanCache{pathSession: c.pathSession, path: c.path, file: file, since: since, scan: newScan(since)}
@@ -706,10 +709,15 @@ func (c *scanCache) read(file string, info os.FileInfo, since, now time.Time) (t
 	}
 	c.offset += n
 	c.size, c.mtime = info.Size(), info.ModTime()
-	c.inode, c.prefixHash, err = transcriptPrefix(file, c.offset)
+	c.inode = grown.Inode(info)
+	sum, ok, err := tailHash(f, c.offset)
+	if err == nil && !ok {
+		err = fmt.Errorf("файл короче разобранного: %d", c.offset)
+	}
 	if err != nil {
 		c.scan = nil
 		return transcriptFacts{}, fmt.Errorf("транскрипт: отпечаток: %w", err)
 	}
+	c.prefixHash = sum
 	return c.scan.facts(now), nil
 }

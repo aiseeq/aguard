@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/aiseeq/akit/v2/grown"
 	"github.com/aiseeq/akit/v2/session"
 )
 
@@ -24,6 +25,7 @@ type ownerTranscripts map[string]*ownerTranscript
 
 type ownerTranscript struct {
 	read int64
+	mark grown.Mark
 	keys map[string]bool
 }
 
@@ -84,7 +86,16 @@ func (t ownerTranscripts) scan(path string, keys map[string]bool) (err error) {
 		return err
 	}
 	known := t[path]
-	if known == nil || info.Size() < known.read {
+	if known != nil {
+		state, err := known.mark.Check(f)
+		if err != nil {
+			return err
+		}
+		if state == grown.Rewritten || state == grown.Another {
+			known = nil
+		}
+	}
+	if known == nil {
 		known = &ownerTranscript{keys: map[string]bool{}}
 		t[path] = known
 	}
@@ -115,6 +126,10 @@ func (t ownerTranscripts) scan(path string, keys map[string]bool) (err error) {
 			}
 			kept = copy(buf, data[max(0, len(data)-ownerRecordOverlap):])
 		}
+	}
+	if known.mark, err = grown.Of(f, known.read); err != nil { // cut while it was read: the next check rereads it
+		delete(t, path)
+		return err
 	}
 	maps.Copy(keys, known.keys)
 	return nil

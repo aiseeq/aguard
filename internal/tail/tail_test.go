@@ -86,3 +86,42 @@ func TestOnlyFiltersEarlierGlobFile(t *testing.T) {
 		t.Fatalf("Only events=%+v err=%v", evs, err)
 	}
 }
+
+func TestRenameWithSamePrefixReadsOnlyNewEvents(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "-fixture", "session.jsonl")
+	old := "Xold\n"
+	appendLines(t, path, "Xold")
+	tl := &Tail[ev]{Projects: dir, Parse: func(line []byte) (ev, bool, string, error) {
+		return ev{text: string(line)}, bytes.HasPrefix(line, []byte("X")), "", nil
+	}, Stamp: func(*ev, Source) {}}
+	st := &State{Started: true, Files: map[string]*File{"-fixture/session.jsonl": {Offset: int64(len(old))}}}
+	if _, err := tl.Pass(st); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".new", []byte(old+"Xnew\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".new", path); err != nil {
+		t.Fatal(err)
+	}
+	got, err := tl.Pass(st)
+	if err != nil || len(got) != 1 || got[0].text != "Xnew" {
+		t.Fatalf("rename continuation: events=%+v err=%v", got, err)
+	}
+}
+
+func TestLegacyStateContinuesAndWritesMark(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "-fixture", "session.jsonl")
+	prefix := "Xold\n"
+	appendLines(t, path, "Xold", "Xnew")
+	tl := &Tail[ev]{Projects: dir, Parse: func(line []byte) (ev, bool, string, error) {
+		return ev{text: string(line)}, bytes.HasPrefix(line, []byte("X")), "", nil
+	}, Stamp: func(*ev, Source) {}}
+	st := &State{Started: true, Files: map[string]*File{"-fixture/session.jsonl": {Offset: int64(len(prefix))}}}
+	got, err := tl.Pass(st)
+	if err != nil || len(got) != 1 || got[0].text != "Xnew" || st.Files["-fixture/session.jsonl"].Mark == nil {
+		t.Fatalf("legacy continuation: events=%+v state=%+v err=%v", got, st.Files["-fixture/session.jsonl"], err)
+	}
+}

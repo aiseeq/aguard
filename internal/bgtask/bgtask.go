@@ -31,6 +31,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/akit/v2/atomicfile"
+	"github.com/aiseeq/akit/v2/grown"
 	"github.com/aiseeq/akit/v2/proc"
 	"github.com/aiseeq/akit/v2/secretmask"
 	"github.com/aiseeq/akit/v2/shellcmd"
@@ -179,14 +180,15 @@ type originKey struct {
 type cachedOrigin struct {
 	origin Origin
 	file   string
-	info   os.FileInfo
+	info   os.FileInfo // при последней проверке
+	mark   grown.Mark
 }
 
 // originFile — фоновые вызовы одного транскрипта, прочитанного до offset.
 type originFile struct {
 	info   os.FileInfo
 	offset int64
-	tail   []byte                // последние байты перед offset: по ним видно, что файл переписан на месте
+	mark   grown.Mark
 	calls  map[string]originCall // по id фоновой задачи
 }
 
@@ -196,10 +198,6 @@ type originCall struct {
 	auto  bool
 	at    int64
 }
-
-// tailSize — сколько байт перед смещением сверяется до дочитки. Переписанный файл прошёл бы сверку, только если те же
-// байты кончаются в нём ровно на прежнем смещении.
-const tailSize = 512
 
 // callWindow — вызов ищется сначала в стольких байтах по обе стороны от строки результата, затем по всему файлу.
 const callWindow = 8 << 20
@@ -231,19 +229,29 @@ func (c *OriginCache) origin(key originKey) (Origin, bool, error) {
 	if !ok {
 		return Origin{}, false, nil
 	}
-	info, err := os.Stat(saved.file)
+	f, err := os.Open(saved.file)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return Origin{}, false, fmt.Errorf("транскрипт %s: %w", saved.file, err)
 	}
-	// Транскрипт только дописывается: рост размера — дописка. Уменьшение относительно последней проверки
-	// или смена mtime без роста — перезапись на месте (усечение хвоста), запись сбрасывается.
-	if err == nil && os.SameFile(saved.info, info) && (info.Size() > saved.info.Size() ||
-		info.Size() == saved.info.Size() && info.ModTime().Equal(saved.info.ModTime())) {
-		saved.info = info
-		c.origins[key] = saved
-		o := saved.origin
-		o.Paths = slices.Clone(o.Paths)
-		return o, true, nil
+	if err == nil {
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			return Origin{}, false, fmt.Errorf("транскрипт %s: %w", saved.file, err)
+		}
+		state, err := saved.mark.Check(f)
+		if err != nil {
+			return Origin{}, false, fmt.Errorf("транскрипт %s: %w", saved.file, err)
+		}
+		// Метка видит только последние байты прочитанного. Стал короче или правлен без роста — тоже переписан.
+		if state == grown.Appended && (info.Size() > saved.info.Size() ||
+			info.Size() == saved.info.Size() && info.ModTime().Equal(saved.info.ModTime())) {
+			saved.info = info
+			c.origins[key] = saved
+			o := saved.origin
+			o.Paths = slices.Clone(o.Paths)
+			return o, true, nil
+		}
 	}
 	delete(c.origins, key)
 	delete(c.files, saved.file)
@@ -252,7 +260,7 @@ func (c *OriginCache) origin(key originKey) (Origin, bool, error) {
 
 // index дочитывает транскрипт и возвращает его указатель; файла нет — nil.
 func (c *OriginCache) index(file string, r *lineReader) (*originFile, error) {
-	info, err := os.Stat(file)
+	fh, err := os.Open(file)
 	if errors.Is(err, os.ErrNotExist) {
 		delete(c.files, file)
 		return nil, nil
@@ -260,16 +268,19 @@ func (c *OriginCache) index(file string, r *lineReader) (*originFile, error) {
 	if err != nil {
 		return nil, fmt.Errorf("транскрипт %s: %w", file, err)
 	}
-	f := c.files[file]
-	known := f != nil && os.SameFile(f.info, info) && info.Size() >= f.offset
-	if known && (info.Size() != f.info.Size() || !info.ModTime().Equal(f.info.ModTime())) {
-		tail, err := readTail(file, f.offset)
-		if err != nil {
-			return nil, err
-		}
-		known = bytes.Equal(tail, f.tail)
+	defer fh.Close()
+	info, err := fh.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("транскрипт %s: %w", file, err)
 	}
-	if !known {
+	f := c.files[file]
+	state := grown.Another
+	if f != nil {
+		if state, err = f.mark.Check(fh); err != nil {
+			return nil, fmt.Errorf("транскрипт %s: %w", file, err)
+		}
+	}
+	if state != grown.Appended {
 		f = &originFile{calls: map[string]originCall{}}
 		if c.files == nil {
 			c.files = map[string]*originFile{}
@@ -281,7 +292,7 @@ func (c *OriginCache) index(file string, r *lineReader) (*originFile, error) {
 		return f, nil
 	}
 	parser := transcript.NewParser()
-	f.offset, err = r.each(file, f.offset, math.MaxInt64, []byte(`"backgroundTaskId":"`), func(line []byte, at int64) bool {
+	end, err := r.eachOpen(file, fh, f.offset, info.Size(), []byte(`"backgroundTaskId":"`), func(line []byte, at int64) bool {
 		events, err := parser.Parse(line)
 		if err != nil { //nolint:error-masking,silent-error-handling // битая JSONL строка пропускается; ищем дальше
 			return true
@@ -303,26 +314,12 @@ func (c *OriginCache) index(file string, r *lineReader) (*originFile, error) {
 	if err != nil {
 		return f, err
 	}
-	f.tail, err = readTail(file, f.offset)
-	return f, err
-}
-
-// readTail — до tailSize байт файла перед offset; файл исчез или стал короче — сколько есть.
-func readTail(file string, offset int64) ([]byte, error) {
-	f, err := os.Open(file)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
+	mark, err := grown.Of(fh, end)
 	if err != nil {
-		return nil, fmt.Errorf("транскрипт: %w", err)
+		return f, fmt.Errorf("транскрипт %s: %w", file, err)
 	}
-	defer f.Close()
-	tail := make([]byte, min(offset, tailSize))
-	n, err := f.ReadAt(tail, offset-int64(len(tail)))
-	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("транскрипт %s: %w", file, err)
-	}
-	return tail[:n], nil
+	f.offset, f.mark = end, mark
+	return f, nil
 }
 
 // FindOrigin ищет вызов в беседе из пути вывода и в беседах из снимка процессов задачи; у каждой проверяет
@@ -388,7 +385,7 @@ func FindOrigin(projects string, t *Task, cache *OriginCache) (Origin, error) {
 			}
 			stored := o
 			stored.Paths = slices.Clone(o.Paths)
-			cache.origins[key] = cachedOrigin{origin: stored, file: file, info: f.info}
+			cache.origins[key] = cachedOrigin{origin: stored, file: file, info: f.info, mark: f.mark}
 		}
 		return o, nil
 	}
@@ -473,6 +470,11 @@ func (l *lineReader) each(file string, from, to int64, want []byte, fn func(line
 		return from, fmt.Errorf("транскрипт: %w", err)
 	}
 	defer f.Close()
+	return l.eachOpen(file, f, from, to, want, fn)
+}
+
+// eachOpen — each по уже открытому файлу.
+func (l *lineReader) eachOpen(file string, f *os.File, from, to int64, want []byte, fn func(line []byte, at int64) bool) (int64, error) {
 	if _, err := f.Seek(from, io.SeekStart); err != nil {
 		return from, fmt.Errorf("транскрипт %s: %w", file, err)
 	}

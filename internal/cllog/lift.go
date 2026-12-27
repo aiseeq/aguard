@@ -9,8 +9,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"github.com/aiseeq/akit/v2/grown"
 )
 
 // Restart — cl останавливает claude и поднимает ту же беседу на установленной версии. Строка — «<имя> pid=<N>: » и это.
@@ -96,8 +97,8 @@ type Log struct {
 	mu     sync.Mutex
 	state  TrustState
 	offset int64
-	inode  uint64
 	loaded bool
+	mark   grown.Mark
 }
 
 // Windows — окна доверия и учётки в журнале path.
@@ -141,7 +142,7 @@ func (l *Log) refresh(path string) error {
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		l.state.rotate()
-		l.offset, l.inode, l.loaded = 0, 0, false
+		l.offset, l.loaded, l.mark = 0, false, grown.Mark{}
 		return err
 	}
 	if err != nil {
@@ -152,13 +153,13 @@ func (l *Log) refresh(path string) error {
 	if err != nil {
 		return fmt.Errorf("получить сведения о журнале cl %s: %w", path, err)
 	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return errors.New("inode журнала cl недоступен")
+	state, err := l.mark.Check(f)
+	if err != nil {
+		return fmt.Errorf("проверить журнал cl %s: %w", path, err)
 	}
-	if !l.loaded || l.inode != st.Ino || info.Size() < l.offset {
+	if !l.loaded || state == grown.Rewritten || state == grown.Another {
 		l.state.rotate()
-		l.offset, l.inode, l.loaded = 0, st.Ino, true
+		l.offset, l.loaded = 0, true
 	}
 	from := l.offset
 	tail := from == 0 && info.Size() > journalTail
@@ -179,6 +180,10 @@ func (l *Log) refresh(path string) error {
 			return err
 		}
 		l.offset = info.Size()
+	}
+	if l.mark, err = grown.Of(f, l.offset); err != nil { // обрезан, пока читался: в следующий раз с начала
+		l.loaded = false
+		return fmt.Errorf("отметить журнал cl %s: %w", path, err)
 	}
 	return nil
 }

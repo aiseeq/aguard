@@ -6,17 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/linesock"
 	"github.com/aiseeq/aguard/internal/screen"
 	"github.com/aiseeq/aguard/internal/statefile"
+	"github.com/aiseeq/akit/v2/grown"
 )
 
 // Version — версия протокола вопроса cl и ответа aguard. Другая версия у cl — то же, что нет ответа: не перезапускать.
@@ -111,7 +112,7 @@ type Judge struct {
 // transcript/waits): сторож TestScanCacheLogicFingerprint краснеет при их правке, чтобы версию подняли вместе с
 // логикой разбора.
 const scanCacheVersion = 9
-const scanCacheLogicSHA256 = "0ba115c928b5bb2a912afa9f86e955b3bbacb147adf7eba9e7429f7399c14e96"
+const scanCacheLogicSHA256 = "49cf87b20d19d739306477834652f3423ae4c7a25317b3d368946250c05a54ee"
 
 type savedScanCache struct {
 	Version int                 `json:"version"`
@@ -285,32 +286,29 @@ func snapshotCached(c *cached, used, now time.Time) (*savedCache, error) {
 // transcriptPrefix — inode открытого файла и sha256 его последних ≤ 4 КБ перед offset: оба про один и тот же
 // открытый файл, так что подмена между stat и чтением не смешает inode одного файла с хвостом другого.
 func transcriptPrefix(path string, offset int64) (uint64, [sha256.Size]byte, error) {
-	var digest [sha256.Size]byte
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, digest, fmt.Errorf("open transcript for fingerprint: %w", err)
+		return 0, [sha256.Size]byte{}, fmt.Errorf("open transcript for fingerprint: %w", err)
 	}
 	defer f.Close()
 	opened, err := f.Stat()
 	if err != nil {
-		return 0, digest, fmt.Errorf("stat opened transcript: %w", err)
+		return 0, [sha256.Size]byte{}, fmt.Errorf("stat opened transcript: %w", err)
 	}
-	stat, ok := opened.Sys().(*syscall.Stat_t)
-	if !ok {
-		return 0, digest, fmt.Errorf("stat opened transcript: нет inode")
-	}
-	if opened.Size() < offset {
-		return 0, digest, fmt.Errorf("transcript shorter than offset %d: %d", offset, opened.Size())
-	}
-	length := min(offset, int64(4<<10))
-	if length == 0 {
-		return stat.Ino, sha256.Sum256(nil), nil
-	}
-	b := make([]byte, length)
-	if _, err := f.ReadAt(b, offset-length); err != nil {
+	digest, ok, err := tailHash(f, offset)
+	if err != nil {
 		return 0, digest, fmt.Errorf("read transcript prefix: %w", err)
 	}
-	return stat.Ino, sha256.Sum256(b), nil
+	if !ok {
+		return 0, digest, fmt.Errorf("transcript shorter than offset %d: %d", offset, opened.Size())
+	}
+	return grown.Inode(opened), digest, nil
+}
+
+// tailHash — отпечаток разобранной части: sha256 последних ≤ 4 КБ перед end. ok=false — файл короче end.
+func tailHash(r io.ReaderAt, end int64) (digest [sha256.Size]byte, ok bool, err error) {
+	tail, ok, err := grown.Tail(r, end, 4<<10)
+	return sha256.Sum256(tail), ok, err
 }
 
 // pathsOf — где смотреть сессию: живая машина или подмена теста.

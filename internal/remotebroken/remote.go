@@ -18,6 +18,7 @@ import (
 	"github.com/aiseeq/aguard/internal/bgtask"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/akit/v2/atomicfile"
+	"github.com/aiseeq/akit/v2/grown"
 )
 
 const (
@@ -110,6 +111,7 @@ type summary struct {
 type State struct {
 	Offset    int64              `json:"offset"`
 	Seeded    bool               `json:"seeded"`
+	Mark      *grown.Mark        `json:"mark,omitempty"` // в записях прежних версий метки нет
 	Sent      map[string]sent    `json:"sent,omitempty"`
 	Summaries map[string]summary `json:"summaries,omitempty"`
 }
@@ -193,9 +195,17 @@ func ReadNew(path string, s *State, warn func(error)) ([]Event, error) {
 	}
 	if !s.Seeded {
 		s.Offset, s.Seeded = st.Size(), true
-		return nil, nil
+		return nil, s.mark(f)
 	}
-	if st.Size() < s.Offset {
+	if s.Mark != nil {
+		state, err := s.Mark.Check(f)
+		if err != nil {
+			return nil, fmt.Errorf("проверка журнала graft: %w", err)
+		}
+		if state == grown.Rewritten || state == grown.Another {
+			s.Offset = 0
+		}
+	} else if st.Size() < s.Offset {
 		s.Offset = 0
 	}
 	if _, err := f.Seek(s.Offset, io.SeekStart); err != nil {
@@ -225,7 +235,16 @@ func ReadNew(path string, s *State, warn func(error)) ([]Event, error) {
 			return out, e
 		}
 	}
-	return out, nil
+	return out, s.mark(f)
+}
+
+func (s *State) mark(f *os.File) error {
+	mark, err := grown.Of(f, s.Offset)
+	if err != nil {
+		return fmt.Errorf("метка журнала graft: %w", err)
+	}
+	s.Mark = &mark
+	return nil
 }
 
 // Owner возвращает мастера по worker, затем по сессии Claude Code.

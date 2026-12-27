@@ -129,7 +129,7 @@ func TestLiveKeysReadsTranscriptGrowth(t *testing.T) {
 	split := first + record("222222222222")
 	check(split[:len(split)-20], "111111111111")
 	check(split, "111111111111", "222222222222")
-	check(strings.Repeat("x", 1<<20-30)+record("333333333333")+strings.Repeat("y", 200), "111111111111", "222222222222", "333333333333")
+	check(strings.Repeat("x", 1<<20-30)+record("333333333333")+strings.Repeat("y", 200), "333333333333")
 	check(record("444444444444"), "444444444444")
 	seen = nil
 	check(strings.Repeat("x", 1<<20-30)+record("333333333333"), "333333333333")

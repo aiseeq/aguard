@@ -76,6 +76,42 @@ func TestReadNewTruncationAndBadLine(t *testing.T) {
 	}
 }
 
+func TestReadNewLegacyOffsetAndMark(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "remote.jsonl")
+	line := sample + "\n"
+	if err := os.WriteFile(file, []byte(line+line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := State{Seeded: true, Offset: int64(len(line))}
+	got, err := ReadNew(file, &s, nil)
+	if err != nil || len(got) != 1 || s.Offset != int64(2*len(line)) || s.Mark == nil {
+		t.Fatalf("legacy continuation: events=%d state=%+v err=%v", len(got), s, err)
+	}
+}
+
+func TestReadNewSameLengthRewrite(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "remote.jsonl")
+	first := sample + "\n"
+	if err := os.WriteFile(file, []byte(first), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := State{}
+	if _, err := ReadNew(file, &s, nil); err != nil {
+		t.Fatal(err)
+	}
+	rewritten := strings.Replace(sample, `"task":"exec"`, `"task":"newx"`, 1) + "\n"
+	if len(rewritten) != len(first) {
+		t.Fatal("fixture lengths differ")
+	}
+	if err := os.WriteFile(file, []byte(rewritten), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadNew(file, &s, nil)
+	if err != nil || len(got) != 1 || got[0].Task != "newx" {
+		t.Fatalf("same-size rewrite: events=%+v err=%v", got, err)
+	}
+}
+
 func TestOwnerWorkerSessionAndLead(t *testing.T) {
 	e, _ := Parse([]byte(sample))
 	e.Worker = "job-1"

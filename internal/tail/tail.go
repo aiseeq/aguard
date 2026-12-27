@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/aiseeq/akit/v2/grown"
 )
 
 // File — что известно о транскрипте между проходами.
@@ -24,6 +26,9 @@ type File struct {
 	// лениво, при первом событии файла: пересчёт гигабайт транскриптов на первом проходе не нужен.
 	Lines   int64 `json:"lines,omitempty"`
 	Counted bool  `json:"counted,omitempty"`
+	// Mark — метка прочитанного до Offset; в записях прежних версий её нет. Без inode: транскрипт, заменённый через
+	// rename с тем же началом, читается дальше, а не заново.
+	Mark *grown.Mark `json:"mark,omitempty"`
 }
 
 // Source — откуда событие: файл, сессия, имя сессии и номер строки (с 1; 0 — не считали).
@@ -122,19 +127,31 @@ func (f file) project() string { return strings.SplitN(f.rel, string(filepath.Se
 
 // read — события, дописанные после s.Offset. Смещение двигается до конца последней целой строки, имя сессии обновляется.
 func (t *Tail[E]) read(f file, s *File) ([]E, error) {
-	if f.size < s.Offset { // файл переписан короче: читать заново с начала
-		s.Offset, s.Lines, s.Counted = 0, 0, false
-	}
-	from := s.Offset
-	if f.size <= from {
-		return nil, nil
-	}
 	fh, err := os.Open(f.path)
 	if err != nil {
 		return nil, fmt.Errorf("транскрипт: %w", err)
 	}
 	defer fh.Close()
-	sc := bufio.NewScanner(io.NewSectionReader(fh, from, f.size-from))
+	info, err := fh.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("транскрипт: %w", err)
+	}
+	rewritten := info.Size() < s.Offset
+	if s.Mark != nil {
+		state, err := s.Mark.Check(fh)
+		if err != nil {
+			return nil, fmt.Errorf("транскрипт: %w", err)
+		}
+		rewritten = state == grown.Rewritten
+	}
+	if rewritten { // читать заново с начала
+		s.Offset, s.Lines, s.Counted, s.Mark = 0, 0, false, nil
+	}
+	from := s.Offset
+	if s.Mark != nil && info.Size() == from {
+		return nil, nil
+	}
+	sc := bufio.NewScanner(io.NewSectionReader(fh, from, info.Size()-from))
 	sc.Buffer(make([]byte, 0, 1<<16), 64<<20) // строки с результатами инструментов бывают в десятки мегабайт
 	sc.Split(scanFullLines)
 	var out []E
@@ -171,7 +188,12 @@ func (t *Tail[E]) read(f file, s *File) ([]E, error) {
 	if err := sc.Err(); err != nil {
 		return nil, fmt.Errorf("транскрипт %s: %w", f.rel, err)
 	}
-	s.Name, s.Offset = name, pos
+	mark, err := grown.Of(fh, pos)
+	if err != nil {
+		return nil, fmt.Errorf("транскрипт: %w", err)
+	}
+	mark.Inode = 0
+	s.Name, s.Offset, s.Mark = name, pos, &mark
 	s.Lines, s.Counted = ln.base+n, ln.known
 	if bad > 0 {
 		return out, fmt.Errorf("транскрипт %s: строк не JSON %d", f.rel, bad)
