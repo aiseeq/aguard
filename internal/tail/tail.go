@@ -128,6 +128,9 @@ func (f file) project() string { return strings.SplitN(f.rel, string(filepath.Se
 // read — события, дописанные после s.Offset. Смещение двигается до конца последней целой строки, имя сессии обновляется.
 func (t *Tail[E]) read(f file, s *File) ([]E, error) {
 	fh, err := os.Open(f.path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil // удалили между списком и чтением
+	}
 	if err != nil {
 		return nil, fmt.Errorf("транскрипт: %w", err)
 	}
@@ -136,15 +139,15 @@ func (t *Tail[E]) read(f file, s *File) ([]E, error) {
 	if err != nil {
 		return nil, fmt.Errorf("транскрипт: %w", err)
 	}
-	rewritten := info.Size() < s.Offset
+	mark := grown.Mark{End: s.Offset} // запись прежней версии — без отпечатка
 	if s.Mark != nil {
-		state, err := s.Mark.Check(fh)
-		if err != nil {
-			return nil, fmt.Errorf("транскрипт: %w", err)
-		}
-		rewritten = state == grown.Rewritten
+		mark = *s.Mark
 	}
-	if rewritten { // читать заново с начала
+	state, err := mark.Check(fh)
+	if err != nil {
+		return nil, fmt.Errorf("транскрипт: %w", err)
+	}
+	if state == grown.Rewritten { // читать заново с начала
 		s.Offset, s.Lines, s.Counted, s.Mark = 0, 0, false, nil
 	}
 	from := s.Offset
@@ -188,7 +191,7 @@ func (t *Tail[E]) read(f file, s *File) ([]E, error) {
 	if err := sc.Err(); err != nil {
 		return nil, fmt.Errorf("транскрипт %s: %w", f.rel, err)
 	}
-	mark, err := grown.Of(fh, pos)
+	mark, err = grown.Of(fh, pos)
 	if err != nil {
 		return nil, fmt.Errorf("транскрипт: %w", err)
 	}

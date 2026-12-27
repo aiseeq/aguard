@@ -197,15 +197,15 @@ func ReadNew(path string, s *State, warn func(error)) ([]Event, error) {
 		s.Offset, s.Seeded = st.Size(), true
 		return nil, s.mark(f)
 	}
+	mark := grown.Mark{End: s.Offset} // запись прежней версии — без отпечатка
 	if s.Mark != nil {
-		state, err := s.Mark.Check(f)
-		if err != nil {
-			return nil, fmt.Errorf("проверка журнала graft: %w", err)
-		}
-		if state == grown.Rewritten || state == grown.Another {
-			s.Offset = 0
-		}
-	} else if st.Size() < s.Offset {
+		mark = *s.Mark
+	}
+	state, err := mark.Check(f)
+	if err != nil {
+		return nil, fmt.Errorf("проверка журнала graft: %w", err)
+	}
+	if state == grown.Rewritten || state == grown.Another {
 		s.Offset = 0
 	}
 	if _, err := f.Seek(s.Offset, io.SeekStart); err != nil {

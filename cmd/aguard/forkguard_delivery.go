@@ -16,6 +16,7 @@ import (
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/forkguard"
+	"github.com/aiseeq/aguard/internal/unitname"
 	"github.com/aiseeq/akit/v2/atomicfile"
 	"github.com/aiseeq/akit/v2/filelock"
 	"github.com/aiseeq/akit/v2/proc"
@@ -670,7 +671,7 @@ func forkguardPCWorkerTaskID(unit string, descriptions ...string) (string, bool)
 
 func isPCWorkerScope(unit string) bool {
 	name := cpuwatch.UnescapeUnit(unit)
-	return forkguard.PCWorkerID(name) != "" || isForkguardWorkerCommandScope(name)
+	return forkguard.PCWorkerID(name) != "" || unitname.IsCommandScope(name)
 }
 
 func isForkguardGraftHeavyScope(unit string) bool {

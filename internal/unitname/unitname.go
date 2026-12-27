@@ -43,7 +43,7 @@ func FighterIDs(unit string) []string {
 	return ids
 }
 
-// IsWorkerScope recognizes worker scopes used for resource attribution, including legacy descriptions.
+// IsWorkerScope recognizes any worker-*.scope for resource attribution, also the names proc.ParseUnitName leaves unknown.
 func IsWorkerScope(unit string) bool {
 	unit = proc.UnescapeUnit(unit)
 	return strings.HasPrefix(unit, "worker-") && strings.HasSuffix(unit, ".scope")

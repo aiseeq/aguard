@@ -491,7 +491,7 @@ func descendantsFull(proc string, pid int) ([]string, error) {
 func parseStat(stat string) (string, int, error) {
 	st, err := proc.ParseStat(stat)
 	if err != nil {
-		return "", 0, err
+		return "", 0, fmt.Errorf("разбор stat: %w", err)
 	}
 	return st.Comm, st.Ppid, nil
 }

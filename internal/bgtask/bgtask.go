@@ -315,7 +315,8 @@ func (c *OriginCache) index(file string, r *lineReader) (*originFile, error) {
 		return f, err
 	}
 	mark, err := grown.Of(fh, end)
-	if err != nil {
+	if err != nil { // обрезан, пока читался: найденные вызовы могли быть в исчезнувшей части
+		delete(c.files, file)
 		return f, fmt.Errorf("транскрипт %s: %w", file, err)
 	}
 	f.offset, f.mark = end, mark

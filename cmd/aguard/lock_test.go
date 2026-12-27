@@ -51,7 +51,7 @@ func TestCodexLockBusy(t *testing.T) {
 	testutil.HoldLock(t, path, syscall.LOCK_EX|syscall.LOCK_NB)
 }
 
-// Срок вышел — «идёт другой замер», отмена команды — её ошибка, файл замка доступен другим учёткам.
+// Срок вышел — «идёт другой замер», отмена команды — её ошибка.
 func TestBenchLock(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "bench.lock")
 	lock := func(ctx context.Context, wait time.Duration) error {

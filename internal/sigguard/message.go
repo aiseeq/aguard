@@ -55,12 +55,12 @@ func workerStopHint(denies []Deny) string {
 		if d.Kind != "signal" {
 			continue
 		}
-		targetIDs := fighterJobIDs(d.TargetUnit)
+		targetIDs := unitname.FighterIDs(d.TargetUnit)
 		if len(targetIDs) == 0 {
 			continue
 		}
 		targetID := targetIDs[0]
-		senderIDs := fighterJobIDs(d.Unit)
+		senderIDs := unitname.FighterIDs(d.Unit)
 		if len(senderIDs) > 0 && slices.Contains(senderIDs, targetID) {
 			continue
 		}
@@ -68,8 +68,6 @@ func workerStopHint(denies []Deny) string {
 	}
 	return ""
 }
-
-func fighterJobIDs(unit string) []string { return unitname.FighterIDs(unit) }
 
 type sigguardKindTotal struct {
 	kind, arg, label string

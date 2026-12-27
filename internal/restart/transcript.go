@@ -687,14 +687,10 @@ func (c *scanCache) read(file string, info os.FileInfo, since, now time.Time) (t
 		return transcriptFacts{}, fmt.Errorf("транскрипт: %w", err)
 	}
 	if same {
-		state, err := grown.Check(f, c.inode, c.offset, func(r io.ReaderAt) (bool, error) {
-			sum, ok, err := tailHash(r, c.offset)
-			return ok && sum == c.prefixHash, err
-		})
-		if err != nil {
+		if same, err = parsedPartHolds(f, c.inode, c.offset, c.prefixHash); err != nil {
 			return transcriptFacts{}, fmt.Errorf("транскрипт: отпечаток: %w", err)
 		}
-		same = state == grown.Appended && !info.ModTime().Before(c.mtime)
+		same = same && !info.ModTime().Before(c.mtime)
 	}
 	if !same {
 		*c = scanCache{pathSession: c.pathSession, path: c.path, file: file, since: since, scan: newScan(since)}

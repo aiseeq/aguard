@@ -26,22 +26,7 @@ type GrowingReader struct {
 // CheckGrowingReader проверяет, что дописанный файл читается дальше с прежнего места, а переписанный — заново целиком.
 func CheckGrowingReader(t *testing.T, r GrowingReader) {
 	t.Helper()
-	write := func(t *testing.T, path string, at time.Time, records ...int) {
-		t.Helper()
-		var text strings.Builder
-		for _, n := range records {
-			text.WriteString(r.Line(n))
-		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(text.String()), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(path, at, at); err != nil {
-			t.Fatal(err)
-		}
-	}
+	t.Run("последняя строка не дописана", r.checkPartLine)
 	for name, c := range map[string]struct {
 		text   []int
 		way    string // "" — правка на месте, remove — файл создан заново, rename — подставлен готовый
@@ -60,10 +45,10 @@ func CheckGrowingReader(t *testing.T, r GrowingReader) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, r.Rel)
 			at := time.Now().Add(-time.Hour)
-			write(t, path, at)
+			r.write(t, path, at, "")
 			read := r.Open(t, dir)
 			read()
-			write(t, path, at.Add(time.Second), 1, 2)
+			r.write(t, path, at.Add(time.Second), "", 1, 2)
 			if got := read(); !slices.Equal(got, []int{1, 2}) {
 				t.Fatalf("первые записи: %v", got)
 			}
@@ -76,7 +61,7 @@ func CheckGrowingReader(t *testing.T, r GrowingReader) {
 			case "rename":
 				target += ".new"
 			}
-			write(t, target, at.Add(2*time.Second), c.text...)
+			r.write(t, target, at.Add(2*time.Second), "", c.text...)
 			if target != path {
 				if err := os.Rename(target, path); err != nil {
 					t.Fatal(err)
@@ -93,5 +78,46 @@ func CheckGrowingReader(t *testing.T, r GrowingReader) {
 				t.Errorf("повторный проход: %v", got)
 			}
 		})
+	}
+}
+
+func (r GrowingReader) checkPartLine(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, r.Rel)
+	at := time.Now().Add(-time.Hour)
+	r.write(t, path, at, "", 1)
+	read := r.Open(t, dir)
+	read()
+	last := r.Line(3)
+	r.write(t, path, at.Add(time.Second), last[:len(last)/2], 1, 2)
+	first, second := []int{2}, []int{3}
+	if r.Whole {
+		first, second = []int{1, 2}, []int{1, 2, 3}
+	}
+	if got := read(); !slices.Equal(got, first) {
+		t.Errorf("до конца строки: %v, ждали %v", got, first)
+	}
+	r.write(t, path, at.Add(2*time.Second), "", 1, 2, 3)
+	if got := read(); !slices.Equal(got, second) {
+		t.Errorf("после конца строки: %v, ждали %v", got, second)
+	}
+}
+
+// write кладёт в path записи с номерами records и следом part — начало ещё не дописанной строки.
+func (r GrowingReader) write(t *testing.T, path string, at time.Time, part string, records ...int) {
+	t.Helper()
+	var text strings.Builder
+	for _, n := range records {
+		text.WriteString(r.Line(n))
+	}
+	text.WriteString(part)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(text.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, at, at); err != nil {
+		t.Fatal(err)
 	}
 }

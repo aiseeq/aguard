@@ -488,7 +488,7 @@ func (a *app) forkguardLogUnsentLetters(unsent int) {
 func (a *app) forkguardHandleDecision(ctx context.Context, c *config.ForkguardConfig, d *forkguard.Decision, attempts map[string]int, active, disappeared map[string]bool, mu *sync.Mutex) {
 	d.Hard = c.Hard
 	key := fmt.Sprintf("%s/%d", d.Unit.Name, d.Unit.Inode)
-	if isForkguardWorkerCommandScope(d.Unit.Name) {
+	if unitname.IsCommandScope(d.Unit.Name) {
 		a.forkguardHandleCommandScope(c, d, key, disappeared, mu)
 		return
 	}
@@ -663,7 +663,7 @@ func (a *app) forkguardLetter(d forkguard.Decision, outcome, lead string) {
 	switch {
 	case isForkguardAgentScope(d.Unit.Name):
 		alive, to, _ = a.forkguardAgentRecipient(d)
-	case isForkguardWorkerCommandScope(d.Unit.Name):
+	case unitname.IsCommandScope(d.Unit.Name):
 		alive, to, _ = a.forkguardCommandRecipient(d, lead)
 	case isForkguardWorker(d.Unit.Name):
 		alive, to, _ = a.forkguardWorkerRecipient(d)
@@ -964,8 +964,6 @@ func isForkguardAgentScope(name string) bool {
 	return proc.ParseUnitName(name).Kind == proc.UnitAgentSession
 }
 
-func isForkguardWorkerCommandScope(name string) bool { return unitname.IsCommandScope(name) }
-
 type forkProc struct {
 	ppid      int
 	name      string
@@ -1084,7 +1082,7 @@ func truncateForkguardStderr(s string) string {
 func parseForkProc(raw string) (forkProc, error) {
 	st, err := proc.ParseStatBytes([]byte(raw))
 	if err != nil {
-		return forkProc{}, err
+		return forkProc{}, fmt.Errorf("parse proc stat: %w", err)
 	}
 	if st.Threads < 1 {
 		return forkProc{}, fmt.Errorf("invalid proc stat num_threads %d", st.Threads)

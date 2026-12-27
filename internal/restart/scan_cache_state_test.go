@@ -2,6 +2,7 @@ package restart
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/statefile"
+	"github.com/aiseeq/akit/v2/grown"
 )
 
 func TestScanCacheContinueMatchesFullScan(t *testing.T) {
@@ -538,4 +540,22 @@ func TestScanFeedReportsTasksError(t *testing.T) {
 	if err := scan.line([]byte(line)); err == nil || !strings.Contains(err.Error(), "фоновые задачи") {
 		t.Fatalf("ошибка разбора задач: %v; строка %s", err, line)
 	}
+}
+
+// transcriptPrefix — inode и отпечаток, с которыми разбор до offset лежит в сохранённом кеше.
+func transcriptPrefix(path string, offset int64) (uint64, [sha256.Size]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, [sha256.Size]byte{}, fmt.Errorf("open transcript: %w", err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return 0, [sha256.Size]byte{}, err
+	}
+	digest, ok, err := tailHash(f, offset)
+	if err == nil && !ok {
+		err = fmt.Errorf("transcript shorter than offset %d", offset)
+	}
+	return grown.Inode(info), digest, err
 }

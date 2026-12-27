@@ -31,6 +31,7 @@ const loadLimitRetryInterval = 10 * time.Minute
 
 // graftJournalTimeout — срок чтения журнала graft: сутки читаются за секунду, две недели — за шесть (26.12.2026).
 var graftJournalTimeout = time.Minute
+
 const loadLimitEpisodeGap = 2 * time.Minute
 
 type loadLimitDay struct {

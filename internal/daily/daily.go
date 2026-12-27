@@ -155,7 +155,7 @@ func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 // compress сжимает файл дня в .gz и удаляет исходный. День уже сжат (записи пришли задним числом) — к прежнему сжатому
 // добавляется ещё один член gzip: gzip.Reader читает такие файлы целиком. День заменяется целым файлом: дописанный на
 // месте при нехватке места остался бы с половиной члена и дальше неё не читался. Сбой между заменой и удалением .jsonl
-// даст повтор записей при следующем сжатии — лучше повтор, чем потеря.
+// даст повтор записей при следующем сжатии — лучше повтор, чем потеря. Новый файл сброшен на диск до удаления .jsonl.
 func compress(path string) error {
 	in, err := os.Open(path)
 	if err != nil {
@@ -170,7 +170,7 @@ func compress(path string) error {
 	if err == nil {
 		defer packed.Close()
 	}
-	err = atomicfile.WriteFunc(gz, 0o600, func(w io.Writer) error {
+	err = atomicfile.WriteFuncSync(gz, 0o600, func(w io.Writer) error {
 		if packed != nil {
 			if _, err := io.Copy(w, packed); err != nil {
 				return err

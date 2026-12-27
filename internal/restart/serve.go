@@ -112,7 +112,7 @@ type Judge struct {
 // transcript/waits): сторож TestScanCacheLogicFingerprint краснеет при их правке, чтобы версию подняли вместе с
 // логикой разбора.
 const scanCacheVersion = 9
-const scanCacheLogicSHA256 = "49cf87b20d19d739306477834652f3423ae4c7a25317b3d368946250c05a54ee"
+const scanCacheLogicSHA256 = "75fef11b1c74c8bc49c416cc5e22756f2e590214bc59be64b2e3d933eed3034f"
 
 type savedScanCache struct {
 	Version int                 `json:"version"`
@@ -193,22 +193,20 @@ func restoreSavedCache(entry *savedCache, now time.Time) (*cached, bool, error) 
 	if !validSavedCache(entry, now) {
 		return nil, false, nil
 	}
-	stamp, err := statefile.FileStampOf(entry.File)
+	f, err := os.Open(entry.File)
+	if err != nil {
+		return nil, false, fmt.Errorf("open transcript: %w", err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil {
 		return nil, false, fmt.Errorf("stat transcript %s: %w", entry.File, err)
 	}
-	if !stamp.Exists {
-		return nil, false, os.ErrNotExist
-	}
-	if stamp.Size < entry.Size || stamp.Mtime < entry.Mtime.UnixNano() {
+	if info.ModTime().Before(entry.Mtime) {
 		return nil, false, nil
 	}
-	inode, prefixHash, err := transcriptPrefix(entry.File, entry.Offset)
-	if err != nil {
-		return nil, false, fmt.Errorf("read transcript prefix %s: %w", entry.File, err)
-	}
-	if inode != entry.Inode || prefixHash != entry.PrefixHash {
-		return nil, false, nil
+	if holds, err := parsedPartHolds(f, entry.Inode, entry.Offset, entry.PrefixHash); err != nil || !holds {
+		return nil, false, err
 	}
 	scan := scanFromState(entry.Scan)
 	if scan.uses == nil || scan.pending == nil || scan.tasks == nil || scan.crons == nil || scan.oldCronDeletes == nil || scan.fired == nil {
@@ -283,26 +281,16 @@ func snapshotCached(c *cached, used, now time.Time) (*savedCache, error) {
 		PrefixHash: s.prefixHash, Scan: scanState}, nil
 }
 
-// transcriptPrefix — inode открытого файла и sha256 его последних ≤ 4 КБ перед offset: оба про один и тот же
-// открытый файл, так что подмена между stat и чтением не смешает inode одного файла с хвостом другого.
-func transcriptPrefix(path string, offset int64) (uint64, [sha256.Size]byte, error) {
-	f, err := os.Open(path)
+// parsedPartHolds — разобранная часть транскрипта на месте: файл тот же, не короче offset, и отпечаток перед ним прежний.
+func parsedPartHolds(f *os.File, inode uint64, offset int64, prefix [sha256.Size]byte) (bool, error) {
+	state, err := grown.Check(f, inode, offset, func(r io.ReaderAt) (bool, error) {
+		sum, ok, err := tailHash(r, offset)
+		return ok && sum == prefix, err
+	})
 	if err != nil {
-		return 0, [sha256.Size]byte{}, fmt.Errorf("open transcript for fingerprint: %w", err)
+		return false, fmt.Errorf("transcript prefix: %w", err)
 	}
-	defer f.Close()
-	opened, err := f.Stat()
-	if err != nil {
-		return 0, [sha256.Size]byte{}, fmt.Errorf("stat opened transcript: %w", err)
-	}
-	digest, ok, err := tailHash(f, offset)
-	if err != nil {
-		return 0, digest, fmt.Errorf("read transcript prefix: %w", err)
-	}
-	if !ok {
-		return 0, digest, fmt.Errorf("transcript shorter than offset %d: %d", offset, opened.Size())
-	}
-	return grown.Inode(opened), digest, nil
+	return state == grown.Appended, nil
 }
 
 // tailHash — отпечаток разобранной части: sha256 последних ≤ 4 КБ перед end. ok=false — файл короче end.
