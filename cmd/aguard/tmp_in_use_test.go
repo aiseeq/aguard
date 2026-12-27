@@ -104,7 +104,7 @@ func TestTmpInUseFindsOpenFileAndUnixListenerThenReleases(t *testing.T) {
 		Owner: &record.Owner{Proc: record.Proc{Pid: child.Process.Pid}, Session: &record.Session{Pid: child.Process.Pid, Name: "creator", ProcStart: "1"}}},
 		Class: policy.ClassSession, OwnerKey: "owner"}
 	groups := []policy.Group{{Key: "owner", Items: []policy.Item{item}}}
-	markTmpHolders(groups, holders)
+	markTmpHolders(groups, holders, nil)
 	c := policy.Default(t.TempDir())
 	c.Lead = "lead"
 	c.Escalation.After = 1
@@ -137,7 +137,7 @@ func TestTmpInUseFindsOpenFileAndUnixListenerThenReleases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	markTmpHolders(groups, holders)
+	markTmpHolders(groups, holders, nil)
 	if groups[0].Items[0].Busy {
 		t.Fatal("запись всё ещё занята после завершения процесса")
 	}
@@ -496,7 +496,7 @@ func TestTmpGraftMergeReusedPid(t *testing.T) {
 	}
 }
 
-// Владельца не проверить (негодный файл, ссылка, нет времени загрузки) — папка не занята, а в журнале одна строка на причину.
+// Владельца не проверить (метка негодная, недописанная, закрытая или ссылка, /proc не читается) — папка не занята, а в журнале одна строка на причину.
 func TestTmpGraftMergeOwnerWarnsOnce(t *testing.T) {
 	boot := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
 	procRoot, root := t.TempDir(), t.TempDir()
@@ -508,7 +508,11 @@ func TestTmpGraftMergeOwnerWarnsOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	cut := fakeGraftMerge(t, root, "4", "4243\n/repo/.git", boot.Add(time.Hour))
-	groups := []policy.Group{{Items: []policy.Item{bad, good, link, cut}}}
+	closed := fakeGraftMerge(t, root, "5", "4243\n/repo/.git\n", boot.Add(time.Hour))
+	if err := os.Chmod(filepath.Join(closed.Entry.Path, ".graft-merge-owner"), 0); err != nil {
+		t.Fatal(err)
+	}
+	groups := []policy.Group{{Items: []policy.Item{bad, good, link, cut, closed}}}
 	a, log := quietObservedApp(t)
 	cfg := policy.Default(t.TempDir())
 	pass := func(want int) {
@@ -521,21 +525,34 @@ func TestTmpGraftMergeOwnerWarnsOnce(t *testing.T) {
 			t.Fatalf("строк %d, ждали %d: %s", got, want, log)
 		}
 	}
-	pass(3)
+	pass(4)
+	first := log.String()
 	if groups[0].Items[0].Busy || !groups[0].Items[1].Busy || groups[0].Items[2].Busy {
 		t.Fatalf("занятость: %+v", groups[0].Items)
 	}
 	action := func(it policy.Item, unverified bool) {
 		t.Helper()
-		msg := cfg.Message(&policy.Summary{Lines: []policy.Line{{Item: it}}}, time.Now(), false)
+		msg := cfg.Message(&policy.Summary{Lines: []policy.Line{{Item: it, Rel: policy.RelNoCreator}}}, time.Now(), false)
 		if strings.Contains(msg, "убедиться, что graft merge в ней не идёт, потом убрать") != unverified || unverified && strings.Contains(msg, "rm -rf") {
 			t.Fatalf("владелец не проверен = %v, сводка: %s", unverified, msg)
 		}
 	}
-	for i, unverified := range []bool{true, false, true, true} {
+	for i, unverified := range []bool{true, false, true, true, true} {
 		action(groups[0].Items[i], unverified)
 	}
 	pass(0)
+	if !strings.Contains(first, bad.Entry.Path) {
+		t.Fatalf("журнал не называет папку: %s", first)
+	}
+	stat := filepath.Join(procRoot, "4243", "stat")
+	if err := os.Chmod(stat, 0); err != nil {
+		t.Fatal(err)
+	}
+	pass(1)
+	action(groups[0].Items[1], true)
+	if err := os.Chmod(stat, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(procRoot, "stat"), []byte("cpu 1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -546,6 +563,28 @@ func TestTmpGraftMergeOwnerWarnsOnce(t *testing.T) {
 	}
 	pass(0)
 	action(groups[0].Items[0], false) // метки нет — обычный порядок
+}
+
+// Обход /proc сорвался — метки graft merge всё равно проверены: живое слияние занято, непроверенное — без готового rm.
+func TestTmpGraftMergeOwnerWithoutProcWalk(t *testing.T) {
+	boot := time.Now().Add(-2 * time.Hour).Truncate(time.Second)
+	procRoot, root := t.TempDir(), t.TempDir()
+	fakeGraftProc(t, procRoot, 4243, "graft", boot, 3500)
+	if err := os.MkdirAll(filepath.Join(procRoot, "net", "unix"), 0o700); err != nil { // папка вместо файла: не прочитать
+		t.Fatal(err)
+	}
+	groups := []policy.Group{{Items: []policy.Item{
+		fakeGraftMerge(t, root, "1", "4243\n/repo/.git\n350000\n", boot),
+		fakeGraftMerge(t, root, "2", "мусор\n", boot),
+	}}}
+	a, log := quietObservedApp(t)
+	a.markTmpHoldersExceptRoot(procRoot, groups, varTmpRoot)
+	if !strings.Contains(log.String(), "занятость записей не проверена") {
+		t.Fatalf("обход не сорвался: %s", log)
+	}
+	if live, broken := groups[0].Items[0], groups[0].Items[1]; !live.Busy || broken.Busy || broken.OwnerUnverified == nil {
+		t.Fatalf("живое: %+v\nнепроверенное: %+v", live, broken)
+	}
 }
 
 type tmpCreatorLive struct{ tmpInUseLive }

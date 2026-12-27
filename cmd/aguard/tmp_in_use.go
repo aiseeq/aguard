@@ -346,12 +346,13 @@ func tmpPathIsClean(path string) bool {
 	return true
 }
 
-func markTmpHolders(groups []policy.Group, holders map[string]tmpHolder) {
+func markTmpHolders(groups []policy.Group, holders map[string]tmpHolder, unverified map[string]error) {
 	for gi := range groups {
 		for ii := range groups[gi].Items {
 			it := &groups[gi].Items[ii]
-			it.Busy, it.BusyCommand, it.BusyPid = false, "", 0
-			if h, ok := holders[filepath.Clean(it.Entry.Path)]; ok {
+			path := filepath.Clean(it.Entry.Path)
+			it.Busy, it.BusyCommand, it.BusyPid, it.OwnerUnverified = false, "", 0, unverified[path]
+			if h, ok := holders[path]; ok {
 				it.Busy, it.BusyCommand, it.BusyPid = true, h.command, h.pid
 			}
 		}
@@ -380,17 +381,11 @@ func (a *app) markTmpHoldersExceptRoot(procRoot string, groups []policy.Group, e
 	holders, _, err := findTmpHolders(procRoot, entries, "")
 	if err != nil {
 		a.warn("tmp", "занятость записей не проверена", "err", err)
-		return
+		holders = map[string]tmpHolder{} // метки graft merge от обхода не зависят
 	}
 	unverified := addGraftMergeHolders(procRoot, entries, holders)
 	a.warnMergeOwners(unverified)
-	markTmpHolders(groups, holders)
-	for gi := range groups {
-		for ii := range groups[gi].Items {
-			it := &groups[gi].Items[ii]
-			it.OwnerUnverified = unverified[filepath.Clean(it.Entry.Path)]
-		}
-	}
+	markTmpHolders(groups, holders, unverified)
 }
 
 // warnMergeOwners — строка о непроверенном владельце при смене причины: проход частый.
