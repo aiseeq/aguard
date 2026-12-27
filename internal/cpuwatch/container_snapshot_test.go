@@ -242,6 +242,16 @@ func TestRemoteContainerConfiguredMaster(t *testing.T) {
 	}
 }
 
+// Доля CPU контейнера требует имён только в перегрузку: иначе docker спрашивали бы на каждом проходе.
+func TestHasContainersByCPUShare(t *testing.T) {
+	for load, want := range map[float64]bool{1: false, 100: true} {
+		s := &Sample{Load1: load, Threads: 4, OverloadRatio: 1.5, CPULoads: []Load{{Owner: Owner{Kind: KindDocker, Label: boxID}}}}
+		if got := s.HasContainers(); got != want {
+			t.Errorf("load average %v: %v, ждали %v", load, got, want)
+		}
+	}
+}
+
 // Папка compose вне известных проектов, но в репозитории PC, — проект этого репозитория.
 func TestRemoteContainerComposeRepository(t *testing.T) {
 	r := boxResolver(t)
