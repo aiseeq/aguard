@@ -81,7 +81,6 @@ type Process struct {
 	StartedAt    time.Time
 	Age          time.Duration
 	CPU          float64
-	ChildCPU     float64
 	Rchar, Wchar int64
 	IOKnown      bool
 	Cmdline      string
@@ -146,7 +145,7 @@ func readProcessStat(dir string, boot, now time.Time) (Process, bool, error) {
 	}
 	started := boot.Add(time.Duration(start) * time.Second / 100)
 	p := Process{Task: Task{Pid: pid, Comm: parsed.Comm}, Start: start, StartedAt: started, Age: now.Sub(started),
-		CPU: float64(parsed.UTime+parsed.STime) / 100, ChildCPU: float64(parsed.CUTime+parsed.CSTime) / 100}
+		CPU: float64(parsed.UTime+parsed.STime) / 100}
 	return p, true, nil
 }
 
@@ -259,6 +258,7 @@ type Sample struct {
 	Underload     UnderloadSample
 	UnderloadErr  error
 	Processes     []Process
+	Docker        Docker  // контейнеры и их клиенты; пусто, если контейнера в замере нет
 	CPULoads      []Load  // доли владельцев по usage_usec за предыдущий фактический интервал
 	OverloadRatio float64 // множитель порога из настройки cpu
 	CPUTracking   bool
@@ -424,8 +424,12 @@ func claudePid(s string) (int, error) {
 	return n, nil
 }
 
+// dockerPSSeconds — срок docker ps на PC; весь замер PC ограничен вызовом ssh.
+const dockerPSSeconds = "2"
+
 // RemoteScript — замер чужой машины одним вызовом ssh: файлы ReadLoad разделами «##<файл>», а с аргументом tasks
 // (`sh -s tasks`) — ещё и готовые потоки и метрики процесса построчно. Аргументы ограничены 300 байтами.
+// Когда среди готовых потоков есть контейнер, раздел ##docker отдаёт имена контейнеров и живых клиентов docker.
 // Разбирает ParseRemote.
 const RemoteScript = `for f in stat loadavg; do echo "##$f"; cat /proc/$f; done
 echo '##underload/v3'
@@ -459,14 +463,19 @@ PY
 printf '\n##tasks\n'
 [ "$1" = tasks ] && hz=$(getconf CLK_TCK 2>/dev/null) && [ -n "$hz" ] || hz=100
 [ "$1" = tasks ] && up=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)
-[ "$1" = tasks ] && grep -l ') R ' /proc/[0-9]*/task/[0-9]*/stat 2>/dev/null | cut -d/ -f3 | sort | uniq -c | while read -r n p; do
-	c=$(tr '\t\n' '  ' </proc/$p/comm 2>/dev/null) || continue
+gitroot() {
+	case "$1" in /*) d=$1 ;; *) return ;; esac
+	while [ "$d" != / ] && [ ! -e "$d/.git" ]; do d=${d%/*}; [ -n "$d" ] || d=/; done; [ -e "$d/.git" ] && printf '%s' "$d"
+}
+row() {
+	n=$1; p=$2
+	c=$(tr '\t\n' '  ' </proc/$p/comm 2>/dev/null) || return
 	c=${c% }
 	g=$(sed -n 's/^0:://p' /proc/$p/cgroup 2>/dev/null)
 	e=$(tr '\0' '\n' </proc/$p/environ 2>/dev/null)
 	cl=$(printf '%s\n' "$e" | sed -n 's/^CLAUDE_PID=//p')
 	ss=$(printf '%s\n' "$e" | sed -n 's/^SSH_CONNECTION=//p')
-	st=$(cat /proc/$p/stat 2>/dev/null) || continue
+	st=$(cat /proc/$p/stat 2>/dev/null) || return
 	x=${st##*) }
 	set -- $x
 	ut=${12}; sy=${13}; start=${20}
@@ -486,7 +495,7 @@ printf '\n##tasks\n'
 		cwd=$(readlink -n /proc/$p/cwd 2>/dev/null)
 		if [ -n "$XDG_RUNTIME_DIR" ] && [ -n "$scope" ]; then kind=$(cat "$XDG_RUNTIME_DIR/graft/heavy/$scope" 2>/dev/null | tr '\t\n' '  '); fi
 		if [ -n "$cwd" ]; then
-			d=$cwd; while [ "$d" != / ] && [ ! -e "$d/.git" ]; do d=${d%/*}; [ -n "$d" ] || d=/; done; [ -e "$d/.git" ] && root=$d
+			root=$(gitroot "$cwd")
 		fi
 		cwdout=$(printf '%s' "$cwd" | tr '\t\n' '  ')
 		rootout=$(printf '%s' "$root" | tr '\t\n' '  ')
@@ -495,7 +504,24 @@ printf '\n##tasks\n'
 		` + workerDescLookup + `
 	fi
 	printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$p" "$c" "$g" "$cl" "$ss" "$start" "$cpu" "$age" "$r" "$w" "$cmd" "$cwdout" "$kind" "$rootout" "$worker_desc"
-done
+}
+rows=
+[ "$1" = tasks ] && rows=$(grep -l ') R ' /proc/[0-9]*/task/[0-9]*/stat 2>/dev/null | cut -d/ -f3 | sort | uniq -c | while read -r n p; do row "$n" "$p"; done)
+[ -z "$rows" ] || printf '%s\n' "$rows"
+case "$rows" in */docker-*.scope*)
+	echo '##docker'
+	ps=$(timeout -k 1 ` + dockerPSSeconds + ` docker ps --no-trunc --format '` + DockerPSFormat + `' 2>/dev/null </dev/null) || printf 'error\t%s\n' "$?"
+	printf '%s\n' "$ps" | while IFS= read -r line; do
+		[ -n "$line" ] || continue
+		printf 'container\t%s\t%s\n' "$(gitroot "${line#* * * * * * }" | tr '\t' ' ')" "$line"
+	done
+	grep -lx docker /proc/[0-9]*/comm 2>/dev/null | cut -d/ -f3 | while read -r p; do
+		argv=$(head -c 65536 /proc/$p/cmdline 2>/dev/null | tr '\000\037\t\n' '\037   ')
+		case "$argv" in *run*) ;; *) continue ;; esac
+		line=$(row 0 "$p")
+		[ -z "$line" ] || printf 'client\t%s\t%s\n' "$argv" "$line"
+	done
+esac
 echo '##end'
 `
 
@@ -528,16 +554,18 @@ func ParseRemote(raw []byte, now time.Time) (*Sample, error) {
 	if s.Runnable, s.Threads, err = pressure.ParseStat(string(stat)); err != nil {
 		return nil, fmt.Errorf("готовые задачи и потоки машины: %w", err)
 	}
-	if s.Tasks, err = parseRemoteTasks(body[i+len(marker):]); err != nil {
+	tasks, docker, _ := strings.Cut(string(body[i+len(marker):]), "\n##docker\n")
+	if s.Tasks, err = parseRemoteTasks(tasks); err != nil {
 		return nil, err
 	}
+	s.Docker = parseRemoteDocker(docker, string(stat))
 	s.Underload, s.UnderloadErr = s.remoteUnderload(string(extra))
 	return s, nil
 }
 
-func parseRemoteTasks(tasks []byte) ([]Task, error) {
+func parseRemoteTasks(tasks string) ([]Task, error) {
 	var out []Task
-	for l := range strings.SplitSeq(strings.TrimSuffix(string(tasks), "\n"), "\n") {
+	for l := range strings.SplitSeq(strings.TrimSuffix(tasks, "\n"), "\n") {
 		if l == "" {
 			continue
 		}

@@ -264,7 +264,7 @@ func (c *Config) finish(home string, uid int) error {
 	c.Tmp.Lead, c.Tmp.SendAuth, c.Tmp.Escalation.Admins = c.Lead, c.SendAuth, maps.Clone(admins)
 	c.Tmp.Remove = c.Remove.Engine()
 	c.Bgtask.SendAuth = c.SendAuth
-	c.Cpu.Lead, c.Cpu.SendAuth = c.Lead, c.SendAuth
+	c.Cpu.Lead, c.Cpu.SendAuth, c.Cpu.Containers = c.Lead, c.SendAuth, c.IO.Owners
 	c.Disk.Lead, c.Disk.SendAuth = c.Lead, c.SendAuth
 	c.Disk.ScratchLife = c.ClaudeTmp.Age.D()
 	c.Btrfs.Lead, c.Btrfs.SendAuth = c.Lead, c.SendAuth

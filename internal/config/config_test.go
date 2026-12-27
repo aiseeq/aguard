@@ -240,6 +240,14 @@ func TestLoadMissing(t *testing.T) {
 	}
 }
 
+// Хозяева контейнеров из [io.owners] доходят до писем о перегрузке.
+func TestContainerOwnersReachCPU(t *testing.T) {
+	c, err := Load(write(t, "[io.owners]\n\"games-*\" = \"games-master\"\n"), home, 1000)
+	if err != nil || c.Cpu.Containers["games-*"] != "games-master" {
+		t.Fatalf("cpu.Containers: %v, %v", c.Cpu.Containers, err)
+	}
+}
+
 func TestSigguardConfig(t *testing.T) {
 	c, err := Load(write(t, "[sigguard]\nmode = \"log\"\nwindow = \"7s\"\nstale = \"12m\"\n"), home, 1000)
 	if err != nil {

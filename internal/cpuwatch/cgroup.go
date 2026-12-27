@@ -197,21 +197,6 @@ func ContainerID(name string) string {
 	return ""
 }
 
-// NameContainers заменяет id контейнеров именами; контейнер без имени остаётся с коротким id.
-func NameContainers(loads []Load, names map[string]string) {
-	for i := range loads {
-		o := &loads[i].Owner
-		if o.Kind != KindDocker {
-			continue
-		}
-		if name := names[o.Label]; name != "" {
-			o.Label = name
-		} else {
-			o.Label = o.Label[:min(12, len(o.Label))]
-		}
-	}
-}
-
 func cpuDeltas(values, last map[string]int64, inodes, oldInodes map[string]uint64) map[string]int64 {
 	deltas := make(map[string]int64, len(values))
 	for p, n := range values {

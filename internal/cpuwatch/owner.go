@@ -637,14 +637,15 @@ func unitLive(live map[string]bool, unit string) bool {
 // Resolver находит владельца потока. Один на проход: кеши заданий живут проход. Сбой поиска (job.json не читается,
 // реестр сессий) не роняет замер: поток идёт без мастера, сбой копится в Err.
 type Resolver struct {
-	Jobs          *Jobs
-	Sessions      func(pid int) (string, error) // имя сессии Claude Code по pid claude, "" — нет такой
-	ProcRoot      string                        // /proc ноута: ssh-клиент по порту для потоков PC
-	Home          string
-	GraftHeavyDir string
-	MasterForRepo func(string) (string, error)
-	Project       func(dir string) (projectdir.Place, error) // проект папки ноутбука; nil — только по тексту пути
-	errs          []error
+	Jobs            *Jobs
+	Sessions        func(pid int) (string, error) // имя сессии Claude Code по pid claude, "" — нет такой
+	ProcRoot        string                        // /proc ноута: ssh-клиент по порту для потоков PC
+	Home            string
+	GraftHeavyDir   string
+	MasterForRepo   func(string) (string, error)
+	ContainerMaster func(name string) string                   // мастер контейнера из настройки, "" — не назван; nil — настройки нет
+	Project         func(dir string) (projectdir.Place, error) // проект папки ноутбука; nil — только по тексту пути
+	errs            []error
 }
 
 // Err — сбои поиска владельцев за проход.
@@ -835,8 +836,7 @@ func (r *Resolver) remoteGraftHeavyOwner(t *Task) Owner {
 	if ok {
 		return o
 	}
-	repo := projectdir.Remote(r.Home, strings.TrimSpace(t.Cwd), strings.TrimSpace(t.RemoteRoot))
-	if repo != "" {
+	if repo := r.folderRepo(true, t.Cwd, t.RemoteRoot); repo != "" {
 		if o, ok, err := r.remoteGraftRepoOwner(repo, t.Comm); ok || err != nil {
 			r.fail(err)
 			if ok {
@@ -923,13 +923,7 @@ func (r *Resolver) StrayOwner(remote bool, d *Detail, comm string) Owner {
 	if !r.fail(err) && v != nil {
 		return Owner{Master: v.Master, Kind: KindWorker, Label: v.Task}
 	}
-	repo := projectdir.Remote(r.Home, d.Cwd, "")
-	if !remote && r.Project != nil { // папка на этом диске: видны и .git рабочего дерева, и сессия временной папки
-		if place, err := r.Project(d.Cwd); !r.fail(err) && place.Name != "" {
-			repo = place.Name
-		}
-	}
-	if repo != "" {
+	if repo := r.folderRepo(remote, d.Cwd, ""); repo != "" {
 		if project, found, err := r.graftRepoOwner(repo, comm); found || err != nil {
 			r.fail(err)
 			if found {
@@ -945,6 +939,16 @@ func (r *Resolver) StrayOwner(remote bool, d *Detail, comm string) Owner {
 		}
 	}
 	return o
+}
+
+// folderRepo — проект рабочей папки dir; root — корень репозитория, найденный на PC.
+func (r *Resolver) folderRepo(remote bool, dir, root string) string {
+	if !remote && r.Project != nil { // папка на этом диске: видны и .git рабочего дерева, и сессия временной папки
+		if place, err := r.Project(dir); !r.fail(err) && place.Name != "" {
+			return place.Name
+		}
+	}
+	return projectdir.Remote(r.Home, strings.TrimSpace(dir), strings.TrimSpace(root))
 }
 
 // sshClient — процесс ssh на ноуте, чьё соединение — SSH_CONNECTION «адрес порт адрес порт» (порт клиента второй);

@@ -276,7 +276,7 @@ func (a *app) cpuSample(ctx context.Context, h *cpuHost, now time.Time, all bool
 			s.SnapshotErr = err.Error()
 			return s, nil
 		}
-		s.Tasks, s.Processes = details.Tasks, details.Processes
+		s.Tasks, s.Processes, s.Docker = details.Tasks, details.Processes, details.Docker
 		return s, nil
 	}
 
@@ -354,9 +354,10 @@ func forkguardDecisionsCommand(args []string) bool {
 func (a *app) cpuResolver(cfg *cpuwatch.Config) *cpuwatch.Resolver {
 	projects := sync.OnceValues(func() (*projectdir.Map, error) { return projectdir.New(a.home) })
 	return &cpuwatch.Resolver{
-		Jobs:          &cpuwatch.Jobs{Dir: cfg.Workers, Units: a.workerUnitDirs()},
-		Home:          a.home,
-		GraftHeavyDir: filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "graft", "heavy"),
+		Jobs:            &cpuwatch.Jobs{Dir: cfg.Workers, Units: a.workerUnitDirs()},
+		Home:            a.home,
+		GraftHeavyDir:   filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "graft", "heavy"),
+		ContainerMaster: func(name string) string { return iowatch.UnitOwner(cfg.Containers, name) },
 		MasterForRepo: func(dir string) (string, error) {
 			table, err := a.namesTable("cpu")
 			if err != nil {
@@ -446,6 +447,7 @@ func (a *app) cpuRoundHostSample(ctx context.Context, cfg *cpuwatch.Config, r *c
 	if h.ssh == "" && h.cgroup != "" {
 		a.cpuCgroupLoads(h, s, owner, now)
 	}
+	owner = a.cpuContainerOwner(h, r, s, owner)
 	v := h.win.Judge(s, owner)
 	a.cpuRoundUnderload(cfg, h, s, now)
 	a.cpuRoundDay(ctx, cfg, h, s, now)
@@ -474,22 +476,55 @@ func (a *app) cpuCgroupLoads(h *cpuHost, s *cpuwatch.Sample, owner func(*cpuwatc
 	if ready {
 		s.CPUInterval, s.CPUBusy = h.cpuUsage.IntervalSeconds(), h.cpuUsage.BusyCores()
 	}
-	if s.Over() && slices.ContainsFunc(loads, func(l cpuwatch.Load) bool { return l.Owner.Kind == cpuwatch.KindDocker }) {
-		names, err := a.dockerNames()
-		if err != nil {
-			a.warn("cpu", "имена контейнеров не получены, в долях — id", "err", err)
-		}
-		cpuwatch.NameContainers(loads, names)
+}
+
+// cpuContainerOwner дополняет владельцев замера s контейнерами: задачи и доли CPU контейнера получают его имя и мастера.
+func (a *app) cpuContainerOwner(h *cpuHost, r *cpuwatch.Resolver, s *cpuwatch.Sample, owner func(*cpuwatch.Task) cpuwatch.Owner) func(*cpuwatch.Task) cpuwatch.Owner {
+	if !s.HasContainers() {
+		return owner
 	}
+	remote := h.ssh != "" // PC отдал контейнеры вместе со снимком
+	if !remote {
+		s.Docker = a.localDocker(h.root, s.Processes)
+	}
+	if s.Docker.Err != nil {
+		a.warn("cpu", "контейнеры прочитаны не все, без имени — id", "host", h.win.Name, "err", s.Docker.Err)
+	}
+	container := r.ContainerOwners(s, remote)
+	cpuwatch.NameContainers(s.CPULoads, container)
+	return cpuwatch.WithContainers(owner, container)
+}
+
+// localDocker — контейнеры своей машины и клиенты docker среди её процессов ps.
+func (a *app) localDocker(procRoot string, ps []cpuwatch.Process) cpuwatch.Docker {
+	cs, err := a.dockerContainers()
+	if len(cs) == 0 {
+		return cpuwatch.Docker{Err: err}
+	}
+	clients, clientsErr := cpuwatch.ReadDockerClients(procRoot, ps)
+	return cpuwatch.Docker{Containers: cs, Clients: clients, Err: errors.Join(err, clientsErr)}
 }
 
 // dockerNames — полный id работающего контейнера → имя.
 func (a *app) dockerNames() (map[string]string, error) {
+	cs, err := a.dockerContainers()
+	if err != nil {
+		return nil, err
+	}
+	names := map[string]string{}
+	for i := range cs {
+		names[cs[i].ID] = cs[i].Name
+	}
+	return names, nil
+}
+
+// dockerContainers — работающие контейнеры своей машины.
+func (a *app) dockerContainers() ([]cpuwatch.Container, error) {
 	if a.dockerPS == nil {
 		a.dockerPS = func() ([]byte, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), dockerTimeout)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, "docker", "ps", "--no-trunc", "--format", "{{.ID}} {{.Names}}")
+			cmd := exec.CommandContext(ctx, "docker", "ps", "--no-trunc", "--format", cpuwatch.DockerPSFormat)
 			cmd.WaitDelay = queueExternalKillWait
 			return cmd.Output()
 		}
@@ -498,13 +533,7 @@ func (a *app) dockerNames() (map[string]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("docker ps: %w", err)
 	}
-	names := map[string]string{}
-	for line := range strings.Lines(string(out)) {
-		if id, name, ok := strings.Cut(strings.TrimSpace(line), " "); ok {
-			names[id] = name
-		}
-	}
-	return names, nil
+	return cpuwatch.ParseContainers(string(out))
 }
 
 // dockerTimeout — docker ps на перегруженной машине; дольше проход замера не ждёт.
@@ -750,7 +779,7 @@ func (a *app) cpuDry(ctx context.Context, cfg *cpuwatch.Config) error {
 			fmt.Fprintf(a.out, "%s: %v\n", h.win.Name, err)
 			continue
 		}
-		owner := h.owner(r, s)
+		owner := a.cpuContainerOwner(h, r, s, h.owner(r, s))
 		spinners, e := h.findSpinners(now, s, owner, cfg)
 		if e != nil {
 			a.warn("cpu", "часть кандидатов долгой загрузки не прочиталась", "err", e)

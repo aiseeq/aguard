@@ -463,7 +463,7 @@ func TestCgroupCPUContainersAndBusyCores(t *testing.T) {
 	if c.BusyCores() != 8 {
 		t.Fatalf("занято ядер %v, want 8", c.BusyCores())
 	}
-	NameContainers(loads, nil)
+	NameContainers(loads, (&Resolver{}).ContainerOwners(&Sample{}, false))
 	if loads[0].Owner.Label != "aaaaaaaaaaaa" {
 		t.Fatalf("без имени — короткий id, получили %q", loads[0].Owner.Label)
 	}

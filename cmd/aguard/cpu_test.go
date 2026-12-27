@@ -977,3 +977,185 @@ func TestCpuLogModeDoesNotSilenceAlert(t *testing.T) {
 		t.Fatal("после log настоящее письмо лиду в этом эпизоде должно")
 	}
 }
+
+const (
+	boxID    = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+	boxScope = "/system.slice/docker-" + boxID + ".scope"
+)
+
+// boxPS — строка docker ps о контейнере box, созданном через after после старта клиента boxClientProc.
+func boxPS(after time.Duration, compose string) string {
+	return boxID + " box " + time.Unix(1100, 0).Add(after).Format("2006-01-02 15:04:05 -0700 MST") + " " + compose + "\n"
+}
+
+// boxClientProc — живой процесс docker с командой argv в сессии session; загрузка — 1000, старт — 1100.
+func boxClientProc(t *testing.T, root, session, argv string) {
+	t.Helper()
+	dir := filepath.Join(root, "900")
+	cpuWrite(t, filepath.Join(dir, "comm"), "docker\n")
+	cpuWrite(t, filepath.Join(dir, "stat"), "900 (docker) S 1 1 1 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 10000 0 0\n")
+	cpuWrite(t, filepath.Join(dir, "cmdline"), strings.ReplaceAll(argv, " ", "\x00")+"\x00")
+	cpuWrite(t, filepath.Join(dir, "cgroup"), "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agent-"+session+"-900.scope\n")
+	cpuWrite(t, filepath.Join(dir, "environ"), "")
+}
+
+// Перегрузка готовыми задачами контейнера на ноутбуке: письмо получает мастер, чей docker run его поднял или чья папка у
+// compose; чужой logs мастера не даёт, а без мастера контейнер назван одному лиду. Молчащий docker письма не отменяет.
+func TestCpuRoundContainerSnapshotLetter(t *testing.T) {
+	const lead = "session=lead"
+	for name, c := range map[string]struct {
+		argv, ps string
+		psErr    error
+		want     []string // в журнале писем
+		master   string
+	}{
+		"docker run":        {argv: "docker run --rm --name box image", ps: boxPS(time.Second, ""), master: "shop-master", want: []string{lead}},
+		"чужой docker logs": {argv: "docker logs -f box", ps: boxPS(time.Second, ""), want: []string{lead, "контейнер box 30"}},
+		"чужой docker wait": {argv: "docker wait box", ps: boxPS(time.Second, ""), want: []string{lead, "контейнер box 30"}},
+		"имя заняли заново": {argv: "docker run --name box image", ps: boxPS(time.Hour, ""), want: []string{lead, "контейнер box 30"}},
+		"compose":           {argv: "docker logs -f box", ps: boxPS(0, "HOME/git/forge/deploy"), master: "forge-master", want: []string{lead}},
+		"compose без папки": {argv: "docker logs -f box", ps: boxPS(0, "/srv/media"), want: []string{lead, "контейнер box 30"}},
+		"docker молчит": {argv: "docker run --name box image", psErr: errors.New("срок вышел"),
+			want: []string{lead, "контейнер " + boxID[:12] + " 30", "docker ps: срок вышел"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var logs strings.Builder
+			a := cpuApp(t, &logs)
+			if err := os.MkdirAll(filepath.Join(a.home, "git", "forge"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			cfg := cpuwatch.Default(a.home)
+			cfg.Mode, cfg.Hosts, cfg.Lead, cfg.After = cpuwatch.ModeLog, nil, "lead", 0
+			proc := filepath.Join(a.home, "proc")
+			a.procDir = proc
+			h := a.cpuHosts(&cfg)[0]
+			h.root, h.cgroup, h.strayAt = proc, "", time.Now()
+			writeCPUProcN(t, proc, boxScope, 30)
+			boxClientProc(t, proc, "shop-master", c.argv)
+			a.dockerPS = func() ([]byte, error) { return []byte(strings.Replace(c.ps, "HOME", a.home, 1)), c.psErr }
+			if err := a.cpuRound(t.Context(), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range c.want {
+				if !strings.Contains(logs.String(), want) {
+					t.Errorf("нет %q в\n%s", want, logs.String())
+				}
+			}
+			wantBoxLetters(t, logs.String(), c.master)
+		})
+	}
+}
+
+// wantBoxLetters — письмо мастеру master и ни одному другому; пусто — только лиду.
+func wantBoxLetters(t *testing.T, logs, master string) {
+	t.Helper()
+	for _, m := range []string{"shop-master", "forge-master", "games-master"} {
+		if got := strings.Contains(logs, "session="+m); got != (m == master) {
+			t.Errorf("письмо %s: %v, хозяин %q\n%s", m, got, master, logs)
+		}
+	}
+	if master != "" && !strings.Contains(logs, "box") {
+		t.Errorf("контейнер в письме не назван:\n%s", logs)
+	}
+}
+
+// То же на PC: контейнеры приходят вторым вызовом ssh вместе со снимком, пробный прогон называет их так же.
+func TestCpuRoundRemoteContainerLetter(t *testing.T) {
+	for name, c := range map[string]struct {
+		docker, master, want string
+	}{
+		"docker run": {"container\t\t" + boxPS(time.Second, "") + boxRemoteClient("run --name box image", "HOME/git/shop"), "shop-master", "box"},
+		"чужой logs": {"container\t\t" + boxPS(time.Second, "") + boxRemoteClient("logs -f box", "HOME/git/shop"), "", "контейнер box 30"},
+		"compose":    {"container\t\t" + boxPS(0, "HOME/git/forge"), "forge-master", "box"},
+		"настройка":  {"container\t\t" + boxPS(0, ""), "games-master", "box"},
+		"сбой":       {"error\t124\n", "", "контейнер " + boxID[:12] + " 30"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var logs, out strings.Builder
+			a := cpuApp(t, &logs)
+			a.out = &out
+			for _, repo := range []string{"shop", "forge"} {
+				if err := os.MkdirAll(filepath.Join(a.home, "git", repo), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := cpuwatch.Default(a.home)
+			cfg.Mode, cfg.Lead, cfg.After = cpuwatch.ModeLog, "lead", 0
+			if c.master == "games-master" {
+				cfg.Containers = map[string]string{"b*x": c.master}
+			}
+			head := "##stat\ncpu0 1\ncpu1 1\ncpu2 1\ncpu3 1\nbtime 1000\nprocs_running 31\n##loadavg\n49.00 9.00 9.00 6/9 1\n##tasks\n"
+			full := head + "30\t123\tgame\t" + boxScope + "\t\t\t1\t1\t1\t\t\tgame\t\t\t\t\n##docker\n" + strings.ReplaceAll(c.docker, "HOME", a.home) + "##end\n"
+			a.cpuRemoteRead = func(_ context.Context, _ *cpuHost, all bool) ([]byte, error) {
+				if all {
+					return []byte(full), nil
+				}
+				return []byte(head + "##end\n"), nil
+			}
+			a.strayRead = func(context.Context, *cpuHost) ([]byte, error) { return []byte("##procs\n##strays\n##end\n"), nil }
+			pc := a.cpuHosts(&cfg)[1]
+			a.cpuRoundHost(t.Context(), &cfg, a.cpuResolver(&cfg), pc)
+			if !strings.Contains(logs.String(), "session=lead") || !strings.Contains(logs.String(), c.want) {
+				t.Errorf("сводка лиду без %q:\n%s", c.want, logs.String())
+			}
+			wantBoxLetters(t, logs.String(), c.master)
+
+			quiet := filepath.Join(a.home, "proc")
+			cpuWrite(t, filepath.Join(quiet, "stat"), "cpu 1 2 3 4\ncpu0 1 2 3 4\nprocs_running 0\nbtime 1000\n")
+			cpuWrite(t, filepath.Join(quiet, "loadavg"), "0.00 0.00 0.00 0/1 1\n")
+			a.cpu[""].root, a.cpu[""].cgroup = quiet, ""
+			if err := a.cpuDry(t.Context(), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out.String(), c.want) {
+				t.Errorf("пробный прогон без %q:\n%s", c.want, out.String())
+			}
+		})
+	}
+}
+
+// boxRemoteClient — строка снимка PC о клиенте docker с аргументами args в рабочей папке cwd.
+func boxRemoteClient(args, cwd string) string {
+	return "client\tdocker\x1f" + strings.ReplaceAll(args, " ", "\x1f") + "\x1f\t0\t900\tdocker\t/app-graft.slice/graft-heavy-42.scope\t\t\t10000\t1\t1\t\t\tdocker\t" + cwd + "\t\t\t\n"
+}
+
+// Доли CPU: контейнер получает того же мастера, что и в снимке, и письмо за ядра контейнера идёт ему.
+func TestCpuRoundContainerCPUShareLetter(t *testing.T) {
+	for argv, master := range map[string]string{"docker run --name box image": "shop-master", "docker logs -f box": ""} {
+		t.Run(argv, func(t *testing.T) {
+			var logs strings.Builder
+			a := cpuApp(t, &logs)
+			cfg := cpuwatch.Default(a.home)
+			cfg.Mode, cfg.Hosts, cfg.Lead, cfg.After = cpuwatch.ModeLog, nil, "lead", 0
+			fs, proc := filepath.Join(a.home, "cgroupfs"), filepath.Join(a.home, "proc")
+			a.cgroupDir, a.procDir = fs, proc
+			h := a.cpuHosts(&cfg)[0]
+			h.root, h.strayAt = proc, time.Now()
+			writeCPUProcN(t, proc, "/user.slice/x.scope", 4) // в снимке контейнера нет: виден только по CPU
+			boxClientProc(t, proc, "shop-master", argv)
+			a.dockerPS = func() ([]byte, error) { return []byte(boxPS(time.Second, "")), nil }
+			step := func(machine, box int64) {
+				cpuStatWrite(t, fs, "", machine)
+				cpuStatWrite(t, fs, boxScope, box)
+				cpuStatWrite(t, h.cgroup, "", 0)
+			}
+			step(0, 0)
+			base := time.Now().Add(-time.Minute)
+			if _, ready, err := h.cpuUsage.Sample(h.cgroup, base, cpuOwner, nil); err != nil || ready {
+				t.Fatalf("база: %v, %v", ready, err)
+			}
+			h.cpuDetailAt = base
+			step(1_100_000_000, 900_000_000)
+			if err := a.cpuRound(t.Context(), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(logs.String(), "session=lead") || !strings.Contains(logs.String(), "ядра") {
+				t.Fatalf("письма по долям CPU нет:\n%s", logs.String())
+			}
+			wantBoxLetters(t, logs.String(), master)
+			if master == "" && !strings.Contains(logs.String(), "контейнер box ") {
+				t.Errorf("контейнер лиду не назван:\n%s", logs.String())
+			}
+		})
+	}
+}

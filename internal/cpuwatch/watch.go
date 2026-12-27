@@ -29,21 +29,22 @@ type Config struct {
 	OverloadRatio float64 `toml:"overload_ratio"` // порог LA1 относительно числа потоков
 	Underload     bool    `toml:"underload"`      // включить тревогу о низкой загрузке при непустой очереди
 	// UnderloadBelow — недогрузка, когда load average за минуту ниже этого числа; одно на все машины.
-	UnderloadBelow  float64         `toml:"underload_below"`
-	Interval        policy.Duration `toml:"interval"`         // как часто читать load average и, в перегрузку, снимать готовые потоки
-	After           policy.Duration `toml:"after"`            // задержка письма после начала перегрузки
-	Repeat          policy.Duration `toml:"repeat"`           // нижняя граница между письмами адресату в разных эпизодах
-	UnderloadAfter  policy.Duration `toml:"underload_after"`  // задержка письма о недогрузке
-	UnderloadRepeat policy.Duration `toml:"underload_repeat"` // повтор письма о недогрузке
-	Notify          float64         `toml:"notify"`           // мастеру — если его готовых задач в снимке не меньше этой доли потоков машины
-	Hosts           []string        `toml:"hosts"`            // машины по ssh сверх своей
-	Workers         string          `toml:"workers"`          // папка заданий worker
-	Strays          StrayConfig     `toml:"strays"`           // процессы без родителя (stray.go)
-	SpinnerAfter    policy.Duration `toml:"spinner_after"`    // минимальный возраст долгого процесса
-	SpinnerCPU      float64         `toml:"spinner_cpu"`      // доля одного ядра между проходами
-	SpinnerIO       int64           `toml:"spinner_io"`       // максимум rchar+wchar
-	Lead            string          `toml:"-"`
-	SendAuth        bool            `toml:"-"`
+	UnderloadBelow  float64           `toml:"underload_below"`
+	Interval        policy.Duration   `toml:"interval"`         // как часто читать load average и, в перегрузку, снимать готовые потоки
+	After           policy.Duration   `toml:"after"`            // задержка письма после начала перегрузки
+	Repeat          policy.Duration   `toml:"repeat"`           // нижняя граница между письмами адресату в разных эпизодах
+	UnderloadAfter  policy.Duration   `toml:"underload_after"`  // задержка письма о недогрузке
+	UnderloadRepeat policy.Duration   `toml:"underload_repeat"` // повтор письма о недогрузке
+	Notify          float64           `toml:"notify"`           // мастеру — если его готовых задач в снимке не меньше этой доли потоков машины
+	Hosts           []string          `toml:"hosts"`            // машины по ssh сверх своей
+	Workers         string            `toml:"workers"`          // папка заданий worker
+	Strays          StrayConfig       `toml:"strays"`           // процессы без родителя (stray.go)
+	SpinnerAfter    policy.Duration   `toml:"spinner_after"`    // минимальный возраст долгого процесса
+	SpinnerCPU      float64           `toml:"spinner_cpu"`      // доля одного ядра между проходами
+	SpinnerIO       int64             `toml:"spinner_io"`       // максимум rchar+wchar
+	Containers      map[string]string `toml:"-"`                // [io.owners]: контейнер по имени → мастер
+	Lead            string            `toml:"-"`
+	SendAuth        bool              `toml:"-"`
 }
 
 // Default — замер раз в минуту, сигнал с первого замера и один раз за эпизод каждому адресату; Repeat в 10 минут
@@ -62,6 +63,8 @@ func Default(home string) Config {
 // DefaultHosts is the shared default for remote CPU and forkguard observers.
 func DefaultHosts() []string { return []string{"pc"} }
 
+func positiveFinite(x float64) bool { return x > 0 && !math.IsInf(x, 0) }
+
 // Validate проверяет раздел.
 func (c *Config) Validate(home string) error {
 	if c.Mode != ModeOff && c.Mode != ModeLog && c.Mode != ModeAlert {
@@ -72,10 +75,10 @@ func (c *Config) Validate(home string) error {
 	if c.Interval.D() < 10*time.Second || c.Repeat.D() <= 0 || c.After.D() < 0 || c.UnderloadAfter.D() < 0 || c.UnderloadRepeat.D() <= 0 {
 		return errors.New("cpu.interval >= 10s, cpu.repeat и cpu.underload_repeat > 0, cpu.after и cpu.underload_after >= 0")
 	}
-	if c.UnderloadBelow <= 0 || math.IsNaN(c.UnderloadBelow) || math.IsInf(c.UnderloadBelow, 0) {
+	if !positiveFinite(c.UnderloadBelow) {
 		return errors.New("cpu.underload_below должен быть положительным конечным числом; выключить тревогу — cpu.underload = false")
 	}
-	if c.OverloadRatio <= 0 || math.IsNaN(c.OverloadRatio) || math.IsInf(c.OverloadRatio, 0) {
+	if !positiveFinite(c.OverloadRatio) {
 		return errors.New("cpu.overload_ratio должен быть положительным конечным числом")
 	}
 	if c.Notify <= 0 || c.Notify > 1 {
@@ -479,11 +482,17 @@ func LeadMessage(host string, v *Verdict, told []string, now time.Time) string {
 		who = []string{cpuLeadSummary(v, ms)}
 	} else {
 		byKind := map[string]int{}
+		var containers []Load
 		for _, l := range v.Loads {
 			if l.Owner.Master == "" {
-				byKind[l.Owner.Kind] += l.N
+				if l.Owner.Kind == KindDocker {
+					containers = append(containers, l)
+				} else {
+					byKind[l.Owner.Kind] += l.N
+				}
 			}
 		}
+		who = append(who, leadContainers(containers)...)
 		for _, k := range slices.Sorted(maps.Keys(byKind)) {
 			who = append(who, k+" "+fmt.Sprint(byKind[k]))
 		}
@@ -509,6 +518,26 @@ func LeadMessage(host string, v *Verdict, told []string, now time.Time) string {
 	}
 	return message
 }
+
+// leadContainers — контейнеры без мастера в сводке лиду: больше готовых — раньше, сверх leadContainersShown — числом.
+func leadContainers(ls []Load) []string {
+	slices.SortFunc(ls, func(a, b Load) int { return cmp.Or(cmp.Compare(b.N, a.N), cmp.Compare(a.Owner.Label, b.Owner.Label)) })
+	var out []string
+	shown := min(leadContainersShown, len(ls))
+	for _, l := range ls[:shown] {
+		out = append(out, l.Owner.Kind+" "+l.Owner.Label+" "+fmt.Sprint(l.N))
+	}
+	if rest := ls[shown:]; len(rest) > 0 {
+		n := 0
+		for _, l := range rest {
+			n += l.N
+		}
+		out = append(out, fmt.Sprintf("ещё %d %s с %d готовыми", len(rest), russianCount(len(rest), "контейнер", "контейнера", "контейнеров"), n))
+	}
+	return out
+}
+
+const leadContainersShown = 5
 
 func graftTaskLabels(loads []Load, master string) []string {
 	seen := map[string]bool{}
