@@ -1,7 +1,6 @@
 package cpuwatch
 
 import (
-	"bufio"
 	"cmp"
 	"errors"
 	"fmt"
@@ -10,10 +9,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 // CgroupCPU keeps only in-memory counters: after daemon start its first read is a baseline.
@@ -396,18 +396,16 @@ func readUsageWithFound(path string, isRoot bool, readFile func(string) ([]byte,
 	if err != nil && !vanishedCgroup(err) {
 		return 0, false, false, err
 	}
-	s := bufio.NewScanner(strings.NewReader(string(data)))
-	for s.Scan() {
-		f := strings.Fields(s.Text())
-		if len(f) == 2 && f[0] == "usage_usec" {
-			use, e := strconv.ParseInt(f[1], 10, 64)
-			if e != nil {
-				return 0, false, false, fmt.Errorf("%s: %w", path, e)
-			}
-			return use, true, true, nil
+	var use int64
+	found := false
+	if err := proc.EachKeyed(data, func(key []byte, value int64) {
+		if string(key) == "usage_usec" {
+			use, found = value, true
 		}
+	}); err != nil {
+		return 0, false, false, fmt.Errorf("%s: %w", path, err)
 	}
-	return 0, true, false, nil
+	return use, true, found, nil
 }
 
 func vanishedCgroup(err error) bool {

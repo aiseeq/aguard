@@ -15,11 +15,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/aiseeq/aguard/internal/cgroupstats"
 	"github.com/aiseeq/aguard/internal/meminfo"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/akit/v2/atomicfile"
 	"github.com/aiseeq/akit/v2/filelock"
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 type Config struct {
@@ -358,5 +358,5 @@ func ReadInt(path string) (int64, error) {
 }
 
 func Values(raw string) (map[string]int64, error) {
-	return cgroupstats.ParseKeyed(strings.NewReader(raw), nil)
+	return proc.ParseKeyed([]byte(raw), nil)
 }

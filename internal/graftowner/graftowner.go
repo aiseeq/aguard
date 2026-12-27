@@ -34,7 +34,7 @@ func ResolveParentOwner(chain []Process, worker func(string) (string, string, er
 			return ParentOwner{Master: name}, true, nil
 		}
 		unit := proc.ServiceUnit(parent.Cgroup)
-		if strings.HasPrefix(unit, "worker-") {
+		if proc.ParseUnitName(unit).Kind == proc.UnitWorker {
 			if worker == nil {
 				return ParentOwner{}, true, nil
 			}
@@ -88,22 +88,8 @@ func resolveRepo(repo, home string, nameFor func(string) (string, error)) (strin
 
 // ScopePID returns the PID encoded in a graft heavy scope name.
 func ScopePID(scopePath string) (int, bool) {
-	base := filepath.Base(scopePath)
-	text, ok := strings.CutPrefix(base, "graft-heavy-")
-	if !ok {
-		return 0, false
-	}
-	text, ok = strings.CutSuffix(text, ".scope")
-	if !ok || text == "" {
-		return 0, false
-	}
-	for i := range len(text) {
-		if text[i] < '0' || text[i] > '9' {
-			return 0, false
-		}
-	}
-	pid, err := strconv.Atoi(text)
-	return pid, err == nil && pid > 0
+	info := proc.ParseUnitName(filepath.Base(scopePath))
+	return info.PID, info.Kind == proc.UnitGraftHeavy && info.PID > 0
 }
 
 // ParentChain reads the live parents of a graft scope PID, stopping when the

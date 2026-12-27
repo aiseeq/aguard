@@ -19,6 +19,7 @@ import (
 	"github.com/aiseeq/aguard/internal/graftowner"
 	"github.com/aiseeq/aguard/internal/procscan"
 	"github.com/aiseeq/aguard/internal/projectdir"
+	"github.com/aiseeq/aguard/internal/unitname"
 	"github.com/aiseeq/akit/v2/proc"
 	"github.com/aiseeq/akit/v2/sessionname"
 )
@@ -419,10 +420,6 @@ func (j *Jobs) LiveJobs() ([]*Job, error) {
 }
 
 // Службы самого worker (llmark tool/cmd/worker): unit worker-*, но не боец.
-const (
-	settleUnit = "worker-settle" // подводит итоги заданий, settle.go
-	pruneUnit  = "worker-prune"  // убирает старые задания по сроку, prune.go
-)
 
 // JobIDs — id задания (папка в состоянии worker) по unit бойца на ноуте, по порядку проб. Имена unit — llmark
 // tool/cmd/worker/job.go jobUnit и roundUnit (с 12.11 3ab3552): worker-job-<id>.service — id; заход
@@ -430,28 +427,15 @@ const (
 // сначала имя целиком (у задания бывает число на конце: 1110-1118-2026-11-10), потом без хвоста -<n>. Не unit бойца
 // (нет префикса worker-, служба самого worker) — nil.
 func JobIDs(unit string) []string {
-	// worker-io-<pid>.scope содержит pid процесса, а не id папки задания.
-	if strings.HasSuffix(unit, ".scope") {
+	info, ok := unitname.TaskInfo(unit)
+	if !ok {
 		return nil
 	}
-	unit = strings.TrimSuffix(UnescapeUnit(unit), ".service")
-	id, ok := strings.CutPrefix(unit, "worker-")
-	if !ok || unit == settleUnit || unit == pruneUnit || id == "" {
-		return nil
+	ids := []string{info.TaskID}
+	if info.AlternateTaskID != "" {
+		ids = append(ids, info.AlternateTaskID)
 	}
-	if job, ok := strings.CutPrefix(id, "job-"); ok && job != "" {
-		return []string{job}
-	}
-	if round, ok := strings.CutPrefix(id, "round-"); ok {
-		if i := strings.LastIndexByte(round, '-'); i > 0 && isPid(round[i+1:]) {
-			return []string{round[:i]}
-		}
-	}
-	i := strings.LastIndexByte(id, '-')
-	if i <= 0 || !isPid(id[i+1:]) { // хвоста повтора нет
-		return []string{id}
-	}
-	return []string{id, id[:i]}
+	return ids
 }
 
 // UnescapeUnit — имя unit без экранирования systemd: байты вне [A-Za-z0-9:_.-] systemd пишет как \xHH (кириллица
@@ -580,8 +564,8 @@ func liveUnits(dirs []string) (map[string]bool, error) {
 	return live, nil
 }
 
-// pcSpot — scope задания на PC: <префикс>-<имя дерева>.<16 hex>[-command].scope (llmark tool/internal/pcguard.NewSpot).
-var pcSpot = regexp.MustCompile(`^(?:worker|farm)-(.+)\.[0-9a-f]{16}(?:-command)?\.scope$`)
+// farmSpot — scope фермы на PC; worker scope разбирает proc.ParseUnitName.
+var farmSpot = regexp.MustCompile(`^farm-(.+)\.[0-9a-f]{16}(?:-command)?\.scope$`)
 
 // unsafeName — то же, что pcguard.Prefix: имя дерева в имени unit.
 var unsafeName = regexp.MustCompile(`[^A-Za-z0-9_-]`)
@@ -604,11 +588,11 @@ func (j *Jobs) ByTree(tree string) ([]*Job, error) {
 // JobsForScope matches a PC scope without a job ID against a caller-supplied
 // list of live jobs. Tree names need not be unique across checkouts.
 func JobsForScope(scope string, live []*Job) []*Job {
-	match := pcSpot.FindStringSubmatch(scope)
-	if match == nil {
+	info := proc.ParseUnitName(scope)
+	if info.Kind != proc.UnitPCWorker {
 		return nil
 	}
-	return jobsByTree(live, match[1])
+	return jobsByTree(live, info.Name)
 }
 
 func jobsByTree(jobs []*Job, tree string) []*Job {
@@ -734,7 +718,7 @@ func (r *Resolver) Owner(t *Task) Owner {
 	if name, _, ok := proc.SessionScope(t.Cgroup); ok {
 		return Owner{Master: name, Kind: KindSession}
 	}
-	if u := proc.ServiceUnit(t.Cgroup); strings.HasPrefix(u, "worker-") {
+	if u := proc.ServiceUnit(t.Cgroup); proc.ParseUnitName(u).Kind == proc.UnitWorker {
 		if r.Jobs == nil {
 			return Owner{Kind: KindWorker, Label: strings.TrimSuffix(u, ".service")}
 		}
@@ -833,14 +817,14 @@ func (r *Resolver) RemoteOwner(t *Task) Owner {
 		}
 		return Owner{Master: job.Master, Kind: KindWorker, Label: job.Task}
 	}
-	if m := pcSpot.FindStringSubmatch(u); m != nil {
-		if strings.HasPrefix(u, "farm-") {
-			return Owner{Master: farmMaster, Kind: KindFarm}
-		}
+	if m := farmSpot.FindStringSubmatch(u); m != nil {
+		return Owner{Master: farmMaster, Kind: KindFarm}
+	}
+	if info := proc.ParseUnitName(u); info.Kind == proc.UnitPCWorker {
 		if r.Jobs == nil {
 			return Owner{Kind: KindWorker, Label: u}
 		}
-		jobs, err := r.Jobs.ByTree(m[1])
+		jobs, err := r.Jobs.ByTree(info.Name)
 		r.fail(err)             // что прочиталось — в ответе и при сбое
 		if t.RemoteTree != "" { // путь точен: задание другого дерева с тем же именем не подходит
 			jobs = slices.DeleteFunc(jobs, func(j *Job) bool { return filepath.Clean(j.Dir) != t.RemoteTree })

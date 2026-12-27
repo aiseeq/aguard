@@ -419,7 +419,8 @@ const (
 )
 
 // parseProcStat разбирает /proc/<pid>/stat; comm может содержать пробелы и скобки, режем по последней ')'.
-// akit proc.ParseStat majflt не отдаёт и копирует строки.
+// Свой разбор здесь вместо proc.ScanStat, пока тот медленнее впятеро: детальный проход читает stat каждого процесса
+// машины и дорожает на десятую часть (замер — BenchmarkParseProcStat; ускорение — тикет akit scanstat-speed-1227).
 func parseProcStat(s []byte) (procStat, error) {
 	l, r := bytes.IndexByte(s, '('), bytes.LastIndexByte(s, ')')
 	if l < 0 || r <= l {

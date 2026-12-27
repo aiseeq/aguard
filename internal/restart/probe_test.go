@@ -13,6 +13,10 @@ import (
 	"github.com/aiseeq/aguard/internal/screen"
 )
 
+func statLine(pid int, comm string, ppid int) string {
+	return fmt.Sprintf("%d (%s) S %d 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1", pid, comm, ppid)
+}
+
 func write(t *testing.T, file, data string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
@@ -39,18 +43,18 @@ func TestReadHookState(t *testing.T) {
 
 func TestDescendantsAndVersion(t *testing.T) {
 	proc := t.TempDir()
-	write(t, filepath.Join(proc, "10", "stat"), "10 (claude) S 1 10 10 0")
+	write(t, filepath.Join(proc, "10", "stat"), statLine(10, "claude", 1))
 	write(t, filepath.Join(proc, "10", "task", "10", "children"), "11 14 99")
 	write(t, filepath.Join(proc, "10", "task", "100", "children"), "15")
-	write(t, filepath.Join(proc, "11", "stat"), "11 (bash) S 10 11 11 0")
+	write(t, filepath.Join(proc, "11", "stat"), statLine(11, "bash", 10))
 	write(t, filepath.Join(proc, "11", "task", "11", "children"), "12")
-	write(t, filepath.Join(proc, "12", "stat"), "12 (sleep) S 11 12 12 0")
+	write(t, filepath.Join(proc, "12", "stat"), statLine(12, "sleep", 11))
 	write(t, filepath.Join(proc, "12", "task", "12", "children"), "")
-	write(t, filepath.Join(proc, "14", "stat"), "14 (python) S 10 14 14 0")
+	write(t, filepath.Join(proc, "14", "stat"), statLine(14, "python", 10))
 	write(t, filepath.Join(proc, "14", "task", "14", "children"), "")
-	write(t, filepath.Join(proc, "15", "stat"), "15 (worker) S 10 15 15 0")
+	write(t, filepath.Join(proc, "15", "stat"), statLine(15, "worker", 10))
 	write(t, filepath.Join(proc, "15", "task", "15", "children"), "")
-	write(t, filepath.Join(proc, "13", "stat"), "13 (konsole) S 1 13 13 0")
+	write(t, filepath.Join(proc, "13", "stat"), statLine(13, "konsole", 1))
 	write(t, filepath.Join(proc, "self", "stat"), "x")
 	got, err := descendants(proc, 10)
 	if err != nil || !slices.Equal(got, []string{"11 bash", "12 sleep", "14 python", "15 worker"}) {
@@ -66,12 +70,12 @@ func TestDescendantsAndVersion(t *testing.T) {
 
 func TestDescendantsFallsBackWithoutChildrenFiles(t *testing.T) {
 	proc := t.TempDir()
-	write(t, filepath.Join(proc, "20", "stat"), "20 (claude) S 1 20 20 0")
+	write(t, filepath.Join(proc, "20", "stat"), statLine(20, "claude", 1))
 	if err := os.MkdirAll(filepath.Join(proc, "20", "task", "20"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	write(t, filepath.Join(proc, "21", "stat"), "21 (bash) S 20 21 21 0")
-	write(t, filepath.Join(proc, "22", "stat"), "22 (sleep) S 21 22 22 0")
+	write(t, filepath.Join(proc, "21", "stat"), statLine(21, "bash", 20))
+	write(t, filepath.Join(proc, "22", "stat"), statLine(22, "sleep", 21))
 	got, err := descendants(proc, 20)
 	if err != nil || !slices.Equal(got, []string{"21 bash", "22 sleep"}) {
 		t.Fatalf("fallback descendants = %q %v", got, err)
@@ -80,10 +84,10 @@ func TestDescendantsFallsBackWithoutChildrenFiles(t *testing.T) {
 
 func TestDescendantsSeenAcrossThreadsAndCycles(t *testing.T) {
 	proc := t.TempDir()
-	write(t, filepath.Join(proc, "40", "stat"), "40 (claude) S 1 40 40 0")
+	write(t, filepath.Join(proc, "40", "stat"), statLine(40, "claude", 1))
 	write(t, filepath.Join(proc, "40", "task", "40", "children"), "41")
 	write(t, filepath.Join(proc, "40", "task", "400", "children"), "41")
-	write(t, filepath.Join(proc, "41", "stat"), "41 (bash) S 40 41 41 0")
+	write(t, filepath.Join(proc, "41", "stat"), statLine(41, "bash", 40))
 	write(t, filepath.Join(proc, "41", "task", "41", "children"), "40")
 
 	type result struct {
@@ -107,11 +111,11 @@ func TestDescendantsSeenAcrossThreadsAndCycles(t *testing.T) {
 
 func TestDescendantsChecksParentPID(t *testing.T) {
 	proc := t.TempDir()
-	write(t, filepath.Join(proc, "50", "stat"), "50 (claude) S 1 50 50 0")
+	write(t, filepath.Join(proc, "50", "stat"), statLine(50, "claude", 1))
 	write(t, filepath.Join(proc, "50", "task", "50", "children"), "51 52")
-	write(t, filepath.Join(proc, "51", "stat"), "51 (reused) S 99 51 51 0")
+	write(t, filepath.Join(proc, "51", "stat"), statLine(51, "reused", 99))
 	write(t, filepath.Join(proc, "51", "task", "51", "children"), "")
-	write(t, filepath.Join(proc, "52", "stat"), "52 (valid) S 50 52 52 0")
+	write(t, filepath.Join(proc, "52", "stat"), statLine(52, "valid", 50))
 	write(t, filepath.Join(proc, "52", "task", "52", "children"), "")
 	got, err := descendants(proc, 50)
 	if err != nil || !slices.Equal(got, []string{"52 valid"}) {
@@ -122,7 +126,7 @@ func TestDescendantsChecksParentPID(t *testing.T) {
 func TestDescendantsCacheReadsOnce(t *testing.T) {
 	proc := t.TempDir()
 	write(t, filepath.Join(proc, "30", "task", "30", "children"), "31")
-	write(t, filepath.Join(proc, "31", "stat"), "31 (bash) S 30 31 31 0")
+	write(t, filepath.Join(proc, "31", "stat"), statLine(31, "bash", 30))
 	write(t, filepath.Join(proc, "31", "task", "31", "children"), "")
 	cache := &descendantsCache{}
 	first, err := cache.get(proc, 30, nil)
@@ -155,7 +159,7 @@ func BenchmarkDescendantsSubtreeLiveProc(b *testing.B) {
 }
 
 func TestParseStat(t *testing.T) {
-	name, ppid, err := parseStat("4242 (tmux: server (x)) S 17 4242 4242 0")
+	name, ppid, err := parseStat(statLine(4242, "tmux: server (x)", 17))
 	if err != nil || name != "tmux: server (x)" || ppid != 17 {
 		t.Errorf("parseStat = %q %d %v", name, ppid, err)
 	}
@@ -350,7 +354,7 @@ func TestProbeBusy(t *testing.T) {
 		use(now.Add(-30*time.Minute).UTC().Format(time.RFC3339Nano), "t1", "AskUserQuestion", `{}`))
 	w.link(t, 4242)
 	write(t, filepath.Join(w.dir, "proc-tmpl", "task", "1", "children"), "4243")
-	write(t, filepath.Join(w.p.proc, "4243", "stat"), "4243 (bash) S 4242 4243 4243 0")
+	write(t, filepath.Join(w.p.proc, "4243", "stat"), statLine(4243, "bash", 4242))
 	write(t, filepath.Join(w.p.proc, "4243", "task", "4243", "children"), "")
 	f := probe(w.p, &scanCache{}, 4242, now, false)
 	if !slices.Equal(f.Children, []string{"4243 bash"}) || !slices.Equal(f.Transcript.Pending, []string{"AskUserQuestion t1"}) {

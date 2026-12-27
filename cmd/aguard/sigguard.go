@@ -437,12 +437,13 @@ func ownerSession(o *cpuwatch.JobOwner, alive map[string]session.Info) (string, 
 func sigguardRoute(d sigguard.Deny, lead string, alive map[string]session.Info, jobs *cpuwatch.Jobs) (string, string) {
 	// unit бойца — worker-<id>.service (защита пишет имя целиком: NAME_LEN 128 с 11.11 18:58, до того 47 символов
 	// резали его, и письмо уходило лиду); задания нет — ищем сессию по root, как у прочих unit
-	if len(cpuwatch.JobIDs(d.Unit)) > 0 && !strings.HasSuffix(d.Unit, ".scope") && jobs != nil {
+	whole := strings.HasSuffix(d.Unit, ".service")
+	if jobs != nil && (whole && len(cpuwatch.JobIDs(d.Unit)) > 0 || !whole && !strings.HasSuffix(d.Unit, ".scope")) {
 		// имя без .service — обрезано сторожем (NAME_LEN 128, кириллица в id экранирована вчетверо): только по префиксу —
 		// точный ByUnit взял бы задание, чей id совпал с обрезком (<id> при живом повторе <id>-2)
 		var j *cpuwatch.Job
 		var err error
-		if strings.HasSuffix(d.Unit, ".service") {
+		if whole {
 			j, err = jobs.ByUnit(d.Unit)
 		} else {
 			j, err = jobs.ByUnitPrefix(d.Unit)

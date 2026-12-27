@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/config"
@@ -19,6 +18,7 @@ import (
 	"github.com/aiseeq/aguard/internal/forkguard"
 	"github.com/aiseeq/akit/v2/atomicfile"
 	"github.com/aiseeq/akit/v2/filelock"
+	"github.com/aiseeq/akit/v2/proc"
 	"github.com/aiseeq/akit/v2/session"
 )
 
@@ -674,8 +674,7 @@ func isPCWorkerScope(unit string) bool {
 }
 
 func isForkguardGraftHeavyScope(unit string) bool {
-	name := cpuwatch.UnescapeUnit(unit)
-	return strings.HasPrefix(name, "graft-heavy-") && strings.HasSuffix(name, ".scope")
+	return proc.ParseUnitName(cpuwatch.UnescapeUnit(unit)).Kind == proc.UnitGraftHeavy
 }
 
 func (a *app) forkguardPCPoll(ctx context.Context, c *config.ForkguardConfig) {

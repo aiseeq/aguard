@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/aiseeq/aguard/internal/cgroupstats"
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 // cgroupLeavesEvery — как часто дерево cgroup обходится заново без повода: лист мог получить
@@ -463,7 +463,7 @@ type memStat struct {
 // parseMemStat — pswpin, pswpout, pgmajfault и anon из memory.stat.
 func parseMemStat(data []byte) (memStat, error) {
 	var m memStat
-	err := cgroupstats.EachKeyed(data, func(key []byte, value int64) {
+	err := proc.EachKeyed(data, func(key []byte, value int64) {
 		switch {
 		case bytes.Equal(key, []byte("pswpin")):
 			m.swapIn = value
@@ -485,7 +485,7 @@ func parseMemStat(data []byte) (memStat, error) {
 // ParseCPUStatUsage — usage_usec из cpu.stat листа, мкс; поля нет — ошибка.
 func ParseCPUStatUsage(data []byte) (int64, error) {
 	usage, seen := int64(0), false
-	err := cgroupstats.EachKeyed(data, func(key []byte, value int64) {
+	err := proc.EachKeyed(data, func(key []byte, value int64) {
 		if bytes.Equal(key, []byte("usage_usec")) {
 			usage, seen = value, true
 		}

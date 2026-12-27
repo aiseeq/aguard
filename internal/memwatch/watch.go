@@ -168,7 +168,7 @@ func (w *Watcher) sample(cfg *Config, scope string, now time.Time) (Sample, erro
 // details — процессы и сессия группы. Ошибка — запись есть, но неполная.
 func (w *Watcher) details(cfg *Config, s *Sample) error {
 	pids, err := procsUnder(filepath.Join(cfg.Slice, s.Scope))
-	if err != nil {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) { // группа ушла — процессов в ней нет
 		return err
 	}
 	s.Procs = len(pids)

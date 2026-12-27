@@ -135,25 +135,18 @@ func readProcessStat(dir string, boot, now time.Time) (Process, bool, error) {
 		}
 		return Process{}, false, fmt.Errorf("чтение stat: %w", err)
 	}
-	parsed, err := proc.ParseStat(string(stat))
+	parsed, err := proc.ParseStatBytes(stat)
 	if err != nil {
 		return Process{}, false, fmt.Errorf("разбор stat: %w", err)
 	}
-	i := strings.LastIndexByte(string(stat), ')')
-	f := strings.Fields(string(stat[i+1:]))
-	// akit уже разобрал общие поля; CPU поля читаем из stat: utime/stime — 14/15,
-	// cutime/cstime — 16/17.
-	ut, e1 := strconv.ParseFloat(f[11], 64)
-	st, e2 := strconv.ParseFloat(f[12], 64)
-	cut, e3 := strconv.ParseFloat(f[13], 64)
-	cst, e4 := strconv.ParseFloat(f[14], 64)
-	start, e5 := strconv.ParseInt(parsed.Start, 10, 64)
-	pid, e6 := strconv.Atoi(filepath.Base(dir))
-	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil || e6 != nil {
+	start, e1 := strconv.ParseInt(parsed.Start, 10, 64)
+	pid, e2 := strconv.Atoi(filepath.Base(dir))
+	if e1 != nil || e2 != nil {
 		return Process{}, false, errors.New("неверные поля stat")
 	}
 	started := boot.Add(time.Duration(start) * time.Second / 100)
-	p := Process{Task: Task{Pid: pid, Comm: parsed.Comm}, Start: start, StartedAt: started, Age: now.Sub(started), CPU: (ut + st) / 100, ChildCPU: (cut + cst) / 100}
+	p := Process{Task: Task{Pid: pid, Comm: parsed.Comm}, Start: start, StartedAt: started, Age: now.Sub(started),
+		CPU: float64(parsed.UTime+parsed.STime) / 100, ChildCPU: float64(parsed.CUTime+parsed.CSTime) / 100}
 	return p, true, nil
 }
 

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/track"
+	"github.com/aiseeq/aguard/internal/unitname"
 	"github.com/aiseeq/akit/v2/proc"
 	"golang.org/x/sys/unix"
 )
@@ -596,14 +597,14 @@ func agentUnit(cgroup string) (string, unitKind) {
 		switch {
 		case strings.HasSuffix(unit, ".slice"):
 			continue
-		case strings.HasPrefix(unit, "worker-") && strings.HasSuffix(unit, "-command.scope"):
+		case unitname.IsCommandScope(unit):
 			return unit, unitCommand
-		case strings.HasSuffix(unit, ".service") && (strings.HasPrefix(unit, "worker-job-") || strings.HasPrefix(unit, "worker-round-")):
+		case len(unitname.FighterIDs(unit)) > 0:
 			return unit, unitFighter
-		case strings.HasPrefix(unit, "graft-heavy-") && strings.HasSuffix(unit, ".scope"):
+		case proc.ParseUnitName(unit).Kind == proc.UnitGraftHeavy:
 			return unit, unitHeavy
 		}
-		if _, _, ok := proc.ScopeName(unit); ok {
+		if proc.ParseUnitName(unit).Kind == proc.UnitAgentSession {
 			return unit, unitSession
 		}
 		return "", unitOther
@@ -612,8 +613,6 @@ func agentUnit(cgroup string) (string, unitKind) {
 }
 
 // Fighter — unit бойца.
-func Fighter(unit string) bool {
-	return strings.HasSuffix(unit, ".service") && (strings.HasPrefix(unit, "worker-job-") || strings.HasPrefix(unit, "worker-round-"))
-}
+func Fighter(unit string) bool { return len(unitname.FighterIDs(unit)) > 0 }
 
 var errRefused = errors.New("команда не остановлена")

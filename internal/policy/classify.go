@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/proc"
 	"github.com/aiseeq/akit/v2/secretmask"
 )
 
@@ -159,7 +160,7 @@ func OwnerKey(cl Class, e *record.Entry) string {
 
 func workerUnit(cgroup string) string {
 	unit := filepath.Base(cgroup)
-	if strings.HasPrefix(unit, "worker-") && strings.HasSuffix(unit, ".service") {
+	if proc.ParseUnitName(unit).Kind == proc.UnitWorker {
 		return unit
 	}
 	return ""
@@ -168,22 +169,11 @@ func workerUnit(cgroup string) string {
 // WorkerScopePid возвращает PID из имени worker-io-<pid>.scope или ноль для других unit.
 func WorkerScopePid(cgroup string) int {
 	unit := filepath.Base(cgroup)
-	if !strings.HasPrefix(unit, "worker-io-") || !strings.HasSuffix(unit, ".scope") {
+	info := proc.ParseUnitName(unit)
+	if info.Kind != proc.UnitWorkerIO {
 		return 0
 	}
-	pidText := strings.TrimSuffix(strings.TrimPrefix(unit, "worker-io-"), ".scope")
-	pid := 0
-	for i := range pidText {
-		digit := int(pidText[i] - '0')
-		if digit < 0 || digit > 9 || pid > (int(^uint(0)>>1)-digit)/10 {
-			return 0
-		}
-		pid = pid*10 + digit
-	}
-	if pid == 0 {
-		return 0
-	}
-	return pid
+	return info.PID
 }
 
 // ResolveWorkerJobs определяет заказчика и живость задания до группировки по порогу.

@@ -8,14 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 
 	"github.com/aiseeq/aguard/internal/ceiling"
-	"github.com/aiseeq/aguard/internal/cgroupstats"
 	"github.com/aiseeq/akit/v2/proc"
 )
 
@@ -45,42 +41,16 @@ func readKeyed(path string) (map[string]int64, error) {
 }
 
 func parseKeyed(r io.Reader) (map[string]int64, error) {
-	return cgroupstats.ParseKeyed(r, nil)
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return nil, fmt.Errorf("cgroup: %w", err)
+	}
+	return proc.ParseKeyed(data, nil)
 }
 
 // procsUnder — pid всех процессов группы и её подгрупп.
 func procsUnder(dir string) ([]int, error) {
-	var out []int
-	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil // подгруппа ушла во время обхода
-			}
-			return err
-		}
-		if d.IsDir() || d.Name() != "cgroup.procs" {
-			return nil
-		}
-		b, err := os.ReadFile(p)
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		for f := range strings.FieldsSeq(string(b)) {
-			pid, err := strconv.Atoi(f)
-			if err != nil {
-				return fmt.Errorf("%s: %q: %w", p, f, err)
-			}
-			out = append(out, pid)
-		}
-		return nil
-	})
-	if err != nil {
-		return out, fmt.Errorf("процессы группы: %w", err)
-	}
-	return out, nil
+	return proc.ReadCgroupProcs("/", dir)
 }
 
 // peakReader читает пик памяти группы за интервал: memory.peak, открытый один

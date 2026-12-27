@@ -23,6 +23,7 @@ import (
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/forkguard"
 	"github.com/aiseeq/aguard/internal/guide"
+	"github.com/aiseeq/aguard/internal/unitname"
 	"github.com/aiseeq/akit/v2/proc"
 	"github.com/aiseeq/akit/v2/session"
 )
@@ -695,9 +696,8 @@ func (a *app) forkguardAgentRecipient(d forkguard.Decision) (map[string]session.
 
 func (a *app) forkguardCommandRecipient(d forkguard.Decision, lead string) (map[string]session.Info, string, bool) {
 	to := lead
-	name := cpuwatch.UnescapeUnit(d.Unit.Name)
-	id := strings.TrimSuffix(strings.TrimPrefix(name, "worker-"), "-command.scope")
-	if id != "" && id != "." && id != ".." && filepath.Base(id) == id {
+	id, commandScope := unitname.CommandScopeID(d.Unit.Name)
+	if commandScope && id != "" && id != "." && id != ".." && filepath.Base(id) == id {
 		jobsDir := a.workerJobsDir
 		if jobsDir == "" {
 			if home, err := os.UserHomeDir(); err == nil {
@@ -790,10 +790,7 @@ func (a *app) forkguardSessions() (map[string]session.Info, error) {
 	return a.reg.Alive()
 }
 
-func isForkguardWorker(unit string) bool {
-	name := cpuwatch.UnescapeUnit(unit)
-	return strings.HasPrefix(name, "worker-job-") && strings.HasSuffix(name, ".service") || strings.HasPrefix(name, "worker-round-") && strings.HasSuffix(name, ".service")
-}
+func isForkguardWorker(unit string) bool { return len(unitname.FighterIDs(unit)) > 0 }
 
 func limitStringForkguard(n int64) string {
 	if n == 0 {
@@ -942,14 +939,12 @@ func readForkguardCounters(dir string) (int64, int64, int64, error) {
 		return 0, 0, 0, fmt.Errorf("read pids.events: %w", err)
 	}
 	var events int64
-	for line := range strings.SplitSeq(string(eventsRaw), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 2 && fields[0] == "max" {
-			events, err = strconv.ParseInt(fields[1], 10, 64)
-			if err != nil {
-				return 0, 0, 0, fmt.Errorf("parse pids.events max: %w", err)
-			}
+	if err := proc.EachKeyed(eventsRaw, func(key []byte, value int64) {
+		if string(key) == "max" {
+			events = value
 		}
+	}); err != nil {
+		return 0, 0, 0, fmt.Errorf("parse pids.events: %w", err)
 	}
 	return cur, max, events, nil
 }
@@ -966,12 +961,10 @@ func decisionLineWithTree(d forkguard.Decision) string {
 }
 
 func isForkguardAgentScope(name string) bool {
-	return strings.HasPrefix(name, "agent-") && strings.HasSuffix(name, ".scope")
+	return proc.ParseUnitName(name).Kind == proc.UnitAgentSession
 }
 
-func isForkguardWorkerCommandScope(name string) bool {
-	return strings.HasPrefix(name, "worker-") && strings.HasSuffix(name, "-command.scope")
-}
+func isForkguardWorkerCommandScope(name string) bool { return unitname.IsCommandScope(name) }
 
 type forkProc struct {
 	ppid      int
@@ -1089,37 +1082,18 @@ func truncateForkguardStderr(s string) string {
 }
 
 func parseForkProc(raw string) (forkProc, error) {
-	i := strings.IndexByte(raw, '(')
-	j := strings.LastIndexByte(raw, ')')
-	if i < 0 || j <= i {
-		return forkProc{}, fmt.Errorf("malformed proc stat command name")
-	}
-	f := strings.Fields(raw[j+1:])
-	if len(f) < 2 {
-		return forkProc{}, fmt.Errorf("proc stat lacks ppid")
-	}
-	if len(f) < 20 {
-		return forkProc{}, fmt.Errorf("proc stat lacks start time")
-	}
-	ppid, err := strconv.Atoi(f[1])
+	st, err := proc.ParseStatBytes([]byte(raw))
 	if err != nil {
-		return forkProc{}, fmt.Errorf("parse proc stat ppid: %w", err)
+		return forkProc{}, err
 	}
-	if _, pidErr := strconv.Atoi(strings.TrimSpace(raw[:i])); pidErr != nil {
-		return forkProc{}, fmt.Errorf("parse proc stat pid: %w", pidErr)
+	if st.Threads < 1 {
+		return forkProc{}, fmt.Errorf("invalid proc stat num_threads %d", st.Threads)
 	}
-	startTime, err := strconv.ParseUint(f[19], 10, 64)
+	startTime, err := strconv.ParseUint(st.Start, 10, 64)
 	if err != nil {
-		return forkProc{}, fmt.Errorf("parse proc stat start time: %w", err)
+		return forkProc{}, fmt.Errorf("parse proc stat starttime: %w", err)
 	}
-	threads, err := strconv.Atoi(f[17])
-	if err != nil {
-		return forkProc{}, fmt.Errorf("parse proc stat num_threads: %w", err)
-	}
-	if threads < 1 {
-		return forkProc{}, fmt.Errorf("invalid proc stat num_threads %d", threads)
-	}
-	return forkProc{ppid: ppid, name: raw[i+1 : j], startTime: startTime, threads: threads}, nil
+	return forkProc{ppid: st.Ppid, name: st.Comm, startTime: startTime, threads: st.Threads}, nil
 }
 
 // readPidsPeak — pids.peak слайса (с ядра 6.x); нет файла — пик 0, замер идёт без него.

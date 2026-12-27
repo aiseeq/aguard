@@ -13,6 +13,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestFighterRejectsGenericWorkerUnitNames(t *testing.T) {
+	for _, unit := range []string{"worker-settle.service", "worker-prune.service", "worker-1120-1045-legacy.service"} {
+		if Fighter(unit) {
+			t.Errorf("Fighter(%q) = true", unit)
+		}
+	}
+}
+
 const (
 	agents      = "/user.slice/user-1000.slice/user@1000.service/agents.slice/"
 	sessionUnit = "agent-demo-master-90.scope"

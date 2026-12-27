@@ -161,6 +161,27 @@ func TestSigguardMessageTargetsAcrossRecordsUseMaximum(t *testing.T) {
 	}
 }
 
+func TestSigguardRouteTruncatedWorkerUnitUsesMaster(t *testing.T) {
+	const id = "1113-0001-cut-name"
+	for _, kind := range []string{"worker-", "worker-job-", "worker-round-"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(dir, id), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			unit := kind + id
+			if err := os.WriteFile(filepath.Join(dir, id, "job.json"), []byte(`{"id":"`+id+`","master":"worker-master","unit":"`+unit+`"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cut := strings.TrimSuffix(unit, "me")
+			got, job := sigguardRoute(sigguard.Deny{Unit: cut}, "leader", map[string]session.Info{"worker-master": {Pid: 1}}, &cpuwatch.Jobs{Dir: dir})
+			if got != "worker-master" || job != id {
+				t.Fatalf("route(%s) = %q %q, ждали worker-master %q", cut, got, job, id)
+			}
+		})
+	}
+}
+
 func TestSigguardMessageWorkerStopHint(t *testing.T) {
 	targetUnit := "worker-job-1120-1045-cl-trust-flaky.service"
 	workerID := "1120-1045-cl-trust-flaky"

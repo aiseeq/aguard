@@ -17,6 +17,7 @@ import (
 	"github.com/aiseeq/aguard/internal/screen"
 	"github.com/aiseeq/akit/v2/gitroot"
 	"github.com/aiseeq/akit/v2/hookstate"
+	"github.com/aiseeq/akit/v2/proc"
 	"github.com/aiseeq/akit/v2/session"
 )
 
@@ -486,21 +487,13 @@ func descendantsFull(proc string, pid int) ([]string, error) {
 	return out, nil
 }
 
-// parseStat — имя и родитель из /proc/<pid>/stat: «pid (имя) состояние ppid …»; имя может содержать скобки.
+// parseStat — имя и родитель из /proc/<pid>/stat.
 func parseStat(stat string) (string, int, error) {
-	open, end := strings.IndexByte(stat, '('), strings.LastIndexByte(stat, ')')
-	if open < 0 || end < open {
-		return "", 0, fmt.Errorf("stat без имени: %q", stat)
-	}
-	fields := strings.Fields(stat[end+1:])
-	if len(fields) < 2 {
-		return "", 0, fmt.Errorf("stat без родителя: %q", stat)
-	}
-	ppid, err := strconv.Atoi(fields[1])
+	st, err := proc.ParseStat(stat)
 	if err != nil {
-		return "", 0, fmt.Errorf("stat: родитель %q: %w", fields[1], err)
+		return "", 0, err
 	}
-	return stat[open+1 : end], ppid, nil
+	return st.Comm, st.Ppid, nil
 }
 
 // isPID — имя папки /proc из одних цифр.

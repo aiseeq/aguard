@@ -7,7 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aiseeq/aguard/internal/cpuwatch"
+	"github.com/aiseeq/aguard/internal/unitname"
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 type Unit struct {
@@ -363,24 +364,8 @@ func (d Decision) LogLine() string {
 }
 
 func Would(name string) string {
-	decoded := cpuwatch.UnescapeUnit(name)
-	if strings.HasPrefix(decoded, "worker-job-") {
-		ids := cpuwatch.JobIDs(name)
-		if len(ids) == 1 {
-			return "worker stop " + ids[0] + " --other-master"
-		}
-	}
-	if strings.HasPrefix(decoded, "worker-round-") && strings.HasSuffix(decoded, ".service") {
-		stem := strings.TrimSuffix(decoded, ".service")
-		last := strings.LastIndexByte(stem, '-')
-		if last > len("worker-round-") {
-			if _, err := strconv.ParseUint(stem[last+1:], 10, 32); err == nil {
-				ids := cpuwatch.JobIDs(name)
-				if len(ids) == 1 {
-					return "worker stop " + ids[0] + " --other-master"
-				}
-			}
-		}
+	if ids := unitname.FighterIDs(name); len(ids) == 1 {
+		return "worker stop " + ids[0] + " --other-master"
 	}
 	if strings.HasPrefix(name, "graft-heavy-") && strings.HasSuffix(name, ".scope") {
 		return "systemctl --user stop " + name
@@ -391,21 +376,9 @@ func Would(name string) string {
 // PCWorkerID returns the tree component of an llmark worker scope. The laptop
 // resolves that tree to a live worker job before acting.
 func PCWorkerID(name string) string {
-	if !strings.HasPrefix(name, "worker-") || !strings.HasSuffix(name, ".scope") {
+	info := proc.ParseUnitName(name)
+	if info.Kind != proc.UnitPCWorker {
 		return ""
 	}
-	stem := strings.TrimSuffix(strings.TrimPrefix(name, "worker-"), ".scope")
-	if before, ok := strings.CutSuffix(stem, "-command"); ok {
-		stem = before
-	}
-	i := strings.LastIndexByte(stem, '.')
-	if i < 1 || len(stem)-i != 17 {
-		return ""
-	}
-	for _, c := range stem[i+1:] {
-		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
-			return ""
-		}
-	}
-	return stem[:i]
+	return info.Name
 }

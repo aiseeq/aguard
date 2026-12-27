@@ -8,7 +8,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/aiseeq/aguard/internal/cpuwatch"
+	"github.com/aiseeq/aguard/internal/unitname"
 	"golang.org/x/sys/unix"
 )
 
@@ -69,16 +69,7 @@ func workerStopHint(denies []Deny) string {
 	return ""
 }
 
-func fighterJobIDs(unit string) []string {
-	unit = cpuwatch.UnescapeUnit(unit)
-	if !strings.HasSuffix(unit, ".service") {
-		return nil
-	}
-	if !strings.HasPrefix(unit, "worker-job-") && !strings.HasPrefix(unit, "worker-round-") {
-		return nil
-	}
-	return cpuwatch.JobIDs(unit)
-}
+func fighterJobIDs(unit string) []string { return unitname.FighterIDs(unit) }
 
 type sigguardKindTotal struct {
 	kind, arg, label string

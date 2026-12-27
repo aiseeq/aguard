@@ -655,7 +655,8 @@ func TestJobIDs(t *testing.T) {
 		"worker-job-1113-0946-confirm-sudo-cached.service": {"1113-0946-confirm-sudo-cached"},
 		"worker-round-1111-2150-runsh-g4-7.service":        {"1111-2150-runsh-g4"},
 		"worker-round-1110-1118-2026-11-10-3.service":      {"1110-1118-2026-11-10"},
-		"foo.service": nil,
+		"worker-round-job.service":                         nil,
+		"foo.service":                                      nil,
 	} {
 		if got := JobIDs(unit); !slices.Equal(got, want) {
 			t.Errorf("%s: %q, ждали %q", unit, got, want)
