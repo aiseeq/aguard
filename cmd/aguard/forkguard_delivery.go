@@ -12,13 +12,13 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/forkguard"
 	"github.com/aiseeq/akit/v2/atomicfile"
+	"github.com/aiseeq/akit/v2/filelock"
 	"github.com/aiseeq/akit/v2/session"
 )
 
@@ -311,29 +311,15 @@ func writeForkguardDecisionState(path string, state forkguardDecisionState) erro
 	return nil
 }
 
-// withFileLock — fn под исключительной flock-блокировкой файла lockPath (создаётся при нужде): процессы демона и ручные
+// withFileLock — fn под исключительной блокировкой файла lockPath (создаётся при нужде): процессы демона и ручные
 // команды не пишут один файл вдвоём.
 func withFileLock(lockPath string, fn func() error) error {
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, forkguardStateFileMode)
+	f, err := filelock.Lock(context.Background(), lockPath, filelock.Exclusive)
 	if err != nil {
-		return fmt.Errorf("open lock %s: %w", lockPath, err)
+		return fmt.Errorf("lock %s: %w", lockPath, err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		return errors.Join(fmt.Errorf("lock %s: %w", lockPath, err), f.Close())
-	}
-	fnErr := fn()
-	unlockErr := syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	closeErr := f.Close()
-	if fnErr != nil {
-		return fnErr
-	}
-	if unlockErr != nil {
-		return fmt.Errorf("unlock %s: %w", lockPath, unlockErr)
-	}
-	if closeErr != nil {
-		return fmt.Errorf("close lock %s: %w", lockPath, closeErr)
-	}
-	return nil
+	defer filelock.Unlock(f)
+	return fn()
 }
 
 func (a *app) forkguardDecisionsCmd(args []string) error {

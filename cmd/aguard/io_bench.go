@@ -20,6 +20,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/akit/v2/filelock"
 	"github.com/aiseeq/akit/v2/pressure"
 	"github.com/aiseeq/akit/v2/proc"
 	"golang.org/x/sys/unix"
@@ -224,33 +225,19 @@ func (realBenchBackend) Lock(ctx context.Context, path string, wait time.Duratio
 	if err != nil {
 		return nil, fmt.Errorf("открыть замок %s: %w", path, err)
 	}
-	deadline := time.Now().Add(wait)
-	for {
-		err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
-		if err == nil {
-			return func() error {
-				unlockErr := unix.Flock(int(f.Fd()), unix.LOCK_UN)
-				closeErr := f.Close()
-				return errors.Join(unlockErr, closeErr)
-			}, nil
-		}
-		if err != unix.EWOULDBLOCK && err != unix.EAGAIN {
-			_ = f.Close()
-			return nil, fmt.Errorf("захватить flock %s: %w", path, err)
-		}
-		if !time.Now().Before(deadline) {
-			_ = f.Close()
+	waitCtx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	if err := filelock.LockFile(waitCtx, f, filelock.Exclusive); err != nil {
+		_ = f.Close()
+		switch {
+		case ctx.Err() != nil:
+			return nil, ctx.Err()
+		case errors.Is(err, context.DeadlineExceeded):
 			return nil, errors.New("идёт другой замер")
 		}
-		t := time.NewTimer(min(100*time.Millisecond, time.Until(deadline)))
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			_ = f.Close()
-			return nil, ctx.Err()
-		case <-t.C:
-		}
+		return nil, fmt.Errorf("захватить flock %s: %w", path, err)
 	}
+	return func() error { filelock.Unlock(f); return nil }, nil
 }
 func (realBenchBackend) QuietPath() (string, error)            { return pressure.QuietPath() }
 func (realBenchBackend) ReadQuiet(p string) (time.Time, error) { return pressure.ReadQuiet(p) }

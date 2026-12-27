@@ -28,6 +28,7 @@ import (
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/trackfd"
 	"github.com/aiseeq/akit/v2/atomicfile"
+	"github.com/aiseeq/akit/v2/filelock"
 )
 
 // Config — настройки одного экземпляра слежения.
@@ -181,18 +182,14 @@ func pollable(fd int, name string) (*os.File, error) {
 
 // lockWriter — один писатель снимка и журнала: второй экземпляр затёр бы снимок своей неполной таблицей.
 func lockWriter(dir string) (release func() error, err error) {
-	f, err := os.OpenFile(filepath.Join(dir, "writer.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := filelock.TryLock(filepath.Join(dir, "writer.lock"), filelock.Exclusive)
 	if err != nil {
+		if errors.Is(err, filelock.ErrBusy) {
+			return nil, fmt.Errorf("в %s уже пишет другой экземпляр: %w", dir, err)
+		}
 		return nil, fmt.Errorf("блокировка писателя: %w", err)
 	}
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("в %s уже пишет другой экземпляр: %w", dir, err)
-	}
-	return func() error {
-		// Одного закрытия мало: копию дескриптора мог унаследовать процесс, который сейчас запускает другая горутина.
-		return errors.Join(unix.Flock(int(f.Fd()), unix.LOCK_UN), f.Close())
-	}, nil
+	return func() error { filelock.Unlock(f); return nil }, nil
 }
 
 // Run работает на паре дескрипторов до отмены ctx и закрывает её. Ошибка — сторож не поднялся или дальше работать не

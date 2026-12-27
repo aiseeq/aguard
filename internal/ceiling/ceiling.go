@@ -2,6 +2,7 @@
 package ceiling
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,13 +13,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/cgroupstats"
 	"github.com/aiseeq/aguard/internal/meminfo"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/akit/v2/atomicfile"
+	"github.com/aiseeq/akit/v2/filelock"
 )
 
 type Config struct {
@@ -139,41 +140,41 @@ func StatePath(home, unit string) string {
 	return filepath.Join(home, ".local", "state", "aguard", "ceiling", unit+".json")
 }
 
-func Read(path string) (state State, result error) {
+func Read(path string) (State, error) {
 	if _, err := os.Stat(path); err != nil {
 		return State{}, fmt.Errorf("read ceiling state %s: %w", path, err)
 	}
-	lock, err := openLock(path, false)
+	lock, err := openLock(path, filelock.Shared)
 	if err != nil {
 		return State{}, fmt.Errorf("lock ceiling state %s: %w", path, err)
 	}
-	defer func() { result = errors.Join(result, closeLock(lock)) }()
+	defer filelock.Unlock(lock)
 	return readUnlocked(path)
 }
 
-func Write(path string, state State) (result error) {
+func Write(path string, state State) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("create ceiling state directory: %w", err)
 	}
-	lock, err := openLock(path, true)
+	lock, err := openLock(path, filelock.Exclusive)
 	if err != nil {
 		return fmt.Errorf("lock ceiling state %s: %w", path, err)
 	}
-	defer func() { result = errors.Join(result, closeLock(lock)) }()
+	defer filelock.Unlock(lock)
 	return writeUnlocked(path, state)
 }
 
 // Update сериализует read-modify-write между cl и наблюдателем.
-func Update(path string, change func(*State) error) (state State, result error) {
+func Update(path string, change func(*State) error) (State, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return State{}, fmt.Errorf("create ceiling state directory: %w", err)
 	}
-	lock, err := openLock(path, true)
+	lock, err := openLock(path, filelock.Exclusive)
 	if err != nil {
 		return State{}, fmt.Errorf("lock ceiling state %s: %w", path, err)
 	}
-	defer func() { result = errors.Join(result, closeLock(lock)) }()
-	state, err = readUnlocked(path)
+	defer filelock.Unlock(lock)
+	state, err := readUnlocked(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return State{}, fmt.Errorf("update ceiling state %s: %w", path, err)
 	} else if err != nil {
@@ -229,23 +230,8 @@ func writeUnlocked(path string, state State) error {
 	return nil
 }
 
-func openLock(path string, exclusive bool) (*os.File, error) {
-	f, err := os.OpenFile(filepath.Join(filepath.Dir(path), ".ceiling.lock"), os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("open ceiling state lock: %w", err)
-	}
-	mode := syscall.LOCK_SH
-	if exclusive {
-		mode = syscall.LOCK_EX
-	}
-	if err := syscall.Flock(int(f.Fd()), mode); err != nil {
-		return nil, errors.Join(err, f.Close())
-	}
-	return f, nil
-}
-
-func closeLock(f *os.File) error {
-	return errors.Join(syscall.Flock(int(f.Fd()), syscall.LOCK_UN), f.Close())
+func openLock(path string, mode filelock.Mode) (*os.File, error) {
+	return filelock.Lock(context.Background(), filepath.Join(filepath.Dir(path), ".ceiling.lock"), mode)
 }
 
 func ParseSize(raw string, totalRAM int64) (int64, error) {

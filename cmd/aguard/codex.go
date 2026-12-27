@@ -11,13 +11,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/bgtask"
 	"github.com/aiseeq/aguard/internal/codexwatch"
 	"github.com/aiseeq/aguard/internal/guide"
 	"github.com/aiseeq/akit/v2/codexlimit"
+	"github.com/aiseeq/akit/v2/filelock"
 )
 
 // codexReadTimeout — срок одного вызова app-server: отвечает меньше чем за 8 с (замер 02.11), как в dreamstats.
@@ -221,20 +221,15 @@ func codexApprovalInput(args []string, accounts []codexwatch.Account) (*codexwat
 	return acc, *said, nil
 }
 
-func (a *app) appendCodexApproval(path, line string, resetsAt time.Time, source string) (duplicate bool, retErr error) {
+func (a *app) appendCodexApproval(path, line string, resetsAt time.Time, source string) (duplicate bool, err error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return false, fmt.Errorf("каталог одобрений: %w", err)
 	}
-	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	lock, err := filelock.Lock(context.Background(), path+".lock", filelock.Exclusive)
 	if err != nil {
-		return false, fmt.Errorf("файл блокировки одобрений: %w", err)
+		return false, fmt.Errorf("блокировка одобрений: %w", err)
 	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-		return false, errors.Join(fmt.Errorf("блокировка одобрений: %w", err), lock.Close())
-	}
-	defer func() {
-		retErr = errors.Join(retErr, syscall.Flock(int(lock.Fd()), syscall.LOCK_UN), lock.Close())
-	}()
+	defer filelock.Unlock(lock)
 	return a.appendCodexApprovalLocked(path, line, resetsAt, source)
 }
 
@@ -293,22 +288,16 @@ func (a *app) appendCodexApprovalLocked(path, line string, resetsAt time.Time, s
 // codexLock — исключительная блокировка прохода: ручной `codex tick` и демон не вызывают consume вдвоём (противник
 // взвода 02.11, сценарий 5). Занято — ошибка, проход пропускается.
 func codexLock(path string) (release func(), err error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := filelock.TryLock(path, filelock.Exclusive)
 	if err != nil {
+		if errors.Is(err, filelock.ErrBusy) {
+			return nil, errors.New("проход codex уже идёт в другом процессе")
+		}
 		return nil, fmt.Errorf("блокировка codex: %w", err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		closeErr := f.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, errors.Join(errors.New("проход codex уже идёт в другом процессе"), closeErr)
-		}
-		return nil, errors.Join(fmt.Errorf("блокировка codex: %w", err), closeErr)
-	}
 	return func() {
-		// Одного закрытия мало: копию дескриптора мог унаследовать процесс, который сейчас запускает другая горутина.
-		if err := errors.Join(syscall.Flock(int(f.Fd()), syscall.LOCK_UN), f.Close()); err != nil {
-			fmt.Fprintln(os.Stderr, "aguard codex: блокировка:", err)
-		}
+		// Не Close: копию дескриптора мог унаследовать процесс, который сейчас запускает другая горутина.
+		filelock.Unlock(f)
 	}, nil
 }
 

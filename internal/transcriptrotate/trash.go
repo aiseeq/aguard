@@ -10,10 +10,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/mounts"
+	"github.com/aiseeq/akit/v2/filelock"
 	"golang.org/x/sys/unix"
 )
 
@@ -26,7 +26,6 @@ const (
 	manifestName    = "manifest.json"
 	manifestTmp     = ".manifest.tmp" // a manifest whose writing was cut
 	manifestVersion = 1
-	lockPoll        = 100 * time.Millisecond
 )
 
 type manifest struct {
@@ -173,24 +172,11 @@ func (a *Act) lockTrash(ctx context.Context) (unlock func(), err error) {
 	if err := os.MkdirAll(a.Dir, 0o700); err != nil {
 		return nil, fmt.Errorf("корзина: %w", err)
 	}
-	f, err := os.OpenFile(filepath.Join(a.Dir, "trash.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := filelock.Lock(ctx, filepath.Join(a.Dir, "trash.lock"), filelock.Exclusive)
 	if err != nil {
-		return nil, fmt.Errorf("корзина: %w", err)
+		return nil, fmt.Errorf("замок корзины: %w", err)
 	}
-	for {
-		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			return func() { _ = f.Close() }, nil // closing the descriptor drops the lock in any case
-		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
-			return nil, errors.Join(fmt.Errorf("замок корзины: %w", err), f.Close())
-		}
-		select {
-		case <-ctx.Done():
-			return nil, errors.Join(fmt.Errorf("замок корзины: %w", ctx.Err()), f.Close())
-		case <-time.After(lockPoll):
-		}
-	}
+	return func() { filelock.Unlock(f) }, nil
 }
 
 // move renames the held files of a session into a new folder of the trash. On a failure, or when somebody opened one

@@ -34,6 +34,7 @@ import (
 	"github.com/aiseeq/aguard/internal/statefile"
 	"github.com/aiseeq/aguard/internal/track"
 	"github.com/aiseeq/aguard/internal/yield"
+	"github.com/aiseeq/akit/v2/filelock"
 	"github.com/aiseeq/akit/v2/session"
 	"github.com/aiseeq/akit/v2/sessionname"
 )
@@ -433,24 +434,16 @@ func (a *app) restoreDiskRoundState(statePath string) error {
 
 // saveDiskFrequentState сохраняет отметки прохода, сливая более новые чужие told/letters.
 // Flock нужен только на короткий участок чтение/слияние/rename, не на обход записей.
-func (a *app) saveDiskFrequentState(st *disk.State, statePath string) (retErr error) {
+func (a *app) saveDiskFrequentState(st *disk.State, statePath string) error {
 	roundPath := disk.RoundStatePath(statePath)
 	if err := os.MkdirAll(filepath.Dir(roundPath), 0o700); err != nil {
 		return fmt.Errorf("состояние disk: %w", err)
 	}
-	lock, err := os.OpenFile(roundPath+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	lock, err := filelock.Lock(context.Background(), roundPath+".lock", filelock.Exclusive)
 	if err != nil {
 		return fmt.Errorf("состояние disk: lock: %w", err)
 	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-		if closeErr := lock.Close(); closeErr != nil {
-			return errors.Join(fmt.Errorf("состояние disk: lock: %w", err), closeErr)
-		}
-		return fmt.Errorf("состояние disk: lock: %w", err)
-	}
-	defer func() {
-		retErr = errors.Join(retErr, syscall.Flock(int(lock.Fd()), syscall.LOCK_UN), lock.Close())
-	}()
+	defer filelock.Unlock(lock)
 
 	mtime, err := diskMtime(roundPath)
 	if err != nil {

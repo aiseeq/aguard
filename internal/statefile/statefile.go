@@ -3,6 +3,7 @@ package statefile
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/aiseeq/akit/v2/atomicfile"
+	"github.com/aiseeq/akit/v2/filelock"
 )
 
 const (
@@ -56,23 +58,19 @@ var loadedStates = struct {
 }{byPath: make(map[string]loadedState)}
 
 // Load reads the snapshot and applies complete journal records. An incomplete final record is ignored.
-func Load(path string) (state []byte, result error) {
+func Load(path string) ([]byte, error) {
 	return load(path)
 }
 
-func load(path string) (state []byte, result error) {
-	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+func load(path string) ([]byte, error) {
+	lock, err := filelock.Lock(context.Background(), path+".lock", filelock.Shared)
 	if errors.Is(err, os.ErrNotExist) { // папки ещё нет (ручной tick до первого запуска демона): состояние пустое
 		return []byte("{}"), nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("open state lock: %w", err)
 	}
-	defer func() { result = errors.Join(result, lock.Close()) }()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_SH); err != nil {
-		return nil, fmt.Errorf("lock state for reading: %w", err)
-	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	defer filelock.Unlock(lock)
 	root, validEnd, err := readTree(path)
 	if err != nil {
 		return nil, err
@@ -86,20 +84,19 @@ func load(path string) (state []byte, result error) {
 		return nil, err
 	}
 	loaded := loadedState{root: root, validEnd: validEnd, snapshot: snapshotStamp, journal: journalStamp}
-	state = root.marshalJSON()
+	state := root.marshalJSON()
 	remember(path, loaded)
 	return state, nil
 }
 
 // SaveAtomic replaces a snapshot from a streaming writer. The replacement is atomic; an existing journal is
 // first compacted so a failure while writing the replacement leaves the last committed state readable.
-func SaveAtomic(path string, write func(io.Writer) error) (version Version, result error) {
+func SaveAtomic(path string, write func(io.Writer) error) (Version, error) {
 	lock, err := openStateLock(path)
 	if err != nil {
 		return Version{}, err
 	}
-	defer func() { result = errors.Join(result, lock.Close()) }()
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	defer filelock.Unlock(lock)
 
 	snapshot, journalPath, journalStamp, err := stateStamps(path)
 	if err != nil {
@@ -135,17 +132,13 @@ func SaveAtomic(path string, write func(io.Writer) error) (version Version, resu
 	if err != nil {
 		return Version{}, err
 	}
-	version = Version{Snapshot: updated, Journal: journal}
-	return version, nil
+	return Version{Snapshot: updated, Journal: journal}, nil
 }
 
 func openStateLock(path string) (*os.File, error) {
-	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	lock, err := filelock.Lock(context.Background(), path+".lock", filelock.Exclusive)
 	if err != nil {
 		return nil, fmt.Errorf("open state lock: %w", err)
-	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-		return nil, errors.Join(fmt.Errorf("lock state: %w", err), lock.Close())
 	}
 	return lock, nil
 }
@@ -164,30 +157,22 @@ func stateStamps(path string) (stamp, string, stamp, error) {
 }
 
 // Save appends the difference from the on-disk state, compacting the journal when it grows large.
-func Save(path string, state []byte) (result error) {
-	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+func Save(path string, state []byte) error {
+	lock, err := openStateLock(path)
 	if err != nil {
-		return fmt.Errorf("open state lock: %w", err)
+		return err
 	}
-	defer func() { result = errors.Join(result, lock.Close()) }()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-		return fmt.Errorf("lock state: %w", err)
-	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	defer filelock.Unlock(lock)
 	return saveLocked(path, state)
 }
 
 // Reset removes a corrupt snapshot and journal while holding the same interprocess lock as Load and Save.
-func Reset(path string) (result error) {
-	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+func Reset(path string) error {
+	lock, err := openStateLock(path)
 	if err != nil {
-		return fmt.Errorf("open state lock for reset: %w", err)
+		return err
 	}
-	defer func() { result = errors.Join(result, lock.Close()) }()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-		return fmt.Errorf("lock state for reset: %w", err)
-	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	defer filelock.Unlock(lock)
 	for _, file := range []string{path, path + ".journal"} {
 		if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove corrupt state %s: %w", file, err)

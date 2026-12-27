@@ -3,6 +3,7 @@ package said
 import (
 	"bufio"
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -10,8 +11,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/aiseeq/akit/v2/filelock"
 )
 
 // Header — шапка said.tsv (формат согласован с akit-master для prior и chooks-master для question-check 26.10).
@@ -133,7 +135,7 @@ func Append(path string, entries []Entry) error {
 	if err != nil {
 		return fmt.Errorf("указатель сказанного: %w", err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	if err := filelock.LockFile(context.Background(), f, filelock.Exclusive); err != nil {
 		return errors.Join(fmt.Errorf("указатель сказанного: блокировка: %w", err), f.Close())
 	}
 	info, err := f.Stat()
@@ -174,7 +176,7 @@ func Supersede(path, ref, why string) (entry Entry, err error) {
 			err = errors.Join(err, fmt.Errorf("указатель сказанного: закрытие: %w", closeErr))
 		}
 	}()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	if err := filelock.LockFile(context.Background(), f, filelock.Exclusive); err != nil {
 		return Entry{}, fmt.Errorf("указатель сказанного: блокировка: %w", err)
 	}
 	entries, bad, err := Read(path)

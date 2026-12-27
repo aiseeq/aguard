@@ -2,6 +2,7 @@ package queue
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,10 +10,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/aiseeq/akit/v2/atomicfile"
+	"github.com/aiseeq/akit/v2/filelock"
 	"github.com/aiseeq/akit/v2/session"
 )
 
@@ -211,18 +212,15 @@ func validatePauseFields(name, reason string) error {
 	return nil
 }
 
-func changePause(path string, edit func([][]byte) ([][]byte, bool)) (changed bool, retErr error) {
+func changePause(path string, edit func([][]byte) ([][]byte, bool)) (changed bool, err error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return false, fmt.Errorf("создать папку списка пауз: %w", err)
 	}
-	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	lock, err := filelock.Lock(context.Background(), path+".lock", filelock.Exclusive)
 	if err != nil {
-		return false, fmt.Errorf("открыть замок списка пауз: %w", err)
+		return false, fmt.Errorf("запереть список пауз: %w", err)
 	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
-		return false, errors.Join(fmt.Errorf("запереть список пауз: %w", err), lock.Close())
-	}
-	defer func() { retErr = errors.Join(retErr, syscall.Flock(int(lock.Fd()), syscall.LOCK_UN), lock.Close()) }()
+	defer filelock.Unlock(lock)
 	data, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, fmt.Errorf("прочитать список пауз: %w", err)
