@@ -588,7 +588,7 @@ func WaitingNow(snap *proc.Snapshot, t *Task, cmd string) bool {
 		case name == "worker":
 			return len(args) > 0 && args[0] == "wait"
 		case shellcmd.IsShell(name):
-			if script := shellScript(args); script != "" {
+			if source, _, script := shellcmd.ShellScript(name, args); source == shellcmd.ScriptFile {
 				if !intoScript && waits.CommandHow("bash "+filepath.Base(script)) == "" {
 					return false
 				}
@@ -780,23 +780,6 @@ func program(p *proc.Proc) (name string, args []string) {
 		return p.Comm, nil
 	}
 	return filepath.Base(f[0]), f[1:]
-}
-
-// shellScript — файл скрипта, который исполняет оболочка с аргументами args; команда из -c или ввода — пусто.
-func shellScript(args []string) string {
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		switch {
-		case !strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "+"):
-			return a
-		case strings.HasPrefix(a, "--"):
-		case strings.Contains(a, "c"):
-			return ""
-		case strings.HasSuffix(a, "o"): // -o pipefail, -euo pipefail
-			i++
-		}
-	}
-	return ""
 }
 
 // Span — длительность словами: «1 ч 05 мин», «42 мин».
