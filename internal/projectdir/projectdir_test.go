@@ -40,9 +40,12 @@ func TestOf(t *testing.T) {
 	pointer(at("elsewhere/tree"), at("work/beta"))
 	pointer(at(".cache/worktrees/renamed/fix"), at("git/alpha")) // папка кэша названа иначе: верим репозиторию
 	pointer(at(".cache/worktrees/slot/fix"), at("elsewhere/slot"))
+	pointer(home, at("git/alpha")) // дом под git: подъём до него не доходит
+	write(t, at("git/notes"), "")  // файл — не репозиторий
 	folder := session.ProjectFolder(at("git/alpha"))
 	write(t, at(".claude/projects", folder, liveID+".jsonl"), "{}\n")
 	tmp := at(".cache/claude-tmp/claude-1000")
+	pointer(filepath.Join(tmp, "s", session.ScratchpadNumber(liveID), "scratchpad/tree"), at("work/beta"))
 
 	m, err := New(home)
 	if err != nil {
@@ -70,6 +73,8 @@ func TestOf(t *testing.T) {
 		{"разовое", at("agent-data/month/beta"), Place{"work", "beta"}},
 		{"материалы лида", at("agent-data/ticket/lead/x"), Place{"", "lead"}},
 		{"scratchpad, новая раскладка", filepath.Join(tmp, "s", session.ScratchpadNumber(liveID), "scratchpad/x"), Place{"git", "alpha"}},
+		{"рабочее дерево в scratchpad чужого проекта", filepath.Join(tmp, "s", session.ScratchpadNumber(liveID), "scratchpad/tree/x"), Place{"work", "beta"}},
+		{"файл в ~/git", at(".cache/worktrees/notes/x"), Place{"", "notes"}},
 		{"scratchpad, прежняя раскладка", filepath.Join(tmp, folder, deadID, "scratchpad"), Place{"git", "alpha"}},
 		{"scratchpad без сессии", filepath.Join(tmp, "s", session.ScratchpadNumber(deadID)), Place{}},
 		{"scratchpad сессии из дома", filepath.Join(tmp, session.ProjectFolder(home), deadID), Place{}},
@@ -109,6 +114,23 @@ func TestOfUnreadSessions(t *testing.T) {
 	}
 	if got, err := m.Of(filepath.Join(home, ".cache/claude-tmp/claude-1000/s/000000000001")); err == nil || got != (Place{}) {
 		t.Errorf("scratchpad без прочитанных сессий: %+v, %v; ждали ошибку", got, err)
+	}
+}
+
+// .git не прочитался: ошибка вместе с проектом, который назван в пути.
+func TestOfUnreadGit(t *testing.T) {
+	home := t.TempDir()
+	bad := filepath.Join(home, "git/alpha/bad")
+	mkdir(t, bad)
+	if err := os.Symlink(".git", filepath.Join(bad, ".git")); err != nil { // ссылка на саму себя
+		t.Fatal(err)
+	}
+	m, err := New(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := m.Of(filepath.Join(bad, "x")); err == nil || got != (Place{"git", "alpha"}) {
+		t.Errorf("%+v, %v; ждали git/alpha и ошибку", got, err)
 	}
 }
 

@@ -805,6 +805,34 @@ func TestPastLoadSessionsUnread(t *testing.T) {
 	}
 }
 
+// .git первого пути допуска не прочитался: проект берётся по второму, а названа первая причина, не последняя.
+func TestPastAdmissionCountsUnreadGit(t *testing.T) {
+	home := t.TempDir()
+	first, last, demo := filepath.Join(home, "first"), filepath.Join(home, "last"), filepath.Join(home, "git/demo")
+	for _, dir := range []string{first, last, demo} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, dir := range []string{first, last} {
+		if err := os.Symlink(".git", filepath.Join(dir, ".git")); err != nil { // ссылка на саму себя
+			t.Fatal(err)
+		}
+	}
+	places, err := projectdir.New(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts, err := pastAdmissionCounts([]windowAdmission{{Run: "r1", Kind: "x:y", PastLoad: "p"}, {Run: "r2", Kind: "x:y", PastLoad: "p"}},
+		map[string]pastStat{"r1": {Repo: first, Project: demo}, "r2": {Repo: last}}, places)
+	if err == nil || !strings.Contains(err.Error(), first) {
+		t.Errorf("ошибка %v, ждали о %s", err, first)
+	}
+	if len(counts) != 2 || counts["demo\x00p"] != 1 || counts["?x\x00p"] != 1 {
+		t.Errorf("допуски %v", counts)
+	}
+}
+
 // Непрочитанные папки сессий суточное письмо не срывают: оно уходит, причина — в журнале.
 func TestLoadLimitDaySentWithoutScratchpadProjects(t *testing.T) {
 	var logs strings.Builder

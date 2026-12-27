@@ -710,6 +710,7 @@ type Resolver struct {
 	Home          string
 	GraftHeavyDir string
 	MasterForRepo func(string) (string, error)
+	Project       func(dir string) (projectdir.Place, error) // проект папки ноутбука; nil — только по тексту пути
 	errs          []error
 }
 
@@ -989,7 +990,13 @@ func (r *Resolver) StrayOwner(remote bool, d *Detail, comm string) Owner {
 	if !r.fail(err) && v != nil {
 		return Owner{Master: v.Master, Kind: KindWorker, Label: v.Task}
 	}
-	if repo := projectdir.Remote(r.Home, d.Cwd, ""); repo != "" {
+	repo := projectdir.Remote(r.Home, d.Cwd, "")
+	if !remote && r.Project != nil { // папка на этом диске: видны и .git рабочего дерева, и сессия временной папки
+		if place, err := r.Project(d.Cwd); !r.fail(err) && place.Name != "" {
+			repo = place.Name
+		}
+	}
+	if repo != "" {
 		if project, found, err := r.graftRepoOwner(repo, comm); found || err != nil {
 			r.fail(err)
 			if found {

@@ -220,7 +220,7 @@ func (a *app) cpuLoadLimitDayWithOps(cfg *cpuwatch.Config, h *cpuHost, s *cpuwat
 		return fmt.Errorf("сводка --past-load: %w", err)
 	}
 	if past.ProjectsErr != nil {
-		a.warn("cpu", "сводка --past-load: проекты папок s/<N>", "err", past.ProjectsErr)
+		a.warn("cpu", "сводка --past-load: проекты части папок", "err", past.ProjectsErr)
 	}
 	message := h.day.message(past.Rows, past.Skipped)
 	send := func(to, body string) error { return ops.send(cfg, alive, to, body, int64(h.day.Minutes)) }
@@ -606,7 +606,8 @@ type pastLoadResult struct {
 	Rows        []pastLoadRow
 	Skipped     int
 	IndexedRuns int
-	// ProjectsErr — хозяева папок s/<N> не прочитались: допуски из них остались без проекта, остальная сводка верна.
+	// ProjectsErr — проект части папок не прочитался (.git или папки сессий): допуски из них могли остаться без проекта,
+	// остальная сводка верна.
 	ProjectsErr error
 }
 
@@ -808,7 +809,7 @@ func (a *app) cpuPastLoad(args []string) error {
 		return fmt.Errorf("сводка --past-load: %w", err)
 	}
 	if rows.ProjectsErr != nil {
-		fmt.Fprintf(os.Stderr, "aguard cpu past-load: проекты папок s/<N> не прочитаны: %v\n", rows.ProjectsErr)
+		fmt.Fprintf(os.Stderr, "aguard cpu past-load: проекты части папок не прочитаны: %v\n", rows.ProjectsErr)
 	}
 	for _, r := range rows.Rows {
 		fmt.Fprintf(a.writer(), "%s\t%d\t%s\n", r.Project, r.Count, r.Reason)

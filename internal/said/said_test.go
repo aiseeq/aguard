@@ -874,6 +874,33 @@ func TestAppendChmodFailureWritesNothing(t *testing.T) {
 
 // Сессия ушла во временную папку: проект — первая рабочая папка из транскрипта, по нему ищутся кандидаты и запасная
 // область; без транскрипта или снова временная папка — дом. Снятый worktree — проект с его именем; сбой чтения — простой.
+// Сбой чтения — ошибка, а не «~»: по ней реплика остаётся в очереди.
+func TestSessionProjectUnread(t *testing.T) {
+	home := t.TempDir()
+	bad := filepath.Join(home, "git", "alpha", "bad")
+	if err := os.MkdirAll(bad, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(".git", filepath.Join(bad, ".git")); err != nil { // ссылка на саму себя
+		t.Fatal(err)
+	}
+	places, err := projectdir.New(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := sessionProject(places, &Event{Cwd: bad}, home); err == nil || got != "" {
+		t.Errorf("непрочитанный .git: %q, %v; ждали ошибку", got, err)
+	}
+	closed := filepath.Join(home, "git")
+	if err := os.Chmod(closed, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(closed, 0o700) })
+	if got, err := sessionProject(places, &Event{Cwd: filepath.Join(home, ".cache/worktrees/alpha/gone")}, home); err == nil || got != "" {
+		t.Errorf("закрытая папка проекта: %q, %v; ждали ошибку", got, err)
+	}
+}
+
 func TestClassifySessionProject(t *testing.T) {
 	c := Default()
 	home := t.TempDir()

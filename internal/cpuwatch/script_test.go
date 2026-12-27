@@ -712,7 +712,12 @@ func TestRemoteScriptFindsGitRootBeforeSanitizingTab(t *testing.T) {
 	root := t.TempDir()
 	p := filepath.Join(root, "p")
 	cwd := filepath.Join(root, "tab\tparent", "sc2go", "bot")
-	if err := os.MkdirAll(filepath.Join(cwd, "..", ".git"), 0o700); err != nil {
+	for _, repo := range []string{filepath.Join(cwd, ".."), root} { // .git выше — чужой: имя даёт ближайший репозиторий
+		if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	pid, scope := 41, "graft-heavy-41.scope"

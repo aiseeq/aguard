@@ -177,6 +177,48 @@ func TestCPUResolverUsesNamesTable(t *testing.T) {
 	}
 }
 
+// Процесс без родителя на ноутбуке относится к тому же проекту, что и в учёте ресурсов: по .git рабочего дерева и по
+// сессии временной папки. У процесса PC виден только путь.
+func TestStrayOwnerUsesProjectMap(t *testing.T) {
+	const id = "11111111-1111-4111-8111-111111111111"
+	var logs strings.Builder
+	a := cpuApp(t, &logs)
+	demo := filepath.Join(a.home, "git", "demo")
+	cpuWrite(t, filepath.Join(demo, "README"), "")
+	cpuWrite(t, filepath.Join(a.home, ".cache/worktrees/demo-rel/.git"), "gitdir: "+demo+"/.git/worktrees/demo-rel\n")
+	cpuWrite(t, filepath.Join(a.home, "bad/README"), "")
+	if err := os.Symlink(".git", filepath.Join(a.home, "bad/.git")); err != nil { // ссылка на саму себя
+		t.Fatal(err)
+	}
+	cpuWrite(t, filepath.Join(session.ProjectsDir(a.home), session.ProjectFolder(demo), id+".jsonl"), "{}\n")
+	pad := filepath.Join(a.home, ".cache/claude-tmp/claude-1000/s", session.ScratchpadNumber(id), "scratchpad")
+	cfg := cpuwatch.Default(a.home)
+	cfg.Workers = filepath.Join(a.home, "jobs")
+	r := a.cpuResolver(&cfg)
+	for _, c := range []struct {
+		cwd    string
+		remote bool
+		want   string
+	}{
+		{filepath.Join(a.home, ".cache/worktrees/demo-rel/x"), false, "demo-master"},
+		{filepath.Join(a.home, ".cache/worktrees/demo-rel/x"), true, "demo-rel-master"},
+		{pad, false, "demo-master"},
+		{pad, true, ""},
+		{filepath.Join(a.home, "git/gone/x"), false, "gone-master"},
+		{"/usr/share", false, ""},
+	} {
+		if got := r.StrayOwner(c.remote, &cpuwatch.Detail{Pid: 7, Cwd: c.cwd, Cgroup: "/user.slice/x.scope"}, "bash"); got.Master != c.want {
+			t.Errorf("%s, PC %v: %+v, ждали %q", c.cwd, c.remote, got, c.want)
+		}
+	}
+	if err := r.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.StrayOwner(false, &cpuwatch.Detail{Pid: 7, Cwd: filepath.Join(a.home, "bad"), Cgroup: "/user.slice/x.scope"}, "bash"); got.Master != "" || r.Err() == nil {
+		t.Errorf("непрочитанный .git: %+v, ошибка %v", got, r.Err())
+	}
+}
+
 func TestCPUTrackingBaseAndReadErrorFallBackToSnapshot(t *testing.T) {
 	for _, mode := range []string{"baseline", "error"} {
 		t.Run(mode, func(t *testing.T) {

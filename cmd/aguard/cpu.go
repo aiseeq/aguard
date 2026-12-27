@@ -27,6 +27,7 @@ import (
 	"github.com/aiseeq/aguard/internal/guide"
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/names"
+	"github.com/aiseeq/aguard/internal/projectdir"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/akit/v2/session"
 )
@@ -351,6 +352,7 @@ func forkguardDecisionsCommand(args []string) bool {
 
 // cpuResolver — владельцы потоков на этот проход.
 func (a *app) cpuResolver(cfg *cpuwatch.Config) *cpuwatch.Resolver {
+	projects := sync.OnceValues(func() (*projectdir.Map, error) { return projectdir.New(a.home) })
 	return &cpuwatch.Resolver{
 		Jobs:          &cpuwatch.Jobs{Dir: cfg.Workers, Units: a.workerUnitDirs()},
 		Home:          a.home,
@@ -361,6 +363,13 @@ func (a *app) cpuResolver(cfg *cpuwatch.Config) *cpuwatch.Resolver {
 				return "", err
 			}
 			return names.For(dir, a.home, table), nil
+		},
+		Project: func(dir string) (projectdir.Place, error) {
+			m, err := projects()
+			if err != nil {
+				return projectdir.Place{}, err
+			}
+			return m.Of(dir)
 		},
 		ProcRoot: procRoot,
 		Sessions: func(pid int) (string, error) {

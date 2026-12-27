@@ -76,7 +76,8 @@ func New(home string) (*Map, error) {
 func (m *Map) Known() []string { return m.known }
 
 // Of — проект папки ноутбука. По порядку: репозиторий, на который указывает .git рабочего дерева у самой папки или
-// выше; имя в самом пути; проект сессии, чья это временная папка. Ничего не подошло — пустой Place без ошибки.
+// выше; имя в самом пути; проект сессии, чья это временная папка. Ничего не подошло — пустой Place без ошибки. .git не
+// прочитался — проект, названный в пути, вместе с ошибкой.
 func (m *Map) Of(dir string) (Place, error) {
 	if dir == "" {
 		return Place{}, nil
@@ -85,7 +86,7 @@ func (m *Map) Of(dir string) (Place, error) {
 	for d := dir; d != m.home && d != filepath.Dir(d); d = filepath.Dir(d) {
 		repo, err := worktree.Repo(d)
 		if err != nil {
-			return Place{}, err
+			return m.place(dir), err
 		}
 		if repo == "" {
 			continue
@@ -124,13 +125,11 @@ func (m *Map) place(dir string) Place {
 	return p
 }
 
-// Remote — имя проекта процесса PC: из его рабочей папки, иначе из корня репозитория root, найденного на PC. Диск
-// ноутбука не читается, дом на PC такой же.
+// Remote — имя проекта процесса PC: из пути его рабочей папки, иначе имя папки root — корня репозитория, найденного на
+// PC. Диск ноутбука не читается, дом на PC такой же.
 func Remote(home, cwd, root string) string {
-	for _, dir := range []string{cwd, root} {
-		if p := inPath(home, dir); p.Name != "" {
-			return p.Name
-		}
+	if p := inPath(home, cwd); p.Name != "" {
+		return p.Name
 	}
 	if root == "" {
 		return ""

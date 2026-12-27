@@ -306,6 +306,8 @@ func TestProjectOfTestWorkerSession(t *testing.T) {
 		"/worker-bare.scope":    {Description: "worker pc command"},
 		"worker-short.scope":    {Description: "worker pc tree=" + tree},
 		"/graft-heavy-88.scope": {Kind: "B:test", Root: filepath.Join(a.home, "git", "A")},
+		"/graft-heavy-87.scope": {Kind: "me:exec:env", Cwd: filepath.Join(a.home, ".cache/worktrees/B/fix/x")},
+		"/graft-heavy-86.scope": {Kind: "me:exec:env", Cwd: "/slot-2/service/bot", Root: "/slot-2/service"},
 	}
 	// Тесты в копии репозитория: папка проекта не даёт, решает запустивший — сессия, боец или (терминал) никто.
 	clone := t.TempDir()
@@ -351,6 +353,8 @@ func TestProjectOfTestWorkerSession(t *testing.T) {
 		{"pc", "/worker-bare.scope", "", ""},
 		{"pc", "/agents.slice/worker-short.scope", "work/A", "бойцы"},
 		{"pc", "/graft-heavy-88.scope", "git/B", "тесты"},
+		{"pc", "/graft-heavy-87.scope", "git/B", "тесты"},
+		{"pc", "/graft-heavy-86.scope", "git/service", "тесты"},
 	} {
 		got := p.owner(tc.host, tc.path)
 		if got.Project != tc.project || got.Part != tc.part {
@@ -359,6 +363,16 @@ func TestProjectOfTestWorkerSession(t *testing.T) {
 	}
 	if p.err != nil {
 		t.Fatal(p.err)
+	}
+	bad := filepath.Join(a.home, "git/B/bad")
+	if err := os.MkdirAll(bad, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(".git", filepath.Join(bad, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.folder(bad); got != "git/B" || p.err == nil {
+		t.Errorf("папка с непрочитанным .git: %q, ошибка %v; ждали git/B и ошибку", got, p.err)
 	}
 }
 
@@ -472,6 +486,10 @@ func TestRemoteReusedPIDGivesNoRepo(t *testing.T) {
 	a := resourceApp(t)
 	root := t.TempDir()
 	repo := filepath.Join(root, "git/demo")
+	cwd := filepath.Join(repo, "bot/lines") // репозиторий ищется вверх от рабочей папки
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	// .git в папке выше — чужой мусор (22.12 песочница оставила /tmp/.git): имя даёт ближайший репозиторий.
 	for _, dir := range []string{repo, root} {
 		if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o700); err != nil {
@@ -484,7 +502,7 @@ func TestRemoteReusedPIDGivesNoRepo(t *testing.T) {
 	for pid, group := range map[string]string{"98": "/graft-heavy-98.scope", "99": "/other.scope"} {
 		cpuStatWrite(t, filepath.Join(root, "sys/fs/cgroup"), "graft-heavy-"+pid+".scope", 1)
 		cpuWrite(t, filepath.Join(root, "proc", pid, "cgroup"), "0::"+group+"\n")
-		if err := os.Symlink(repo, filepath.Join(root, "proc", pid, "cwd")); err != nil {
+		if err := os.Symlink(cwd, filepath.Join(root, "proc", pid, "cwd")); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -492,7 +510,7 @@ func TestRemoteReusedPIDGivesNoRepo(t *testing.T) {
 	if err := a.resources.parsePC(bytes.TrimPrefix(section, []byte("\n")), a.warnResources); err != nil {
 		t.Fatal(err)
 	}
-	if h := a.resources.hints; h["/graft-heavy-98.scope"].Root != repo || h["/graft-heavy-99.scope"].Root != "" {
+	if h := a.resources.hints; h["/graft-heavy-98.scope"].Root != repo || h["/graft-heavy-98.scope"].Cwd != cwd || h["/graft-heavy-99.scope"] != (resourceHint{}) {
 		t.Fatalf("папки тестов: %+v", h)
 	}
 }
