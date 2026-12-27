@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"syscall"
@@ -24,9 +23,6 @@ const (
 	ModeLog = "log"
 	ModeAct = "act"
 )
-
-var journalTime = regexp.MustCompile(`^\s*-\s*(\d{4}-\d\d-\d\d \d\d:\d\d)\s+(готово|отклонён)(?:\s|—|$)`)
-var ticketFileName = regexp.MustCompile(`^[0-9]{8}-[0-9]{4}-(?:CRIT|HIGH|MED|MEDIUM|LOW)-(?:(?:DO|HUNT|ARCH)-)?([a-z0-9]+(?:-[a-z0-9]+)*)$`)
 
 type Config struct {
 	Root, Home, Mode, Window string
@@ -185,7 +181,7 @@ func entryExpiration(ctx context.Context, c Config, now time.Time, term, project
 		if err != nil {
 			return false, "", err
 		}
-		if found && status != "готово" && status != "отклонён" {
+		if found && !taskstate.ClosedStatus(status) {
 			return false, "", nil
 		}
 		if found && !closed.IsZero() {
@@ -302,7 +298,7 @@ func ticketStatus(c Config, project, slug string) (string, time.Time, bool, erro
 			if err != nil {
 				return "", time.Time{}, false, fmt.Errorf("parse ticket %s: %w", e.Name(), err)
 			}
-			if status != "готово" && status != "отклонён" {
+			if !taskstate.ClosedStatus(status) {
 				return status, time.Time{}, true, nil // открытый главнее закрытых с тем же slug
 			}
 			undated = undated || closed.IsZero()
@@ -321,8 +317,8 @@ func matchesTicketSlug(base, slug string) bool {
 	if base == slug {
 		return true
 	}
-	m := ticketFileName.FindStringSubmatch(base)
-	return len(m) == 2 && m[1] == slug
+	_, own, err := taskstate.ParseFilename(base + ".md")
+	return err == nil && own == slug
 }
 
 func parseTrashDate(name string) (time.Time, error) {
@@ -339,31 +335,16 @@ func parseTicket(body string) (string, time.Time, error) {
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("ticket status: %w", err)
 	}
-	lines := strings.Split(body, "\n")
-	journal := false
-	var closed time.Time
-	for _, line := range lines {
-		trim := strings.TrimSpace(line)
-		if strings.HasPrefix(trim, "## ") {
-			if journal {
-				break
-			}
-			if strings.EqualFold(trim, "## Журнал") {
-				journal = true
-			}
-			continue
-		}
-		if journal && taskstate.ClosedStatus(status) {
-			if m := journalTime.FindStringSubmatch(line); len(m) == 3 && m[2] == status {
-				parsed, err := time.ParseInLocation("2006-01-02 15:04", m[1], time.Local)
-				if err != nil {
-					return status, time.Time{}, fmt.Errorf("invalid closure journal time %q: %w", m[1], err)
-				}
-				// Journal rows are append ordered: use the last matching row,
-				// even if its timestamp was corrected later.
-				closed = parsed
-			}
-		}
+	if !taskstate.ClosedStatus(status) {
+		return status, time.Time{}, nil
+	}
+	record, ok := taskstate.LastClosingRecord(body, status)
+	if !ok {
+		return status, time.Time{}, nil
+	}
+	closed, err := time.ParseInLocation("2006-01-02 15:04", record.Stamp, time.Local)
+	if err != nil {
+		return status, time.Time{}, fmt.Errorf("closure journal time %q: %w", record.Stamp, err)
 	}
 	return status, closed, nil
 }

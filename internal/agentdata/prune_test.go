@@ -292,6 +292,30 @@ func TestParseTicketUsesLastMatchingJournalEvent(t *testing.T) {
 	}
 }
 
+// Закрытие ищется во всех разделах «## Журнал», но не в блоке кода и не в чужом разделе; цитата заголовка внутри записи
+// журнал не обрывает, а запись с невозможной датой уступает предыдущей.
+func TestParseTicketFindsClosingRecord(t *testing.T) {
+	const fence = "```"
+	at := func(day int) time.Time { return time.Date(2026, 11, day, 10, 0, 0, 0, time.Local) }
+	for name, tc := range map[string]struct {
+		journal string
+		want    time.Time
+	}{
+		"second journal":  {"## Журнал\n- 2026-11-01 10:00 готово — a — x\n\n## Заметки\nтекст\n\n## Журнал\n- 2026-11-02 10:00 готово — a — y\n", at(2)},
+		"code block":      {"## Журнал\n- 2026-11-01 10:00 готово — a — x\n\n## Заметки\n" + fence + "\n## Журнал\n- 2026-11-03 10:00 готово — a — пример\n" + fence + "\n", at(1)},
+		"other section":   {"## Журнал\n- 2026-11-01 10:00 готово — a — x\n\n## Заметки\n- 2026-11-03 10:00 готово — a — чужое\n", at(1)},
+		"quoted heading":  {"## Журнал\n- 2026-11-01 10:00 note — a — цитата:\n      ## Приёмка\n- 2026-11-04 10:00 готово — a — x\n", at(4)},
+		"impossible date": {"## Журнал\n- 2026-11-01 10:00 готово — a — x\n- 2026-11-31 10:00 готово — a — y\n", at(1)},
+		"other status":    {"## Журнал\n- 2026-11-01 10:00 готово — a — x\n- 2026-11-05 10:00 отклонён — a — y\n", at(1)},
+		"no record":       {"## Журнал\n- 2026-11-01 10:00 открыт — a\n", time.Time{}},
+	} {
+		status, closed, err := parseTicket("Статус: готово\n\n" + tc.journal)
+		if err != nil || status != "готово" || !closed.Equal(tc.want) {
+			t.Errorf("%s: %q %s %v, want %s", name, status, closed, err, tc.want)
+		}
+	}
+}
+
 func TestTicketLookupMatchesWholeSlugAndAllFiles(t *testing.T) {
 	now := time.Date(2026, 12, 8, 0, 30, 0, 0, time.Local)
 	root := t.TempDir()

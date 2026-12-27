@@ -673,6 +673,27 @@ func TestQueueTicketCancelJournalFields(t *testing.T) {
 	}
 }
 
+// Отмена ищется во всех разделах «## Журнал», но не в блоке кода и не в чужом разделе; цитата заголовка внутри записи
+// журнал не обрывает.
+func TestParseCancelJournal(t *testing.T) {
+	const fence, first = "```", "## Журнал\n- 2026-11-01 10:00 отклонён — a — первая\n"
+	for name, tc := range map[string]struct{ body, author, reason, err string }{
+		"второй журнал":    {first + "\n## Заметки\nтекст\n\n## Журнал\n- 2026-11-02 10:00 отклонён — b — вторая — с тире\n", "b", "вторая — с тире", ""},
+		"блок кода":        {first + "\n## Заметки\n" + fence + "\n## Журнал\n- 2026-11-03 10:00 отклонён — c — пример\n" + fence + "\n", "a", "первая", ""},
+		"чужой раздел":     {first + "\n## Заметки\n- 2026-11-03 10:00 отклонён — c — чужое\n", "a", "первая", ""},
+		"цитата заголовка": {first + "- 2026-11-01 11:00 note — a — цитата:\n      ## Приёмка\n- 2026-11-04 10:00 отклонён — d — итог\n", "d", "итог", ""},
+		"невозможная дата": {first + "- 2026-11-31 10:00 отклонён — e — битая\n", "a", "первая", ""},
+		"нет записи":       {"## Журнал\n- 2026-11-01 10:00 готово — a — x\n", "", "", "нет записи"},
+		"без причины":      {"## Журнал\n- 2026-11-01 10:00 отклонён — a\n", "", "", "неизвестный формат"},
+		"без автора":       {"## Журнал\n- 2026-11-01 10:00 отклонён —  — причина\n", "", "", "автор последней записи журнала пуст"},
+	} {
+		author, reason, err := parseCancelJournal([]byte(tc.body), "отклонён")
+		if author != tc.author || reason != tc.reason || (err == nil) != (tc.err == "") || err != nil && !strings.Contains(err.Error(), tc.err) {
+			t.Errorf("%s: %q %q %v", name, author, reason, err)
+		}
+	}
+}
+
 func TestQueueReadCancelJournalRejectsNonLocalPath(t *testing.T) {
 	dir := t.TempDir()
 	project := filepath.Join(dir, "project")

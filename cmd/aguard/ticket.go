@@ -10,13 +10,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/aiseeq/akit/v2/sessionname"
+	"github.com/aiseeq/akit/v2/taskstate"
 )
 
 // classTicket — тикет класса в папке хозяина (наблюдатели io и disk, «одна логика на действие»): заметка в открытый
@@ -133,8 +133,6 @@ type tkRow struct {
 	Path   string `json:"path"` // от папки проекта
 }
 
-var tkClosed = map[string]bool{"готово": true, "отклонён": true, "перенесён": true}
-
 // findClassTicket — открытый тикет класса (base или base-N); иначе свободный slug и последний закрытый (ссылка в новом)
 // с путём его файла.
 func findClassTicket(ctx context.Context, tk, dir, base string) (open, openPath, next, prev, prevPath string, err error) {
@@ -157,7 +155,7 @@ func findClassTicket(ctx context.Context, tk, dir, base string) (open, openPath,
 		if !ok {
 			continue
 		}
-		if !tkClosed[r.Status] {
+		if !taskstate.ClosedStatus(r.Status) {
 			return r.Slug, r.Path, "", "", "", nil
 		}
 		if n >= maxN {
@@ -170,9 +168,9 @@ func findClassTicket(ctx context.Context, tk, dir, base string) (open, openPath,
 	return "", "", base + "-" + strconv.Itoa(maxN+1), prev, prevPath, nil
 }
 
-// ticketClosedAt — время закрытия тикета: последняя строка журнала «- ГГГГ-ММ-ДД ЧЧ:ММ готово|отклонён|перенесён —»,
-// местное время, начало минуты, и текст тикета до этой строки. Не поле changed из tk ls: поздняя заметка в закрытом
-// тикете сдвинула бы границу и спрятала настоящий повтор. Файла или строки нет — false без ошибки: находки считаются
+// ticketClosedAt — время закрытия тикета (последняя закрывающая запись журнала, местное время, начало минуты) и текст
+// тикета до неё: заметка после закрытия в разборе не участвовала. Не поле changed из tk ls: поздняя заметка в закрытом
+// тикете сдвинула бы границу и спрятала настоящий повтор. Файла или записи нет — false без ошибки: находки считаются
 // новыми, повтор не теряется.
 func ticketClosedAt(path string) (time.Time, string, bool, error) {
 	data, err := os.ReadFile(path)
@@ -182,27 +180,17 @@ func ticketClosedAt(path string) (time.Time, string, bool, error) {
 	if err != nil {
 		return time.Time{}, "", false, fmt.Errorf("тикет %s: %w", path, err)
 	}
-	var closed time.Time
-	upto, off := 0, 0
-	for line := range strings.Lines(string(data)) {
-		start := off
-		off += len(line)
-		m := journalLine.FindStringSubmatch(line)
-		if m == nil || !tkClosed[m[2]] {
-			continue
-		}
-		at, err := time.ParseInLocation("2006-01-02 15:04", m[1], time.Local)
-		if err != nil { // строка журнала с невозможной датой — порча файла, не пропуск
-			return time.Time{}, "", false, fmt.Errorf("тикет %s: %w", path, err)
-		}
-		closed, upto = at, start
+	text := string(data)
+	record, ok := taskstate.LastClosingRecord(text, "")
+	if !ok {
+		return time.Time{}, "", false, nil
 	}
-	// Текст — до последней строки закрытия: заметка после закрытия в разборе не участвовала.
-	return closed, string(data[:upto]), !closed.IsZero(), nil
+	closed, err := time.ParseInLocation("2006-01-02 15:04", record.Stamp, time.Local)
+	if err != nil {
+		return time.Time{}, "", false, fmt.Errorf("тикет %s: %w", path, err)
+	}
+	return closed, text[:record.Offset], true, nil
 }
-
-// journalLine — строка журнала tk: «- ГГГГ-ММ-ДД ЧЧ:ММ <статус> …».
-var journalLine = regexp.MustCompile(`^- (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) (\S+) `)
 
 // classSlugN — slug класса base: сам base (номер 1) или base-N; иное (base-gopls) — не класс.
 func classSlugN(slug, base string) (int, bool) {

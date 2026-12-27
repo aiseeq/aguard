@@ -1259,45 +1259,21 @@ func readCancelJournal(t queue.Ticket) (string, string, error) {
 	return parseCancelJournal(b, t.Status)
 }
 
+// parseCancelJournal — автор и причина последней записи журнала с этим статусом.
 func parseCancelJournal(data []byte, status string) (string, string, error) {
-	inJournal := false
-	entry := ""
-	for line := range strings.SplitSeq(string(data), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "## ") {
-			inJournal = trimmed == "## Журнал"
-			continue
-		}
-		if !inJournal || !strings.HasPrefix(line, "- ") {
-			continue
-		}
-		candidate := strings.TrimSpace(line)
-		parts := strings.SplitN(strings.TrimPrefix(candidate, "- "), " — ", 3)
-		stampStatus := strings.Fields(parts[0])
-		if len(stampStatus) == 3 && stampStatus[2] == status {
-			entry = candidate
-		}
-	}
-	if entry == "" {
+	record, ok := taskstate.LastClosingRecord(string(data), status)
+	if !ok {
 		return "", "", fmt.Errorf("в тикете нет записи со статусом %q", status)
 	}
-	parts := strings.SplitN(strings.TrimPrefix(entry, "- "), " — ", 3)
+	parts := strings.SplitN(record.Line, " — ", 3)
 	if len(parts) != 3 {
-		return "", "", fmt.Errorf("неизвестный формат строки журнала: %s", entry)
-	}
-	stampStatus := strings.Fields(parts[0])
-	if len(stampStatus) != 3 || stampStatus[2] != status {
-		return "", "", fmt.Errorf("последняя запись журнала не соответствует статусу %q: %s", status, entry)
+		return "", "", fmt.Errorf("неизвестный формат строки журнала: %s", record.Line)
 	}
 	author := strings.TrimSpace(parts[1])
 	if author == "" {
 		return "", "", fmt.Errorf("автор последней записи журнала пуст")
 	}
-	reason := strings.TrimSpace(parts[2])
-	if _, err := time.ParseInLocation("2006-01-02 15:04", stampStatus[0]+" "+stampStatus[1], time.Local); err != nil {
-		return author, reason, fmt.Errorf("время последней записи журнала: %w", err)
-	}
-	return author, reason, nil
+	return author, strings.TrimSpace(parts[2]), nil
 }
 
 // settleQueuePauses снимает паузы, чей момент прошёл (старая строка без процесса, смена процесса мастера, срок, свобода
