@@ -65,18 +65,21 @@ func Serve(ctx context.Context, ln net.Listener, answer func(line []byte) any, l
 		if err != nil {
 			return fmt.Errorf("приём вопроса: %w", err)
 		}
+		accepted := time.Now()
 		slots <- struct{}{}
+		slot := time.Since(accepted)
 		wg.Go(func() { // не больше maxConns сразу: слот берётся до запуска
 			defer func() { <-slots }()
 			if took, err := handle(conn, answer); err != nil {
-				lg.Warn(who+": вопрос", "err", err, "read", took.read, "answer", took.answer, "write", took.write)
+				lg.Warn(who+": вопрос", "err", err, "slot", slot, "read", took.read, "answer", took.answer, "write", took.write)
 			}
 		})
 	}
 }
 
-// phases — сколько заняли чтение вопроса, answer и запись ответа вместе с его сборкой в JSON: общий срок истекает при
-// записи, где бы сервер ни простоял. Фаза, до которой не дошло, — 0.
+// phases — сколько заняли чтение вопроса, answer и запись ответа вместе с его сборкой в JSON; фаза, до которой не
+// дошло, — 0. «i/o timeout» — вышел Timeout, и его съела самая долгая фаза. «broken pipe» — клиент ушёл раньше по своему
+// сроку; если при этом и фазы, и ожидание слота малы, вопрос ждал в очереди accept: стоял сам процесс или заняты слоты.
 type phases struct{ read, answer, write time.Duration }
 
 // handle — один вопрос и один ответ строкой JSON.

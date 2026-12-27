@@ -139,13 +139,62 @@ func TestServeWarnsWhereTimeWent(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got struct {
-		Msg                 string
-		Read, Answer, Write *time.Duration
+		Msg                       string
+		Slot, Read, Answer, Write *time.Duration
 	}
 	if err := json.Unmarshal(logs.Bytes(), &got); err != nil {
 		t.Fatalf("%q: %v", logs.String(), err)
 	}
-	if got.Msg != "test: вопрос" || got.Read == nil || got.Write == nil || got.Answer == nil || *got.Answer < slow || *got.Read >= slow || *got.Write >= slow {
+	if got.Msg != "test: вопрос" || got.Slot == nil || got.Read == nil || got.Write == nil || got.Answer == nil || *got.Answer < slow || *got.Slot >= slow || *got.Read >= slow || *got.Write >= slow {
+		t.Errorf("предупреждение: %s", logs.String())
+	}
+}
+
+// Все слоты заняты — предупреждение о вопросе, который ждал слота, называет это ожидание.
+func TestServeWarnsSlotWait(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "s", "test.sock")
+	ln, err := Listen(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	const slow = 100 * time.Millisecond
+	var logs bytes.Buffer
+	free, done := make(chan struct{}), make(chan error, 1)
+	asked := make(chan struct{}, maxConns+1)
+	go func() {
+		done <- Serve(ctx, ln, func([]byte) any { asked <- struct{}{}; <-free; return 1 }, slog.New(slog.NewJSONHandler(&logs, nil)), "test")
+	}()
+	ask := func() net.Conn {
+		conn, err := net.Dial("unix", socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write([]byte("1\n")); err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	}
+	for range maxConns {
+		conn := ask()
+		t.Cleanup(func() { _ = conn.Close() })
+		<-asked
+	}
+	if err := ask().Close(); err != nil { // девятый клиент не дождался
+		t.Fatal(err)
+	}
+	time.Sleep(2 * slow)
+	close(free)
+	<-asked
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var got struct{ Slot, Answer time.Duration }
+	if err := json.Unmarshal(logs.Bytes(), &got); err != nil {
+		t.Fatalf("%q: %v", logs.String(), err)
+	}
+	if got.Slot < slow || got.Answer >= slow {
 		t.Errorf("предупреждение: %s", logs.String())
 	}
 }
