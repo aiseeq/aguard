@@ -78,18 +78,18 @@ func (t *ownerTranscripts) liveKeys(projects string, live map[string]bool, yield
 func (t ownerTranscripts) scan(path string, keys map[string]bool) (err error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return err
+		return fmt.Errorf("open transcript: %w", err)
 	}
 	defer func() { err = errors.Join(err, f.Close()) }()
 	info, err := f.Stat()
 	if err != nil {
-		return err
+		return fmt.Errorf("stat transcript: %w", err)
 	}
 	known := t[path]
 	if known != nil {
 		state, err := known.mark.Check(f)
 		if err != nil {
-			return err
+			return fmt.Errorf("compare transcript: %w", err)
 		}
 		if state == grown.Rewritten || state == grown.Another {
 			known = nil
@@ -102,7 +102,7 @@ func (t ownerTranscripts) scan(path string, keys map[string]bool) (err error) {
 	if info.Size() > known.read {
 		start := max(0, known.read-ownerRecordOverlap)
 		if _, err := f.Seek(start, io.SeekStart); err != nil {
-			return err
+			return fmt.Errorf("seek transcript: %w", err)
 		}
 		buf, kept := make([]byte, 1<<20), 0
 		for known.read = start; ; {
@@ -122,14 +122,14 @@ func (t ownerTranscripts) scan(path string, keys map[string]bool) (err error) {
 			}
 			if readErr != nil {
 				known.read = 0 // the next check rereads the whole file
-				return readErr
+				return fmt.Errorf("read transcript: %w", readErr)
 			}
 			kept = copy(buf, data[max(0, len(data)-ownerRecordOverlap):])
 		}
 	}
 	if known.mark, err = grown.Of(f, known.read); err != nil { // cut while it was read: the next check rereads it
 		delete(t, path)
-		return err
+		return fmt.Errorf("mark transcript: %w", err)
 	}
 	maps.Copy(keys, known.keys)
 	return nil

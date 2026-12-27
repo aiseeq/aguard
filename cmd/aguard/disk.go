@@ -439,7 +439,7 @@ func (a *app) saveDiskFrequentState(st *disk.State, statePath string) error {
 	if err := os.MkdirAll(filepath.Dir(roundPath), 0o700); err != nil {
 		return fmt.Errorf("состояние disk: %w", err)
 	}
-	lock, err := filelock.Lock(context.Background(), roundPath+".lock", filelock.Exclusive)
+	lock, err := filelock.Lock(context.Background(), roundPath+".lock", filelock.Exclusive) //nolint:context-background // запись состояния доводится до конца и при остановке демона
 	if err != nil {
 		return fmt.Errorf("состояние disk: lock: %w", err)
 	}

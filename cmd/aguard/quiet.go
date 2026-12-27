@@ -129,7 +129,7 @@ func (a *app) quietOn(args []string) error {
 		return fmt.Errorf("создание папки тихого режима: %w", err)
 	}
 	if err := atomicfile.Write(a.quietPath(), append(b, '\n'), 0o600); err != nil {
-		return err
+		return fmt.Errorf("запись тихого режима: %w", err)
 	}
 	fmt.Fprintf(a.out, "тихо до %s: %s\n", until.Local().Format("2006-01-02 15:04:05 MST"), *why)
 	return nil
@@ -178,7 +178,7 @@ func (a *app) quietOff(args []string) error {
 			return fmt.Errorf("кодирование отметки тихого режима: %w", marshalErr)
 		}
 		if err := atomicfile.Write(a.quietBootOffPath(), append(b, '\n'), 0o600); err != nil {
-			return err
+			return fmt.Errorf("запись отметки тихого режима: %w", err)
 		}
 	}
 	if err := os.Remove(a.quietPath()); err != nil && !errors.Is(err, os.ErrNotExist) {

@@ -1100,8 +1100,8 @@ func (a *app) queueTransfers(c *config.Config, table map[string]string) ([]queue
 		if err != nil {
 			return nil, err
 		}
-		for _, line := range lines {
-			if ticket, ok := a.queueTransferTicket(c, project, line, table); ok {
+		for i := range lines {
+			if ticket, ok := a.queueTransferTicket(c, project, &lines[i], table); ok {
 				out = append(out, ticket)
 			}
 		}
@@ -1124,8 +1124,8 @@ func (a *app) queueTransfersProject(c *config.Config, table map[string]string, p
 		if err != nil {
 			return nil, err
 		}
-		for _, line := range lines {
-			if ticket, ok := a.queueTransferTicket(c, project, line, table); ok {
+		for i := range lines {
+			if ticket, ok := a.queueTransferTicket(c, project, &lines[i], table); ok {
 				out = append(out, ticket)
 			}
 		}
@@ -1133,7 +1133,7 @@ func (a *app) queueTransfersProject(c *config.Config, table map[string]string, p
 	return out, nil
 }
 
-func (a *app) queueTransferTicket(c *config.Config, project string, line taskstate.TransferRecord, table map[string]string) (queue.Ticket, bool) {
+func (a *app) queueTransferTicket(c *config.Config, project string, line *taskstate.TransferRecord, table map[string]string) (queue.Ticket, bool) {
 	key := queueKey(filepath.Base(project), line.Slug, line.Stem)
 	if key == "" {
 		a.warn("queue", "строка переноса", "stem", line.Stem)
@@ -1165,7 +1165,7 @@ func (a *app) readQueueTransfers(path string) ([]taskstate.TransferRecord, error
 	for _, line := range bad {
 		a.warn("queue", "битая строка переноса", "path", path, "line", line.Number, "err", line.Err)
 	}
-	return slices.DeleteFunc(records, func(r taskstate.TransferRecord) bool {
+	return slices.DeleteFunc(records, func(r taskstate.TransferRecord) bool { //nolint:large-value-copied-per-element // десятки строк журнала переносов
 		if r.Stem != "" && r.Key != "" {
 			return false
 		}

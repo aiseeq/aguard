@@ -18,7 +18,7 @@ func HoldLock(t testing.TB, path string, how int) (unlock func()) {
 		t.Fatal(err)
 	}
 	unlock = func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) // копию дескриптора мог унаследовать процесс соседнего теста
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) //nolint:ignored-error // копию дескриптора мог унаследовать процесс соседнего теста
 		_ = f.Close()
 	}
 	t.Cleanup(unlock)

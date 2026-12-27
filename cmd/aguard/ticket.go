@@ -139,7 +139,7 @@ func noteArg(note string) string {
 	if len(note) <= limit {
 		return note
 	}
-	return strings.ToValidUTF8(note[:limit], "") + "… (обрезано)"
+	return strings.ToValidUTF8(note[:limit], "") + "… (обрезано)" //nolint:string-truncation-splits-rune // ToValidUTF8 убирает разрезанный символ
 }
 
 // tkSignal — заметка в открытый тикет класса; text — новый тикет, если открытого нет (nil — не заводить).

@@ -44,7 +44,7 @@ func CheckGrowingReader(t *testing.T, r GrowingReader) {
 	}
 	for name, c := range map[string]struct {
 		text   []int
-		way    string // "" — на месте, remove — удалён и создан, rename — заменён готовым
+		way    string // "" — правка на месте, remove — файл создан заново, rename — подставлен готовый
 		goesOn bool
 	}{
 		"не менялся":                   {text: []int{1, 2}, goesOn: true},

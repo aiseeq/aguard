@@ -135,7 +135,7 @@ func Append(path string, entries []Entry) error {
 	if err != nil {
 		return fmt.Errorf("указатель сказанного: %w", err)
 	}
-	if err := filelock.LockFile(context.Background(), f, filelock.Exclusive); err != nil {
+	if err := filelock.LockFile(context.Background(), f, filelock.Exclusive); err != nil { //nolint:context-first,context-background // запись состояния доводится до конца и при остановке демона
 		return errors.Join(fmt.Errorf("указатель сказанного: блокировка: %w", err), f.Close())
 	}
 	info, err := f.Stat()
@@ -176,7 +176,7 @@ func Supersede(path, ref, why string) (entry Entry, err error) {
 			err = errors.Join(err, fmt.Errorf("указатель сказанного: закрытие: %w", closeErr))
 		}
 	}()
-	if err := filelock.LockFile(context.Background(), f, filelock.Exclusive); err != nil {
+	if err := filelock.LockFile(context.Background(), f, filelock.Exclusive); err != nil { //nolint:context-first,context-background // запись состояния доводится до конца и при остановке демона
 		return Entry{}, fmt.Errorf("указатель сказанного: блокировка: %w", err)
 	}
 	entries, bad, err := Read(path)

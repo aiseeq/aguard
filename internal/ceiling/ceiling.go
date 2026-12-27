@@ -231,7 +231,7 @@ func writeUnlocked(path string, state State) error {
 }
 
 func openLock(path string, mode filelock.Mode) (*os.File, error) {
-	return filelock.Lock(context.Background(), filepath.Join(filepath.Dir(path), ".ceiling.lock"), mode)
+	return filelock.Lock(context.Background(), filepath.Join(filepath.Dir(path), ".ceiling.lock"), mode) //nolint:context-first // запись состояния доводится до конца и при остановке демона
 }
 
 func ParseSize(raw string, totalRAM int64) (int64, error) {

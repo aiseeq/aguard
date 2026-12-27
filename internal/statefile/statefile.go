@@ -63,8 +63,8 @@ func Load(path string) ([]byte, error) {
 }
 
 func load(path string) ([]byte, error) {
-	lock, err := filelock.Lock(context.Background(), path+".lock", filelock.Shared)
-	if errors.Is(err, os.ErrNotExist) { // папки ещё нет (ручной tick до первого запуска демона): состояние пустое
+	lock, err := filelock.Lock(context.Background(), path+".lock", filelock.Shared) //nolint:context-first // состояние читается целиком и при остановке демона
+	if errors.Is(err, os.ErrNotExist) {                                             // папки ещё нет (ручной tick до первого запуска демона): состояние пустое
 		return []byte("{}"), nil
 	}
 	if err != nil {
@@ -122,7 +122,7 @@ func SaveAtomic(path string, write func(io.Writer) error) (Version, error) {
 		}
 	}
 	if err := atomicfile.WriteFunc(path, 0o600, write); err != nil {
-		return Version{}, err
+		return Version{}, fmt.Errorf("write state snapshot: %w", err)
 	}
 	updated, err := fileStamp(path)
 	if err != nil {
@@ -136,7 +136,7 @@ func SaveAtomic(path string, write func(io.Writer) error) (Version, error) {
 }
 
 func openStateLock(path string) (*os.File, error) {
-	lock, err := filelock.Lock(context.Background(), path+".lock", filelock.Exclusive)
+	lock, err := filelock.Lock(context.Background(), path+".lock", filelock.Exclusive) //nolint:context-first // запись состояния доводится до конца и при остановке демона
 	if err != nil {
 		return nil, fmt.Errorf("open state lock: %w", err)
 	}

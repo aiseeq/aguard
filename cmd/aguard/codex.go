@@ -225,7 +225,7 @@ func (a *app) appendCodexApproval(path, line string, resetsAt time.Time, source 
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return false, fmt.Errorf("каталог одобрений: %w", err)
 	}
-	lock, err := filelock.Lock(context.Background(), path+".lock", filelock.Exclusive)
+	lock, err := filelock.Lock(context.Background(), path+".lock", filelock.Exclusive) //nolint:context-background // запись состояния доводится до конца и при остановке демона
 	if err != nil {
 		return false, fmt.Errorf("блокировка одобрений: %w", err)
 	}

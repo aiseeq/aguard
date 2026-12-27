@@ -116,7 +116,7 @@ func graftMergeHolder(procRoot, dir string) (tmpHolder, bool, error) {
 		return tmpHolder{}, false, nil
 	}
 	if err != nil {
-		return tmpHolder{}, false, err
+		return tmpHolder{}, false, fmt.Errorf("владелец папки graft merge: %w", err)
 	}
 	alive, err := proc.OwnerMarkerAlive(procRoot, marker)
 	return tmpHolder{command: "graft", pid: marker.PID}, alive, err

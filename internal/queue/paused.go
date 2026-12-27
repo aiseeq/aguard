@@ -216,7 +216,7 @@ func changePause(path string, edit func([][]byte) ([][]byte, bool)) (changed boo
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return false, fmt.Errorf("создать папку списка пауз: %w", err)
 	}
-	lock, err := filelock.Lock(context.Background(), path+".lock", filelock.Exclusive)
+	lock, err := filelock.Lock(context.Background(), path+".lock", filelock.Exclusive) //nolint:context-first // запись состояния доводится до конца и при остановке демона
 	if err != nil {
 		return false, fmt.Errorf("запереть список пауз: %w", err)
 	}
