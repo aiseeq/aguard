@@ -15,12 +15,8 @@ import (
 	"github.com/aiseeq/akit/v2/session"
 )
 
-// spaces — пространства репозиториев в доме. named — папки, где проект называет следующая часть пути, а пространство
-// из пути не видно.
-var (
-	spaces = []string{"git", "work"}
-	named  = []string{".cache/worktrees", "agent-data/ticket", "agent-data/month"}
-)
+// spaces — пространства репозиториев в доме.
+var spaces = []string{"git", "work"}
 
 // Place — проект папки. Space пусто, если имя названо путём, а такого репозитория на диске нет или он есть в обоих
 // пространствах.
@@ -139,21 +135,6 @@ func Remote(home, cwd, root string) string {
 
 // inPath — проект, названный в тексте пути; диск не читается.
 func inPath(home, dir string) Place {
-	rel, ok := strings.CutPrefix(filepath.Clean(dir), filepath.Clean(home)+"/")
-	if !ok {
-		return Place{}
-	}
-	for _, space := range spaces {
-		if rest, ok := strings.CutPrefix(rel, space+"/"); ok {
-			name, _, _ := strings.Cut(rest, "/")
-			return Place{Space: space, Name: name}
-		}
-	}
-	for _, root := range named {
-		if rest, ok := strings.CutPrefix(rel, root+"/"); ok {
-			name, _, _ := strings.Cut(rest, "/")
-			return Place{Name: name}
-		}
-	}
-	return Place{}
+	name, space := session.ProjectInPath(home, dir)
+	return Place{Space: space, Name: name}
 }

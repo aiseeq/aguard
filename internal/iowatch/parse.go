@@ -8,6 +8,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/meminfo"
 	"github.com/aiseeq/akit/v2/pressure"
+	"github.com/aiseeq/akit/v2/proc"
 	"math"
 	"os"
 	"path/filepath"
@@ -408,51 +409,21 @@ type procStat struct {
 	systemTicks int64
 }
 
-// Номера полей stat после «pid (comm)»: state — 0.
-const (
-	statPPID        = 1
-	statFlags       = 6
-	statMajflt      = 9
-	statUserTicks   = 11
-	statSystemTicks = 12
-	statStartTime   = 19
-)
-
-// parseProcStat разбирает /proc/<pid>/stat; comm может содержать пробелы и скобки, режем по последней ')'.
-// Свой разбор здесь вместо proc.ScanStat, пока тот медленнее впятеро: детальный проход читает stat каждого процесса
-// машины и дорожает на десятую часть (замер — BenchmarkParseProcStat; ускорение — тикет akit scanstat-speed-1227).
+// parseProcStat — нужное из /proc/<pid>/stat.
 func parseProcStat(s []byte) (procStat, error) {
-	l, r := bytes.IndexByte(s, '('), bytes.LastIndexByte(s, ')')
-	if l < 0 || r <= l {
-		return procStat{}, errors.New("stat без comm")
+	var st procStat
+	var startErr error
+	if err := proc.ScanStat(s, func(r proc.StatRecord) {
+		st = procStat{
+			comm: r.Comm, ppid: r.Ppid, flags: r.Flags,
+			maj: int64(r.MajFlt), userTicks: int64(r.UTime), systemTicks: int64(r.STime),
+		}
+		st.start, startErr = parseUintBytes(r.Start)
+	}); err != nil {
+		return procStat{}, err
 	}
-	st := procStat{comm: s[l+1 : r]}
-	rest := s[r+1:]
-	for i := 0; i <= statStartTime; i++ {
-		var field []byte
-		if field, rest = nextField(rest); len(field) == 0 {
-			return procStat{}, fmt.Errorf("короткий stat: %d полей", i)
-		}
-		var err error
-		switch i {
-		case statPPID:
-			var n int64
-			n, err = parseIntBytes(field)
-			st.ppid = int(n)
-		case statFlags:
-			st.flags, err = parseUintBytes(field)
-		case statMajflt:
-			st.maj, err = parseIntBytes(field)
-		case statUserTicks:
-			st.userTicks, err = parseIntBytes(field)
-		case statSystemTicks:
-			st.systemTicks, err = parseIntBytes(field)
-		case statStartTime:
-			st.start, err = parseUintBytes(field)
-		}
-		if err != nil {
-			return procStat{}, fmt.Errorf("stat поле %d: %w", i+3, err)
-		}
+	if startErr != nil {
+		return procStat{}, fmt.Errorf("stat: время запуска: %w", startErr)
 	}
 	return st, nil
 }
