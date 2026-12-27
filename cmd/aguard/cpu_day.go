@@ -30,7 +30,7 @@ const loadLimitMinutes = 30
 const loadLimitRetryInterval = 10 * time.Minute
 
 // graftJournalTimeout — срок чтения журнала graft: сутки читаются за секунду, две недели — за шесть (26.12.2026).
-const graftJournalTimeout = time.Minute
+var graftJournalTimeout = time.Minute
 const loadLimitEpisodeGap = 2 * time.Minute
 
 type loadLimitDay struct {
@@ -156,7 +156,7 @@ func (d *loadLimitDay) topOwners() []string {
 	return out
 }
 
-func (a *app) cpuLoadLimitDay(cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Sample, now time.Time) error {
+func (a *app) cpuLoadLimitDay(ctx context.Context, cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Sample, now time.Time) error {
 	ops := a.cpuDayOps
 	if ops == nil {
 		ops = &cpuDayOperations{
@@ -168,17 +168,17 @@ func (a *app) cpuLoadLimitDay(cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Samp
 			persist: func(h *cpuHost) error { return saveCPUHostState(h.state, h) },
 		}
 	}
-	return a.cpuLoadLimitDayWithOps(cfg, h, s, now, ops)
+	return a.cpuLoadLimitDayWithOps(ctx, cfg, h, s, now, ops)
 }
 
 type cpuDayOperations struct {
 	alive   func() (map[string]session.Info, error)
-	past    func(home string, since, until time.Time) (pastLoadResult, error)
+	past    func(ctx context.Context, home string, since, until time.Time) (pastLoadResult, error)
 	send    func(*cpuwatch.Config, map[string]session.Info, string, string, int64) error
 	persist func(*cpuHost) error
 }
 
-func (a *app) cpuLoadLimitDayWithOps(cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Sample, now time.Time, ops *cpuDayOperations) error {
+func (a *app) cpuLoadLimitDayWithOps(ctx context.Context, cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Sample, now time.Time, ops *cpuDayOperations) error {
 	if h.day.Date != "" && h.day.Date != now.Format(time.DateOnly) {
 		h.pendingDays = append(h.pendingDays, h.day)
 		h.day = loadLimitDay{}
@@ -217,9 +217,16 @@ func (a *app) cpuLoadLimitDayWithOps(cfg *cpuwatch.Config, h *cpuHost, s *cpuwat
 	}
 	home := a.home
 	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	past, err := ops.past(home, dayStart, now.Add(time.Nanosecond))
+	past, err := ops.past(ctx, home, dayStart, now.Add(time.Nanosecond))
 	if err != nil {
-		return fmt.Errorf("сводка --past-load: %w", err)
+		err = fmt.Errorf("сводка --past-load: %w", err)
+		if ctx.Err() != nil { // служба останавливается: после запуска письмо уйдёт сразу
+			return err
+		}
+		for _, to := range recipients {
+			h.day.retryLater(to, now)
+		}
+		return errors.Join(err, ops.persist(h))
 	}
 	if past.ProjectsErr != nil {
 		a.warn("cpu", "сводка --past-load: проекты части папок", "err", past.ProjectsErr)
@@ -375,6 +382,13 @@ func dueLoadLimitRecipients(recipients []string, retryAfter map[string]time.Time
 	return due
 }
 
+func (d *loadLimitDay) retryLater(to string, now time.Time) {
+	if d.RetryAfter == nil {
+		d.RetryAfter = map[string]time.Time{}
+	}
+	d.RetryAfter[to] = now.Add(loadLimitRetryInterval)
+}
+
 func dispatchLoadLimitRecipientsAt(day *loadLimitDay, recipients []string, message string, now time.Time, send func(string, string) error, persist func() error) error {
 	// If both sending and persisting the rollback fail, disk may retain Sent=true;
 	// after a restart that recipient can be suppressed without a retry.
@@ -395,10 +409,7 @@ func dispatchLoadLimitRecipientsAt(day *loadLimitDay, recipients []string, messa
 		}
 		if err := send(to, message); err != nil {
 			delete(day.Sent, to)
-			if day.RetryAfter == nil {
-				day.RetryAfter = map[string]time.Time{}
-			}
-			day.RetryAfter[to] = now.Add(loadLimitRetryInterval)
+			day.retryLater(to, now)
 			if saveErr := persist(); saveErr != nil {
 				return errors.Join(err, saveErr)
 			}
@@ -497,8 +508,8 @@ type windowAdmission struct {
 }
 
 // pastLoadSummary — допуски graft в обход нагрузки за [since, until) по проектам.
-func pastLoadSummary(home string, since, until time.Time) (pastLoadResult, error) {
-	admissions, skipped, err := windowAdmissions(since, until)
+func pastLoadSummary(ctx context.Context, home string, since, until time.Time) (pastLoadResult, error) {
+	admissions, skipped, err := windowAdmissions(ctx, since, until)
 	if err != nil {
 		return pastLoadResult{}, err
 	}
@@ -508,7 +519,7 @@ func pastLoadSummary(home string, since, until time.Time) (pastLoadResult, error
 			needed[admission.Run] = true
 		}
 	}
-	byRun, badStats, err := statsByRun(needed, since)
+	byRun, badStats, err := statsByRun(ctx, needed, since)
 	if err != nil {
 		return pastLoadResult{}, err
 	}
@@ -520,9 +531,10 @@ func pastLoadSummary(home string, since, until time.Time) (pastLoadResult, error
 	return pastLoadResult{Rows: sortedPastRows(counts), Skipped: skipped + badStats, ProjectsErr: unread}, nil
 }
 
-func windowAdmissions(since, until time.Time) ([]windowAdmission, int, error) {
+func windowAdmissions(ctx context.Context, since, until time.Time) ([]windowAdmission, int, error) {
 	var admissions []windowAdmission
-	skipped, err := graftJournal("admissions", since, until, func(line []byte) error {
+	skipped, err := graftJournal(ctx, "admissions", since, until, func(line []byte) error {
+		// graft пишет JSON без пробелов после двоеточия, иначе этот отсев терял бы допуски.
 		if !bytes.Contains(line, []byte(`"past_load":`)) {
 			return nil
 		}
@@ -541,12 +553,12 @@ func windowAdmissions(since, until time.Time) ([]windowAdmission, int, error) {
 // statsByRun — первая запись каждого нужного прогона. Время записи — конец прогона, поэтому верхней границы нет:
 // допущенный перед концом периода прогон записан уже после него. Запас в сутки снизу — для прерванного прогона,
 // у которого есть только записи шагов до начала периода.
-func statsByRun(needed map[string]bool, since time.Time) (map[string]pastStat, int, error) {
+func statsByRun(ctx context.Context, needed map[string]bool, since time.Time) (map[string]pastStat, int, error) {
 	byRun := map[string]pastStat{}
 	if len(needed) == 0 {
 		return byRun, 0, nil
 	}
-	skipped, err := graftJournal("stats", since.Add(-24*time.Hour), time.Time{}, func(line []byte) error {
+	skipped, err := graftJournal(ctx, "stats", since.Add(-24*time.Hour), time.Time{}, func(line []byte) error {
 		if !containsNeededRun(line, needed) {
 			return nil
 		}
@@ -567,14 +579,15 @@ var graftUntimed = regexp.MustCompile(`(\d+) line\(s\) without a readable time`)
 
 // graftJournal отдаёт fn строки журнала graft за [since, until), старые первыми; нулевой until — без верхней границы.
 // skipped — строки, которые не разобрал graft или отвергла fn.
-func graftJournal(journal string, since, until time.Time, fn func(line []byte) error) (skipped int, err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), graftJournalTimeout)
+func graftJournal(ctx context.Context, journal string, since, until time.Time, fn func(line []byte) error) (skipped int, err error) {
+	ctx, cancel := context.WithTimeout(ctx, graftJournalTimeout)
 	defer cancel()
 	args := []string{"stats", "--journal", journal, "--since", since.Format(time.RFC3339Nano)}
 	if !until.IsZero() {
 		args = append(args, "--until", until.Format(time.RFC3339Nano))
 	}
 	cmd := exec.CommandContext(ctx, "graft", args...)
+	cmd.WaitDelay = queueExternalKillWait
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.StdoutPipe()
@@ -584,6 +597,9 @@ func graftJournal(journal string, since, until time.Time, fn func(line []byte) e
 	if err := cmd.Start(); err != nil {
 		return 0, fmt.Errorf("graft stats --journal %s: %w", journal, err)
 	}
+	// Потомок graft с унаследованным stdout держал бы чтение и после срока: WaitDelay действует только в Wait.
+	stop := context.AfterFunc(ctx, func() { _ = stdout.Close() })
+	defer stop()
 	lines := bufio.NewReaderSize(stdout, 64*1024)
 	var readErr error
 	for readErr == nil {
@@ -673,7 +689,7 @@ func sortedPastRows(counts map[string]int) []pastLoadRow {
 	return rows
 }
 
-func (a *app) cpuPastLoad(args []string) error {
+func (a *app) cpuPastLoad(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("cpu past-load", flag.ContinueOnError)
 	lo := fs.String("since", "", "начало окна RFC3339")
 	hi := fs.String("until", "", "конец окна RFC3339")
@@ -701,7 +717,7 @@ func (a *app) cpuPastLoad(args []string) error {
 			return fmt.Errorf("--until: %w", err)
 		}
 	}
-	rows, err := pastLoadSummary(home, start, end)
+	rows, err := pastLoadSummary(ctx, home, start, end)
 	if err != nil {
 		return fmt.Errorf("сводка --past-load: %w", err)
 	}

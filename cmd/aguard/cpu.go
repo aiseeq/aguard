@@ -161,7 +161,7 @@ func spinnerProcessDetails(root string, p *cpuwatch.Process, rate float64, cfg *
 func (a *app) cpuCmd(ctx context.Context, args []string) error {
 	cmd, rest := sub(args)
 	if cmd == "past-load" {
-		return a.cpuPastLoad(rest)
+		return a.cpuPastLoad(ctx, rest)
 	}
 	if cmd == "report" {
 		return a.cpuDayReport()
@@ -418,7 +418,7 @@ func (a *app) cpuRoundHost(ctx context.Context, cfg *cpuwatch.Config, r *cpuwatc
 		a.log.Info("aguard cpu: замер снова идёт", "host", h.win.Name)
 		h.win.Down = false
 	}
-	a.cpuRoundHostSample(cfg, r, h, s, now)
+	a.cpuRoundHostSample(ctx, cfg, r, h, s, now)
 }
 
 func (a *app) cpuSampleFailed(h *cpuHost, err error) {
@@ -441,14 +441,14 @@ func (h *cpuHost) owner(r *cpuwatch.Resolver, s *cpuwatch.Sample) func(*cpuwatch
 	return r.Owner
 }
 
-func (a *app) cpuRoundHostSample(cfg *cpuwatch.Config, r *cpuwatch.Resolver, h *cpuHost, s *cpuwatch.Sample, now time.Time) {
+func (a *app) cpuRoundHostSample(ctx context.Context, cfg *cpuwatch.Config, r *cpuwatch.Resolver, h *cpuHost, s *cpuwatch.Sample, now time.Time) {
 	owner := h.owner(r, s)
 	if h.ssh == "" && h.cgroup != "" {
 		a.cpuCgroupLoads(h, s, owner, now)
 	}
 	v := h.win.Judge(s, owner)
 	a.cpuRoundUnderload(cfg, h, s, now)
-	a.cpuRoundDay(cfg, h, s, now)
+	a.cpuRoundDay(ctx, cfg, h, s, now)
 	spinners, err := h.findSpinners(now, s, owner, cfg)
 	if err != nil {
 		a.warn("cpu", "часть кандидатов долгой загрузки не прочиталась", "err", err)
@@ -529,11 +529,11 @@ func (a *app) cpuRoundUnderload(cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Sa
 	a.cpuUnderloadAct(cfg, &h.win, uv, now)
 }
 
-func (a *app) cpuRoundDay(cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Sample, now time.Time) {
+func (a *app) cpuRoundDay(ctx context.Context, cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Sample, now time.Time) {
 	if !cpuHostTracksDay(h) {
 		return
 	}
-	if err := a.cpuLoadLimitDay(cfg, h, s, now); err != nil && !quietOnly(err) {
+	if err := a.cpuLoadLimitDay(ctx, cfg, h, s, now); err != nil && !quietOnly(err) {
 		a.warn("cpu", "дневная сводка", "err", err)
 	}
 }

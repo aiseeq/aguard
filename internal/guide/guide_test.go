@@ -673,7 +673,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 			"cmd/aguard/disk.go:diskFacts",
 			"cmd/aguard/ticket.go:tkSignal", "cmd/aguard/codex.go:appServer",
 			"cmd/aguard/codex.go:noteTicket", "cmd/aguard/said.go:saidWorkerPick", "cmd/aguard/codex_userref.go:tlUserRef", "cmd/aguard/transcript_rotate.go:storedTranscript", "cmd/aguard/sigguard.go:startJournal", "cmd/aguard/ceiling.go:ceilingJournalCursor",
-			"cmd/aguard/cpu.go:cpuRemote", "cmd/aguard/cpu.go:cpuSSH", "cmd/aguard/cpu.go:dockerNames", "cmd/aguard/resource_days.go:resourceEnded", "cmd/aguard/queue.go:writeQueueTicketNote", "cmd/aguard/queue.go:ticketFileTracked", "cmd/aguard/queue.go:queueTicketsWithTable", "cmd/aguard/queue.go:queueTicketsProject",
+			"cmd/aguard/cpu.go:cpuRemote", "cmd/aguard/cpu.go:cpuSSH", "cmd/aguard/cpu.go:dockerNames", "cmd/aguard/cpu_day.go:graftJournal", "internal/cpuwatch/underload.go:graftQueue", "cmd/aguard/resource_days.go:resourceEnded", "cmd/aguard/queue.go:writeQueueTicketNote", "cmd/aguard/queue.go:ticketFileTracked", "cmd/aguard/queue.go:queueTicketsWithTable", "cmd/aguard/queue.go:queueTicketsProject",
 			"cmd/aguard/queue_wake.go:nextForQueue", "cmd/aguard/queue_wake.go:wakeCandidates", "cmd/aguard/queue_wake.go:workerOwners", "cmd/aguard/queue_external.go:readQueueExternal",
 			"cmd/aguard/cpu_stray.go:readStrays",
 			"cmd/aguard/night.go:nightPauseHolds",
@@ -703,8 +703,6 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 			}
 		}
 	}
-	allowed["internal/cpuwatch/underload.go:graftQueue"] = true
-	allowed["cmd/aguard/cpu_day.go:graftJournal"] = true
 	for caller, targets := range map[string][]string{
 		"cmd/cl/supervise.go:compactSession":          {"cmd/cl/supervise.go:signalChild"},
 		"cmd/aguard/track.go:trackCmd":                {"internal/track/check.go:Check"},

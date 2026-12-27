@@ -32,7 +32,9 @@ func dayLoads(names ...string) []cpuwatch.Load {
 func dayOps(alive map[string]session.Info, past func(string, time.Time, time.Time) (pastLoadResult, error), send func(string, string) error, persist func(*cpuHost) error) *cpuDayOperations {
 	return &cpuDayOperations{
 		alive: func() (map[string]session.Info, error) { return alive, nil },
-		past:  past,
+		past: func(_ context.Context, home string, since, until time.Time) (pastLoadResult, error) {
+			return past(home, since, until)
+		},
 		send: func(_ *cpuwatch.Config, _ map[string]session.Info, to, msg string, _ int64) error {
 			return send(to, msg)
 		},
@@ -43,7 +45,7 @@ func dayOps(alive map[string]session.Info, past func(string, time.Time, time.Tim
 func runDay(t *testing.T, a *app, h *cpuHost, at time.Time, la1 float64, loads []cpuwatch.Load) error {
 	t.Helper()
 	s := &cpuwatch.Sample{Threads: 12, Load: pressure.LoadAvg{Avg1: la1}, OverloadRatio: cpuwatch.DefaultOverloadRatio, CPULoads: loads}
-	return a.cpuLoadLimitDay(&cpuwatch.Config{Mode: cpuwatch.ModeAlert, Lead: "lead"}, h, s, at)
+	return a.cpuLoadLimitDay(t.Context(), &cpuwatch.Config{Mode: cpuwatch.ModeAlert, Lead: "lead"}, h, s, at)
 }
 
 func TestLoadLimitDaySummary(t *testing.T) {
@@ -377,7 +379,7 @@ func TestLoadLimitEmptyStateDirDoesNotWriteRelativePath(t *testing.T) {
 	ops := dayOps(nil, func(string, time.Time, time.Time) (pastLoadResult, error) {
 		return pastLoadResult{}, nil
 	}, func(string, string) error { return nil }, func(*cpuHost) error { return nil })
-	if err := a.cpuLoadLimitDayWithOps(&cpuwatch.Config{Mode: cpuwatch.ModeLog, Lead: "lead"}, h,
+	if err := a.cpuLoadLimitDayWithOps(t.Context(), &cpuwatch.Config{Mode: cpuwatch.ModeLog, Lead: "lead"}, h,
 		&cpuwatch.Sample{Threads: 12, Load: pressure.LoadAvg{Avg1: 20}, OverloadRatio: cpuwatch.DefaultOverloadRatio}, time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC), ops); err != nil {
 		t.Fatal(err)
 	}
@@ -413,7 +415,7 @@ func TestLoadLimitPendingArchiveSurvivesRestartAndRetries(t *testing.T) {
 	}, func(string, string) error { sends++; return nil }, func(host *cpuHost) error { return saveCPUHostState(state, host) })
 	at := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
 	for i := range 30 {
-		if err := a.cpuLoadLimitDayWithOps(&cpuwatch.Config{Mode: cpuwatch.ModeLog, Lead: "lead"}, h,
+		if err := a.cpuLoadLimitDayWithOps(t.Context(), &cpuwatch.Config{Mode: cpuwatch.ModeLog, Lead: "lead"}, h,
 			&cpuwatch.Sample{Threads: 12, Load: pressure.LoadAvg{Avg1: 20}, OverloadRatio: cpuwatch.DefaultOverloadRatio, CPULoads: dayLoads("A")}, at.Add(time.Duration(i)*time.Minute), ops); err != nil {
 			t.Fatal(err)
 		}
@@ -630,7 +632,7 @@ func fakeJournals(t *testing.T, admissions, stats, stderr string) string {
 func TestPastLoadUnknownProject(t *testing.T) {
 	others := strings.Replace(pastLoadLine, "admitted", "refused", 1) + strings.Replace(pastLoadLine, `"reason"`, `""`, 1)
 	fakeJournals(t, others+pastLoadLine, `{"run":"r1","repo":"/home/example/git/demo/.git"}`+"\n", "")
-	result, err := pastLoadSummary(t.TempDir(), pastLoadDay, pastLoadDay.Add(24*time.Hour))
+	result, err := pastLoadSummary(t.Context(), t.TempDir(), pastLoadDay, pastLoadDay.Add(24*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -648,7 +650,7 @@ func TestPastLoadAsksGraft(t *testing.T) {
 		"":           admissions,
 	} {
 		calls := fakeJournals(t, journal, "", "")
-		if _, err := pastLoadSummary(t.TempDir(), since, until); err != nil {
+		if _, err := pastLoadSummary(t.Context(), t.TempDir(), since, until); err != nil {
 			t.Fatal(err)
 		}
 		got, err := os.ReadFile(calls)
@@ -665,10 +667,77 @@ func TestPastLoadGraftFails(t *testing.T) {
 		"stats": "[ \"$3\" = stats ] && { echo 'журнал занят' >&2; exit 1; }; printf '%s' '" + pastLoadLine + "'",
 	} {
 		t.Setenv("PATH", testutil.FakeCommand(t, "graft", body))
-		result, err := pastLoadSummary(t.TempDir(), pastLoadDay, pastLoadDay.Add(24*time.Hour))
+		result, err := pastLoadSummary(t.Context(), t.TempDir(), pastLoadDay, pastLoadDay.Add(24*time.Hour))
 		if err == nil || !strings.Contains(err.Error(), "журнал занят") || len(result.Rows) != 0 {
 			t.Errorf("%s: %+v, %v", name, result, err)
 		}
+	}
+}
+
+// Срок чтения журнала: недочитанный журнал — ошибка, а не полная сводка, и потомок graft с тем же stdout его не продлевает.
+func TestPastLoadGraftHangs(t *testing.T) {
+	old := graftJournalTimeout
+	t.Cleanup(func() { graftJournalTimeout = old })
+	graftJournalTimeout = 300 * time.Millisecond
+	for name, body := range map[string]string{
+		"graft":   "printf '%s' '" + pastLoadLine + "'; exec sleep 30",
+		"потомок": "printf '%s' '" + pastLoadLine + "'; sleep 30 & exit 0",
+	} {
+		t.Setenv("PATH", testutil.FakeCommand(t, "graft", body))
+		start := time.Now()
+		result, err := pastLoadSummary(t.Context(), t.TempDir(), pastLoadDay, pastLoadDay.Add(24*time.Hour))
+		if !errors.Is(err, context.DeadlineExceeded) || len(result.Rows) != 0 {
+			t.Errorf("%s: %+v, %v", name, result, err)
+		}
+		if spent := time.Since(start); spent > 10*time.Second {
+			t.Errorf("%s: чтение держалось %s", name, spent)
+		}
+	}
+}
+
+// Остановка службы обрывает чтение журнала, не дожидаясь срока.
+func TestPastLoadStopsWithService(t *testing.T) {
+	t.Setenv("PATH", testutil.FakeCommand(t, "graft", "exec sleep 30"))
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(200*time.Millisecond, cancel)
+	start := time.Now()
+	if _, err := pastLoadSummary(ctx, t.TempDir(), pastLoadDay, pastLoadDay.Add(24*time.Hour)); !errors.Is(err, context.Canceled) {
+		t.Errorf("ошибка: %v", err)
+	}
+	if spent := time.Since(start); spent > 10*time.Second {
+		t.Errorf("чтение держалось %s", spent)
+	}
+}
+
+// Сбой сводки откладывает её на тот же срок, что и сбой отправки; остановка службы срока не ставит.
+func TestLoadLimitPastLoadFailurePauses(t *testing.T) {
+	at := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	h := &cpuHost{day: loadLimitDay{Date: at.Format(time.DateOnly), Minutes: 30}}
+	a := &app{home: t.TempDir(), stateDir: t.TempDir()}
+	builds, saved, sent := 0, 0, 0
+	pastErr := errors.New("graft занят")
+	ops := dayOps(map[string]session.Info{"lead": {SocketPath: "sock"}}, func(string, time.Time, time.Time) (pastLoadResult, error) {
+		builds++
+		return pastLoadResult{}, pastErr
+	}, func(string, string) error { sent++; return nil }, func(*cpuHost) error { saved++; return nil })
+	round := func(ctx context.Context, after time.Duration) error {
+		s := &cpuwatch.Sample{Threads: 12, Load: pressure.LoadAvg{Avg1: 20}, OverloadRatio: cpuwatch.DefaultOverloadRatio}
+		return a.cpuLoadLimitDayWithOps(ctx, &cpuwatch.Config{Mode: cpuwatch.ModeAlert, Lead: "lead"}, h, s, at.Add(after), ops)
+	}
+	stopped, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := round(stopped, 0); !errors.Is(err, pastErr) || saved != 0 || len(h.day.RetryAfter) != 0 {
+		t.Fatalf("остановка: %v, записей %d, срок %v", err, saved, h.day.RetryAfter)
+	}
+	if err := round(t.Context(), time.Minute); !errors.Is(err, pastErr) || saved != 1 || builds != 2 {
+		t.Fatalf("сбой: %v, записей %d, сводок %d", err, saved, builds)
+	}
+	pastErr = nil
+	if err := round(t.Context(), 10*time.Minute); err != nil || builds != 2 || sent != 0 {
+		t.Fatalf("до срока: %v, сводок %d, писем %d", err, builds, sent)
+	}
+	if err := round(t.Context(), 11*time.Minute); err != nil || builds != 3 || sent != 1 {
+		t.Fatalf("после срока: %v, сводок %d, писем %d", err, builds, sent)
 	}
 }
 
@@ -676,7 +745,7 @@ func TestPastLoadGraftFails(t *testing.T) {
 func TestPastLoadLongLine(t *testing.T) {
 	long := strings.Replace(pastLoadLine, `"run"`, `"note":"`+strings.Repeat("x", 200*1024)+`","run"`, 1)
 	fakeJournals(t, long+pastLoadLine, "", "")
-	result, err := pastLoadSummary(t.TempDir(), pastLoadDay, pastLoadDay.Add(24*time.Hour))
+	result, err := pastLoadSummary(t.Context(), t.TempDir(), pastLoadDay, pastLoadDay.Add(24*time.Hour))
 	if err != nil || result.Skipped != 0 || len(result.Rows) != 1 || result.Rows[0].Count != 2 {
 		t.Fatalf("%+v, %v", result, err)
 	}
@@ -693,7 +762,7 @@ func TestLoadLimitPastLoadBoundedMemory(t *testing.T) {
 		stats.WriteString(`{"run":"` + run + `","repo":"/old/project"}` + "\n")
 	}
 	fakeJournals(t, "", stats.String(), "")
-	indexed, _, err := statsByRun(needed, pastLoadDay)
+	indexed, _, err := statsByRun(t.Context(), needed, pastLoadDay)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -748,7 +817,7 @@ func TestPastLoadSessionsUnread(t *testing.T) {
 		runs = fmt.Appendf(runs, "{\"run\":%q,\"repo\":%q}\n", run, repo)
 	}
 	fakeJournals(t, string(admissions), string(runs), "")
-	result, err := pastLoadSummary(home, pastLoadDay, pastLoadDay.Add(24*time.Hour))
+	result, err := pastLoadSummary(t.Context(), home, pastLoadDay, pastLoadDay.Add(24*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -827,7 +896,7 @@ func TestLoadLimitPastLoadJSONMarshalFilter(t *testing.T) {
 	a, _ := json.Marshal(admRecord{"2026-11-27T12:00:00Z", "r1", "x:y", "admitted", "reason"})
 	s, _ := json.Marshal(statRecord{"r1", filepath.Join(home, "git", "demo", ".git")})
 	fakeJournals(t, string(a)+"\n", string(s)+"\n", "")
-	result, err := pastLoadSummary(home, pastLoadDay, pastLoadDay.Add(24*time.Hour))
+	result, err := pastLoadSummary(t.Context(), home, pastLoadDay, pastLoadDay.Add(24*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -898,7 +967,7 @@ func TestLoadLimitRetryThrottle(t *testing.T) {
 func TestLoadLimitPastLoadSkipsBrokenLines(t *testing.T) {
 	fakeJournals(t, "{\"past_load\":\n{\"run\":broken\n"+pastLoadLine, "{\"run\":\"r1\",broken\n{\"run\":\"r1\",\"repo\":\"/tmp/project\"}\n",
 		"graft: a new version is out\ngraft: /cache/stats.jsonl: 3 line(s) without a readable time left out\n")
-	result, err := pastLoadSummary(t.TempDir(), pastLoadDay, pastLoadDay.Add(24*time.Hour))
+	result, err := pastLoadSummary(t.Context(), t.TempDir(), pastLoadDay, pastLoadDay.Add(24*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -913,7 +982,7 @@ func TestLoadLimitPastLoadSkipsBrokenLines(t *testing.T) {
 	var out strings.Builder
 	a := &app{home: t.TempDir(), out: &out}
 	notes := captureStderr(t, func() { // graft:leak-ok помощник самого aguard, rates_report_test.go
-		if err := a.cpuPastLoad([]string{"-since", "2026-11-27T00:00:00Z", "-until", "2026-11-28T00:00:00Z"}); err != nil {
+		if err := a.cpuPastLoad(t.Context(), []string{"-since", "2026-11-27T00:00:00Z", "-until", "2026-11-28T00:00:00Z"}); err != nil {
 			t.Error(err)
 		}
 	})
@@ -970,7 +1039,7 @@ func TestLoadLimitCpuRoundTracksOnlyLocalHost(t *testing.T) {
 
 func TestLoadLimitStatsIgnoresUnneededRunValues(t *testing.T) {
 	fakeJournals(t, "", `{"run":"other",broken`+"\n", "")
-	indexed, skipped, err := statsByRun(map[string]bool{"wanted": true}, pastLoadDay)
+	indexed, skipped, err := statsByRun(t.Context(), map[string]bool{"wanted": true}, pastLoadDay)
 	if err != nil || skipped != 0 || len(indexed) != 0 {
 		t.Fatalf("stats scan: indexed=%v skipped=%d err=%v", indexed, skipped, err)
 	}

@@ -98,7 +98,7 @@ func TestOverloadWindowKeepsNightOutOfDayLetter(t *testing.T) {
 		for range minutes {
 			s := &cpuwatch.Sample{Threads: 12, OverloadRatio: cpuwatch.DefaultOverloadRatio, CPULoads: dayLoads(owner)}
 			s.Load.Avg1 = 99
-			if err := a.cpuLoadLimitDayWithOps(&cpuwatch.Config{Mode: cpuwatch.ModeAlert, Lead: "lead"}, h, s, at, ops); err != nil {
+			if err := a.cpuLoadLimitDayWithOps(t.Context(), &cpuwatch.Config{Mode: cpuwatch.ModeAlert, Lead: "lead"}, h, s, at, ops); err != nil {
 				t.Fatal(err)
 			}
 			at = at.Add(time.Minute)

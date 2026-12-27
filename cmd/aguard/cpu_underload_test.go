@@ -34,6 +34,8 @@ func fakeQueue(scenario string) string {
 		return "echo '{\"waits\":[" + live + "]}'; echo 'очередь занята' >&2; exit 1"
 	case "graft_hangs": // без срока ответ пришёл бы, хоть и поздно
 		return "sleep 4; echo '{\"waits\":[" + live + "]}'"
+	case "graft_child": // ответ готов, но вывод держит потомок
+		return "echo '{\"waits\":[" + live + "]}'; sleep 30 & exit 0"
 	case "graft_garbage":
 		return "echo '{}'"
 	}
@@ -52,6 +54,9 @@ func pcSnapshot(t *testing.T, scenario string, la int) string {
 	cpuWrite(t, filepath.Join(root, "proc/stat"), stat.String()+"procs_running 1\n")
 	cpuWrite(t, filepath.Join(root, "proc/loadavg"), fmt.Sprintf("%d.00 0 0 1/2 1\n", la))
 	path := testutil.FakeCommand(t, "graft", fakeQueue(scenario))
+	if scenario == "graft_absent" {
+		path = "/usr/bin:/bin"
+	}
 
 	quiet := filepath.Join(root, "state/akit/quiet-until")
 	half := filepath.Join(root, "state/akit/half-until")
@@ -101,6 +106,21 @@ func pcSnapshot(t *testing.T, scenario string, la int) string {
 		t.Fatal(err)
 	}
 	return string(out)
+}
+
+// Почему очередь PC не прочиталась, видно в ошибке: graft упал, его нет, он не ответил в срок.
+func TestCPURemoteQueueReason(t *testing.T) {
+	for scenario, want := range map[string]string{
+		"graft_fails": "очередь занята", "graft_absent": "No such file or directory: 'graft'", "graft_hangs": "timed out",
+	} {
+		s, err := cpuwatch.ParseRemote([]byte(pcSnapshot(t, scenario, 49)), time.Now())
+		if err != nil || !s.Over() {
+			t.Fatalf("%s: %+v, %v", scenario, s, err)
+		}
+		if s.UnderloadErr == nil || !strings.Contains(s.UnderloadErr.Error(), want) {
+			t.Errorf("%s: ошибка %v, ждали %q", scenario, s.UnderloadErr, want)
+		}
+	}
 }
 
 func TestCPUUnderloadReview(t *testing.T) {
@@ -198,7 +218,7 @@ func TestCPUUnderloadReview(t *testing.T) {
 // Очередь ноутбука — живые билеты из ответа graft. Нет ответа — ошибка только недогрузки: перегрузка видна и без него.
 func TestCPULocalQueue(t *testing.T) {
 	for scenario, want := range map[string]int{
-		"positive": 1, "empty": 0, "dead": 0, "rush-only": 0, "mixed": 2, "graft_fails": -1, "graft_garbage": -1, "graft_hangs": -1,
+		"positive": 1, "empty": 0, "dead": 0, "rush-only": 0, "mixed": 2, "graft_fails": -1, "graft_garbage": -1, "graft_hangs": -1, "graft_child": -1,
 	} {
 		t.Run(scenario, func(t *testing.T) {
 			var logs strings.Builder
@@ -210,7 +230,11 @@ func TestCPULocalQueue(t *testing.T) {
 			cpuWrite(t, filepath.Join(local.root, "stat"), "cpu0 1\nprocs_running 1\n")
 			cpuWrite(t, filepath.Join(local.root, "loadavg"), "49.00 0 0 1/1 1\n")
 			t.Setenv("PATH", testutil.FakeCommand(t, "graft", fakeQueue(scenario)))
-			s, err := a.cpuSample(t.Context(), local, time.Now(), false, &cfg)
+			start := time.Now()
+			s, err := a.cpuSample(t.Context(), local, start, false, &cfg)
+			if spent := time.Since(start); spent > 10*time.Second {
+				t.Errorf("замер держался %s", spent)
+			}
 			if err != nil || !s.Over() || s.Load.Avg1 != 49 {
 				t.Fatalf("%+v, %v", s, err)
 			}

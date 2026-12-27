@@ -20,6 +20,9 @@ import (
 // RemoteScript.
 const graftQueueTimeout = 2 * time.Second
 
+// graftQueueKillWait — сколько после срока ждать потомка graft, который держит его вывод.
+const graftQueueKillWait = time.Second
+
 type akitPaths struct {
 	quiet, half string
 }
@@ -48,6 +51,7 @@ func graftQueue(ctx context.Context) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, graftQueueTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "graft", "queue", "--json")
+	cmd.WaitDelay = graftQueueKillWait
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	answer, err := cmd.Output()

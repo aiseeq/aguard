@@ -15,12 +15,15 @@ import (
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/aguard/internal/testutil"
 	"github.com/aiseeq/akit/v2/pressure"
 	"github.com/aiseeq/akit/v2/session"
 )
 
 // cpuApp — app наблюдателя cpu на временной папке: реестр сессий пуст, журнал — в logs.
+// cpuApp — служба на временной папке; graft подставной, с пустой очередью: настоящий брал бы её общий замок.
 func cpuApp(t *testing.T, logs *strings.Builder) *app {
+	t.Setenv("PATH", testutil.FakeCommand(t, "graft", fakeQueue("empty")))
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "sessions"), 0o700); err != nil {
 		t.Fatal(err)
