@@ -257,6 +257,8 @@ type View struct {
 	Home                 string
 	BootAt               time.Time
 	BootGrace            time.Duration
+	RestartGrace         time.Duration
+	RestartAt            map[string]time.Time // мастер → начало незаконченного перезапуска консоли
 	CritCopyAfter        time.Duration
 	Lead                 string
 	Serious, Alive, Free func(string) bool
@@ -282,6 +284,14 @@ type View struct {
 func (v View) bootGrace() bool {
 	age := v.Now.Sub(v.BootAt)
 	return !v.BootAt.IsZero() && age >= 0 && age < v.BootGrace
+}
+
+// masterRestarting — cl перезапускает консоль мастера: письма о нём и ему ждут. Реестр ещё может звать живым прежний
+// процесс, и письмо пропало бы вместе с ним.
+func (v View) masterRestarting(name string) bool {
+	at := v.RestartAt[name]
+	age := v.Now.Sub(at)
+	return name != "" && !at.IsZero() && age >= 0 && age < v.RestartGrace
 }
 
 type Notice struct {
@@ -800,7 +810,7 @@ func resetCancelOnReopen(st *ticketState, t Ticket, working bool) {
 }
 
 func (s *State) trackable(t Ticket, st *ticketState, v View, working bool) bool {
-	if !closed(t.Status) && !alive(v, t.Master) && frozen(v, t.Dir) {
+	if !closed(t.Status) && !alive(v, t.Master) && !v.masterRestarting(t.Master) && frozen(v, t.Dir) {
 		s.dropFrozenWakes(t)
 		if !working {
 			return false
@@ -989,6 +999,9 @@ func marked(m mark, serious, repeatLog bool) bool {
 }
 
 func (s *State) critNotices(t Ticket, st *ticketState, v View) []Notice {
+	if v.masterRestarting(t.Master) {
+		return nil
+	}
 	serious := v.Serious != nil && v.Serious(t.Project)
 	show := "tk show " + t.Slug
 	if t.External {
@@ -1116,6 +1129,9 @@ func checkHighWait(st *ticketState, t Ticket, v View, waiting bool) {
 }
 
 func (s *State) highNotices(t Ticket, st *ticketState, v View) []Notice {
+	if v.masterRestarting(t.Master) {
+		return nil
+	}
 	if t.Status != "открыт" {
 		st.Taken = true
 		return nil

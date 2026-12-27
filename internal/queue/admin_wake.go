@@ -44,7 +44,7 @@ func (s *State) adminWakeNotices(ts []Ticket, v View, notices []Notice) []Notice
 			p.Admin = v.AdminFor(dir)
 		}
 		masterAlive := alive(v, p.Master)
-		if !masterAlive && v.bootGrace() {
+		if v.masterRestarting(p.Master) || !masterAlive && v.bootGrace() {
 			continue
 		}
 		if masterAlive || !s.adminMayOffer(p, v, busy) {

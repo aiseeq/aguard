@@ -20,12 +20,15 @@ func Restart(sessionID, version string) string {
 }
 
 var reLift = regexp.MustCompile(`^(.+?) pid=\d+: SIGTERM, поднимаю --resume (\S+) на (\S+)$`)
+var reCompactLift = regexp.MustCompile(`^(.+?) pid=\d+ act: сжимаю: контекст \d+ тыс\.; SIGTERM, /compact, поднимаю --resume (\S+)$`)
+var reResetLift = regexp.MustCompile(`^(.+?) pid=\d+ act: сбрасываю: контекст \d+ тыс\.; SIGTERM, поднимаю новую беседу вместо (\S+)$`)
 
-// Lift — перезапуск сессии на версию Version (строка Restart) и чем он кончился.
+// Lift — перезапуск сессии и чем он кончился. Version — на какую версию (строка Restart); у перезапуска со сжатием или
+// со сбросом пусто, и подъёмом считается любая.
 type Lift struct {
 	Name, Session, Version string
 	At                     time.Time
-	// Up — первая строка решения о claude, который поднялся на Version; ноль — её нет.
+	// Up — первая строка решения о поднявшемся claude; ноль — её нет.
 	Up time.Time
 	// Cancelled — SIGTERM не дошёл, работает прежний claude.
 	Cancelled bool
@@ -48,17 +51,33 @@ func (l *Lift) passed(dir string) {
 	l.left = slices.DeleteFunc(l.left, func(w leftWindow) bool { return w.dir == dir })
 }
 
+// parseLift — строка о начале перезапуска: на версию, со сжатием или со сбросом.
+func parseLift(body string) (Lift, bool) {
+	if !strings.Contains(body, " SIGTERM, ") { // журнал — десятки тысяч строк, перезапусков в нём сотни
+		return Lift{}, false
+	}
+	for _, re := range []*regexp.Regexp{reLift, reCompactLift, reResetLift} {
+		if m := re.FindStringSubmatch(body); m != nil {
+			l := Lift{Name: m[1], Session: m[2]}
+			if len(m) > 3 {
+				l.Version = m[3]
+			}
+			return l, true
+		}
+	}
+	return Lift{}, false
+}
+
 // trackLift относит строку к последнему незаконченному перезапуску сессии с этим именем.
 func (s *TrustState) trackLift(when time.Time, body string, window TrustEvent, isWindow bool, identity string, accountPassed bool) {
-	if strings.Contains(body, ": SIGTERM, поднимаю --resume ") {
-		if m := reLift.FindStringSubmatch(body); m != nil {
-			if s.open == nil {
-				s.open = map[string]int{}
-			}
-			s.open[m[1]] = len(s.lifts)
-			s.lifts = append(s.lifts, Lift{Name: m[1], Session: m[2], Version: m[3], At: when})
-			return
+	if l, ok := parseLift(body); ok {
+		if s.open == nil {
+			s.open = map[string]int{}
 		}
+		s.open[l.Name] = len(s.lifts)
+		l.At = when
+		s.lifts = append(s.lifts, l)
+		return
 	}
 	if len(s.open) == 0 {
 		return
@@ -85,7 +104,7 @@ func (s *TrustState) trackLift(when time.Time, body string, window TrustEvent, i
 		return
 	}
 	if m := reUp.FindStringSubmatch(body); m != nil {
-		if i, ok := s.open[m[1]]; ok && s.lifts[i].Version == m[2] {
+		if i, ok := s.open[m[1]]; ok && (s.lifts[i].Version == "" || s.lifts[i].Version == m[2]) {
 			s.lifts[i].Up = when
 			delete(s.open, m[1])
 		}

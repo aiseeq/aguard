@@ -199,6 +199,22 @@ func TestWakeNoMasterAdminBootGrace(t *testing.T) {
 	}
 }
 
+func TestWakeNoMasterAdminRestartGrace(t *testing.T) {
+	w := freezeWorld()
+	w.state.init()
+	w.view.RestartGrace = 3 * time.Minute
+	w.view.RestartAt = map[string]time.Time{"master": w.view.Now.Add(-time.Minute)}
+	w.state.ProjectWakes["/p"] = ProjectWake{Ticket: "p/old", At: w.view.Now.Add(-time.Hour), Mode: ModeOn}
+	before := w.state.ProjectWakes["/p"]
+	if ns := w.step(); len(ns) != 0 || w.state.ProjectWakes["/p"] != before || w.calls != 0 {
+		t.Fatalf("во время перезапуска письмо или изменение отметки: notices=%+v wakes=%+v calls=%d", ns, w.state.ProjectWakes, w.calls)
+	}
+	w.view.Now = w.view.Now.Add(4 * time.Minute)
+	if ns := w.step(); !has(ns, KindWakeAdmin, "admin") {
+		t.Fatalf("после срока предложение не пришло: %+v", ns)
+	}
+}
+
 func TestWakeNoMasterAdminBusyOrDead(t *testing.T) {
 	for _, reason := range []string{"занят", "задачи", "мёртв"} {
 		t.Run(reason, func(t *testing.T) {

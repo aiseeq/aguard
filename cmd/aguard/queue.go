@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/cllog"
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/daily"
 	"github.com/aiseeq/aguard/internal/noatime"
@@ -375,7 +376,9 @@ func (a *app) queueNotices(ctx context.Context, c *config.Config, judge queueJud
 		a.warn("queue", "реестр сессий", "err", err)
 		return nil
 	}
+	restarting := a.queueRestarting(now, c.Queue.RestartGrace.D())
 	view := queueView(ctx, c, alive, judge, now, a, frozen, frozenErr)
+	view.RestartAt, view.RestartGrace = restarting, c.Queue.RestartGrace.D()
 	paused := a.settleQueuePauses(c.Queue.Paused, pausedRows, alive, view.WakeFree, dry, now)
 	view.Paused = func(master string) bool { return paused[master] }
 	a.queueBootGrace(&view, c.Queue.BootGrace.D())
@@ -407,6 +410,30 @@ func (a *app) queueNotices(ctx context.Context, c *config.Config, judge queueJud
 		a.queueUnsaved = nil
 	}
 	return nil
+}
+
+// queueRestarting — сессии, чью консоль cl перезапускает сейчас, и с какого времени: по журналу cl, не дольше grace.
+// Журнал не прочитан — отсрочки нет: лишнее письмо лучше пропавшего.
+func (a *app) queueRestarting(now time.Time, grace time.Duration) map[string]time.Time {
+	if grace <= 0 {
+		return nil
+	}
+	lifts, err := a.clJournal().Lifts(cllog.Path(a.home), now.Add(-grace))
+	if err != nil {
+		a.warn("queue", "журнал cl", "err", err)
+		return nil
+	}
+	active := make(map[string]time.Time)
+	for _, lift := range lifts {
+		age := now.Sub(lift.At)
+		if lift.Cancelled || !lift.Up.IsZero() || age < 0 || age >= grace {
+			continue
+		}
+		if lift.At.After(active[lift.Name]) {
+			active[lift.Name] = lift.At
+		}
+	}
+	return active
 }
 
 func rememberQueueCancelJournals(state *queue.State, tickets []queue.Ticket) {
