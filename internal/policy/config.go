@@ -14,6 +14,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/pressuredelete"
 	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/sessionname"
 )
 
 // Режимы работы.
@@ -146,7 +147,7 @@ func Default(home string) Config {
 		Pressure:       PressureConfig{PSISomeAvg60: 5, SwapUsedPct: 50, Factor: 0.25},
 		Escalation: EscalationConfig{
 			After: 2, TopRepeat: Duration(30 * time.Minute),
-			Admins: map[string]string{filepath.Join(home, "work"): "work-admin", filepath.Join(home, "git"): "git-admin"},
+			Admins: SpaceAdmins(home),
 		},
 		Cache: CacheConfig{
 			Paths:      []string{"/tmp/.cache", "/tmp/node-compile-cache", "/tmp/claude-tmp/node-compile-cache", "/tmp/playwright-transform-cache-*", "/tmp/claude-tmp/playwright-transform-cache-*", "/tmp/jest_rs"},
@@ -155,6 +156,17 @@ func Default(home string) Config {
 			Clean:      true,
 		},
 	}
+}
+
+// SpaceAdmins — админы пространств по умолчанию: папка пространства -> сессия. Домашняя папка — у лида, он не админ.
+func SpaceAdmins(home string) map[string]string {
+	admins := map[string]string{}
+	for _, s := range sessionname.Spaces {
+		if s.Directory != "." {
+			admins[filepath.Join(home, s.Directory)] = s.Name
+		}
+	}
+	return admins
 }
 
 // Validate проверяет раздел и раскрывает ~ в префиксах админов.

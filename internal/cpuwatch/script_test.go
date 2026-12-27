@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/graftowner"
-	"github.com/aiseeq/aguard/internal/names"
+	"github.com/aiseeq/akit/v2/sessionname"
 )
 
 // runScript — RemoteScript через sh по поддельному /proc в root/p; arg — аргумент скрипта (load или tasks).
@@ -417,7 +417,7 @@ func TestRemoteGraftHeavyScriptToRecipients(t *testing.T) {
 					t.Fatal(err)
 				}
 				table := map[string]string{filepath.Join(home, "work", "sc2go"): "sc2go-master"}
-				resolver := &Resolver{Home: home, MasterForRepo: func(dir string) (string, error) { return names.For(dir, home, table), nil }}
+				resolver := &Resolver{Home: home, MasterForRepo: func(dir string) (string, error) { return sessionname.For(dir, home, table), nil }}
 				verdict := (&Host{}).Judge(sampleData, resolver.RemoteOwner)
 				recipients := verdict.Recipients(0.25)
 				if runnable == 8 {
@@ -439,7 +439,7 @@ func TestRemoteGraftHeavyRepoFromWorkAndUnknownFallsThroughToSSH(t *testing.T) {
 		t.Fatal(err)
 	}
 	table := map[string]string{workRepo: "office-master"}
-	r := &Resolver{Home: home, MasterForRepo: func(dir string) (string, error) { return names.For(dir, home, table), nil }}
+	r := &Resolver{Home: home, MasterForRepo: func(dir string) (string, error) { return sessionname.For(dir, home, table), nil }}
 	known := Task{Cgroup: "/app-graft.slice/graft-heavy-12.scope", GraftKind: "reports:test"}
 	if got := r.RemoteOwner(&known); got.Master != "office-master" || !got.GraftHeavy {
 		t.Fatalf("work checkout owner = %+v", got)

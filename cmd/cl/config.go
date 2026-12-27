@@ -16,7 +16,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/ceiling"
 	"github.com/aiseeq/aguard/internal/cllog"
-	"github.com/aiseeq/aguard/internal/names"
+	"github.com/aiseeq/akit/v2/sessionname"
 )
 
 // Режимы перезапуска: modeLog — только журнал «перезапустил бы / не стал бы», modeAct — перезапуск всерьёз.
@@ -149,17 +149,17 @@ func loadConfig(file, home string) (config, error) {
 			return defaultConfig(home), fmt.Errorf("конфиг cl %s: restart.%s %q, нужно %q, %q или %q", file, key, m, modeOff, modeLog, modeAct)
 		}
 	}
-	cfg.Restart.Journal = names.Expand(cfg.Restart.Journal, home)
-	cfg.Restart.ResumeDir = names.Expand(cfg.Restart.ResumeDir, home)
+	cfg.Restart.Journal = sessionname.Expand(cfg.Restart.Journal, home)
+	cfg.Restart.ResumeDir = sessionname.Expand(cfg.Restart.ResumeDir, home)
 	for i := range cfg.Roles {
 		for j := range cfg.Roles[i].Settings {
 			s := &cfg.Roles[i].Settings[j]
 			if s.File == "" {
 				return defaultConfig(home), fmt.Errorf("конфиг cl %s: роль %v, settings[%d] без file", file, cfg.Roles[i].Names, j)
 			}
-			s.File = names.Expand(s.File, home)
+			s.File = sessionname.Expand(s.File, home)
 			for k := range s.Dirs {
-				s.Dirs[k] = names.Expand(s.Dirs[k], home)
+				s.Dirs[k] = sessionname.Expand(s.Dirs[k], home)
 			}
 		}
 	}

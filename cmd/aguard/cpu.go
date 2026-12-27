@@ -26,10 +26,10 @@ import (
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/guide"
 	"github.com/aiseeq/aguard/internal/iowatch"
-	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/projectdir"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/akit/v2/session"
+	"github.com/aiseeq/akit/v2/sessionname"
 )
 
 // sshTimeout — замер PC целиком; не успел — замера нет, окно PC ждёт следующего.
@@ -362,7 +362,7 @@ func (a *app) cpuResolver(cfg *cpuwatch.Config) *cpuwatch.Resolver {
 			if err != nil {
 				return "", err
 			}
-			return names.For(dir, a.home, table), nil
+			return sessionname.For(dir, a.home, table), nil
 		},
 		Project: func(dir string) (projectdir.Place, error) {
 			m, err := projects()

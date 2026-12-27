@@ -278,7 +278,8 @@ func TestProjectOfTestWorkerSession(t *testing.T) {
 	cpuWrite(t, filepath.Join(cfg.Workers, id, "job.json"), fmt.Sprintf(`{"id":%q,"dir":%q,"master":"misleading-master"}`, id, tree))
 	cpuWrite(t, filepath.Join(a.home, "git/B/README"), "")
 	cpuWrite(t, filepath.Join(a.home, "git/service/README"), "")
-	cpuWrite(t, filepath.Join(a.home, ".config/cl/names.tsv"), "~/git/service\tcustom\n~/work/other\tshop-master\n")
+	cpuWrite(t, filepath.Join(a.home, ".config/cl/names.tsv"), "~/git/service\tcustom\n~/work/other\tshop-master\n~/git/renamed\tstorage-master\n")
+	cpuWrite(t, filepath.Join(a.home, "git/renamed/README"), "")
 	cpuWrite(t, filepath.Join(a.home, "work/shop/README"), "")
 	cpuWrite(t, filepath.Join(a.home, "work/other/README"), "")
 	cpuWrite(t, filepath.Join(a.reg.Dir, "22.json"), fmt.Sprintf(`{"pid":22,"procStart":"123","name":"operator","cwd":%q}`, filepath.Join(a.home, "work/C/src")))
@@ -293,7 +294,7 @@ func TestProjectOfTestWorkerSession(t *testing.T) {
 	p.services = map[string]string{"daemon.service": "custom", "match-*": "A-master", "match-b-*": "custom", "lane-*.service": "custom"}
 	id64 := func(c string) string { return strings.Repeat(c, 64) }
 	p.containers = map[string]map[string]string{
-		"laptop": {id64("a"): "b-test-pg", id64("b"): "match-b-1", id64("c"): "wolf", id64("d"): "", id64("e"): "shop-test-pg"},
+		"laptop": {id64("a"): "b-test-pg", id64("b"): "match-b-1", id64("c"): "wolf", id64("d"): "", id64("e"): "shop-test-pg", id64("f"): "storage-pg"},
 		"pc":     {id64("a"): "b", id64("e"): "shop-test-pg-port"},
 	}
 	p.resolver = a.cpuResolver(&cfg)
@@ -340,6 +341,7 @@ func TestProjectOfTestWorkerSession(t *testing.T) {
 		{"laptop", "/system.slice/docker-" + id64("c") + ".scope", "", "контейнеры"},
 		{"laptop", "/system.slice/docker-" + id64("e") + ".scope", "work/shop", "контейнеры"},
 		{"pc", "/system.slice/docker-" + id64("e") + ".scope", "work/shop", "контейнеры"},
+		{"laptop", "/system.slice/docker-" + id64("f") + ".scope", "git/renamed", "контейнеры"}, // по имени мастера
 		{"laptop", "/agents.slice/agent-b-master-1.scope", "git/B", "сессии"},
 		{"laptop", "/agents.slice/agent-cwd-57-1.scope", "", ""},
 		{"laptop", "/system.slice/docker-" + id64("d") + ".scope", "", ""},

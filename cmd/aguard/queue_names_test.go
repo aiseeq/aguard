@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/queue"
 	"github.com/aiseeq/akit/v2/session"
+	"github.com/aiseeq/akit/v2/sessionname"
 )
 
 // Тикет queue-names-table-stops: строка без табуляции в names.tsv не останавливает письма очереди.
@@ -21,7 +21,7 @@ const brokenNamesLine = "строка без табуляции\n"
 
 func (b *queueBench) writeNames(t *testing.T, body string) {
 	t.Helper()
-	p := filepath.Join(b.a.home, names.File)
+	p := filepath.Join(b.a.home, sessionname.File)
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -132,8 +132,8 @@ func TestQueueNamesBrokenWarm(t *testing.T) {
 		t.Fatalf("HIGH по прошлой таблице не ушёл: %q", admin)
 	}
 	lead := drainLetters(got["lead"])
-	if countWith(lead, "таблица имён") != 1 || countWith(lead, filepath.Join(b.a.home, names.File)) != 1 ||
-		countWith(lead, "нужно «папка") != 1 || countWith(lead, "на прошлой таблице") != 1 {
+	if countWith(lead, "таблица имён") != 1 || countWith(lead, filepath.Join(b.a.home, sessionname.File)) != 1 ||
+		countWith(lead, filepath.Join(b.a.home, sessionname.File)+":2:") != 1 || countWith(lead, "на прошлой таблице") != 1 {
 		t.Fatalf("письмо лиду о битой таблице: %q", lead)
 	}
 

@@ -20,6 +20,7 @@ import (
 	"github.com/aiseeq/aguard/internal/procscan"
 	"github.com/aiseeq/aguard/internal/projectdir"
 	"github.com/aiseeq/akit/v2/proc"
+	"github.com/aiseeq/akit/v2/sessionname"
 )
 
 // Виды владельца нагрузки.
@@ -945,7 +946,7 @@ func (r *Resolver) graftRepoOwner(repo, label string) (Owner, bool, error) {
 		if repo == "" {
 			return Owner{}, false, nil
 		}
-		return Owner{Master: strings.ToLower(repo) + "-master", Kind: KindOther, Label: label, GraftHeavy: true}, true, nil
+		return Owner{Master: sessionname.Folder(repo), Kind: KindOther, Label: label, GraftHeavy: true}, true, nil
 	}
 	return r.resolveGraftRepoOwner(repo, label)
 }
@@ -1008,7 +1009,7 @@ func (r *Resolver) StrayOwner(remote bool, d *Detail, comm string) Owner {
 		// ResolveRepo now requires a checkout to exist, while this path also
 		// attributes sessions whose project checkout is absent on the laptop.
 		if graftHeavyComponent(d.Cgroup) == "" {
-			return Owner{Master: strings.ToLower(repo) + "-master", Kind: KindOther, Label: comm}
+			return Owner{Master: sessionname.Folder(repo), Kind: KindOther, Label: comm}
 		}
 	}
 	return o

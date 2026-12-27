@@ -18,9 +18,9 @@ import (
 
 	"github.com/aiseeq/aguard/internal/codexwatch"
 	"github.com/aiseeq/aguard/internal/config"
-	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/said"
 	"github.com/aiseeq/akit/v2/oneshot"
+	"github.com/aiseeq/akit/v2/sessionname"
 )
 
 // saidNames — имя событиям без строки agent-name в прочитанном куске (сессия началась до первого прохода): по реестру
@@ -51,7 +51,7 @@ func (a *app) saidNames(evs []said.Event) error {
 	}
 	for i := range evs {
 		if ev := &evs[i]; ev.Name == "" {
-			ev.Name = names.For(ev.Cwd, a.home, table)
+			ev.Name = sessionname.For(ev.Cwd, a.home, table)
 		}
 	}
 	return nil

@@ -19,11 +19,11 @@ import (
 	"github.com/aiseeq/aguard/internal/disk"
 	"github.com/aiseeq/aguard/internal/graftowner"
 	"github.com/aiseeq/aguard/internal/iowatch"
-	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/projectdir"
 	"github.com/aiseeq/aguard/internal/resourcedays"
 	"github.com/aiseeq/akit/v2/proc"
+	"github.com/aiseeq/akit/v2/sessionname"
 )
 
 type resourceMonitor struct {
@@ -138,7 +138,7 @@ func (a *app) resourceProjects() *resourceProjects {
 	if err == nil {
 		for _, dir := range paths {
 			key := strings.TrimPrefix(dir, a.home+"/")
-			addProject(p.byName, names.For(dir, a.home, table), key)
+			addProject(p.byName, sessionname.For(dir, a.home, table), key)
 			addProject(p.byFolder, strings.ToLower(filepath.Base(dir)), key)
 		}
 	}
@@ -347,7 +347,7 @@ func (p *resourceProjects) container(name string) string {
 		return key
 	}
 	for prefix := name; prefix != ""; {
-		if key := cmp.Or(p.byFolder[prefix], p.byName[prefix+"-master"]); key != "" {
+		if key := cmp.Or(p.byFolder[prefix], p.byName[sessionname.Folder(prefix)]); key != "" {
 			return key
 		}
 		i := strings.LastIndexByte(prefix, '-')

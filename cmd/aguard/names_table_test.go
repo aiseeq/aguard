@@ -13,9 +13,9 @@ import (
 
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/disk"
-	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/said"
 	"github.com/aiseeq/akit/v2/session"
+	"github.com/aiseeq/akit/v2/sessionname"
 )
 
 // Тикет names-table-all-observers: прошлую таблицу имён при битой names.tsv держит не только очередь, а все места демона.
@@ -136,14 +136,14 @@ func TestDiskRoundNamesCold(t *testing.T) {
 	if err := os.MkdirAll(a.dir("disk"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(a.home, names.File)
+	path := filepath.Join(a.home, sessionname.File)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte(brokenNamesLine), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.diskRound(t.Context(), &cfg); err == nil || !strings.Contains(err.Error(), "нужно «папка") {
+	if err := a.diskRound(t.Context(), &cfg); err == nil || !strings.Contains(err.Error(), path+":1:") {
 		t.Fatalf("disk при холодном старте: %v", err)
 	}
 	select {
@@ -171,7 +171,7 @@ func TestSaidRoundNamesCold(t *testing.T) {
 		json string
 		code int
 	}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, b.home("work")), 0})
-	path := filepath.Join(b.a.home, names.File)
+	path := filepath.Join(b.a.home, sessionname.File)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +196,7 @@ func TestSaidRoundNamesCold(t *testing.T) {
 	if err != nil || before.Pass.IsZero() {
 		t.Fatalf("первый проход без метки: %v %+v", err, before)
 	}
-	if err := round(); err == nil || !strings.Contains(err.Error(), "нужно «папка") {
+	if err := round(); err == nil || !strings.Contains(err.Error(), path+":1:") {
 		t.Fatalf("said при холодном старте: %v", err)
 	}
 	if after, err := said.LoadState(statePath); err != nil || !after.Pass.Equal(before.Pass) {
@@ -289,7 +289,7 @@ func TestNamesTableConcurrent(t *testing.T) {
 			}
 			b.a.namesAlert(b.c, false, time.Now())
 			if i == 25 { // подмена целиком: чтение не видит полузаписанный файл
-				path := filepath.Join(b.a.home, names.File)
+				path := filepath.Join(b.a.home, sessionname.File)
 				if err := os.WriteFile(path+".new", []byte(p+"\tpm\n"+brokenNamesLine), 0o644); err != nil {
 					t.Error(err)
 				}
@@ -302,5 +302,39 @@ func TestNamesTableConcurrent(t *testing.T) {
 	wg.Wait()
 	if n := countWith(drainLetters(got["lead"]), "таблица имён"); n != 1 {
 		t.Fatalf("писем лиду: %d", n)
+	}
+}
+
+// Папка тикетов сессии: своя папка в ~/git или ~/work раньше строки таблицы, чужая строка таблицы — только когда своей
+// нет; админ — из [admins]; строка таблицы без папки на диске хозяина не даёт.
+func TestSessionDir(t *testing.T) {
+	b, _ := namesBench(t)
+	home := b.a.home
+	for _, dir := range []string{"work/ledger", "work/reports", "git/sc2demu", "git/Shop"} {
+		if err := os.MkdirAll(filepath.Join(home, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.writeNames(t, "~/work/reports\tledger-master\n~/git/sc2demu\tdemu-master\n~/git/gone\tgone-renamed\n")
+	for who, want := range map[string]string{
+		"ledger-master": "work/ledger", "demu-master": "git/sc2demu", "shop-master": "git/Shop", "git-admin": "git", "work-admin": "work", b.c.Lead: ".",
+		"sc2demu-master": "", "reports-master": "", "gone-renamed": "", "nobody-master": "",
+	} {
+		dir, err := b.a.sessionDir("disk", who, b.c.Lead)
+		if want == "" {
+			if err == nil || !strings.Contains(err.Error(), "папка сессии "+who+" не найдена") {
+				t.Errorf("%s: папка %q, ошибка %v; ждали «не найдена»", who, dir, err)
+			}
+		} else if err != nil || dir != filepath.Join(home, want) {
+			t.Errorf("%s: папка %q, ошибка %v; ждали %s", who, dir, err, want)
+		}
+	}
+
+	b.a.cfgPath = filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(b.a.cfgPath, []byte("[admins]\n\"~/work\" = \"office-admin\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if dir, err := b.a.sessionDir("disk", "office-admin", b.c.Lead); err != nil || dir != filepath.Join(home, "work") {
+		t.Errorf("админ из [admins]: папка %q, ошибка %v", dir, err)
 	}
 }

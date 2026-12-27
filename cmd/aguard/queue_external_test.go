@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/queue"
+	"github.com/aiseeq/akit/v2/sessionname"
 )
 
 const extHigh = `[{"key":"TRK-1","title":"внешняя","status":"To Do","prio":"HIGH","url":"https://x/TRK-1"}]`
@@ -193,7 +193,7 @@ func TestQueueExternalBrokenNames(t *testing.T) {
 	if !strings.Contains(string(before), "TRK-1") {
 		t.Fatalf("state.json: %s", before)
 	}
-	table := filepath.Join(b.a.home, names.File)
+	table := filepath.Join(b.a.home, sessionname.File)
 	if err := os.MkdirAll(filepath.Dir(table), 0o755); err != nil {
 		t.Fatal(err)
 	}

@@ -18,13 +18,13 @@ import (
 
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/daily"
-	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/queue"
 	"github.com/aiseeq/aguard/internal/restart"
 	"github.com/aiseeq/akit/v2/queuegate"
 	"github.com/aiseeq/akit/v2/session"
+	"github.com/aiseeq/akit/v2/sessionname"
 	"github.com/aiseeq/akit/v2/taskroots"
 	"github.com/aiseeq/akit/v2/timearg"
 )
@@ -930,7 +930,7 @@ func validQueueStamp(stamp string) bool {
 }
 
 func queueOwners(dir, home, lead string, table, admins map[string]string) (master, admin string) {
-	master = names.For(dir, home, table)
+	master = sessionname.For(dir, home, table)
 	if master == "" {
 		master = lead
 	}

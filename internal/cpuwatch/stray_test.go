@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/testutil"
+	"github.com/aiseeq/akit/v2/sessionname"
 )
 
 const (
@@ -399,7 +399,7 @@ func TestStrayOwnerByWorkerDescription(t *testing.T) {
 	}
 	writeJob(t, dir, "1224-0900-run", "run", "shop-master", time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC))
 	r := &Resolver{Home: home, Jobs: &Jobs{Dir: dir, Units: []string{home}}, ProcRoot: t.TempDir(),
-		MasterForRepo: func(dir string) (string, error) { return names.For(dir, home, nil), nil }}
+		MasterForRepo: func(dir string) (string, error) { return sessionname.For(dir, home, nil), nil }}
 	for _, c := range []struct{ desc, cwd, want string }{
 		{"worker pc tree=" + filepath.Join(home, ".cache/worktrees/demo/run"), filepath.Join(home, "run/run/x"), "demo-master"},
 		{"worker pc tree=/tmp/claude-tmp/graft-merge-1/run", "/home/u/run/run", ""},
@@ -433,12 +433,26 @@ func TestStrayProjectOwnerIsNotGraftHeavy(t *testing.T) {
 		Home: home,
 		Jobs: &Jobs{Dir: t.TempDir()},
 		MasterForRepo: func(dir string) (string, error) {
-			return names.For(dir, home, nil), nil
+			return sessionname.For(dir, home, nil), nil
 		},
 	}
 	got := r.StrayOwner(true, &Detail{Pid: 44, Cwd: filepath.Join(home, "git/sc2demu/tool"), Cgroup: sessionCg}, "bash")
 	if got.Master != "sc2demu-master" || got.GraftHeavy || got.Kind != KindOther {
 		t.Fatalf("ordinary stray project owner = %+v", got)
+	}
+
+	// Репозиторий из ~/work, которого нет в ~/git: имя из таблицы, а не <папка>-master; нет и в ~/work — по папке.
+	reports := filepath.Join(home, "work", "reports")
+	if err := os.MkdirAll(reports, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r.MasterForRepo = func(dir string) (string, error) {
+		return sessionname.For(dir, home, map[string]string{reports: "office-master"}), nil
+	}
+	for cwd, want := range map[string]string{"work/reports/tool": "office-master", "work/Gone/tool": "gone-master"} {
+		if got := r.StrayOwner(true, &Detail{Pid: 44, Cwd: filepath.Join(home, cwd), Cgroup: sessionCg}, "bash"); got.Master != want {
+			t.Errorf("stray owner of %s = %+v, want %s", cwd, got, want)
+		}
 	}
 }
 

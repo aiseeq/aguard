@@ -16,8 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aiseeq/aguard/internal/names"
-	"github.com/aiseeq/aguard/internal/projectdir"
+	"github.com/aiseeq/akit/v2/sessionname"
 )
 
 // classTicket — тикет класса в папке хозяина (наблюдатели io и disk, «одна логика на действие»): заметка в открытый
@@ -233,7 +232,8 @@ func tkRun(ctx context.Context, tk, dir string, stdin *strings.Reader, args ...s
 	return nil
 }
 
-// sessionDir — папка тикетов сессии: таблица имён cl, папка админа, <проект>-master — ~/git или ~/work, лид — домашняя.
+// sessionDir — папка тикетов сессии: своя папка в ~/git или ~/work, иначе строка таблицы имён cl, иначе папка админа из
+// [admins]; лид — домашняя.
 // Таблица битая и прошлой нет — ошибка: тикет уходит лиду с именем хозяина, а не в папку по догадке. watcher — чей тикет.
 func (a *app) sessionDir(watcher, who, lead string) (string, error) {
 	if who == lead {
@@ -243,10 +243,8 @@ func (a *app) sessionDir(watcher, who, lead string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	for _, dir := range slices.Sorted(maps.Keys(table)) {
-		if table[dir] == who {
-			return dir, nil
-		}
+	if dir, err := sessionname.Primary(who, a.home, table); err != nil || dir != "" {
+		return dir, err
 	}
 	c, err := a.config()
 	if err != nil {
@@ -255,17 +253,6 @@ func (a *app) sessionDir(watcher, who, lead string) (string, error) {
 	for _, dir := range slices.Sorted(maps.Keys(c.Admins)) {
 		if c.Admins[dir] == who {
 			return dir, nil
-		}
-	}
-	if p, ok := strings.CutSuffix(who, "-master"); ok && p != "" {
-		places, err := projectdir.New(a.home)
-		if err != nil {
-			return "", err
-		}
-		for _, dir := range places.Known() {
-			if filepath.Base(dir) == p && names.For(dir, a.home, table) == who {
-				return dir, nil
-			}
 		}
 	}
 	return "", fmt.Errorf("папка сессии %s не найдена (таблица имён cl, admins, ~/git|~/work/<проект>)", who)

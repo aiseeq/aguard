@@ -20,7 +20,7 @@ type Owners struct {
 	Admins map[string]string // префикс папки -> админ (пути раскрыты)
 	Lead   string
 	Live   []Session
-	// Projects — папка проекта в кодировке Claude Code -> имя сессии по таблице cl (internal/names).
+	// Projects — папка проекта в кодировке Claude Code -> имя сессии по таблице cl (akit/sessionname).
 	Projects map[string]string
 	// Scratchpads — сессии по номеру папки s/<N>. Зовётся, когда нужен хозяин такой папки: проход без обхода диска папки
 	// сессий не читает.

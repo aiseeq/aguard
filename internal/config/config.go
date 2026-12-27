@@ -183,11 +183,8 @@ func Path(home string) string { return filepath.Join(home, ".config", "aguard", 
 // Default — значения по умолчанию.
 func Default(home string) Config {
 	return Config{
-		Lead: "lead",
-		Admins: map[string]string{
-			filepath.Join(home, "work"): "work-admin",
-			filepath.Join(home, "git"):  "git-admin",
-		},
+		Lead:             "lead",
+		Admins:           policy.SpaceAdmins(home),
 		Tmp:              policy.Default(home),
 		Remove:           RemoveConfig{BatchFiles: 2000, DirtyBytes: 64 << 20, PSIFullAvg10: 1, WaitMax: policy.Duration(30 * time.Second)},
 		Memory:           memwatch.Default(),

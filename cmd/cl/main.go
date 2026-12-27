@@ -24,8 +24,8 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/ceiling"
-	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/akit/v2/session"
+	"github.com/aiseeq/akit/v2/sessionname"
 )
 
 // serviceMode — режимы cl без консоли: список сессий и пустой запуск; ok — это один из них.
@@ -91,7 +91,7 @@ func main() {
 	if err != nil {
 		fail(err)
 	}
-	table, err := names.ReadTable(filepath.Join(home, names.File), home)
+	table, err := sessionname.ReadTable(filepath.Join(home, sessionname.File), home)
 	if err != nil {
 		fail(err)
 	}
@@ -100,7 +100,7 @@ func main() {
 	l.dir = cwd
 	if l.upgraded != nil {
 		l.name = l.upgraded.Name
-	} else if name := names.For(cwd, home, table); name != "" && l.name == "" {
+	} else if name := sessionname.For(cwd, home, table); name != "" && l.name == "" {
 		taken, err := liveNames(filepath.Join(home, ".claude", "sessions"))
 		if err != nil {
 			fail(err)

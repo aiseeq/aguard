@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/config"
-	"github.com/aiseeq/aguard/internal/names"
+	"github.com/aiseeq/akit/v2/sessionname"
 )
 
 const (
@@ -42,7 +42,7 @@ type namesWarned struct {
 func (a *app) namesTable(watcher string) (map[string]string, error) {
 	m := &a.namesMem
 	namesMu.Lock()
-	table, err := names.ReadTable(filepath.Join(a.home, names.File), a.home)
+	table, err := sessionname.ReadTable(filepath.Join(a.home, sessionname.File), a.home)
 	now := time.Now()
 	if err == nil {
 		m.table, m.at, m.loaded = table, now, true
@@ -84,7 +84,7 @@ func (a *app) namesAlert(c *config.Config, dry bool, now time.Time) {
 	if skip {
 		return
 	}
-	path := filepath.Join(a.home, names.File)
+	path := filepath.Join(a.home, sessionname.File)
 	msg := fmt.Sprintf("aguard: таблица имён %s не читается: %s.\n", path, cur)
 	if loaded {
 		msg += fmt.Sprintf("Наблюдатели aguard идут на прошлой таблице (прочитана %s): письма очереди по тикетам, хозяева "+

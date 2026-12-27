@@ -27,7 +27,6 @@ import (
 	"github.com/aiseeq/aguard/internal/disk"
 	"github.com/aiseeq/aguard/internal/guide"
 	"github.com/aiseeq/aguard/internal/iowatch"
-	"github.com/aiseeq/aguard/internal/names"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/projectdir"
 	"github.com/aiseeq/aguard/internal/record"
@@ -36,6 +35,7 @@ import (
 	"github.com/aiseeq/aguard/internal/track"
 	"github.com/aiseeq/aguard/internal/yield"
 	"github.com/aiseeq/akit/v2/session"
+	"github.com/aiseeq/akit/v2/sessionname"
 )
 
 type diskFileMtime = statefile.FileStamp
@@ -151,7 +151,7 @@ func (a *app) diskProjects() (map[string]string, error) {
 	}
 	out := make(map[string]string, len(dirs))
 	for _, d := range dirs {
-		if name := names.For(d, a.home, table); name != "" {
+		if name := sessionname.For(d, a.home, table); name != "" {
 			out[session.ProjectFolder(d)] = name
 		}
 	}
