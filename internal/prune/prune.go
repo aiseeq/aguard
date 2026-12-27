@@ -551,7 +551,7 @@ func (p *scanPass) ownerTranscriptFresh(id string) (bool, error) {
 	ids := []string{id}
 	if number, ok := strings.CutPrefix(id, scratchpadRefPrefix); ok {
 		ids = nil
-		for _, owner := range p.owners[number] { // все сессии номера: свежий транскрипт любой оставляет папку
+		for _, owner := range p.owners[number] { // номер мог достаться и нескольким записям: свежий транскрипт любой оставляет папку
 			ids = append(ids, owner.ID)
 		}
 	}
@@ -695,7 +695,8 @@ func (p *scanPass) refreshLive() error {
 	if err != nil {
 		return fmt.Errorf("live sessions: %w", err)
 	}
-	// Папку проекта, пропавшую во время чтения, список пропускает: её транскриптов всё равно уже нет.
+	// Папку проекта, пропавшую или переименованную во время чтения, список пропускает. Удаление это не портит:
+	// хозяев читаем заново и прямо перед ним.
 	if p.owners, err = session.ReadScratchpads(p.cfg.Projects); err != nil {
 		return fmt.Errorf("scratchpad owners: %w", err)
 	}

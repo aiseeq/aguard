@@ -289,7 +289,7 @@ func TestOwners(t *testing.T) {
 		Table:    map[string]string{filepath.Join(home, ".cache/farm-hard"): "llmark-master"},
 		Admins:   map[string]string{filepath.Join(home, "git"): "git-admin"},
 		Lead:     "lead",
-		Live:     []Session{{Name: "aguard-master", ID: s1, Cwd: filepath.Join(home, "git/aguard")}, {Name: "sc2go-master", ID: s2, Cwd: repo}, {Name: "aisee-c0", ID: "s3", Cwd: home}},
+		Live:     []Session{{Name: "aguard-master", ID: s1, Cwd: filepath.Join(home, "git/aguard")}, {Name: "sc2go-master", ID: s2, Cwd: repo}, {Name: "aisee-c0", ID: "s3", Cwd: home}, {Name: "no-id", Cwd: "/"}},
 		Projects: map[string]string{session.ProjectFolder(home): "lead", session.ProjectFolder(filepath.Join(home, "git/life")): "life-master"},
 		Scratchpads: func() (session.Scratchpads, error) {
 			life, hedwig := session.ProjectFolder(filepath.Join(home, "git/life")), session.ProjectFolder(filepath.Join(home, "git/hedwig"))
@@ -308,6 +308,7 @@ func TestOwners(t *testing.T) {
 		{filepath.Join(pads, session.ProjectFolder(filepath.Join(home, "git/aguard")), old), "aguard-master", "project"},
 		{filepath.Join(pads, session.ProjectFolder(filepath.Join(home, "git/life")), old), "life-master", "names"},
 		{filepath.Join(pads, session.ProjectFolder(home), old), "lead", "names"},
+		{filepath.Join(pads, session.ProjectFolder(filepath.Join(home, "git/life")), "not-a-session"), "life-master", "names"},
 		{filepath.Join(pads, session.ProjectFolder(filepath.Join(home, "git/hedwig")), old), "git-admin", "admin"},
 		{filepath.Join(pads, "s/000000000001"), "aguard-master", "session"},
 		{filepath.Join(pads, "s/000000000002"), "life-master", "names"},

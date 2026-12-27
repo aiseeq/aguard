@@ -58,7 +58,7 @@ func (o *Owners) Of(path string) (owner, why string) {
 func (o *Owners) scratchpad(path string) (string, string) {
 	pad, _ := session.ParseScratchpad(path)
 	sessions := []session.Scratchpad{pad}
-	if pad.Number != "" { // имя папки — номер, а не id: сессий у номера бывает несколько
+	if pad.Number != "" { // имя папки — номер, а не id: сессию и проект даёт список с диска
 		pads, err := o.Scratchpads()
 		if err != nil {
 			return o.Lead, "lead: " + err.Error()

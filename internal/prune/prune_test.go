@@ -2533,6 +2533,58 @@ func TestScratchpadKeptByFreshOwnerTranscript(t *testing.T) {
 	}
 }
 
+// Хозяина читаем заново прямо перед удалением: транскрипт, ставший свежим после первой проверки, оставляет папку.
+func TestScratchpadOwnerReadAgainBeforeRemoval(t *testing.T) {
+	cfg, now := world(t)
+	number := session.ScratchpadNumber(deadSession)
+	dir := filepath.Join(cfg.Root, "s", number)
+	makeProbe(t, dir, now.Add(-10*24*time.Hour))
+	future := now.Add(10 * 24 * time.Hour) // ctime папки в тесте не состарить
+	cfg.Mode, cfg.Window = ModeAct, windowAround(future)
+	h := baseHooks(t, future)
+	reads := 0
+	h.Live = func(context.Context) (map[string]bool, error) {
+		if reads++; reads == 2 { // перед удалением
+			writeTranscript(t, cfg, deadSession, "{}\n", future.Add(-time.Hour))
+		}
+		return map[string]bool{}, nil
+	}
+	r := Run(context.Background(), cfg, h)
+	if r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	if reads < 2 || !exists(t, dir) {
+		t.Fatalf("чтений %d, папка осталась: %v; %+v", reads, exists(t, dir), r.Items)
+	}
+}
+
+// Папка проекта с транскриптами не читается — хозяев не узнать, и папка сессии остаётся.
+func TestScratchpadKeptWhenOwnersUnreadable(t *testing.T) {
+	cfg, now := world(t)
+	dir := filepath.Join(cfg.Root, "s", session.ScratchpadNumber(deadSession))
+	makeProbe(t, dir, now.Add(-10*24*time.Hour))
+	future := now.Add(10 * 24 * time.Hour) // ctime папки в тесте не состарить
+	writeTranscript(t, cfg, deadSession, "{}\n", future.Add(-time.Hour))
+	projects, err := filepath.Glob(filepath.Join(cfg.Projects, "*"))
+	if err != nil || len(projects) == 0 {
+		t.Fatalf("папки проектов: %v %v", projects, err)
+	}
+	for _, p := range projects {
+		if err := os.Chmod(p, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.Chmod(p, 0o700); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	cfg.Mode, cfg.Window = ModeAct, windowAround(future)
+	if r := Run(context.Background(), cfg, baseHooks(t, future)); r.Err == nil || !exists(t, dir) {
+		t.Fatalf("ошибка %v, папка осталась: %v; %+v", r.Err, exists(t, dir), r.Items)
+	}
+}
+
 // ownScratchpads writes the main transcript of session that records each scratchpad as its scratchpadDirectory.
 func ownScratchpads(t *testing.T, c Config, session string, mtime time.Time, scratchpads ...string) {
 	t.Helper()
