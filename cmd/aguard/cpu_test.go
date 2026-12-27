@@ -20,8 +20,8 @@ import (
 	"github.com/aiseeq/akit/v2/session"
 )
 
-// cpuApp — app наблюдателя cpu на временной папке: реестр сессий пуст, журнал — в logs.
-// cpuApp — служба на временной папке; graft подставной, с пустой очередью: настоящий брал бы её общий замок.
+// cpuApp — app наблюдателя cpu на временной папке: реестр сессий пуст, журнал — в logs, graft подставной, с пустой
+// очередью: настоящий брал бы её общий замок.
 func cpuApp(t *testing.T, logs *strings.Builder) *app {
 	t.Setenv("PATH", testutil.FakeCommand(t, "graft", fakeQueue("empty")))
 	dir := t.TempDir()

@@ -135,3 +135,19 @@ func TestStoreRotateRead(t *testing.T) {
 		t.Errorf("старые файлы не удалены: %v", ents)
 	}
 }
+
+// Группа ушла между замером памяти и списком процессов: запись остаётся без процессов, без ошибки.
+func TestDetailsOfGoneGroup(t *testing.T) {
+	slice, proc, reg := fakeSlice(t)
+	w := NewWatcher(session.Registry{Dir: reg, ProcRoot: proc})
+	t.Cleanup(func() {
+		if err := w.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	w.ProcRoot = proc
+	s := Sample{Scope: "agent-gone-7.scope"}
+	if err := w.details(&Config{Slice: slice, TopProcs: 3}, &s); err != nil || s.Procs != 0 || len(s.Top) != 0 {
+		t.Errorf("details: %+v, %v", s, err)
+	}
+}

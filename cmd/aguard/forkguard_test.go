@@ -298,8 +298,10 @@ func TestParseForkProcAndSelectCommandTree(t *testing.T) {
 	if parseErr != nil || parsed.ppid != 1 || parsed.startTime != 33 || parsed.name != "has ) paren" {
 		t.Fatalf("parsed=%+v err=%v", parsed, parseErr)
 	}
-	if _, parseErr := parseForkProc("broken"); parseErr == nil {
-		t.Fatal("malformed stat must return an explicit error")
+	for name, raw := range map[string]string{"обрывок": "broken", "без потоков": fakeForkStatWithThreads(99, "x", 1, 33, 0)} {
+		if _, parseErr := parseForkProc(raw); parseErr == nil {
+			t.Errorf("%s: malformed stat must return an explicit error", name)
+		}
 	}
 }
 
@@ -736,6 +738,14 @@ func TestForkguardCommandScopeDisappearanceDoesNotRepeatLetter(t *testing.T) {
 	}
 	if _, ok := disappeared[key]; ok {
 		t.Fatalf("disappearance marker was not cleared: %v", disappeared)
+	}
+}
+
+func TestForkguardAgentScopeNeedsPID(t *testing.T) {
+	for name, want := range map[string]bool{"agent-lead-41.scope": true, "agent-lead.scope": false, "agent-abc-x1.scope": false} {
+		if got := isForkguardAgentScope(name); got != want {
+			t.Errorf("%s: %v, want %v", name, got, want)
+		}
 	}
 }
 

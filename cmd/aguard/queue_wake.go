@@ -15,6 +15,8 @@ import (
 
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/queue"
+	"github.com/aiseeq/aguard/internal/unitname"
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 type queueNextResult struct {
@@ -209,7 +211,7 @@ func (a *app) workerOwners(ctx context.Context) (map[string]bool, error) {
 	jobs := &cpuwatch.Jobs{Dir: filepath.Join(a.home, ".local/state/worker")}
 	owners := map[string]bool{}
 	for _, unit := range units {
-		if cpuwatch.JobIDs(unit) == nil { // не боец: worker-settle и т. п.
+		if unitname.JobIDs(unit) == nil { // не боец: worker-settle и т. п.
 			continue
 		}
 		job, err := jobs.ByUnit(unit)
@@ -234,7 +236,7 @@ func (a *app) workerOwners(ctx context.Context) (map[string]bool, error) {
 // jobUnitMatches — unit из job.json тот же, что живой: целиком или прежний повтор <unit>-<n>; пустое поле
 // (задание старше поля) не опровергает.
 func jobUnitMatches(jobUnit, unit string) bool {
-	name := strings.TrimSuffix(cpuwatch.UnescapeUnit(unit), ".service")
+	name := strings.TrimSuffix(proc.UnescapeUnit(unit), ".service")
 	if jobUnit == "" || jobUnit == name {
 		return true
 	}

@@ -266,7 +266,7 @@ func (a *app) forkguardAttachPCTaskIDs(ctx context.Context, events []forkguardEv
 	skipped := 0
 	var deadlineErr error
 	for i := range events {
-		if events[i].Decision.Reason == "" || events[i].Disappeared || forkguard.PCWorkerID(cpuwatch.UnescapeUnit(events[i].Decision.Unit.Name)) == "" {
+		if events[i].Decision.Reason == "" || events[i].Disappeared || forkguard.PCWorkerID(events[i].Decision.Unit.Name) == "" {
 			continue
 		}
 		remaining := time.Until(deadline)

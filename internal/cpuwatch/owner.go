@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/aiseeq/aguard/internal/graftowner"
 	"github.com/aiseeq/aguard/internal/procscan"
@@ -380,7 +379,7 @@ func readJob(path string) (*Job, error) {
 
 // ByUnit — задание по unit бойца на ноуте: worker-<id>.service, повтор — worker-<id>-<n>.service.
 func (j *Jobs) ByUnit(unit string) (*Job, error) {
-	for _, id := range JobIDs(unit) {
+	for _, id := range unitname.JobIDs(unit) {
 		if v, err := j.get(id); v != nil || err != nil {
 			return v, err
 		}
@@ -397,7 +396,7 @@ func (j *Jobs) LiveJobs() ([]*Job, error) {
 	}
 	ids := map[string]bool{}
 	for unit := range live {
-		for _, id := range JobIDs(unit + ".service") {
+		for _, id := range unitname.JobIDs(unit + ".service") {
 			ids[id] = true
 		}
 	}
@@ -419,64 +418,13 @@ func (j *Jobs) LiveJobs() ([]*Job, error) {
 	return jobs, errors.Join(errs...)
 }
 
-// Службы самого worker (llmark tool/cmd/worker): unit worker-*, но не боец.
-
-// JobIDs — id задания (папка в состоянии worker) по unit бойца на ноуте, по порядку проб. Имена unit — llmark
-// tool/cmd/worker/job.go jobUnit и roundUnit (с 12.11 3ab3552): worker-job-<id>.service — id; заход
-// worker-round-<id>-<n>.service — id без хвоста -<n>. Прежний вид worker-<id>.service и повтор worker-<id>-<n>.service —
-// сначала имя целиком (у задания бывает число на конце: 1110-1118-2026-11-10), потом без хвоста -<n>. Не unit бойца
-// (нет префикса worker-, служба самого worker) — nil.
-func JobIDs(unit string) []string {
-	info, ok := unitname.TaskInfo(unit)
-	if !ok {
-		return nil
-	}
-	ids := []string{info.TaskID}
-	if info.AlternateTaskID != "" {
-		ids = append(ids, info.AlternateTaskID)
-	}
-	return ids
-}
-
-// UnescapeUnit — имя unit без экранирования systemd: байты вне [A-Za-z0-9:_.-] systemd пишет как \xHH (кириллица
-// в id задания: worker-1112-0123-\xd0\xbf…), так его видят /proc/<pid>/cgroup и agent-signal-guard. Неполное
-// экранирование в конце (имя обрезано) и оборванный хвост UTF-8 отбрасываются.
-func UnescapeUnit(s string) string {
-	if !strings.Contains(s, `\x`) && !strings.HasSuffix(s, `\`) {
-		return s
-	}
-	var b strings.Builder
-	for i := 0; i < len(s); i++ {
-		if s[i] != '\\' {
-			b.WriteByte(s[i])
-			continue
-		}
-		if i+3 >= len(s) { // \, \x, \xH в конце — имя обрезано посреди экранирования
-			break
-		}
-		if s[i+1] == 'x' {
-			if v, err := strconv.ParseUint(s[i+2:i+4], 16, 8); err == nil {
-				b.WriteByte(byte(v))
-				i += 3
-				continue
-			}
-		}
-		b.WriteByte(s[i])
-	}
-	out := b.String()
-	for out != "" && !utf8.ValidString(out) {
-		out = out[:len(out)-1]
-	}
-	return out
-}
-
 // ByUnitPrefix — задание по обрезанному имени unit (agent-signal-guard режет имя cgroup на 127 байтах, экранированная
 // кириллица вчетверо длиннее): обрезок — начало имени службы задания, <unit>.service или повтора <unit>-<n>.service
 // (unit из job.json). Совпало несколько (<id> и повтор worker <id>-2 с тем же началом) — то, чей unit жив; иначе nil:
 // хозяина письма не угадываем. Короче «MMDD-HHMM-» (10 знаков) обрезок не принимается. Ошибки чтения — только если
 // задание не найдено.
 func (j *Jobs) ByUnitPrefix(unit string) (*Job, error) {
-	cut := UnescapeUnit(unit)
+	cut := proc.UnescapeUnit(unit)
 	id, ok := strings.CutPrefix(cut, "worker-")
 	if rest, kind := strings.CutPrefix(id, "job-"); kind { // имена unit с 12.11: worker-job-<id>, worker-round-<id>-<n>
 		id = rest
@@ -551,7 +499,7 @@ func liveUnits(dirs []string) (map[string]bool, error) {
 		read++
 		for _, u := range units {
 			if name, ok := strings.CutSuffix(u.Name(), ".service"); ok && u.IsDir() {
-				live[UnescapeUnit(name)] = true
+				live[proc.UnescapeUnit(name)] = true
 			}
 		}
 	}

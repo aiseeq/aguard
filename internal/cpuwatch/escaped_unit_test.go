@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 // systemdName — имя unit, как его пишет systemd (systemd-escape --mangle); нет утилиты — тест пропускается.
@@ -39,11 +41,11 @@ func TestUnescapeUnitSystemd(t *testing.T) {
 	}
 	esc := systemdName(t, full...)
 	for i, e := range esc {
-		if got := UnescapeUnit(e); got != full[i] {
+		if got := proc.UnescapeUnit(e); got != full[i] {
 			t.Errorf("%q -> %q, want %q", e, got, full[i])
 		}
 		for k := 0; k <= len(e); k++ {
-			if got := UnescapeUnit(e[:k]); !strings.HasPrefix(full[i], got) {
+			if got := proc.UnescapeUnit(e[:k]); !strings.HasPrefix(full[i], got) {
 				t.Errorf("обрезок %d %q -> %q: не начало %q", k, e[:k], got, full[i])
 			}
 		}

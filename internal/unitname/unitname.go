@@ -7,40 +7,34 @@ import (
 	"github.com/aiseeq/akit/v2/proc"
 )
 
-// TaskInfo returns IDs for worker service names, including the older truncated form without a suffix.
-func TaskInfo(unit string) (proc.UnitInfo, bool) {
+// JobIDs returns the ids of the worker task (its folder in the worker state) in the order to try them, nil for a unit
+// that is not a fighter: worker-settle, worker-prune, worker-io-<pid>.scope. Names come from llmark
+// tool/cmd/worker/job.go: worker-job-<id>.service is the id, worker-round-<id>-<n>.service is the id without -<n>. The
+// older worker-<id>.service may end with a number of its own or with the number of a repeat, so the whole name goes
+// first, then the one without -<n>. A name cut before its suffix is read as a service.
+func JobIDs(unit string) []string {
 	unit = proc.UnescapeUnit(unit)
 	if !strings.HasSuffix(unit, ".service") && !strings.HasSuffix(unit, ".scope") {
 		unit += ".service"
 	}
 	info := proc.ParseUnitName(unit)
 	if info.Kind != proc.UnitWorker || info.TaskID == "" || strings.HasPrefix(unit, "worker-round-") && info.Round == 0 {
-		return proc.UnitInfo{}, false
-	}
-	return info, true
-}
-
-// FighterIDs returns task ids only for the two worker service forms treated as fighters.
-func FighterIDs(unit string) []string {
-	if !strings.HasSuffix(proc.UnescapeUnit(unit), ".service") {
 		return nil
 	}
-	info, ok := TaskInfo(unit)
-	if !ok {
-		return nil
-	}
-	name := proc.UnescapeUnit(unit)
-	if !strings.HasPrefix(name, "worker-job-") && !strings.HasPrefix(name, "worker-round-") {
-		return nil
-	}
-	ids := make([]string, 0, 2)
-	if info.TaskID != "" {
-		ids = append(ids, info.TaskID)
-	}
+	ids := []string{info.TaskID}
 	if info.AlternateTaskID != "" {
 		ids = append(ids, info.AlternateTaskID)
 	}
 	return ids
+}
+
+// FighterIDs returns the ids of JobIDs only for the two present forms of the service, named in full.
+func FighterIDs(unit string) []string {
+	name := proc.UnescapeUnit(unit)
+	if !strings.HasSuffix(name, ".service") || !strings.HasPrefix(name, "worker-job-") && !strings.HasPrefix(name, "worker-round-") {
+		return nil
+	}
+	return JobIDs(unit)
 }
 
 // IsWorkerScope recognizes any worker-*.scope for resource attribution, also the names proc.ParseUnitName leaves unknown.

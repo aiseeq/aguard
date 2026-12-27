@@ -680,8 +680,9 @@ func TestPastLoadGraftHangs(t *testing.T) {
 	t.Cleanup(func() { graftJournalTimeout = old })
 	graftJournalTimeout = 300 * time.Millisecond
 	for name, body := range map[string]string{
-		"graft":   "printf '%s' '" + pastLoadLine + "'; exec sleep 30",
-		"потомок": "printf '%s' '" + pastLoadLine + "'; sleep 30 & exit 0",
+		"graft":              "printf '%s' '" + pastLoadLine + "'; exec sleep 30",
+		"потомок":            "printf '%s' '" + pastLoadLine + "'; sleep 30 & exit 0",
+		"потомок без stderr": "printf '%s' '" + pastLoadLine + "'; sleep 30 2>/dev/null & exit 0",
 	} {
 		t.Setenv("PATH", testutil.FakeCommand(t, "graft", body))
 		start := time.Now()

@@ -658,7 +658,7 @@ func (a *app) forkguardPCWorkerRecipient(id string) (map[string]session.Info, st
 }
 
 func forkguardPCWorkerTaskID(unit string, descriptions ...string) (string, bool) {
-	if forkguard.PCWorkerID(cpuwatch.UnescapeUnit(unit)) == "" || len(descriptions) != 1 {
+	if forkguard.PCWorkerID(unit) == "" || len(descriptions) != 1 {
 		return "", false
 	}
 	// значение уже без «Description=» и пробелов по краям (systemctl show --value, TrimSpace при чтении)
@@ -670,12 +670,11 @@ func forkguardPCWorkerTaskID(unit string, descriptions ...string) (string, bool)
 }
 
 func isPCWorkerScope(unit string) bool {
-	name := cpuwatch.UnescapeUnit(unit)
-	return forkguard.PCWorkerID(name) != "" || unitname.IsCommandScope(name)
+	return forkguard.PCWorkerID(unit) != "" || unitname.IsCommandScope(unit)
 }
 
 func isForkguardGraftHeavyScope(unit string) bool {
-	return proc.ParseUnitName(cpuwatch.UnescapeUnit(unit)).Kind == proc.UnitGraftHeavy
+	return proc.ParseUnitName(unit).Kind == proc.UnitGraftHeavy
 }
 
 func (a *app) forkguardPCPoll(ctx context.Context, c *config.ForkguardConfig) {

@@ -15,11 +15,11 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/activity"
-	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/forkguard"
 	"github.com/aiseeq/aguard/internal/selinux"
 	"github.com/aiseeq/aguard/internal/sigguard"
 	"github.com/aiseeq/aguard/internal/track"
+	"github.com/aiseeq/aguard/internal/unitname"
 	"github.com/aiseeq/akit/v2/proc"
 	"github.com/aiseeq/akit/v2/secretmask"
 	"github.com/aiseeq/akit/v2/session"
@@ -447,7 +447,7 @@ func (w *selinuxWatch) open(ctx context.Context, d selinux.Denial, o selinux.Ori
 	s := &selinuxSeries{key: selinuxKey(d, o), first: d, last: d.At, seen: now, origin: o, pause: w.cfg.Window.D(),
 		act: w.cfg.Mode == selinux.ModeAct, alert: w.cfg.Mode != selinux.ModeLog}
 	if selinux.Fighter(o.Unit) {
-		s.job = cmp.Or(slices.Concat(cpuwatch.JobIDs(o.Unit), []string{""})[0], o.Unit)
+		s.job = cmp.Or(slices.Concat(unitname.JobIDs(o.Unit), []string{""})[0], o.Unit)
 	}
 	if s.alert {
 		s.letterAt = now.Add(w.cfg.Window.D())

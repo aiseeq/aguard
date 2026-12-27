@@ -598,7 +598,8 @@ func graftJournal(ctx context.Context, journal string, since, until time.Time, f
 	if err := cmd.Start(); err != nil {
 		return 0, fmt.Errorf("graft stats --journal %s: %w", journal, err)
 	}
-	// Потомок graft с унаследованным stdout держал бы чтение и после срока: WaitDelay действует только в Wait.
+	// Потомок graft, который держит один stdout, продлил бы чтение за срок: WaitDelay закрывает трубы до Wait, только
+	// пока открыт и stderr.
 	stop := context.AfterFunc(ctx, func() { _ = stdout.Close() })
 	defer stop()
 	lines := bufio.NewReaderSize(stdout, 64*1024)

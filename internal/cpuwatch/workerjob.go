@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+
+	"github.com/aiseeq/aguard/internal/unitname"
 )
 
 // WorkerScopeJob — id задания из Description scope worker на PC и хвост после него. Форм у llmark три, побуквенно:
@@ -54,5 +56,5 @@ func ValidWorkerJobID(id string) bool {
 			return false
 		}
 	}
-	return slices.Contains(JobIDs("worker-"+id+".service"), id)
+	return slices.Contains(unitname.JobIDs("worker-"+id+".service"), id)
 }

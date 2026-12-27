@@ -307,7 +307,7 @@ func (p *resourceProjects) owner(host, path string) resourcedays.Owner {
 	if _, ok := graftowner.ScopePID(unit); ok {
 		return resourceOwner(p.testProject(host, path), "тесты")
 	}
-	parsed := proc.ParseUnitName(cpuwatch.UnescapeUnit(unit))
+	parsed := proc.ParseUnitName(unit)
 	if parsed.Kind == proc.UnitWorker || parsed.Kind == proc.UnitPCWorker || unitname.IsWorkerScope(unit) {
 		return resourceOwner(p.worker(host, path), "бойцы")
 	}

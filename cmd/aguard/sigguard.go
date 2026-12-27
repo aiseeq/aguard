@@ -20,6 +20,7 @@ import (
 	"github.com/aiseeq/aguard/internal/activity"
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/sigguard"
+	"github.com/aiseeq/aguard/internal/unitname"
 	"github.com/aiseeq/akit/v2/atomicfile"
 	"github.com/aiseeq/akit/v2/session"
 )
@@ -438,7 +439,7 @@ func sigguardRoute(d sigguard.Deny, lead string, alive map[string]session.Info, 
 	// unit бойца — worker-<id>.service (защита пишет имя целиком: NAME_LEN 128 с 11.11 18:58, до того 47 символов
 	// резали его, и письмо уходило лиду); задания нет — ищем сессию по root, как у прочих unit
 	whole := strings.HasSuffix(d.Unit, ".service")
-	if jobs != nil && (whole && len(cpuwatch.JobIDs(d.Unit)) > 0 || !whole && !strings.HasSuffix(d.Unit, ".scope")) {
+	if jobs != nil && (whole && len(unitname.JobIDs(d.Unit)) > 0 || !whole && !strings.HasSuffix(d.Unit, ".scope")) {
 		// имя без .service — обрезано сторожем (NAME_LEN 128, кириллица в id экранирована вчетверо): только по префиксу —
 		// точный ByUnit взял бы задание, чей id совпал с обрезком (<id> при живом повторе <id>-2)
 		var j *cpuwatch.Job

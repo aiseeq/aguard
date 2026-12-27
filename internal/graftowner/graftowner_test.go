@@ -61,3 +61,18 @@ func TestResolveAndResolveRepoShareExistingCandidates(t *testing.T) {
 		t.Fatalf("missing checkout = %q %q %v, nameFor called=%v", master, task, err, called)
 	}
 }
+
+// Службы самого worker — не бойцы: поиск владельца идёт мимо них к сессии выше.
+func TestResolveParentOwnerWorkerServices(t *testing.T) {
+	for unit, want := range map[string]ParentOwner{
+		"worker-job-1207-owner.service": {Master: "shop-master", Label: "1207-owner", Worker: true},
+		"worker-settle.service":         {Master: "lead"},
+		"worker-prune.service":          {Master: "lead"},
+	} {
+		chain := []Process{{Cgroup: "/user.slice/agents.slice/" + unit}, {Cgroup: "/user.slice/agents.slice/agent-lead-41.scope"}}
+		got, ok, err := ResolveParentOwner(chain, func(string) (string, string, error) { return "shop-master", "1207-owner", nil })
+		if err != nil || !ok || got != want {
+			t.Errorf("%s: %+v %v %v, ждали %+v", unit, got, ok, err, want)
+		}
+	}
+}

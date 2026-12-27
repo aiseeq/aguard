@@ -1283,3 +1283,18 @@ func TestCreatorTextHidesSecrets(t *testing.T) {
 		}
 	}
 }
+
+// Службы самого worker и его ограничитель диска — не бойцы, хотя начинаются с worker-.
+func TestWorkerUnitOnlyFighters(t *testing.T) {
+	for unit, want := range map[string]string{
+		"worker-job-1207-owner.service":     "worker-job-1207-owner.service",
+		"worker-round-1207-owner-2.service": "worker-round-1207-owner-2.service",
+		"worker-settle.service":             "",
+		"worker-prune.service":              "",
+		"worker-io-42.scope":                "",
+	} {
+		if got := workerUnit("/user.slice/agents.slice/" + unit); got != want {
+			t.Errorf("%s: %q, ждали %q", unit, got, want)
+		}
+	}
+}

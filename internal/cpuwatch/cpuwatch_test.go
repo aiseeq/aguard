@@ -11,13 +11,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/unitname"
 	"github.com/aiseeq/akit/v2/pressure"
 )
 
 const userSlice = "/user.slice/user-1000.slice/user@1000.service"
 
 func TestWorkerScopeJobIDsDoesNotTreatScopeAsJob(t *testing.T) {
-	if got := JobIDs("worker-io-2230260.scope"); got != nil {
+	if got := unitname.JobIDs("worker-io-2230260.scope"); got != nil {
 		t.Fatalf("worker io scope became job id: %v", got)
 	}
 }
@@ -658,29 +659,14 @@ func TestJobIDs(t *testing.T) {
 		"worker-round-job.service":                         nil,
 		"foo.service":                                      nil,
 	} {
-		if got := JobIDs(unit); !slices.Equal(got, want) {
+		if got := unitname.JobIDs(unit); !slices.Equal(got, want) {
 			t.Errorf("%s: %q, ждали %q", unit, got, want)
 		}
 	}
 }
 
-func TestUnescapeUnit(t *testing.T) {
-	for in, want := range map[string]string{
-		"worker-1111-2248-symlink-guard-tails.service":                        "worker-1111-2248-symlink-guard-tails.service",
-		`worker-1112-0123-\xd0\xbf\xd1\x80\xd0\xbe\xd0\xb1\xd0\xb0-x.service`: "worker-1112-0123-проба-x.service",
-		`worker-1112-0123-\xd0\xbf\xd1\x80\xd1\`:                              "worker-1112-0123-пр",
-		`worker-1112-0123-\xd0\xbf\xd1\x80\xd1\x`:                             "worker-1112-0123-пр",
-		`worker-1112-0123-\xd0\xbf\xd1\x80\xd1\x8`:                            "worker-1112-0123-пр",
-		`worker-1112-0123-\xd0\xbf\xd1`:                                       "worker-1112-0123-п",
-		`worker-1112-0123-\xd0\xbf\x2`:                                        "worker-1112-0123-п",
-		`worker-1112-0123-ab\`:                                                "worker-1112-0123-ab",
-		`a\zz`:                                                                `a\zz`,
-	} {
-		if got := UnescapeUnit(in); got != want {
-			t.Errorf("UnescapeUnit(%q) = %q, want %q", in, got, want)
-		}
-	}
-	if ids := JobIDs(`worker-1112-0123-\xd0\xbf\xd1\x80\xd0\xbe\xd0\xb1\xd0\xb0-3.service`); !slices.Equal(ids, []string{"1112-0123-проба-3", "1112-0123-проба"}) {
+func TestJobIDsEscaped(t *testing.T) {
+	if ids := unitname.JobIDs(`worker-1112-0123-\xd0\xbf\xd1\x80\xd0\xbe\xd0\xb1\xd0\xb0-3.service`); !slices.Equal(ids, []string{"1112-0123-проба-3", "1112-0123-проба"}) {
 		t.Errorf("JobIDs escaped = %q", ids)
 	}
 }
