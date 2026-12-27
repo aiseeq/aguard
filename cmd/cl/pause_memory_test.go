@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -352,5 +353,42 @@ func TestPauseMemoryWave(t *testing.T) {
 				t.Errorf("письма %q", w.letters)
 			}
 		})
+	}
+}
+
+// Режим log, версия старая и память выше порога: о версии — одна строка, о памяти — раз в сутки.
+func TestPauseMemoryLogLines(t *testing.T) {
+	w := newPauseWorld(t, modeLog, 100*day)
+	w.memory(t, 700)
+	now := time.Now()
+	for at := time.Duration(0); at < 2*day; at += 10 * time.Minute {
+		w.l.pauseTick(w.cfg, now.Add(at), 7, busyAnswer("tasks"))
+	}
+	text := w.journal(t)
+	version, memory := strings.Count(text, "отправил бы письмо-паузу: 2."), strings.Count(text, "отправил бы письмо-паузу: память")
+	if version != 1 || memory != 2 || len(w.letters) != 0 {
+		t.Errorf("строк о версии %d, о памяти %d, писем %d:\n%s", version, memory, len(w.letters), text)
+	}
+}
+
+// Новый cl, подхваченный между запусками claude, помнит срок письма о памяти.
+func TestPauseMemoryUpgradeBetweenRuns(t *testing.T) {
+	d := t.TempDir()
+	exe := filepath.Join(d, "exe")
+	symlink(t, "/opt/cl (deleted)", exe)
+	tried := time.Now().UTC().Truncate(time.Second)
+	var got upgrade
+	l := launcher{name: "x-master", home: d, configFile: filepath.Join(d, "нет.json"), selfExe: exe, pause: &pauseNote{Tried: tried},
+		exec: func(_ string, _, env []string) error {
+			for _, kv := range env {
+				if s, ok := strings.CutPrefix(kv, upgradeEnv+"="); ok {
+					return json.Unmarshal([]byte(s), &got)
+				}
+			}
+			return nil
+		}}
+	l.upgrade(2, []string{"--resume", "s1"})
+	if got.N != 2 || !got.Pause.Tried.Equal(tried) {
+		t.Errorf("состояние: %+v", got)
 	}
 }

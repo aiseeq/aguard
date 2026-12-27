@@ -41,7 +41,7 @@ type upgrade struct {
 	Typed  int64 `json:"typed,omitempty"`
 	// Clean — поле ввода чисто (console.clean); от прежнего cl без поля — может быть текст.
 	Clean bool `json:"clean,omitempty"`
-	// Pause — письмо-пауза: новый cl ждёт его перезапуска, а не пишет второе.
+	// Pause — письмо-пауза: новый cl ждёт его перезапуска, а не пишет второе, и помнит срок письма о памяти.
 	Pause pauseNote `json:"pause,omitzero"`
 }
 
@@ -85,6 +85,9 @@ func replaced(exeLink string) (path string, ok bool, err error) {
 // reexec — exec в новый cl по пути path с состоянием u; строка в журнал до exec. Вернулся — exec не вышел (нового
 // бинарника нет, сбой): дальше работает прежний cl.
 func (l launcher) reexec(journalFile, path string, u upgrade) error {
+	if l.pause != nil {
+		u.Pause = *l.pause
+	}
 	state, err := json.Marshal(u)
 	if err != nil {
 		return fmt.Errorf("состояние cl: %w", err)
@@ -138,9 +141,6 @@ func (l launcher) liveUpgrade(cfg config, now time.Time, pid, n int, args []stri
 	back := func() {}
 	if err == nil {
 		u := upgrade{V: upgradeV, Name: l.name, N: n, Args: args, Pid: pid}
-		if l.pause != nil {
-			u.Pause = *l.pause
-		}
 		if l.console != nil {
 			u.Clean = l.console.clean()
 			u.Master, u.Typed, back, err = l.console.handOver()

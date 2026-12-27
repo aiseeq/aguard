@@ -51,7 +51,7 @@ type Verdict struct {
 	Lost []LostCron `json:"lost,omitempty"`
 	// Fresh — версия процесса последняя и аргументы не устарели: перезапускать незачем, остальное не проверялось.
 	Fresh bool `json:"fresh"`
-	// ArgsStale — решалось ради устаревших аргументов запуска при свежей версии (Request.Stale).
+	// ArgsStale — версия свежая, решалось ради Request.Stale: устаревших аргументов запуска или памяти.
 	ArgsStale bool     `json:"args_stale,omitempty"`
 	Against   []Reason `json:"against"`
 }
@@ -87,7 +87,7 @@ type allowance struct {
 	paused bool
 	// typed — cl может набирать команды в живой сессии под pty.
 	typed bool
-	// stale — чем процесс устарел, кроме версии (Request.Stale); не пусто — перезапуск и при свежей версии.
+	// stale — зачем перезапуск, кроме версии (Request.Stale); не пусто — перезапуск и при свежей версии.
 	stale string
 }
 

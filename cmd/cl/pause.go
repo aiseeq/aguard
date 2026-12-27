@@ -50,7 +50,7 @@ type pauseNote struct {
 	Mode    string    `json:"mode,omitempty"`    // log — «отправил бы»
 	At      time.Time `json:"at,omitzero"`
 	// Memory — письмо о памяти: чем процесс велик, этот же текст — повод в вопросе aguard (Request.Stale). Version при
-	// нём — версия, пауза ради которой уже кончилась (Over).
+	// нём — версия, о которой этой беседе уже сказано: пауза ради неё кончилась (Over) или «отправил бы» записано.
 	Memory string `json:"memory,omitempty"`
 	// Tried — когда дошло последнее письмо этой консоли, о чём бы оно ни было: /clear меняет беседу, а не процесс.
 	Tried time.Time `json:"tried,omitzero"`
@@ -146,8 +146,9 @@ func (l launcher) memoryNote(cfg config, mode string, pid int, a restart.Answer,
 	}
 	note = l.pause.next(a.SessionID, mode, now)
 	note.Memory = fmt.Sprintf("память %d МБ при пороге %d МБ", mb, limit)
-	if l.pause.Over && l.pause.Session == a.SessionID { // пауза ради версии уже кончилась: о ней снова не писать
-		note.Version, note.Over = l.pause.Version, true
+	logged := mode == modeLog && l.pause.Mode == modeLog
+	if l.pause.Session == a.SessionID && (l.pause.Over || logged) { // о версии беседе уже сказано: снова не писать
+		note.Version, note.Over = l.pause.Version, l.pause.Over
 	}
 	return note, fmt.Sprintf("%sконсоли, которая заняла %d МБ памяти при пороге %d МБ%s", pauseHead, mb, limit, pauseTail), nil
 }
