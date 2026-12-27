@@ -2,16 +2,15 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -61,111 +60,106 @@ func (a *app) classTicket(ctx context.Context, t classTicket) error {
 		a.note(t.watcher, "ticket_would", t.what, who, t.count, t.unit)
 		return nil
 	}
-	open, openPath, next, prev, prevPath, err := findClassTicket(ctx, t.tk, dir, t.base)
+	res, err := tkSignal(ctx, t, dir, nil)
 	if err != nil {
 		return err
 	}
-	if open == "" && prev != "" && t.fresh != nil {
-		closed, body, ok, err := ticketClosedAt(filepath.Join(dir, prevPath))
-		if err != nil { // повтор не теряем: находки — в новый тикет целиком
-			a.warn(t.watcher, "время закрытия прежнего тикета не прочитано", "prev", prev, "err", err)
-		}
-		if ok {
-			n, text, dropped := t.fresh(closed, body)
-			if dropped != "" {
-				a.log.Info("aguard "+t.watcher+": находки старой серии — разобраны в закрытом тикете", "dir", dir,
-					"prev", prev, "closed", closed.Format(time.DateTime), "started", dropped, "fresh", n)
-				a.note(t.watcher, "ticket_old_series", prev, who, t.count-n, t.unit)
+	if res.outcome == "none" { // открытого нет; назван последний закрытый, если он был
+		if res.slug != "" && t.fresh != nil {
+			closed, body, ok, err := ticketClosedAt(res.path)
+			if err != nil { // повтор не теряем: находки — в новый тикет целиком
+				a.warn(t.watcher, "время закрытия прежнего тикета не прочитано", "prev", res.slug, "err", err)
 			}
-			if n == 0 {
-				return nil
+			if ok {
+				n, text, dropped := t.fresh(closed, body)
+				if dropped != "" {
+					a.log.Info("aguard "+t.watcher+": находки старой серии — разобраны в закрытом тикете", "dir", dir,
+						"prev", res.slug, "closed", closed.Format(time.DateTime), "started", dropped, "fresh", n)
+					a.note(t.watcher, "ticket_old_series", res.slug, who, t.count-n, t.unit)
+				}
+				if n == 0 {
+					return nil
+				}
+				t.count, t.text = n, text
 			}
-			t.count, t.text = n, text
+		}
+		// Тикет за это время мог открыть другой: исход тогда noted или tracked.
+		if res, err = tkSignal(ctx, t, dir, strings.NewReader(t.text(res.slug, redirect))); err != nil {
+			return err
 		}
 	}
-	if open != "" {
-		return a.classOpenTicket(ctx, t, dir, who, redirect, open, openPath)
+	switch res.outcome {
+	case "created":
+		a.note(t.watcher, "ticket_new", res.slug, who, t.count, t.unit)
+	case "noted":
+		a.note(t.watcher, "ticket_note", res.slug, who, t.count, t.unit)
+	case "tracked":
+		return a.classTrackedTicket(t, who, redirect, res)
+	default:
+		return fmt.Errorf("tk signal %s в %s: исход %q после --text", t.base, dir, res.outcome)
 	}
-	args := []string{"new", next, "--prio", "MED", "--diff", "HUNT", "--by", "aguard", "--title", t.title, "--text", "-"}
-	if err := tkRun(ctx, t.tk, dir, strings.NewReader(t.text(prev, redirect)), args...); err != nil {
-		return err
-	}
-	a.note(t.watcher, "ticket_new", next, who, t.count, t.unit)
 	return nil
 }
 
-func (a *app) classOpenTicket(ctx context.Context, t classTicket, dir, who, redirect, open, openPath string) error {
+// classTrackedTicket — открытый тикет под git: tk ничего не записал, заметка уходит хозяину письмом.
+func (a *app) classTrackedTicket(t classTicket, who, redirect string, res tkSignalResult) error {
 	ticketOwner := who
 	if redirect != "" {
 		ticketOwner = t.lead
 	}
-	gitCtx, cancel := context.WithTimeout(ctx, time.Minute)
-	tracked, trackErr := ticketFileTracked(gitCtx, dir, openPath)
-	cancel()
-	if trackErr == nil && !tracked {
-		if err := tkRun(ctx, t.tk, dir, nil, "note", open, t.note, "--by", "aguard"); err != nil {
-			return err
-		}
-		a.note(t.watcher, "ticket_note", open, who, t.count, t.unit)
-		return nil
-	}
-	if trackErr != nil {
-		a.warn(t.watcher, "заметка не записана: не узнать, под git ли тикет", "path", openPath, "note", t.note, "err", trackErr)
-	} else {
-		a.log.Info("aguard "+t.watcher+": заметка не записана в тикет под git", "path", openPath, "note", t.note)
-	}
+	a.log.Info("aguard "+t.watcher+": заметка не записана в тикет под git", "path", res.path, "note", t.note)
 	alive, aliveErr := a.reg.Alive()
 	if aliveErr == nil {
 		aliveErr = a.sendAlive(alive, ticketOwner, t.sendAuth, "disk.ticket_note", t.note)
 	}
 	if aliveErr != nil {
 		a.warn(t.watcher, "письмо с заметкой не отправлено", "to", ticketOwner, "note", t.note, "err", aliveErr)
-		a.note(t.watcher, "ticket_note_letter_failed", open, ticketOwner, t.count, t.unit)
-		return fmt.Errorf("письмо с заметкой в тикет %s хозяину %s: %w", open, ticketOwner, aliveErr)
+		a.note(t.watcher, "ticket_note_letter_failed", res.slug, ticketOwner, t.count, t.unit)
+		return fmt.Errorf("письмо с заметкой в тикет %s хозяину %s: %w", res.slug, ticketOwner, aliveErr)
 	}
-	a.note(t.watcher, "ticket_note_letter", open, ticketOwner, t.count, t.unit)
+	a.note(t.watcher, "ticket_note_letter", res.slug, ticketOwner, t.count, t.unit)
 	return nil
 }
 
-type tkRow struct {
-	Slug   string `json:"slug"`
-	Status string `json:"status"`
-	Path   string `json:"path"` // от папки проекта
-}
+// tkSignalResult — ответ tk signal: исход (created, noted, tracked, none), slug и полный путь тикета; у none они есть,
+// когда у класса был закрытый тикет.
+type tkSignalResult struct{ outcome, slug, path string }
 
-// findClassTicket — открытый тикет класса (base или base-N); иначе свободный slug и последний закрытый (ссылка в новом)
-// с путём его файла.
-func findClassTicket(ctx context.Context, tk, dir, base string) (open, openPath, next, prev, prevPath string, err error) {
+// tkSignal — заметка в открытый тикет класса; text — новый тикет, если открытого нет (nil — не заводить).
+func tkSignal(ctx context.Context, t classTicket, dir string, text io.Reader) (tkSignalResult, error) {
+	args := []string{"signal", t.base, "--note", t.note, "--by", "aguard"}
+	if text != nil {
+		args = append(args, "--text", "-", "--title", t.title, "--prio", "MED", "--diff", "HUNT")
+	}
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, tk, "ls", "--all", "--slug", base, "--json")
+	cmd := exec.CommandContext(ctx, t.tk, args...)
 	cmd.WaitDelay = queueExternalKillWait
-	cmd.Dir = dir
+	cmd.Dir, cmd.Stdin = dir, text
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return "", "", "", "", "", fmt.Errorf("tk ls в %s: %w", dir, err)
+		return tkSignalResult{}, fmt.Errorf("tk signal %s в %s: %w: %s", t.base, dir, err, strings.TrimSpace(stderr.String()))
 	}
-	var rows []tkRow
-	if err := json.Unmarshal(out, &rows); err != nil {
-		return "", "", "", "", "", fmt.Errorf("tk ls в %s: %w", dir, err)
+	res, ok := parseTkSignal(string(out))
+	if !ok { // чужой ответ не принимается за «открытого нет»: иначе повтор завёл бы второй тикет
+		return tkSignalResult{}, fmt.Errorf("tk signal %s в %s: непонятный ответ %q", t.base, dir, out)
 	}
-	maxN := 0
-	for _, r := range rows {
-		n, ok := classSlugN(r.Slug, base)
-		if !ok {
-			continue
-		}
-		if !taskstate.ClosedStatus(r.Status) {
-			return r.Slug, r.Path, "", "", "", nil
-		}
-		if n >= maxN {
-			maxN, prev, prevPath = n, r.Slug, r.Path
-		}
+	return res, nil
+}
+
+// parseTkSignal разбирает ответ: одна строка «исход slug путь», в пути бывают пробелы; без slug и пути — только none.
+func parseTkSignal(out string) (tkSignalResult, bool) {
+	line := strings.TrimSuffix(out, "\n")
+	outcome, rest, _ := strings.Cut(line, " ")
+	slug, path, _ := strings.Cut(rest, " ")
+	known := slices.Contains([]string{"created", "noted", "tracked", "none"}, outcome)
+	named := slug != "" && filepath.IsAbs(path)
+	if strings.Contains(line, "\n") || !known || !named && line != "none" {
+		return tkSignalResult{}, false
 	}
-	if prev == "" {
-		return "", "", base, "", "", nil
-	}
-	return "", "", base + "-" + strconv.Itoa(maxN+1), prev, prevPath, nil
+	return tkSignalResult{outcome, slug, path}, true
 }
 
 // ticketClosedAt — время закрытия тикета (последняя закрывающая запись журнала, местное время, начало минуты) и текст
@@ -190,34 +184,6 @@ func ticketClosedAt(path string) (time.Time, string, bool, error) {
 		return time.Time{}, "", false, fmt.Errorf("тикет %s: %w", path, err)
 	}
 	return closed, text[:record.Offset], true, nil
-}
-
-// classSlugN — slug класса base: сам base (номер 1) или base-N; иное (base-gopls) — не класс.
-func classSlugN(slug, base string) (int, bool) {
-	if slug == base {
-		return 1, true
-	}
-	rest, ok := strings.CutPrefix(slug, base+"-")
-	if !ok {
-		return 0, false
-	}
-	n, err := strconv.Atoi(rest)
-	return n, err == nil && n > 1
-}
-
-func tkRun(ctx context.Context, tk, dir string, stdin *strings.Reader, args ...string) error {
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, tk, args...)
-	cmd.WaitDelay = queueExternalKillWait
-	cmd.Dir = dir
-	if stdin != nil {
-		cmd.Stdin = stdin
-	}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("tk %s в %s: %w: %s", args[0], dir, err, strings.TrimSpace(string(out)))
-	}
-	return nil
 }
 
 // sessionDir — папка тикетов сессии: своя папка в ~/git или ~/work, иначе строка таблицы имён cl, иначе папка админа из

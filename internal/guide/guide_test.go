@@ -550,8 +550,7 @@ func TestOnlyApprovedDeliveryChannelsAndCommands(t *testing.T) {
 		"cmd/aguard/dry_wave.go:dryClHelp":                     "installed cl capability check before dry-start",
 		"cmd/cl/supervise.go:compactSession":                   "configured systemd-run command",
 		"cmd/cl/supervise.go:start":                            "configured systemd-run command",
-		"cmd/aguard/ticket.go:findClassTicket":                 "configured tk executable",
-		"cmd/aguard/ticket.go:tkRun":                           "configured tk executable",
+		"cmd/aguard/ticket.go:tkSignal":                        "configured tk executable",
 		"cmd/aguard/queue.go:writeQueueTicketNote":             "configured tk executable",
 		"cmd/aguard/queue.go:queueTicketsWithTable":            "configured tk executable",
 		"cmd/aguard/queue.go:queueTicketsProject":              "configured tk executable",
@@ -672,7 +671,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		"restart.dry": {"cmd/cl/dry.go:stop", "cmd/aguard/dry_wave.go:dryWaveProbe", "cmd/aguard/dry_wave.go:dryClHelp"},
 		"child.timeout": {
 			"cmd/aguard/disk.go:diskFacts",
-			"cmd/aguard/ticket.go:findClassTicket", "cmd/aguard/ticket.go:tkRun", "cmd/aguard/codex.go:appServer",
+			"cmd/aguard/ticket.go:tkSignal", "cmd/aguard/codex.go:appServer",
 			"cmd/aguard/codex.go:noteTicket", "cmd/aguard/said.go:saidWorkerPick", "cmd/aguard/codex_userref.go:tlUserRef", "cmd/aguard/transcript_rotate.go:storedTranscript", "cmd/aguard/sigguard.go:startJournal", "cmd/aguard/ceiling.go:ceilingJournalCursor",
 			"cmd/aguard/cpu.go:cpuRemote", "cmd/aguard/cpu.go:cpuSSH", "cmd/aguard/cpu.go:dockerNames", "cmd/aguard/resource_days.go:resourceEnded", "cmd/aguard/queue.go:writeQueueTicketNote", "cmd/aguard/queue.go:ticketFileTracked", "cmd/aguard/queue.go:queueTicketsWithTable", "cmd/aguard/queue.go:queueTicketsProject",
 			"cmd/aguard/queue_wake.go:nextForQueue", "cmd/aguard/queue_wake.go:wakeCandidates", "cmd/aguard/queue_wake.go:workerOwners", "cmd/aguard/queue_external.go:readQueueExternal",

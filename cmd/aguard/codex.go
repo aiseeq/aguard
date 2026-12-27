@@ -80,7 +80,10 @@ func noteTicket(ctx context.Context, tk, root, ticket, text string) error {
 	if err != nil {
 		return fmt.Errorf("tk ls %s: %w", ticket, err)
 	}
-	var rows []tkRow
+	var rows []struct {
+		Slug string `json:"slug"`
+		Path string `json:"path"` // от папки проекта
+	}
 	if err := json.Unmarshal(out, &rows); err != nil {
 		return fmt.Errorf("tk ls %s: %w", ticket, err)
 	}

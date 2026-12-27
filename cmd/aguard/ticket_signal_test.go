@@ -1,0 +1,108 @@
+package main
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestClassTicketSignalSecondStepOutcomes(t *testing.T) {
+	for _, outcome := range []string{"noted", "tracked"} {
+		t.Run(outcome, func(t *testing.T) {
+			a, _ := diskRouteApp(t)
+			letters := liveNamed(t, a, "lead")
+			tk, calls := fakeTk(t, t.TempDir(), `[]`)
+			path := filepath.Join(a.home, "docs/tasks/disk-grew.md")
+			if err := os.WriteFile(filepath.Join(filepath.Dir(tk), "signal-text"), []byte(outcome+" disk-grew "+path+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.classTicket(context.Background(), classTicket{watcher: "disk", owner: "lead", lead: "lead", tk: tk,
+				base: "disk-grew", note: "заметка", title: "Рост", count: 1, unit: "records",
+				text: func(string, string) string { return "новая находка\n" }}); err != nil {
+				t.Fatal(err)
+			}
+			b, err := os.ReadFile(calls)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Count(string(b), "|signal disk-grew") != 2 || !strings.Contains(string(b), "--text - --title Рост --prio MED --diff HUNT\nновая находка") {
+				t.Fatalf("шаги tk signal:\n%s", b)
+			}
+			if outcome == "tracked" {
+				if msg := letter(t, letters["lead"], "заметка для тикета, открытого во время создания"); !strings.Contains(msg, "заметка") {
+					t.Fatalf("письмо: %s", msg)
+				}
+			} else {
+				noLetter(t, letters["lead"], "заметка, записанная tk")
+			}
+		})
+	}
+}
+
+func TestClassTicketSignalMalformedFirstResponseStops(t *testing.T) {
+	for _, response := range []string{"", "mystery disk-grew /tmp/ticket.md", "none disk-grew"} {
+		t.Run(strings.ReplaceAll(response, " ", "_"), func(t *testing.T) {
+			a, _ := diskRouteApp(t)
+			tk, calls := fakeTk(t, t.TempDir(), `[]`)
+			if err := os.WriteFile(filepath.Join(filepath.Dir(tk), "signal-note"), []byte(response), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := a.classTicket(context.Background(), classTicket{watcher: "disk", owner: "lead", lead: "lead", tk: tk,
+				base: "disk-grew", note: "заметка", title: "Рост", count: 1, unit: "records",
+				text: func(string, string) string { return "новая находка\n" }})
+			if err == nil || !strings.Contains(err.Error(), strings.TrimSpace(response)) {
+				t.Fatalf("ошибка %v не содержит ответ %q", err, response)
+			}
+			b, readErr := os.ReadFile(calls)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if strings.Count(string(b), "|signal disk-grew") != 1 || strings.Contains(string(b), "--text -") {
+				t.Fatalf("после неверного ответа был лишний вызов:\n%s", b)
+			}
+		})
+	}
+}
+
+func TestParseTkSignalAcceptsPathWithSpaces(t *testing.T) {
+	got, ok := parseTkSignal("created disk-grew /tmp/project with spaces/tasks/ticket.md\n")
+	if !ok || got.outcome != "created" || got.path != "/tmp/project with spaces/tasks/ticket.md" {
+		t.Fatalf("разбор ответа: %+v, %v", got, ok)
+	}
+	if _, ok := parseTkSignal("noted disk-grew /tmp/ticket.md\ncreated other /tmp/other.md\n"); ok {
+		t.Fatal("несколько строк приняты как ответ tk")
+	}
+}
+
+// Сбой tk — ошибка с текстом его stderr: по нему видно, что чинить.
+func TestClassTicketSignalFailureNamesReason(t *testing.T) {
+	a, _ := diskRouteApp(t)
+	tk := filepath.Join(t.TempDir(), "tk")
+	if err := os.WriteFile(tk, []byte("#!/bin/sh\necho 'tk: нет папки docs/tasks' >&2\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	err := a.classTicket(context.Background(), classTicket{watcher: "disk", owner: "lead", lead: "lead", tk: tk,
+		base: "disk-grew", note: "заметка", title: "Рост", count: 1, unit: "records",
+		text: func(string, string) string { return "x\n" }})
+	if err == nil || !strings.Contains(err.Error(), "нет папки docs/tasks") {
+		t.Fatalf("ошибка без причины: %v", err)
+	}
+}
+
+// tk с --text не завёл тикет и открытого не назвал — ошибка: молча потерянная находка осталась бы без тикета.
+func TestClassTicketSignalNothingCreatedIsError(t *testing.T) {
+	a, _ := diskRouteApp(t)
+	tk, calls := fakeTk(t, t.TempDir(), `[]`)
+	if err := os.WriteFile(filepath.Join(filepath.Dir(tk), "signal-text"), []byte("none\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := a.classTicket(context.Background(), classTicket{watcher: "disk", owner: "lead", lead: "lead", tk: tk,
+		base: "disk-grew", note: "заметка", title: "Рост", count: 1, unit: "records",
+		text: func(string, string) string { return "x\n" }})
+	if err == nil {
+		b, _ := os.ReadFile(calls)
+		t.Fatalf("тикета нет, а ошибки нет:\n%s", b)
+	}
+}

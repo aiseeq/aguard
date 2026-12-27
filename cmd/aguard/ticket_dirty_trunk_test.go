@@ -45,16 +45,23 @@ func TestClassTicketNoteDoesNotDirtyTrackedFile(t *testing.T) {
 				run("add", ticketPath)
 				run("commit", "-qm", "ticket")
 			}
-			rows, err := json.Marshal([]tkRow{{Slug: "disk-grew", Status: "в работе", Path: ticketPath}})
+			rows, err := json.Marshal([]map[string]string{{"slug": "disk-grew", "status": "в работе", "path": ticketPath}})
 			if err != nil {
 				t.Fatal(err)
 			}
 			tk, calls := fakeTk(t, t.TempDir(), string(rows))
+			if tracked {
+				if err := os.WriteFile(filepath.Join(filepath.Dir(tk), "signal-note"), []byte("tracked disk-grew "+filepath.Join(project, ticketPath)+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if !tracked {
 				tkDir := filepath.Dir(tk)
 				quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
-				script := "#!/bin/sh\nif [ \"$1\" = ls ]; then cat " + quote(filepath.Join(tkDir, "ls.json")) + "; exit 0; fi\n" +
-					"echo \"$PWD|$*\" >> " + quote(calls) + "\nprintf '\\n- %s\\n' \"$*\" >> \"$PWD/" + ticketPath + "\"\n"
+				script := "#!/bin/sh\n" +
+					"echo \"$PWD|$*\" >> " + quote(calls) + "\n" +
+					"if [ \"$1\" = signal ]; then case \" $* \" in *' --text - '*) cat >> " + quote(calls) + ";; *) printf '\\n- %s\\n' \"$4\" >> \"$PWD/" + ticketPath + "\";; esac; fi\n" +
+					"if [ \"$1\" = signal ]; then sed -e \"s|@PWD@|$PWD|g\" -e \"s|@CLASS@|$2|g\" " + quote(filepath.Join(tkDir, "signal-note")) + "; fi\n"
 				if err := os.WriteFile(tk, []byte(script), 0o700); err != nil {
 					t.Fatal(err)
 				}
@@ -78,8 +85,8 @@ func TestClassTicketNoteDoesNotDirtyTrackedFile(t *testing.T) {
 				if len(out) != 0 {
 					t.Fatalf("git status --porcelain = %q", out)
 				}
-				if strings.Contains(string(callLog), "note disk-grew") {
-					t.Fatalf("tk note unexpectedly called: %s", callLog)
+				if strings.Contains(string(callLog), "--text -") || strings.Count(string(callLog), "signal disk-grew") != 1 {
+					t.Fatalf("tracked signal unexpectedly created a ticket: %s", callLog)
 				}
 				select {
 				case letter := <-letters["lead"]:
@@ -90,8 +97,8 @@ func TestClassTicketNoteDoesNotDirtyTrackedFile(t *testing.T) {
 					t.Fatal("note letter was not delivered")
 				}
 			} else {
-				if !strings.Contains(string(callLog), "note disk-grew заметка наблюдателя --by aguard") {
-					t.Fatalf("tk note missing: %s", callLog)
+				if !strings.Contains(string(callLog), "signal disk-grew --note заметка наблюдателя --by aguard") || strings.Contains(string(callLog), "--text -") {
+					t.Fatalf("tk signal note missing: %s", callLog)
 				}
 				body, err := os.ReadFile(filepath.Join(project, ticketPath))
 				if err != nil {
@@ -133,6 +140,9 @@ func TestClassTicketNoteDeliveryFailureRetriesAndUsesTicketOwner(t *testing.T) {
 	runGit("add", "tasks/disk-grew.md")
 	runGit("commit", "-qm", "ticket")
 	tk, calls := fakeTk(t, t.TempDir(), `[{"slug":"disk-grew","status":"в работе","path":"tasks/disk-grew.md"}]`)
+	if err := os.WriteFile(filepath.Join(filepath.Dir(tk), "signal-note"), []byte("tracked disk-grew "+filepath.Join(project, "tasks/disk-grew.md")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cfg := alertDiskConfig()
 	cfg.Tk = tk
 	owner := "missing-master"
@@ -171,7 +181,7 @@ func TestClassTicketNoteDeliveryFailureRetriesAndUsesTicketOwner(t *testing.T) {
 	if err != nil && !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(callLog), "note disk-grew") {
-		t.Fatalf("tk note unexpectedly called for tracked ticket: %s", callLog)
+	if strings.Contains(string(callLog), "--text -") || strings.Count(string(callLog), "signal disk-grew") != 2 {
+		t.Fatalf("tracked signal unexpectedly created a ticket: %s", callLog)
 	}
 }

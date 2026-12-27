@@ -357,7 +357,7 @@ func TestDiskTraceModeSendsOnlyTicketableWorktrees(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Count(string(b), "|new disk-trace") != 1 || !strings.Contains(string(b), "check") || !strings.Contains(string(b), "dirty") ||
+	if newTickets(string(b), "", "disk-trace") != 1 || !strings.Contains(string(b), "check") || !strings.Contains(string(b), "dirty") ||
 		strings.Contains(string(b), "remove") || strings.Contains(string(b), "locked") || strings.Contains(string(b), "unmerged") || strings.Contains(string(b), "scratch") {
 		t.Fatalf("alert отправил не тот состав: %s", b)
 	}
@@ -399,7 +399,7 @@ func TestDiskTraceTicketFailureDoesNotMarkSent(t *testing.T) {
 	if beforeTickets.TraceTickets[trace.Path] {
 		t.Fatal("неудачная отправка отметила тикет")
 	}
-	if err := os.WriteFile(tk, []byte("#!/bin/sh\nif [ \"$1\" = ls ]; then echo '[]'; exit 0; fi\nexit 0\n"), 0o700); err != nil {
+	if err := os.WriteFile(tk, []byte(signalNone+signalCreated), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	recs = account(now.Add(time.Hour))
@@ -513,7 +513,7 @@ func (r *traceRound) sent() int {
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	return strings.Count(string(b), "|new ") + strings.Count(string(b), "|note ")
+	return newTickets(string(b), "", "")
 }
 
 func (r *traceRound) tickets() *disk.TicketState {
@@ -767,8 +767,8 @@ func TestDiskTicketsSavedAfterEachBatch(t *testing.T) {
 	dir := t.TempDir()
 	tk, snaps := filepath.Join(dir, "tk"), filepath.Join(dir, "snaps")
 	tsPath := filepath.Join(a.dir("disk"), "tickets.json")
-	script := "#!/bin/sh\nif [ \"$1\" = ls ]; then echo '[]'; exit 0; fi\ncat > /dev/null\n" +
-		"cat " + tsPath + " >> " + snaps + " 2>/dev/null\necho >> " + snaps + "\necho --- >> " + snaps + "\n"
+	script := signalNone + "cat > /dev/null\n" +
+		"cat " + tsPath + " >> " + snaps + " 2>/dev/null\necho >> " + snaps + "\necho --- >> " + snaps + "\n" + signalCreated
 	if err := os.WriteFile(tk, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -806,7 +806,7 @@ func TestDiskTraceDeferredRetryWaitsForAlertMode(t *testing.T) {
 	dir := t.TempDir()
 	tk := filepath.Join(dir, "tk")
 	calls := filepath.Join(dir, "calls.log")
-	script := "#!/bin/sh\nif [ \"$1\" = ls ]; then echo '[]'; exit 0; fi\n" +
+	script := signalNone +
 		"echo \"$PWD|$*\" >> " + calls + "\ncat >> " + calls + "\nexit 1\n"
 	if err := os.WriteFile(tk, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
@@ -923,7 +923,7 @@ func TestDiskTraceDisappearanceClearsRetryAndAllowsSamePathAgain(t *testing.T) {
 	dir := t.TempDir()
 	tk := filepath.Join(dir, "tk")
 	calls := filepath.Join(dir, "calls.log")
-	if err := os.WriteFile(tk, []byte("#!/bin/sh\nif [ \"$1\" = ls ]; then echo '[]'; exit 0; fi\necho failed >> "+calls+"\nexit 1\n"), 0o700); err != nil {
+	if err := os.WriteFile(tk, []byte(signalNone+"echo failed >> "+calls+"\nexit 1\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	cfg := alertDiskConfig()
@@ -975,7 +975,7 @@ func TestDiskTraceDisappearanceClearsRetryAndAllowsSamePathAgain(t *testing.T) {
 	if len(check) != 1 || check[0].Kind != disk.KindTrace {
 		t.Fatalf("переход обратно к check не выдал находку: %+v", check)
 	}
-	if err := os.WriteFile(tk, []byte("#!/bin/sh\nif [ \"$1\" = ls ]; then echo '[]'; exit 0; fi\necho success >> "+calls+"\n"), 0o700); err != nil {
+	if err := os.WriteFile(tk, []byte(signalNone+"echo success >> "+calls+"\n"+signalCreated), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.diskRoute(t.Context(), &cfg, st, check, now.Add(time.Hour+3*time.Minute), &disk.TraceWalk{Current: st.Traces}); err != nil {
@@ -1020,9 +1020,12 @@ func TestDiskRouteStaleOneTicket(t *testing.T) {
 		recs = append(recs, disk.Record{At: now, Kind: disk.KindStale, Path: filepath.Join(a.home, ".cache", fmt.Sprintf("s%02d", i)),
 			Bytes: 2 << 30, Since: now.Add(-72 * time.Hour), Owner: "dream-master", Why: "names"})
 	}
-	for _, tc := range []struct{ ls, want string }{
-		{`[]`, proj + "|new disk-stale --prio MED"},
-		{`[{"slug":"disk-stale","status":"открыт"}]`, proj + "|note disk-stale aguard disk: ещё 20:"},
+	for _, tc := range []struct {
+		ls, want   string
+		calls, new int
+	}{
+		{`[]`, " --prio MED --diff HUNT", 2, 1},
+		{`[{"slug":"disk-stale","status":"открыт"}]`, proj + "|signal disk-stale --note aguard disk: ещё 20:", 1, 0},
 	} {
 		if err := os.Remove(filepath.Join(a.dir("disk"), "tickets.json")); err != nil && !os.IsNotExist(err) {
 			t.Fatal(err)
@@ -1037,8 +1040,8 @@ func TestDiskRouteStaleOneTicket(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if strings.Count(string(b), proj+"|") != 1 || !strings.Contains(string(b), tc.want) {
-			t.Fatalf("вызовы tk:\n%s\nждал один с %q", b, tc.want)
+		if strings.Count(string(b), proj+"|") != tc.calls || newTickets(string(b), proj, "disk-stale") != tc.new || !strings.Contains(string(b), tc.want) {
+			t.Fatalf("вызовы tk:\n%s\nждал %d, новых тикетов %d, с %q", b, tc.calls, tc.new, tc.want)
 		}
 		for i := range 20 {
 			if !strings.Contains(string(b), fmt.Sprintf("~/.cache/s%02d (2.0 ГБ) не менялась с", i)) {
@@ -1077,11 +1080,11 @@ func TestDiskRouteTraceNoProjectToLead(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(b)
-	if !strings.Contains(s, a.home+"|new disk-trace") || !strings.Contains(s, "тикет лиду: lead (за gone-master)") ||
+	if newTickets(s, a.home, "disk-trace") != 1 || !strings.Contains(s, "тикет лиду: lead (за gone-master)") ||
 		!strings.Contains(s, "~/.cache/claude-tmp/claude-1000/-tmp-gone/0b9b0f0e-1111-2222-3333-444455556666, 3.0 ГБ") {
 		t.Fatalf("тикет следа лиду:\n%s", s)
 	}
-	if !strings.Contains(s, a.home+"|new disk-grew") || !strings.Contains(s, "~/.cache/go-build выросла на 44 ГБ") {
+	if newTickets(s, a.home, "disk-grew") != 1 || !strings.Contains(s, "~/.cache/go-build выросла на 44 ГБ") {
 		t.Fatalf("тикет роста лиду:\n%s", s)
 	}
 }
@@ -1263,7 +1266,7 @@ func TestDiskRouteTicketFailureRetries(t *testing.T) {
 	if err != nil {
 		t.Fatalf("через час после сбоя tk тикета нет: %v", err)
 	}
-	if !strings.Contains(string(b), a.home+"|new disk-stale") || !strings.Contains(string(b), "~/.cache/s1 (2.0 ГБ)") {
+	if newTickets(string(b), a.home, "disk-stale") != 1 || !strings.Contains(string(b), "~/.cache/s1 (2.0 ГБ)") {
 		t.Fatalf("тикет после сбоя tk:\n%s", b)
 	}
 }
@@ -1380,7 +1383,8 @@ func TestClassTicketLeadHomeTextStdin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := a.home + "|new disk-grew --prio MED --diff HUNT --by aguard --title Рост --text -\nТЕКСТ prev= redirect=\n"
+	want := a.home + "|signal disk-grew --note заметка --by aguard\n" +
+		a.home + "|signal disk-grew --note заметка --by aguard --text - --title Рост --prio MED --diff HUNT\nТЕКСТ prev= redirect=\n"
 	if string(b) != want {
 		t.Fatalf("вызов tk:\n%s\nждал:\n%s", b, want)
 	}
@@ -1394,22 +1398,21 @@ func TestDiskRouteRepeatAfterClose(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		recs func(home string) []disk.Record
-		want []string // в вызовах tk; nil — вызовов нет
-		not  []string
-		log  string // в журнале демона «находки старой серии»
+		want []string // в тексте нового тикета; nil — тикета нет
+		log  string   // в журнале демона «находки старой серии»
 	}{
 		{"та же запись без изменений — без тикета", func(home string) []disk.Record {
 			return []disk.Record{{At: now, Kind: disk.KindStale, Path: filepath.Join(home, ".cache", "s00"), Bytes: 2 << 30,
 				Since: now.Add(-72 * time.Hour), Owner: "dream-master", Why: "names"}}
-		}, nil, nil, "~/.cache/s00"},
+		}, nil, "~/.cache/s00"},
 		{"другая запись и изменённая после закрытия — новый тикет только с ними", func(home string) []disk.Record {
 			return []disk.Record{
 				{At: now, Kind: disk.KindStale, Path: filepath.Join(home, ".cache", "s00"), Bytes: 2 << 30, Since: now.Add(-72 * time.Hour), Owner: "dream-master"},
 				{At: now, Kind: disk.KindStale, Path: filepath.Join(home, ".cache", "s0"), Bytes: 2 << 30, Since: now.Add(-72 * time.Hour), Owner: "dream-master"},
 				{At: now, Kind: disk.KindStale, Path: filepath.Join(home, ".cache", "s01"), Bytes: 2 << 30, Since: closed, Owner: "dream-master"},
 			}
-		}, []string{"|new disk-stale-2", "Прежний тикет класса: disk-stale (закрыт)", "Находки (2):\n- ~/.cache/s0 (", "~/.cache/s01 (",
-			"разобраны там, не находки (1):\n- ~/.cache/s00 ("}, nil, "~/.cache/s00"},
+		}, []string{"Прежний тикет класса: disk-stale (закрыт)", "Находки (2):\n- ~/.cache/s0 (", "~/.cache/s01 (",
+			"разобраны там, не находки (1):\n- ~/.cache/s00 ("}, "~/.cache/s00"},
 	} {
 		a, _ := diskRouteApp(t)
 		var logBuf bytes.Buffer
@@ -1437,6 +1440,18 @@ func TestDiskRouteRepeatAfterClose(t *testing.T) {
 		if !strings.Contains(logBuf.String(), "находки старой серии") || !strings.Contains(logBuf.String(), tc.log) {
 			t.Fatalf("%s: нет строки старой серии с %q:\n%s", tc.name, tc.log, logBuf.String())
 		}
-		assertTkCalls(t, tc.name, calls, tc.want, tc.not)
+		b, err := os.ReadFile(calls)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := newTickets(string(b), proj, "disk-stale"); n != min(1, len(tc.want)) || strings.Count(string(b), proj+"|") != 1+n {
+			t.Fatalf("%s: новых тикетов %d, вызовы tk:\n%s", tc.name, n, b)
+		}
+		_, text, _ := strings.Cut(string(b), " --text - ") // в заметке первого вызова названы все находки
+		for _, w := range tc.want {
+			if !strings.Contains(text, w) {
+				t.Fatalf("%s: в тикете нет %q:\n%s", tc.name, w, text)
+			}
+		}
 	}
 }
