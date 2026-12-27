@@ -25,7 +25,7 @@ func TestLogResetsAfterAppendError(t *testing.T) {
 func TestLiftsIncludesCompactAndReset(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "restart.log")
 	at := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
-	text := Line(at, "compact-master pid=12 act: "+Compact(90000, "session-compact")) +
+	text := Line(at, "compact-master pid=12 act: "+Compact(90000, "session-compact")+NoReset([]string{"рабочее дерево: 2 изменений"})) +
 		Line(at.Add(time.Second), "reset-master pid=13 act: "+Reset(80000, "session-old")) +
 		Line(at.Add(2*time.Second), "reset-master pid=13 2.1.4→2.1.4 act: готов")
 	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
@@ -35,7 +35,7 @@ func TestLiftsIncludesCompactAndReset(t *testing.T) {
 	if err != nil || len(lifts) != 2 {
 		t.Fatalf("перезапуски: %+v, %v", lifts, err)
 	}
-	if lifts[0].Name != "compact-master" || !lifts[0].Up.IsZero() || lifts[1].Name != "reset-master" || lifts[1].Up.IsZero() {
+	if lifts[0].Name != "compact-master" || lifts[0].Session != "session-compact" || !lifts[0].Up.IsZero() || lifts[1].Name != "reset-master" || lifts[1].Up.IsZero() {
 		t.Fatalf("результаты сжатия и сброса: %+v", lifts)
 	}
 }

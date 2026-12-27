@@ -20,8 +20,8 @@ func Restart(sessionID, version string) string {
 }
 
 var reLift = regexp.MustCompile(`^(.+?) pid=\d+: SIGTERM, поднимаю --resume (\S+) на (\S+)$`)
-var reCompactLift = regexp.MustCompile(`^(.+?) pid=\d+ act: сжимаю: контекст \d+ тыс\.; SIGTERM, /compact, поднимаю --resume (\S+)$`)
-var reResetLift = regexp.MustCompile(`^(.+?) pid=\d+ act: сбрасываю: контекст \d+ тыс\.; SIGTERM, поднимаю новую беседу вместо (\S+)$`)
+var reCompactLift = regexp.MustCompile(`^(.+?) pid=\d+ act: сжимаю: контекст \d+ тыс\.; SIGTERM, /compact, поднимаю --resume ([^\s;]+)(?:; .*)?$`)
+var reResetLift = regexp.MustCompile(`^(.+?) pid=\d+ act: сбрасываю: контекст \d+ тыс\.; SIGTERM, поднимаю новую беседу вместо ([^\s;]+)(?:; .*)?$`)
 
 // Lift — перезапуск сессии и чем он кончился. Version — на какую версию (строка Restart); у перезапуска со сжатием или
 // со сбросом пусто, и подъёмом считается любая.

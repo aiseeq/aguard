@@ -412,7 +412,7 @@ func (a *app) queueNotices(ctx context.Context, c *config.Config, judge queueJud
 	return nil
 }
 
-// queueRestarting — сессии, чью консоль cl перезапускает сейчас, и с какого времени: по журналу cl, не дольше grace.
+// queueRestarting — сессии, чью консоль cl перезапускает сейчас, и с какого времени: по журналу cl за последние grace.
 // Журнал не прочитан — отсрочки нет: лишнее письмо лучше пропавшего.
 func (a *app) queueRestarting(now time.Time, grace time.Duration) map[string]time.Time {
 	if grace <= 0 {
@@ -425,11 +425,7 @@ func (a *app) queueRestarting(now time.Time, grace time.Duration) map[string]tim
 	}
 	active := make(map[string]time.Time)
 	for _, lift := range lifts {
-		age := now.Sub(lift.At)
-		if lift.Cancelled || !lift.Up.IsZero() || age < 0 || age >= grace {
-			continue
-		}
-		if lift.At.After(active[lift.Name]) {
+		if !lift.Cancelled && lift.Up.IsZero() {
 			active[lift.Name] = lift.At
 		}
 	}
@@ -1305,7 +1301,7 @@ func parseCancelJournal(data []byte, status string) (string, string, error) {
 
 // settleQueuePauses снимает паузы, чей момент прошёл (старая строка без процесса, смена процесса мастера, срок, свобода
 // мастера без срока), и возвращает мастеров, которые в этом проходе на паузе. Снятой пауза считается, только если строка
-// действительно удалена: ошибка удаления или замена строки новой паузой оставляют мастера на паузе.
+// снята с диска: при ошибке записи или при новой паузе на месте прежней мастер остаётся на паузе.
 func (a *app) settleQueuePauses(path string, rows map[string]queue.Pause, alive map[string]session.Info, wakeFree func(string) bool, dry bool, now time.Time) map[string]bool {
 	paused := make(map[string]bool, len(rows))
 	remove := a.queueRemovePause

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/activity"
+	"github.com/aiseeq/aguard/internal/cllog"
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/disk"
 	"github.com/aiseeq/aguard/internal/night"
@@ -682,7 +683,9 @@ func TestQuietWarningsRepeatPerReasonAfterTenMinutes(t *testing.T) {
 	}
 }
 
-func TestQueueNoticesPassesBootTimeIntoView(t *testing.T) {
+// missingMasterRound — проход очереди с одним HIGH, мастера которого нет в живых; возвращает строки прохода.
+func missingMasterRound(t *testing.T, setup func(a *app, cfg *config.Config, now time.Time)) string {
+	t.Helper()
 	a := quietTestApp(t)
 	a.reg = session.ForHome(a.home)
 	a.namesMem.loaded = true
@@ -697,7 +700,6 @@ func TestQueueNoticesPassesBootTimeIntoView(t *testing.T) {
 	ticket := queue.Ticket{Key: "p/task", Project: "p", Slug: "task", Dir: filepath.Join(a.home, "p"), Title: "missing master", Prio: "HIGH", Status: "открыт", Master: "gone"}
 	cfg := &config.Config{Lead: "lead"}
 	cfg.Queue.Mode = queue.ModeOn
-	cfg.Queue.BootGrace = policy.Duration(time.Hour)
 	cfg.Queue.Dirs = queueCfg.Dirs
 	tasks := filepath.Join(a.home, "docs", "tasks")
 	fingerprint, err := queue.Fingerprint([]string{tasks})
@@ -726,11 +728,50 @@ func TestQueueNoticesPassesBootTimeIntoView(t *testing.T) {
 	}
 	var output bytes.Buffer
 	a.out = &output
+	setup(a, cfg, now)
 	if err := a.queueNotices(context.Background(), cfg, restart.NewJudge(a.home), true, now); err != nil {
 		t.Fatal(err)
 	}
-	if output.Len() != 0 {
-		t.Fatalf("queue сообщила об отсутствующей сессии в boot grace; вызов queueBootGrace мог отсутствовать: %s", output.String())
+	return output.String()
+}
+
+func TestQueueNoticesPassesBootTimeIntoView(t *testing.T) {
+	out := missingMasterRound(t, func(_ *app, cfg *config.Config, _ time.Time) {
+		cfg.Queue.BootGrace = policy.Duration(time.Hour)
+	})
+	if out != "" {
+		t.Fatalf("queue сообщила об отсутствующей сессии в boot grace; вызов queueBootGrace мог отсутствовать: %s", out)
+	}
+}
+
+// Перезапуск из журнала cl доходит до прохода, в том числе начатый уже после его начала; старый и чужой не в счёт.
+func TestQueueNoticesPassesRestartIntoView(t *testing.T) {
+	for _, c := range []struct {
+		name, master string
+		ago          time.Duration
+		quiet        bool
+	}{
+		{"идёт", "gone", 5 * time.Second, true},
+		{"начат во время прохода", "gone", -2 * time.Second, true},
+		{"срок вышел", "gone", 3 * time.Minute, false},
+		{"другой мастер", "other", 5 * time.Second, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out := missingMasterRound(t, func(a *app, cfg *config.Config, now time.Time) {
+				cfg.Queue.RestartGrace = policy.Duration(3 * time.Minute)
+				path := cllog.Path(a.home)
+				if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				line := cllog.Line(now.Add(-c.ago), c.master+" pid=123: "+cllog.Restart("session-test", "2.1.3"))
+				if err := os.WriteFile(path, []byte(line), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if (out == "") != c.quiet {
+				t.Fatalf("строки прохода: %q", out)
+			}
+		})
 	}
 }
 

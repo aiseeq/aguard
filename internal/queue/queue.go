@@ -287,11 +287,10 @@ func (v View) bootGrace() bool {
 }
 
 // masterRestarting — cl перезапускает консоль мастера: письма о нём и ему ждут. Реестр ещё может звать живым прежний
-// процесс, и письмо пропало бы вместе с ним.
+// процесс, и письмо пропало бы вместе с ним. Начало бывает позже Now: журнал cl читается уже по ходу прохода.
 func (v View) masterRestarting(name string) bool {
-	at := v.RestartAt[name]
-	age := v.Now.Sub(at)
-	return name != "" && !at.IsZero() && age >= 0 && age < v.RestartGrace
+	at, ok := v.RestartAt[name]
+	return ok && v.Now.Sub(at).Abs() < v.RestartGrace
 }
 
 type Notice struct {

@@ -238,6 +238,9 @@ func TestLoadMissing(t *testing.T) {
 	if c.Queue.BootGrace.D() != time.Hour {
 		t.Errorf("queue.boot_grace по умолчанию %s, хотим 1h", c.Queue.BootGrace.D())
 	}
+	if c.Queue.RestartGrace.D() != 3*time.Minute {
+		t.Errorf("queue.restart_grace по умолчанию %s, хотим 3m", c.Queue.RestartGrace.D())
+	}
 }
 
 // Хозяева контейнеров из [io.owners] доходят до писем о перегрузке.
@@ -285,6 +288,16 @@ func TestSelinuxConfig(t *testing.T) {
 		if _, err := Load(write(t, "[selinux]\n"+bad+"\n"), home, 1000); err == nil {
 			t.Errorf("принят конфиг %s", bad)
 		}
+	}
+}
+
+func TestLoadQueueRestartGrace(t *testing.T) {
+	c, err := Load(write(t, "[queue]\nrestart_grace = \"0s\"\n"), home, 1000)
+	if err != nil || c.Queue.RestartGrace.D() != 0 {
+		t.Fatalf("queue.restart_grace = %s, хотим 0: %v", c.Queue.RestartGrace.D(), err)
+	}
+	if _, err := Load(write(t, "[queue]\nrestart_grace = \"-1s\"\n"), home, 1000); err == nil {
+		t.Fatal("принят отрицательный queue.restart_grace")
 	}
 }
 
