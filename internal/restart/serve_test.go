@@ -119,6 +119,45 @@ func TestAnswerPaused(t *testing.T) {
 	}
 }
 
+// Память — повод в том же Request.Stale: после письма-паузы и хода по нему свежая версия перезапускается без полного
+// простоя, а фоновая задача перезапуск держит.
+func TestAnswerPausedByMemory(t *testing.T) {
+	now := time.Now()
+	at := now.Add(-100 * time.Second).UTC()
+	turn := []string{
+		`{"type":"user","timestamp":"` + at.Format(time.RFC3339Nano) + `","message":{"role":"user","content":"пауза"}}`,
+		`{"type":"assistant","timestamp":"` + at.Add(5*time.Second).Format(time.RFC3339Nano) + `","message":{"role":"assistant","usage":{"input_tokens":1},"content":[{"type":"text","text":"ок"}]}}`,
+	}
+	background := []string{
+		`{"type":"assistant","timestamp":"` + at.Add(-2*time.Second).Format(time.RFC3339Nano) + `","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"make","run_in_background":true}}]}}`,
+		`{"type":"user","timestamp":"` + at.Add(-time.Second).Format(time.RFC3339Nano) + `","toolUseResult":{"backgroundTaskId":"b1"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"Command running in background with ID: b1."}]}}`,
+	}
+	memory := "память 501 МБ при пороге 500 МБ"
+	for name, tc := range map[string]struct {
+		transcript []string
+		stale      string
+		restart    bool
+		against    string
+	}{
+		"повод есть":     {turn, memory, true, ""},
+		"повода нет":     {turn, "", false, ""},
+		"фоновая задача": {append(background, turn...), memory, false, "tasks"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newSessionWorld(t, worldTimes{now: now, turnAgo: 90 * time.Second, ttyAgo: 3 * time.Minute}, tc.transcript...)
+			w.setRunning(t, "2.1.310")
+			w.link(t, 4247)
+			cfg, cc := Default(t.TempDir(), t.TempDir()), DefaultCompact()
+			j := NewJudge(t.TempDir())
+			j.paths = &w.p
+			a := j.Answer(&cfg, &cc, Request{V: Version, Pid: 4247, PauseSession: "s1", PausedAt: at.Add(-time.Second), Stale: tc.stale}, now)
+			if a.Error != "" || a.Restart != tc.restart || tc.against != "" && (len(a.Against) != 1 || a.Against[0].Code != tc.against) {
+				t.Errorf("%+v", a)
+			}
+		})
+	}
+}
+
 func TestAnswerCompactOff(t *testing.T) {
 	cfg, cc := Default(t.TempDir(), t.TempDir()), DefaultCompact()
 	cc.Mode = CompactOff

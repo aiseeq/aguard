@@ -140,7 +140,7 @@ func (l launcher) supervise(pre, userArgs []string) int {
 		}
 		l.name = out.name
 		paused := l.pause.waits(out.sessionID)
-		*l.pause = pauseNote{}
+		*l.pause = pauseNote{Tried: l.pause.tried()} // срок между письмами о памяти переживает перезапуск
 		if out.reset {
 			args = l.withRoleLine(append(append(sessionFlags(l.home), "-n", out.name), keep...), out.name, eventReset, out)
 			continue
@@ -611,6 +611,9 @@ func (l launcher) ask(pid int, argsProblem, stale string, typed bool) (restart.A
 	req.Typed, req.Stale = typed, stale
 	if l.pause != nil && l.pause.Waiting {
 		req.PauseSession, req.PausedAt = l.pause.Session, l.pause.At
+		if req.Stale == "" { // без письма память перезапуска не даёт
+			req.Stale = l.pause.Memory
+		}
 	}
 	req.Clean = l.console != nil && l.console.clean()
 	asked := time.Now()

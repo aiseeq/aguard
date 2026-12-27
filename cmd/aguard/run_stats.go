@@ -4,11 +4,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/iowatch"
+	"github.com/aiseeq/aguard/internal/procstatus"
 )
 
 // logRunSummary — строка журнала «итог запуска» при остановке: байты диска своей cgroup и пик RSS. systemd их
@@ -60,7 +60,7 @@ func collectRunStats(procRoot, cgroupRoot, statusPath string) runStats {
 	}
 	data, err := os.ReadFile(statusPath)
 	if err == nil {
-		stats.vmHWMKB, err = parseVmHWM(data)
+		stats.vmHWMKB, err = procstatus.KB(data, "VmHWM")
 	}
 	if err != nil {
 		stats.vmHWMErr = fmt.Errorf("VmHWM: %w", err)
@@ -79,23 +79,4 @@ func unifiedCgroup(path string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("%s: нет unified cgroup 0::", path)
-}
-
-func parseVmHWM(data []byte) (int64, error) {
-	for line := range strings.SplitSeq(string(data), "\n") {
-		key, value, ok := strings.Cut(line, ":")
-		if !ok || key != "VmHWM" {
-			continue
-		}
-		fields := strings.Fields(value)
-		if len(fields) < 2 || fields[1] != "kB" {
-			return 0, fmt.Errorf("неверная строка VmHWM: %q", line)
-		}
-		n, err := strconv.ParseInt(fields[0], 10, 64)
-		if err != nil {
-			return 0, fmt.Errorf("неверное значение VmHWM: %w", err)
-		}
-		return n, nil
-	}
-	return 0, fmt.Errorf("нет VmHWM")
 }

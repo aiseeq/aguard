@@ -54,11 +54,15 @@ type restartConfig struct {
 	Mode         string `json:"mode"`
 	CheckSeconds int    `json:"check_seconds"`
 	// PauseMode — письмо-пауза сессиям PauseNames, не успевшим перезапуститься на новую версию в простое (pause.go).
-	PauseMode   string   `json:"pause_mode"`
-	PauseNames  []string `json:"pause_names"`
-	Journal     string   `json:"journal"`
-	ResumeDir   string   `json:"resume_dir"`
-	ResumeHours int      `json:"resume_max_age_hours"`
+	PauseMode  string   `json:"pause_mode"`
+	PauseNames []string `json:"pause_names"`
+	// PauseMemoryMB — письмо-пауза и при свежей версии, когда своя память claude (RssAnon и своп, без потомков) больше;
+	// 0 — не писать. PauseRepeatHours — не раньше стольких часов после прошлого письма той же консоли.
+	PauseMemoryMB    int64  `json:"pause_memory_mb"`
+	PauseRepeatHours int    `json:"pause_repeat_hours"`
+	Journal          string `json:"journal"`
+	ResumeDir        string `json:"resume_dir"`
+	ResumeHours      int    `json:"resume_max_age_hours"`
 	// CompactMode — сжатие беседы по вердикту aguard: log — «сжал бы» в журнал, act — сжать, off — молчать.
 	CompactMode string `json:"compact_mode"`
 	// CompactNames — в act сжимать только сессии с подходящим именем (path.Match), для пилота; пусто — все.
@@ -110,12 +114,14 @@ func defaultConfig(home string) config {
 		Mode:         modeLog,
 		CheckSeconds: 60,
 		PauseMode:    modeOff,
-		Journal:      cllog.Path(home),
-		ResumeDir:    filepath.Join(home, ".claude", "restart"),
-		ResumeHours:  24,
-		CompactMode:  modeLog,
-		ResetMode:    modeLog,
-		TypeMode:     modeLog,
+		// 500 МБ: 27.12 выше были четыре самые большие консоли, а после перезапуска консоль занимает около 230.
+		PauseMemoryMB: 500, PauseRepeatHours: 24,
+		Journal:     cllog.Path(home),
+		ResumeDir:   filepath.Join(home, ".claude", "restart"),
+		ResumeHours: 24,
+		CompactMode: modeLog,
+		ResetMode:   modeLog,
+		TypeMode:    modeLog,
 	}}
 }
 
@@ -148,6 +154,10 @@ func loadConfig(file, home string) (config, error) {
 		if m != modeOff && m != modeLog && m != modeAct {
 			return defaultConfig(home), fmt.Errorf("конфиг cl %s: restart.%s %q, нужно %q, %q или %q", file, key, m, modeOff, modeLog, modeAct)
 		}
+	}
+	if cfg.Restart.PauseMemoryMB < 0 || cfg.Restart.PauseRepeatHours < 1 {
+		return defaultConfig(home), fmt.Errorf("конфиг cl %s: restart.pause_memory_mb %d, restart.pause_repeat_hours %d: нужно от 0 и от 1",
+			file, cfg.Restart.PauseMemoryMB, cfg.Restart.PauseRepeatHours)
 	}
 	cfg.Restart.Journal = sessionname.Expand(cfg.Restart.Journal, home)
 	cfg.Restart.ResumeDir = sessionname.Expand(cfg.Restart.ResumeDir, home)

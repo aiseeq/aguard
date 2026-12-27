@@ -4,16 +4,22 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/procstatus"
 	"github.com/aiseeq/aguard/internal/restart"
 )
 
 // Письмо-пауза (restart.pause_mode, pause_names): мастера работают круглосуточно и не молчат 10 минут, поэтому
 // перезапуск на новую версию Claude Code их не застаёт. cl через aguard просит сессию поставить работу на паузу, после
 // конца хода ждёт минуту вместо десяти, перезапускает и велит продолжать (пользователь 08.12, tl d60373f4:3986,4112).
+// Второй повод — память: она растёт от работы, и возвращает её только перезапуск. Консоль занимает больше
+// pause_memory_mb — письмо уходит и при свежей версии, не чаще раза в pause_repeat_hours, пока перезапуск не выйдет
+// (пользователь 27.12, tl 95557f32:3759,3891).
 
 const (
 	// pauseWait — сколько новая версия или расхождение аргументов запуска стоит до письма: обычный перезапуск в простое
@@ -43,15 +49,35 @@ type pauseNote struct {
 	Version string    `json:"version,omitempty"` // ради чего письмо (pauseCause)
 	Mode    string    `json:"mode,omitempty"`    // log — «отправил бы»
 	At      time.Time `json:"at,omitzero"`
+	// Memory — письмо о памяти: чем процесс велик, этот же текст — повод в вопросе aguard (Request.Stale). Version при
+	// нём — версия, пауза ради которой уже кончилась (Over).
+	Memory string `json:"memory,omitempty"`
+	// Tried — когда дошло последнее письмо этой консоли, о чём бы оно ни было: /clear меняет беседу, а не процесс.
+	Tried time.Time `json:"tried,omitzero"`
 	// Waiting — письмо доставлено, сессия на паузе ждёт перезапуска; Over — не дождалась, больше о версии не писать.
 	Waiting bool `json:"waiting,omitempty"`
 	Over    bool `json:"over,omitempty"`
 	// Stale, StaleAt — расхождение аргументов запуска на прошлой проверке и с какой проверки оно стоит.
 	Stale   string    `json:"stale,omitempty"`
 	StaleAt time.Time `json:"stale_at,omitzero"`
-	// idleAt — с какой проверки сессия стоит; failed — о сбое письма «продолжай» уже записано.
-	idleAt time.Time
-	failed bool
+	// idleAt — с какой проверки сессия стоит; failed — о сбое письма «продолжай» уже записано; memoryErr — записанный
+	// сбой замера памяти.
+	idleAt    time.Time
+	failed    bool
+	memoryErr string
+}
+
+// tried — Tried, а в состоянии от cl без этого поля — время доставленного письма.
+func (p *pauseNote) tried() time.Time {
+	if p.Tried.IsZero() && (p.Waiting || p.Over) {
+		return p.At
+	}
+	return p.Tried
+}
+
+// next — заготовка нового письма беседе session: остаётся то, что относится к процессу, а не к прошлому письму.
+func (p *pauseNote) next(session, mode string, now time.Time) pauseNote {
+	return pauseNote{Session: session, Mode: mode, At: now, Tried: p.tried(), Stale: p.Stale, StaleAt: p.StaleAt}
 }
 
 // waits — беседа session на паузе по письму.
@@ -87,6 +113,66 @@ func (p *pauseNote) due(mode string, a restart.Answer, since, now time.Time) boo
 	return mode == modeAct && !p.Waiting && !p.Over && now.Sub(p.At) >= pauseWait
 }
 
+// memoryDue — срок письма о памяти подошёл: с последнего дошедшего письма консоли — pause_repeat_hours, с
+// недоставленного — pauseWait.
+func (p *pauseNote) memoryDue(mode string, c restartConfig, a restart.Answer, now time.Time) bool {
+	if c.PauseMemoryMB == 0 || a.SessionID == "" || a.Running == "" || a.Installed == "" {
+		return false
+	}
+	repeat, wait := time.Duration(c.PauseRepeatHours)*time.Hour, pauseWait
+	if mode == modeLog && p.Mode == modeLog && p.Memory != "" { // письма нет, а «отправил бы» — в тот же срок
+		wait = repeat
+	}
+	return now.Sub(p.tried()) >= repeat && now.Sub(p.At) >= wait
+}
+
+// ownMemoryMB — память процесса pid без потомков: анонимная в ОЗУ и своп, МБ. RSS и своп всей группы её завышают.
+func (l launcher) ownMemoryMB(pid int) (int64, error) {
+	if l.registry.ProcRoot == "" {
+		return 0, errors.New("корень /proc не задан")
+	}
+	data, err := os.ReadFile(filepath.Join(l.registry.ProcRoot, strconv.Itoa(pid), "status"))
+	if err != nil {
+		return 0, err
+	}
+	anon, err := procstatus.KB(data, "RssAnon")
+	if err != nil {
+		return 0, err
+	}
+	swap, err := procstatus.KB(data, "VmSwap")
+	if err != nil {
+		return 0, err
+	}
+	return (anon + swap) >> 10, nil
+}
+
+// memoryNote — письмо о памяти, если она выше порога и срок подошёл; не прочиталась — письма нет, причина в журнале
+// один раз.
+func (l launcher) memoryNote(cfg config, mode string, pid int, a restart.Answer, now time.Time, say func(string)) (note pauseNote, letter string, ok bool) {
+	if !l.pause.memoryDue(mode, cfg.Restart, a, now) {
+		return note, "", false
+	}
+	mb, err := l.ownMemoryMB(pid)
+	if err != nil {
+		if text := err.Error(); text != l.pause.memoryErr {
+			l.pause.memoryErr = text
+			say("память claude не прочитана, письма о ней нет: " + text)
+		}
+		return note, "", false
+	}
+	l.pause.memoryErr = ""
+	limit := cfg.Restart.PauseMemoryMB
+	if mb <= limit {
+		return note, "", false
+	}
+	note = l.pause.next(a.SessionID, mode, now)
+	note.Memory = fmt.Sprintf("память %d МБ при пороге %d МБ", mb, limit)
+	if l.pause.Over && l.pause.Session == a.SessionID { // пауза ради версии уже кончилась: о ней снова не писать
+		note.Version, note.Over = l.pause.Version, true
+	}
+	return note, fmt.Sprintf("%sконсоли, которая заняла %d МБ памяти при пороге %d МБ%s", pauseHead, mb, limit, pauseTail), true
+}
+
 // pauseMode — режим письма для сессии name: вне pause_names — off; без перезапусков (restart.mode=log) писать незачем.
 func (c config) pauseMode(name string) string {
 	switch {
@@ -104,11 +190,21 @@ func (l launcher) pauseTick(cfg config, now time.Time, pid int, a restart.Answer
 	name := firstNonEmpty(a.Name, l.name)
 	say := func(line string) { journal(cfg.Restart.Journal, now, fmt.Sprintf("%s pid=%d: %s", name, pid, line)) }
 	// Пусто — не только «совпало», но и «настройки сейчас не читаются»: отсчёт сбрасывает лишь новое расхождение.
-	if a.Stale != "" && l.pause.Stale != a.Stale {
+	if a.Stale != "" && a.Stale != l.pause.Memory && l.pause.Stale != a.Stale {
 		l.pause.Stale, l.pause.StaleAt = a.Stale, now
 	}
 	if l.pause.waits(a.SessionID) {
 		return l.pausedTick(cfg, now, pid, name, a, say)
+	}
+	if l.pause.Waiting && l.pause.Memory != "" && a.SessionID != "" { // /clear посреди паузы: новая беседа о ней не знает
+		l.pause.Waiting = false
+		if a.Stale == l.pause.Memory {
+			if a.ArgsStale {
+				a.Restart = false
+				a.Against = append(a.Against, restart.Reason{Code: "session", Text: "письмо о памяти получила прежняя беседа"})
+			}
+			return a
+		}
 	}
 	mode := cfg.pauseMode(name)
 	if mode == modeOff || a.Wave != "" || a.Restart || a.Compact || a.Reset {
@@ -123,23 +219,29 @@ func (l launcher) pauseTick(cfg config, now time.Time, pid int, a restart.Answer
 		}
 		since, why = info.ModTime(), a.Running+" → "+a.Installed
 	}
-	if !l.pause.due(mode, a, since, now) {
-		return a
-	}
-	*l.pause = pauseNote{Session: a.SessionID, Version: pauseCause(a), Mode: mode, At: now, Stale: l.pause.Stale, StaleAt: l.pause.StaleAt}
-	if mode == modeLog {
-		say("log: отправил бы письмо-паузу: " + why)
-		return a
-	}
 	letter := pauseLetter
 	if a.Running == a.Installed {
 		letter = pauseHead + "с новыми настройками запуска (" + a.Stale + ")" + pauseTail
+	}
+	note := l.pause.next(a.SessionID, mode, now)
+	note.Version = pauseCause(a)
+	if !l.pause.due(mode, a, since, now) {
+		var ok bool
+		if note, letter, ok = l.memoryNote(cfg, mode, pid, a, now, say); !ok {
+			return a
+		}
+		why = note.Memory
+	}
+	*l.pause = note
+	if mode == modeLog {
+		say("log: отправил бы письмо-паузу: " + why)
+		return a
 	}
 	if err := l.letter(pid, name, letter); err != nil {
 		say(fmt.Sprintf("письмо-пауза не ушло: %v", err))
 		return a
 	}
-	l.pause.Waiting = true
+	l.pause.Waiting, l.pause.Tried = true, now
 	say("письмо-пауза отправлено: " + why)
 	return a
 }
@@ -180,8 +282,8 @@ func (l launcher) giveUpWavePause(pid int, name string, a restart.Answer, say fu
 		a.Against = append([]restart.Reason{reason}, a.Against...)
 	}
 	l.giveUpPause(pid, name, a, say)
-	if !l.pause.Waiting { // после исправления той же версии письмо-пауза снова возможно: не Over
-		*l.pause = pauseNote{Stale: l.pause.Stale, StaleAt: l.pause.StaleAt}
+	if !l.pause.Waiting && l.pause.Memory == "" { // после исправления той же версии письмо-пауза снова возможно: не Over
+		*l.pause = pauseNote{Tried: l.pause.tried(), Stale: l.pause.Stale, StaleAt: l.pause.StaleAt}
 	}
 }
 

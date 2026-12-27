@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/noatime"
+	"github.com/aiseeq/aguard/internal/procstatus"
 	"github.com/aiseeq/akit/v2/atomicfile"
 	"github.com/aiseeq/akit/v2/pause"
 )
@@ -136,7 +137,7 @@ func (a *app) hwmCheck(now time.Time, last int64, statusPath string) (int64, err
 	data, err := os.ReadFile(statusPath)
 	var hwm int64
 	if err == nil {
-		hwm, err = parseVmHWM(data)
+		hwm, err = procstatus.KB(data, "VmHWM")
 	}
 	if err != nil {
 		return 0, fmt.Errorf("VmHWM: %w", err)

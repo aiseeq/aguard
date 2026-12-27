@@ -3,6 +3,8 @@
     "mode": "log",
     "pause_mode": "off",
     "pause_names": [],
+    "pause_memory_mb": 500,
+    "pause_repeat_hours": 24,
     "check_seconds": 60,
     "journal": "~/.local/state/cl/restart.log",
     "resume_dir": "~/.claude/restart",
