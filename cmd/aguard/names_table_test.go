@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -306,11 +307,12 @@ func TestNamesTableConcurrent(t *testing.T) {
 }
 
 // Папка тикетов сессии: своя папка в ~/git или ~/work раньше строки таблицы, чужая строка таблицы — только когда своей
-// нет; админ — из [admins]; строка таблицы без папки на диске хозяина не даёт.
+// нет; одно имя у двух папок — ошибка; админ — по имени пространства или из [admins]; строка таблицы без папки на диске
+// хозяина не даёт.
 func TestSessionDir(t *testing.T) {
 	b, _ := namesBench(t)
 	home := b.a.home
-	for _, dir := range []string{"work/ledger", "work/reports", "git/sc2demu", "git/Shop"} {
+	for _, dir := range []string{"work/ledger", "work/reports", "git/sc2demu", "git/Shop", "git/twin", "work/twin"} {
 		if err := os.MkdirAll(filepath.Join(home, dir), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -328,6 +330,10 @@ func TestSessionDir(t *testing.T) {
 		} else if err != nil || dir != filepath.Join(home, want) {
 			t.Errorf("%s: папка %q, ошибка %v; ждали %s", who, dir, err, want)
 		}
+	}
+
+	if dir, err := b.a.sessionDir("disk", "twin-master", b.c.Lead); !errors.Is(err, sessionname.ErrAmbiguous) {
+		t.Errorf("одно имя у двух папок: папка %q, ошибка %v", dir, err)
 	}
 
 	b.a.cfgPath = filepath.Join(t.TempDir(), "config.toml")

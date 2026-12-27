@@ -14,6 +14,7 @@ import (
 	"github.com/aiseeq/aguard/internal/restart"
 	"github.com/aiseeq/aguard/internal/testutil"
 	"github.com/aiseeq/akit/v2/proc"
+	"github.com/aiseeq/akit/v2/sessionname"
 )
 
 // TestMain: с CL_TEST_RUN_MAIN=1 тестовый бинарь — это cl (main с аргументами процесса), так main проверяется
@@ -289,6 +290,12 @@ func TestMainArgs(t *testing.T) {
 		if got := runMain(t, home, proj, c.args...); !slices.Equal(got, c.want) {
 			t.Errorf("cl %q → claude %q, want %q", c.args, got, c.want)
 		}
+	}
+	// Строка таблицы имён раньше имени по папке.
+	write(t, filepath.Join(home, sessionname.File), "~/git/proj\trenamed-master\n")
+	want := []string{"--dangerously-skip-permissions", "--allowedTools=Grep,Glob", "-n", "renamed-master"}
+	if got := runMain(t, home, proj); !slices.Equal(got, want) {
+		t.Errorf("cl со строкой таблицы → claude %q, want %q", got, want)
 	}
 }
 
