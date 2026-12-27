@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/policy"
-	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/atomicfile"
 )
 
 // Прогноз запаса (тикет disk-alert-forecast, замысел docs/design.md: «диск кончится через 9 дней при нынешнем росте»).
@@ -69,7 +69,7 @@ func (f *ForecastState) Save(path string) error {
 	if err != nil {
 		return fmt.Errorf("прогноз disk: %w", err)
 	}
-	if err := record.WriteFileAtomic(path, b, 0o600); err != nil {
+	if err := atomicfile.Write(path, b, 0o600); err != nil {
 		return fmt.Errorf("прогноз disk: %w", err)
 	}
 	return nil

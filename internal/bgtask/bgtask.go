@@ -30,7 +30,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/policy"
-	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/atomicfile"
 	"github.com/aiseeq/akit/v2/proc"
 	"github.com/aiseeq/akit/v2/secretmask"
 	"github.com/aiseeq/akit/v2/shellcmd"
@@ -841,7 +841,7 @@ func (s State) Save(file string, alive []Task) error {
 	if err != nil {
 		return fmt.Errorf("состояние bgtask: %w", err)
 	}
-	if err := record.WriteFileAtomic(file, b, 0o600); err != nil {
+	if err := atomicfile.Write(file, b, 0o600); err != nil {
 		return fmt.Errorf("состояние bgtask: %w", err)
 	}
 	return nil

@@ -13,8 +13,8 @@ import (
 // stateTempAge — младше него временный файл может дописывать другой процесс (команда aguard рядом с демоном).
 const stateTempAge = time.Hour
 
-// stateTempRE — имена os.CreateTemp в наших атомарных записях: .state.json.123, .cursor-123, x.json.123.tmp, x-123.tmp, x.123.part,
-// journal-<id>-tmp.json.
+// stateTempRE — временные файлы: .state.json.tmp-123 у akit/atomicfile, x.jsonl.gz.123.tmp у сжатия дня, journal-<id>-tmp.json;
+// остальные виды (.state.json.123, .cursor-123, x-123.tmp, x.123.part) писали прежние версии.
 var stateTempRE = regexp.MustCompile(`^\..+[.-]\d+$|[.-]\d+\.(tmp|part)$|-tmp\.json$`)
 
 // sweepStateTemps удаляет временные файлы атомарной записи, оставшиеся после аварии.

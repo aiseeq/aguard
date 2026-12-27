@@ -17,7 +17,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/bgtask"
 	"github.com/aiseeq/aguard/internal/policy"
-	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/atomicfile"
 	"github.com/aiseeq/akit/v2/secretmask"
 )
 
@@ -380,7 +380,7 @@ func (st *StrayState) Save(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("состояние процессов без родителя: %w", err)
 	}
-	if err := record.WriteFileAtomic(path, b, 0o600); err != nil {
+	if err := atomicfile.Write(path, b, 0o600); err != nil {
 		return fmt.Errorf("состояние процессов без родителя: %w", err)
 	}
 	return nil

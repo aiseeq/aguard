@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/atomicfile"
 )
 
 // quietHelp — справка aguard quiet; почему письма разбиты на такие группы — docs/spec.md, «Тихий режим».
@@ -128,7 +128,7 @@ func (a *app) quietOn(args []string) error {
 	if err := os.MkdirAll(a.dir("quiet"), 0o700); err != nil {
 		return fmt.Errorf("создание папки тихого режима: %w", err)
 	}
-	if err := record.WriteFileAtomic(a.quietPath(), append(b, '\n'), 0o600); err != nil {
+	if err := atomicfile.Write(a.quietPath(), append(b, '\n'), 0o600); err != nil {
 		return err
 	}
 	fmt.Fprintf(a.out, "тихо до %s: %s\n", until.Local().Format("2006-01-02 15:04:05 MST"), *why)
@@ -177,7 +177,7 @@ func (a *app) quietOff(args []string) error {
 		if marshalErr != nil {
 			return fmt.Errorf("кодирование отметки тихого режима: %w", marshalErr)
 		}
-		if err := record.WriteFileAtomic(a.quietBootOffPath(), append(b, '\n'), 0o600); err != nil {
+		if err := atomicfile.Write(a.quietBootOffPath(), append(b, '\n'), 0o600); err != nil {
 			return err
 		}
 	}

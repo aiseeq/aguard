@@ -17,7 +17,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/bgtask"
 	"github.com/aiseeq/aguard/internal/policy"
-	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/atomicfile"
 	"github.com/aiseeq/akit/v2/deliver"
 )
 
@@ -171,7 +171,7 @@ func save(path string, v any) error {
 	if err != nil {
 		return fmt.Errorf("сериализация состояния codex: %w", err)
 	}
-	if err := record.WriteFileAtomic(path, b, 0o600); err != nil {
+	if err := atomicfile.Write(path, b, 0o600); err != nil {
 		return fmt.Errorf("состояние codex: %w", err)
 	}
 	return nil

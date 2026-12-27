@@ -17,7 +17,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/bgtask"
 	"github.com/aiseeq/aguard/internal/policy"
-	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/atomicfile"
 )
 
 const (
@@ -167,7 +167,7 @@ func (s *State) Save(path string) error {
 	if err != nil {
 		return fmt.Errorf("сериализация состояния remote: %w", err)
 	}
-	if err := record.WriteFileAtomic(path, b, 0o600); err != nil {
+	if err := atomicfile.Write(path, b, 0o600); err != nil {
 		return fmt.Errorf("состояние remote: %w", err)
 	}
 	return nil

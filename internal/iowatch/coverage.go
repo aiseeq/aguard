@@ -1,14 +1,16 @@
 package iowatch
 
 import (
-	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"time"
+
+	"github.com/aiseeq/akit/v2/atomicfile"
 )
 
 // Учёт покрытия замера: интервалы, когда цикл замера службы действительно шёл (по его шагам), и когда служба
@@ -148,7 +150,7 @@ func SaveCoverage(path string, rec CoverRecord) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("папка %s: %w", whatCoverage, err)
 	}
-	err := writeAtomic(path, func(w *bufio.Writer) error { return json.NewEncoder(w).Encode(&rec) })
+	err := atomicfile.WriteFunc(path, 0o600, func(w io.Writer) error { return json.NewEncoder(w).Encode(&rec) })
 	if err != nil {
 		return fmt.Errorf("%s %s: %w", whatCoverage, path, err)
 	}

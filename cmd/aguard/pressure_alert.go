@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/yield"
+	"github.com/aiseeq/akit/v2/atomicfile"
 )
 
 const pressureAlertDelay = time.Hour
@@ -98,7 +98,7 @@ func (p *pressureAlerts) save(state pressureAlertState) error {
 	if err != nil {
 		return fmt.Errorf("кодировать состояние ошибок давления: %w", err)
 	}
-	if err := record.WriteFileAtomic(p.path, b, 0o600); err != nil {
+	if err := atomicfile.Write(p.path, b, 0o600); err != nil {
 		return fmt.Errorf("сохранить состояние ошибок давления: %w", err)
 	}
 	return nil

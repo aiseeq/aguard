@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/intern"
+	"github.com/aiseeq/akit/v2/atomicfile"
 )
 
 // Сводки случаев живут в памяти службы; файл — их копия при остановке, по запросу сводки и раз в час.
@@ -55,7 +56,7 @@ func (row MachineSecondFileRow) MachineSecond() MachineSecond {
 	return second
 }
 
-// SaveCases пишет случаи в path целиком (через path.part и переименование).
+// SaveCases пишет случаи в path целиком (через временный файл и переименование).
 func SaveCases(path string, cases []Case) error { return saveLines(path, whatCases, cases) }
 
 // SaveSeries пишет секунды ряда в path целиком.
@@ -71,7 +72,7 @@ func SaveSeries(path string, seconds []MachineSecond) error {
 	})
 }
 
-// saveLines пишет записи строками JSON в path целиком (через path.*.part и переименование).
+// saveLines пишет записи строками JSON в path целиком (через временный файл и переименование).
 func saveLines[T any](path, what string, items []T) error {
 	return saveLineWriter(path, what, func(enc *json.Encoder) error {
 		for i := range items {
@@ -87,36 +88,11 @@ func saveLineWriter(path, what string, encode func(*json.Encoder) error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("папка %s: %w", what, err)
 	}
-	err := writeAtomic(path, func(w *bufio.Writer) error {
+	err := atomicfile.WriteFunc(path, 0o600, func(w io.Writer) error {
 		return encode(json.NewEncoder(w))
 	})
 	if err != nil {
 		return fmt.Errorf("%s %s: %w", what, path, err)
-	}
-	return nil
-}
-
-// writeAtomic пишет файл через свой временный рядом (path.*.part) и переименование: под именем
-// path он появляется целиком, два писателя друг другу не мешают.
-func writeAtomic(path string, write func(*bufio.Writer) error) error {
-	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.part")
-	if err != nil {
-		return fmt.Errorf("временный файл: %w", err)
-	}
-	buf := bufio.NewWriterSize(f, 64*1024)
-	err = write(buf)
-	if err == nil {
-		err = buf.Flush()
-	}
-	err = errors.Join(err, f.Close())
-	if err == nil {
-		err = os.Chmod(f.Name(), 0o600)
-	}
-	if err == nil {
-		err = os.Rename(f.Name(), path)
-	}
-	if err != nil {
-		return errors.Join(err, os.Remove(f.Name()))
 	}
 	return nil
 }

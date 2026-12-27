@@ -14,8 +14,8 @@ import (
 
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/prune"
-	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/yield"
+	"github.com/aiseeq/akit/v2/atomicfile"
 	"github.com/aiseeq/akit/v2/proc"
 )
 
@@ -200,7 +200,7 @@ func (a *app) completeClaudeTmpRound(windowPath, failurePath, window string, sta
 	if err := writeClaudeTmpFailureState(failurePath, *state); err != nil {
 		a.warn("claude-tmp", "состояние повтора", "err", err)
 	}
-	if err := record.WriteFileAtomic(windowPath, []byte(window), 0o600); err != nil {
+	if err := atomicfile.Write(windowPath, []byte(window), 0o600); err != nil {
 		return fmt.Errorf("состояние окна: %w", err)
 	}
 	return nil
@@ -250,7 +250,7 @@ func writeClaudeTmpFailureState(path string, state claudeTmpFailureState) error 
 	if err != nil {
 		return fmt.Errorf("кодировать состояние повтора: %w", err)
 	}
-	if err := record.WriteFileAtomic(path, b, 0o600); err != nil {
+	if err := atomicfile.Write(path, b, 0o600); err != nil {
 		return fmt.Errorf("сохранить состояние повтора: %w", err)
 	}
 	return nil

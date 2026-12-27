@@ -19,7 +19,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/projectdir"
-	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/atomicfile"
 	"github.com/aiseeq/akit/v2/session"
 )
 
@@ -311,7 +311,7 @@ func archiveCPUDay(path, machine string, day loadLimitDay) error {
 		out.Write(b)
 		out.WriteByte('\n')
 	}
-	return record.WriteFileAtomic(path, out.Bytes(), 0o600)
+	return atomicfile.Write(path, out.Bytes(), 0o600)
 }
 
 func quietOnly(err error) bool {

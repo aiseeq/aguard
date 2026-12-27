@@ -18,7 +18,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/atomicfile"
 	"github.com/aiseeq/akit/v2/queuegate"
 	"github.com/aiseeq/akit/v2/taskstate"
 )
@@ -189,7 +189,7 @@ func (g Gate) Write(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("создание папки ворот %s: %w", path, err)
 	}
-	return record.WriteFileAtomic(path, append(b, '\n'), 0o644)
+	return atomicfile.Write(path, append(b, '\n'), 0o644)
 }
 
 func NormPrio(p string) string {
@@ -1533,7 +1533,7 @@ func (s *State) Save(path string) error {
 	if e != nil {
 		return e
 	}
-	if e = record.WriteFileAtomic(path, append(b, '\n'), 0o600); e != nil {
+	if e = atomicfile.Write(path, append(b, '\n'), 0o600); e != nil {
 		return e
 	}
 	s.wakeMigrated = false

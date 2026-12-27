@@ -104,6 +104,7 @@ func (a *Act) readManifest(dir string) (*manifest, error) {
 }
 
 // writeManifest is durable when it returns: the renames that follow must not outlive it in a power cut.
+// Not akit/atomicfile: the cleanup of the trash knows an unfinished manifest by its constant name manifestTmp.
 func writeManifest(dir string, m *manifest) error {
 	b, err := json.MarshalIndent(m, "", " ")
 	if err != nil {

@@ -30,6 +30,7 @@ import (
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/report"
 	"github.com/aiseeq/aguard/internal/track"
+	"github.com/aiseeq/akit/v2/atomicfile"
 	"github.com/aiseeq/akit/v2/pressure"
 	"github.com/aiseeq/akit/v2/session"
 	"golang.org/x/sys/unix"
@@ -254,7 +255,7 @@ func (a *app) saveUserState(st *policy.UserState) error {
 	if err != nil {
 		return fmt.Errorf("состояние tmp: %w", err)
 	}
-	return record.WriteFileAtomic(a.tmpStatePath(), b, 0o600)
+	return atomicfile.Write(a.tmpStatePath(), b, 0o600)
 }
 
 func copyAlerts(m map[string]*policy.AlertState) map[string]*policy.AlertState {
@@ -839,7 +840,7 @@ func (a *app) finishVarTmpScan(now time.Time, scanned, undelivered, dry bool) er
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("создать каталог состояния /var/tmp: %w", err)
 	}
-	if err := record.WriteFileAtomic(path, data, 0o600); err != nil {
+	if err := atomicfile.Write(path, data, 0o600); err != nil {
 		return fmt.Errorf("записать состояние /var/tmp %s: %w", path, err)
 	}
 	a.varTmpState, a.varTmpLastScan, a.varTmpStateMissing = state, now, false

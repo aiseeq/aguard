@@ -20,6 +20,7 @@ import (
 	"github.com/aiseeq/aguard/internal/activity"
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/sigguard"
+	"github.com/aiseeq/akit/v2/atomicfile"
 	"github.com/aiseeq/akit/v2/session"
 )
 
@@ -333,25 +334,8 @@ func writeSigguardCursor(path, cursor string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("папка курсора: %w", err)
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".cursor-*")
-	if err != nil {
-		return fmt.Errorf("временный курсор: %w", err)
-	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
-	if err := f.Chmod(0o600); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("права курсора: %w", err)
-	}
-	if _, err := fmt.Fprintln(f, cursor); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("запись курсора: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("закрытие курсора: %w", err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("замена курсора: %w", err)
+	if err := atomicfile.Write(path, []byte(cursor+"\n"), 0o600); err != nil {
+		return fmt.Errorf("курсор: %w", err)
 	}
 	return nil
 }

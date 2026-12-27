@@ -15,6 +15,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/aiseeq/akit/v2/atomicfile"
 )
 
 // Store — дневные файлы записей типа T. At — момент записи, What — что в файлах (для текста ошибок).
@@ -150,23 +152,26 @@ func dayOf(name string) (day string, gz, ok bool) {
 
 func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 
+// compress сжимает файл дня в .gz и удаляет исходный. День уже сжат (записи пришли задним числом) — кусок дописывается.
 func compress(path string) error {
 	in, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("сжатие: %w", err)
 	}
 	defer in.Close()
-	out, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	fill := func(w io.Writer) error {
+		zw := gzip.NewWriter(w)
+		_, err := io.Copy(zw, in)
+		return errors.Join(err, zw.Close())
+	}
+	gz := path + ".gz"
+	if _, serr := os.Stat(gz); errors.Is(serr, os.ErrNotExist) {
+		err = atomicfile.WriteFunc(gz, 0o600, fill)
+	} else {
+		err = appendTo(gz, fill)
+	}
 	if err != nil {
-		return fmt.Errorf("сжатие: %w", err)
-	}
-	zw := gzip.NewWriter(out)
-	_, cerr := io.Copy(zw, in)
-	if err := errors.Join(cerr, zw.Close(), out.Close()); err != nil {
-		return fmt.Errorf("сжатие %s: %w", path, errors.Join(err, os.Remove(out.Name())))
-	}
-	if err := place(out.Name(), path+".gz"); err != nil {
-		return fmt.Errorf("сжатие: %w", errors.Join(err, os.Remove(out.Name())))
+		return fmt.Errorf("сжатие %s: %w", path, err)
 	}
 	if err := os.Remove(path); err != nil {
 		return fmt.Errorf("сжатие: %w", err)
@@ -232,27 +237,30 @@ func (s Store[T]) readFile(path string, from time.Time, fn func(*T)) (bad int, e
 	return bad, nil
 }
 
-// place кладёт сжатый кусок на место .gz. Файл дня уже сжат (записи пришли задним числом) — кусок дописывается
-// следующим членом gzip: gzip.Reader читает такие файлы целиком. Сбой между дописыванием и удалением .jsonl даст
-// повтор записей этого куска при следующем сжатии — лучше повтор, чем потеря.
-func place(tmp, gz string) error {
-	if _, err := os.Stat(gz); errors.Is(err, os.ErrNotExist) {
-		return os.Rename(tmp, gz)
-	}
-	in, err := os.Open(tmp)
+// appendTo дописывает в сжатый день ещё один член gzip: gzip.Reader читает такие файлы целиком. Кусок сначала целиком
+// пишется рядом: сбой сжатия не оставит в дне половину члена. Сбой между дописыванием и удалением .jsonl даст повтор
+// записей этого куска при следующем сжатии — лучше повтор, чем потеря.
+func appendTo(gz string, fill func(io.Writer) error) (err error) {
+	tmp, err := os.CreateTemp(filepath.Dir(gz), filepath.Base(gz)+".*.tmp")
 	if err != nil {
 		return fmt.Errorf("сжатый кусок: %w", err)
 	}
-	defer in.Close()
+	defer func() { err = errors.Join(err, tmp.Close(), os.Remove(tmp.Name())) }()
+	if err := fill(tmp); err != nil {
+		return err
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("сжатый кусок: %w", err)
+	}
 	out, err := os.OpenFile(gz, os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("сжатый день: %w", err)
 	}
-	if _, err := io.Copy(out, in); err != nil {
+	if _, err := io.Copy(out, tmp); err != nil {
 		return fmt.Errorf("дописать %s: %w", gz, errors.Join(err, out.Close()))
 	}
 	if err := out.Close(); err != nil {
 		return fmt.Errorf("дописать %s: %w", gz, err)
 	}
-	return os.Remove(tmp)
+	return nil
 }

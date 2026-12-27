@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/guide"
-	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/atomicfile"
 )
 
 // forkguardHeldEvery — как часто смотреть, кончилась ли тишина.
@@ -62,7 +62,7 @@ func (a *app) forkguardSaveHeld(letters []forkguardHeldLetter) {
 		err = os.MkdirAll(filepath.Dir(path), forkguardStateDirMode)
 	}
 	if err == nil {
-		err = record.WriteFileAtomic(path, b, 0o600)
+		err = atomicfile.Write(path, b, 0o600)
 	}
 	if err != nil {
 		a.log.Error("forkguard held letters save", "err", err)

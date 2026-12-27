@@ -12,8 +12,8 @@ import (
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/daily"
 	"github.com/aiseeq/aguard/internal/prune"
-	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/yield"
+	"github.com/aiseeq/akit/v2/atomicfile"
 )
 
 func (a *app) agentDataRound(ctx context.Context, cfg *config.Config) error {
@@ -85,7 +85,7 @@ func (a *app) agentDataRound(ctx context.Context, cfg *config.Config) error {
 	if r.Err != nil {
 		return r.Err
 	}
-	if err := record.WriteFileAtomic(state, []byte(day), 0o600); err != nil {
+	if err := atomicfile.Write(state, []byte(day), 0o600); err != nil {
 		return fmt.Errorf("agent-data window state: %w", err)
 	}
 	a.log.Info("aguard agent-data: сводка", "path", filepath.Join(a.dir("agent-data"), day+".txt"), "items", len(r.Items), "mode", c.Mode)
@@ -138,7 +138,7 @@ func (a *app) writeAgentDataSummary(day, mode string, r agentdata.Report) error 
 	} else if len(old) == 0 {
 		old = []byte(content)
 	}
-	if err := record.WriteFileAtomic(path, old, 0o600); err != nil {
+	if err := atomicfile.Write(path, old, 0o600); err != nil {
 		return fmt.Errorf("write agent-data summary %s: %w", path, err)
 	}
 	return nil

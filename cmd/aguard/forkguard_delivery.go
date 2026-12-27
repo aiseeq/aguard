@@ -18,6 +18,7 @@ import (
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/forkguard"
+	"github.com/aiseeq/akit/v2/atomicfile"
 	"github.com/aiseeq/akit/v2/session"
 )
 
@@ -304,25 +305,8 @@ func writeForkguardDecisionState(path string, state forkguardDecisionState) erro
 	if err != nil {
 		return fmt.Errorf("encode decision state: %w", err)
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), "decision-state-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create decision state: %w", err)
-	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	if err := tmp.Chmod(forkguardStateFileMode); err != nil {
-		tmp.Close()
-		return fmt.Errorf("set decision state permissions: %w", err)
-	}
-	if _, err := tmp.Write(append(b, '\n')); err != nil {
-		tmp.Close()
-		return fmt.Errorf("write decision state: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close decision state: %w", err)
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("replace decision state: %w", err)
+	if err := atomicfile.Write(path, append(b, '\n'), forkguardStateFileMode); err != nil {
+		return fmt.Errorf("decision state: %w", err)
 	}
 	return nil
 }
@@ -549,32 +533,17 @@ func loadForkguardCursor(path string) (forkguardCursor, error) {
 }
 
 func saveForkguardCursor(path string, cursor forkguardCursor) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, forkguardStateDirMode); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), forkguardStateDirMode); err != nil {
 		return fmt.Errorf("create cursor directory: %w", err)
 	}
 	b, err := json.Marshal(cursor)
 	if err != nil {
 		return fmt.Errorf("marshal cursor: %w", err)
 	}
-	tmp, err := os.CreateTemp(dir, filepath.Base(path)+"-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create cursor temporary file: %w", err)
+	if err := atomicfile.Write(path, append(b, '\n'), forkguardStateFileMode); err != nil {
+		return fmt.Errorf("cursor: %w", err)
 	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	if err := tmp.Chmod(forkguardStateFileMode); err != nil {
-		tmp.Close()
-		return fmt.Errorf("set cursor permissions: %w", err)
-	}
-	if _, err := tmp.Write(append(b, '\n')); err != nil {
-		tmp.Close()
-		return fmt.Errorf("write cursor: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close cursor: %w", err)
-	}
-	return os.Rename(tmpPath, path)
+	return nil
 }
 
 func (a *app) saveForkguardCursor(path string, cursor forkguardCursor) error {

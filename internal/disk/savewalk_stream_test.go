@@ -78,8 +78,24 @@ func TestSaveWalkKeepsOldFileOnError(t *testing.T) {
 	if err != nil || string(b) != `{"old":true}` {
 		t.Fatalf("прежний файл испорчен: %q %v", b, err)
 	}
-	left, _ := filepath.Glob(filepath.Join(dir, "*.tmp"))
+	left, _ := filepath.Glob(filepath.Join(dir, ".*.tmp-*"))
 	if len(left) != 0 {
 		t.Errorf("остались временные файлы: %v", left)
+	}
+}
+
+// Переименование не удалось (на месте файла папка) — временного файла не осталось.
+func TestWriteStateStreamRenameFailureLeavesNothing(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	if err := os.MkdirAll(filepath.Join(path, "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeStateAtomic(path, []byte("{}")); err == nil {
+		t.Fatal("запись поверх папки прошла")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("в папке остались %v %v, ждали только state.json", entries, err)
 	}
 }

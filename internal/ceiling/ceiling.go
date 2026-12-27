@@ -18,7 +18,7 @@ import (
 	"github.com/aiseeq/aguard/internal/cgroupstats"
 	"github.com/aiseeq/aguard/internal/meminfo"
 	"github.com/aiseeq/aguard/internal/policy"
-	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/atomicfile"
 )
 
 type Config struct {
@@ -223,7 +223,7 @@ func writeUnlocked(path string, state State) error {
 	if err != nil {
 		return fmt.Errorf("encode ceiling state: %w", err)
 	}
-	if err := record.WriteFileAtomic(path, b, 0o600); err != nil {
+	if err := atomicfile.Write(path, b, 0o600); err != nil {
 		return fmt.Errorf("write ceiling state %s: %w", path, err)
 	}
 	return nil

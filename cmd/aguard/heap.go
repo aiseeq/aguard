@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/noatime"
-	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/atomicfile"
 )
 
 // cpuProfileFor — длина профиля CPU по SIGUSR1; переменная, чтобы тест не ждал минуту.
@@ -66,7 +66,7 @@ func (a *app) cpuProfile(ctx context.Context, now time.Time, d time.Duration) {
 	path := filepath.Join(dir, "cpu-"+now.Format("20060102-150405")+".pprof")
 	err := os.MkdirAll(dir, 0o700)
 	if err == nil {
-		err = record.WriteFileAtomic(path, buf.Bytes(), 0o600)
+		err = atomicfile.Write(path, buf.Bytes(), 0o600)
 	}
 	if err != nil {
 		a.log.Error("aguard cpu: профиль не записан", "path", path, "err", err)
@@ -87,7 +87,7 @@ func (a *app) writeHeapProfileAs(prefix string, now time.Time) (string, error) {
 	}
 	path := filepath.Join(dir, prefix+now.Format("20060102-150405")+".pprof")
 	runtime.GC()
-	if err := record.WriteFileAtomicFunc(path, 0o600, func(w io.Writer) error { return pprof.WriteHeapProfile(w) }); err != nil {
+	if err := atomicfile.WriteFunc(path, 0o600, func(w io.Writer) error { return pprof.WriteHeapProfile(w) }); err != nil {
 		return "", fmt.Errorf("профиль кучи %s: %w", path, err)
 	}
 	return path, nil
@@ -202,7 +202,7 @@ func (a *app) writeGoroutineProfile(now time.Time) (string, error) {
 		return "", fmt.Errorf("папка стеков: %w", err)
 	}
 	path := filepath.Join(dir, hwmPrefix+"goroutine-"+now.Format("20060102-150405")+".txt")
-	if err := record.WriteFileAtomicFunc(path, 0o600, func(w io.Writer) error { return pprof.Lookup("goroutine").WriteTo(w, 1) }); err != nil {
+	if err := atomicfile.WriteFunc(path, 0o600, func(w io.Writer) error { return pprof.Lookup("goroutine").WriteTo(w, 1) }); err != nil {
 		return "", fmt.Errorf("стеки горутин %s: %w", path, err)
 	}
 	return path, nil

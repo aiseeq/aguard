@@ -16,7 +16,7 @@ import (
 	"syscall"
 	"unicode/utf8"
 
-	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/atomicfile"
 )
 
 const (
@@ -124,7 +124,7 @@ func SaveAtomic(path string, write func(io.Writer) error) (version Version, resu
 			return Version{}, compactErr
 		}
 	}
-	if err := record.WriteFileAtomicFunc(path, 0o600, write); err != nil {
+	if err := atomicfile.WriteFunc(path, 0o600, write); err != nil {
 		return Version{}, err
 	}
 	updated, err := fileStamp(path)
@@ -207,7 +207,7 @@ func saveLocked(path string, state []byte) (result error) {
 		if err := os.Remove(path + ".journal"); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove orphaned state journal: %w", err)
 		}
-		return record.WriteFileAtomic(path, state, 0o600)
+		return atomicfile.Write(path, state, 0o600)
 	} else if err != nil {
 		return fmt.Errorf("stat state snapshot: %w", err)
 	}
@@ -346,7 +346,7 @@ func compact(path string, journal *os.File, state []byte) error {
 	if err := journal.Sync(); err != nil {
 		return fmt.Errorf("sync state journal: %w", err)
 	}
-	if err := record.WriteFileAtomic(path, state, 0o600); err != nil {
+	if err := atomicfile.Write(path, state, 0o600); err != nil {
 		return fmt.Errorf("compact state snapshot: %w", err)
 	}
 	for _, p := range []string{path, filepath.Dir(path)} {
@@ -367,7 +367,7 @@ func compactTree(path string, journal *os.File, state *jsonNode, validEnd int64)
 	if validEnd < 0 {
 		return fmt.Errorf("invalid state journal end: %d", validEnd)
 	}
-	if err := record.WriteFileAtomicFunc(path, 0o600, state.writeJSON); err != nil {
+	if err := atomicfile.WriteFunc(path, 0o600, state.writeJSON); err != nil {
 		return fmt.Errorf("compact state snapshot: %w", err)
 	}
 	for _, p := range []string{path, filepath.Dir(path)} {

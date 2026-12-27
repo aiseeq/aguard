@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/atomicfile"
 )
 
 // Store has a single writer. Failed checkpoints keep the live counters for retry.
@@ -66,7 +66,7 @@ func (s *Store) load(today string) error {
 }
 
 func writeRows(path string, rows []Row) error {
-	return record.WriteFileAtomicFunc(path, 0o600, func(w io.Writer) error {
+	return atomicfile.WriteFunc(path, 0o600, func(w io.Writer) error {
 		enc := json.NewEncoder(w)
 		for i := range rows {
 			if err := enc.Encode(&rows[i]); err != nil {
@@ -146,7 +146,7 @@ func (s *Store) Save(now time.Time) error {
 	if err := writeRows(filepath.Join(s.Dir, "today.jsonl"), s.day.Rows()); err != nil {
 		return err
 	}
-	err := record.WriteFileAtomicFunc(filepath.Join(s.Dir, "state.json"), 0o600, func(w io.Writer) error {
+	err := atomicfile.WriteFunc(filepath.Join(s.Dir, "state.json"), 0o600, func(w io.Writer) error {
 		return json.NewEncoder(w).Encode(s.day)
 	})
 	if err == nil {

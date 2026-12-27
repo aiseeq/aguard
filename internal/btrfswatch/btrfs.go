@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/policy"
-	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/atomicfile"
 )
 
 const (
@@ -261,5 +261,5 @@ func (m Told) Save(path string) error {
 	if e != nil {
 		return e
 	}
-	return record.WriteFileAtomic(path, b, stateFileMode)
+	return atomicfile.Write(path, b, stateFileMode)
 }

@@ -1,12 +1,12 @@
 package disk
 
 import (
-	"bufio"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"math"
@@ -20,7 +20,7 @@ import (
 	"github.com/aiseeq/aguard/internal/daily"
 	"github.com/aiseeq/aguard/internal/jsonstream"
 	"github.com/aiseeq/aguard/internal/policy"
-	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/atomicfile"
 )
 
 // Виды записей журнала.
@@ -150,7 +150,7 @@ func (t FreeTold) Save(path string) error {
 	if err != nil {
 		return fmt.Errorf("сигнал о свободном месте: %w", err)
 	}
-	if err := record.WriteFileAtomic(path, b, 0o600); err != nil {
+	if err := atomicfile.Write(path, b, 0o600); err != nil {
 		return fmt.Errorf("сигнал о свободном месте: %w", err)
 	}
 	return nil
@@ -443,23 +443,10 @@ func writeStateAtomic(path string, b []byte) error {
 	})
 }
 
-// writeStateStream пишет файл через write во временный рядом и переименовывает: сбой посреди записи оставляет
-// прежний файл целым.
+// writeStateStream заменяет файл целиком тем, что напишет write: сбой посреди записи оставляет прежний.
 func writeStateStream(path string, write func(*jsonstream.Writer) error) error {
-	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	err := atomicfile.WriteFunc(path, 0o600, func(w io.Writer) error { return write(jsonstream.New(w)) })
 	if err != nil {
-		return fmt.Errorf("состояние disk: %w", err)
-	}
-	bw := bufio.NewWriterSize(f, 64<<10)
-	w := jsonstream.New(bw)
-	werr := write(w)
-	if werr == nil {
-		werr = bw.Flush() // ошибка записи в bufio липкая: Flush вернёт и её
-	}
-	if err := errors.Join(werr, f.Close()); err != nil {
-		return fmt.Errorf("состояние disk: %w", errors.Join(err, os.Remove(f.Name())))
-	}
-	if err := os.Rename(f.Name(), path); err != nil {
 		return fmt.Errorf("состояние disk: %w", err)
 	}
 	return nil

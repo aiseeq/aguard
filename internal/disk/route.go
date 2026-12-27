@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/policy"
-	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/atomicfile"
 )
 
 // Маршрут находок (тикет disk-alert-forecast, решение agent-mail-async 08.11): срочное — fast, место тает сейчас —
@@ -274,7 +274,7 @@ func (t *TicketState) Save(path string) error {
 	if err != nil {
 		return fmt.Errorf("тикеты disk: %w", err)
 	}
-	if err := record.WriteFileAtomic(path, b, 0o600); err != nil {
+	if err := atomicfile.Write(path, b, 0o600); err != nil {
 		return fmt.Errorf("тикеты disk: %w", err)
 	}
 	return nil

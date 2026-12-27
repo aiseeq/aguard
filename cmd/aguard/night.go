@@ -17,7 +17,7 @@ import (
 	"github.com/aiseeq/aguard/internal/cllog"
 	"github.com/aiseeq/aguard/internal/guide"
 	"github.com/aiseeq/aguard/internal/night"
-	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/atomicfile"
 	"github.com/aiseeq/akit/v2/session"
 )
 
@@ -186,7 +186,7 @@ func (a *app) nightPausedLine(now time.Time, facts night.Facts) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("night: отметка строки о снятом Сне: %w", err)
 	}
-	return record.WriteFileAtomic(path, []byte(date+"\n"), 0o600)
+	return atomicfile.Write(path, []byte(date+"\n"), 0o600)
 }
 
 // nightStateForRound загружает состояние доставок и убирает отметки старше недели.
@@ -410,7 +410,7 @@ func saveNightState(path string, state nightState) error {
 	if err != nil {
 		return fmt.Errorf("состояние night: кодирование: %w", err)
 	}
-	if err := record.WriteFileAtomic(path, append(b, '\n'), 0o600); err != nil {
+	if err := atomicfile.Write(path, append(b, '\n'), 0o600); err != nil {
 		return fmt.Errorf("состояние night: %w", err)
 	}
 	return nil

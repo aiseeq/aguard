@@ -190,44 +190,6 @@ func ReadState(path string) (*State, error) {
 	return &s, nil
 }
 
-// WriteFileAtomic пишет файл через временный и rename, чтобы читатель
-// никогда не видел половину снимка.
-func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
-	return WriteFileAtomicFunc(path, perm, func(w io.Writer) error {
-		_, err := w.Write(data)
-		return err
-	})
-}
-
-// WriteFileAtomicFunc — то же, но содержимое пишет fill потоком, без
-// промежуточного буфера во весь файл (большие снимки).
-func WriteFileAtomicFunc(path string, perm os.FileMode, fill func(io.Writer) error) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
-	if err != nil {
-		return fmt.Errorf("запись %s: %w", path, err)
-	}
-	name := tmp.Name()
-	bw := bufio.NewWriterSize(tmp, 256<<10)
-	err = fill(bw)
-	if err == nil {
-		err = bw.Flush()
-	}
-	err = errors.Join(err, tmp.Close())
-	if err == nil {
-		err = os.Chmod(name, perm)
-	}
-	if err == nil {
-		err = os.Rename(name, path)
-	}
-	if err != nil {
-		if rerr := os.Remove(name); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-			err = errors.Join(err, rerr)
-		}
-		return fmt.Errorf("запись %s: %w", path, err)
-	}
-	return nil
-}
-
 // ParseEvents разбирает owners.jsonl. Битые строки (например, оборванная
 // последняя при падении) пропускаются и считаются в bad.
 func ParseEvents(r io.Reader, fn func(Event)) (bad int, err error) {

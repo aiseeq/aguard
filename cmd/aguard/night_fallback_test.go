@@ -196,7 +196,7 @@ func TestNightFallbackSaveFirst(t *testing.T) {
 		!strings.Contains(signals[0].Text, "запуск заблокирован") || strings.Join(signals[0].To, ",") != "lead" {
 		t.Fatalf("запуск без записи: %v %+v", units.started, signals)
 	}
-	if tmp, err := filepath.Glob(path + ".*.tmp"); err != nil || len(tmp) != 0 {
+	if tmp, err := filepath.Glob(filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")); err != nil || len(tmp) != 0 {
 		t.Fatalf("временные файлы после неудачной записи: %v %v", tmp, err)
 	}
 	if _, ok := a.nightFb["2026-10-31"]; ok {
@@ -306,7 +306,7 @@ func TestSaveFallbackStateAtomic(t *testing.T) {
 	if err != nil || len(state) != 1 || state["2026-10-31"].Unit != "dream-night-2026-10-31" {
 		t.Fatalf("прочитано: %+v %v", state, err)
 	}
-	if tmp, err := filepath.Glob(path + ".*.tmp"); err != nil || len(tmp) != 0 {
+	if tmp, err := filepath.Glob(filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")); err != nil || len(tmp) != 0 {
 		t.Fatalf("временные файлы: %v %v", tmp, err)
 	}
 }

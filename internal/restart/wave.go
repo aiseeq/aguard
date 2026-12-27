@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/cllog"
-	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/atomicfile"
 )
 
 // Волна перезапусков на новую версию Claude Code: первой идёт одна сессия — проба, остальные ждут её исхода по журналу
@@ -316,7 +316,7 @@ func (w *Wave) write(s WaveState) error {
 	if err := os.MkdirAll(filepath.Dir(w.path), 0o700); err != nil {
 		return fmt.Errorf("состояние волны не записано: %w", err)
 	}
-	if err := record.WriteFileAtomic(w.path, append(b, '\n'), 0o600); err != nil {
+	if err := atomicfile.Write(w.path, append(b, '\n'), 0o600); err != nil {
 		return fmt.Errorf("состояние волны не записано: %w", err)
 	}
 	return nil

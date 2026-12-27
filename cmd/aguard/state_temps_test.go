@@ -9,14 +9,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/atomicfile"
 )
 
 // Брошенные временные файлы всех наших писателей уходят, свежие и обычные файлы состояния остаются.
 func TestSweepStateTemps(t *testing.T) {
 	root, now := t.TempDir(), time.Now()
 	for name, stays := range map[string]bool{
-		"track/.state.json.123": false, "sigguard/.cursor-9": false, "io/kwin.cursor.5.tmp": false,
+		"track/.state.json.tmp-123": false, "said/.2026-12-01.jsonl.gz.tmp-77": false, "track/.state.json.123": false, "sigguard/.cursor-9": false, "io/kwin.cursor.5.tmp": false,
 		"forkguard/decision-state-1.tmp": false, "io/cases.jsonl.8.part": false,
 		"forkguard/.decisions.lock": true, "ceiling/.ceiling.lock": true, "io/cases.jsonl": true, "memory/2026-12-01.jsonl.gz": true,
 		"agent-data/2026-12-01.txt": true, "debug/hwm-20261211-12": true, "io/series.jsonl.tmp": true,
@@ -56,7 +56,7 @@ func TestSweepStateTemps(t *testing.T) {
 	}
 	// Имя, которое даёт наша атомарная запись, попадает под шаблон.
 	var seen string
-	err := record.WriteFileAtomicFunc(filepath.Join(root, "state.json"), 0o600, func(io.Writer) error {
+	err := atomicfile.WriteFunc(filepath.Join(root, "state.json"), 0o600, func(io.Writer) error {
 		names, err := filepath.Glob(filepath.Join(root, ".state.json.*"))
 		if len(names) == 1 {
 			seen = filepath.Base(names[0])

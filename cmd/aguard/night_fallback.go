@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/night"
-	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/atomicfile"
 )
 
 // fallbackRun — ночь Сна за дату; сохраняет исход для сообщения о сбое.
@@ -239,7 +239,7 @@ func saveFallbackState(path string, state fallbackState) error {
 		return fmt.Errorf("ночь Сна: %w", err)
 	}
 	// атомарно: обрезанный при сбое файл не читается, а без чтения шаг не запускает ничего
-	if err := record.WriteFileAtomic(path, append(b, '\n'), 0o600); err != nil {
+	if err := atomicfile.Write(path, append(b, '\n'), 0o600); err != nil {
 		return fmt.Errorf("ночь Сна: %w", err)
 	}
 	return nil

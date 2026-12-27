@@ -1,13 +1,15 @@
 package iowatch
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/aiseeq/akit/v2/atomicfile"
 )
 
 // Snapshot — ручной снимок буфера, который пишет своя горутина: главный цикл диска не ждёт.
@@ -16,7 +18,7 @@ type Snapshot struct {
 	done chan error
 }
 
-// startSnapshot пишет records в dir/manual-<at>.jsonl.part и переименовывает, когда записан целиком.
+// startSnapshot пишет records в dir/manual-<at>.jsonl; под этим именем файл появляется целиком.
 func startSnapshot(dir string, at time.Time, records []Record) *Snapshot {
 	s := &Snapshot{Path: filepath.Join(dir, ManualName(at)), done: make(chan error, 1)}
 	go func() { s.done <- writeSnapshot(s.Path, records) }()
@@ -35,7 +37,7 @@ func writeSnapshot(path string, records []Record) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("создать папку: %w", err)
 	}
-	return writeAtomic(path, func(w *bufio.Writer) error {
+	return atomicfile.WriteFunc(path, 0o600, func(w io.Writer) error {
 		for i := range records {
 			if err := WriteRecord(w, records[i]); err != nil {
 				return err
@@ -45,7 +47,13 @@ func writeSnapshot(path string, records []Record) error {
 	})
 }
 
-// CleanupSnapshots удаляет снимки старше keep (по времени изменения).
+// brokenSnapshot — временный файл снимка, брошенный падением: .manual-<время>.jsonl.tmp-<цифры> или прежнее *.part.
+// Имя снимка каждый раз новое, поэтому уборка atomicfile его не найдёт.
+func brokenSnapshot(name string) bool {
+	return strings.HasSuffix(name, ".part") || strings.HasPrefix(name, ".") && strings.Contains(name, ".jsonl.tmp-")
+}
+
+// CleanupSnapshots удаляет снимки старше keep (по времени изменения), в том числе недописанные.
 func CleanupSnapshots(dir string, keep time.Duration, now time.Time) error {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -56,7 +64,7 @@ func CleanupSnapshots(dir string, keep time.Duration, now time.Time) error {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".jsonl") && !strings.HasSuffix(name, ".part") {
+		if entry.IsDir() || !strings.HasSuffix(name, ".jsonl") && !brokenSnapshot(name) {
 			continue
 		}
 		info, err := entry.Info()

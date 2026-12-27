@@ -1373,7 +1373,7 @@ func TestCaseCloseOnStopAndDump(t *testing.T) {
 	if !IsManual(filepath.Base(snap.Path)) {
 		t.Fatalf("имя ручного снимка %s", snap.Path)
 	}
-	if parts, err := filepath.Glob(filepath.Join(dir, "*.part")); err != nil || len(parts) != 0 {
+	if parts, err := filepath.Glob(filepath.Join(dir, ".*.tmp-*")); err != nil || len(parts) != 0 {
 		t.Fatalf("временный файл остался: %v %v", parts, err)
 	}
 	win, err := ReadSnapshots(dir, base.Add(-time.Minute), base.Add(time.Minute), time.Minute, func(err error) { t.Error(err) })

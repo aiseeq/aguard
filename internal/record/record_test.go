@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aiseeq/akit/v2/atomicfile"
 )
 
 func TestParseEvents(t *testing.T) {
@@ -79,7 +81,7 @@ func TestStateRoundTrip(t *testing.T) {
 	}
 	s := State{Updated: time.Now().UTC().Round(0), Entries: []Entry{{Path: "/tmp/a", Bytes: 10, Born: time.Unix(100, 0).UTC()}}}
 	b, _ := json.Marshal(s)
-	if err := WriteFileAtomic(p, b, 0o644); err != nil {
+	if err := atomicfile.Write(p, b, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	got, err := ReadState(p)
@@ -95,7 +97,7 @@ func TestStateRoundTrip(t *testing.T) {
 func TestReadStateDropsEntryWithoutBorn(t *testing.T) {
 	p := filepath.Join(t.TempDir(), StateFile)
 	b, _ := json.Marshal(State{Entries: []Entry{{Path: "/tmp/noborn", Bytes: 10}, {Path: "/tmp/ok", Bytes: 20, Born: time.Unix(100, 0)}}})
-	if err := WriteFileAtomic(p, b, 0o600); err != nil {
+	if err := atomicfile.Write(p, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	s, err := ReadState(p)

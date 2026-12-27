@@ -27,6 +27,7 @@ import (
 	"github.com/aiseeq/aguard/internal/intern"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/trackfd"
+	"github.com/aiseeq/akit/v2/atomicfile"
 )
 
 // Config — настройки одного экземпляра слежения.
@@ -1053,7 +1054,7 @@ func (t *Tracker) save(persist bool) {
 		t.writeRunSnapshotAt(now, &s, es)
 	}
 	if persist {
-		if err := record.WriteFileAtomicFunc(filepath.Join(t.cfg.StateDir, record.StateFile), 0o644, fill); err != nil {
+		if err := atomicfile.WriteFunc(filepath.Join(t.cfg.StateDir, record.StateFile), 0o644, fill); err != nil {
 			t.log.Error("aguard слежение: снимок на диск", "err", err)
 		}
 		t.lastSave = now
@@ -1073,7 +1074,7 @@ func (t *Tracker) writeRunSnapshot() {
 
 func (t *Tracker) writeRunSnapshotAt(now time.Time, s *record.State, es []*record.Entry) {
 	fill := func(w io.Writer) error { return writeState(w, s, es) }
-	if err := record.WriteFileAtomicFunc(filepath.Join(t.cfg.RunDir, record.StateFile), 0o644, fill); err != nil {
+	if err := atomicfile.WriteFunc(filepath.Join(t.cfg.RunDir, record.StateFile), 0o644, fill); err != nil {
 		t.log.Error("aguard слежение: снимок", "err", err)
 		return
 	}

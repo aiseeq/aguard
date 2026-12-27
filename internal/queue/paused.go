@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/atomicfile"
 	"github.com/aiseeq/akit/v2/session"
 )
 
@@ -241,7 +241,7 @@ func changePause(path string, edit func([][]byte) ([][]byte, bool)) (changed boo
 	if !changed {
 		return false, nil
 	}
-	return true, record.WriteFileAtomicFunc(path, 0o600, func(w io.Writer) error {
+	return true, atomicfile.WriteFunc(path, 0o600, func(w io.Writer) error {
 		for _, line := range out {
 			if _, err := w.Write(line); err != nil {
 				return err

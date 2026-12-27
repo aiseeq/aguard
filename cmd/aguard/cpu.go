@@ -27,7 +27,7 @@ import (
 	"github.com/aiseeq/aguard/internal/guide"
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/projectdir"
-	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/akit/v2/atomicfile"
 	"github.com/aiseeq/akit/v2/session"
 	"github.com/aiseeq/akit/v2/sessionname"
 )
@@ -711,7 +711,7 @@ func saveCPUStateWithDays(path string, h *cpuwatch.Host, day loadLimitDay, pendi
 	if err != nil {
 		return fmt.Errorf("кодирование состояния: %w", err)
 	}
-	return record.WriteFileAtomic(path, append(b, '\n'), 0o600)
+	return atomicfile.Write(path, append(b, '\n'), 0o600)
 }
 
 // leadKey — служебный ключ отметки сводки лиду (с «:» — не сессия): лид бывает и мастером — это другое письмо.
