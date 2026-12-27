@@ -68,24 +68,39 @@ func Serve(ctx context.Context, ln net.Listener, answer func(line []byte) any, l
 		slots <- struct{}{}
 		wg.Go(func() { // не больше maxConns сразу: слот берётся до запуска
 			defer func() { <-slots }()
-			if err := handle(conn, answer); err != nil {
-				lg.Warn(who+": вопрос", "err", err)
+			if took, err := handle(conn, answer); err != nil {
+				lg.Warn(who+": вопрос", "err", err, "read", took.read, "answer", took.answer, "write", took.write)
 			}
 		})
 	}
 }
 
+// phases — сколько заняли чтение вопроса, answer и запись ответа вместе с его сборкой в JSON: общий срок истекает при
+// записи, где бы сервер ни простоял. Фаза, до которой не дошло, — 0.
+type phases struct{ read, answer, write time.Duration }
+
 // handle — один вопрос и один ответ строкой JSON.
-func handle(conn net.Conn, answer func([]byte) any) (err error) {
+func handle(conn net.Conn, answer func([]byte) any) (took phases, err error) {
 	defer func() { err = errors.Join(err, conn.Close()) }()
-	if err := conn.SetDeadline(time.Now().Add(Timeout)); err != nil {
-		return fmt.Errorf("срок соединения: %w", err)
+	start := time.Now()
+	if err := conn.SetDeadline(start.Add(Timeout)); err != nil {
+		return took, fmt.Errorf("срок соединения: %w", err)
 	}
 	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	read := time.Now()
+	took.read = read.Sub(start)
 	if err != nil {
-		return fmt.Errorf("чтение вопроса: %w", err)
+		return took, fmt.Errorf("чтение вопроса: %w", err)
 	}
 	ans := answer(bytes.TrimSuffix(line, []byte("\n")))
+	answered := time.Now()
+	took.answer = answered.Sub(read)
+	err = write(conn, ans)
+	took.write = time.Since(answered)
+	return took, err
+}
+
+func write(conn io.Writer, ans any) error {
 	w := bufio.NewWriterSize(conn, 64<<10)
 	if s, ok := ans.(Streamer); ok {
 		if err := s.StreamJSON(w); err != nil {

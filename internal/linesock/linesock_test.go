@@ -1,7 +1,9 @@
 package linesock
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -103,5 +105,47 @@ func TestServeStreamsStreamer(t *testing.T) {
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Ответ не дошёл — предупреждение говорит, на что ушло время: здесь на answer, а не на чтение и запись.
+func TestServeWarnsWhereTimeWent(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "s", "test.sock")
+	ln, err := Listen(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	const slow = 100 * time.Millisecond
+	var logs bytes.Buffer
+	asked, gone, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		done <- Serve(ctx, ln, func([]byte) any { close(asked); <-gone; time.Sleep(slow); return 1 }, slog.New(slog.NewJSONHandler(&logs, nil)), "test")
+	}()
+	conn, err := net.Dial("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write([]byte("1\n")); err != nil {
+		t.Fatal(err)
+	}
+	<-asked
+	if err := conn.Close(); err != nil { // клиент не дождался
+		t.Fatal(err)
+	}
+	close(gone)
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Msg                 string
+		Read, Answer, Write *time.Duration
+	}
+	if err := json.Unmarshal(logs.Bytes(), &got); err != nil {
+		t.Fatalf("%q: %v", logs.String(), err)
+	}
+	if got.Msg != "test: вопрос" || got.Read == nil || got.Write == nil || got.Answer == nil || *got.Answer < slow || *got.Read >= slow || *got.Write >= slow {
+		t.Errorf("предупреждение: %s", logs.String())
 	}
 }
