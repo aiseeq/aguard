@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -490,4 +491,51 @@ func BenchmarkScanCacheStartup(b *testing.B) {
 			_ = s.scan.facts(time.Now())
 		}
 	})
+}
+
+// Снимок одной сессии akit не принимает (у вызова нет имени) — кеш остальных всё равно сохранён, ошибка её называет.
+func TestSaveScanCacheKeepsOtherSessions(t *testing.T) {
+	dir := t.TempDir()
+	j := NewJudge(dir)
+	j.statePath = filepath.Join(dir, "restart", "state.json")
+	for pid, name := range map[int]string{91: "Bash", 92: ""} {
+		file := filepath.Join(dir, strconv.Itoa(pid)+".jsonl")
+		data := []byte(use(tsNew, "t1", name, `{"command":"sleep 1"}`) + "\n")
+		if err := os.WriteFile(file, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scan := newScan(mustTime(t, tsNew))
+		if _, err := scan.feed(bytes.NewReader(data)); err != nil {
+			t.Fatal(err)
+		}
+		inode, prefixHash, err := transcriptPrefix(file, int64(len(data)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		j.caches[pid] = &cached{used: time.Now(), scan: scanCache{file: file, size: info.Size(), mtime: info.ModTime(),
+			since: scan.since, offset: int64(len(data)), inode: inode, prefixHash: prefixHash, scan: scan}}
+	}
+	if err := j.SaveScanCache(time.Now()); err == nil || !strings.Contains(err.Error(), "сессии 92") {
+		t.Fatalf("ошибка не называет сессию: %v", err)
+	}
+	loaded := NewJudge(dir)
+	if err := loaded.LoadScanCache(j.statePath, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.caches) != 1 || loaded.caches[91] == nil {
+		t.Fatalf("восстановлено %d сессий, ждали одну 91", len(loaded.caches))
+	}
+}
+
+// Строка, которую разбор задач не принял, — ошибка разбора, а не пропуск: иначе запуск задачи потерялся бы молча.
+func TestScanFeedReportsTasksError(t *testing.T) {
+	line := strings.Replace(use(tsNew, "t1", "Bash", `{"command":"sleep 1"}`), tsNew, "", 1)
+	scan := newScan(mustTime(t, tsNew))
+	if err := scan.line([]byte(line)); err == nil || !strings.Contains(err.Error(), "фоновые задачи") {
+		t.Fatalf("ошибка разбора задач: %v; строка %s", err, line)
+	}
 }

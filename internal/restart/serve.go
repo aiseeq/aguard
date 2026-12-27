@@ -223,7 +223,8 @@ func validSavedCache(entry *savedCache, now time.Time) bool {
 		entry.Offset <= entry.Size && !entry.Scan.Since.IsZero()
 }
 
-// SaveScanCache writes a compact snapshot of live in-memory entries through statefile.
+// SaveScanCache writes a compact snapshot of live in-memory entries through statefile. An entry that cannot be saved is
+// named in the error; the others are written.
 func (j *Judge) SaveScanCache(now time.Time) error {
 	if j.statePath == "" {
 		return nil
@@ -240,16 +241,15 @@ func (j *Judge) SaveScanCache(now time.Time) error {
 		refs = append(refs, cacheRef{pid: pid, c: c, used: c.used})
 	}
 	j.mu.Unlock()
+	var errs []error
 	for _, ref := range refs {
 		if !ref.c.mu.TryLock() {
 			continue
 		}
 		entry, err := snapshotCached(ref.c, ref.used, now)
 		if err != nil {
-			ref.c.mu.Unlock()
-			return fmt.Errorf("кеш разбора сессии %d: %w", ref.pid, err)
-		}
-		if entry != nil {
+			errs = append(errs, fmt.Errorf("кеш разбора сессии %d: %w", ref.pid, err))
+		} else if entry != nil {
 			saved.Caches[ref.pid] = entry
 		}
 		ref.c.mu.Unlock()
@@ -261,7 +261,7 @@ func (j *Judge) SaveScanCache(now time.Time) error {
 	if err := os.MkdirAll(filepath.Dir(j.statePath), 0o700); err != nil {
 		return fmt.Errorf("create transcript scan cache directory: %w", err)
 	}
-	return statefile.Save(j.statePath, b)
+	return errors.Join(append(errs, statefile.Save(j.statePath, b))...)
 }
 
 func snapshotCached(c *cached, used, now time.Time) (*savedCache, error) {
