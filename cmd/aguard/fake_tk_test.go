@@ -12,7 +12,7 @@ import (
 )
 
 // fakeTk — tk: ls отдаёт содержимое ls.json; остальные вызовы — строкой в calls.log (аргументы и stdin). На signal
-// отвечает, как настоящий: открытый тикет из ls — noted, закрытый — none и created с номером. Иной ответ тест кладёт сам:
+// отвечает по последнему тикету из ls, класса не различая: открытый — noted, закрытый — none и created с номером. Иной ответ тест кладёт сам:
 // signal-note — на вызов без --text, signal-text — с ним.
 func fakeTk(t *testing.T, dir, lsJSON string) (tk, calls string) {
 	t.Helper()
@@ -69,5 +69,5 @@ func newTickets(calls, dir, class string) int {
 	if class == "" {
 		name = `\S+`
 	}
-	return len(regexp.MustCompile(regexp.QuoteMeta(dir)+`\|signal `+name+` --note [^|]* --text - `).FindAllString(calls, -1))
+	return len(regexp.MustCompile(regexp.QuoteMeta(dir)+`\|signal `+name+` --note .* --text - `).FindAllString(calls, -1))
 }

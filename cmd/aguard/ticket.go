@@ -13,12 +13,13 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/aiseeq/akit/v2/sessionname"
 	"github.com/aiseeq/akit/v2/taskstate"
 )
 
-// classTicket — тикет класса в папке хозяина (наблюдатели io и disk, «одна логика на действие»): заметка в открытый
+// classTicket — тикет класса в папке хозяина: заметка в открытый
 // <base>[-N] или новый со ссылкой на последний закрытый. Хозяина нет — лиду; папки хозяина нет — лиду с его именем.
 type classTicket struct {
 	watcher  string // disk: журнал и учёт
@@ -43,7 +44,7 @@ type classTicket struct {
 	fresh func(closed time.Time, body string) (n int64, text func(prev, redirect string) string, dropped string)
 }
 
-// classTicket — тикет или заметка; ошибка — tk не ответил или упал.
+// classTicket — тикет или заметка; ошибка — tk упал или ответил непонятно, либо письмо с заметкой не дошло.
 func (a *app) classTicket(ctx context.Context, t classTicket) error {
 	who := t.owner
 	if who == "" {
@@ -125,9 +126,25 @@ func (a *app) classTrackedTicket(t classTicket, who, redirect string, res tkSign
 // когда у класса был закрытый тикет.
 type tkSignalResult struct{ outcome, slug, path string }
 
+// noteArg — заметка, которую tk примет: он отказывает на управляющих знаках и битом UTF-8 (бывают в именах файлов), а
+// ядро — на аргументе от 128 КиБ. Отказ оставил бы находки без тикета навсегда: заметка идёт и с --text.
+func noteArg(note string) string {
+	const limit = 32 << 10
+	note = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Zl, unicode.Zp) {
+			return unicode.ReplacementChar
+		}
+		return r
+	}, note) // битые байты Map тоже меняет на ReplacementChar
+	if len(note) <= limit {
+		return note
+	}
+	return strings.ToValidUTF8(note[:limit], "") + "… (обрезано)"
+}
+
 // tkSignal — заметка в открытый тикет класса; text — новый тикет, если открытого нет (nil — не заводить).
 func tkSignal(ctx context.Context, t classTicket, dir string, text io.Reader) (tkSignalResult, error) {
-	args := []string{"signal", t.base, "--note", t.note, "--by", "aguard"}
+	args := []string{"signal", t.base, "--note", noteArg(t.note), "--by", "aguard"}
 	if text != nil {
 		args = append(args, "--text", "-", "--title", t.title, "--prio", "MED", "--diff", "HUNT")
 	}

@@ -2,10 +2,15 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/aiseeq/aguard/internal/activity"
 )
 
 func TestClassTicketSignalSecondStepOutcomes(t *testing.T) {
@@ -42,7 +47,7 @@ func TestClassTicketSignalSecondStepOutcomes(t *testing.T) {
 }
 
 func TestClassTicketSignalMalformedFirstResponseStops(t *testing.T) {
-	for _, response := range []string{"", "mystery disk-grew /tmp/ticket.md", "none disk-grew"} {
+	for _, response := range []string{"", "mystery disk-grew /tmp/ticket.md", "none disk-grew", "none disk-grew docs/tasks/x.md"} {
 		t.Run(strings.ReplaceAll(response, " ", "_"), func(t *testing.T) {
 			a, _ := diskRouteApp(t)
 			tk, calls := fakeTk(t, t.TempDir(), `[]`)
@@ -104,5 +109,66 @@ func TestClassTicketSignalNothingCreatedIsError(t *testing.T) {
 	if err == nil {
 		b, _ := os.ReadFile(calls)
 		t.Fatalf("тикета нет, а ошибки нет:\n%s", b)
+	}
+}
+
+// Учёт пишет исход и slug из ответа tk: номер серии виден в отчёте, а отсеянные находки в число не входят.
+func TestClassTicketSignalActivity(t *testing.T) {
+	for outcome, kind := range map[string]string{"created": "ticket_new", "noted": "ticket_note", "tracked": "ticket_note_letter"} {
+		t.Run(outcome, func(t *testing.T) {
+			a, _ := diskRouteApp(t)
+			liveNamed(t, a, "lead")
+			a.act = activity.New(filepath.Join(a.home, "act"), time.Now())
+			tk, _ := fakeTk(t, t.TempDir(), `[{"slug":"disk-grew-2","status":"готово"}]`)
+			prev := filepath.Join(a.home, "docs/tasks/disk-grew-2.md")
+			if err := os.MkdirAll(filepath.Dir(prev), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(prev, []byte("# Рост\n\nСтатус: готово\n\n## Журнал\n- 2026-12-01 10:00 готово — lead\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			answer := outcome + " disk-grew-3 " + filepath.Join(a.home, "docs/tasks/disk-grew-3.md") + "\n"
+			if err := os.WriteFile(filepath.Join(filepath.Dir(tk), "signal-text"), []byte(answer), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			text := func(string, string) string { return "новая находка\n" }
+			if err := a.classTicket(context.Background(), classTicket{watcher: "disk", owner: "lead", lead: "lead", tk: tk,
+				base: "disk-grew", note: "заметка", title: "Рост", count: 5, unit: "records", text: text,
+				fresh: func(time.Time, string) (int64, func(string, string) string, string) {
+					return 2, text, "три пути"
+				}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.act.Flush(time.Now(), activityKeep); err != nil {
+				t.Fatal(err)
+			}
+			got := map[string]string{}
+			if _, err := activity.NewStore(filepath.Join(a.home, "act")).Read(time.Time{}, func(r *activity.Record) {
+				got[r.Kind] = fmt.Sprintf("%s %s %d", r.What, r.Target, r.Max)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if got[kind] != "disk-grew-3 lead 2" || got["ticket_old_series"] != "disk-grew-2 lead 3" {
+				t.Fatalf("учёт: %v, ждали %s", got, kind)
+			}
+		})
+	}
+}
+
+// Имя файла с переводом строки, битым UTF-8 и очень длинная заметка не лишают находку тикета.
+func TestNoteArg(t *testing.T) {
+	if got := noteArg("рост ~/a\nb\x1b/\xff\u2028; всё"); got != "рост ~/a\uFFFDb\uFFFD/\uFFFD\uFFFD; всё" {
+		t.Errorf("знаки: %q", got)
+	}
+	plain := "aguard disk: ещё 1: ~/папка (1 ГБ);"
+	if got := noteArg(plain); got != plain {
+		t.Errorf("обычная заметка изменилась: %q", got)
+	}
+	got := noteArg("я" + strings.Repeat("ab", 100_000))
+	if len(got) > 33<<10 || !strings.HasSuffix(got, "… (обрезано)") {
+		t.Errorf("длинная: %d байт", len(got))
+	}
+	if got := noteArg("a" + strings.Repeat("я", 100_000)); !utf8.ValidString(got) {
+		t.Error("обрезана посреди буквы")
 	}
 }

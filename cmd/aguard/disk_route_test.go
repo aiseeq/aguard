@@ -504,7 +504,7 @@ func (r *traceRound) traceLines() int {
 	return strings.Count(r.log.String(), " trace ")
 }
 
-// sent — сколько раз tk завёл тикет или записал заметку.
+// sent — сколько раз tk завёл тикет.
 func (r *traceRound) sent() int {
 	b, err := os.ReadFile(r.calls)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -1368,7 +1368,7 @@ func TestDiskForecastLetterGrewOnly(t *testing.T) {
 	}
 }
 
-// Общий исполнитель classTicket (io и disk): новый тикет — текстом через stdin (`--text -`); хозяин — лид — тикет в
+// Исполнитель classTicket: новый тикет — текстом через stdin (`--text -`); хозяин — лид — тикет в
 // домашней папке без пометки «папка хозяина не найдена».
 func TestClassTicketLeadHomeTextStdin(t *testing.T) {
 	a, _ := diskRouteApp(t)

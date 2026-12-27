@@ -64,6 +64,9 @@ func TestAppendToCompressedDay(t *testing.T) {
 	if _, err := st.Read(day1.Add(-time.Hour), func(r *rec) { got = append(got, r.N) }); err != nil || !slices.Equal(got, []int{1, 2}) {
 		t.Errorf("после двух сжатий: %v, %v", got, err)
 	}
+	if entries, err := os.ReadDir(st.Dir); err != nil || len(entries) != 1 {
+		t.Errorf("в папке, кроме сжатого дня, остались файлы: %v, %v", entries, err)
+	}
 }
 
 func TestPruneKeepsRecentAndForeign(t *testing.T) {
