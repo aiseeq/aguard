@@ -241,7 +241,6 @@ func TestSelinuxContainerNotFound(t *testing.T) {
 			for _, pid := range d.victims {
 				d.deny("postgres", pid)
 			}
-			d.deny("postgres", 1<<30)
 			l := d.sent(1)[0]
 			has(t, l.msg, tc.why, "Хозяин не найден", "sudo restorecon -vF /dev/shm")
 			if l.to != "lead" || !alive(root) {
@@ -291,5 +290,83 @@ func TestSelinuxContainerSurvives(t *testing.T) {
 	has(t, l.msg, "НЕ остановлен", "permission denied", "docker kill laughing_chatelet")
 	if l.to != "demo-master" || strings.Contains(l.msg, "laughing_chatelet остановлен") {
 		t.Errorf("письмо %s: %s", l.to, l.msg)
+	}
+}
+
+// Живой docker run без имени и команды подходит любому контейнеру своего образа. Позже созданный чужой ему не
+// приписывается: ни команда, ни чужой контейнер не остановлены.
+func TestSelinuxContainerSameImage(t *testing.T) {
+	t.Parallel()
+	const foreignLabel = "system_u:object_r:container_file_t:s0:c5,c6"
+	for name, tc := range map[string]struct {
+		run            string
+		cmd            []string
+		own, foreign   string
+		later          time.Duration
+		killed         []string
+		commandStopped bool
+	}{
+		"метка чужого, через час":            {"docker run --rm pg:v1", nil, foreignLabel, playwrightLabel, time.Hour, nil, false},
+		"метка чужого, через секунду":        {"docker run --rm pg:v1", nil, foreignLabel, playwrightLabel, time.Second, nil, false},
+		"метка чужого, та же команда":        {"docker run --rm pg:v1 sleep 9", []string{"sleep", "9"}, foreignLabel, playwrightLabel, time.Hour, nil, false},
+		"метка своего, чужой не сосед":       {"docker run --rm pg:v1", nil, playwrightLabel, foreignLabel, time.Second, []string{"own"}, true},
+		"своего ещё нет, чужой через минуту": {"docker run --rm pg:v1", nil, "", playwrightLabel, time.Minute, nil, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			d := newDockerRig(t, selinuxSession)
+			root := d.startDocker(t, tc.run)[0]
+			now := time.Now()
+			if tc.own != "" {
+				d.all = append(d.all, selinux.Container{ID: "own", Name: "brave_tesla", Image: "pg:" + d.tag, Cmd: tc.cmd, Created: now, Running: true, MountLabel: tc.own})
+			}
+			d.all = append(d.all, selinux.Container{ID: "foreign", Name: "shop-pg", Image: "pg:" + d.tag, Cmd: tc.cmd, Created: now.Add(tc.later), Running: true, MountLabel: tc.foreign})
+			d.start()
+			d.deny("postgres", d.victims[0])
+			d.sent(1)
+			if alive(root) == tc.commandStopped || !slices.Equal(d.killed, tc.killed) {
+				t.Errorf("команда жива: %v, остановлены контейнеры %v", alive(root), d.killed)
+			}
+		})
+	}
+}
+
+// Два быстрых контейнера исчезли до разбора: об отказе второго тоже приходит письмо.
+func TestSelinuxVanishedContainersBothReported(t *testing.T) {
+	t.Parallel()
+	r := newSelinuxRig(t, selinuxSession, nil)
+	r.start()
+	for i, level := range []string{"s0:c1,c2", "s0:c3,c4"} {
+		record := r.record("postgres", 1<<30+i, time.Now())
+		record = strings.ReplaceAll(record, "system_u:system_r:postgresql_t:s0", "system_u:system_r:container_t:"+level)
+		r.write(strings.ReplaceAll(record, playwrightLabel, "unconfined_u:object_r:cache_home_t:s0"))
+		has(t, r.sent(i + 1)[i].msg, level, "в docker уже нет", "завершился до обработки")
+	}
+}
+
+// docker ответил не с первого раза: следующий отказ после паузы ищет виновника снова.
+func TestSelinuxContainerFoundLater(t *testing.T) {
+	t.Parallel()
+	d := newDockerRig(t, selinuxSession)
+	root := d.startDocker(t, playwrightRun)[0]
+	d.start()
+	d.deny("postgres", d.victims[0])
+	d.sent(1)
+	done := make(chan struct{})
+	d.w.results <- func() { // состояние наблюдателя меняет только его горутина
+		d.w.pending++
+		for _, l := range d.w.cases.labels {
+			l.again = time.Time{}
+		}
+		close(done)
+	}
+	<-done
+	d.mu.Lock()
+	d.all = []selinux.Container{d.playwright(nil)}
+	d.mu.Unlock()
+	d.deny("postgres", d.victims[0])
+	has(t, d.sent(2)[1].msg, "Контейнер laughing_chatelet остановлен")
+	if alive(root) {
+		t.Error("команда жива")
 	}
 }

@@ -121,7 +121,26 @@ func (r *dockerRun) creates(c *Container) bool {
 	return !r.run.Detach && r.run.Image == c.Image &&
 		(r.run.Name == "" || r.run.Name == c.Name) &&
 		(len(r.run.Cmd) == 0 || slices.Equal(r.run.Cmd, c.Cmd)) &&
-		!r.born.After(c.Created.Add(createSlack))
+		!r.born.After(c.Created.Add(createSlack)) &&
+		(r.run.Name != "" || len(r.run.Cmd) > 0 || c.Created.Sub(r.born) <= runCreate) // одного образа без близкого времени мало
+}
+
+// createdBy — вызовы docker run по id контейнера. Вызов создаёт один контейнер, и это самый ранний из подходящих: позже
+// такой же мог поднять кто угодно.
+func createdBy(runs []dockerRun, all []Container) map[string][]dockerRun {
+	out := map[string][]dockerRun{}
+	for i := range runs {
+		var first *Container
+		for j := range all {
+			if c := &all[j]; runs[i].creates(c) && (first == nil || c.Created.Before(first.Created)) {
+				first = c
+			}
+		}
+		if first != nil {
+			out[first.ID] = append(out[first.ID], runs[i])
+		}
+	}
+	return out
 }
 
 // dockerRuns — живые `docker run` машины.
@@ -163,26 +182,16 @@ func (f *Finder) dockerRuns() ([]dockerRun, error) {
 	return out, nil
 }
 
-// starter — команда агента, чей живой `docker run` создал контейнер c. Command пуст — останавливать нельзя, причина в
+// starter — команда агента, чей живой `docker run` создал контейнер c; fit — подходящие вызовы. Command пуст — останавливать нельзя, причина в
 // Why; Unit при этом может быть известен.
-func (f *Finder) starter(c *Container, runs []dockerRun) Origin {
+func (f *Finder) starter(c *Container, fit []dockerRun) Origin {
 	switch {
 	case !c.Running:
 		return Origin{Why: "он уже не работает"}
 	case c.Restart != "" && c.Restart != "no":
 		return Origin{Why: "он долгоживущий, docker сам его перезапускает (" + c.Restart + ")"}
 	}
-	var fit, near []dockerRun
-	for i := range runs {
-		if !runs[i].creates(c) {
-			continue
-		}
-		fit = append(fit, runs[i])
-		if c.Created.Sub(runs[i].born) <= runCreate {
-			near = append(near, runs[i])
-		}
-	}
-	if len(fit) > 1 && len(near) > 0 {
+	if near := slices.DeleteFunc(slices.Clone(fit), func(r dockerRun) bool { return c.Created.Sub(r.born) > runCreate }); len(near) > 0 {
 		fit = near
 	}
 	if len(fit) == 0 {
@@ -205,8 +214,9 @@ func (f *Finder) starter(c *Container, runs []dockerRun) Origin {
 // Blame ищет виновника отказа d по метке: контейнер, чьи категории в ней стоят, и команду агента, запустившую его. o —
 // что дал поиск по самому процессу; он здесь пострадавший, и его не останавливают. Подходят два контейнера — виноват
 // созданный позже: сменил метку или пришёл к чужим файлам он.
+//
+// Контейнер не нашёлся — o остаётся как есть, только с причиной.
 func (f *Finder) Blame(o Origin, d Denial, all []Container) Origin {
-	o.Unknown, o.Ended = false, nil
 	var c *Container
 	levels := d.Levels()
 	for i := range all {
@@ -221,10 +231,11 @@ func (f *Finder) Blame(o Origin, d Denial, all []Container) Origin {
 	victim := o.Process
 	runs, err := f.dockerRuns()
 	if err != nil {
-		o.Container, o.Why = c, fmt.Sprintf("кто запустил контейнер %s, не выяснено: %v", c.Name, err)
+		o.Container, o.Unknown, o.Ended, o.Why = c, false, nil, fmt.Sprintf("кто запустил контейнер %s, не выяснено: %v", c.Name, err)
 		return o
 	}
-	o = f.starter(c, runs)
+	created := createdBy(runs, all)
+	o = f.starter(c, created[c.ID])
 	o.Process, o.Container, o.Unknown = victim, c, false
 	if o.Command == nil {
 		o.Ended = nil
@@ -236,7 +247,7 @@ func (f *Finder) Blame(o Origin, d Denial, all []Container) Origin {
 		if all[i].ID == c.ID {
 			continue
 		}
-		if s := f.starter(&all[i], runs); s.Command != nil && *s.Command == *o.Command {
+		if s := f.starter(&all[i], created[all[i].ID]); s.Command != nil && *s.Command == *o.Command {
 			o.Containers = append(o.Containers, all[i])
 		}
 	}

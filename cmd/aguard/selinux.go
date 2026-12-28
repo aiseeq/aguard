@@ -37,6 +37,8 @@ const (
 	// selinuxRunGap — отказы, между которыми прошло больше, в одну серию бойца не складываются. За 08–22.12.2026
 	// паузы внутри лавины k.test доходили до 8,9 с, а между отдельными случаями одной программы — от 35 часов.
 	selinuxRunGap = time.Minute
+	// selinuxLabelRetry — столько не спрашивать docker о метке, контейнер которой не нашёлся: отказы бывают лавиной.
+	selinuxLabelRetry = 10 * time.Second
 )
 
 // selinuxSource — поток журнала: после курсора, а без него — с момента since.
@@ -86,10 +88,14 @@ type selinuxCases struct {
 	labels map[string]*selinuxLabel // метка контейнера в отказе → чья она
 }
 
-// selinuxLabel — метка контейнера; series пуста — виновник ещё ищется, и отказы ждут в held.
+// selinuxLabel — метка контейнера. Виновник ищется в своей горутине, и отказы ждут его в held; найден контейнер — все они
+// в series; не найден — причина в why, и до again docker о метке не спрашивается.
 type selinuxLabel struct {
-	series *selinuxSeries
-	held   []selinuxHeld
+	series    *selinuxSeries
+	searching bool
+	held      []selinuxHeld
+	why       string
+	again     time.Time
 }
 
 type selinuxHeld struct {
@@ -398,48 +404,58 @@ func (w *selinuxWatch) count(ctx context.Context, s *selinuxSeries, d selinux.De
 func (w *selinuxWatch) blame(ctx context.Context, label string, h selinuxHeld) {
 	l := w.cases.labels[label]
 	if l == nil {
-		l = &selinuxLabel{held: []selinuxHeld{h}}
+		l = &selinuxLabel{}
 		w.cases.labels[label] = l
+	}
+	switch {
+	case l.series != nil:
+		w.cases.byPID[h.denial.PID] = selinuxCulprit{series: l.series, process: h.origin.Process, before: l.series.count}
+		w.count(ctx, l.series, h.denial, time.Now())
+	case l.searching:
+		l.held = append(l.held, h)
+	case time.Now().Before(l.again):
+		w.unblamed(ctx, h, l.why)
+	default:
+		l.searching, l.held = true, []selinuxHeld{h}
 		w.async(func() func() {
-			all, err := w.docker.containers(context.WithoutCancel(ctx))
 			o := h.origin
-			if err == nil {
-				o = w.finder.Blame(h.origin, h.denial, all)
+			if all, err := w.docker.containers(context.WithoutCancel(ctx)); err == nil {
+				o = w.finder.Blame(o, h.denial, all)
 			} else {
-				o.Why, o.Unknown, o.Ended = "в отказе метка контейнера, но docker не ответил, чья она: "+err.Error(), false, nil
+				o.Why = "в отказе метка контейнера, но docker не ответил, чья она: " + err.Error()
 			}
 			return func() { w.blamed(ctx, label, l, o) }
 		})
-		return
 	}
-	if l.series == nil {
-		l.held = append(l.held, h)
-		return
-	}
-	w.cases.byPID[h.denial.PID] = selinuxCulprit{series: l.series, process: h.origin.Process, before: l.series.count}
-	w.count(ctx, l.series, h.denial, time.Now())
 }
 
 // blamed разбирает отказы, дождавшиеся поиска виновника o.
 func (w *selinuxWatch) blamed(ctx context.Context, label string, l *selinuxLabel, o selinux.Origin) {
 	held := l.held
-	l.held = nil
-	own := label
-	if o.Container == nil { // чей контейнер, неизвестно: серия общая с другими отказами этой программы
-		own = ""
+	l.searching, l.held = false, nil
+	if o.Container == nil {
+		l.why, l.again = o.Why, time.Now().Add(selinuxLabelRetry)
+		for i := range held {
+			w.unblamed(ctx, held[i], l.why)
+		}
+		return
 	}
 	for i := range held {
 		now := time.Now()
 		o.Process = held[i].origin.Process
-		s := w.place(ctx, held[i].denial, o, own, now)
-		if s == nil {
-			continue
+		if s := w.place(ctx, held[i].denial, o, label, now); s != nil {
+			l.series = s
+			w.count(ctx, s, held[i].denial, now)
 		}
-		l.series = s
-		w.count(ctx, s, held[i].denial, now)
 	}
-	if l.series == nil {
-		delete(w.cases.labels, label)
+}
+
+// unblamed — контейнер по метке не найден: отказ разбирается, как любой другой не из команд агента.
+func (w *selinuxWatch) unblamed(ctx context.Context, h selinuxHeld, why string) {
+	now := time.Now()
+	h.origin.Why = why + "; " + h.origin.Why
+	if s := w.place(ctx, h.denial, h.origin, "", now); s != nil {
+		w.count(ctx, s, h.denial, now)
 	}
 }
 
@@ -751,6 +767,7 @@ func (w *selinuxWatch) tick(now time.Time) {
 			w.close(s)
 		}
 	}
+	maps.DeleteFunc(w.cases.labels, func(_ string, l *selinuxLabel) bool { return l.series == nil && !l.searching && now.After(l.again) })
 	for job, f := range w.fighters {
 		if !f.removing && now.Sub(f.stopEnd) > w.cfg.FighterRepeat.D() && now.Sub(f.removed) > selinuxStoppedGap {
 			delete(w.fighters, job)
