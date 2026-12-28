@@ -17,14 +17,15 @@ func TestCheck(t *testing.T) {
 		name  string
 		state State
 		raw   []byte
-		want  bool
+		want  string // причина; пусто — всё в порядке
 	}{
-		{"fresh and idle", state, nil, false},
-		{"old heartbeat", State{Heartbeat: now.Add(-11 * time.Minute), PID: 123}, nil, true},
-		{"old row with lag", State{Heartbeat: now, LastRowAt: now.Add(-11 * time.Minute), LagBytes: 1, PID: 123}, nil, true},
-		{"idle despite old row", state, nil, false},
-		{"dead pid", State{Heartbeat: now, PID: 456}, nil, true},
-		{"broken JSON", State{}, []byte("{"), true},
+		{"fresh and idle", state, nil, ""},
+		{"old heartbeat", State{Heartbeat: now.Add(-11 * time.Minute), PID: 123}, nil, "heartbeat старше max_age"},
+		{"after boot: old heartbeat, dead pid", State{Heartbeat: now.Add(-time.Hour), PID: 456}, nil, "процесс pid 456 отсутствует"},
+		{"old row with lag", State{Heartbeat: now, LastRowAt: now.Add(-11 * time.Minute), LagBytes: 1, PID: 123}, nil, "есть lag, last_row_at старше max_age"},
+		{"idle despite old row", state, nil, ""},
+		{"dead pid", State{Heartbeat: now, PID: 456}, nil, "процесс pid 456 отсутствует"},
+		{"broken JSON", State{}, []byte("{"), "битый JSON состояния: unexpected end of JSON input"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -32,9 +33,9 @@ func TestCheck(t *testing.T) {
 			if raw == nil {
 				raw = encoded(tt.state)
 			}
-			got, _ := Check(raw, now, 10*time.Minute)
-			if got != tt.want {
-				t.Fatalf("Check() = %t, want %t", got, tt.want)
+			stuck, reason := Check(raw, now, 10*time.Minute)
+			if stuck != (tt.want != "") || reason != tt.want {
+				t.Fatalf("Check() = %t, %q, want %q", stuck, reason, tt.want)
 			}
 		})
 	}

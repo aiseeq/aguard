@@ -36,6 +36,10 @@ func Check(state []byte, now time.Time, maxAge time.Duration) (bool, string) {
 	if err := json.Unmarshal(state, &s); err != nil {
 		return true, fmt.Sprintf("битый JSON состояния: %v", err)
 	}
+	// First: after a boot the file is old and its process is gone, and only this reason gives the producer grace to start.
+	if s.PID <= 0 || !PIDAlive(s.PID) {
+		return true, fmt.Sprintf("процесс pid %d отсутствует", s.PID)
+	}
 	if s.Heartbeat.IsZero() || now.Sub(s.Heartbeat) > maxAge {
 		return true, "heartbeat старше max_age"
 	}
@@ -44,9 +48,6 @@ func Check(state []byte, now time.Time, maxAge time.Duration) (bool, string) {
 	}
 	if s.LagBytes > 0 && (s.LastRowAt.IsZero() || now.Sub(s.LastRowAt) > maxAge) {
 		return true, "есть lag, last_row_at старше max_age"
-	}
-	if s.PID <= 0 || !PIDAlive(s.PID) {
-		return true, fmt.Sprintf("процесс pid %d отсутствует", s.PID)
 	}
 	return false, ""
 }
