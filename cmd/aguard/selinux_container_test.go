@@ -1,0 +1,295 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/aiseeq/aguard/internal/selinux"
+	"github.com/aiseeq/aguard/internal/testutil"
+	"github.com/aiseeq/akit/v2/proc"
+)
+
+const (
+	playwrightRun   = "docker run --rm --network host --ipc host playwright:v1 node cli.js test"
+	playwrightLabel = "system_u:object_r:container_file_t:s0:c1022,c1023" // из записи отказа postgres 28.12.2026 13:40
+)
+
+// dockerRig — подставной docker: контейнеры из списка, kill их останавливает. Клиент `docker run` — настоящий процесс с
+// именем docker и такой же командной строкой, пострадавшая служба — тоже процесс, но вне cgroup агентов.
+type dockerRig struct {
+	*selinuxRig
+	victims []int
+	tag     string // метка образов этого теста вместо v1: /proc общий, и параллельные тесты нашли бы docker run друг друга
+
+	mu     sync.Mutex
+	all    []selinux.Container
+	killed []string
+	stuck  bool // kill не помогает
+}
+
+var dockerImages atomic.Int64
+
+func newDockerRig(t *testing.T, unit string) *dockerRig {
+	t.Helper()
+	d := &dockerRig{selinuxRig: newSelinuxRig(t, unit, nil), tag: "v" + strconv.FormatInt(dockerImages.Add(1), 10)}
+	for range 3 {
+		tree := testutil.StartAgentTree(t, "sleep 88; true")
+		root, _, pid := selinuxCommand(t, tree.Commands[0])
+		t.Cleanup(func() { stopSelinuxTest(d.selinuxRig, tree.Commands[0], root.Start) })
+		d.victims = append(d.victims, pid)
+	}
+	agent := d.w.finder.Cgroup
+	d.w.finder.Cgroup = func(pid int) (string, error) {
+		if slices.Contains(d.victims, pid) {
+			return "/system.slice/postgresql.service", nil
+		}
+		return agent(pid)
+	}
+	d.w.finder.Tmpfs = func() ([]string, error) { return []string{"/dev/shm", "/tmp"}, nil } // в песочнице их может не быть
+	d.w.finder.Label = func(string) (string, error) { return "system_u:object_r:tmpfs_t:s0", nil }
+	d.w.docker.list = func(context.Context) ([]selinux.Container, error) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return slices.Clone(d.all), nil
+	}
+	d.w.docker.kill = func(_ context.Context, id string) error {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.killed = append(d.killed, id)
+		if d.stuck {
+			return errors.New("permission denied")
+		}
+		for i := range d.all {
+			d.all[i].Running = d.all[i].Running && d.all[i].ID != id
+		}
+		return nil
+	}
+	return d
+}
+
+// dockerCommand — команда агента, в которой работает `docker run`: программа docker с командной строкой line.
+func dockerCommand(t *testing.T, line string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Symlink("/bin/bash", filepath.Join(dir, "docker")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "run"), []byte("sleep 89; true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return "cd " + dir + " && PATH=" + dir + ":$PATH; " + line + "; true"
+}
+
+// startDocker запускает команды одного агента и ждёт в каждой её docker run.
+func (d *dockerRig) startDocker(t *testing.T, lines ...string) (roots []selinux.Process) {
+	t.Helper()
+	var commands []string
+	for _, l := range lines {
+		commands = append(commands, dockerCommand(t, strings.ReplaceAll(l, ":v1", ":"+d.tag)))
+	}
+	for _, root := range testutil.StartAgentTree(t, commands...).Commands {
+		var st proc.Stat
+		for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			st, _ = proc.ReadStat("/proc", root)
+			if st.Sid == root && childNamed(root, "docker") {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("в команде %d нет docker run", root)
+			}
+		}
+		t.Cleanup(func() { stopSelinuxTest(d.selinuxRig, root, st.Start) })
+		roots = append(roots, selinux.Process{PID: root, Start: st.Start})
+	}
+	return roots
+}
+
+func childNamed(parent int, comm string) bool {
+	entries, _ := os.ReadDir("/proc")
+	return slices.ContainsFunc(entries, func(e os.DirEntry) bool {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			return false
+		}
+		st, err := proc.ReadStat("/proc", pid)
+		return err == nil && st.Ppid == parent && st.Comm == comm
+	})
+}
+
+func (d *dockerRig) playwright(change func(*selinux.Container)) selinux.Container {
+	c := selinux.Container{ID: "29831881c1d3", Name: "laughing_chatelet", Image: "playwright:" + d.tag, Cmd: []string{"node", "cli.js", "test"},
+		Created: time.Now(), Running: true, Restart: "no", MountLabel: playwrightLabel}
+	if change != nil {
+		change(&c)
+	}
+	return c
+}
+
+func spoiledShm(path string) (string, error) {
+	if path == "/dev/shm" {
+		return playwrightLabel, nil
+	}
+	return "system_u:object_r:tmpfs_t:s0", nil
+}
+
+func alive(p selinux.Process) bool { return selinuxRunning(p.PID, p.Start) }
+
+// Случай 28.12.2026 13:40: контейнер команды агента сменил метку /dev/shm, отказы получает системный Postgres. Команда и
+// контейнер остановлены, Postgres и соседняя команда живы, хозяину и лиду по одному письму, хотя отказы идут дальше.
+func TestSelinuxContainerCulprit(t *testing.T) {
+	t.Parallel()
+	for _, unit := range []string{selinuxSession, selinuxFighter1} {
+		t.Run(unit, func(t *testing.T) {
+			d := newDockerRig(t, unit)
+			roots := d.startDocker(t, playwrightRun, "docker run --rm other:v1")
+			d.all = []selinux.Container{
+				d.playwright(nil),
+				{ID: "eedbc7d960db", Name: "shop-test-pg", Image: "postgres:18", Created: time.Now().Add(-time.Hour), Running: true, Restart: "unless-stopped",
+					MountLabel: "system_u:object_r:container_file_t:s0:c660,c808"},
+			}
+			d.w.finder.Label = spoiledShm
+			d.w.docker.want = func(string) (string, error) { return "system_u:object_r:tmpfs_t:s0", nil }
+			d.start()
+			for _, pid := range d.victims[:2] {
+				d.deny("postgres", pid)
+			}
+			letters := d.sent(2)
+			for range 30 { // метка осталась, и отказы продолжаются
+				d.deny("postgres", d.victims[2])
+			}
+			d.sent(2)
+			if letters[0].to != "demo-master" || letters[1].to != "lead" {
+				t.Errorf("письма: %s, %s", letters[0].to, letters[1].to)
+			}
+			has(t, letters[0].msg, "postgres", "laughing_chatelet", "docker run --rm --network host", "Остановлено", "Контейнер laughing_chatelet остановлен", "--ipc host")
+			has(t, letters[1].msg, "laughing_chatelet", "demo-master", "/dev/shm", "положена system_u:object_r:tmpfs_t:s0", "`sudo restorecon -vF /dev/shm`")
+			if alive(roots[0]) || !alive(roots[1]) {
+				t.Error("команда контейнера жива или остановлена соседняя")
+			}
+			for _, pid := range d.victims {
+				if _, err := proc.ReadStat("/proc", pid); err != nil {
+					t.Errorf("пострадавшая служба остановлена: %v", err)
+				}
+			}
+			if !slices.Equal(d.killed, []string{"29831881c1d3"}) || len(d.removed) != 0 {
+				t.Errorf("остановлены контейнеры %v, бойцы %v", d.killed, d.removed)
+			}
+		})
+	}
+}
+
+// Контейнер без команды агента не останавливается: одно письмо лиду с его именем.
+func TestSelinuxContainerWithoutCommand(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		run    string
+		change func(*selinux.Container)
+		why    string
+	}{
+		"клиента нет":           {"docker run --rm other:v1", nil, "живого docker run"},
+		"долгоживущий":          {playwrightRun, func(c *selinux.Container) { c.Restart = "unless-stopped" }, "долгоживущий"},
+		"запущен в фоне":        {"docker run -d playwright:v1 node cli.js test", nil, "живого docker run"},
+		"другая команда":        {"docker run playwright:v1 node other.js", nil, "живого docker run"},
+		"другое имя":            {"docker run --name box playwright:v1 node cli.js test", nil, "живого docker run"},
+		"создан раньше клиента": {playwrightRun, func(c *selinux.Container) { c.Created = c.Created.Add(-time.Minute) }, "живого docker run"},
+		"завершился":            {playwrightRun, func(c *selinux.Container) { c.Running = false }, "уже не работает"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			d := newDockerRig(t, selinuxSession)
+			root := d.startDocker(t, tc.run)[0]
+			d.all = []selinux.Container{d.playwright(tc.change)}
+			d.start()
+			for _, pid := range d.victims {
+				d.deny("postgres", pid)
+			}
+			l := d.sent(1)[0]
+			if l.to != "lead" {
+				t.Errorf("письмо %s", l.to)
+			}
+			has(t, l.msg, "laughing_chatelet", "Ничего не остановлено", tc.why)
+			if !alive(root) || len(d.killed) != 0 {
+				t.Errorf("команда жива: %v, остановлены контейнеры %v", alive(root), d.killed)
+			}
+		})
+	}
+}
+
+// Контейнера уже нет или docker не ответил: письмо лиду с испорченным путём, никто не остановлен.
+func TestSelinuxContainerNotFound(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		err error
+		why string
+	}{"исчез": {nil, "s0:c1022,c1023 в docker уже нет"}, "docker не ответил": {errors.New("timeout"), "docker не ответил"}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			d := newDockerRig(t, selinuxSession)
+			d.w.docker.list = func(context.Context) ([]selinux.Container, error) { return nil, tc.err }
+			d.w.finder.Label = spoiledShm
+			root := d.startDocker(t, playwrightRun)[0]
+			d.start()
+			for _, pid := range d.victims {
+				d.deny("postgres", pid)
+			}
+			d.deny("postgres", 1<<30)
+			l := d.sent(1)[0]
+			has(t, l.msg, tc.why, "Хозяин не найден", "sudo restorecon -vF /dev/shm")
+			if l.to != "lead" || !alive(root) {
+				t.Errorf("письмо %s, команда жива: %v", l.to, alive(root))
+			}
+		})
+	}
+}
+
+// Одинаковые docker run двух команд: чей контейнер, неясно, и ни одна не остановлена.
+func TestSelinuxContainerAmbiguous(t *testing.T) {
+	t.Parallel()
+	d := newDockerRig(t, selinuxSession)
+	roots := d.startDocker(t, playwrightRun, playwrightRun)
+	d.all = []selinux.Container{d.playwright(nil)}
+	d.start()
+	d.deny("postgres", d.victims[0])
+	has(t, d.sent(1)[0].msg, "одинаковых docker run несколько", "laughing_chatelet")
+	if !alive(roots[0]) || !alive(roots[1]) || len(d.killed) != 0 {
+		t.Error("остановлена команда или контейнер")
+	}
+}
+
+// Два контейнера одной команды останавливаются вместе: docker run второго умирает с ней, и позже хозяина не найти.
+func TestSelinuxContainerSiblings(t *testing.T) {
+	t.Parallel()
+	d := newDockerRig(t, selinuxSession)
+	d.startDocker(t, "docker run --name box side:v1 & "+playwrightRun)
+	d.all = []selinux.Container{d.playwright(nil), {ID: "b2", Name: "box", Image: "side:" + d.tag, Created: time.Now(), Running: true}}
+	d.start()
+	d.deny("postgres", d.victims[0])
+	has(t, d.sent(1)[0].msg, "Контейнер laughing_chatelet остановлен", "Контейнер box остановлен")
+	if !slices.Equal(d.killed, []string{"29831881c1d3", "b2"}) {
+		t.Errorf("остановлены %v", d.killed)
+	}
+}
+
+// Контейнер пережил остановку: письмо говорит об этом и даёт команду.
+func TestSelinuxContainerSurvives(t *testing.T) {
+	t.Parallel()
+	d := newDockerRig(t, selinuxSession)
+	d.startDocker(t, playwrightRun)
+	d.all, d.stuck = []selinux.Container{d.playwright(nil)}, true
+	d.start()
+	d.deny("postgres", d.victims[0])
+	l := d.sent(1)[0]
+	has(t, l.msg, "НЕ остановлен", "permission denied", "docker kill laughing_chatelet")
+	if l.to != "demo-master" || strings.Contains(l.msg, "laughing_chatelet остановлен") {
+		t.Errorf("письмо %s: %s", l.to, l.msg)
+	}
+}

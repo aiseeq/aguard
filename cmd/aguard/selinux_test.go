@@ -89,6 +89,14 @@ func newSelinuxRig(t *testing.T, unit string, change func(*selinux.Config)) *sel
 		r.mu.Unlock()
 		return rd, nil
 	}
+	r.w.docker = selinuxDocker{
+		list: func(context.Context) ([]selinux.Container, error) { return nil, nil },
+		kill: func(_ context.Context, id string) error {
+			t.Errorf("остановка контейнера %s", id)
+			return nil
+		},
+		want: func(string) (string, error) { return "", nil },
+	}
 	r.w.stopFighter = func(_ context.Context, unit string) error {
 		r.mu.Lock()
 		defer r.mu.Unlock()

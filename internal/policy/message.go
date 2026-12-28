@@ -222,7 +222,7 @@ func writeMessageThreshold(b *strings.Builder, c *Config, s *Summary) {
 
 func action(l *Line) string {
 	p := l.Item.Entry.Path
-	q := shellQuote(p)
+	q := ShellQuote(p)
 	if l.Item.Busy {
 		return "не удалять, пока занята"
 	}
@@ -238,7 +238,8 @@ func action(l *Line) string {
 	return "rm -rf " + q + " , если не нужна; нужную — mv " + q + " в scratchpad на диске"
 }
 
-func shellQuote(s string) string {
+// ShellQuote — s одним словом для оболочки.
+func ShellQuote(s string) string {
 	if strings.IndexFunc(s, func(r rune) bool {
 		return !(r == '/' || r == '.' || r == '-' || r == '_' || r == '+' || r == ':' || r == ',' ||
 			(r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'))

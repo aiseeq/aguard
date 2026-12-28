@@ -33,6 +33,19 @@ type Report struct {
 	Told    bool      // причина дописана в вывод команды
 	TellErr error
 	Err     error
+
+	Containers []ContainerStop // контейнеры команды
+}
+
+// ContainerStop — итог остановки контейнера; Err пуст — он больше не работает.
+type ContainerStop struct {
+	Name string
+	Err  error
+}
+
+// Done — от команды и её контейнеров ничего не осталось.
+func (r Report) Done() bool {
+	return !r.Refused() && len(r.Left) == 0 && !slices.ContainsFunc(r.Containers, func(c ContainerStop) bool { return c.Err != nil })
 }
 
 // Refused — остановка не начиналась: дерево не прошло проверку.

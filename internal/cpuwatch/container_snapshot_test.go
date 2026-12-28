@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -49,6 +50,25 @@ func TestDockerRunContainerName(t *testing.T) {
 	} {
 		if got := runContainerName(strings.Fields(line)); got != want {
 			t.Errorf("%s: %q, ждали %q", line, got, want)
+		}
+	}
+}
+
+// Образ и команда контейнера без --name — вызов из случая 28.12.2026 13:40.
+func TestParseDockerRun(t *testing.T) {
+	for line, want := range map[string]DockerRun{
+		"docker run --rm --network host --ipc host --user 1000:1000 -e HOME=/tmp -v /w:/w:ro -w /s img:v1 node cli.js test -g x": {Image: "img:v1", Cmd: []string{"node", "cli.js", "test", "-g", "x"}},
+		"docker run -d img":              {Image: "img", Detach: true},
+		"docker run -itd -p 1:1 img":     {Image: "img", Detach: true},
+		"docker run --detach img":        {Image: "img", Detach: true},
+		"docker run --detach=false img":  {Image: "img"},
+		"docker run -edebug=1 img -d":    {Image: "img", Cmd: []string{"-d"}},
+		"docker run --name box -- img c": {Name: "box", Image: "img", Cmd: []string{"c"}},
+		"docker run --rm":                {},
+	} {
+		got, ok := ParseDockerRun(strings.Fields(line))
+		if !ok || got.Name != want.Name || got.Detach != want.Detach || got.Image != want.Image || !slices.Equal(got.Cmd, want.Cmd) {
+			t.Errorf("%s: %+v, ждали %+v", line, got, want)
 		}
 	}
 }

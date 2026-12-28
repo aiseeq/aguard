@@ -93,30 +93,41 @@ var runSwitches = map[string]bool{
 
 const runShortSwitches = "ditPq"
 
-// runContainerName — имя контейнера, который создаёт клиент docker с аргументами args; пусто — это не `docker run` или
-// имя не задано. Остальные команды (logs, wait, exec, start) хозяина не доказывают: смотреть чужой контейнер может кто
-// угодно. Ключ до run — другой docker (-H, --context), его контейнер не на этой машине.
-func runContainerName(args []string) string {
+// DockerRun — разобранный вызов `docker run`.
+type DockerRun struct {
+	Name   string // --name; пусто — имя выбрал docker
+	Detach bool   // контейнер остаётся работать без клиента
+	Image  string
+	Cmd    []string // команда после образа; пусто — из самого образа
+}
+
+// ParseDockerRun разбирает аргументы клиента docker; ok = false — это не `docker run`. Остальные команды (logs, wait,
+// exec, start) хозяина не доказывают: смотреть чужой контейнер может кто угодно. Ключ до run — другой docker (-H,
+// --context), его контейнер не на этой машине.
+func ParseDockerRun(args []string) (r DockerRun, ok bool) {
 	if len(args) > 2 && args[1] == "container" {
 		args = args[1:]
 	}
 	if len(args) < 2 || args[1] != "run" {
-		return ""
+		return DockerRun{}, false
 	}
-	name := ""
-	for i := 2; i < len(args); i++ {
-		key, ok := strings.CutPrefix(args[i], "--")
-		if !ok {
+	i := 2
+	for ; i < len(args); i++ {
+		key, long := strings.CutPrefix(args[i], "--")
+		if !long {
 			if len(args[i]) < 2 || args[i][0] != '-' { // образ: дальше — команда внутри контейнера
 				break
 			}
 			// Ключи слитно: -it, -itv /a:/b, -v/a:/b.
-			if rest := strings.TrimLeft(args[i][1:], runShortSwitches); len(rest) == 1 {
+			rest := strings.TrimLeft(args[i][1:], runShortSwitches)
+			r.Detach = r.Detach || strings.Contains(strings.TrimSuffix(args[i], rest), "d")
+			if len(rest) == 1 {
 				i++
 			}
 			continue
 		}
 		if key == "" {
+			i++
 			break
 		}
 		key, value, joined := strings.Cut(key, "=")
@@ -125,11 +136,24 @@ func runContainerName(args []string) string {
 				value = args[i]
 			}
 		}
-		if key == "name" {
-			name = value
+		switch key {
+		case "name":
+			r.Name = value
+		case "detach":
+			r.Detach = !joined || value != "false"
 		}
 	}
-	return name
+	if i < len(args) {
+		r.Image, r.Cmd = args[i], args[i+1:]
+	}
+	return r, true
+}
+
+// runContainerName — имя контейнера, который создаёт клиент docker с аргументами args; пусто — это не `docker run` или
+// имя не задано.
+func runContainerName(args []string) string {
+	r, _ := ParseDockerRun(args)
+	return r.Name
 }
 
 // ReadDockerClients — `docker run` среди процессов ps своей машины; ушедшие во время чтения пропускаются.

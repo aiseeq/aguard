@@ -50,6 +50,9 @@ type Origin struct {
 	Ended   *Ended   // команда агента, которая уже завершилась
 	Unknown bool     // чей это процесс, выяснить не удалось
 	Why     string
+
+	Container  *Container  // контейнер, чья метка названа в отказе; Unit и Command — команды, которая его запустила
+	Containers []Container // остановить вместе с командой: все контейнеры, запущенные ею
 }
 
 // Ended — корень завершившейся команды; Born — время его старта.
@@ -69,6 +72,8 @@ type Finder struct {
 	Cgroup func(pid int) (string, error)          // nil — из Root
 	Past   func(pid int) (track.Past, bool)       // слежение за процессами; nil — нет
 	Freeze time.Duration                          // предел заморозки дерева перед SIGKILL; 0 — 500 мс
+	Label  func(path string) (string, error)      // метка SELinux пути; nil — с диска
+	Tmpfs  func() ([]string, error)               // точки монтирования tmpfs; nil — из Root
 	Log    *slog.Logger                           // сбои, которые остановке не мешают; nil — не пишутся
 	signal func(p Process, sig unix.Signal) error // nil — pidfd; подменяется в тестах
 }

@@ -5,6 +5,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/aiseeq/aguard/internal/policy"
 )
 
 // Letter — данные письма об одной серии.
@@ -23,7 +25,18 @@ type Letter struct {
 	Job     string // задание бойца
 	Fighter string // что сделано с бойцом целиком
 	NoStop  bool   // режим alert: остановка выключена настройкой
+	Spoiled []Path // пути хоста с меткой контейнера
 }
+
+// Path — путь хоста, метку которого сменил контейнер.
+type Path struct {
+	Name, Have string
+	Want       string // положенная метка; пусто — не определена
+	Deep       bool   // подключённая папка: docker меняет метку и её содержимому
+}
+
+const containerAdvice = "Уберите то, чем контейнер трогает общее: `--ipc host` меняет метку /dev/shm всей машины, `-v …:Z` — метку самой папки хоста. " +
+	"Память контейнеру даёт `--shm-size`, а файлы — своя новая папка, подключённая с `:z`."
 
 const letterField = 200
 
@@ -44,6 +57,9 @@ func Message(l Letter) string {
 	var b strings.Builder
 	l.writeDenial(&b)
 	l.writeOwner(&b)
+	if c := l.Origin.Container; c != nil {
+		fmt.Fprintf(&b, " Метка в отказе — от контейнера %s (образ %s).", c.Name, cut(c.Image))
+	}
 	stopped := l.writeOutcome(&b)
 	told := l.Report != nil && l.Report.Told
 	if told {
@@ -53,6 +69,10 @@ func Message(l Letter) string {
 		fmt.Fprintf(&b, " Боец %s: %s.", l.Job, l.Fighter)
 	}
 	l.writeAdvice(&b, stopped, told)
+	if l.Origin.Container != nil {
+		b.WriteString(" " + containerAdvice)
+	}
+	l.writeSpoiled(&b)
 	b.WriteString(" Алерты, setroubleshoot и правила SELinux не трогайте. ")
 	if l.Origin.Unknown {
 		b.WriteString("Об отказах других процессов этой программы придёт ещё письмо: чьи они, тоже может быть неизвестно.")
@@ -60,6 +80,34 @@ func Message(l Letter) string {
 		b.WriteString("Повторы этой серии писем не добавят.")
 	}
 	return b.String()
+}
+
+// SpoiledMessage — письмо лиду о метках, которые остались после контейнера; owner — кому ушло письмо о самом отказе.
+func SpoiledMessage(l Letter, owner string) string {
+	var b strings.Builder
+	l.writeDenial(&b)
+	if c := l.Origin.Container; c != nil {
+		fmt.Fprintf(&b, " Метка в отказе — от контейнера %s, его запустила команда агента; письмо о ней ушло %s.", c.Name, owner)
+	}
+	l.writeSpoiled(&b)
+	b.WriteString(" Алерты, setroubleshoot и правила SELinux не трогайте.")
+	return b.String()
+}
+
+func (l *Letter) writeSpoiled(b *strings.Builder) {
+	for _, p := range l.Spoiled {
+		fmt.Fprintf(b, " Испорчена метка пути хоста %s: стоит %s, ", p.Name, p.Have)
+		if p.Want == "" {
+			b.WriteString("положенную определить не удалось.")
+		} else {
+			fmt.Fprintf(b, "положена %s.", p.Want)
+		}
+		flags := "-vF"
+		if p.Deep {
+			flags = "-RvF"
+		}
+		fmt.Fprintf(b, " Отказы продолжатся, пока её не вернут: `sudo restorecon %s %s`.", flags, policy.ShellQuote(p.Name))
+	}
 }
 
 func (l *Letter) writeDenial(b *strings.Builder) {
@@ -121,6 +169,15 @@ func (l *Letter) writeOutcome(b *strings.Builder) (stopped bool) {
 		fmt.Fprintf(b, " Ничего не остановлено: %s.", l.Origin.Why)
 		if l.Origin.Ended != nil && command != "" {
 			fmt.Fprintf(b, " Команда —%s.", command)
+		}
+	}
+	if l.Report != nil {
+		for _, c := range l.Report.Containers {
+			if c.Err == nil {
+				fmt.Fprintf(b, " Контейнер %s остановлен.", c.Name)
+			} else {
+				fmt.Fprintf(b, " Контейнер %s НЕ остановлен: %v. Остановите его сами: `docker kill %s`.", c.Name, c.Err, c.Name)
+			}
 		}
 	}
 	return stopped
