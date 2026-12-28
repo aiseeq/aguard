@@ -478,3 +478,106 @@ func TestSelinuxContainerHeldKeepProcess(t *testing.T) {
 		}
 	})
 }
+
+// Команда держит два docker run, другая — такой же третий. Чей контейнер в отказе, не узнать: ни одна не остановлена, и
+// чужой контейнер не снимается вместе с виновной командой.
+func TestSelinuxContainerRivals(t *testing.T) {
+	t.Parallel()
+	const other = "system_u:object_r:container_file_t:s0:c5,c6"
+	twice := playwrightRun + " & sleep 0.1; " + playwrightRun
+	for name, tc := range map[string]struct {
+		a, b   string
+		box    bool // виновен третий контейнер первой команды, и он бесспорно её
+		waited time.Duration
+	}{
+		"одинаковые":             {a: twice, b: playwrightRun},
+		"с именем и без":         {a: "docker run --name one playwright:v1 & sleep 0.1; docker run playwright:v1", b: "docker run playwright:v1"},
+		"образ долго качался":    {a: twice, b: playwrightRun, waited: time.Minute},
+		"виновен бесспорно свой": {a: "docker run --name box side:v1 & " + twice, b: playwrightRun, box: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			d := newDockerRig(t, selinuxSession)
+			roots := d.startDocker(t, tc.a, tc.b)
+			time.Sleep(400 * time.Millisecond) // запустился и второй
+			now := time.Now().Add(tc.waited)
+			blamed := "foreign"
+			if tc.box {
+				blamed = "box"
+				d.all = append(d.all, selinux.Container{ID: "box", Name: "box", Image: "side:" + d.tag, Created: now, Running: true, MountLabel: playwrightLabel})
+			}
+			for i, id := range []string{"one", "foreign", "two"} {
+				d.all = append(d.all, d.playwright(func(c *selinux.Container) {
+					c.ID, c.Name, c.MountLabel, c.Created = id, id, other, now.Add(time.Duration(i)*50*time.Millisecond)
+					if id == blamed {
+						c.MountLabel = playwrightLabel
+					}
+				}))
+			}
+			d.start()
+			d.deny("postgres", d.victims[0])
+			d.sent(1)
+			var killed []string
+			if tc.box {
+				killed = []string{"box"}
+			}
+			if alive(roots[0]) == tc.box || !alive(roots[1]) || !slices.Equal(d.killed, killed) {
+				t.Errorf("команды живы: %v и %v, остановлены контейнеры %v", alive(roots[0]), alive(roots[1]), d.killed)
+			}
+		})
+	}
+}
+
+// Команда агента полезла в папку чужого работающего контейнера: метка там его, и вернуть прежнюю лиду не предлагается.
+// docker не ответил, чья папка, — в письме просьба сначала проверить.
+func TestSelinuxContainerFolderOfOther(t *testing.T) {
+	t.Parallel()
+	for name, silent := range map[string]bool{"docker ответил": false, "docker молчит": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			d := newDockerRig(t, selinuxSession)
+			root := d.startDocker(t, playwrightRun)[0]
+			folder := []selinux.Mount{{Type: "bind", Source: "/srv/shop"}}
+			d.all = []selinux.Container{
+				d.playwright(func(c *selinux.Container) {
+					c.MountLabel, c.Mounts = "system_u:object_r:container_file_t:s0:c5,c6", []selinux.Mount{{Type: "bind", Source: "/srv/shop/in"}}
+				}),
+				{ID: "shop", Name: "shop-pg", Image: "postgres:18", Created: time.Now().Add(-time.Hour), Running: true, Restart: "unless-stopped", MountLabel: playwrightLabel, Mounts: folder},
+			}
+			d.w.finder.Label = func(path string) (string, error) {
+				if strings.HasPrefix(path, "/srv/shop") {
+					return playwrightLabel, nil
+				}
+				return "system_u:object_r:tmpfs_t:s0", nil
+			}
+			list, confirmed := d.w.docker.list, false
+			d.w.docker.list = func(ctx context.Context) ([]selinux.Container, error) {
+				all, err := list(ctx)
+				if silent && confirmed {
+					return nil, errors.New("docker занят")
+				}
+				confirmed = !selinux.Running(all, "29831881c1d3") // остановку контейнера docker ещё подтверждает
+				return all, err
+			}
+			d.w.docker.want = func(string) (string, error) { return "system_u:object_r:var_t:s0", nil }
+			d.start()
+			d.write(strings.ReplaceAll(d.record("postgres", d.victims[0], time.Now()), "system_u:system_r:postgresql_t:s0", "system_u:system_r:container_t:s0:c5,c6"))
+			if silent {
+				for _, l := range d.sent(2) {
+					if l.to == "lead" {
+						has(t, l.msg, "restorecon -RvF /srv/shop/in", "Сначала проверьте", "docker не ответил")
+					}
+				}
+				return
+			}
+			for _, l := range d.sent(1) {
+				if strings.Contains(l.msg, "restorecon") {
+					t.Errorf("совет отнимает папку у shop-pg: %s", l.msg)
+				}
+			}
+			if alive(root) || !slices.Equal(d.killed, []string{"29831881c1d3"}) {
+				t.Errorf("команда жива: %v, остановлены %v", alive(root), d.killed)
+			}
+		})
+	}
+}

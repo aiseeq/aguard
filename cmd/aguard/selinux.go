@@ -856,12 +856,19 @@ func (w *selinuxWatch) deliver(l selinux.Letter, cfg selinux.Config, owned *bool
 func (w *selinuxWatch) spoiled(l *selinux.Letter) []selinux.Path {
 	var out []selinux.Path
 	c := l.Origin.Container
-	works := c != nil && c.Running && (l.Report == nil || !l.Report.Done())
-	for _, name := range w.finder.Spoiled(l.First, c) {
-		if works && c.Holds(name) { // прежняя метка отняла бы у него его же файлы
+	names := w.finder.Spoiled(l.First, c)
+	if len(names) == 0 {
+		return nil
+	}
+	all, unsure := w.docker.containers(context.Background()) // заново: команду и её контейнеры уже остановили
+	if unsure != nil {
+		w.a.warn("selinux", "чьи папки испорчены", "err", unsure)
+	}
+	for _, name := range names {
+		if selinux.Needed(all, l.First, name) {
 			continue
 		}
-		p := selinux.Path{Name: name, Have: l.First.TContext, Deep: c.Binds(name)}
+		p := selinux.Path{Name: name, Have: l.First.TContext, Deep: c.Binds(name), Unsure: unsure != nil}
 		want, err := w.docker.want(name)
 		if err != nil {
 			w.a.warn("selinux", "положенная метка", "path", name, "err", err)

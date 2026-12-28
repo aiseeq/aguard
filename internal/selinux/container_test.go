@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/aiseeq/aguard/internal/cpuwatch"
 )
 
 func containerLabel(level string) string { return "system_u:object_r:container_file_t:" + level }
@@ -93,6 +95,23 @@ func TestParseContainers(t *testing.T) {
 	for _, bad := range []string{"Error: no such object\n", "{}\n"} {
 		if _, err := ParseContainers(bad); err == nil {
 			t.Errorf("%q разобрана без ошибки", bad)
+		}
+	}
+}
+
+func TestInOrder(t *testing.T) {
+	now := time.Now()
+	run := func(born time.Duration, line ...string) dockerRun {
+		r, ok := cpuwatch.ParseDockerRun(append([]string{"docker", "run"}, line...))
+		if !ok {
+			t.Fatalf("не docker run: %q", line)
+		}
+		return dockerRun{born: now.Add(born), run: r}
+	}
+	got := inOrder([]dockerRun{run(2, "pg"), run(1, "pg"), run(3, "pg", "sleep", "9"), run(4, "--name", "box", "pg")})
+	for i, want := range []time.Duration{4, 3, 1, 2} {
+		if got[i].born.Sub(now) != want {
+			t.Errorf("место %d: вызов %d, нужен %d", i, got[i].born.Sub(now), want)
 		}
 	}
 }

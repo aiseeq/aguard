@@ -70,7 +70,7 @@ func Running(all []Container, id string) bool {
 }
 
 const (
-	// runCreate — столько обычно проходит от старта docker run до создания контейнера; дольше — если скачивался образ.
+	// runCreate — дольше от старта docker run до создания контейнера проходит, только если скачивался образ.
 	runCreate = 10 * time.Second
 	// createSlack — насколько часы docker и время старта процесса расходятся, если системные часы подводили.
 	createSlack = time.Second
@@ -129,11 +129,23 @@ func (r *dockerRun) creates(c *Container) bool {
 		(r.run.Name != "" || len(r.run.Cmd) > 0 || c.Created.Sub(r.born) <= runCreate) // одного образа без близкого времени мало
 }
 
-// Holds — path лежит в папке хоста, подключённой в контейнер.
-func (c *Container) Holds(path string) bool {
-	return c != nil && slices.ContainsFunc(c.Mounts, func(m Mount) bool {
-		return m.Type == "bind" && (m.Source == path || strings.HasPrefix(path, m.Source+"/"))
+// holds — path лежит в папке хоста, подключённой в контейнер.
+func (c *Container) holds(path string) bool {
+	return slices.ContainsFunc(c.Mounts, func(m Mount) bool {
+		return m.Type == "bind" && (m.Source == path || strings.HasPrefix(path, strings.TrimSuffix(m.Source, "/")+"/"))
 	})
+}
+
+// Needed — метка из отказа d на пути path нужна работающему контейнеру: это его папка, и с прежней меткой он потерял бы
+// свои файлы.
+func Needed(all []Container, d Denial, path string) bool {
+	level := levelOf(d.TContext)
+	for i := range all {
+		if c := &all[i]; level != "" && c.Running && c.labelled([]string{level}) && c.holds(path) {
+			return true
+		}
+	}
+	return false
 }
 
 // claim — вызов docker run и команда агента, которой он принадлежит.
@@ -161,12 +173,18 @@ func (r *dockerRun) exact() int {
 	return 0
 }
 
-// claims — вызовы docker run по id контейнера. Вызов создаёт один контейнер, и это самый ранний из подходящих: позже
-// такой же мог поднять кто угодно. Одинаковые вызовы одной команды берут по своему контейнеру, а на вызовы разных команд
-// может прийтись один: тогда чей он, неизвестно.
-func (f *Finder) claims(runs []dockerRun, all []Container) map[string][]*claim {
+// inOrder — вызовы в порядке, в котором они берут контейнеры: сначала точнее назвавшие свой, из равных — ранние.
+func inOrder(runs []dockerRun) []dockerRun {
 	runs = slices.Clone(runs)
 	slices.SortStableFunc(runs, func(a, b dockerRun) int { return cmp.Or(b.exact()-a.exact(), a.born.Compare(b.born)) })
+	return runs
+}
+
+// claims — вызовы docker run по id контейнера. Вызов создаёт один контейнер, и это самый ранний из подходящих: позже
+// такой же мог поднять кто угодно. Одинаковые вызовы одной команды берут по своему контейнеру, а на вызовы разных команд
+// может прийтись один: тогда чей он, неизвестно, и остальные подходящие им тоже спорные.
+func (f *Finder) claims(runs []dockerRun, all []Container) map[string][]*claim {
+	runs = inOrder(runs)
 	out := map[string][]*claim{}
 	for i := range runs {
 		c := &claim{run: runs[i], origin: f.Inspect(Denial{PID: runs[i].process.PID, Comm: "docker", At: time.Now()})}
@@ -181,7 +199,33 @@ func (f *Finder) claims(runs []dockerRun, all []Container) map[string][]*claim {
 			out[first.ID] = append(out[first.ID], c)
 		}
 	}
+	for again := true; again; { // спор передаётся дальше, пока есть куда
+		again = false
+		for i := range all {
+			if rivals := out[all[i].ID]; disputed(rivals) {
+				again = spread(out, rivals, all) || again
+			}
+		}
+	}
 	return out
+}
+
+// spread записывает спорящих и на остальные подходящие им контейнеры; false — они уже везде.
+func spread(out map[string][]*claim, rivals []*claim, all []Container) (added bool) {
+	for i := range all {
+		c := &all[i]
+		for _, r := range rivals {
+			if r.run.creates(c) && !slices.Contains(out[c.ID], r) {
+				out[c.ID], added = append(out[c.ID], r), true
+			}
+		}
+	}
+	return added
+}
+
+// disputed — на контейнер претендуют разные команды.
+func disputed(claims []*claim) bool {
+	return len(claims) > 1 && slices.ContainsFunc(claims, func(c *claim) bool { return !sameCommand(&claims[0].origin, &c.origin) })
 }
 
 // dockerRuns — живые `docker run` машины.
@@ -232,9 +276,6 @@ func (c *Container) starter(fit []*claim) Origin {
 	case c.Restart != "" && c.Restart != "no":
 		return Origin{Why: "он долгоживущий, docker сам его перезапускает (" + c.Restart + ")"}
 	}
-	if near := slices.DeleteFunc(slices.Clone(fit), func(r *claim) bool { return c.Created.Sub(r.run.born) > runCreate }); len(near) > 0 {
-		fit = near
-	}
 	if len(fit) == 0 {
 		return Origin{Why: "живого docker run, который его запустил, нет: он работает в фоне или поднят иначе"}
 	}
@@ -242,9 +283,9 @@ func (c *Container) starter(fit []*claim) Origin {
 		if fit[i].origin.Process != fit[i].run.process {
 			return Origin{Why: "docker run, который его запустил, уже завершился"}
 		}
-		if i > 0 && !sameCommand(&fit[0].origin, &fit[i].origin) {
-			return Origin{Why: "его могли запустить разные команды: одинаковых docker run несколько"}
-		}
+	}
+	if disputed(fit) {
+		return Origin{Why: "его могли запустить разные команды: одинаковых docker run несколько"}
 	}
 	return fit[0].origin
 }

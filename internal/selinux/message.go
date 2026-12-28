@@ -33,6 +33,7 @@ type Path struct {
 	Name, Have string
 	Want       string // положенная метка; пусто — не определена
 	Deep       bool   // подключённая папка: docker меняет метку и её содержимому
+	Unsure     bool   // docker не ответил, не нужна ли метка работающему контейнеру
 }
 
 const containerAdvice = "Уберите то, чем контейнер трогает общее: `--ipc host` меняет метку /dev/shm всей машины, `-v …:Z` — метку самой папки хоста. " +
@@ -107,6 +108,9 @@ func (l *Letter) writeSpoiled(b *strings.Builder) {
 			flags = "-RvF"
 		}
 		fmt.Fprintf(b, " Отказы продолжатся, пока её не вернут: `sudo restorecon %s %s`.", flags, policy.ShellQuote(p.Name))
+		if p.Unsure {
+			b.WriteString(" Сначала проверьте, что этот путь не подключён в работающий контейнер: docker не ответил, а команда отняла бы у контейнера его файлы.")
+		}
 	}
 }
 
