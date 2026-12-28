@@ -138,6 +138,7 @@ type selinuxSeries struct {
 	// для программы без хозяина: первый ещё не описанный письмом процесс, отказов до него, время и пауза писем
 	fresh     *selinux.Denial
 	freshBase int
+	freshWhy  string
 	base      int // отказов в прежних письмах
 	sentAt    time.Time
 	pause     time.Duration
@@ -378,7 +379,7 @@ func (w *selinuxWatch) place(ctx context.Context, d selinux.Denial, o selinux.Or
 			return nil
 		}
 	} else if s.origin.Unknown && s.fresh == nil && (s.sending || s.letterAt.IsZero()) { // в назначенное письмо он и так войдёт
-		s.fresh, s.freshBase = &d, s.count
+		s.fresh, s.freshBase, s.freshWhy = &d, s.count, o.Why
 	}
 	w.cases.byPID[d.PID] = selinuxCulprit{series: s, process: o.Process, before: s.count}
 	return s
@@ -580,7 +581,7 @@ func (w *selinuxWatch) follow(s *selinuxSeries) {
 	if s.fresh == nil || s.sending || !s.letterAt.IsZero() || s.sentAt.IsZero() {
 		return
 	}
-	s.first, s.base, s.fresh = *s.fresh, s.freshBase, nil
+	s.first, s.base, s.origin.Why, s.fresh = *s.fresh, s.freshBase, s.freshWhy, nil
 	w.mail(s, time.Until(s.sentAt.Add(s.pause)))
 	s.pause *= 2
 }
@@ -854,8 +855,13 @@ func (w *selinuxWatch) deliver(l selinux.Letter, cfg selinux.Config, owned *bool
 // spoiled — пути хоста, на которых осталась метка контейнера из отказа.
 func (w *selinuxWatch) spoiled(l *selinux.Letter) []selinux.Path {
 	var out []selinux.Path
-	for _, name := range w.finder.Spoiled(l.First, l.Origin.Container) {
-		p := selinux.Path{Name: name, Have: l.First.TContext, Deep: l.Origin.Container.Binds(name)}
+	c := l.Origin.Container
+	works := c != nil && c.Running && (l.Report == nil || !l.Report.Done())
+	for _, name := range w.finder.Spoiled(l.First, c) {
+		if works && c.Holds(name) { // прежняя метка отняла бы у него его же файлы
+			continue
+		}
+		p := selinux.Path{Name: name, Have: l.First.TContext, Deep: c.Binds(name)}
 		want, err := w.docker.want(name)
 		if err != nil {
 			w.a.warn("selinux", "положенная метка", "path", name, "err", err)

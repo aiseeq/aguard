@@ -19,6 +19,8 @@ func TestDenialLevels(t *testing.T) {
 		{"system_u:system_r:container_t:s0:c1,c2", containerLabel("s0:c3,c4"), "s0:c3,c4 s0:c1,c2"},
 		{"system_u:system_r:container_t:s0:c1,c2", containerLabel("s0:c1,c2"), "s0:c1,c2"},
 		{"system_u:system_r:postgresql_t:s0", containerLabel("s0"), ""},
+		{"system_u:system_r:syslogd_t:s0", "system_u:system_r:container_t:s0:c1,c2", ""},
+		{"system_u:system_r:container_t:s0:c3,c4", "system_u:system_r:container_t:s0:c1,c2", "s0:c3,c4"},
 		{"system_u:system_r:svirt_t:s0:c1,c2", "system_u:object_r:tmpfs_t:s0", ""},
 		{"unconfined_u:unconfined_r:unconfined_t:s0-s0:c0.c1023", containerLabel("s0:c3,c4"), ""},
 	} {

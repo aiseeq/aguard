@@ -1,6 +1,7 @@
 package selinux
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -92,7 +93,10 @@ func (d *Denial) Levels() []string {
 		return nil
 	}
 	var out []string
-	for _, label := range []string{d.TContext, d.SContext} {
+	for i, label := range []string{d.TContext, d.SContext} {
+		if i == 0 && !strings.Contains(label, ":object_r:") { // цель — сам процесс контейнера: метку он не портил
+			continue
+		}
 		if l := levelOf(label); l != "" && !slices.Contains(out, l) {
 			out = append(out, l)
 		}
@@ -125,19 +129,56 @@ func (r *dockerRun) creates(c *Container) bool {
 		(r.run.Name != "" || len(r.run.Cmd) > 0 || c.Created.Sub(r.born) <= runCreate) // одного образа без близкого времени мало
 }
 
-// createdBy — вызовы docker run по id контейнера. Вызов создаёт один контейнер, и это самый ранний из подходящих: позже
-// такой же мог поднять кто угодно.
-func createdBy(runs []dockerRun, all []Container) map[string][]dockerRun {
-	out := map[string][]dockerRun{}
+// Holds — path лежит в папке хоста, подключённой в контейнер.
+func (c *Container) Holds(path string) bool {
+	return c != nil && slices.ContainsFunc(c.Mounts, func(m Mount) bool {
+		return m.Type == "bind" && (m.Source == path || strings.HasPrefix(path, m.Source+"/"))
+	})
+}
+
+// claim — вызов docker run и команда агента, которой он принадлежит.
+type claim struct {
+	run    dockerRun
+	origin Origin
+}
+
+// sameCommand — обе команды найдены, и это одна и та же. Команда бойца — весь unit, и корнем там назван сам процесс.
+func sameCommand(a, b *Origin) bool {
+	if a.Command == nil || b.Command == nil {
+		return false
+	}
+	return *a.Command == *b.Command || a.Scope && b.Scope && a.Unit == b.Unit
+}
+
+// exact — насколько точно вызов называет свой контейнер.
+func (r *dockerRun) exact() int {
+	switch {
+	case r.run.Name != "":
+		return 2
+	case len(r.run.Cmd) > 0:
+		return 1
+	}
+	return 0
+}
+
+// claims — вызовы docker run по id контейнера. Вызов создаёт один контейнер, и это самый ранний из подходящих: позже
+// такой же мог поднять кто угодно. Одинаковые вызовы одной команды берут по своему контейнеру, а на вызовы разных команд
+// может прийтись один: тогда чей он, неизвестно.
+func (f *Finder) claims(runs []dockerRun, all []Container) map[string][]*claim {
+	runs = slices.Clone(runs)
+	slices.SortStableFunc(runs, func(a, b dockerRun) int { return cmp.Or(b.exact()-a.exact(), a.born.Compare(b.born)) })
+	out := map[string][]*claim{}
 	for i := range runs {
+		c := &claim{run: runs[i], origin: f.Inspect(Denial{PID: runs[i].process.PID, Comm: "docker", At: time.Now()})}
 		var first *Container
 		for j := range all {
-			if c := &all[j]; runs[i].creates(c) && (first == nil || c.Created.Before(first.Created)) {
-				first = c
+			taken := slices.ContainsFunc(out[all[j].ID], func(other *claim) bool { return sameCommand(&other.origin, &c.origin) })
+			if !taken && c.run.creates(&all[j]) && (first == nil || all[j].Created.Before(first.Created)) {
+				first = &all[j]
 			}
 		}
 		if first != nil {
-			out[first.ID] = append(out[first.ID], runs[i])
+			out[first.ID] = append(out[first.ID], c)
 		}
 	}
 	return out
@@ -182,33 +223,30 @@ func (f *Finder) dockerRuns() ([]dockerRun, error) {
 	return out, nil
 }
 
-// starter — команда агента, чей живой `docker run` создал контейнер c; fit — подходящие вызовы. Command пуст — останавливать нельзя, причина в
-// Why; Unit при этом может быть известен.
-func (f *Finder) starter(c *Container, fit []dockerRun) Origin {
+// starter — команда агента, чей живой `docker run` создал контейнер c; fit — подходящие вызовы. Command пуст —
+// останавливать нельзя, причина в Why; Unit при этом может быть известен.
+func (c *Container) starter(fit []*claim) Origin {
 	switch {
 	case !c.Running:
 		return Origin{Why: "он уже не работает"}
 	case c.Restart != "" && c.Restart != "no":
 		return Origin{Why: "он долгоживущий, docker сам его перезапускает (" + c.Restart + ")"}
 	}
-	if near := slices.DeleteFunc(slices.Clone(fit), func(r dockerRun) bool { return c.Created.Sub(r.born) > runCreate }); len(near) > 0 {
+	if near := slices.DeleteFunc(slices.Clone(fit), func(r *claim) bool { return c.Created.Sub(r.run.born) > runCreate }); len(near) > 0 {
 		fit = near
 	}
 	if len(fit) == 0 {
 		return Origin{Why: "живого docker run, который его запустил, нет: он работает в фоне или поднят иначе"}
 	}
-	var found Origin
 	for i := range fit {
-		o := f.Inspect(Denial{PID: fit[i].process.PID, Comm: "docker", At: time.Now()})
-		if o.Process != fit[i].process {
+		if fit[i].origin.Process != fit[i].run.process {
 			return Origin{Why: "docker run, который его запустил, уже завершился"}
 		}
-		if i > 0 && (o.Command == nil || found.Command == nil || *o.Command != *found.Command) {
+		if i > 0 && !sameCommand(&fit[0].origin, &fit[i].origin) {
 			return Origin{Why: "его могли запустить разные команды: одинаковых docker run несколько"}
 		}
-		found = o
 	}
-	return found
+	return fit[0].origin
 }
 
 // Blame ищет виновника отказа d по метке: контейнер, чьи категории в ней стоят, и команду агента, запустившую его. o —
@@ -234,8 +272,8 @@ func (f *Finder) Blame(o Origin, d Denial, all []Container) Origin {
 		o.Container, o.Unknown, o.Ended, o.Why = c, false, nil, fmt.Sprintf("кто запустил контейнер %s, не выяснено: %v", c.Name, err)
 		return o
 	}
-	created := createdBy(runs, all)
-	o = f.starter(c, created[c.ID])
+	claims := f.claims(runs, all)
+	o = c.starter(claims[c.ID])
 	o.Process, o.Container, o.Unknown = victim, c, false
 	if o.Command == nil {
 		o.Ended = nil
@@ -247,7 +285,7 @@ func (f *Finder) Blame(o Origin, d Denial, all []Container) Origin {
 		if all[i].ID == c.ID {
 			continue
 		}
-		if s := f.starter(&all[i], created[all[i].ID]); s.Command != nil && *s.Command == *o.Command {
+		if s := all[i].starter(claims[all[i].ID]); sameCommand(&s, &o) {
 			o.Containers = append(o.Containers, all[i])
 		}
 	}

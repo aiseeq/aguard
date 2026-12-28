@@ -340,7 +340,7 @@ func TestSelinuxVanishedContainersBothReported(t *testing.T) {
 		record := r.record("postgres", 1<<30+i, time.Now())
 		record = strings.ReplaceAll(record, "system_u:system_r:postgresql_t:s0", "system_u:system_r:container_t:"+level)
 		r.write(strings.ReplaceAll(record, playwrightLabel, "unconfined_u:object_r:cache_home_t:s0"))
-		has(t, r.sent(i + 1)[i].msg, level, "в docker уже нет", "завершился до обработки")
+		has(t, r.sent(i + 1)[i].msg, "меткой "+level+" в docker уже нет", "завершился до обработки")
 	}
 }
 
@@ -369,4 +369,112 @@ func TestSelinuxContainerFoundLater(t *testing.T) {
 	if alive(root) {
 		t.Error("команда жива")
 	}
+}
+
+// Два одинаковых docker run одной команды: у каждого свой контейнер, останавливаются оба, чья бы метка ни была в отказе.
+func TestSelinuxContainerTwinRuns(t *testing.T) {
+	t.Parallel()
+	const other = "system_u:object_r:container_file_t:s0:c5,c6"
+	for name, labels := range map[string][2]string{"метка первого": {playwrightLabel, other}, "метка второго": {other, playwrightLabel}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			d := newDockerRig(t, selinuxSession)
+			root := d.startDocker(t, playwrightRun+" & sleep 0.2; "+playwrightRun)[0]
+			time.Sleep(400 * time.Millisecond) // запустился и второй
+			for i, id := range []string{"one", "two"} {
+				d.all = append(d.all, d.playwright(func(c *selinux.Container) {
+					c.ID, c.Name, c.MountLabel, c.Created = id, id, labels[i], c.Created.Add(time.Duration(i)*50*time.Millisecond)
+				}))
+			}
+			d.start()
+			d.deny("postgres", d.victims[0])
+			has(t, d.sent(1)[0].msg, "Контейнер one остановлен", "Контейнер two остановлен")
+			if alive(root) {
+				t.Error("команда жива")
+			}
+		})
+	}
+}
+
+// Команда бойца — весь unit: второй её контейнер останавливается вместе с первым.
+func TestSelinuxContainerCommandScope(t *testing.T) {
+	t.Parallel()
+	d := newDockerRig(t, "worker-job-7-command.scope")
+	stopped := make(chan string, 3)
+	d.w.stopUnit = func(_ context.Context, unit string) error { stopped <- unit; return nil }
+	d.startDocker(t, "docker run --name box side:v1 & "+playwrightRun)
+	d.all = []selinux.Container{d.playwright(nil), {ID: "b2", Name: "box", Image: "side:" + d.tag, Created: time.Now(), Running: true}}
+	d.start()
+	d.deny("postgres", d.victims[0])
+	d.sent(1)
+	if unit := <-stopped; unit != "worker-job-7-command.scope" || !slices.Equal(d.killed, []string{"29831881c1d3", "b2"}) {
+		t.Errorf("остановлены unit %s, контейнеры %v", unit, d.killed)
+	}
+}
+
+// Работающему контейнеру нужна метка его папки: команду возврата лид получает, только если контейнер остановлен.
+func TestSelinuxContainerKeepsItsFolder(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		run    string
+		advice bool
+	}{"остановлен": {playwrightRun, true}, "не тронут": {"docker run -d playwright:v1 node cli.js test", false}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			d := newDockerRig(t, selinuxSession)
+			d.startDocker(t, tc.run)
+			d.all = []selinux.Container{d.playwright(func(c *selinux.Container) { c.Mounts = []selinux.Mount{{Type: "bind", Source: "/srv/data"}} })}
+			d.w.finder.Label = func(path string) (string, error) {
+				if path == "/srv/data" {
+					return playwrightLabel, nil
+				}
+				return "system_u:object_r:tmpfs_t:s0", nil
+			}
+			d.start()
+			d.deny("postgres", d.victims[0])
+			n := 1
+			if tc.advice {
+				n = 2
+			}
+			l := d.sent(n)[n-1]
+			if l.to != "lead" || strings.Contains(l.msg, "sudo restorecon -RvF /srv/data") != tc.advice {
+				t.Errorf("письмо %s: %s", l.to, l.msg)
+			}
+		})
+	}
+}
+
+// Отказы, ждавшие поиска, записаны каждый на свой процесс: по нему потом узнают, что pid занял другой.
+func TestSelinuxContainerHeldKeepProcess(t *testing.T) {
+	t.Parallel()
+	d := newDockerRig(t, selinuxSession)
+	d.startDocker(t, playwrightRun)
+	d.all = []selinux.Container{d.playwright(nil)}
+	list, release := d.w.docker.list, make(chan struct{})
+	d.w.docker.list = func(ctx context.Context) ([]selinux.Container, error) { <-release; return list(ctx) }
+	d.start()
+	for _, pid := range d.victims {
+		d.deny("postgres", pid)
+	}
+	inRun := func(look func()) { // состояние наблюдателя читает только его горутина
+		done := make(chan struct{})
+		d.w.results <- func() { d.w.pending++; look(); close(done) }
+		<-done
+	}
+	for held := 0; held < len(d.victims); time.Sleep(5 * time.Millisecond) {
+		inRun(func() {
+			for _, l := range d.w.cases.labels {
+				held = len(l.held)
+			}
+		})
+	}
+	close(release)
+	d.sent(1)
+	inRun(func() {
+		for _, pid := range d.victims {
+			if st, err := proc.ReadStat("/proc", pid); err != nil || d.w.cases.byPID[pid].process != (selinux.Process{PID: pid, Start: st.Start}) {
+				t.Errorf("pid %d записан как %+v, %v", pid, d.w.cases.byPID[pid].process, err)
+			}
+		}
+	})
 }
