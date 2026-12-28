@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -28,7 +29,7 @@ const (
 type dockerRig struct {
 	*selinuxRig
 	victims []int
-	tag     string // метка образов этого теста вместо v1: /proc общий, и параллельные тесты нашли бы docker run друг друга
+	tag     string // метка образов этого теста вместо v1: /proc общий, и параллельные тесты и прогоны нашли бы docker run друг друга
 
 	mu     sync.Mutex
 	all    []selinux.Container
@@ -40,7 +41,7 @@ var dockerImages atomic.Int64
 
 func newDockerRig(t *testing.T, unit string) *dockerRig {
 	t.Helper()
-	d := &dockerRig{selinuxRig: newSelinuxRig(t, unit, nil), tag: "v" + strconv.FormatInt(dockerImages.Add(1), 10)}
+	d := &dockerRig{selinuxRig: newSelinuxRig(t, unit, nil), tag: fmt.Sprintf("v%d-%d", os.Getpid(), dockerImages.Add(1))}
 	for range 3 {
 		tree := testutil.StartAgentTree(t, "sleep 88; true")
 		root, _, pid := selinuxCommand(t, tree.Commands[0])
