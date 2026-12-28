@@ -35,6 +35,15 @@ func WorkerScopeTree(description string) string {
 	return tree
 }
 
+// SentScope — scope с таким Description создал `worker pc` на ноутбуке: им graft отправляет тяжёлое на PC. Прямой запуск
+// бойца по ssh (хвост « ssh») и уже идущая команда (« command») — не он. Ручной `worker pc` от graft не отличить.
+func SentScope(description string) bool {
+	if id, tail, ok := WorkerScopeJob(description); ok && id != "" {
+		return tail == ""
+	}
+	return WorkerScopeTree(description) != "" && !strings.HasSuffix(description, " command")
+}
+
 // ValidWorkerJobID — id задачи llmark (taskIDBase, tool/cmd/worker/job.go): «MMDD-HHMM-» и слаг из букв,
 // цифр, «.», «_», «-»; без «/», чтобы id из Description или события PC не вёл в чужой каталог
 // задач и не останавливал чужую задачу (ревью 4).

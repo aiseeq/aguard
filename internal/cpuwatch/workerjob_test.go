@@ -17,3 +17,34 @@ func TestWorkerScopeTree(t *testing.T) {
 		}
 	}
 }
+
+func TestSentScope(t *testing.T) {
+	for description, want := range map[string]bool{
+		"worker pc tree=/home/u/git/demo":         true,
+		"worker job 1228-1832-demo":               true,
+		"worker job 1228-1832-demo ssh":           false,
+		"worker job 1228-1832-demo command":       false,
+		"worker pc tree=/home/u/git/demo command": false,
+		"worker pc-serve":                         false,
+		"session-7.scope":                         false,
+		"":                                        false,
+	} {
+		if got := SentScope(description); got != want {
+			t.Errorf("%q: %v, ждали %v", description, got, want)
+		}
+	}
+}
+
+func TestAddAwaySkipsQuietAndEmptyMachines(t *testing.T) {
+	var u UnderloadSample
+	u.AddAway("quiet", UnderloadSample{Queued: 3, Sent: 3, Suppressed: true})
+	u.AddAway("ssh", UnderloadSample{Queued: 3})
+	if u != (UnderloadSample{}) {
+		t.Fatalf("чужая очередь посчитана: %+v", u)
+	}
+	u.AddAway("pc", UnderloadSample{Avg1: 22.88, Queued: 5, Sent: 4})
+	u.AddAway("pc2", UnderloadSample{Avg1: 3, Queued: 1, Sent: 1})
+	if u.Away != 5 || u.AwayLoad != "pc LA1 22.88, pc2 LA1 3.00" || u.Waiting() != 5 {
+		t.Fatalf("чужая очередь: %+v", u)
+	}
+}

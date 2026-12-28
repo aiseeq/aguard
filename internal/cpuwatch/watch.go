@@ -138,12 +138,35 @@ type UnderloadSample struct {
 	At         time.Time
 	Avg1       float64
 	Queued     int
+	Sent       int    // на PC: сколько из Queued отправлено с ноутбука
+	Away       int    // на ноутбуке: сколько отправленных с него задач ждёт в очередях других машин
+	AwayLoad   string // нагрузка этих машин для письма: «pc LA1 22.88»
 	Suppressed bool
+}
+
+// Waiting — ждущие задачи, из-за которых машина считается недогруженной: своя очередь, а при пустой — чужая.
+func (s UnderloadSample) Waiting() int {
+	if s.Queued > 0 {
+		return s.Queued
+	}
+	return s.Away
+}
+
+// AddAway дополняет замер ноутбука замером машины host. Её тихий режим держит очередь намеренно и в счёт не идёт.
+func (s *UnderloadSample) AddAway(host string, o UnderloadSample) {
+	if o.Sent == 0 || o.Suppressed {
+		return
+	}
+	s.Away += o.Sent
+	if s.AwayLoad != "" {
+		s.AwayLoad += ", "
+	}
+	s.AwayLoad += fmt.Sprintf("%s LA1 %.2f", host, o.Avg1)
 }
 
 // IsUnderload is the shared underload predicate used by the tracker and diagnostics.
 func (s UnderloadSample) IsUnderload(below float64) bool {
-	return !s.Suppressed && s.Queued > 0 && s.Avg1 < below
+	return !s.Suppressed && s.Waiting() > 0 && s.Avg1 < below
 }
 
 type UnderloadVerdict struct {
@@ -160,7 +183,7 @@ func (v UnderloadVerdict) Long(now time.Time, after time.Duration) bool {
 }
 
 // JudgeUnderload tracks consecutive samples where LA1 is below the configured threshold,
-// the graft queue is nonempty, and akit quiet/half modes are inactive.
+// the graft queue is nonempty or tasks sent from here wait on another machine, and akit quiet/half modes are inactive.
 func (h *Host) JudgeUnderload(s UnderloadSample, below float64) UnderloadVerdict {
 	v := UnderloadVerdict{Under: s.IsUnderload(below), Sample: s}
 	if !h.underSince.IsZero() && (h.underBroken || h.Every > 0 && s.At.Sub(h.underLast) > 2*h.Every) {

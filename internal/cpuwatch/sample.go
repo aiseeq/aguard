@@ -434,7 +434,7 @@ const dockerPSSeconds = "2"
 const RemoteScript = `for f in stat loadavg; do echo "##$f"; cat /proc/$f; done
 echo '##underload/v3'
 python3 - <<'PY'
-import base64, os, subprocess
+import base64, json, os, subprocess
 
 def emit(name, status, data=b''):
     print(name + '\t' + status + '\t' + base64.b64encode(data).decode('ascii'))
@@ -450,8 +450,30 @@ def read(name, path, optional=False):
     else:
         emit(name, 'OK', data)
 
+def scope(pid):
+    try:
+        with open('/proc/%d/cgroup' % pid) as f:
+            unit = os.path.basename(f.read().strip())
+        runtime = os.environ.get('XDG_RUNTIME_DIR') or '/run/user/%d' % os.getuid()
+        with open(os.path.join(runtime, 'systemd/transient', unit), errors='replace') as f:
+            for line in f:
+                if line.startswith('Description='):
+                    return line.rstrip('\n').split('=', 1)[1].replace('%%', '%') # systemd удваивает % в файле unit
+    except OSError: # ждущий вышел или стоит не в scope
+        pass
+    return ''
+
+def scoped(raw): # негодный ответ уходит как есть: ошибку назовёт ParseRemote
+    try:
+        queue = json.loads(raw)
+        for wait in queue['waits']:
+            wait['scope'] = scope(wait['pid'])
+    except (ValueError, KeyError, TypeError):
+        return raw
+    return json.dumps(queue).encode()
+
 try:
-    emit('queue', 'OK', subprocess.run(['graft', 'queue', '--json'], capture_output=True, timeout=2, check=True).stdout)
+    emit('queue', 'OK', scoped(subprocess.run(['graft', 'queue', '--json'], capture_output=True, timeout=2, check=True).stdout))
 except subprocess.CalledProcessError as e:
     emit('queue', 'ERROR', str(e).encode() + b': ' + e.stderr)
 except (OSError, subprocess.TimeoutExpired) as e:

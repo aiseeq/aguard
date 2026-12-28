@@ -50,7 +50,8 @@ type cpuHost struct {
 	strayAt     time.Time // когда смотрели процессы без родителя
 	strayBad    bool      // прошлый замер не удался: о сбое пишется раз
 	spinner     spinnerWatch
-	underBad    bool // прошлый замер недогрузки не удался: о сбое пишется раз
+	underBad    bool                      // прошлый замер недогрузки не удался: о сбое пишется раз
+	under       *cpuwatch.UnderloadSample // удавшийся замер недогрузки этого прохода
 }
 
 func (h *cpuHost) findSpinners(now time.Time, s *cpuwatch.Sample, owner func(*cpuwatch.Task) cpuwatch.Owner, cfg *cpuwatch.Config) ([]cpuwatch.Spinner, error) {
@@ -389,7 +390,7 @@ func (a *app) cpuRound(ctx context.Context, cfg *cpuwatch.Config) error {
 		return nil
 	}
 	r := a.cpuResolver(cfg)
-	for _, h := range a.cpuHosts(cfg) {
+	for _, h := range slices.Backward(a.cpuHosts(cfg)) { // ноутбук последним: cpuUnderloadFacts
 		a.cpuRoundHost(ctx, cfg, r, h)
 	}
 	a.resourceRound(cfg)
@@ -409,6 +410,7 @@ func (a *app) cpuRoundHost(ctx context.Context, cfg *cpuwatch.Config, r *cpuwatc
 	if a.cpuRoundSample != nil {
 		sample = a.cpuRoundSample
 	}
+	h.under = nil
 	s, err := sample(ctx, h, now, false, cfg)
 	h.win.Every = cfg.Interval.D()
 	if err != nil {
@@ -552,10 +554,25 @@ func (a *app) cpuRoundUnderload(cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Sa
 		a.log.Info("aguard cpu: замер недогрузки снова идёт", "host", h.win.Name)
 		h.underBad = false
 	}
-	u := s.Underload
+	u := a.cpuUnderloadFacts(cfg, h, s)
 	u.Suppressed = u.Suppressed || !cfg.Underload
 	uv := h.win.JudgeUnderload(u, cfg.UnderloadBelow)
 	a.cpuUnderloadAct(cfg, &h.win, uv, now)
+}
+
+// cpuUnderloadFacts запоминает замер недогрузки h, а замер ноутбука дополняет его задачами, которые ждут на других
+// машинах. Поэтому ноутбук замеряют последним: машина, чей замер в этом проходе не удался, в счёт не идёт.
+func (a *app) cpuUnderloadFacts(cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Sample) cpuwatch.UnderloadSample {
+	u := s.Underload
+	if h.ssh == "" {
+		for _, name := range cfg.Hosts {
+			if o := a.cpu[name]; o != nil && o.under != nil {
+				u.AddAway(name, *o.under)
+			}
+		}
+	}
+	h.under = &u
+	return u
 }
 
 func (a *app) cpuRoundDay(ctx context.Context, cfg *cpuwatch.Config, h *cpuHost, s *cpuwatch.Sample, now time.Time) {
@@ -569,15 +586,15 @@ func (a *app) cpuRoundDay(ctx context.Context, cfg *cpuwatch.Config, h *cpuHost,
 
 func (a *app) cpuUnderloadAct(cfg *cpuwatch.Config, h *cpuwatch.Host, v cpuwatch.UnderloadVerdict, now time.Time) {
 	if !v.Ended.IsZero() {
-		a.log.Info("aguard cpu: недогрузка кончилась", "host", h.Name, "lasted", v.Lasted.Round(time.Second).String(), "load1", v.Sample.Avg1, "below", cfg.UnderloadBelow, "queued", v.Sample.Queued)
+		a.log.Info("aguard cpu: недогрузка кончилась", "host", h.Name, "lasted", v.Lasted.Round(time.Second).String(), "load1", v.Sample.Avg1, "below", cfg.UnderloadBelow, "queued", v.Sample.Queued, "away", v.Sample.Away)
 		a.note("cpu", "underload_end", h.Name, "", int64(v.Lasted.Minutes()), "min")
 	}
 	if !v.Under {
 		return
 	}
 	if v.Started {
-		a.log.Info("aguard cpu: недогрузка", "host", h.Name, "load1", v.Sample.Avg1, "below", cfg.UnderloadBelow, "queued", v.Sample.Queued)
-		a.note("cpu", "underload", h.Name, "", int64(v.Sample.Queued), "queued")
+		a.log.Info("aguard cpu: недогрузка", "host", h.Name, "load1", v.Sample.Avg1, "below", cfg.UnderloadBelow, "queued", v.Sample.Queued, "away", v.Sample.Away)
+		a.note("cpu", "underload", h.Name, "", int64(v.Sample.Waiting()), "queued")
 	}
 	if !v.Long(now, cfg.UnderloadAfter.D()) || !h.UnderloadDue(now, cfg.UnderloadRepeat.D()) {
 		return
@@ -588,15 +605,20 @@ func (a *app) cpuUnderloadAct(cfg *cpuwatch.Config, h *cpuwatch.Host, v cpuwatch
 	}
 	msg := fmt.Sprintf("%s: низкая загрузка при непустой очереди graft. LA1 %.2f меньше порога %g, живых талонов %d; подряд %.0f мин.",
 		h.Name, v.Sample.Avg1, cfg.UnderloadBelow, v.Sample.Queued, now.Sub(v.Since).Minutes())
-	if err := a.cpuSend(cfg, alive, cfg.Lead, "cpu.underload", msg, int64(v.Sample.Queued)); err != nil {
-		a.cpuFailed(cfg.Lead, int64(v.Sample.Queued), err)
+	if v.Sample.Queued == 0 {
+		msg = fmt.Sprintf("%s: низкая загрузка, а отправленные с него тяжёлые задачи ждут на другой машине. LA1 %.2f меньше порога %g, своя очередь graft пуста; %s, там ждёт таких задач: %d; подряд %.0f мин.",
+			h.Name, v.Sample.Avg1, cfg.UnderloadBelow, v.Sample.AwayLoad, v.Sample.Away, now.Sub(v.Since).Minutes())
+	}
+	if err := a.cpuSend(cfg, alive, cfg.Lead, "cpu.underload", msg, int64(v.Sample.Waiting())); err != nil {
+		a.cpuFailed(cfg.Lead, int64(v.Sample.Waiting()), err)
 		return
 	}
 	h.UnderloadSent(now)
 }
 
 func (a *app) cpuUnderloadDry(ctx context.Context, cfg *cpuwatch.Config) error {
-	for _, h := range a.cpuHosts(cfg) {
+	for _, h := range slices.Backward(a.cpuHosts(cfg)) { // ноутбук последним: cpuUnderloadFacts
+		h.under = nil
 		now := time.Now()
 		s, err := a.cpuSample(ctx, h, now, false, cfg)
 		if err != nil {
@@ -607,9 +629,12 @@ func (a *app) cpuUnderloadDry(ctx context.Context, cfg *cpuwatch.Config) error {
 			fmt.Fprintf(a.writer(), "%s: замер недогрузки не удался: %v\n", h.win.Name, err)
 			continue
 		}
-		facts := s.Underload
+		facts := a.cpuUnderloadFacts(cfg, h, s)
 		fmt.Fprintf(a.writer(), "%s: LA1 %.2f, порог %g, живых талонов %d, quiet/half=%v, underload=%v\n",
 			h.win.Name, s.Load.Avg1, cfg.UnderloadBelow, facts.Queued, facts.Suppressed, facts.IsUnderload(cfg.UnderloadBelow))
+		if facts.Away > 0 {
+			fmt.Fprintf(a.writer(), "%s: отправленных отсюда задач ждёт на другой машине: %d (%s)\n", h.win.Name, facts.Away, facts.AwayLoad)
+		}
 	}
 	return nil
 }

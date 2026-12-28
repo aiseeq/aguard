@@ -33,7 +33,7 @@ func (s *Sample) LocalUnderload(ctx context.Context) (UnderloadSample, error) {
 	if err != nil {
 		return UnderloadSample{}, err
 	}
-	queued, err := liveTickets(answer)
+	queued, _, err := liveTickets(answer)
 	if err != nil {
 		return UnderloadSample{}, err
 	}
@@ -61,27 +61,32 @@ func graftQueue(ctx context.Context) ([]byte, error) {
 	return answer, nil
 }
 
-// liveTickets — сколько живых билетов load.lock в ответе `graft queue --json`; придержки rush в счёт не идут.
-func liveTickets(answer []byte) (int, error) {
+// liveTickets — сколько живых билетов load.lock в ответе `graft queue --json` и сколько из них отправлено с ноутбука
+// (scope дописывает RemoteScript, на ноутбуке его нет); придержки rush в счёт не идут.
+func liveTickets(answer []byte) (queued, sent int, err error) {
 	var queue struct {
 		Waits []struct {
 			Kind  string `json:"kind"`
 			Alive bool   `json:"alive"`
+			Scope string `json:"scope"`
 		} `json:"waits"`
 	}
 	if err := json.Unmarshal(answer, &queue); err != nil {
-		return 0, fmt.Errorf("decode graft queue: %w", err)
+		return 0, 0, fmt.Errorf("decode graft queue: %w", err)
 	}
 	if queue.Waits == nil {
-		return 0, errors.New("decode graft queue: no waits")
+		return 0, 0, errors.New("decode graft queue: no waits")
 	}
-	n := 0
 	for _, wait := range queue.Waits {
-		if wait.Kind == "ticket" && wait.Alive {
-			n++
+		if wait.Kind != "ticket" || !wait.Alive {
+			continue
+		}
+		queued++
+		if SentScope(wait.Scope) {
+			sent++
 		}
 	}
-	return n, nil
+	return queued, sent, nil
 }
 
 func (s *Sample) underload(queued int, paths akitPaths) (UnderloadSample, error) {
@@ -102,7 +107,7 @@ func (s *Sample) remoteUnderload(body string) (UnderloadSample, error) {
 	if err != nil {
 		return UnderloadSample{}, err
 	}
-	queued, err := liveTickets(sections["queue"])
+	queued, sent, err := liveTickets(sections["queue"])
 	if err != nil {
 		return UnderloadSample{}, fmt.Errorf("remote underload section queue: %w", err)
 	}
@@ -121,9 +126,14 @@ func (s *Sample) remoteUnderload(body string) (UnderloadSample, error) {
 			}
 		}
 	}
-	return s.underload(queued, akitPaths{
+	u, err := s.underload(queued, akitPaths{
 		quiet: filepath.Join(dir, "quiet-until"), half: filepath.Join(dir, "half-until"),
 	})
+	if err != nil {
+		return UnderloadSample{}, err
+	}
+	u.Sent = sent
+	return u, nil
 }
 
 // В порядке RemoteScript. Пустая строка данных при OK отличается от ABSENT.
