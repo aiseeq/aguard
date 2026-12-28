@@ -383,7 +383,7 @@ func TestCPUUnderloadOwnQueueKeepsItsLetter(t *testing.T) {
 	}
 }
 
-// underloadRounds — журнал 12 проходов демона по минуте с одним и тем же состоянием ноутбука и PC. breakPC портит ответ
+// underloadRounds — журнал 11 проходов демона по минуте с одним и тем же состоянием ноутбука и PC. breakPC портит ответ
 // PC после третьего прохода: прежний удачный замер не должен заменить сбойный.
 func underloadRounds(t *testing.T, pc, la, own string, breakPC func(string) (string, error)) string {
 	t.Helper()
@@ -414,7 +414,7 @@ func underloadRounds(t *testing.T, pc, la, own string, breakPC func(string) (str
 	}, func(string, string) error { return nil }, func(h *cpuHost) error { return saveCPUStateWithDay(h.state, &h.win, h.day) })
 	var sshErr error
 	a.cpuRemoteRead = func(context.Context, *cpuHost, bool) ([]byte, error) { return []byte(raw), sshErr }
-	for minute := range 12 {
+	for minute := range 11 { // письмо на последнем: замер PC первого прохода уже учтён
 		if minute == 3 && breakPC != nil {
 			raw, sshErr = breakPC(raw)
 		}
@@ -424,4 +424,30 @@ func underloadRounds(t *testing.T, pc, la, own string, breakPC func(string) (str
 		now = now.Add(time.Minute)
 	}
 	return logs.String()
+}
+
+// Проба за один проход видит чужую очередь: PC замеряется раньше ноутбука.
+func TestCPUUnderloadDryCountsTasksOnPC(t *testing.T) {
+	var logs, out strings.Builder
+	a := cpuApp(t, &logs)
+	a.out = &out
+	raw := pcSnapshot(t, "sent", 22)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	cfg := cpuwatch.Default(a.home)
+	local := a.cpuHosts(&cfg)[0]
+	local.root = t.TempDir()
+	cpuWrite(t, filepath.Join(local.root, "stat"), "cpu0 1\nprocs_running 1\n")
+	cpuWrite(t, filepath.Join(local.root, "loadavg"), "0.50 0 0 1/1 1\n")
+	a.cpuRemoteRead = func(context.Context, *cpuHost, bool) ([]byte, error) { return []byte(raw), nil }
+	if err := a.cpuUnderloadDry(t.Context(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"ноут: LA1 0.50, порог 8, живых талонов 0, quiet/half=false, underload=true",
+		"ноут: отправленных отсюда задач ждёт на другой машине: 2 (pc LA1 22.00)",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("в пробе нет %q:\n%s", want, out.String())
+		}
+	}
 }

@@ -458,7 +458,7 @@ def scope(pid):
         with open(os.path.join(runtime, 'systemd/transient', unit), errors='replace') as f:
             for line in f:
                 if line.startswith('Description='):
-                    return line.rstrip('\n').split('=', 1)[1].replace('%%', '%') # systemd удваивает % в файле unit
+                    return line.rstrip('\n').split('=', 1)[1]
     except OSError: # ждущий вышел или стоит не в scope
         pass
     return ''
