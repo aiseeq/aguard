@@ -86,7 +86,7 @@ func dockerCommand(t *testing.T, line string) string {
 	if err := os.WriteFile(filepath.Join(dir, "run"), []byte("sleep 89; true\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return "cd " + dir + " && PATH=" + dir + ":$PATH; " + line + "; true"
+	return "cd " + dir + " && PATH=.:$PATH; " + line + "; true" // письмо режет команду до 200 байт, а путь бывает длинным
 }
 
 // startDocker запускает команды одного агента и ждёт в каждой её docker run.
