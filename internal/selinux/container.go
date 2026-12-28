@@ -31,6 +31,8 @@ type Container struct {
 	MountLabel   string    `json:"mount_label"`
 	ProcessLabel string    `json:"process_label"` // пусто при --ipc host и --privileged
 	Mounts       []Mount   `json:"mounts"`
+	Background   bool      `json:"background"`  // запущен через -d: клиент к нему не подключён
+	ComposeDir   string    `json:"compose_dir"` // папка проекта compose; пусто — поднят не через compose
 }
 
 // Mount — подключённая папка или том.
@@ -40,7 +42,9 @@ type Mount struct{ Type, Source string }
 // бывают секреты.
 const DockerInspectFormat = `{"id":{{json .Id}},"name":{{json .Name}},"image":{{json .Config.Image}},"cmd":{{json .Config.Cmd}},` +
 	`"created":{{json .Created}},"running":{{json .State.Running}},"restart":{{json .HostConfig.RestartPolicy.Name}},` +
-	`"mount_label":{{json .MountLabel}},"process_label":{{json .ProcessLabel}},"mounts":{{json .Mounts}}}`
+	`"mount_label":{{json .MountLabel}},"process_label":{{json .ProcessLabel}},"mounts":{{json .Mounts}},` +
+	`"background":{{not (or .Config.AttachStdin .Config.AttachStdout .Config.AttachStderr)}},` +
+	`"compose_dir":{{json (index .Config.Labels "` + cpuwatch.ComposeDirLabel + `")}}}`
 
 // ParseContainers — ответ docker inspect.
 func ParseContainers(out string) ([]Container, error) {
@@ -120,9 +124,10 @@ type dockerRun struct {
 	run     cpuwatch.DockerRun
 }
 
-// creates — вызов мог создать контейнер c. Контейнер старше клиента создал кто-то другой.
+// creates — вызов мог создать контейнер c. Контейнер старше клиента создал кто-то другой, а фоновый и поднятый compose
+// живого docker run не имеют: иначе они достались бы команде, которая ещё ждёт свой.
 func (r *dockerRun) creates(c *Container) bool {
-	return !r.run.Detach && r.run.Image == c.Image &&
+	return !r.run.Detach && !c.Background && c.ComposeDir == "" && r.run.Image == c.Image &&
 		(r.run.Name == "" || r.run.Name == c.Name) &&
 		(len(r.run.Cmd) == 0 || slices.Equal(r.run.Cmd, c.Cmd)) &&
 		!r.born.After(c.Created.Add(createSlack)) &&

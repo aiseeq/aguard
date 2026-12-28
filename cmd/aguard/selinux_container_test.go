@@ -614,3 +614,26 @@ func TestSelinuxContainerOwnerLetterFirst(t *testing.T) {
 		t.Errorf("второе письмо %s: %s", l.to, l.msg)
 	}
 }
+
+// Команда ещё ждёт свой контейнер, а такой же подняли в фоне или через compose. Отказ по его метке: команда ни при чём.
+func TestSelinuxContainerBackground(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]func(*selinux.Container){
+		"docker run -d": func(c *selinux.Container) { c.Background = true },
+		"compose":       func(c *selinux.Container) { c.ComposeDir = "/srv/shop" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			d := newDockerRig(t, selinuxSession)
+			root := d.startDocker(t, playwrightRun)[0]
+			d.all = []selinux.Container{d.playwright(change)}
+			d.start()
+			d.deny("postgres", d.victims[0])
+			l := d.sent(1)[0]
+			has(t, l.msg, "laughing_chatelet не тронут", "живого docker run, который его запустил, нет")
+			if l.to != "lead" || !alive(root) || len(d.killed) != 0 {
+				t.Errorf("письмо %s, команда жива: %v, остановлены %v", l.to, alive(root), d.killed)
+			}
+		})
+	}
+}

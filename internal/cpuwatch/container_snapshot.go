@@ -32,10 +32,11 @@ type DockerClient struct {
 	Started   time.Time
 }
 
-const composeDirLabel = "com.docker.compose.project.working_dir"
+// ComposeDirLabel — метка, которую compose ставит контейнеру, но не образу: у образа её не унаследовать.
+const ComposeDirLabel = "com.docker.compose.project.working_dir"
 
 // DockerPSFormat — строка docker ps, которую разбирает ParseContainer.
-const DockerPSFormat = `{{.ID}} {{.Names}} {{.CreatedAt}} {{.Label "` + composeDirLabel + `"}}`
+const DockerPSFormat = `{{.ID}} {{.Names}} {{.CreatedAt}} {{.Label "` + ComposeDirLabel + `"}}`
 
 // Клиент просит создать контейнер сразу после своего старта, а docker записывает время до всякой тяжёлой работы. Контейнер
 // старше клиента или заметно моложе создал кто-то другой: имя освободилось и занято заново. Допуск назад — на точность
