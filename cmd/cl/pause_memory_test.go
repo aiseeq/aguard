@@ -64,6 +64,7 @@ func TestPauseMemoryThreshold(t *testing.T) {
 				t.Fatalf("письма %q, %+v", w.letters, w.l.pause)
 			}
 			if want == 1 && (!strings.Contains(w.letters[0], "заняла 501 МБ памяти при пороге 500 МБ") || !strings.HasSuffix(w.letters[0], pauseTail) ||
+				!strings.Contains(w.letters[0], "Отвечать на это письмо не нужно") ||
 				!strings.Contains(w.journal(t), "письмо-пауза отправлено: память 501 МБ при пороге 500 МБ")) {
 				t.Errorf("письмо %q, журнал %q", w.letters[0], w.journal(t))
 			}
