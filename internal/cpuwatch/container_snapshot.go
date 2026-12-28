@@ -32,7 +32,8 @@ type DockerClient struct {
 	Started   time.Time
 }
 
-// ComposeDirLabel — метка, которую compose ставит контейнеру, но не образу: у образа её не унаследовать.
+// ComposeDirLabel — метка, которую compose ставит контейнеру, но не собранному образу. Унаследовать её можно только от образа,
+// снятого с контейнера compose (`docker commit`).
 const ComposeDirLabel = "com.docker.compose.project.working_dir"
 
 // DockerPSFormat — строка docker ps, которую разбирает ParseContainer.
