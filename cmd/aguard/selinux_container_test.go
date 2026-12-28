@@ -581,3 +581,35 @@ func TestSelinuxContainerFolderOfOther(t *testing.T) {
 		})
 	}
 }
+
+// docker завис: хозяин узнаёт об остановке сразу, а письмо лиду о метке ждёт ответа.
+func TestSelinuxContainerOwnerLetterFirst(t *testing.T) {
+	t.Parallel()
+	d := newDockerRig(t, selinuxSession)
+	d.startDocker(t, playwrightRun)
+	d.all = []selinux.Container{d.playwright(nil)}
+	d.w.finder.Label = func(path string) (string, error) {
+		if path == "/dev/shm" {
+			return playwrightLabel, nil
+		}
+		return "system_u:object_r:tmpfs_t:s0", nil
+	}
+	list, release, confirmed := d.w.docker.list, make(chan struct{}), false
+	d.w.docker.list = func(ctx context.Context) ([]selinux.Container, error) {
+		if confirmed {
+			<-release
+		}
+		all, err := list(ctx)
+		confirmed = !selinux.Running(all, "29831881c1d3")
+		return all, err
+	}
+	d.start()
+	d.deny("postgres", d.victims[0])
+	if l := d.sent(1)[0]; l.to != "demo-master" {
+		t.Errorf("первым письмо ушло %s", l.to)
+	}
+	close(release)
+	if l := d.sent(2)[1]; l.to != "lead" || !strings.Contains(l.msg, "restorecon -vF /dev/shm") {
+		t.Errorf("второе письмо %s: %s", l.to, l.msg)
+	}
+}

@@ -119,14 +119,18 @@ func (f *Finder) cgroup(pid int) (string, error) {
 	return proc.ParseCgroup(string(b)), nil
 }
 
-// bootTime — начало отсчёта времени старта процессов. btime из /proc/stat округлён до секунды, для сверки с
-// отказом этого мало.
+// bootTime — начало отсчёта времени старта процессов.
 func (f *Finder) bootTime() (time.Time, error) {
 	if f.Boot != nil {
 		return f.Boot(), nil
 	}
+	return BootTime(time.Now())
+}
+
+// BootTime — когда загрузилась машина, если сейчас now. btime из /proc/stat округлён до секунды, для сверки с отказом
+// этого мало.
+func BootTime(now time.Time) (time.Time, error) {
 	var ts unix.Timespec
-	now := time.Now()
 	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &ts); err != nil {
 		return time.Time{}, fmt.Errorf("время загрузки: %w", err)
 	}

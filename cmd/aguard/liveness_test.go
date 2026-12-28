@@ -14,6 +14,8 @@ import (
 
 	"github.com/aiseeq/aguard/internal/liveness"
 	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/aguard/internal/selinux"
+	"github.com/aiseeq/aguard/internal/statefile"
 )
 
 func TestLivenessRoundLifecycle(t *testing.T) {
@@ -346,5 +348,70 @@ func TestLivenessRestartLoopKeepsGrace(t *testing.T) {
 	}
 	if sent != 1 {
 		t.Fatalf("restart loop with new pids must alert after grace once: sent %d", sent)
+	}
+}
+
+// После загрузки машины файл всегда старый, а его процесса нет. Письмо ждёт grace от первого прохода после загрузки, даже
+// если pid уже занят другим процессом или aguard видел процесс мёртвым ещё до неё.
+func TestLivenessAfterBoot(t *testing.T) {
+	now := time.Date(2026, 11, 22, 12, 0, 0, 0, time.UTC)
+	boot, err := selinux.BootTime(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := boot.Add(-time.Hour)
+	for name, tc := range map[string]struct {
+		alive   bool
+		written time.Time
+		rec     livenessRecord
+		passes  int // проходов раз в минуту до письма
+	}{
+		"процесса нет":                 {false, now, livenessRecord{Seen: true}, 3},
+		"pid занят другим":             {true, before, livenessRecord{Seen: true}, 3},
+		"мёртвым виден до загрузки":    {false, before, livenessRecord{Seen: true, InstantReason: "процесс pid 42 отсутствует", InstantSince: before}, 3},
+		"тот же процесс стоит":         {true, now, livenessRecord{Seen: true}, 1},
+		"мёртвым виден после загрузки": {false, now, livenessRecord{Seen: true, InstantReason: "процесс pid 42 отсутствует", InstantSince: now.Add(-time.Minute)}, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			old := liveness.PIDAlive
+			liveness.PIDAlive = func(int) bool { return tc.alive }
+			t.Cleanup(func() { liveness.PIDAlive = old })
+			base, clock, sent := t.TempDir(), now, 0
+			path := filepath.Join(base, "producer.json")
+			b, err := json.Marshal(liveness.State{Heartbeat: before.Add(-time.Hour), PID: 42})
+			if err == nil {
+				err = os.WriteFile(path, b, 0o600)
+			}
+			if err == nil {
+				err = os.Chtimes(path, tc.written, tc.written)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := &app{home: base, stateDir: filepath.Join(base, "aguard"), now: func() time.Time { return clock }, log: slog.New(slog.NewTextHandler(io.Discard, nil)), livenessSend: func(string, string, string) error { sent++; return nil }}
+			state := filepath.Join(a.dir("liveness"), "state.json")
+			st, err := json.Marshal(livenessDiskState{Watches: map[string]livenessRecord{"worker": tc.rec}})
+			if err == nil {
+				err = os.MkdirAll(filepath.Dir(state), 0o700)
+			}
+			if err == nil {
+				err = statefile.Save(state, st)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := liveness.Config{Mode: liveness.ModeAlert, Watch: []liveness.Watch{{Name: "worker", Path: path, MaxAge: policy.Duration(10 * time.Minute), Grace: policy.Duration(2 * time.Minute), To: []string{"master"}}}}
+			pass := 0
+			for sent == 0 && pass < 5 {
+				if err := a.livenessRound(&cfg, false); err != nil {
+					t.Fatal(err)
+				}
+				pass++
+				clock = clock.Add(time.Minute)
+			}
+			if pass != tc.passes || sent != 1 {
+				t.Errorf("писем %d на проходе %d, нужно на %d", sent, pass, tc.passes)
+			}
+		})
 	}
 }

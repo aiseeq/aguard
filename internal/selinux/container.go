@@ -72,6 +72,9 @@ func Running(all []Container, id string) bool {
 const (
 	// runCreate — дольше от старта docker run до создания контейнера проходит, только если скачивался образ.
 	runCreate = 10 * time.Second
+	// rivalCreate — позже этого после спорного контейнера проигравший вызов свой уже получил: образ скачан. С запасом на
+	// перегруженную машину: лишний спор только не даёт остановить, а потерянный снял бы невиновного.
+	rivalCreate = time.Minute
 	// createSlack — насколько часы docker и время старта процесса расходятся, если системные часы подводили.
 	createSlack = time.Second
 )
@@ -203,19 +206,19 @@ func (f *Finder) claims(runs []dockerRun, all []Container) map[string][]*claim {
 		again = false
 		for i := range all {
 			if rivals := out[all[i].ID]; disputed(rivals) {
-				again = spread(out, rivals, all) || again
+				again = spread(out, rivals, all, all[i].Created.Add(rivalCreate)) || again
 			}
 		}
 	}
 	return out
 }
 
-// spread записывает спорящих и на остальные подходящие им контейнеры; false — они уже везде.
-func spread(out map[string][]*claim, rivals []*claim, all []Container) (added bool) {
+// spread записывает спорящих и на остальные подходящие им контейнеры, созданные до until; false — они уже везде.
+func spread(out map[string][]*claim, rivals []*claim, all []Container, until time.Time) (added bool) {
 	for i := range all {
 		c := &all[i]
 		for _, r := range rivals {
-			if r.run.creates(c) && !slices.Contains(out[c.ID], r) {
+			if !c.Created.After(until) && r.run.creates(c) && !slices.Contains(out[c.ID], r) {
 				out[c.ID], added = append(out[c.ID], r), true
 			}
 		}

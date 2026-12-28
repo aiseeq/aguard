@@ -12,6 +12,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/guide"
 	"github.com/aiseeq/aguard/internal/liveness"
+	"github.com/aiseeq/aguard/internal/selinux"
 	"github.com/aiseeq/aguard/internal/statefile"
 	"github.com/aiseeq/akit/v2/session"
 )
@@ -54,6 +55,10 @@ func (a *app) livenessRound(cfg *liveness.Config, dry bool) error {
 	if a.now != nil {
 		now = a.now()
 	}
+	boot, err := selinux.BootTime(now)
+	if err != nil {
+		return fmt.Errorf("liveness: %w", err)
+	}
 	path := filepath.Join(a.dir("liveness"), "state.json")
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("liveness: папка состояния: %w", err)
@@ -72,7 +77,7 @@ func (a *app) livenessRound(cfg *liveness.Config, dry bool) error {
 	for _, w := range cfg.Watch {
 		rec := st.Watches[w.Name]
 		var changedOne bool
-		st.Watches[w.Name], changedOne = a.livenessWatch(cfg, w, rec, now, dry, alive, registryErr)
+		st.Watches[w.Name], changedOne = a.livenessWatch(cfg, w, rec, now, boot, dry, alive, registryErr)
 		changed = changed || changedOne
 	}
 	if !changed {
@@ -109,9 +114,9 @@ func (a *app) livenessAlive(cfg *liveness.Config, dry bool) (map[string]session.
 	return a.reg.Alive()
 }
 
-func (a *app) livenessWatch(cfg *liveness.Config, w liveness.Watch, rec livenessRecord, now time.Time, dry bool, alive map[string]session.Info, registryErr error) (livenessRecord, bool) {
+func (a *app) livenessWatch(cfg *liveness.Config, w liveness.Watch, rec livenessRecord, now, boot time.Time, dry bool, alive map[string]session.Info, registryErr error) (livenessRecord, bool) {
 	wasSeen := rec.Seen
-	status := readLivenessStatus(w, rec, now)
+	status := readLivenessStatus(w, rec, now, boot)
 	if !status.checked {
 		return rec, false
 	}
@@ -125,7 +130,8 @@ func (a *app) livenessWatch(cfg *liveness.Config, w liveness.Watch, rec liveness
 	changed := rec.Seen != wasSeen
 	if status.instant {
 		// Сравнивается вид признака, не текст: в тексте pid и ошибка, а перезапуск по кругу не должен заново начинать отсрочку.
-		if rec.InstantSince.IsZero() || livenessInstantKind(rec.InstantReason) != livenessInstantKind(status.reason) {
+		// Отсрочка, начатая до загрузки машины, начинается заново.
+		if rec.InstantSince.IsZero() || rec.InstantSince.Before(boot) || livenessInstantKind(rec.InstantReason) != livenessInstantKind(status.reason) {
 			rec.InstantReason, rec.InstantSince = status.reason, now
 			changed = true
 		}
@@ -159,7 +165,7 @@ func livenessInstantKind(reason string) string {
 	return reason
 }
 
-func readLivenessStatus(w liveness.Watch, rec livenessRecord, now time.Time) livenessStatus {
+func readLivenessStatus(w liveness.Watch, rec livenessRecord, now, boot time.Time) livenessStatus {
 	b, err := os.ReadFile(w.Path)
 	if errors.Is(err, os.ErrNotExist) && !rec.Seen {
 		return livenessStatus{checked: true, reason: "файла нет, ещё не появлялся"}
@@ -175,6 +181,9 @@ func readLivenessStatus(w liveness.Watch, rec livenessRecord, now time.Time) liv
 		return livenessStatus{seen: true, checked: true, stuck: true, instant: true, reason: fmt.Sprintf("битый JSON состояния: %v", err)}
 	}
 	stuck, reason := liveness.Check(b, now, w.MaxAge.D())
+	if fi, err := os.Stat(w.Path); stuck && err == nil && fi.ModTime().Before(boot) { // этот pid теперь у другого процесса
+		reason = fmt.Sprintf("процесс pid %d отсутствует: файл записан до загрузки машины", state.PID)
+	}
 	instant := strings.HasPrefix(reason, "процесс pid ")
 	return livenessStatus{seen: true, checked: true, stuck: stuck, instant: instant, reason: reason, state: state}
 }

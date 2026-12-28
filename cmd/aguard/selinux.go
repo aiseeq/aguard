@@ -832,21 +832,20 @@ func (w *selinuxWatch) deliver(l selinux.Letter, cfg selinux.Config, owned *bool
 	}
 	to := w.recipient(&l, cfg.Lead, alive)
 	l.Hint = w.hint(l.First.Target, alive)
-	spoiled := w.spoiled(&l)
 	if to != cfg.Lead && !*owned {
 		msg := selinux.Message(l)
 		if err = w.send(alive, to, cfg.SendAuth, msg); err != nil {
 			w.a.warn("selinux", "письмо хозяину", "to", to, "err", err)
-			l.Spoiled = spoiled
+			l.Spoiled = w.spoiled(&l)
 			return cfg.Lead, w.send(alive, cfg.Lead, cfg.SendAuth, fmt.Sprintf("%s Хозяину %s не доставлено: %v.", selinux.Message(l), to, err))
 		}
 		*owned = true
 	}
-	l.Spoiled = spoiled
+	l.Spoiled = w.spoiled(&l) // после письма хозяину: docker может долго не отвечать
 	switch {
 	case to == cfg.Lead:
 		return to, w.send(alive, to, cfg.SendAuth, selinux.Message(l))
-	case len(spoiled) == 0:
+	case len(l.Spoiled) == 0:
 		return to, nil
 	}
 	return to, w.send(alive, cfg.Lead, cfg.SendAuth, selinux.SpoiledMessage(l, to))

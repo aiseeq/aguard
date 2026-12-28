@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -112,6 +113,28 @@ func TestInOrder(t *testing.T) {
 	for i, want := range []time.Duration{4, 3, 1, 2} {
 		if got[i].born.Sub(now) != want {
 			t.Errorf("место %d: вызов %d, нужен %d", i, got[i].born.Sub(now), want)
+		}
+	}
+}
+
+// Чьи контейнеры первых двух вызовов, неизвестно, но спор не доходит до контейнера, созданного много позже: он третьего.
+func TestClaimsDisputeEnds(t *testing.T) {
+	start := time.Now()
+	run, ok := cpuwatch.ParseDockerRun([]string{"docker", "run", "pg", "sleep", "9"})
+	if !ok {
+		t.Fatal("не docker run")
+	}
+	for later, want := range map[time.Duration]int{5 * time.Minute: 1, 30 * time.Second: 3} {
+		var runs []dockerRun
+		var all []Container
+		for i, created := range []time.Duration{0, time.Second, later} {
+			runs = append(runs, dockerRun{process: Process{PID: 1<<30 + i}, born: start.Add(created - time.Second), run: run})
+			all = append(all, Container{ID: strconv.Itoa(i), Image: "pg", Cmd: run.Cmd, Created: start.Add(created)})
+		}
+		runs[1].born = runs[0].born
+		f := &Finder{Root: t.TempDir()}
+		if got := f.claims(runs, all); len(got["0"]) != 2 || len(got["2"]) != want {
+			t.Errorf("третий контейнер через %s: претендентов на первый %d, на третий %d, нужно 2 и %d", later, len(got["0"]), len(got["2"]), want)
 		}
 	}
 }
