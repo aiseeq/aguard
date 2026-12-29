@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -85,7 +86,8 @@ func TestRoundStateIgnoresRemovedFieldsAndKeepsCurrentState(t *testing.T) {
 	}
 }
 
-func TestWalkDueDisksIgnoresLargeFreeDropOutsideWindow(t *testing.T) {
+// Обычные сборки за день не раз забирают и возвращают десятки гигабайт. Обход от этого не запускается, он идёт раз за ночь.
+func TestPassFallingFreeDoesNotStartWalk(t *testing.T) {
 	oldLocal := time.Local
 	time.Local = time.UTC
 	defer func() { time.Local = oldLocal }()
@@ -96,15 +98,28 @@ func TestWalkDueDisksIgnoresLargeFreeDropOutsideWindow(t *testing.T) {
 	if err := c.Validate(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
-	t0 := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
-	st := &State{LastWalk: t0, LastWalkFree: 200 << 30,
-		DiskFree: map[string]FreeState{"/mnt/agents": {LastWalkFree: 200 << 30}}}
-	free := map[string]int64{"/home": 100 << 30, "/mnt/agents": 100 << 30}
-	if got := st.WalkDueDisks(&c, t0.Add(10*time.Minute), free); got != "" {
-		t.Fatalf("падение на 100 ГБ вне ночного окна запустило обход: %q", got)
+	start := time.Date(2026, 12, 22, 2, 0, 0, 0, time.UTC)
+	const path = "/home/user/cache"
+	st := &State{}
+	var walks []string
+	for now := start; now.Before(start.Add(48 * time.Hour)); now = now.Add(10 * time.Minute) {
+		// каждый проход место меняется на 100 ГБ: на одном диске падает, на другом возвращается
+		low, high := int64(500<<30), int64(600<<30)
+		if now.Sub(start)/(10*time.Minute)%2 == 1 {
+			low, high = high, low
+		}
+		_, _, err := st.Pass(&c, now, map[string]int64{"/home": low, "/mnt/agents": high}, map[uint64]string{2: "/mnt/agents"},
+			func() ([]string, error) { return []string{path}, nil },
+			func([]string) map[string]Usage {
+				walks = append(walks, now.Format("02 15:04"))
+				return map[string]Usage{path: {Bytes: 1 << 30, Dev: 1}}
+			}, func(string) (string, string) { return "owner", "test" })
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
-	if got := st.WalkDueDisks(&c, time.Date(2026, 12, 23, 2, 0, 0, 0, time.UTC), free); got != WalkWindow {
-		t.Fatalf("падение места в ночном окне: got %q, want window", got)
+	if want := []string{"22 02:00", "23 02:00"}; !slices.Equal(walks, want) {
+		t.Fatalf("обходы %v, ожидались %v", walks, want)
 	}
 }
 
