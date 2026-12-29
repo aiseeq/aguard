@@ -136,6 +136,9 @@ func (a *app) codexCmd(ctx context.Context, args []string) error {
 	if cmd == "approve" {
 		return a.codexApprove(ctx, &cfg.Codex, rest)
 	}
+	if cmd == "both-test" {
+		return a.codexBothTest(&cfg.Codex, rest)
+	}
 	if cmd != "tick" {
 		usage()
 		return nil
@@ -306,6 +309,9 @@ func codexLock(path string) (release func(), err error) {
 // и при неудачном consume он короче.
 func (a *app) codexRound(ctx context.Context, cfg *codexwatch.Config, dry bool) error {
 	a.codexStep = 0
+	if !dry && (cfg.Mode == codexwatch.ModeOff || cfg.BothMode == codexwatch.ModeOff) {
+		a.bothSources.Close()
+	}
 	if cfg.Mode == codexwatch.ModeOff {
 		return nil
 	}
@@ -320,6 +326,11 @@ func (a *app) codexRound(ctx context.Context, cfg *codexwatch.Config, dry bool) 
 		defer release()
 	}
 	readings, failed, errs := a.codexReadAll(ctx, cfg)
+	if !dry && cfg.BothMode != codexwatch.ModeOff && len(cfg.Accounts) == 2 {
+		if err := a.codexBoth(cfg, readings); err != nil {
+			errs = append(errs, fmt.Errorf("расход обеих учёток: %w", err))
+		}
+	}
 	stale := false // consume в этом проходе: замер снят до сброса, про лимит учётки он уже ничего не говорит
 	for i := range readings {
 		name := readings[i].Account.Name
@@ -349,7 +360,7 @@ func (a *app) codexReadAll(ctx context.Context, cfg *codexwatch.Config) ([]codex
 		})
 	}
 	for _, acc := range cfg.Accounts {
-		r, err := a.codexRead(ctx, cfg.Codex, acc.Home, time.Now())
+		r, err := a.codexRead(ctx, cfg.Codex, acc.Home, a.currentTime())
 		if err != nil {
 			failed = append(failed, acc.Name)
 			errs = append(errs, fmt.Errorf("замер лимита учётки %s: %w", acc.Name, err))

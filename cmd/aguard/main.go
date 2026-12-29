@@ -33,6 +33,7 @@
 //     aguard cpu tick [-dry-run]                        замер ноута и PC: готовые задачи по владельцам
 //     aguard remote tick [-dry-run] [-file путь] [-from-start]  события сломанного пути graft
 //     aguard codex tick [-dry-run]                      замер лимита Codex: темп, прогноз 100%, взвод сброса
+//     aguard codex both-test [-to СЕССИЯ]              проба письма о расходе двух учёток
 //     aguard codex approve --account work|personal --said '<реплика>'  запись «да» на текущее окно
 //     aguard report [-json] [-at время]                 срабатывания и сбои за сутки, неделю, месяц
 package main
@@ -58,6 +59,7 @@ import (
 	"github.com/aiseeq/aguard/internal/bgtask"
 	"github.com/aiseeq/aguard/internal/ceiling"
 	"github.com/aiseeq/aguard/internal/cllog"
+	"github.com/aiseeq/aguard/internal/codexwatch"
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/disk"
@@ -178,6 +180,8 @@ type app struct {
 
 	queueUnsaved       *queue.State // прошлая запись state.json не удалась: отметки живут здесь, письма не повторяются
 	queueStateSave     func(*queue.State, string) error
+	bothSources        codexwatch.BothSources
+	bothSend           func(to string, auth bool, msg string) error
 	codexStep          time.Duration   // шаг codex, выбранный прошлым проходом; 0 — interval
 	codexRead          codexReader     // замер лимита Codex; подменяется в тестах
 	codexConsume       codexConsumer   // досрочный сброс Codex; подменяется в тестах
@@ -339,6 +343,7 @@ func usage() {
   aguard night tick [-dry-run]
   aguard liveness tick [-dry-run]
   aguard codex tick [-dry-run] | approve --account work|personal --said '<реплика>'
+  aguard codex both-test [-to СЕССИЯ]
   aguard transcript-rotate -dry-run [-act] [-n N]      отчёт о совпадении закрытых транскриптов с базой; с -act или при mode = "act" — что ушло бы в корзину и почему остальное осталось
   aguard transcript-rotate -restore <id или путь>      вернуть сессию из корзины на прежнее место
   aguard config check [-file путь]                 проверка настройки
@@ -561,6 +566,7 @@ func (a *app) restartJudge(ctx context.Context) *restart.Judge {
 // проход; негодный заменяет последний годный. Не было и годного — проход
 // пропускается, пауза — по умолчанию.
 func (a *app) run(ctx context.Context) error {
+	defer a.bothSources.Close()
 	started := time.Now()
 	a.configKept = &configKept{}
 	// SIGUSR2 делает ручной снимок буфера; подписка до старта наблюдателей. SIGUSR1 пишет профиль кучи

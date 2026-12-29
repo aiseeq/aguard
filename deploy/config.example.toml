@@ -313,6 +313,10 @@ file = "~/.cache/graft/remote-broken.jsonl"
 # Правило лида: skills/coordinator/SKILL.md, «Лимиты и темп».
 [codex]
 mode = "alert"         # off | log (только журнал «написал бы») | alert
+# Обе учётки выросли за 2 ч и запуски идут вперемешку либо есть расход мимо worker.
+# Если worker сменил учётку из-за ошибки обновления ключа, отдельное письмо с первой задачи.
+# По одному письму лиду и llmark-master до 6 ч тишины. Общий mode ограничивает и этот режим.
+both_mode = "alert"    # off | log | alert
 interval = "10m"       # одно чтение — ~1,5 с CPU и 230 МБ RSS на 8 с
 fast = "2m"            # шаг, когда прогноз 100% ближе near или used ≥ 99
 near = "30m"

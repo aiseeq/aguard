@@ -17,6 +17,26 @@ import (
 
 const home = "/home/u"
 
+func TestCodexBothMode(t *testing.T) {
+	for _, mode := range []string{"", "off", "alert", "log", "bad"} {
+		src := "[codex]\n"
+		want := mode
+		if mode == "" {
+			want = "alert"
+		} else {
+			src += "both_mode = \"" + mode + "\"\n"
+		}
+		c, err := Load(write(t, src), home, 1000)
+		if mode == "bad" {
+			if err == nil || !strings.Contains(err.Error(), "both_mode") {
+				t.Fatal(err)
+			}
+		} else if err != nil || c.Codex.BothMode != want {
+			t.Fatal(mode, c.Codex.BothMode, err)
+		}
+	}
+}
+
 func TestForkguardAcceptsAct(t *testing.T) {
 	c, err := Load(write(t, "[forkguard]\nmode = \"act\"\n"), home, 1000)
 	if err != nil || c.Forkguard.Mode != "act" {

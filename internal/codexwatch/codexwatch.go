@@ -35,8 +35,8 @@ var rateWindows = []struct {
 	slack float64
 }{{30 * time.Minute, 1}, {2 * time.Hour, 0}}
 
-// keep — сколько замеров окна хранить: самое длинное окно темпа.
-const keep = 2 * time.Hour
+// keep — для сравнения учёток нужна точка до начала двухчасового окна.
+const keep = 3 * time.Hour
 
 // windowDrop — падение расхода между замерами, после которого окно считается новым: больше погрешности целого процента.
 const windowDrop = 5
@@ -54,6 +54,7 @@ type Account struct {
 // Config — раздел [codex] конфига aguard.
 type Config struct {
 	Mode     string          `toml:"mode"`
+	BothMode string          `toml:"both_mode"`
 	Interval policy.Duration `toml:"interval"` // шаг замера
 	Fast     policy.Duration `toml:"fast"`     // шаг у самых 100%: прогноз ближе Near или used ≥ 99
 	Near     policy.Duration `toml:"near"`     // прогноз 100% ближе этого — шаг Fast
@@ -73,7 +74,7 @@ type Config struct {
 // (~4,5 %/ч) за шаг уходит меньше 1 %, прогноз появляется за 2 ч с точностью ±10 мин. У самых 100% — шаг 2 мин:
 // запись о 100% появляется не позже 2 мин после него.
 func Default(home string) Config {
-	return Config{Mode: ModeAlert, Interval: policy.Duration(10 * time.Minute), Fast: policy.Duration(2 * time.Minute),
+	return Config{Mode: ModeAlert, BothMode: ModeAlert, Interval: policy.Duration(10 * time.Minute), Fast: policy.Duration(2 * time.Minute),
 		Near: policy.Duration(30 * time.Minute), Warn: policy.Duration(2 * time.Hour), MinIdle: policy.Duration(24 * time.Hour),
 		Codex: home + "/.local/bin/codex", // релизный бинарь, не npm-пакет (тикет codex-path-from-binary)
 		Accounts: []Account{
@@ -87,6 +88,9 @@ func Default(home string) Config {
 func (c *Config) Validate(home string) error {
 	if c.Mode != ModeOff && c.Mode != ModeLog && c.Mode != ModeAlert {
 		return fmt.Errorf("codex.mode = %q: off, log или alert", c.Mode)
+	}
+	if c.BothMode != ModeOff && c.BothMode != ModeLog && c.BothMode != ModeAlert {
+		return fmt.Errorf("codex.both_mode = %q: off, log или alert", c.BothMode)
 	}
 	if c.Fast.D() < 30*time.Second || c.Interval.D() < c.Fast.D() {
 		return errors.New("codex.fast >= 30s, codex.interval >= codex.fast")
