@@ -49,7 +49,7 @@ func Read(path string, at time.Time) (map[string]Rate, error) {
 			continue
 		}
 		if err := cmp.Or(row.InvalidPlan, row.InvalidWeek); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("тариф %s: %w", row.Provider, err)
 		}
 		chosenAt[row.Provider] = row.ValidFrom
 		chosen[row.Provider] = Rate{APIWeek: row.APIUSDWeek, PlanUSD: row.PlanUSDMonth}
