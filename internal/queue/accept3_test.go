@@ -148,6 +148,16 @@ func TestHighWorkerNoteCountsAsTaken(t *testing.T) {
 		{name: "old worker note", noteAge: highWait + time.Minute, author: "worker", wantAlert: true},
 		{name: "future worker note", noteAge: -time.Minute, author: "worker", wantAlert: true},
 		{name: "fresh aguard note", noteAge: highWait - time.Minute, author: "aguard", wantAlert: true},
+		// tick() — тикет x: боец подписывает заметку worker-<ММДД-ЧЧММ>-<задача> (high-taken-worker-id-note-1229, письмо 29.12).
+		{name: "fresh worker id note", noteAge: highWait - time.Minute, author: "worker-1229-0202-x"},
+		{name: "fresh revision worker id note", noteAge: highWait - time.Minute, author: "worker-1229-0202-rev-x"},
+		{name: "old worker id note", noteAge: highWait + time.Minute, author: "worker-1229-0202-x", wantAlert: true},
+		{name: "future worker id note", noteAge: -time.Minute, author: "worker-1229-0202-x", wantAlert: true},
+		{name: "worker of other task", noteAge: highWait - time.Minute, author: "worker-1229-0202-other", wantAlert: true},
+		{name: "worker of task ending with slug", noteAge: highWait - time.Minute, author: "worker-1229-0202-other-x", wantAlert: true},
+		{name: "worker id without time", noteAge: highWait - time.Minute, author: "worker-x", wantAlert: true},
+		{name: "fresh tk note", noteAge: highWait - time.Minute, author: "tk", wantAlert: true},
+		{name: "fresh other session note", noteAge: highWait - time.Minute, author: "other-master", wantAlert: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newWorld(ModeOn)
@@ -165,6 +175,24 @@ func TestHighWorkerNoteCountsAsTaken(t *testing.T) {
 				t.Fatalf("high_admin=%v, want %v; notices=%+v", got, tc.wantAlert, notices)
 			}
 		})
+	}
+}
+
+// Несколько бойцов тикета: письмо снимает самая свежая запись, старая и будущая соседние ей не мешают.
+func TestHighFreshestWorkerNoteCounts(t *testing.T) {
+	w := newWorld(ModeOn)
+	s := seeded(w)
+	high := tick("HIGH", "открыт")
+	step(s, []Ticket{high}, w)
+	w.now = w.now.Add(5 * time.Hour)
+	high.ActorNotes = map[string]time.Time{
+		"worker":                 w.now.Add(-highWait - time.Hour),
+		"worker-1228-2100-x":     w.now.Add(-highWait - time.Minute),
+		"worker-1229-0202-rev-x": w.now.Add(-highWait + time.Minute),
+		"worker-1229-0300-x":     w.now.Add(time.Minute),
+	}
+	if ns := step(s, []Ticket{high}, w); has(ns, KindHighAdmin, "git-admin") {
+		t.Fatalf("свежая запись одного из бойцов: %+v", ns)
 	}
 }
 

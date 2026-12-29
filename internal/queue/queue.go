@@ -13,6 +13,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -1189,17 +1190,42 @@ func liveWorkerHasTicket(t Ticket, v View) bool {
 		return false
 	}
 	for _, job := range v.WorkerJobs() {
-		if job.Master == t.Master && (job.Task == t.Slug || job.Task == "rev-"+t.Slug) {
+		if job.Master == t.Master && workerTaskOf(t, job.Task) {
 			return true
 		}
 	}
 	return false
 }
 
-// masterNoted — мастер или worker писал в журнал тикета меньше 4 ч назад. Запись из будущего (сдвиг часов, ручная
+// workerTaskOf — задача бойца ведёт этот тикет: она названа его slug или rev-<slug>.
+func workerTaskOf(t Ticket, task string) bool {
+	return task == t.Slug || task == "rev-"+t.Slug
+}
+
+// workerAuthor — автор-боец в журнале: worker-<ММДД-ЧЧММ>-<задача>.
+var workerAuthor = regexp.MustCompile(`^worker-\d{4}-\d{4}-(.+)$`)
+
+// workerWrote — автор записи — боец этого тикета. Бойцы других задач пишут и в чужие тикеты, их запись посторонняя.
+func workerWrote(t Ticket, actor string) bool {
+	if actor == "worker" {
+		return true
+	}
+	m := workerAuthor.FindStringSubmatch(actor)
+	return m != nil && workerTaskOf(t, m[1])
+}
+
+// masterNoted — мастер или боец этого тикета писал в его журнал меньше 4 ч назад. Запись из будущего (сдвиг часов, ручная
 // правка) не в счёт: tk пишет минуты с отбрасыванием секунд, своя запись позже now не бывает.
 func masterNoted(t Ticket, now time.Time) bool {
-	return noteWithin(t.MasterNote, now, highWait) || noteWithin(t.ActorNotes["worker"], now, highWait)
+	if noteWithin(t.MasterNote, now, highWait) {
+		return true
+	}
+	for actor, at := range t.ActorNotes {
+		if workerWrote(t, actor) && noteWithin(at, now, highWait) {
+			return true
+		}
+	}
+	return false
 }
 
 // noteWithin — отметка не из будущего и моложе заданного окна.
