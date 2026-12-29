@@ -202,6 +202,7 @@ func NormPrio(p string) string {
 
 type Ticket struct {
 	Key, Project, Slug, Title, Prio, Status, Back, Master, Admin string
+	Diff                                                         string // сложность: DO, HUNT, ARCH
 	ClosedBy                                                     string // session or --doer that made the latest terminal transition
 	Dir                                                          string
 	Executor                                                     string // для «в работе»: tk next показывает его только исполнителю
@@ -230,7 +231,7 @@ type Ticket struct {
 
 // WorkerJob — признаки живого задания worker, используемые очередью.
 type WorkerJob struct {
-	Task, Master string
+	ID, Task, Master string
 }
 
 const (
@@ -251,6 +252,8 @@ const (
 	KindCancelLost    = "cancel_lost"
 	KindCancelUnknown = "cancel_unknown"
 	KindUnreachable   = "unreachable"
+	KindStalled       = "stalled"
+	KindStalledAdmin  = "stalled_admin"
 )
 
 type View struct {
@@ -276,7 +279,9 @@ type View struct {
 	AdminNext            func(string, string) (Ticket, bool, error)
 	AdminFor             func(string) string
 	WorkerJobs           func() []WorkerJob
-	Rest                 Rest // дни отдыха папок: из строк идут только CRIT
+	Passes               func(Ticket) bool                     // тикет проходит планку tk next
+	Works                func(string, []Ticket) ([]Work, bool) // начатые дела мастера из этих тикетов; false — не посчитаны, повторить позже
+	Rest                 Rest                                  // дни отдыха папок: из строк идут только CRIT
 
 	restingSessions map[string]bool // сессии этих папок в такой день, считает Step
 	blockers        map[string]bool // папка + "\x00" + slug каждого тикета прохода → движется ли он; считает Step
@@ -299,6 +304,7 @@ type Notice struct {
 	Serious             bool
 	Master, Session     string
 	Dir                 string
+	Stalled             []Work // названные в письме стоящие дела
 }
 
 const highWait = 4 * time.Hour
@@ -390,6 +396,7 @@ type State struct {
 	// Transferred — внешняя задача (проект/ключ трекера) → отметки писем тикета, перенесённого в неё tk transfer,
 	// снятые при первом появлении строки переноса; живут transferKeep.
 	Transferred map[string]TransferMarks `json:"transferred,omitempty"`
+	Stalls      map[string]stallState    `json:"stalls,omitempty"` // мастер → письма о стоящих делах
 }
 
 // WakeMigrated reports whether LoadState migrated wake fields and the caller should persist them.
@@ -411,6 +418,9 @@ func (s *State) init() {
 	if s.Transferred == nil {
 		s.Transferred = map[string]TransferMarks{}
 	}
+	if s.Stalls == nil {
+		s.Stalls = map[string]stallState{}
+	}
 }
 func (s *State) Step(ts []Ticket, v View) []Notice {
 	s.init()
@@ -429,6 +439,7 @@ func (s *State) Step(ts []Ticket, v View) []Notice {
 	s.Seeded = true
 	out = append(out, s.wakeNotices(ts, v, out)...)
 	out = append(out, s.adminWakeNotices(ts, v, out)...)
+	out = append(out, s.stallNotices(ts, v)...)
 	s.cleanup(active, v.Now)
 	return out
 }
@@ -1468,6 +1479,7 @@ func (s *State) confirm(n Notice, v View, sent bool) {
 	}
 	confirmWakeNotice(s, n, v, mode, sent)
 	confirmWakeRearm(s, n, v, sent)
+	s.confirmStalled(n, v, sent && n.Serious)
 }
 
 func deliveredKind(kind string) bool {

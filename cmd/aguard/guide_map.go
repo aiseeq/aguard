@@ -38,6 +38,10 @@ func queueGuideKind(kind string) guide.Kind {
 		return "queue.cancel_unknown"
 	case queue.KindUnreachable:
 		return "queue.unreachable"
+	case queue.KindStalled:
+		return "queue.stalled"
+	case queue.KindStalledAdmin:
+		return "queue.stalled_admin"
 	default:
 		return "queue.other"
 	}

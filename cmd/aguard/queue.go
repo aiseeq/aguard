@@ -36,6 +36,7 @@ type queueTicketJSON struct {
 	Repo           string `json:"repo"`
 	Prio           string `json:"prio"`
 	Back           string `json:"back"`
+	Diff           string `json:"diff"`
 	Status         string `json:"status"`
 	Path           string `json:"path"`
 	Slug           string `json:"slug"`
@@ -382,6 +383,7 @@ func (a *app) queueNotices(ctx context.Context, c *config.Config, judge queueJud
 	paused := a.settleQueuePauses(c.Queue.Paused, pausedRows, alive, view.WakeFree, dry, now)
 	view.Paused = func(master string) bool { return paused[master] }
 	a.queueBootGrace(&view, c.Queue.BootGrace.D())
+	a.queueStalledView(&view, c.Queue.Gate, tickets)
 	notices := before.Step(tickets, view)
 	// A first-seen rejected ticket has no state when its journal is read above. Cache the result after Step creates it,
 	// so later passes can recover CancelAuthor without reading the journal again.
@@ -1084,7 +1086,7 @@ func (a *app) queueTicketFromJSON(c *config.Config, root string, rootMode bool, 
 	if closedBy == "" {
 		closedBy = r.Checker
 	}
-	return queue.Ticket{Key: key, Project: filepath.Base(project), Dir: project, Path: ticketPath, Slug: r.Slug, Title: r.Title, Prio: r.Prio, Status: r.Status, Back: r.Back, Master: master, Admin: admin, Created: created, Executor: r.Executor, ClosedBy: closedBy, Check: r.Check, Journal: r.Journal,
+	return queue.Ticket{Key: key, Project: filepath.Base(project), Dir: project, Path: ticketPath, Slug: r.Slug, Title: r.Title, Prio: r.Prio, Diff: r.Diff, Status: r.Status, Back: r.Back, Master: master, Admin: admin, Created: created, Executor: r.Executor, ClosedBy: closedBy, Check: r.Check, Journal: r.Journal,
 		MasterNote: actorNotes[master], ActorNotes: actorNotes, BlockedBy: r.BlockedBy, Overdue: r.Overdue, WaitDue: r.Due != ""}, true
 }
 
