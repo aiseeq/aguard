@@ -118,9 +118,8 @@ type Summary struct {
 }
 
 type step struct {
-	t         Target
-	creator   bool
-	successor bool // создателя перезапустили: прежних сводок эта беседа не видела
+	t       Target
+	creator bool
 }
 
 type busyNotice struct {
@@ -159,18 +158,15 @@ func (c *Config) ladder(it *Item, live Live) (steps []step, creatorName string, 
 	if it.Class == ClassSession || it.Class == ClassFighter {
 		s := it.Entry.Owner.Session
 		creatorName = s.Name
-		successor := false
 		t, ok := live.ByPid(s.Pid, s.ProcStart)
 		if !ok && s.Name != "" && s.Cwd != "" {
 			// беседу перезапустили: хозяин записи — живая сессия с тем же именем и той же папкой проекта
 			t, ok = live.ByName(s.Name)
 			ok = ok && t.Cwd == s.Cwd
-			successor = ok
 		}
 		if ok {
 			creatorAlive = true
 			add(t, true)
-			steps[0].successor = successor
 		}
 		if admin := c.adminFor(s.Cwd); admin != "" {
 			if t, ok := live.ByName(admin); ok {
@@ -271,15 +267,14 @@ func (c *Config) planItem(now time.Time, it *Item, live Live, st *UserState, sen
 		st.Alerts[key] = as
 	}
 	// Хозяин сменился или закрылся — счёт заново: ступени сдвинулись, и сводки прежнему подняли бы запись мимо нового
-	// хозяина или мимо админа. Ноль у живого создателя, который не перезапускался, — состояние прежней версии.
+	// хозяина или мимо админа.
 	owner := 0
 	if steps[0].creator {
 		owner = steps[0].t.Pid
 	}
-	if as.Owner != owner && (as.Owner != 0 || steps[0].successor) {
-		*as = AlertState{}
+	if as.Owner != owner {
+		*as = AlertState{Owner: owner}
 	}
-	as.Owner = owner
 	idx := min(as.Sent/c.Escalation.After, len(steps)-1)
 	_, _, creatorProcAlive := c.liveHolder(it, live)
 	thresholdBlocked := it.ThresholdKnown && !it.HoldsThreshold
@@ -339,7 +334,8 @@ func planHeldItem(it *Item, as *AlertState, steps []step, cname string, calive b
 func (c *Config) planUnheldItem(now time.Time, it *Item, as *AlertState, steps []step, cname string,
 	calive bool, idx int, sendB, deferB *summaries) *busyNotice {
 	s := steps[idx]
-	line := Line{Item: *it, Rel: relation(it, s, calive), CreatorName: cname, Sent: as.Sent}
+	// выше хозяина запись уходит после After сводок ему; остальные в Sent получили следующие ступени
+	line := Line{Item: *it, Rel: relation(it, s, calive), CreatorName: cname, Sent: min(as.Sent, c.Escalation.After)}
 	if idx == len(steps)-1 && as.Sent >= c.Escalation.After && as.LastTarget == s.t.Key() &&
 		now.Sub(as.LastSent) < c.Escalation.TopRepeat.D() {
 		deferB.add(s.t, line, as.LastSent.Add(c.Escalation.TopRepeat.D())) // верхняя ступень уже знает
