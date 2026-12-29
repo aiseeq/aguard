@@ -278,7 +278,8 @@ func TestSmallEntryDoesNotEscalateWhenAnotherEntryHoldsThreshold(t *testing.T) {
 	}
 }
 
-func TestSmallEntryUsesTopRepeatThenEscalatesOneStep(t *testing.T) {
+// Уведомления, пока запись удерживали у хозяина, в счёт не входят: сняли удержание — сначала две сводки ему.
+func TestSmallEntryUsesTopRepeatThenCountsFromOwner(t *testing.T) {
 	c := cfg()
 	c.Policy.BudgetGBM = 12
 	c.Policy.MinOwner = Size(1)
@@ -327,7 +328,7 @@ func TestSmallEntryUsesTopRepeatThenEscalatesOneStep(t *testing.T) {
 			}
 		}
 	}
-	want := []string{tAdmin.Name, tAdmin.Name, tLead.Name}
+	want := []string{tShop.Name, tShop.Name, tAdmin.Name}
 	if len(sequence) != len(want) {
 		t.Fatalf("после снятия удержания ступени = %v, want %v", sequence, want)
 	}
@@ -1133,7 +1134,7 @@ func TestPlanSuccessorCountsAfresh(t *testing.T) {
 	for name, before := range map[string]AlertState{
 		"две сводки прежней беседе": {Sent: 2, LastTarget: "shop-master", LastSent: t0},
 		"сводки ушли админу":        {Sent: 3, LastTarget: "work-admin", LastSent: t0},
-		"запись была занята":        {LastTarget: "shop-master", LastSent: t0, HeldAtCreator: true},
+		"запись была занята":        {LastTarget: "shop-master", LastSent: t0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			st := &UserState{Alerts: map[string]*AlertState{key: &before}}
@@ -1152,6 +1153,80 @@ func TestPlanSuccessorCountsAfresh(t *testing.T) {
 				t.Errorf("адресаты: %s", got)
 			}
 		})
+	}
+}
+
+// Процесс-создатель был жив и закончился (случай 23.12 с graft-merge): хозяин получает обычные сводки, админ — после них.
+func TestPlanAfterCreatorProcessEnds(t *testing.T) {
+	c := cfg()
+	c.Escalation.TopRepeat = Duration(30 * time.Minute)
+	owner := sessionOwner(sess(11, "shop-master", home+"/work/shop"), "graft")
+	groups := c.Over(t0, c.Items([]record.Entry{entry("/tmp/graft-merge-1", gib, time.Hour, owner)}, me), 1)
+	item := &groups[0].Items[0]
+	live, st := newLive(tLead, tShop, tAdmin), &UserState{}
+	run := func(from time.Time, n int) (got []string) {
+		for i := range n {
+			sums, _ := c.Plan(from.Add(time.Duration(i)*31*time.Minute), groups, live, st, 1)
+			for j := range sums {
+				got = append(got, sums[j].Target.Name)
+				text := c.Message(&sums[j], t0, false)
+				if admin := sums[j].Target.Name == tAdmin.Name; admin != strings.Contains(text, "не убранные за 2 сводки") {
+					t.Errorf("письмо %s: %s", sums[j].Target.Name, text)
+				}
+			}
+		}
+		return got
+	}
+	item.Busy, item.BusyCommand, item.BusyPid = true, "graft", 77
+	if got := strings.Join(run(t0, 5), ","); got != "shop-master,shop-master,shop-master,shop-master,shop-master" {
+		t.Fatalf("пока занята: %s", got)
+	}
+	item.Busy = false
+	if got := strings.Join(run(t0.Add(3*time.Hour), 3), ","); got != "shop-master,shop-master,work-admin" {
+		t.Fatalf("после конца процесса: %s", got)
+	}
+}
+
+// Хозяин закрылся после своих сводок: лестница стала короче, и следующая сводка идёт админу, а не сразу лиду.
+func TestPlanOwnerClosedAfterSummaries(t *testing.T) {
+	c := cfg()
+	c.Escalation.TopRepeat = Duration(time.Minute)
+	for name, s := range map[string]struct {
+		pid  int
+		live *fakeLive
+	}{
+		"создатель": {11, newLive(tLead, tShop, tAdmin)},
+		"преемник":  {21, newLive(tLead, tAdmin, Target{Name: "shop-master", Pid: 31, Socket: "/s/x.sock", Cwd: home + "/work/shop"})},
+	} {
+		t.Run(name, func(t *testing.T) {
+			owner := sessionOwner(sess(s.pid, "shop-master", home+"/work/shop"), "go")
+			groups := c.Over(t0, c.Items([]record.Entry{entry("/tmp/r3", gib, time.Hour, owner)}, me), 1)
+			st, closed := &UserState{}, newLive(tLead, tAdmin)
+			var seq []string
+			for i, live := range []*fakeLive{s.live, s.live, closed, closed, closed} {
+				sums, _ := c.Plan(t0.Add(time.Duration(i)*5*time.Minute), groups, live, st, 1)
+				for j := range sums {
+					seq = append(seq, sums[j].Target.Name)
+					if i >= 2 && sums[j].Lines[0].Rel != RelDeadOwner {
+						t.Errorf("после закрытия: %v", sums[j].Lines[0].Rel)
+					}
+				}
+			}
+			if got := strings.Join(seq, ","); got != "shop-master,shop-master,work-admin,work-admin,lead" {
+				t.Errorf("адресаты: %s", got)
+			}
+		})
+	}
+}
+
+// Состояние прежней версии без поля owner не сбрасывает счёт живому создателю.
+func TestPlanOldStateKeepsCount(t *testing.T) {
+	c := cfg()
+	groups := c.Over(t0, c.Items([]record.Entry{entry("/tmp/r3", gib, time.Hour, sessionOwner(sess(11, "shop-master", home+"/work/shop"), "go"))}, me), 1)
+	st := &UserState{Alerts: map[string]*AlertState{EntryKey(&groups[0].Items[0]): {Sent: 2, LastTarget: tShop.Key(), LastSent: t0}}}
+	sums, _ := c.Plan(t0.Add(time.Hour), groups, newLive(tLead, tShop, tAdmin), st, 1)
+	if len(sums) != 1 || sums[0].Target.Name != tAdmin.Name {
+		t.Errorf("сводки: %+v", sums)
 	}
 }
 

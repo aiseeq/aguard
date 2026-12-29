@@ -43,14 +43,13 @@ type Live interface {
 	ProcAlive(pid int, procStart string) bool
 }
 
-// AlertState — сколько сводок уже ушло о записи и кому последняя.
+// AlertState — сколько сводок с действием ушло о записи и кому последняя. Уведомление «не удалять, пока занята» в Sent не входит.
 type AlertState struct {
-	Sent          int       `json:"sent"`
-	LastTarget    string    `json:"last_target"`
-	LastSent      time.Time `json:"last_sent"`
-	LastBytes     int64     `json:"last_bytes,omitempty"`
-	HeldAtCreator bool      `json:"held_at_creator,omitempty"`
-	Successor     int       `json:"successor,omitempty"` // pid преемника создателя, для которого идёт этот счёт
+	Sent       int       `json:"sent"`
+	LastTarget string    `json:"last_target"`
+	LastSent   time.Time `json:"last_sent"`
+	LastBytes  int64     `json:"last_bytes,omitempty"`
+	Owner      int       `json:"owner,omitempty"` // pid живого хозяина, при котором идёт этот счёт; 0 — хозяина нет
 }
 
 // LiveWorkerGrowth — размер должен вырасти в разы, чтобы повтор был полезен.
@@ -271,14 +270,21 @@ func (c *Config) planItem(now time.Time, it *Item, live Live, st *UserState, sen
 		as = &AlertState{}
 		st.Alerts[key] = as
 	}
-	if first := steps[0]; first.successor && as.Successor != first.t.Pid {
-		*as = AlertState{Successor: first.t.Pid} // иначе сводки прежней беседе подняли бы запись мимо живого хозяина
+	// Хозяин сменился или закрылся — счёт заново: ступени сдвинулись, и сводки прежнему подняли бы запись мимо нового
+	// хозяина или мимо админа. Ноль у живого создателя, который не перезапускался, — состояние прежней версии.
+	owner := 0
+	if steps[0].creator {
+		owner = steps[0].t.Pid
 	}
+	if as.Owner != owner && (as.Owner != 0 || steps[0].successor) {
+		*as = AlertState{}
+	}
+	as.Owner = owner
 	idx := min(as.Sent/c.Escalation.After, len(steps)-1)
 	_, _, creatorProcAlive := c.liveHolder(it, live)
 	thresholdBlocked := it.ThresholdKnown && !it.HoldsThreshold
 	if it.Busy || creatorProcAlive || thresholdBlocked {
-		return c.planHeldItem(it, as, steps, cname, calive, creatorProcAlive, thresholdBlocked)
+		return planHeldItem(it, as, steps, cname, calive)
 	}
 	return c.planUnheldItem(now, it, as, steps, cname, calive, idx, sendB, deferB)
 }
@@ -324,11 +330,7 @@ func (c *Config) liveHolder(it *Item, live Live) (comm string, pid int, alive bo
 	return "", 0, false
 }
 
-func (c *Config) planHeldItem(it *Item, as *AlertState, steps []step, cname string,
-	calive bool, creatorProcAlive, thresholdBlocked bool) *busyNotice {
-	if (creatorProcAlive || thresholdBlocked) && steps[0].creator {
-		as.HeldAtCreator = true
-	}
+func planHeldItem(it *Item, as *AlertState, steps []step, cname string, calive bool) *busyNotice {
 	s := steps[0] // занятая запись остаётся у создателя или первой ступени после него
 	line := Line{Item: *it, Rel: relation(it, s, calive), CreatorName: cname, Sent: as.Sent}
 	return &busyNotice{target: s.t, line: line, state: as}
@@ -337,14 +339,6 @@ func (c *Config) planHeldItem(it *Item, as *AlertState, steps []step, cname stri
 func (c *Config) planUnheldItem(now time.Time, it *Item, as *AlertState, steps []step, cname string,
 	calive bool, idx int, sendB, deferB *summaries) *busyNotice {
 	s := steps[idx]
-	// Запись, которую раньше удерживали у создателя, начинает эскалацию
-	// со следующей ступени после того, как блокировка снята.
-	if as.HeldAtCreator && as.Sent == 0 && as.LastTarget == steps[0].t.Key() && len(steps) > 1 {
-		idx = 1
-		as.Sent = c.Escalation.After
-		s = steps[idx]
-	}
-	as.HeldAtCreator = false
 	line := Line{Item: *it, Rel: relation(it, s, calive), CreatorName: cname, Sent: as.Sent}
 	if idx == len(steps)-1 && as.Sent >= c.Escalation.After && as.LastTarget == s.t.Key() &&
 		now.Sub(as.LastSent) < c.Escalation.TopRepeat.D() {
