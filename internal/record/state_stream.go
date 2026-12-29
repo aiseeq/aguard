@@ -64,6 +64,8 @@ func decodeStateField(d *json.Decoder, s *State, key string) error {
 		return d.Decode(&s.LastFull)
 	case strings.EqualFold(key, "roots"):
 		return d.Decode(&s.Roots)
+	case strings.EqualFold(key, "unmarked_roots"):
+		return d.Decode(&s.UnmarkedRoots)
 	case strings.EqualFold(key, "containers"):
 		return d.Decode(&s.Containers)
 	case strings.EqualFold(key, "entries"):

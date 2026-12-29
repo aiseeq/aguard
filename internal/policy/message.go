@@ -64,6 +64,9 @@ func FormatGBMin(v float64) string {
 const TestMark = "тест aguard, отвечать не нужно."
 
 func sectionTitle(l *Line) string {
+	if title := remoteTitle(l); title != "" {
+		return title
+	}
 	name := l.CreatorName
 	if name == "" {
 		name = "без имени"
@@ -90,6 +93,21 @@ func sectionTitle(l *Line) string {
 	return "Записи без известного создателя (появились до запуска сторожа):"
 }
 
+// remoteTitle — заголовок записей чужой машины там, где слова о «сессии» и «бойцах» неверны: на PC запись оставляет
+// задача, запущенная отсюда. Пусто — годится общий.
+func remoteTitle(l *Line) string {
+	if l.Item.Host == "" {
+		return ""
+	}
+	switch l.Rel {
+	case RelOwn, RelFighter:
+		return "Записи ваших задач на " + l.Item.Host + ":"
+	case RelNonAgent:
+		return "Записи на " + l.Item.Host + ", чью задачу определить не удалось:"
+	}
+	return ""
+}
+
 // Message собирает текст сводки. test — пометка тестовой отправки.
 func (c *Config) Message(s *Summary, now time.Time, test bool) string {
 	var b strings.Builder
@@ -97,7 +115,12 @@ func (c *Config) Message(s *Summary, now time.Time, test bool) string {
 		b.WriteString(TestMark + "\n\n")
 	}
 	onlyLiveJobs, onlyBusy := messageKinds(s)
-	writeMessageIntro(&b, s, onlyLiveJobs, onlyBusy)
+	host := s.host()
+	if host != "" {
+		fmt.Fprintf(&b, "aguard: временные записи на %s; пути ниже — на той машине, /tmp там тоже в оперативке.\n", host)
+	} else {
+		writeMessageIntro(&b, s, onlyLiveJobs, onlyBusy)
+	}
 	listed := writeMessageLines(&b, c, s, now)
 	if rest := len(s.Lines) - listed + s.Unlisted; rest > 0 {
 		fmt.Fprintf(&b, "\nИ ещё записей: %d (меньше по мере).\n", rest)
@@ -108,6 +131,14 @@ func (c *Config) Message(s *Summary, now time.Time, test bool) string {
 			HumanAge(c.Interval.D()), c.Escalation.After, c.Lead)
 	}
 	return b.String()
+}
+
+// host — чужая машина, о которой сводка: записи разных машин в одну сводку не попадают.
+func (s *Summary) host() string {
+	if len(s.Lines) == 0 {
+		return ""
+	}
+	return s.Lines[0].Item.Host
 }
 
 func messageKinds(s *Summary) (onlyLiveJobs, onlyBusy bool) {
@@ -189,7 +220,10 @@ func writeMessageLines(b *strings.Builder, c *Config, s *Summary, now time.Time)
 				FormatGBMin(l.Item.OwnerGBMin), FormatGBMin(l.Item.OwnerThresholdGBM))
 		}
 		if l.Item.Busy {
-			fmt.Fprintf(b, "; занята: %s (pid %d)", l.Item.BusyCommand, l.Item.BusyPid)
+			b.WriteString("; занята: " + l.Item.BusyCommand)
+			if l.Item.BusyPid != 0 {
+				fmt.Fprintf(b, " (pid %d)", l.Item.BusyPid)
+			}
 		}
 		if l.Item.Fighter != "" {
 			b.WriteString(", боец " + l.Item.Fighter)
@@ -228,6 +262,17 @@ func action(l *Line) string {
 	}
 	if err := l.Item.OwnerUnverified; err != nil {
 		return fmt.Sprintf("владелец graft merge не проверен (%v): убедиться, что graft merge в ней не идёт, потом убрать", err)
+	}
+	if host := l.Item.Host; host != "" {
+		rm := "rm -rf " + q
+		if l.Rel == RelOtherUID {
+			rm = "sudo " + rm
+		}
+		text := "проверить, нужна ли; если нет — ssh " + host + " " + ShellQuote(rm)
+		if !l.Item.DiskBacked {
+			text += " ; нужную перенести из /tmp на диск той машины"
+		}
+		return text
 	}
 	switch l.Rel {
 	case RelOtherUID:

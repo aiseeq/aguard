@@ -14,16 +14,13 @@ import (
 	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/aguard/internal/tmpexport"
 	"github.com/aiseeq/aguard/internal/track"
 )
 
 const varTmpRoot = "/var/tmp"
 
-type varTmpKey struct {
-	Path string `json:"path"`
-	Dev  uint64 `json:"dev"`
-	Ino  uint64 `json:"ino"`
-}
+type varTmpKey = tmpexport.VarKey
 
 type varTmpSeed = varTmpKey
 

@@ -89,6 +89,17 @@ type Owner struct {
 	Proc    Proc     `json:"proc"`
 	Chain   []Link   `json:"chain,omitempty"` // от родителя создателя вверх до сессии включительно
 	Session *Session `json:"session,omitempty"`
+	Remote  *Remote  `json:"remote,omitempty"` // только на PC
+}
+
+// Remote — признаки задачи, по которым ноутбук находит хозяина записи, созданной на PC. Сохраняются при событии:
+// к проходу tmp короткая команда уже ушла, а её scope снят вместе с Description.
+type Remote struct {
+	SessionID string `json:"session_id,omitempty"` // CLAUDE_CODE_SESSION_ID, передан через ssh
+	Job       string `json:"job,omitempty"`        // WORKER_JOB, передан через ssh
+	Scope     string `json:"scope,omitempty"`      // Description scope создателя: «worker job <id>…», «worker pc tree=<путь>»
+	GraftKind string `json:"graft_kind,omitempty"` // вид задачи из $XDG_RUNTIME_DIR/graft/heavy/<scope>
+	Root      string `json:"root,omitempty"`       // корень ближайшего репозитория над cwd
 }
 
 // Event — одна строка owners.jsonl.
@@ -160,7 +171,7 @@ type State struct {
 	Entries       []Entry   `json:"entries"`
 	// NoBorn — пути записей без born, исключённых при чтении: возраст неизвестен, меру сводки не посчитать.
 	// Вызывающий пишет их в журнал; остальные записи снимка годны.
-	NoBorn []string `json:"-"`
+	NoBorn []string `json:"no_born,omitempty"`
 }
 
 // ReadState читает снимок; отсутствующий файл — пустой снимок без ошибки.

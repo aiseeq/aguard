@@ -192,7 +192,15 @@ func (a *app) trackOncePair(ctx context.Context, cfg *track.Config) error {
 }
 
 // trackCmd — aguard track check: настоящая пара от помощника на настоящем процессе; перед снятием старых служб и при разборе.
-func (a *app) trackCmd(args []string) error {
+func (a *app) trackCmd(ctx context.Context, args []string) error {
+	if len(args) == 1 && args[0] == "run" {
+		cfg := a.trackInstances()[0]
+		defaults := track.Instances(a.home)[0]
+		cfg.Roots, cfg.Containers = defaults.Roots, defaults.Containers
+		cfg.Remote = true
+		a.trackLoop(ctx, &cfg, trackRetry)
+		return nil
+	}
 	if len(args) != 1 || args[0] != "check" {
 		return errors.New("использование: aguard track check")
 	}

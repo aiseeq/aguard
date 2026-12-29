@@ -389,7 +389,7 @@ func TestVarTmpHardlinkFDMarksEntryBusy(t *testing.T) {
 }
 
 func TestTmpGroupsScansVarTmpOnDailySchedule(t *testing.T) {
-	a := &app{uid: os.Getuid(), varTmpLastScan: time.Now().Add(-time.Hour)}
+	a := &app{uid: os.Getuid(), varTmpLedger: varTmpLedger{varTmpLastScan: time.Now().Add(-time.Hour)}}
 	cfg := policy.Default(t.TempDir())
 	cfg.Roots = []string{"/tmp", varTmpRoot}
 	cfg.VarTmpInterval = policy.Duration(24 * time.Hour)
@@ -866,9 +866,8 @@ func TestVarTmpSummaryReportedOnlyAfterSuccessfulAlertSend(t *testing.T) {
 	summary := varTmpSummary(target, []policy.Group{group}, now, 1)
 	newApp := func() *app {
 		return &app{
-			log:               slog.New(slog.DiscardHandler),
-			varTmpPending:     &varTmpPersistentState{},
-			varTmpPendingKeys: []varTmpKey{key},
+			log:          slog.New(slog.DiscardHandler),
+			varTmpLedger: varTmpLedger{varTmpPending: &varTmpPersistentState{}, varTmpPendingKeys: []varTmpKey{key}},
 		}
 	}
 	cfg := policy.Default(t.TempDir())
@@ -1200,7 +1199,7 @@ func TestVarTmpCorruptStateIsNotOverwrittenAndDryRunDoesNotWrite(t *testing.T) {
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	a = &app{stateDir: stateDir, varTmpPending: &varTmpPersistentState{LastScan: time.Now().Add(time.Hour)}}
+	a = &app{stateDir: stateDir, varTmpLedger: varTmpLedger{varTmpPending: &varTmpPersistentState{LastScan: time.Now().Add(time.Hour)}}}
 	if err := a.finishVarTmpScan(time.Now(), true, false, true); err != nil {
 		t.Fatal(err)
 	}

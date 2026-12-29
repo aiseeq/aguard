@@ -324,7 +324,12 @@ func (a *app) cpuRemote(ctx context.Context, h *cpuHost, now time.Time, tasks bo
 // cpuSSH shares cpu's ControlPersist master for all remote observers. On failure the output received so far is returned
 // with the error: a broken extra section must not lose the finished CPU sample.
 func (a *app) cpuSSH(parent context.Context, h *cpuHost, args []string, input []byte) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(parent, sshTimeout)
+	return a.hostSSH(parent, h, sshTimeout, args, input)
+}
+
+// hostSSH — cpuSSH со своим сроком.
+func (a *app) hostSSH(parent context.Context, h *cpuHost, timeout time.Duration, args []string, input []byte) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	if err := os.MkdirAll(a.dir("cpu"), 0o700); err != nil {
 		return nil, fmt.Errorf("папка состояния: %w", err)

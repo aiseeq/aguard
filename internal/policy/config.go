@@ -88,6 +88,7 @@ type Config struct {
 	Lead           string   `toml:"-"`                // имя сессии лида
 	Fighters       []string `toml:"fighters"`         // comm бойцов в цепочке до сессии
 	Ignore         []string `toml:"ignore"`           // шаблоны путей, которые не учитываются
+	PC             string   `toml:"pc"`               // ssh-имя PC, чьи /tmp и /var/tmp ведёт этот же сторож; пусто — не ведёт
 	SendAuth       bool     `toml:"-"`                // слать токен peerToken первой строкой
 
 	Policy     LimitsConfig          `toml:"policy"`

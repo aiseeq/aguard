@@ -104,6 +104,7 @@ func (c *Config) fighter(o *record.Owner) string {
 // Item — живая запись с классом и ключом владельца.
 type Item struct {
 	Entry             record.Entry
+	Host              string // ssh-имя чужой машины, где лежит запись; пусто — эта
 	Class             Class
 	Fighter           string
 	OwnerKey          string

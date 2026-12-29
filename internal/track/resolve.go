@@ -31,11 +31,13 @@ const (
 
 // Resolver выясняет создателя записи: процесс, цепочку предков и сессию Claude Code.
 type Resolver struct {
-	tombs   *Tombs
-	homes   map[int]string
-	cgPaths map[uint64]string
-	cgSess  map[string]cgHit
-	log     *slog.Logger
+	tombs        *Tombs
+	homes        map[int]string
+	cgPaths      map[uint64]string
+	cgSess       map[string]cgHit
+	log          *slog.Logger
+	remote       bool
+	remoteScopes map[string]record.Remote
 }
 
 type cgHit struct {
@@ -241,6 +243,9 @@ func (r *Resolver) Owner(pid, pidfd int) *record.Owner {
 		defer unix.Close(pidfd)
 	}
 	o := &record.Owner{Proc: record.Proc{Pid: pid, UID: -1, State: record.ProcUnknown}}
+	if r.remote {
+		defer func() { o.Remote = r.remoteOwner(o) }()
+	}
 	if st, err := r.live(o, pid, pidfd); err == nil {
 		if s := r.sessionAt(pid, st.Start, o.Proc.UID); s != nil { // запись создала сама сессия
 			o.Session = s

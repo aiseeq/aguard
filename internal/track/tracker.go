@@ -33,6 +33,7 @@ import (
 
 // Config — настройки одного экземпляра слежения.
 type Config struct {
+	Remote      bool          // собирать признаки удалённого владельца на PC
 	Name        string        // для журнала
 	Roots       []string      // помечаемые папки; их прямые потомки — записи
 	Containers  []string      // папки-контейнеры: сами не запись, их потомки — записи
@@ -266,6 +267,7 @@ func runWithTombs(ctx context.Context, cfg Config, fanFD int, fan *os.File, tomb
 	defer t.owners.close()
 	t.tombs = tombs
 	t.res = newResolver(t.tombs, lg)
+	t.res.remote = cfg.Remote
 	if err := t.markRoots(); err != nil {
 		return err
 	}

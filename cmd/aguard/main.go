@@ -69,6 +69,7 @@ import (
 	"github.com/aiseeq/aguard/internal/queue"
 	"github.com/aiseeq/aguard/internal/restart"
 	"github.com/aiseeq/aguard/internal/said"
+	"github.com/aiseeq/aguard/internal/tmpexport"
 	"github.com/aiseeq/aguard/internal/track"
 	"github.com/aiseeq/aguard/internal/trackfd"
 	"github.com/aiseeq/akit/v2/pause"
@@ -168,14 +169,11 @@ type app struct {
 	queueExternalAt            time.Time                               // последний обход внешнего трекера
 	queueNext                  map[string]queueNextResult
 	queueWorkers               func() ([]string, error)
-	namesMem                   namesMemory // таблица имён cl: прошлая удачная и письмо лиду о битой
-	varTmpLastScan             time.Time   // последний редкий обход /var/tmp
-	varTmpRootDir              string      // подменяется в тестах; пусто — /var/tmp
-	varTmpStateLoaded          bool
-	varTmpStateMissing         bool
-	varTmpState                varTmpPersistentState
-	varTmpPending              *varTmpPersistentState
-	varTmpPendingKeys          []varTmpKey
+	namesMem                   namesMemory                                                                 // таблица имён cl: прошлая удачная и письмо лиду о битой
+	varTmpLedger                                                                                           // /var/tmp ноутбука
+	tmpPCAsk                   func(context.Context, string, *tmpexport.Request) (*tmpexport.Reply, error) // подменяется в тестах; nil — ssh
+	varTmpPC                   varTmpLedger                                                                // /var/tmp на PC
+	varTmpRootDir              string                                                                      // подменяется в тестах; пусто — /var/tmp
 	varTmpStat                 func(string) (os.FileInfo, error)
 
 	queueUnsaved       *queue.State // прошлая запись state.json не удалась: отметки живут здесь, письма не повторяются
@@ -260,7 +258,7 @@ func (a *app) dispatch(ctx context.Context, cmd string, args []string) error {
 	case "tmp":
 		return a.tmpCmd(ctx, args)
 	case "track":
-		return a.trackCmd(args)
+		return a.trackCmd(ctx, args)
 	case "memory":
 		return a.memoryCmd(args)
 	case "restart":
@@ -648,6 +646,8 @@ func (a *app) restartScanCacheLoop(ctx context.Context, judge *restart.Judge, in
 func (a *app) watchers(mw *memwatch.Watcher, judge *restart.Judge) []watcher {
 	return []watcher{
 		{"tmp", func(ctx context.Context, c *config.Config) error { return a.tmpRoundContext(ctx, &c.Tmp, false) },
+			func(c *config.Config) time.Duration { return c.Tmp.Interval.D() }},
+		{tmpPCWatcher, func(ctx context.Context, c *config.Config) error { return a.tmpPCRound(ctx, c, false) },
 			func(c *config.Config) time.Duration { return c.Tmp.Interval.D() }},
 		{"memory", func(_ context.Context, c *config.Config) error { return a.memoryRound(mw, &c.Memory, false) },
 			func(c *config.Config) time.Duration { return c.Memory.Interval.D() }},
