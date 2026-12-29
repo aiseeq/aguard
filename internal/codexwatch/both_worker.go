@@ -237,7 +237,7 @@ func (w *workers) read(dir string, now time.Time) ([]Launch, error) {
 		}
 	}
 	for name, x := range w.known {
-		if x.End.Before(now.Add(-explainWindow)) && x.At.Before(now.Add(-slowWindow)) {
+		if x.End.Before(now.Add(-explainWindow)) {
 			delete(w.known, name)
 		}
 	}

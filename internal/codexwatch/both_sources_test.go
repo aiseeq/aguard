@@ -72,11 +72,11 @@ func TestBothWorkerCacheAndEscalation(t *testing.T) {
 	for _, running := range []string{"0101-0101-new", "0101-0111-pending"} {
 		att := filepath.Join(dir, running, "att1.jsonl")
 		bothFile(t, att, "{}")
-		if err := os.Chtimes(att, now, now.Add(8*time.Hour)); err != nil {
+		if err := os.Chtimes(att, now, now.Add(3*time.Hour)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	xs, err = w.read(dir, now.Add(8*time.Hour))
+	xs, err = w.read(dir, now.Add(3*time.Hour))
 	if err != nil || len(xs) != 2 {
 		t.Fatal(xs, err)
 	}
@@ -121,7 +121,7 @@ func TestBothContinuedWorker(t *testing.T) {
 
 func TestBothClaimStart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "claim-check.jsonl")
-	old := fmt.Sprintf(`{"time":%q}`+"\n", t0.Add(-9*time.Hour).Format(time.RFC3339))
+	old := fmt.Sprintf(`{"time":%q}`+"\n", t0.Add(-5*time.Hour).Format(time.RFC3339))
 	recent := fmt.Sprintf(`{"time":%q,"account":"/u/.codex"}`+"\n", t0.Format(time.RFC3339))
 	bothFile(t, path, "{\n"+strings.Repeat(old, 20000)+recent)
 	var c claimLog
@@ -136,7 +136,7 @@ func TestBothClaimLog(t *testing.T) {
 	row := func(at time.Time, home string) string {
 		return fmt.Sprintf(`{"time":%q,"account":%q}`+"\n", at.Format(time.RFC3339), home)
 	}
-	first := row(t0.Add(-7*time.Hour), "/u/.codex") + row(t0, "/u/.codex-personal")
+	first := row(t0.Add(-3*time.Hour), "/u/.codex") + row(t0, "/u/.codex-personal")
 	bothFile(t, path, first)
 	for range 2 {
 		xs, err := c.read(path, t0)
@@ -160,7 +160,7 @@ func TestBothClaimLog(t *testing.T) {
 	if err == nil || len(xs) != 3 || xs[2].Account != "work" {
 		t.Fatal(xs, err)
 	}
-	if xs, err = c.read(path, t0.Add(7*time.Hour)); err != nil || len(xs) > 0 {
+	if xs, err = c.read(path, t0.Add(3*time.Hour)); err != nil || len(xs) > 0 {
 		t.Fatal(xs, err)
 	}
 }

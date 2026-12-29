@@ -59,7 +59,7 @@ func claimStart(f *os.File, size int64, now time.Time) (int64, error) {
 			return 0, err
 		}
 		var row struct{ Time time.Time }
-		if json.Unmarshal(line, &row) == nil && !row.Time.IsZero() && row.Time.Before(now.Add(-seriesKeep)) {
+		if json.Unmarshal(line, &row) == nil && !row.Time.IsZero() && row.Time.Before(now.Add(-keep)) {
 			return pos + int64(len(fragment)), nil
 		}
 	}
@@ -88,7 +88,7 @@ func (c *claimLog) read(path string, now time.Time) ([]Launch, error) {
 		mark = grown.Mark{}
 		c.uncertainUntil = now.Add(explainWindow)
 	}
-	from := now.Add(-slowWindow)
+	from := now.Add(-explainWindow)
 	offset := mark.End
 	if offset == 0 {
 		offset, err = claimStart(f, info.Size(), now)
@@ -149,11 +149,11 @@ func (c *claimLog) read(path string, now time.Time) ([]Launch, error) {
 }
 
 func saidLaunches(dir string, now time.Time) ([]Launch, error) {
-	from := now.Add(-slowWindow)
+	from := now.Add(-explainWindow)
 	// daily.Read пропускает дни без файла. Отличить день без вызовов
 	// от потери журнала нельзя, поэтому отсутствие не доказывает расход.
 	var missing error
-	for _, day := range []time.Time{now.Add(-explainWindow), now} {
+	for _, day := range []time.Time{from, now} {
 		path := filepath.Join(dir, day.Format(time.DateOnly)+".jsonl")
 		if _, err := os.Stat(path); err != nil {
 			if _, gzErr := os.Stat(path + ".gz"); gzErr != nil {
