@@ -49,7 +49,8 @@ type AlertState struct {
 	LastTarget string    `json:"last_target"`
 	LastSent   time.Time `json:"last_sent"`
 	LastBytes  int64     `json:"last_bytes,omitempty"`
-	Owner      int       `json:"owner,omitempty"` // pid живого хозяина, при котором идёт этот счёт; 0 — хозяина нет
+	First      int       `json:"first,omitempty"`      // pid первой живой ступени, для которой идёт этот счёт
+	FirstSent  int       `json:"first_sent,omitempty"` // сколько сводок из Sent получила она
 }
 
 // LiveWorkerGrowth — размер должен вырасти в разы, чтобы повтор был полезен.
@@ -259,21 +260,18 @@ func (c *Config) planItem(now time.Time, it *Item, live Live, st *UserState, sen
 	key := EntryKey(it)
 	steps, cname, calive := c.ladder(it, live)
 	if len(steps) == 0 {
-		return nil // некому писать: ни создателя, ни лида
+		delete(st.Alerts, key) // некому писать: ни создателя, ни лида; вернутся — счёт с начала
+		return nil
 	}
 	as := st.Alerts[key]
 	if as == nil {
 		as = &AlertState{}
 		st.Alerts[key] = as
 	}
-	// Хозяин сменился или закрылся — счёт заново: ступени сдвинулись, и сводки прежнему подняли бы запись мимо нового
-	// хозяина или мимо админа.
-	owner := 0
-	if steps[0].creator {
-		owner = steps[0].t.Pid
-	}
-	if as.Owner != owner {
-		*as = AlertState{Owner: owner}
+	// Первая ступень сменилась (хозяин закрылся, перезапустился, вернулся) — счёт заново: сводки прежним адресатам
+	// подняли бы запись мимо неё.
+	if first := steps[0].t.Pid; as.First != first {
+		*as = AlertState{First: first}
 	}
 	idx := min(as.Sent/c.Escalation.After, len(steps)-1)
 	_, _, creatorProcAlive := c.liveHolder(it, live)
@@ -334,8 +332,7 @@ func planHeldItem(it *Item, as *AlertState, steps []step, cname string, calive b
 func (c *Config) planUnheldItem(now time.Time, it *Item, as *AlertState, steps []step, cname string,
 	calive bool, idx int, sendB, deferB *summaries) *busyNotice {
 	s := steps[idx]
-	// выше хозяина запись уходит после After сводок ему; остальные в Sent получили следующие ступени
-	line := Line{Item: *it, Rel: relation(it, s, calive), CreatorName: cname, Sent: min(as.Sent, c.Escalation.After)}
+	line := Line{Item: *it, Rel: relation(it, s, calive), CreatorName: cname, Sent: as.FirstSent}
 	if idx == len(steps)-1 && as.Sent >= c.Escalation.After && as.LastTarget == s.t.Key() &&
 		now.Sub(as.LastSent) < c.Escalation.TopRepeat.D() {
 		deferB.add(s.t, line, as.LastSent.Add(c.Escalation.TopRepeat.D())) // верхняя ступень уже знает
@@ -348,6 +345,9 @@ func (c *Config) planUnheldItem(now time.Time, it *Item, as *AlertState, steps [
 	}
 	sendB.add(s.t, line, time.Time{})
 	as.Sent++
+	if idx == 0 {
+		as.FirstSent++
+	}
 	as.LastTarget = s.t.Key()
 	as.LastSent = now
 	return nil

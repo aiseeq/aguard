@@ -476,7 +476,7 @@ func TestPrintDryWorkerDeferredReasons(t *testing.T) {
 		ordinary := policy.Item{Entry: record.Entry{Path: "/tmp/ordinary", Born: now.Add(-time.Hour), Bytes: 1 << 30}, Class: policy.ClassNonAgent}
 		key := policy.EntryKey(&ordinary)
 		st := &policy.UserState{Alerts: map[string]*policy.AlertState{
-			key: {Sent: c.Escalation.After, LastTarget: target.Name, LastSent: now.Add(-5 * time.Minute)},
+			key: {First: target.Pid, Sent: c.Escalation.After, LastTarget: target.Name, LastSent: now.Add(-5 * time.Minute)},
 		}}
 		out := printPlan(t, &c, []policy.Group{{Items: []policy.Item{ordinary}}, {Items: []policy.Item{item}}}, st)
 		if !strings.Contains(out, "строки лестницы уже получали") ||

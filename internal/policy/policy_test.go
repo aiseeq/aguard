@@ -243,7 +243,7 @@ func TestSmallEntryDoesNotEscalateWhenAnotherEntryHoldsThreshold(t *testing.T) {
 	live := newLive(tLead, tShop, tAdmin)
 	state := &UserState{Alerts: map[string]*AlertState{}}
 	for _, it := range groups[0].Items {
-		state.Alerts[EntryKey(&it)] = &AlertState{Sent: 1, Owner: 11}
+		state.Alerts[EntryKey(&it)] = &AlertState{Sent: 1, First: 11}
 	}
 	send, _ := c.Plan(t0, groups, live, state, 1)
 	if len(send) != 2 {
@@ -400,7 +400,7 @@ func TestLiveCreatorProcessBlocksEscalation(t *testing.T) {
 	it.Entry.Owner.Proc.Start = "12345"
 	live := newLive(tLead, tShop, tAdmin)
 	live.proc[it.Entry.Owner.Proc.Pid] = it.Entry.Owner.Proc.Start
-	state := &UserState{Alerts: map[string]*AlertState{EntryKey(&it): {Sent: 1, Owner: 11}}}
+	state := &UserState{Alerts: map[string]*AlertState{EntryKey(&it): {Sent: 1, First: 11}}}
 	send, _ := c.Plan(t0, []Group{{Items: []Item{it}}}, live, state, 1)
 	if len(send) != 1 || send[0].Target.Name != tShop.Name {
 		t.Fatalf("live creator process escalated: %v", targets(send))
@@ -535,7 +535,7 @@ func TestCreatorSessionProcessDoesNotBlockEscalation(t *testing.T) {
 	it.Entry.Owner.Proc.Start = creator.ProcStart
 	live := newLive(tLead, tShop, tAdmin)
 	live.proc[creator.Pid] = creator.ProcStart
-	state := &UserState{Alerts: map[string]*AlertState{EntryKey(&it): {Sent: 1, Owner: 11}}}
+	state := &UserState{Alerts: map[string]*AlertState{EntryKey(&it): {Sent: 1, First: 11}}}
 	send, _ := c.Plan(t0, []Group{{Items: []Item{it}}}, live, state, 1)
 	if len(send) != 1 || send[0].Target.Name != tAdmin.Name {
 		t.Fatalf("процесс-сессия ошибочно удержал запись: %v", targets(send))
@@ -683,7 +683,7 @@ func TestBusyEntryRepeatsWithActionsAndStaysAtCreator(t *testing.T) {
 		}
 	}
 	key := EntryKey(&occupied)
-	state = &UserState{Alerts: map[string]*AlertState{key: {Owner: 11,
+	state = &UserState{Alerts: map[string]*AlertState{key: {First: 11,
 		Sent: 4, LastTarget: tLead.Key(), LastSent: t0.Add(-time.Hour),
 	}}}
 	send, _ := c.Plan(t0, []Group{{Items: []Item{occupied}}}, live, state, 1)
@@ -1219,25 +1219,43 @@ func TestPlanOwnerClosedAfterSummaries(t *testing.T) {
 	}
 }
 
-// Хозяин пропал и вернулся тем же процессом: запись снова начинает с него, а не остаётся у админа.
-func TestPlanOwnerReturns(t *testing.T) {
-	c := cfg()
-	c.Escalation.TopRepeat = Duration(time.Minute)
-	groups := c.Over(t0, c.Items([]record.Entry{entry("/tmp/r3", gib, time.Hour, sessionOwner(sess(11, "shop-master", home+"/work/shop"), "go"))}, me), 1)
-	there, away := newLive(tLead, tShop, tAdmin), newLive(tLead, tAdmin)
-	st := &UserState{}
-	var seq []string
-	for i, live := range []*fakeLive{there, there, there, there, there, away, there, there, there} {
-		sums, _ := c.Plan(t0.Add(time.Duration(i)*5*time.Minute), groups, live, st, 1)
-		for j := range sums {
-			seq = append(seq, sums[j].Target.Name)
-			if text := c.Message(&sums[j], t0, false); sums[j].Lines[0].Rel == RelIgnored && !strings.Contains(text, "не убранные за 2 сводки (") {
-				t.Errorf("хозяин получил две сводки, а в письме: %s", text)
+// Адресаты пропадают и возвращаются тем же процессом: запись каждый раз начинает с первой живой ступени, а число
+// сводок в письме — столько, сколько получил хозяин.
+func TestPlanStepsComeAndGo(t *testing.T) {
+	all, noOwner := newLive(tLead, tShop, tAdmin), newLive(tLead, tAdmin)
+	onlyLead, onlyOwner, nobody := newLive(tLead), newLive(tShop), newLive()
+	for name, s := range map[string]struct {
+		live []*fakeLive
+		want string
+		told string
+	}{
+		"хозяин вернулся":         {[]*fakeLive{all, all, all, all, all, noOwner, all, all, all}, "shop-master,shop-master,work-admin,work-admin,lead,work-admin,shop-master,shop-master,work-admin", "2,2,2,2"},
+		"не было никого":          {[]*fakeLive{all, all, nobody, all, all, all}, "shop-master,shop-master,shop-master,shop-master,work-admin", "2"},
+		"админ вернулся":          {[]*fakeLive{onlyLead, onlyLead, noOwner, noOwner, noOwner}, "lead,lead,work-admin,work-admin,lead", ""},
+		"долго был только хозяин": {[]*fakeLive{onlyOwner, onlyOwner, onlyOwner, all}, "shop-master,shop-master,shop-master,work-admin", "3"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := cfg()
+			c.Escalation.TopRepeat = Duration(time.Minute)
+			groups := c.Over(t0, c.Items([]record.Entry{entry("/tmp/r3", gib, time.Hour, sessionOwner(sess(11, "shop-master", home+"/work/shop"), "go"))}, me), 1)
+			st := &UserState{}
+			var seq, told []string
+			for i, live := range s.live {
+				sums, _ := c.Plan(t0.Add(time.Duration(i)*5*time.Minute), groups, live, st, 1)
+				for j := range sums {
+					seq = append(seq, sums[j].Target.Name)
+					if sums[j].Lines[0].Rel == RelIgnored {
+						told = append(told, fmt.Sprint(sums[j].Lines[0].Sent))
+					}
+				}
 			}
-		}
-	}
-	if got := strings.Join(seq, ","); got != "shop-master,shop-master,work-admin,work-admin,lead,work-admin,shop-master,shop-master,work-admin" {
-		t.Errorf("адресаты: %s", got)
+			if got := strings.Join(seq, ","); got != s.want {
+				t.Errorf("адресаты: %s, ждали %s", got, s.want)
+			}
+			if got := strings.Join(told, ","); got != s.told {
+				t.Errorf("сводок хозяину в письмах: %s, ждали %s", got, s.told)
+			}
+		})
 	}
 }
 
