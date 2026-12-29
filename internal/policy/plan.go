@@ -50,6 +50,7 @@ type AlertState struct {
 	LastSent      time.Time `json:"last_sent"`
 	LastBytes     int64     `json:"last_bytes,omitempty"`
 	HeldAtCreator bool      `json:"held_at_creator,omitempty"`
+	Successor     int       `json:"successor,omitempty"` // pid преемника создателя, для которого идёт этот счёт
 }
 
 // LiveWorkerGrowth — размер должен вырасти в разы, чтобы повтор был полезен.
@@ -118,8 +119,9 @@ type Summary struct {
 }
 
 type step struct {
-	t       Target
-	creator bool
+	t         Target
+	creator   bool
+	successor bool // создателя перезапустили: прежних сводок эта беседа не видела
 }
 
 type busyNotice struct {
@@ -158,15 +160,18 @@ func (c *Config) ladder(it *Item, live Live) (steps []step, creatorName string, 
 	if it.Class == ClassSession || it.Class == ClassFighter {
 		s := it.Entry.Owner.Session
 		creatorName = s.Name
+		successor := false
 		t, ok := live.ByPid(s.Pid, s.ProcStart)
 		if !ok && s.Name != "" && s.Cwd != "" {
 			// беседу перезапустили: хозяин записи — живая сессия с тем же именем и той же папкой проекта
 			t, ok = live.ByName(s.Name)
 			ok = ok && t.Cwd == s.Cwd
+			successor = ok
 		}
 		if ok {
 			creatorAlive = true
 			add(t, true)
+			steps[0].successor = successor
 		}
 		if admin := c.adminFor(s.Cwd); admin != "" {
 			if t, ok := live.ByName(admin); ok {
@@ -265,6 +270,9 @@ func (c *Config) planItem(now time.Time, it *Item, live Live, st *UserState, sen
 	if as == nil {
 		as = &AlertState{}
 		st.Alerts[key] = as
+	}
+	if first := steps[0]; first.successor && as.Successor != first.t.Pid {
+		*as = AlertState{Successor: first.t.Pid} // иначе сводки прежней беседе подняли бы запись мимо живого хозяина
 	}
 	idx := min(as.Sent/c.Escalation.After, len(steps)-1)
 	_, _, creatorProcAlive := c.liveHolder(it, live)

@@ -1121,6 +1121,40 @@ func TestPlanRestartedCreatorSuccessor(t *testing.T) {
 	}
 }
 
+// Сводки прежней беседе и админу преемнику не засчитываются: он получает свои, и только потом запись идёт выше.
+func TestPlanSuccessorCountsAfresh(t *testing.T) {
+	c := cfg()
+	owner := sessionOwner(sess(21, "shop-master", home+"/work/shop"), "go")
+	groups := c.Over(t0, c.Items([]record.Entry{entry("/tmp/r3", gib, time.Hour, owner)}, me), 1)
+	key := EntryKey(&groups[0].Items[0])
+	successor := func(pid int) *fakeLive {
+		return newLive(tLead, tAdmin, Target{Name: "shop-master", Pid: pid, Socket: "/s/x.sock", Cwd: home + "/work/shop"})
+	}
+	for name, before := range map[string]AlertState{
+		"две сводки прежней беседе": {Sent: 2, LastTarget: "shop-master", LastSent: t0},
+		"сводки ушли админу":        {Sent: 3, LastTarget: "work-admin", LastSent: t0},
+		"запись была занята":        {LastTarget: "shop-master", LastSent: t0, HeldAtCreator: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st := &UserState{Alerts: map[string]*AlertState{key: &before}}
+			var seq []string
+			for i, live := range []*fakeLive{successor(31), successor(31), successor(31), successor(41)} {
+				sums, _ := c.Plan(t0.Add(time.Duration(i+1)*5*time.Minute), groups, live, st, 1)
+				for _, s := range sums {
+					text := c.Message(&s, t0, false)
+					if s.Target.Pid != tAdmin.Pid && (s.Lines[0].Rel != RelOwn || strings.Contains(text, "завершившейся")) {
+						t.Errorf("письмо хозяину: %s", text)
+					}
+					seq = append(seq, s.Target.Key())
+				}
+			}
+			if got := strings.Join(seq, ","); got != "shop-master,shop-master,work-admin,shop-master" {
+				t.Errorf("адресаты: %s", got)
+			}
+		})
+	}
+}
+
 func TestAdminLongestPrefix(t *testing.T) {
 	c := cfg()
 	c.Escalation.Admins[home+"/work/shop"] = "shop-admin"
