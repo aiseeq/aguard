@@ -1672,6 +1672,23 @@ func TestSaveRunSnapshotThrottle(t *testing.T) {
 	}
 }
 
+func TestSaveRunSnapshotEveryTimeOnPC(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	tr := &Tracker{cfg: Config{RunDir: dir, StateDir: dir, Persist: time.Hour, Remote: true}, entries: map[string]*record.Entry{}, log: slog.New(slog.DiscardHandler), started: now}
+	tr.entries["/tmp/gone"] = &record.Entry{Path: "/tmp/gone", Born: now}
+	tr.save(false)
+	delete(tr.entries, "/tmp/gone")
+	tr.save(false)
+	s, err := record.ReadState(filepath.Join(dir, record.StateFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Entries) != 0 {
+		t.Fatalf("убранная запись осталась в файле снимка: %+v", s.Entries)
+	}
+}
+
 func TestCloneStateSharesOwnerCopiesEntry(t *testing.T) {
 	now := time.Now()
 	shared := &record.Owner{Proc: record.Proc{Args: "shared"}, Chain: []record.Link{{Pid: 1}}, Session: &record.Session{Name: "leader"}}

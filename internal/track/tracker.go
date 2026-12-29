@@ -1049,7 +1049,8 @@ func (t *Tracker) save(persist bool) {
 	published := cloneState(&s, es)
 	publishSnapshot(t.cfg.RunDir, published)
 	fill := func(w io.Writer) error { return writeState(w, &s, es) }
-	if t.lastRunSave.IsZero() || now.Sub(t.lastRunSave) >= runSnapshotInterval {
+	// На PC снимок читают только из файла (aguard tmp export): при записи раз в 5 минут сводка называла бы уже убранное.
+	if t.cfg.Remote || t.lastRunSave.IsZero() || now.Sub(t.lastRunSave) >= runSnapshotInterval {
 		t.writeRunSnapshotAt(now, &s, es)
 	}
 	if persist {
