@@ -234,70 +234,7 @@ func noLetter(t *testing.T, ch <-chan string, who string) {
 
 // Приёмка (1) тикета и сценарий 2: запись выросла на 12 ГБ за 23 мин, хозяин жив — письмо ему (режим alert); через
 // 10 мин ещё +100 ГБ, свободно 151 ГБ — второе письмо, несмотря на паузу пары, с нынешним остатком.
-func TestDiskRouteFastLetterToLiveOwner(t *testing.T) {
-	a, _ := diskRouteApp(t)
-	got := liveNamed(t, a, "life-master", "lead")
-	cfg := alertDiskConfig()
-	st := &disk.State{}
-	t0 := time.Now()
-	p := filepath.Join(a.home, ".cache/claude-tmp/claude-1000/-home-u-git-life/8e689919")
-	r := disk.Record{At: t0, Kind: disk.KindFast, Path: p, Bytes: 20 << 30, Delta: 12 << 30, Since: t0.Add(-23 * time.Minute),
-		Owner: "life-master", Why: "session", Free: 250 << 30}
-	if err := a.diskRoute(t.Context(), &cfg, st, []disk.Record{r}, t0, nil); err != nil {
-		t.Fatal(err)
-	}
-	if m := letter(t, got["life-master"], "хозяину"); !strings.Contains(m, "~/.cache/claude-tmp/claude-1000/-home-u-git-life/8e689919: +12 ГБ") {
-		t.Fatalf("письмо хозяину: %s", m)
-	}
-	noLetter(t, got["lead"], "лиду")
-	r.At, r.Bytes, r.Delta, r.Since, r.Free = t0.Add(10*time.Minute), 120<<30, 100<<30, t0, 151<<30
-	if err := a.diskRoute(t.Context(), &cfg, st, []disk.Record{r}, r.At, nil); err != nil {
-		t.Fatal(err)
-	}
-	if m := letter(t, got["life-master"], "хозяину второе"); !strings.Contains(m, "свободно 151 ГБ") {
-		t.Fatalf("второе письмо: %s", m)
-	}
-	r.At, r.Bytes, r.Delta, r.Free = t0.Add(20*time.Minute), 123<<30, 3<<30, 149<<30
-	if err := a.diskRoute(t.Context(), &cfg, st, []disk.Record{r}, r.At, nil); err != nil {
-		t.Fatal(err)
-	}
-	noLetter(t, got["life-master"], "в паузе при малом росте")
-}
 
-// Сценарий 3 и хозяин не в сети: убыль без виновной записи — лиду, без выдуманной записи; хозяина нет среди живых —
-// лиду с его именем; mode = log — ни одного письма, только журнал «написал бы».
-func TestDiskRouteLeadLettersAndLogMode(t *testing.T) {
-	a, logged := diskRouteApp(t)
-	got := liveNamed(t, a, "lead")
-	cfg := alertDiskConfig()
-	st := &disk.State{}
-	now := time.Now()
-	recs := []disk.Record{
-		{At: now, Kind: disk.KindFast, Delta: 6 << 30, Since: now.Add(-10 * time.Minute), Owner: "lead", Why: "lead", Free: 174 << 30},
-		{At: now, Kind: disk.KindFast, Path: "/x/w", Bytes: 9 << 30, Delta: 6 << 30, Since: now.Add(-10 * time.Minute), Owner: "life-master", Free: 174 << 30},
-	}
-	if err := a.diskRoute(t.Context(), &cfg, st, recs, now, nil); err != nil {
-		t.Fatal(err)
-	}
-	first, second := letter(t, got["lead"], "лиду"), letter(t, got["lead"], "лиду о хозяине")
-	if !strings.Contains(first, "убыло на 6.0 ГБ") || !strings.Contains(first, "виновника обход не нашёл") || strings.Contains(first, "\n- ") {
-		t.Fatalf("письмо без виновника: %s", first)
-	}
-	if !strings.Contains(second, "Хозяин life-master не в сети — пишу лиду") || !strings.Contains(second, "/x/w: +6.0 ГБ") {
-		t.Fatalf("письмо о хозяине не в сети: %s", second)
-	}
-	cfg.Mode = disk.ModeLog
-	if err := a.diskRoute(t.Context(), &cfg, &disk.State{}, recs, now, nil); err != nil {
-		t.Fatal(err)
-	}
-	noLetter(t, got["lead"], "в режиме log")
-	if !strings.Contains(logged.String(), "написал бы") {
-		t.Fatalf("журнал log:\n%s", logged.String())
-	}
-}
-
-// Сценарий 4: 20 stale одного хозяина в одном обходе — один тикет со всеми 20; при открытом тикете — одна заметка со
-// всеми 20; до конца суток новые находки класса тикета не дают.
 func TestDiskTraceModeSendsOnlyTicketableWorktrees(t *testing.T) {
 	a, logged := diskRouteApp(t)
 	tk, calls := fakeTk(t, t.TempDir(), `[]`)
@@ -1189,52 +1126,7 @@ func deadSocket(t *testing.T, a *app, name string) {
 
 // Дефект 5 проверки 10.11: хозяин в сети по реестру, но письмо ему не ушло (сокет молчит) — то же письмо лиду с
 // пометкой «хозяин не в сети»: срочное не теряется.
-func TestDiskRouteFastOwnerSendFailsToLead(t *testing.T) {
-	a, _ := diskRouteApp(t)
-	got := liveNamed(t, a, "lead", "life-master")
-	deadSocket(t, a, "life-master")
-	cfg := alertDiskConfig()
-	now := time.Now()
-	r := disk.Record{At: now, Kind: disk.KindFast, Path: "/x/w", Bytes: 9 << 30, Delta: 6 << 30, Since: now.Add(-10 * time.Minute),
-		Owner: "life-master", Why: "session", Free: 174 << 30}
-	if err := a.diskRoute(t.Context(), &cfg, &disk.State{}, []disk.Record{r}, now, nil); err != nil {
-		t.Fatal(err)
-	}
-	if m := letter(t, got["lead"], "лиду после неудачи хозяину"); !strings.Contains(m, "Хозяин life-master не в сети — пишу лиду") ||
-		!strings.Contains(m, "/x/w: +6.0 ГБ") {
-		t.Fatalf("письмо лиду: %s", m)
-	}
-}
 
-// Дефект 8: реестр сессий не читается — хозяин считается в сети, письмо адресовано ему (в log — «написал бы» ему, без
-// пометки «не в сети»), а не сразу лиду.
-func TestDiskRouteRegistryErrorOwnerAlive(t *testing.T) {
-	a, logged := diskRouteApp(t)
-	a.reg = session.Registry{Dir: filepath.Join(t.TempDir(), "sessions"), ProcRoot: "/proc"}
-	if err := os.MkdirAll(a.reg.Dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(a.reg.Dir, "4242.json"), []byte("{"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.reg.Alive(); err == nil {
-		t.Fatal("реестр читается — тест не проверяет ошибку")
-	}
-	cfg := alertDiskConfig()
-	cfg.Mode = disk.ModeLog
-	now := time.Now()
-	r := disk.Record{At: now, Kind: disk.KindFast, Path: "/x/w", Bytes: 9 << 30, Delta: 6 << 30, Since: now.Add(-10 * time.Minute),
-		Owner: "life-master", Why: "session", Free: 174 << 30}
-	if err := a.diskRoute(t.Context(), &cfg, &disk.State{}, []disk.Record{r}, now, nil); err != nil {
-		t.Fatal(err)
-	}
-	s := logged.String()
-	if !strings.Contains(s, "написал бы\" session=life-master kind=fast") || strings.Contains(s, "не в сети") {
-		t.Fatalf("журнал:\n%s", s)
-	}
-}
-
-// Дефект 4: tk упал — находки не теряются: ждут в tickets.json, повтор не раньше часа, и через час тикет заводится с ними.
 func TestDiskRouteTicketFailureRetries(t *testing.T) {
 	a, _ := diskRouteApp(t)
 	cfg := alertDiskConfig()

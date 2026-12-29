@@ -13,7 +13,7 @@ func readRemoteEnvironment(base string, out *record.Remote) {
 	if err != nil { //nolint:silent-error-handling // процесс завершился или его окружение недоступно
 		return
 	}
-	for _, e := range strings.Split(string(b), "\x00") {
+	for e := range strings.SplitSeq(string(b), "\x00") {
 		k, v, ok := strings.Cut(e, "=")
 		if !ok {
 			continue

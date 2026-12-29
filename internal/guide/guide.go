@@ -51,7 +51,6 @@ var letters = []Letter{
 	{Kind: "liveness.recovered", Observer: "liveness", To: "указанные сессии", When: "состояние процесса восстановилось", Next: "продолжайте наблюдение за процессом", Quiet: QuietWait},
 	{Kind: "disk.low_free", Observer: "disk", To: "первый живой free_tell, иначе лид", When: "свободное место ниже disk.free_min", Next: "освободите место и проверьте `aguard disk report`", Quiet: QuietWait},
 	{Kind: "btrfs.threshold", Observer: "btrfs", To: "лид и btrfs.tell", When: "один из порогов Btrfs пересечён", Next: "проверьте числа из письма и справку по Snapper", Quiet: QuietWait},
-	{Kind: "disk.fast", Observer: "disk", To: "владелец папки или лид", When: "свободное место быстро заканчивается", Next: "сверьте названные папки и освободите место; `aguard disk report`", Quiet: QuietLose, QuietDetail: "в тишине письмо пропадает: отметка ставится до отправки; следующее возможно не раньше fast_every, если быстрый расход сохранится"},
 	{Kind: "disk.forecast", Observer: "disk", To: "первый живой free_tell, иначе лид", When: "по темпу роста прогнозируется заполнение диска", Next: "проверьте растущие пути через `aguard disk report` и освободите место", Quiet: QuietWait},
 	{Kind: "disk.ticket_note", Observer: "disk", To: "владелец тикета", When: "заметка для тикета под git", Next: "прочитайте заметку из письма", Quiet: QuietWait},
 	{Kind: "names.broken", Observer: "names_table", To: "лид", When: "таблица имён не читается или повреждена", Next: "исправьте указанную строку таблицы; следующий проход перечитает файл", Quiet: QuietWait},

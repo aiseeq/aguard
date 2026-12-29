@@ -15,7 +15,7 @@ import (
 )
 
 // sleeper — живой процесс с окружением env вне репозитория. Start возвращается, пока execve ещё не выставил окружение новой
-// программы: environ в этот миг пуст, поэтому ждём последнюю из переменных.
+// программы: environ в этот миг пуст или не читается (permission denied), поэтому ждём последнюю из переменных.
 func sleeper(t *testing.T, env ...string) (pid int, start string) {
 	t.Helper()
 	cmd := exec.Command("sleep", "30")
@@ -30,14 +30,11 @@ func sleeper(t *testing.T, env ...string) (pid int, start string) {
 	})
 	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {
 		data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "environ"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(string(data), env[len(env)-1]) {
+		if err == nil && strings.Contains(string(data), env[len(env)-1]) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("окружение процесса не появилось")
+			t.Fatalf("окружение процесса не появилось: %v", err)
 		}
 	}
 	st, err := proc.ReadStat("/proc", pid)

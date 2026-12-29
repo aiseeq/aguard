@@ -425,7 +425,7 @@ func TestDiskRoundRestartPreservesFreeAndTold(t *testing.T) {
 	now := time.Now()
 	st := &disk.State{
 		Sizes: map[string][]disk.Point{"/entry": {{At: now, Bytes: 123}}}, Told: map[string]time.Time{"grew /entry": now},
-		LastWalk: now, Free: []disk.Point{{At: now.Add(-time.Minute), Bytes: 100}},
+		LastWalk: now, LastWalkFree: 100,
 	}
 	statePath := filepath.Join(a.dir("disk"), "state.json")
 	if err := st.Save(statePath); err != nil {
@@ -447,8 +447,8 @@ func TestDiskRoundRestartPreservesFreeAndTold(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got.Free) != 3 || !got.Told["grew /entry"].Equal(now) || len(got.Sizes["/entry"]) != 1 || got.Sizes["/entry"][0].Bytes != 123 {
-		t.Fatalf("после перезапуска free=%v told=%v sizes=%v", got.Free, got.Told, got.Sizes)
+	if got.LastWalkFree != 100 || !got.Told["grew /entry"].Equal(now) || len(got.Sizes["/entry"]) != 1 || got.Sizes["/entry"][0].Bytes != 123 {
+		t.Fatalf("после перезапуска walk_free=%d told=%v sizes=%v", got.LastWalkFree, got.Told, got.Sizes)
 	}
 }
 
@@ -503,7 +503,7 @@ func TestDiskRoundReloadsExternalRoundState(t *testing.T) {
 	}
 
 	updatedAt := now.Add(24 * time.Hour)
-	updated := &disk.State{LastWalk: updatedAt, Free: []disk.Point{{At: updatedAt, Bytes: 765}},
+	updated := &disk.State{LastWalk: updatedAt, LastWalkFree: 765,
 		Told: map[string]time.Time{"grew /external": updatedAt}}
 	if err := updated.SaveFrequent(statePath); err != nil {
 		t.Fatal(err)
@@ -516,8 +516,8 @@ func TestDiskRoundReloadsExternalRoundState(t *testing.T) {
 	if !a.diskState.LastWalk.Equal(updatedAt) || !a.diskState.Told["grew /external"].Equal(updatedAt) {
 		t.Fatalf("внешний round не подхвачен: last_walk=%v told=%v", a.diskState.LastWalk, a.diskState.Told)
 	}
-	if len(a.diskState.Free) == 0 || a.diskState.Free[0].Bytes != 765 {
-		t.Fatalf("внешний free не подхвачен: %v", a.diskState.Free)
+	if a.diskState.LastWalkFree != 765 {
+		t.Fatalf("внешний last_walk_free не подхвачен: %v", a.diskState.LastWalkFree)
 	}
 	gotInfo, err := os.Stat(statePath)
 	if err != nil {
@@ -646,9 +646,7 @@ func TestDiskRoundPreservesExternalToldWrittenAfterLoad(t *testing.T) {
 		}
 		if loads == 1 {
 			st.Told["foreign"] = foreignAt.Add(-time.Minute)
-			st.Letters = map[string]disk.FastTold{"foreign": {At: foreignAt.Add(-time.Minute)}}
-			foreign := &disk.State{Told: map[string]time.Time{"foreign": foreignAt},
-				Letters: map[string]disk.FastTold{"foreign": {At: foreignAt}}}
+			foreign := &disk.State{Told: map[string]time.Time{"foreign": foreignAt}}
 			if err := foreign.SaveFrequent(path); err != nil {
 				return nil, false, err
 			}
@@ -667,9 +665,6 @@ func TestDiskRoundPreservesExternalToldWrittenAfterLoad(t *testing.T) {
 	}
 	if !got.Told["foreign"].Equal(foreignAt) {
 		t.Fatalf("чужая told потеряна после двух проходов: got=%v want=%v", got.Told, foreignAt)
-	}
-	if !got.Letters["foreign"].At.Equal(foreignAt) {
-		t.Fatalf("чужая letters потеряна после двух проходов: got=%v want=%v", got.Letters, foreignAt)
 	}
 }
 
@@ -719,12 +714,7 @@ func TestDiskRoundKeepsOwnLaterTold(t *testing.T) {
 			return nil, false, err
 		}
 		st.Told["k"] = ownAt
-		if st.Letters == nil {
-			st.Letters = map[string]disk.FastTold{}
-		}
-		st.Letters["l"] = disk.FastTold{At: ownAt, Free: 1}
-		foreign := &disk.State{Told: map[string]time.Time{"k": ownAt.Add(-time.Hour)},
-			Letters: map[string]disk.FastTold{"l": {At: ownAt.Add(-time.Hour), Free: 2}}}
+		foreign := &disk.State{Told: map[string]time.Time{"k": ownAt.Add(-time.Hour)}}
 		if err := foreign.SaveFrequent(path); err != nil {
 			return nil, false, err
 		}
@@ -740,9 +730,6 @@ func TestDiskRoundKeepsOwnLaterTold(t *testing.T) {
 	}
 	if !got.Told["k"].Equal(ownAt) {
 		t.Fatalf("своя более поздняя told уступила старой чужой: %v", got.Told)
-	}
-	if l := got.Letters["l"]; !l.At.Equal(ownAt) || l.Free != 1 {
-		t.Fatalf("своё более позднее письмо уступило старому чужому: %+v", got.Letters)
 	}
 }
 

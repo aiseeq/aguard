@@ -27,7 +27,6 @@ import (
 const (
 	KindGrew  = "grew"  // запись выросла за сутки на grow и больше
 	KindStale = "stale" // запись от stale_min лежит без изменений дольше stale
-	KindFast  = "fast"  // свободное место за fast_window убыло на fast и больше: кто вырос с прошлого обхода
 	// Следы работы (traces.go).
 	KindTrace     = "trace"      // след встречен впервые: учтён
 	KindTraceGone = "trace_gone" // след исчез с диска: убран хозяином или кем-то ещё
@@ -36,11 +35,9 @@ const (
 	KindForecast = "forecast"
 )
 
-// Повтор того же сигнала о той же записи — не чаще: рост и остаток — раз в сутки, быстрое наполнение — раз в окно.
+// Повтор того же сигнала о той же записи — не чаще раза в сутки.
 const (
 	repeatDaily = 24 * time.Hour
-	// walkGap — обход по тревоге не чаще: сам обход ~20 с по ~/.cache (3,9 млн файлов 26.10).
-	walkGap = 2 * time.Minute
 	// history — сколько хранить замеры записи: сутки и запас на опоздавший обход.
 	history = 25 * time.Hour
 )
@@ -49,12 +46,12 @@ const (
 type Record struct {
 	At           time.Time `json:"at"`
 	Kind         string    `json:"kind"`
-	Path         string    `json:"path"`                    // пусто у fast, когда рост не нашёлся ни в одной записи
+	Path         string    `json:"path"`
 	Bytes        int64     `json:"bytes,omitempty"`         // размер записи
 	EncodedBytes int64     `json:"encoded_bytes,omitempty"` // часть размера с FIEMAP_EXTENT_ENCODED
-	// Delta — рост: за сутки (grew), с прошлого обхода (fast); у fast без записи — убыль свободного места.
+	// Delta — рост за сутки (grew).
 	Delta int64 `json:"delta,omitempty"`
-	// Since — от какого замера рост (grew, fast) или последнее изменение (stale).
+	// Since — от какого замера рост (grew) или последнее изменение (stale).
 	Since   time.Time `json:"since"`
 	Owner   string    `json:"owner"`
 	Why     string    `json:"why"` // откуда хозяин: config, session, project, worktree, names, admin, lead
@@ -73,26 +70,21 @@ type Point struct {
 	EncodedBytes int64     `json:"encoded_bytes,omitempty"`
 }
 
-// FreeState хранит ряд свободного места и его значение на последнем общем обходе.
-// Для системной ФС эти поля остаются в State.Free и State.LastWalkFree.
+// FreeState хранит значение свободного места на последнем обходе дополнительной файловой системы.
 type FreeState struct {
-	Series       []Point `json:"series"`
-	LastWalkFree int64   `json:"last_walk_free"`
+	LastWalkFree int64 `json:"last_walk_free"`
 }
 
-// State — между проходами: замеры записей за сутки, свободное место за окно, когда сигнал уже записан.
+// State — между проходами: замеры записей за сутки и сведения о последнем обходе.
 type State struct {
 	Sizes        map[string][]Point   `json:"sizes"`
-	Free         []Point              `json:"free"`
 	LastWalk     time.Time            `json:"last_walk"`
 	LastWalkFree int64                `json:"last_walk_free"`
 	LastWindow   string               `json:"last_window,omitempty"`
 	Told         map[string]time.Time `json:"told"`                   // вид и путь -> когда записан
 	Traces       map[string]Trace     `json:"traces,omitempty"`       // учтённые следы, путь -> последний замер
 	TraceLogged  map[string]time.Time `json:"trace_logged,omitempty"` // последняя строка тикетного следа в режиме log
-	// Letters — письма о быстрой убыли: хозяин и запись -> последнее письмо (route.go); моложе fast_every.
-	Letters  map[string]FastTold  `json:"letters,omitempty"`
-	DiskFree map[string]FreeState `json:"disk_free,omitempty"`
+	DiskFree     map[string]FreeState `json:"disk_free,omitempty"`
 }
 
 // freeRetry — письмо о свободном месте не дошло (адресата нет среди живых сессий) — повтор через столько.
@@ -299,12 +291,10 @@ func RoundStatePath(path string) string {
 }
 
 type roundState struct {
-	Free         []Point              `json:"free"`
 	LastWalk     time.Time            `json:"last_walk"`
 	LastWalkFree int64                `json:"last_walk_free"`
 	LastWindow   string               `json:"last_window,omitempty"`
 	Told         map[string]time.Time `json:"told"`
-	Letters      map[string]FastTold  `json:"letters,omitempty"`
 	DiskFree     map[string]FreeState `json:"disk_free,omitempty"`
 }
 
@@ -318,8 +308,8 @@ func LoadRound(path string) (*State, bool, error) {
 		st, err := Load(path)
 		return st, true, err
 	}
-	return &State{Sizes: map[string][]Point{}, Free: frequent.Free, LastWalk: frequent.LastWalk,
-		LastWalkFree: frequent.LastWalkFree, LastWindow: frequent.LastWindow, Told: frequent.Told, Letters: frequent.Letters, DiskFree: frequent.DiskFree}, false, nil
+	return &State{Sizes: map[string][]Point{}, LastWalk: frequent.LastWalk,
+		LastWalkFree: frequent.LastWalkFree, LastWindow: frequent.LastWindow, Told: frequent.Told, DiskFree: frequent.DiskFree}, false, nil
 }
 
 // Load читает полное состояние. round.json имеет приоритет над одноимёнными полями старого state.json.
@@ -348,7 +338,7 @@ func Load(path string) (*State, error) {
 	if !exists {
 		return s, nil
 	}
-	s.Free, s.Told, s.Letters, s.DiskFree = frequent.Free, frequent.Told, frequent.Letters, frequent.DiskFree
+	s.Told, s.DiskFree = frequent.Told, frequent.DiskFree
 	if frequent.LastWalk.After(s.LastWalk) {
 		s.LastWalk, s.LastWalkFree, s.LastWindow = frequent.LastWalk, frequent.LastWalkFree, frequent.LastWindow
 	}
@@ -416,8 +406,8 @@ func (s *State) SaveWalk(path string) error {
 
 // SaveFrequent пишет данные прохода атомарно.
 func (s *State) SaveFrequent(path string) error {
-	frequent := roundState{Free: s.Free, LastWalk: s.LastWalk, LastWalkFree: s.LastWalkFree,
-		LastWindow: s.LastWindow, Told: s.Told, Letters: s.Letters, DiskFree: s.DiskFree}
+	frequent := roundState{LastWalk: s.LastWalk, LastWalkFree: s.LastWalkFree,
+		LastWindow: s.LastWindow, Told: s.Told, DiskFree: s.DiskFree}
 	b, err := json.Marshal(frequent)
 	if err != nil {
 		return fmt.Errorf("состояние disk: %w", err)
@@ -485,12 +475,11 @@ func (c *Config) MeasureAll(ctx context.Context, entries []string, yield func())
 // FIEMAP — доли секунды чтения диска.
 const yieldEvery = 1024
 
-type WalkReason string // причина планового, оконного или быстрого обхода.
+type WalkReason string // причина планового или оконного обхода.
 
 const (
 	WalkPlan   WalkReason = "plan"
 	WalkWindow WalkReason = "window"
-	WalkFast   WalkReason = "fast"
 	WalkMissed WalkReason = "missed"
 )
 
@@ -553,21 +542,11 @@ func walkWindowInstance(start, end int, now time.Time) (string, bool) {
 
 // WalkDue возвращает причину нужного обхода или пустую строку, если обход не нужен.
 func (s *State) WalkDue(c *Config, now time.Time, free int64) WalkReason {
-	return walkDueSeries(c, now, free, s.Free, s.LastWalk, s.LastWalkFree, s.LastWindow)
+	return walkDue(c, now, free, s.LastWalk, s.LastWalkFree, s.LastWindow)
 }
 
-func walkDueSeries(c *Config, now time.Time, free int64, series []Point, lastWalk time.Time, lastWalkFree int64, lastWindow string) WalkReason {
-	// падение — только по точкам после прошлого обхода: то же падение второго быстрого обхода не даёт
-	points := slices.DeleteFunc(slices.Clone(series), func(p Point) bool {
-		return now.Sub(p.At) > c.FastWindow.D() || p.At.Before(lastWalk)
-	})
-	points = append(points, Point{At: now, Bytes: free})
-	drop := slices.MaxFunc(points, func(a, b Point) int { return cmp.Compare(a.Bytes, b.Bytes) }).Bytes - free
-	fast := drop >= int64(c.Fast)
+func walkDue(c *Config, now time.Time, free int64, lastWalk time.Time, lastWalkFree int64, lastWindow string) WalkReason {
 	since := now.Sub(lastWalk)
-	if fast && since >= walkGap {
-		return WalkFast
-	}
 	if c.WalkWindow != "" {
 		if !lastWalk.IsZero() && since >= c.WalkMax.D()+24*time.Hour {
 			return WalkMissed
@@ -596,7 +575,7 @@ func walkDueSeries(c *Config, now time.Time, free int64, series []Point, lastWal
 	return ""
 }
 
-// WalkDueDisks учитывает тревогу и плановые изменения на каждой ФС, сохраняя единое время общего обхода.
+// WalkDueDisks учитывает плановые изменения на каждой ФС, сохраняя единое время общего обхода.
 func (s *State) WalkDueDisks(c *Config, now time.Time, free map[string]int64) WalkReason {
 	reason := WalkReason("")
 	if primary, ok := free["/home"]; ok {
@@ -607,20 +586,18 @@ func (s *State) WalkDueDisks(c *Config, now time.Time, free map[string]int64) Wa
 			continue
 		}
 		row := s.DiskFree[name]
-		if due := walkDueSeries(c, now, current, row.Series, s.LastWalk, row.LastWalkFree, s.LastWindow); due == WalkFast {
-			return WalkFast
-		} else if reason == "" && due != "" {
+		if due := walkDue(c, now, current, s.LastWalk, row.LastWalkFree, s.LastWindow); reason == "" && due != "" {
 			reason = due
 		}
 	}
 	return reason
 }
 
-// Pass — один проход: свободное место по дискам; обход записей после заметной смены места, максимум через walk_max или по тревоге.
+// Pass — один проход: обход записей после заметной смены места или максимум через walk_max.
 // Unread — записи, где не прочитались папки: их пишет вызывающий.
 func (s *State) Pass(c *Config, now time.Time, free map[string]int64, diskByDev map[uint64]string, entries func() ([]string, error), m Measure,
 	owner func(path string) (string, string)) ([]Record, map[string]Usage, error) {
-	fastByDisk := s.updateDiskFree(now, c.FastWindow.D(), free)
+	s.seeDisks(free)
 	if s.WalkDueDisks(c, now, free) == "" {
 		return nil, nil, nil
 	}
@@ -638,33 +615,23 @@ func (s *State) Pass(c *Config, now time.Time, free map[string]int64, diskByDev 
 		diskByPath[path] = name
 	}
 	s.updateLastDiskWalk(now, free, c)
-	out := s.diskRecords(c, now, free, diskByPath, fastByDisk, list, usage, owner)
+	out := s.diskRecords(c, now, free, diskByPath, list, usage, owner)
 	s.deleteMissingDiskSizes(usage)
 	maps.DeleteFunc(s.Told, func(_ string, t time.Time) bool { return now.Sub(t) > repeatDaily })
 	return out, usage, err
 }
 
-func (s *State) updateDiskFree(now time.Time, window time.Duration, free map[string]int64) map[string]int64 {
-	fastByDisk := make(map[string]int64, len(free))
+// seeDisks отмечает каждый измеренный дополнительный диск, не дожидаясь обхода: диск, отключённый до первого обхода, не
+// должен выглядеть никогда не виденным, иначе его следы запишутся убранными.
+func (s *State) seeDisks(free map[string]int64) {
 	if s.DiskFree == nil {
 		s.DiskFree = make(map[string]FreeState)
 	}
-	if primary, ok := free["/home"]; ok {
-		var drop int64
-		s.Free, drop = freePointAndDrop(now, window, primary, s.Free)
-		fastByDisk["/home"] = drop
-	}
-	for name, current := range free {
-		if name == "/home" {
-			continue
+	for name := range free {
+		if _, seen := s.DiskFree[name]; !seen && name != "/home" {
+			s.DiskFree[name] = FreeState{}
 		}
-		row := s.DiskFree[name]
-		var drop int64
-		row.Series, drop = freePointAndDrop(now, window, current, row.Series)
-		fastByDisk[name] = drop
-		s.DiskFree[name] = row
 	}
-	return fastByDisk
 }
 
 func (s *State) updateLastDiskWalk(now time.Time, free map[string]int64, c *Config) {
@@ -688,7 +655,7 @@ func (s *State) updateLastDiskWalk(now time.Time, free map[string]int64, c *Conf
 }
 
 func (s *State) diskRecords(c *Config, now time.Time, free map[string]int64, diskByPath map[string]string,
-	fastByDisk map[string]int64, list []string, usage map[string]Usage, owner func(string) (string, string)) []Record {
+	list []string, usage map[string]Usage, owner func(string) (string, string)) []Record {
 	if s.Told == nil {
 		s.Told = make(map[string]time.Time)
 	}
@@ -696,35 +663,18 @@ func (s *State) diskRecords(c *Config, now time.Time, free map[string]int64, dis
 		s.Sizes = make(map[string][]Point)
 	}
 	out := make([]Record, 0)
-	foundFastByDisk := make(map[string]bool)
+
 	for _, path := range list {
 		name := diskByPath[path]
 		if name == "" {
 			name = "/home"
 		}
-		drop := fastByDisk[name]
-		fast := drop >= int64(c.Fast)
-		s.entry(c, now, path, usage[path], fast, func(r Record, every time.Duration) {
+		s.entry(c, now, path, usage[path], func(r Record, every time.Duration) {
 			r.Disk = name
-			if r.Kind == KindFast && r.Path != "" {
-				foundFastByDisk[name] = true
-			}
 			s.tellDiskRecord(c, now, free, r, every, owner, &out)
 		})
 	}
-	for name, drop := range fastByDisk {
-		if drop >= int64(c.Fast) && !foundFastByDisk[name] {
-			series := s.Free
-			if name != "/home" {
-				series = s.DiskFree[name].Series
-			}
-			since := now
-			if len(series) > 0 {
-				since = series[0].At
-			}
-			s.tellDiskRecord(c, now, free, Record{Kind: KindFast, Disk: name, Delta: drop, Since: since}, c.FastWindow.D(), owner, &out)
-		}
-	}
+
 	return out
 }
 
@@ -741,15 +691,7 @@ func (s *State) tellDiskRecord(c *Config, now time.Time, free map[string]int64, 
 	r.At, r.Free = now, currentFree
 	t, ok := s.Told[key]
 	if ok && now.Sub(t) < every {
-		// Предел журнала fast — против шума строк, не против писем: находка, по которой письмо пары пора раньше
-		// fast_every (сценарий 2: рост удвоился или место убыло ещё на fast), пишется и в окне. База Sizes двигается
-		// всё равно: ранний повтор сравнивает размер и свободное место с прошлым письмом, не с прошлым обходом.
-		if r.Kind != KindFast {
-			return
-		}
-		if r.Owner, r.Why = owner(r.Path); !s.fastLetterDue(c, now, &r) {
-			return
-		}
+		return
 	}
 	s.Told[key] = now
 	r.Owner, r.Why = owner(r.Path)
@@ -764,24 +706,9 @@ func (s *State) deleteMissingDiskSizes(usage map[string]Usage) {
 	}
 }
 
-// freePointAndDrop обновляет ряд одной файловой системы и возвращает её быструю убыль.
-func freePointAndDrop(now time.Time, window time.Duration, current int64, series []Point) ([]Point, int64) {
-	points := append(slices.DeleteFunc(series, func(p Point) bool { return now.Sub(p.At) > window }), Point{At: now, Bytes: current})
-	oldest := slices.MaxFunc(points, func(a, b Point) int { return cmp.Compare(a.Bytes, b.Bytes) }).Bytes
-	return points, oldest - current
-}
-
-// entry — сигналы одной записи и её замер в историю; true — запись выросла с прошлого обхода на fast/2 при тающем месте.
-func (s *State) entry(c *Config, now time.Time, path string, u Usage, fast bool, tell func(Record, time.Duration)) bool {
+// entry — сигналы одной записи и её замер в историю.
+func (s *State) entry(c *Config, now time.Time, path string, u Usage, tell func(Record, time.Duration)) {
 	pts := s.Sizes[path]
-	grewFast := false
-	if fast && len(pts) > 0 {
-		if prev := pts[len(pts)-1]; u.Bytes-prev.Bytes >= int64(c.Fast)/2 {
-			grewFast = true
-			tell(Record{Kind: KindFast, Path: path, Bytes: u.Bytes, EncodedBytes: max(u.EncodedBytes, prev.EncodedBytes),
-				Delta: u.Bytes - prev.Bytes, Since: prev.At}, c.FastWindow.D())
-		}
-	}
 	if len(pts) > 0 { // база — из прошлых замеров, до текущего: при обходе раз в сутки прошлый старше 24 часов
 		if base := baseline(pts, now); u.Bytes-base.Bytes >= int64(c.Grow) {
 			tell(Record{Kind: KindGrew, Path: path, Bytes: u.Bytes, EncodedBytes: max(u.EncodedBytes, base.EncodedBytes),
@@ -793,7 +720,6 @@ func (s *State) entry(c *Config, now time.Time, path string, u Usage, fast bool,
 	if u.Bytes >= int64(c.StaleMin) && !u.Changed.IsZero() && now.Sub(u.Changed) >= c.Stale.D() && !c.IsLasting(path) {
 		tell(Record{Kind: KindStale, Path: path, Bytes: u.Bytes, EncodedBytes: u.EncodedBytes, Since: u.Changed}, repeatDaily)
 	}
-	return grewFast
 }
 
 // Account — учёт следов: новый след и исчезнувший с диска — в журнал (след учтён до уборки и после неё), находки по

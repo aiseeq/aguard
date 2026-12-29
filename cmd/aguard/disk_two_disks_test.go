@@ -49,7 +49,7 @@ func newTwoDisks(t *testing.T) *twoDisks {
 	d := &r.cfg.Disk
 	d.Roots, d.Containers, d.Track, d.Traces = []string{r.root}, nil, nil, nil
 	d.Lead, d.FreeTell, d.Mode, d.FreeMode, d.TraceMode = "lead", nil, disk.ModeAlert, disk.FreeAlert, disk.ModeLog
-	d.FreeMin, d.Fast, d.Grow, d.TraceMin = policy.Size(150*gib), policy.Size(1<<20), policy.Size(1<<20), 1
+	d.FreeMin, d.Grow, d.TraceMin = policy.Size(150*gib), policy.Size(1<<20), 1
 	return r
 }
 
@@ -106,24 +106,24 @@ func only(t *testing.T, list []string, part string) string {
 	return found[0]
 }
 
-// Полный проход: запись на /mnt/agents выросла, место убыло на обоих дисках. Виновник назван только своему диску, в письмах
-// и журнале видно, о каком диске речь.
+// Полный проход сохраняет письма о свободном месте и прогнозы по обоим дискам.
 func TestDiskRoundNamesDiskOfEachSignal(t *testing.T) {
 	r := newTwoDisks(t)
 	got := liveNamed(t, r.a, "lead")
 	path := r.write("cache", 4<<20)
 	now := time.Now()
-	st := &disk.State{LastWalk: now.Add(-time.Hour), LastWalkFree: 110 * gib,
-		Free:     []disk.Point{{At: now.Add(-5 * time.Minute), Bytes: 110 * gib}},
-		DiskFree: map[string]disk.FreeState{"/mnt/agents": {Series: []disk.Point{{At: now.Add(-6 * time.Minute), Bytes: 95 * gib}}, LastWalkFree: 95 * gib}},
+	st := &disk.State{LastWalk: now.Add(-r.cfg.Disk.WalkMax.D() - time.Hour), LastWalkFree: 110 * gib,
+		DiskFree: map[string]disk.FreeState{"/mnt/agents": {LastWalkFree: 95 * gib}},
 		Sizes:    map[string][]disk.Point{path: {{At: now.Add(-time.Hour), Bytes: 1}}}}
 	if err := st.Save(filepath.Join(r.a.dir("disk"), "state.json")); err != nil {
 		t.Fatal(err)
 	}
-	if err := (&disk.FreeTold{}).Save(filepath.Join(r.a.dir("disk"), "fs-mnt-agents-free.json")); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"free.json", "fs-mnt-agents-free.json"} {
+		if err := (&disk.FreeTold{}).Save(filepath.Join(r.a.dir("disk"), name)); err != nil {
+			t.Fatal(err)
+		}
 	}
-	for _, name := range []string{"forecast.json", "fs-mnt-agents-forecast.json"} { // прогноз был и пропал — строка о смене
+	for _, name := range []string{"forecast.json", "fs-mnt-agents-forecast.json"} {
 		if err := (&disk.ForecastState{Last: "9"}).Save(filepath.Join(r.a.dir("disk"), name)); err != nil {
 			t.Fatal(err)
 		}
@@ -134,7 +134,7 @@ func TestDiskRoundNamesDiskOfEachSignal(t *testing.T) {
 	}
 	r.round()
 
-	list := letters(t, got["lead"], 4)
+	list := letters(t, got["lead"], 2)
 	low := func(name string) string { return only(t, list, "на "+name+" свободно") }
 	if m := low("/home"); strings.Contains(m, "agents/cache") || !strings.Contains(m, "записей наблюдения на этом диске нет") || !strings.Contains(m, "из занятых 300 ГБ") {
 		t.Errorf("письмо о месте на /home: %s", m)
@@ -143,13 +143,6 @@ func TestDiskRoundNamesDiskOfEachSignal(t *testing.T) {
 		t.Errorf("письмо о месте на /mnt/agents не назвало запись: %s", m)
 	}
 	recs := r.records()
-	fast := map[string]string{}
-	for _, rec := range recs[disk.KindFast] {
-		fast[rec.Disk] = rec.Path
-	}
-	if want := map[string]string{"/home": "", "/mnt/agents": path}; !maps.Equal(fast, want) {
-		t.Errorf("быстрая убыль %v, want %v", fast, want)
-	}
 	if n := len(recs[disk.KindGrew]); n != 1 || recs[disk.KindGrew][0].Disk != "/mnt/agents" {
 		t.Errorf("рост записан не своему диску: %+v", recs[disk.KindGrew])
 	}
@@ -161,7 +154,7 @@ func TestDiskRoundNamesDiskOfEachSignal(t *testing.T) {
 	if !slices.Equal(forecast, []string{"/home", "/mnt/agents"}) {
 		t.Errorf("прогноз по дискам %v", forecast)
 	}
-	for _, want := range []string{"свободное место на /home убыло", "свободное место на /mnt/gone", "/mnt/agents: "} {
+	for _, want := range []string{"свободное место на /mnt/gone", "/mnt/agents: "} {
 		if !strings.Contains(r.log(), want) {
 			t.Errorf("в журнале нет «%s»:\n%s", want, r.log())
 		}

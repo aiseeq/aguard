@@ -12,7 +12,7 @@ import (
 )
 
 // diskFreeRecipient — общий выбор единственного адресата для сигнала о месте и прогноза.
-// При ошибке чтения реестра, как у fast-маршрута, адресаты считаются живыми.
+// При ошибке чтения реестра адресаты считаются живыми.
 func (a *app) diskFreeRecipient(cfg *disk.Config) (string, string) {
 	alive, err := a.reg.Alive()
 	if err != nil {
@@ -55,47 +55,12 @@ func (a *app) diskFreeLetter(cfg *disk.Config, alert bool, kind string, guideKin
 	return false
 }
 
-// Маршрут находок disk (тикет disk-alert-forecast): fast — письмом хозяину, не в сети — лиду; grew, stale, следы от
-// trace_min — тикетом класса в репо хозяина (общий исполнитель classTicket, как у io); mode = log — «написал бы /
-// завёл бы» в журнал.
+// Маршрут находок disk: grew, stale и следы от trace_min — тикеты класса в репо хозяина; mode = log — «завёл бы» в журнал.
 
-// diskRoute — письма о fast-находках прохода и тикеты несрочных. walk — знание полного обхода этого прохода для
-// сверки тикетных следов, nil — обхода не было или он неполон. Ошибки писем и тикетов — в журнал, проход идёт.
+// diskRoute — тикеты находок. walk — знание полного обхода этого прохода для сверки тикетных следов, nil — обхода не было или он неполон.
 func (a *app) diskRoute(ctx context.Context, cfg *disk.Config, st *disk.State, recs []disk.Record, now time.Time,
 	walk *disk.TraceWalk) error {
-	for i := range recs {
-		if recs[i].Kind == disk.KindFast {
-			a.diskFastLetters(cfg, st, recs, now)
-			break
-		}
-	}
 	return a.diskTickets(ctx, cfg, walk, recs, now)
-}
-
-// diskFastLetters — письма о fast-находках прохода: одно на хозяина, пара в паузе — без письма.
-func (a *app) diskFastLetters(cfg *disk.Config, st *disk.State, recs []disk.Record, now time.Time) {
-	alive, regErr := a.reg.Alive()
-	if regErr != nil {
-		a.warn("disk", "реестр сессий: хозяин считается в сети, письмо покажет", "err", regErr)
-	}
-	isAlive := func(name string) bool {
-		_, ok := alive[name]
-		return ok || regErr != nil
-	}
-	for _, l := range st.FastLetters(cfg, now, recs, isAlive) {
-		alert := cfg.Mode == disk.ModeAlert
-		err := a.diskSend(cfg, alert, l.To, "fast", "disk.fast", l.Text(cfg, a.home), l.Free, true)
-		if err == nil || a.quietFailure("disk", err) {
-			continue
-		}
-		if l.To != cfg.Lead { // хозяин кончился после проверки — лиду: срочное не должно потеряться
-			l.To, l.Offline = cfg.Lead, true
-			if err = a.diskSend(cfg, alert, l.To, "fast", "disk.fast", l.Text(cfg, a.home), l.Free, true); err == nil || a.quietFailure("disk", err) {
-				continue
-			}
-		}
-		a.warn("disk", "письмо о быстрой убыли", "owner", l.Owner, "to", l.To, "err", err)
-	}
 }
 
 // diskTickets — несрочные находки в ожидание и тикеты тем классам хозяев, кому пора; состояние — сразу в tickets.json:

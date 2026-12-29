@@ -76,7 +76,7 @@ func (r *Resolver) remoteScopeData(cg string, result *record.Remote) {
 		}
 		cached := r.remoteScopes[scope]
 		if b, err := os.ReadFile(filepath.Join(runtime, "systemd/transient", scope)); err == nil {
-			for _, line := range strings.Split(string(b), "\n") {
+			for line := range strings.SplitSeq(string(b), "\n") {
 				if v, ok := strings.CutPrefix(line, "Description="); ok && (strings.HasPrefix(v, "worker job ") || strings.HasPrefix(v, "worker pc ")) {
 					cached.Scope = v
 					break

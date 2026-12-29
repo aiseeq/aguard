@@ -108,22 +108,15 @@ func TestPass(t *testing.T) {
 		t.Fatalf("рост: %+v", recs)
 	}
 
-	// место тает: 6 ГБ за 2 минуты, обход по тревоге раньше часа; pad вырос на 5 ГБ с прошлого обхода
+	// Рост pad учитывается по плановому обходу.
 	at := t0.Add(21 * time.Hour)
 	if recs, _, _ := s.Pass(c, at, map[string]int64{"/home": 290 * gb}, nil, list, fakeMeasure(sizes, at), owner); len(recs) != 0 {
 		t.Fatalf("обычный обход: %+v", recs)
 	}
 	sizes[pad] = 8 * gb
-	recs, _, _ = s.Pass(c, at.Add(3*time.Minute), map[string]int64{"/home": 284 * gb}, nil, list, fakeMeasure(sizes, at), owner)
-	// и за сутки он вырос на те же 5 ГБ — это и рост
-	if len(recs) != 2 || recs[0].Kind != KindFast || recs[0].Path != pad || recs[0].Delta != 5*gb || recs[1].Kind != KindGrew {
-		t.Fatalf("быстрое наполнение: %+v", recs)
-	}
-
-	// снова тает, но ни одна запись не выросла: fast без пути
-	recs, _, _ = s.Pass(c, at.Add(6*time.Minute), map[string]int64{"/home": 278 * gb}, nil, list, fakeMeasure(sizes, at), owner)
-	if len(recs) != 1 || recs[0].Kind != KindFast || recs[0].Path != "" || recs[0].Delta != 12*gb {
-		t.Fatalf("убыль без записи: %+v", recs)
+	recs, _, _ = s.Pass(c, at.Add(time.Hour), map[string]int64{"/home": 284 * gb}, nil, list, fakeMeasure(sizes, at), owner)
+	if len(recs) != 1 || recs[0].Kind != KindGrew || recs[0].Path != pad || recs[0].Delta != 5*gb {
+		t.Fatalf("рост: %+v", recs)
 	}
 
 	// запись исчезла — её замеры уходят из состояния
@@ -140,11 +133,11 @@ func TestStateLegacyMigration(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	at := time.Date(2026, 10, 26, 12, 0, 0, 0, time.UTC)
 	old := &State{
-		Sizes:    map[string][]Point{"/a": {{At: at, Bytes: 5}}},
-		Free:     []Point{{At: at, Bytes: 10}},
-		LastWalk: at,
-		Told:     map[string]time.Time{"grew /a": at},
-		Traces:   map[string]Trace{"/t": {Path: "/t", Lifetime: 72 * time.Hour}},
+		Sizes:        map[string][]Point{"/a": {{At: at, Bytes: 5}}},
+		LastWalk:     at,
+		LastWalkFree: 10,
+		Told:         map[string]time.Time{"grew /a": at},
+		Traces:       map[string]Trace{"/t": {Path: "/t", Lifetime: 72 * time.Hour}},
 	}
 	b, err := json.Marshal(old)
 	if err != nil {
@@ -154,14 +147,14 @@ func TestStateLegacyMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	loaded, err := Load(path)
-	if err != nil || len(loaded.Free) != 1 || loaded.Told["grew /a"].IsZero() || loaded.Sizes["/a"][0].Bytes != 5 {
+	if err != nil || loaded.LastWalkFree != 10 || loaded.Told["grew /a"].IsZero() || loaded.Sizes["/a"][0].Bytes != 5 {
 		t.Fatalf("старый state.json не прочитан полностью: %+v, %v", loaded, err)
 	}
 	if err := loaded.SaveFrequent(path); err != nil {
 		t.Fatal(err)
 	}
 	reloaded, err := Load(path)
-	if err != nil || len(reloaded.Free) != 1 || !reloaded.Told["grew /a"].Equal(at) ||
+	if err != nil || reloaded.LastWalkFree != 10 || !reloaded.Told["grew /a"].Equal(at) ||
 		len(reloaded.Sizes) != 1 || reloaded.Traces["/t"].Lifetime != 72*time.Hour {
 		t.Fatalf("после разделения состояния потеряны данные: %+v, %v", reloaded, err)
 	}
@@ -249,6 +242,26 @@ func TestStateLegacyWithoutEncodedBytes(t *testing.T) {
 	}
 	if rec.EncodedBytes != 0 {
 		t.Errorf("legacy Record.EncodedBytes = %d, want zero", rec.EncodedBytes)
+	}
+}
+
+func TestReportReadsLegacyFastRecord(t *testing.T) {
+	at := time.Date(2026, 12, 22, 11, 0, 0, 0, time.UTC)
+	store := NewStore(t.TempDir())
+	if err := store.Append([]Record{{At: at, Kind: "fast", Delta: 10, Since: at.Add(-10 * time.Minute)}}); err != nil {
+		t.Fatal(err)
+	}
+	var records []Record
+	bad, err := store.Read(at.Add(-time.Second), func(rec *Record) { records = append(records, *rec) })
+	if err != nil || bad != 0 || len(records) != 1 || records[0].Kind != "fast" {
+		t.Fatalf("legacy fast journal: records=%+v bad=%d err=%v", records, bad, err)
+	}
+	var out bytes.Buffer
+	if err := Print(&out, records, bad); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "fast") {
+		t.Fatalf("legacy fast record missing from report: %q", out.String())
 	}
 }
 
@@ -414,7 +427,7 @@ func TestCompressedExtentMarked(t *testing.T) {
 		if tc.want {
 			state := State{Sizes: map[string][]Point{}}
 			cfg := Default()
-			state.entry(&cfg, time.Now(), tc.path, u, false, func(Record, time.Duration) {})
+			state.entry(&cfg, time.Now(), tc.path, u, func(Record, time.Duration) {})
 			points := state.Sizes[tc.path]
 			if len(points) != 1 || points[0].EncodedBytes != u.EncodedBytes {
 				t.Errorf("state point=%+v, want encoded bytes %d", points, u.EncodedBytes)

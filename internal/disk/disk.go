@@ -1,9 +1,8 @@
 // Package disk — наблюдатель диска (задание лида 26.10 по реплике пользователя 12:14 CET о мусоре на диске: «Ну вот
 // вроде бы aguard должен за этим всем следить»). Записи — дети папок кэшей и состояний (~/.cache/*,
-// ~/.local/state/*, /var/tmp/*) и дети папок-контейнеров (scratchpad сессий, worktree). Три сигнала: запись выросла
-// за сутки сверх порога (grew), большая запись днями без изменений — остаток временного (stale), свободное место
-// быстро тает — кто его ест (fast). Режим log: только журнал, кому и что сообщил бы; alert — fast письмом хозяину, grew,
-// stale и следы — тикетом в его репо (route.go), прогноз запаса — письмом лиду (forecast.go).
+// ~/.local/state/*, /var/tmp/*) и дети папок-контейнеров (scratchpad сессий, worktree). Сигналы: запись выросла
+// за сутки сверх порога (grew), большая запись днями без изменений — остаток временного (stale), следы оставляют
+// тикеты в репозитории хозяина (route.go), прогноз запаса приходит письмом лиду (forecast.go).
 package disk
 
 import (
@@ -37,14 +36,12 @@ type Config struct {
 	WalkWindow      string `toml:"walk_window"`
 	walkWindowStart int
 	walkWindowEnd   int
-	Roots           []string        `toml:"roots"`       // их дети — записи
-	Disks           []string        `toml:"disks"`       // дополнительные файловые системы для контроля свободного места
-	Containers      []string        `toml:"containers"`  // шаблоны glob: дети совпавших папок — записи, предки — нет
-	Grow            policy.Size     `toml:"grow"`        // рост записи за сутки
-	Fast            policy.Size     `toml:"fast"`        // убыль свободного места за fast_window
-	FastWindow      policy.Duration `toml:"fast_window"` // окно убыли
-	Stale           policy.Duration `toml:"stale"`       // столько без изменений — остаток
-	StaleMin        policy.Size     `toml:"stale_min"`   // остаток от этого размера
+	Roots           []string        `toml:"roots"`      // их дети — записи
+	Disks           []string        `toml:"disks"`      // дополнительные файловые системы для контроля свободного места
+	Containers      []string        `toml:"containers"` // шаблоны glob: дети совпавших папок — записи, предки — нет
+	Grow            policy.Size     `toml:"grow"`       // рост записи за сутки
+	Stale           policy.Duration `toml:"stale"`      // столько без изменений — остаток
+	StaleMin        policy.Size     `toml:"stale_min"`  // остаток от этого размера
 	// Lasting — долгоживущие кэши инструментов (glob по пути записи): не остатки, сколько бы ни лежали.
 	Lasting []string `toml:"lasting"`
 	// FiemapMin — файл меньше этого места по st_blocks считается без FIEMAP (0 — FIEMAP на все): reflink мелких файлов
@@ -71,9 +68,6 @@ type Config struct {
 	FreeMin  policy.Size `toml:"free_min"`
 	FreeMode string      `toml:"free_mode"` // off | log | alert
 	FreeTell []string    `toml:"free_tell"` // адресаты-кандидаты по порядку; лид — запасной
-	// FastEvery — письмо о быстрой убыли одной пары (хозяин, запись) не чаще; раньше — если рост с прошлого письма не
-	// меньше роста в нём (удвоение) или свободное убыло с него ещё на fast.
-	FastEvery policy.Duration `toml:"fast_every"`
 	// Прогноз запаса: скорость убыли свободного места — за forecast_window, и только если убыль есть и за последний
 	// forecast_recent; до free_min меньше forecast_within — одному получателю (первый живой free_tell, иначе лид) раз в сутки.
 	ForecastWindow policy.Duration `toml:"forecast_window"`
@@ -109,8 +103,8 @@ func Default() Config {
 			"~/.local/share"}, // ClickHouse — одной записью: его shadow и store делят файлы жёсткими ссылками
 		Disks:      []string{"/mnt/agents"},
 		Containers: []string{"~/.cache/claude-tmp/claude-*/*", "~/.cache/worktrees/*"},
-		Grow:       5 << 30, Fast: 5 << 30, FastWindow: policy.Duration(10 * time.Minute),
-		Stale: policy.Duration(48 * time.Hour), StaleMin: 1 << 30,
+		Grow:       5 << 30,
+		Stale:      policy.Duration(48 * time.Hour), StaleMin: 1 << 30,
 		Lasting: []string{"~/.cache/go-build", "~/.cache/gopls", "~/.cache/goimports", "~/.cache/staticcheck",
 			"~/.cache/golangci-lint", "~/.cache/glint", "~/.cache/graft", "~/.cache/google-chrome*",
 			"~/.cache/mesa_shader_cache*", "~/.cache/ms-playwright", "~/.cache/puppeteer", "~/.cache/pip",
@@ -121,7 +115,6 @@ func Default() Config {
 		TraceMin: 1 << 30,
 		Track:    []string{filepath.Join(record.TrackRunDir("track-home"), record.StateFile), filepath.Join("~/.local/state/aguard/track-home", record.StateFile)},
 		FreeMin:  defaultFreeMin, FreeMode: FreeAlert, FreeTell: []string{"git-admin"}, TraceMode: ModeLog,
-		FastEvery:      policy.Duration(time.Hour),
 		ForecastWindow: policy.Duration(6 * time.Hour), ForecastRecent: policy.Duration(time.Hour),
 		ForecastWithin: policy.Duration(48 * time.Hour),
 	}
@@ -164,14 +157,14 @@ func (c *Config) validateThresholds() error {
 		}
 		c.walkWindowStart, c.walkWindowEnd = start, end
 	}
-	if c.Interval.D() < 10*time.Second || c.Walk.D() < c.Interval.D() || c.WalkMax.D() < c.Walk.D() || c.FastWindow.D() < c.Interval.D() {
-		return errors.New("disk: interval >= 10s, walk и fast_window не меньше interval, walk_max не меньше walk")
+	if c.Interval.D() < 10*time.Second || c.Walk.D() < c.Interval.D() || c.WalkMax.D() < c.Walk.D() {
+		return errors.New("disk: interval >= 10s, walk не меньше interval, walk_max не меньше walk")
 	}
 	if c.WalkChange <= 0 {
 		return errors.New("disk.walk_change > 0")
 	}
-	if c.Grow <= 0 || c.Fast <= 0 || c.StaleMin <= 0 || c.TraceMin <= 0 || c.Stale.D() < time.Hour || c.Keep.D() < 24*time.Hour {
-		return errors.New("disk: grow, fast, stale_min, trace_min > 0, stale >= 1h, keep >= 24h")
+	if c.Grow <= 0 || c.StaleMin <= 0 || c.TraceMin <= 0 || c.Stale.D() < time.Hour || c.Keep.D() < 24*time.Hour {
+		return errors.New("disk: grow, stale_min, trace_min > 0, stale >= 1h, keep >= 24h")
 	}
 	if c.FiemapMin < 0 {
 		return errors.New("disk.fiemap_min >= 0")
@@ -185,7 +178,7 @@ func (c *Config) validateThresholds() error {
 	return c.validateRoute()
 }
 
-// validateRoute — режим, пауза писем о быстрой убыли и окна прогноза.
+// validateRoute — режимы наблюдателя и окна прогноза.
 func (c *Config) validateRoute() error {
 	if c.Mode != ModeLog && c.Mode != ModeAlert {
 		return fmt.Errorf("disk.mode = %q: log или alert", c.Mode)
@@ -193,8 +186,8 @@ func (c *Config) validateRoute() error {
 	if c.TraceMode != ModeLog && c.TraceMode != ModeAlert {
 		return fmt.Errorf("disk.trace_mode = %q: log или alert", c.TraceMode)
 	}
-	if c.FastEvery.D() <= 0 || c.ForecastRecent.D() <= 0 || c.ForecastWindow.D() <= c.ForecastRecent.D() || c.ForecastWithin.D() <= 0 {
-		return errors.New("disk: fast_every, forecast_recent, forecast_within > 0, forecast_window > forecast_recent")
+	if c.ForecastRecent.D() <= 0 || c.ForecastWindow.D() <= c.ForecastRecent.D() || c.ForecastWithin.D() <= 0 {
+		return errors.New("disk: forecast_recent, forecast_within > 0, forecast_window > forecast_recent")
 	}
 	return nil
 }

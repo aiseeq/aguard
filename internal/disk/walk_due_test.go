@@ -11,7 +11,7 @@ import (
 
 // Мера тикета self-io-reads, вариант A (выбор лида 01.11 22:5x): обход записей читает 5–8 ГБ метаданных btrfs за
 // проход, раз в час. Теперь — не раньше walk (1h) и только если свободное место сменилось на walk_change (2 ГБ) с
-// прошлого обхода, иначе не реже walk_max (6h); быстрое падение (fast за fast_window) — как раньше.
+// прошлого обхода, иначе не реже walk_max (6h).
 func TestWalkDueByFreeChange(t *testing.T) {
 	c := Default()
 	if c.WalkChange != policy.Size(2<<30) || c.WalkMax.D() != 6*time.Hour || c.Walk.D() != time.Hour {
@@ -47,11 +47,6 @@ func TestWalkDueByFreeChange(t *testing.T) {
 	old := &State{LastWalk: t0}
 	if got := old.WalkDue(&c, t0.Add(time.Hour), free); got != WalkPlan {
 		t.Errorf("state without last_walk_free: WalkDue = %q, want %q", got, WalkPlan)
-	}
-	// Быстрое падение: fast (5 ГБ) за fast_window — обход через walkGap, как раньше.
-	fast := &State{LastWalk: t0, LastWalkFree: free, Free: []Point{{At: t0.Add(5 * time.Minute), Bytes: free}}}
-	if got := fast.WalkDue(&c, t0.Add(10*time.Minute), free-6<<30); got != WalkFast {
-		t.Errorf("fast drop: WalkDue = %q, want %q", got, WalkFast)
 	}
 }
 
@@ -91,24 +86,18 @@ func TestWalkWindowReasonsAndClosure(t *testing.T) {
 		t.Errorf("closed window: got %q", got)
 	}
 
-	fastAtDay := &State{LastWalk: t0, LastWalkFree: 10 << 30,
-		Free: []Point{{At: time.Date(2026, 11, 8, 13, 55, 0, 0, time.Local), Bytes: 10 << 30}}}
-	if got := fastAtDay.WalkDue(&c, time.Date(2026, 11, 8, 14, 0, 0, 0, time.Local), 4<<30); got != WalkFast {
-		t.Errorf("daytime fast: got %q, want fast", got)
-	}
-	fastAtNight := &State{LastWalk: t0, LastWalkFree: 10 << 30, Told: map[string]time.Time{},
-		Free: []Point{{At: time.Date(2026, 11, 9, 1, 55, 0, 0, time.Local), Bytes: 10 << 30}}}
 	now := time.Date(2026, 11, 9, 2, 0, 0, 0, time.Local)
-	if got := fastAtNight.WalkDue(&c, now, 4<<30); got != WalkFast {
-		t.Errorf("fast in window: got %q, want fast", got)
+	nightly := &State{LastWalk: t0, LastWalkFree: 10 << 30}
+	if got := nightly.WalkDue(&c, now, 4<<30); got != WalkWindow {
+		t.Errorf("walk in window: got %q, want window", got)
 	}
 	entries := func() ([]string, error) { return nil, nil }
 	measure := func([]string) map[string]Usage { return map[string]Usage{} }
-	if _, _, err := fastAtNight.Pass(&c, now, map[string]int64{"/home": 4 << 30}, nil, entries, measure, func(string) (string, string) { return "", "" }); err != nil {
+	if _, _, err := nightly.Pass(&c, now, map[string]int64{"/home": 4 << 30}, nil, entries, measure, func(string) (string, string) { return "", "" }); err != nil {
 		t.Fatal(err)
 	}
-	if got := fastAtNight.WalkDue(&c, now.Add(5*time.Minute), 4<<30); got != "" {
-		t.Errorf("fast should close window: got %q", got)
+	if got := nightly.WalkDue(&c, now.Add(5*time.Minute), 4<<30); got != "" {
+		t.Errorf("walk should close window: got %q", got)
 	}
 
 	missed := &State{LastWalk: time.Date(2026, 11, 1, 2, 0, 0, 0, time.Local), LastWalkFree: 100}

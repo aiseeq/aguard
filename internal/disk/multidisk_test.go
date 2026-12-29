@@ -10,16 +10,15 @@ import (
 	"github.com/aiseeq/aguard/internal/policy"
 )
 
-func TestPassDisksAttributesFastDropAndRecordsByFilesystem(t *testing.T) {
+func TestPassDisksRecordsByFilesystem(t *testing.T) {
 	c := Default()
 	c.Walk = 0
 	t0 := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	path := "/home/u/cache"
 	st := &State{
 		LastWalk: t0.Add(-10 * time.Minute), LastWalkFree: 100 << 30,
-		Free: []Point{{At: t0.Add(-10 * time.Minute), Bytes: 100 << 30}},
 		DiskFree: map[string]FreeState{
-			"/mnt/agents": {Series: []Point{{At: t0.Add(-10 * time.Minute), Bytes: 200 << 30}}, LastWalkFree: 200 << 30},
+			"/mnt/agents": {LastWalkFree: 200 << 30},
 		},
 		Sizes: map[string][]Point{path: {{At: t0.Add(-time.Hour), Bytes: 2 << 30}}},
 	}
@@ -33,7 +32,7 @@ func TestPassDisksAttributesFastDropAndRecordsByFilesystem(t *testing.T) {
 	if err != nil || len(usage) != 1 || len(measured) != 1 || measured[0] != path {
 		t.Fatalf("один общий обход: usage=%v measured=%v err=%v", usage, measured, err)
 	}
-	var grew, fastOther bool
+	var grew bool
 	for _, r := range recs {
 		if r.Kind == KindGrew {
 			grew = r.Path == path && r.Disk == "/home" && r.Free == 100<<30
@@ -41,22 +40,16 @@ func TestPassDisksAttributesFastDropAndRecordsByFilesystem(t *testing.T) {
 				t.Fatalf("запись получила чужую ФС: %+v", r)
 			}
 		}
-		if r.Kind == KindFast && r.Path == "" && r.Disk == "/mnt/agents" && r.Free == 190<<30 {
-			fastOther = true
-		}
-		if r.Kind == KindFast && r.Path == path {
-			t.Fatalf("рост на системном диске назван виновником убыли другого: %+v", r)
-		}
 	}
-	if !grew || !fastOther {
-		t.Fatalf("рост/быстрая убыль не разделены по ФС: %+v", recs)
+	if !grew {
+		t.Fatalf("рост не записан: %+v", recs)
 	}
 }
 
-func TestRoundStateKeepsOldFieldsAndAdditionalDiskSeries(t *testing.T) {
+func TestRoundStateIgnoresRemovedFieldsAndKeepsCurrentState(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "state.json")
-	old := `{"sizes":{"/home/u/cache":[{"at":"2026-12-22T11:00:00Z","bytes":123}]},"traces":{"/home/u/worktree":{"path":"/home/u/worktree"}},"free":[{"at":"2026-12-22T11:00:00Z","bytes":100}],"last_walk":"2026-12-22T11:00:00Z","last_walk_free":100,"told":{"grew /home/u/cache":"2026-12-22T11:00:00Z"}}`
+	old := `{"sizes":{"/home/u/cache":[{"at":"2026-12-22T11:00:00Z","bytes":123}]},"traces":{"/home/u/worktree":{"path":"/home/u/worktree"}},"free":[{"at":"2026-12-22T11:00:00Z","bytes":100}],"letters":{"/x":{"at":"2026-12-22T11:00:00Z"}},"disk_free":{"/mnt/agents":{"series":[{"at":"2026-12-22T11:00:00Z","bytes":900}],"last_walk_free":800}},"last_walk":"2026-12-22T11:00:00Z","last_walk_free":100,"last_window":"2026-12-22","told":{"grew /home/u/cache":"2026-12-22T11:00:00Z"}}`
 	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -64,10 +57,9 @@ func TestRoundStateKeepsOldFieldsAndAdditionalDiskSeries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(st.Sizes["/home/u/cache"]) != 1 || len(st.Traces) != 1 || st.Free[0].Bytes != 100 || st.Told["grew /home/u/cache"].IsZero() {
+	if len(st.Sizes["/home/u/cache"]) != 1 || len(st.Traces) != 1 || st.LastWalkFree != 100 || st.LastWalk.IsZero() || st.LastWindow != "2026-12-22" || st.Told["grew /home/u/cache"].IsZero() {
 		t.Fatalf("старое состояние потеряно: %+v", st)
 	}
-	st.DiskFree = map[string]FreeState{"/mnt/agents": {Series: []Point{{At: time.Now(), Bytes: 900}}}}
 	if err := st.Save(path); err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +67,7 @@ func TestRoundStateKeepsOldFieldsAndAdditionalDiskSeries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got.Sizes["/home/u/cache"]) != 1 || len(got.Traces) != 1 || len(got.DiskFree["/mnt/agents"].Series) != 1 {
+	if len(got.Sizes["/home/u/cache"]) != 1 || len(got.Traces) != 1 || got.LastWalk.IsZero() || got.LastWindow != "2026-12-22" {
 		t.Fatalf("сохранение рядов дисков затёрло старое состояние: %+v", got)
 	}
 	b, err := os.ReadFile(RoundStatePath(path))
@@ -85,19 +77,34 @@ func TestRoundStateKeepsOldFieldsAndAdditionalDiskSeries(t *testing.T) {
 	var round struct {
 		DiskFree map[string]FreeState `json:"disk_free"`
 	}
-	if err := json.Unmarshal(b, &round); err != nil || len(round.DiskFree) != 1 {
-		t.Fatalf("round.json не сохранил второй ряд: %s %v", b, err)
+	if err := json.Unmarshal(b, &round); err != nil {
+		t.Fatalf("round.json не читается: %s %v", b, err)
+	}
+	if round.DiskFree["/mnt/agents"].LastWalkFree != 800 {
+		t.Fatalf("round.json потерял обход диска: %+v", round.DiskFree)
 	}
 }
 
-func TestWalkDueDisksFastOnAnyFilesystem(t *testing.T) {
+func TestWalkDueDisksIgnoresLargeFreeDropOutsideWindow(t *testing.T) {
+	oldLocal := time.Local
+	time.Local = time.UTC
+	defer func() { time.Local = oldLocal }()
+
 	c := Default()
+	c.WalkWindow = "02:00-05:00"
+	c.WalkMax = policy.Duration(24 * time.Hour)
+	if err := c.Validate(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
 	t0 := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	st := &State{LastWalk: t0, LastWalkFree: 200 << 30,
-		Free:     []Point{{At: t0.Add(time.Minute), Bytes: 200 << 30}},
-		DiskFree: map[string]FreeState{"/mnt/agents": {Series: []Point{{At: t0.Add(time.Minute), Bytes: 100 << 30}}, LastWalkFree: 100 << 30}}}
-	if got := st.WalkDueDisks(&c, t0.Add(10*time.Minute), map[string]int64{"/home": 200 << 30, "/mnt/agents": 90 << 30}); got != WalkFast {
-		t.Fatalf("быстрая убыль второго диска не вызвала обход: %q", got)
+		DiskFree: map[string]FreeState{"/mnt/agents": {LastWalkFree: 200 << 30}}}
+	free := map[string]int64{"/home": 100 << 30, "/mnt/agents": 100 << 30}
+	if got := st.WalkDueDisks(&c, t0.Add(10*time.Minute), free); got != "" {
+		t.Fatalf("падение на 100 ГБ вне ночного окна запустило обход: %q", got)
+	}
+	if got := st.WalkDueDisks(&c, time.Date(2026, 12, 23, 2, 0, 0, 0, time.UTC), free); got != WalkWindow {
+		t.Fatalf("падение места в ночном окне: got %q, want window", got)
 	}
 }
 
@@ -107,7 +114,7 @@ func TestPassDisksDoesNotInventFreeForFailedFilesystem(t *testing.T) {
 	c.Grow = 10
 	t0 := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	homePath, agentPath := "/home/user/cache", "/mnt/agents/cache"
-	st := &State{Free: []Point{{At: t0.Add(-time.Hour), Bytes: 100 << 30}}, LastWalkFree: 120 << 30, Sizes: map[string][]Point{
+	st := &State{LastWalkFree: 120 << 30, Sizes: map[string][]Point{
 		homePath:  {{At: t0.Add(-time.Hour), Bytes: 1}},
 		agentPath: {{At: t0.Add(-time.Hour), Bytes: 1}},
 	}}
@@ -119,12 +126,6 @@ func TestPassDisksDoesNotInventFreeForFailedFilesystem(t *testing.T) {
 		func(string) (string, string) { return "owner", "test" })
 	if err != nil {
 		t.Fatal(err)
-	}
-	if len(st.Free) != 1 || st.Free[0].Bytes != 100<<30 {
-		t.Fatalf("ошибка замера системной ФС записала нулевую точку: %+v", st.Free)
-	}
-	if len(st.DiskFree["/mnt/agents"].Series) != 1 || st.DiskFree["/mnt/agents"].Series[0].Bytes != 80<<30 {
-		t.Fatalf("доступная ФС не сохранила свою точку: %+v", st.DiskFree)
 	}
 	if len(recs) == 0 {
 		t.Fatal("на доступной ФС не записана находка")
@@ -141,7 +142,7 @@ func TestPassDisksDoesNotInventFreeForFailedFilesystem(t *testing.T) {
 		t.Fatalf("недоступный /home изменил отметку системного обхода: %d", st.LastWalkFree)
 	}
 	quiet := &State{LastWalk: t0, LastWalkFree: 100 << 30,
-		DiskFree: map[string]FreeState{"/mnt/agents": {LastWalkFree: 80 << 30, Series: []Point{{At: t0, Bytes: 80 << 30}}}}}
+		DiskFree: map[string]FreeState{"/mnt/agents": {LastWalkFree: 80 << 30}}}
 	if got := quiet.WalkDueDisks(&c, t0.Add(time.Minute), map[string]int64{"/mnt/agents": 80 << 30}); got != "" {
 		t.Fatalf("отсутствующий /home вызвал досрочный обход: %q", got)
 	}
@@ -149,21 +150,21 @@ func TestPassDisksDoesNotInventFreeForFailedFilesystem(t *testing.T) {
 
 func TestPassWithoutWalkDoesNotEnumerateEntries(t *testing.T) {
 	c := Default()
-	c.Walk, c.WalkMax, c.WalkChange, c.Fast = policy.Duration(time.Hour), policy.Duration(6*time.Hour), 10<<30, 5<<30
+	c.Walk, c.WalkMax, c.WalkChange = policy.Duration(time.Hour), policy.Duration(6*time.Hour), 10<<30
 	t0 := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	st := &State{
 		LastWalk: t0, LastWalkFree: 100 << 30,
-		Free: []Point{{At: t0, Bytes: 100 << 30}},
-		DiskFree: map[string]FreeState{"/mnt/agents": {
-			Series: []Point{{At: t0, Bytes: 200 << 30}}, LastWalkFree: 200 << 30,
-		}},
+		DiskFree: map[string]FreeState{"/mnt/agents": {LastWalkFree: 200 << 30}},
 	}
 	called := false
-	_, usage, err := st.Pass(&c, t0.Add(time.Minute), map[string]int64{"/home": 99 << 30}, map[uint64]string{},
+	_, usage, err := st.Pass(&c, t0.Add(time.Minute), map[string]int64{"/home": 99 << 30, "/mnt/new": 50 << 30}, map[uint64]string{},
 		func() ([]string, error) { called = true; return nil, nil },
 		func([]string) map[string]Usage { t.Fatal("обход записей вызван"); return nil },
 		func(string) (string, string) { return "", "" })
 	if err != nil || called || usage != nil {
 		t.Fatalf("минутный проход без обхода прочитал записи: called=%v usage=%v err=%v", called, usage, err)
+	}
+	if _, seen := st.DiskFree["/mnt/new"]; !seen { // отключат до первого обхода — его следы не должны стать убранными
+		t.Fatalf("измеренный диск не отмечен виденным: %+v", st.DiskFree)
 	}
 }

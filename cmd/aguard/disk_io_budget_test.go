@@ -99,7 +99,4 @@ func TestDiskRoundWithoutWalkKeepsStateIOSmall(t *testing.T) {
 	if len(got.Sizes) != entries {
 		t.Fatalf("sizes after rounds: %d entries, want %d", len(got.Sizes), entries)
 	}
-	if len(got.Free) < rounds {
-		t.Fatalf("free points after reload: %d, want >= %d", len(got.Free), rounds)
-	}
 }

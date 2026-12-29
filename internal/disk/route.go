@@ -11,163 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/akit/v2/atomicfile"
 )
 
-// Маршрут находок (тикет disk-alert-forecast, решение agent-mail-async 08.11): срочное — fast, место тает сейчас —
-// письмом хозяину; несрочное — grew, stale, следы от trace_min — тикетом класса в его репо, как у io.
-
-// FastTold — последнее письмо о паре (хозяин, запись): когда, размер записи и свободное место в нём; Grown и Drop —
-// рост записи и убыль свободного за эпизод (с первого письма паузы fast_every) к этому письму.
-type FastTold struct {
-	At    time.Time `json:"at"`
-	Bytes int64     `json:"bytes,omitempty"`
-	Free  int64     `json:"free"`
-	Grown int64     `json:"grown,omitempty"`
-	Drop  int64     `json:"drop"`
-}
-
-// FastLetter — письмо о быстрой убыли за проход: все записи хозяина одним письмом (сценарий 8 противника 10.11).
-type FastLetter struct {
-	To, Owner string
-	Disk      string
-	Offline   bool // хозяин не в сети: письмо лиду
-	Recs      []Record
-	Free      int64
-}
-
-// fastDue — пора ли письмо о паре: письма не было, пауза fast_every прошла или рост эпизода удвоился с прошлого письма —
-// рост записи с него не меньше Grown или убыль свободного не меньше Drop (сценарий 2: +5 ГБ, через 10 мин ещё
-// +100 ГБ). Удвоение, а не «ещё fast»: обход по тревоге сам требует убыли fast, и ровный рост писал бы на каждый обход
-// (проверка 10.11 12:09: 31 письмо за час при 2,5 ГБ/мин).
-func (c *Config) fastDue(prev FastTold, ok bool, r *Record, now time.Time) bool {
-	if !ok || now.Sub(prev.At) >= c.FastEvery.D() {
-		return true
-	}
-	// У убыли без записи Bytes 0, а Grown — её Delta: удвоение роста не срабатывает, только убыли.
-	if r.Bytes-prev.Bytes >= prev.Grown {
-		return true
-	}
-	return prev.Free-r.Free >= prev.Drop
-}
-
-// told — отметка письма о паре (FastLetters уже снял отметки старше fast_every): первое письмо эпизода начинает рост
-// с находки, а убыль — с порога fast (Delta убыли без виновника — за окно, с ростом виновника внутри, сценарий 2),
-// ранний повтор копит только прирост (очистка между письмами не уводит их в минус — перепроверка 10.11 12:20: письмо
-// на каждом обходе); убыль поэтому не меньше fast. У письма без виновника Bytes 0: удвоение роста не сработает.
-func (c *Config) told(prev FastTold, ok bool, r *Record, now time.Time) FastTold {
-	t := FastTold{At: now, Bytes: r.Bytes, Free: r.Free}
-	if !ok {
-		t.Grown, t.Drop = r.Delta, int64(c.Fast)
-		return t
-	}
-	t.Grown = prev.Grown + max(0, r.Bytes-prev.Bytes)
-	t.Drop = prev.Drop + max(0, prev.Free-r.Free)
-	return t
-}
-
-// letterKey — пара письма о fast-находке: хозяин (нет — лид) и запись.
-func (c *Config) letterKey(r *Record) string {
-	owner := r.Owner
-	if owner == "" {
-		owner = c.Lead
-	}
-	if r.Disk == "" || r.Disk == "/home" {
-		return owner + " " + r.Path
-	}
-	return r.Disk + " " + owner + " " + r.Path
-}
-
-// fastLetterDue — пора ли письмо о fast-находке r с уже определённым хозяином (Pass: предел журнала не держит её).
-func (s *State) fastLetterDue(c *Config, now time.Time, r *Record) bool {
-	prev, ok := s.Letters[c.letterKey(r)]
-	return c.fastDue(prev, ok, r, now)
-}
-
-// FastLetters — письма о fast-находках прохода: одно на хозяина; пара в паузе — только журнал. Хозяин не в сети или
-// его нет — письмо лиду. Отметки — сразу: находка прохода повтора не получит.
-func (s *State) FastLetters(c *Config, now time.Time, recs []Record, alive func(string) bool) []FastLetter {
-	if s.Letters == nil {
-		s.Letters = map[string]FastTold{}
-	}
-	maps.DeleteFunc(s.Letters, func(_ string, t FastTold) bool { return now.Sub(t.At) >= c.FastEvery.D() })
-	byOwner := map[string]*FastLetter{}
-	var order []string
-	for i := range recs {
-		r := &recs[i]
-		if r.Kind != KindFast {
-			continue
-		}
-		owner := r.Owner
-		if owner == "" {
-			owner = c.Lead
-		}
-		key := c.letterKey(r)
-		prev, ok := s.Letters[key]
-		if !c.fastDue(prev, ok, r, now) {
-			continue
-		}
-		s.Letters[key] = c.told(prev, ok, r, now)
-		letterKey := r.Disk + " " + owner
-		l := byOwner[letterKey]
-		if l == nil {
-			l = &FastLetter{Owner: owner, To: owner, Disk: r.Disk}
-			if owner != c.Lead && !alive(owner) {
-				l.To, l.Offline = c.Lead, true
-			}
-			byOwner[letterKey] = l
-			order = append(order, letterKey)
-		}
-		l.Recs = append(l.Recs, *r)
-		l.Free = r.Free
-	}
-	out := make([]FastLetter, 0, len(order))
-	for _, o := range order {
-		out = append(out, *byOwner[o])
-	}
-	return out
-}
-
-// Text — письмо: свободное место сейчас, записи с ростом и сумма; убыль без виновной записи — без выдуманной записи.
-func (l *FastLetter) Text(c *Config, home string) string {
-	diskName := l.Disk
-	if diskName == "" {
-		diskName = "/home"
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "aguard disk: место на %s тает быстро — свободно %s (free_min %s).", diskName, policy.HumanBytes(l.Free),
-		policy.HumanBytes(int64(c.FreeMin)))
-	if l.Offline {
-		fmt.Fprintf(&b, " Хозяин %s не в сети — пишу лиду.", l.Owner)
-	}
-	var sum int64
-	var grown []*Record
-	for i := range l.Recs {
-		r := &l.Recs[i]
-		if r.Path == "" {
-			fmt.Fprintf(&b, "\nСвободное место убыло на %s с %s, виновника обход не нашёл: ни одна запись так не выросла.",
-				policy.HumanBytes(r.Delta), r.Since.Local().Format("15:04"))
-			continue
-		}
-		sum += r.Delta
-		grown = append(grown, r)
-	}
-	if len(grown) > 0 {
-		var encoded int64
-		for _, r := range grown {
-			encoded += r.EncodedBytes
-		}
-		fmt.Fprintf(&b, "\nЗаписи %s выросли с прошлого обхода на %s (%d):", l.Owner, FormatBytes(sum, encoded), len(grown))
-		for _, r := range grown {
-			fmt.Fprintf(&b, "\n- %s: +%s с %s, теперь %s", short(r.Path, home), FormatBytes(r.Delta, r.EncodedBytes),
-				r.Since.Local().Format("15:04"), FormatBytes(r.Bytes, r.EncodedBytes))
-		}
-	}
-	fmt.Fprintf(&b, "\nО той же записи — не чаще %s, раньше — если её рост удвоится или место убудет ещё на %s.",
-		policy.HumanAge(c.FastEvery.D()), policy.HumanBytes(int64(c.Fast)))
-	return b.String()
-}
+// Маршрут находок disk: grew, stale и следы от trace_min — тикеты класса в репо хозяина (общий исполнитель classTicket, как у io).
 
 // Классы тикетов несрочных находок: slug — disk-<вид>, номер — как у io.
 const (
@@ -177,7 +24,7 @@ const (
 	TicketTraceAlert = "disk-trace-alert"
 )
 
-// TicketClass — класс тикета находки; "" — не в тикет (fast — письмом, малый нетикетный след — журнал).
+// TicketClass — класс тикета находки; "" — не в тикет (малый нетикетный след — журнал).
 func (c *Config) TicketClass(r *Record) string {
 	switch r.Kind {
 	case KindGrew:

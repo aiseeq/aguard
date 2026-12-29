@@ -1,4 +1,4 @@
-// Наблюдатель disk: рост папок кэшей и состояний, остатки временного, быстрое наполнение, прогноз запаса (internal/disk).
+// Наблюдатель disk: рост папок кэшей и состояний, остатки временного, прогноз запаса (internal/disk).
 // Журнал ~/.local/state/aguard/disk/<день>.jsonl; режим log — кому и что сообщил бы, alert — письма и тикеты
 // (disk_route.go); замеры между проходами — state.json там же.
 package main
@@ -275,7 +275,10 @@ func (m diskMeasurements) onDisk(name string, lstat func(string) (os.FileInfo, e
 
 // unplugged — не отвечает диск, который раньше замерялся; точка из умолчаний, которой на машине не было, не в счёт.
 func unplugged(st *disk.State, failures []diskFreeFailure) bool {
-	return slices.ContainsFunc(failures, func(f diskFreeFailure) bool { return len(st.DiskFree[f.Name].Series) > 0 })
+	return slices.ContainsFunc(failures, func(f diskFreeFailure) bool {
+		_, seen := st.DiskFree[f.Name]
+		return seen
+	})
 }
 
 // warnDiskFailures — строка о незамеренном диске при смене причины: проход идёт раз в минуту.
@@ -474,14 +477,6 @@ func mergeDiskTold(own, foreign *disk.State) {
 	for key, at := range foreign.Told {
 		if own.Told[key].Before(at) {
 			own.Told[key] = at
-		}
-	}
-	if own.Letters == nil {
-		own.Letters = make(map[string]disk.FastTold)
-	}
-	for key, letter := range foreign.Letters {
-		if own.Letters[key].At.Before(letter.At) {
-			own.Letters[key] = letter
 		}
 	}
 }
@@ -912,7 +907,7 @@ func (a *app) diskLowFree(cfg *disk.Config, to, msg string, free int64) error {
 	return a.diskSend(cfg, cfg.FreeMode == disk.FreeAlert, to, "free", "disk.low_free", msg, free, true)
 }
 
-// diskSend — письмо disk сессии to (kind — free, fast, forecast: учёт <kind>_sent и т. п.); не alert — только журнал
+// diskSend — письмо disk сессии to (kind — free, forecast: учёт <kind>_sent и т. п.); не alert — только журнал
 // «написал бы». Ошибка — письмо не ушло; тишина — errQuiet без учёта (его ведёт вызывающий).
 func (a *app) diskSend(cfg *disk.Config, alert bool, to, kind string, guideKind guide.Kind, msg string, free int64, warnRegistryErr bool) error {
 	gb := free >> 30
