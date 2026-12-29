@@ -15,9 +15,22 @@ const (
 	growthWindow  = 2 * time.Hour
 	explainWindow = growthWindow + 20*time.Minute
 	launchWindow  = time.Hour
+	slowWindow    = 6 * time.Hour // запуски реже нескольких в час: за час столько лишних не набирается
+	seriesKeep    = slowWindow + time.Hour
 	quietPeriod   = 6 * time.Hour
 	minMisfit     = 3
 )
+
+// mixWindow — за какое время ищем запуски вперемешку и за какое — рост обеих учёток.
+type mixWindow struct {
+	launches, growth         time.Duration
+	launchesText, growthText string
+}
+
+var mixWindows = []mixWindow{
+	{launchWindow, growthWindow, "час", "2 ч"},
+	{slowWindow, slowWindow, "6 ч", "6 ч"},
+}
 
 // Launch — новый выбор учётки. End — конец задачи worker, у незаконченной — её последняя запись. Доработка объясняет расход, но не меняет выбор.
 type Launch struct {
@@ -54,25 +67,25 @@ func (s series) add(p point) series {
 			p.Reset = last.Reset
 		}
 	}
-	// Ещё одна точка слева задаёт уровень, если за три часа он не менялся.
-	for len(s) > 1 && p.At.Sub(s[1].At) > keep {
+	// Ещё одна точка слева задаёт уровень, если за всё окно он не менялся.
+	for len(s) > 1 && p.At.Sub(s[1].At) > seriesKeep {
 		s = s[1:]
 	}
 	return append(s, p)
 }
 
-func (s series) growth(now time.Time) (delta float64, full bool) {
+func (s series) growth(now time.Time, w mixWindow) (delta float64, full bool) {
 	if len(s) == 0 {
 		return 0, false
 	}
 	base, last := s[0], s[len(s)-1]
 	for _, p := range s {
-		if !p.At.After(now.Add(-growthWindow)) {
+		if !p.At.After(now.Add(-w.growth)) {
 			base = p
 		}
-		// До границы часа нас интересует только последний известный
+		// До границы окна запусков нас интересует только последний известный
 		// уровень, после неё — любое достижение 100 %, даже до сброса.
-		if !p.At.After(now.Add(-launchWindow)) {
+		if !p.At.After(now.Add(-w.launches)) {
 			full = p.Used >= 100
 		} else if p.Used >= 100 {
 			full = true
@@ -158,9 +171,10 @@ func (s *BothState) Record(r Reading) {
 }
 
 // misfit перебирает обе стороны и все места единственной допустимой смены.
-// Возвращает также один из оптимальных вариантов для разбивки письма.
-func misfit(xs []Launch) (best, cut int, first string) {
-	work := 0
+// Возвращает, сколько запусков в лучший вариант не укладывается, и время последнего из них.
+func misfit(xs []Launch) (best int, last time.Time) {
+	var cut, work int
+	var first string
 	for _, x := range xs {
 		if x.Account == "work" {
 			work++
@@ -179,66 +193,83 @@ func misfit(xs []Launch) (best, cut int, first string) {
 			left++
 		}
 	}
-	return best, cut, first
+	for i, x := range xs {
+		if (i < cut) != (x.Account == first) {
+			last = x.At
+		}
+	}
+	return best, last
+}
+
+// mixed ищет окно, где одной сменой учётки запуски не объяснить. xs — по времени.
+func (s *BothState) mixed(now time.Time, xs []Launch) (w mixWindow, recent []Launch, last time.Time, ok bool) {
+	for _, w = range mixWindows {
+		_, workFull := s.Work.growth(now, w)
+		_, personalFull := s.Personal.growth(now, w)
+		recent = launchesSince(xs, now.Add(-w.launches))
+		var k int
+		if k, last = misfit(recent); k >= minMisfit && !workFull && !personalFull {
+			return w, recent, last, true
+		}
+	}
+	return mixWindows[0], launchesSince(xs, now.Add(-launchWindow)), time.Time{}, false
+}
+
+func launchesSince(xs []Launch, from time.Time) []Launch {
+	i, _ := slices.BinarySearchFunc(xs, from, func(l Launch, t time.Time) int { return l.At.Compare(t) })
+	return xs[i:]
 }
 
 // Check решает только за сейчас. При неполных журналах нельзя заключить,
 // что запусков не было. Вперемешку на известных запусках — уже достаточный признак.
 func (s *BothState) Check(now time.Time, launches []Launch, complete bool) string {
 	s.Checked = now
-	work, wf := s.Work.growth(now)
-	personal, pf := s.Personal.growth(now)
 	known := map[string]bool{}
-	var recent []Launch
+	var past []Launch
 	for _, l := range launches {
 		if l.At.After(now) {
 			continue
 		}
-		if !l.At.Before(now.Add(-launchWindow)) {
-			recent = append(recent, l)
-		}
+		past = append(past, l)
 		if !l.At.Before(now.Add(-explainWindow)) || !l.End.Before(now.Add(-explainWindow)) {
 			known[l.Account] = true
 		}
 	}
-	slices.SortFunc(recent, func(a, b Launch) int {
+	slices.SortFunc(past, func(a, b Launch) int {
 		return cmp.Or(a.At.Compare(b.At), cmp.Compare(a.Account, b.Account))
 	})
-	k, cut, first := misfit(recent)
 	var missing []string
-	if complete && work >= 1 && !known["work"] {
+	if work, _ := s.Work.growth(now, mixWindows[0]); complete && work >= 1 && !known["work"] {
 		missing = append(missing, "work")
 	}
-	if complete && personal >= 1 && !known["personal"] {
+	if personal, _ := s.Personal.growth(now, mixWindows[0]); complete && personal >= 1 && !known["personal"] {
 		missing = append(missing, "personal")
 	}
-	mixed := k >= minMisfit && !wf && !pf
+	w, recent, last, mixed := s.mixed(now, past)
 	if !mixed && len(missing) == 0 {
 		if complete && now.Sub(s.LastSign) >= quietPeriod {
 			s.Open = false
 		}
 		return ""
 	}
-	s.LastSign = now
+	// В длинном окне признак держится ещё часы после последнего запуска не на той учётке.
+	if len(missing) > 0 || w.launches == launchWindow {
+		last = now
+	}
+	if last.After(s.LastSign) {
+		s.LastSign = last
+	}
+	work, _ := s.Work.growth(now, w)
+	personal, _ := s.Personal.growth(now, w)
 	if s.Open || work < 1 || personal < 1 {
 		return ""
 	}
 	s.Open = true
-	var b strings.Builder
-	fmt.Fprintf(&b, "aguard codex %s. Расходуются обе учётки ChatGPT. За 2 ч work +%.0f%%, personal +%.0f%%.", local(now), work, personal)
+	head := fmt.Sprintf("aguard codex %s. Расходуются обе учётки ChatGPT. За %s work +%.0f%%, personal +%.0f%%.", local(now), w.growthText, work, personal)
 	if len(missing) > 0 {
-		fmt.Fprintf(&b, "\nРасход мимо worker на %s. За 140 мин там не было задач и вызовов судей.", strings.Join(missing, " и "))
+		head += fmt.Sprintf("\nРасход мимо worker на %s. За 140 мин там не было задач и вызовов судей.", strings.Join(missing, " и "))
 	}
-	if mixed {
-		fmt.Fprintf(&b, "\nЗапуски вперемешку. За час одной сменой учётки не объяснить %d из %d.", k, len(recent))
-		if cut == 0 {
-			fmt.Fprintf(&b, " Ближайший вариант — все на %s.", otherAccount(first))
-		} else {
-			fmt.Fprintf(&b, " Ближайший вариант — %s → %s в %s.", first, otherAccount(first), recent[cut].At.Local().Format("15:04"))
-		}
-	}
-	describeLaunches(&b, recent, cut, first)
-	return b.String()
+	return head + describeLaunches(recent, w.launchesText, mixed)
 }
 
 func otherAccount(first string) string {
@@ -248,23 +279,23 @@ func otherAccount(first string) string {
 	return "work"
 }
 
-func describeLaunches(b *strings.Builder, xs []Launch, cut int, first string) {
-	type count struct{ all, extra int }
-	groups := make(map[string]map[string]count)
-	for i, x := range xs {
+func describeLaunches(xs []Launch, window string, mixed bool) string {
+	var b strings.Builder
+	accounts := map[string]int{}
+	groups := make(map[string]map[string]int)
+	for _, x := range xs {
+		accounts[x.Account]++
 		if groups[x.Tool] == nil {
-			groups[x.Tool] = make(map[string]count)
+			groups[x.Tool] = make(map[string]int)
 		}
-		key := x.Account + " (" + cmp.Or(x.Why, "причина не записана") + ")"
-		n := groups[x.Tool][key]
-		n.all++
-		if (i < cut) != (x.Account == first) {
-			n.extra++
-		}
-		groups[x.Tool][key] = n
+		groups[x.Tool][x.Account+" ("+cmp.Or(x.Why, "причина не записана")+")"]++
+	}
+	if mixed {
+		fmt.Fprintf(&b, "\nЗапуски вперемешку. За %s work — %d, personal — %d, одной сменой учётки этого не объяснить.", window, accounts["work"], accounts["personal"])
+		b.WriteString("\nУчётку всем выдаёт worker account pick. Сверьте, кто расходится с остальными и по какой причине.")
 	}
 	if len(groups["worker"]) == 0 {
-		b.WriteString("\nНовых задач worker за час нет.")
+		fmt.Fprintf(&b, "\nНовых задач worker за %s нет.", window)
 	}
 	for _, tool := range slices.Sorted(maps.Keys(groups)) {
 		title := "Судья " + tool
@@ -273,13 +304,9 @@ func describeLaunches(b *strings.Builder, xs []Launch, cut int, first string) {
 		}
 		var parts []string
 		for _, key := range slices.Sorted(maps.Keys(groups[tool])) {
-			n := groups[tool][key]
-			part := fmt.Sprintf("%s — %d", key, n.all)
-			if n.extra > 0 {
-				part += fmt.Sprintf(", из них лишних %d", n.extra)
-			}
-			parts = append(parts, part)
+			parts = append(parts, fmt.Sprintf("%s — %d", key, groups[tool][key]))
 		}
-		fmt.Fprintf(b, "\n%s за час — %s.", title, strings.Join(parts, ". "))
+		fmt.Fprintf(&b, "\n%s за %s — %s.", title, window, strings.Join(parts, ". "))
 	}
+	return b.String()
 }

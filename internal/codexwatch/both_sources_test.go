@@ -45,11 +45,10 @@ func TestBothWorkerCacheAndEscalation(t *testing.T) {
 			t.Fatal(x)
 		}
 	}
-	bothFile(t, status, "{") // завершённая задача не перечитывается
 	jobFile("0101-0101-new", "")
 	bothFile(t, filepath.Join(dir, "0101-0000-child/status.json"), fmt.Sprintf(`{"ended":%q}`, now.Format(time.RFC3339)))
 	xs, err = w.read(dir, now.Add(BothStep))
-	if err != nil || len(xs) != 3 || len(w.live) != 1 || !w.live["0101-0101-new"] {
+	if err != nil || len(xs) != 3 || len(w.live) != 3 || w.live[parent].IsZero() || !w.live["0101-0101-new"].IsZero() {
 		t.Fatal(xs, w.live, err)
 	}
 	bothFile(t, filepath.Join(dir, "0101-0111-pending/job.json"), "{")
@@ -73,19 +72,56 @@ func TestBothWorkerCacheAndEscalation(t *testing.T) {
 	for _, running := range []string{"0101-0101-new", "0101-0111-pending"} {
 		att := filepath.Join(dir, running, "att1.jsonl")
 		bothFile(t, att, "{}")
-		if err := os.Chtimes(att, now, now.Add(3*time.Hour)); err != nil {
+		if err := os.Chtimes(att, now, now.Add(8*time.Hour)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	xs, err = w.read(dir, now.Add(3*time.Hour))
+	xs, err = w.read(dir, now.Add(8*time.Hour))
 	if err != nil || len(xs) != 2 {
 		t.Fatal(xs, err)
+	}
+	if _, err = w.read(dir, now.Add(96*time.Hour)); err != nil || len(w.live) != 0 || len(w.known) != 0 {
+		t.Fatal("старые задачи не забыты", w.live, w.known, err)
+	}
+}
+
+// worker continue переписывает status.json законченной задачи: её расход снова объяснён.
+func TestBothContinuedWorker(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	created := now.Add(-10 * time.Hour)
+	task := filepath.Join(dir, created.Format("0102-1504")+"-done")
+	bothFile(t, filepath.Join(task, "job.json"), fmt.Sprintf(`{"created":%q,"account":"work"}`, created.Format(time.RFC3339)))
+	status := filepath.Join(task, "status.json")
+	bothFile(t, status, fmt.Sprintf(`{"ended":%q}`, created.Add(time.Hour).Format(time.RFC3339)))
+	if err := os.Chtimes(status, created, created); err != nil {
+		t.Fatal(err)
+	}
+	var w workers
+	defer w.close()
+	if xs, err := w.read(dir, now); err != nil || len(xs) != 0 {
+		t.Fatal("давно законченная", xs, err)
+	}
+	bothFile(t, status, "{}")
+	bothFile(t, filepath.Join(task, "att2.jsonl"), "{}")
+	xs, err := w.read(dir, now.Add(BothStep))
+	if err != nil || len(xs) != 1 || xs[0].Account != "work" {
+		t.Fatal("продолжение не замечено", xs, err)
+	}
+	s := bothGrowth(now)
+	xs = append(xs, Launch{At: now, Account: "personal", Tool: "worker"})
+	if msg := s.Check(now, xs, true); msg != "" {
+		t.Fatal(msg)
+	}
+	bothFile(t, status, fmt.Sprintf(`{"ended":%q}`, now.Add(time.Minute).Format(time.RFC3339)))
+	if xs, err = w.read(dir, now.Add(2*BothStep)); err != nil || len(xs) != 1 || !xs[0].End.Equal(now.Add(time.Minute).Truncate(time.Second)) {
+		t.Fatal("конец продолжения", xs, err)
 	}
 }
 
 func TestBothClaimStart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "claim-check.jsonl")
-	old := fmt.Sprintf(`{"time":%q}`+"\n", t0.Add(-5*time.Hour).Format(time.RFC3339))
+	old := fmt.Sprintf(`{"time":%q}`+"\n", t0.Add(-9*time.Hour).Format(time.RFC3339))
 	recent := fmt.Sprintf(`{"time":%q,"account":"/u/.codex"}`+"\n", t0.Format(time.RFC3339))
 	bothFile(t, path, "{\n"+strings.Repeat(old, 20000)+recent)
 	var c claimLog
@@ -100,7 +136,7 @@ func TestBothClaimLog(t *testing.T) {
 	row := func(at time.Time, home string) string {
 		return fmt.Sprintf(`{"time":%q,"account":%q}`+"\n", at.Format(time.RFC3339), home)
 	}
-	first := row(t0.Add(-3*time.Hour), "/u/.codex") + row(t0, "/u/.codex-personal")
+	first := row(t0.Add(-7*time.Hour), "/u/.codex") + row(t0, "/u/.codex-personal")
 	bothFile(t, path, first)
 	for range 2 {
 		xs, err := c.read(path, t0)
@@ -124,7 +160,7 @@ func TestBothClaimLog(t *testing.T) {
 	if err == nil || len(xs) != 3 || xs[2].Account != "work" {
 		t.Fatal(xs, err)
 	}
-	if xs, err = c.read(path, t0.Add(3*time.Hour)); err != nil || len(xs) > 0 {
+	if xs, err = c.read(path, t0.Add(7*time.Hour)); err != nil || len(xs) > 0 {
 		t.Fatal(xs, err)
 	}
 }
@@ -142,9 +178,13 @@ func TestBothDirectAndFarm(t *testing.T) {
 		bothFile(t, path, fmt.Sprintf(`{"timestamp":%q,"payload":{"cwd":"/work/%d"}}`+"\n{\n", at.Format(time.RFC3339), i))
 	}
 	bothFile(t, filepath.Join(home, "sc2/demu/bench-data/runs/run/attempt-1.jsonl"), "{}\n")
-	msg := BothContext(home, cfg.Accounts, now.Add(time.Minute))
-	if !strings.Contains(msg, "work — 4") || !strings.Contains(msg, "personal — 0") || strings.Count(msg, "/work/") != 3 || !strings.Contains(msg, "farm") {
-		t.Fatal(msg)
+	msg, err := BothContext(home, cfg.Accounts, now.Add(time.Minute))
+	if err != nil || !strings.Contains(msg, "work — 4") || !strings.Contains(msg, "personal — 0") || strings.Count(msg, "/work/") != 3 || !strings.Contains(msg, "farm") {
+		t.Fatal(msg, err)
+	}
+	bothFile(t, filepath.Join(cfg.Accounts[1].Home, "sessions", now.Format("2006/01/02"), "rollout-bad.jsonl"), "{\n")
+	if msg, err = BothContext(home, cfg.Accounts, now.Add(time.Minute)); err == nil || !strings.Contains(msg, "данные неполны") {
+		t.Fatal(msg, err)
 	}
 }
 

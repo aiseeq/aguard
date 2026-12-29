@@ -75,7 +75,7 @@ func TestBothHistory(t *testing.T) {
 			}
 			active = append(active, Launch{At: e.At, End: stop, Account: e.Account, Tool: e.Tool, Why: e.why(), KeyFailure: e.keyFailure(e.Account)})
 		}
-		active = slices.DeleteFunc(active, func(l Launch) bool { return l.End.Before(now.Add(-explainWindow)) })
+		active = slices.DeleteFunc(active, func(l Launch) bool { return l.End.Before(now.Add(-explainWindow)) && l.At.Before(now.Add(-slowWindow)) })
 		visible := slices.Clone(active)
 		for i, l := range visible {
 			if l.End.After(now) {
@@ -96,11 +96,11 @@ func TestBothHistory(t *testing.T) {
 		t.Fatalf("письма %v, ожидались %v", times, want)
 	}
 	for i, parts := range [][]string{
-		{"work +1%, personal +1%", "6 из 63", "worker за час — personal (причина не записана) — 6", "work (причина не записана) — 5"},
-		{"work +5%, personal +1%", "31 из 119", "worker за час — personal (причина не записана) — 31", "work (причина не записана) — 22"},
-		{"work +1%, personal +2%", "9 из 102", "chooks за час — work (причина не записана) — 83", "said за час — work (причина не записана) — 10", "worker за час — personal"},
+		{"work +1%, personal +1%", "worker за час — personal (причина не записана) — 6", "work (причина не записана) — 5"},
+		{"work +5%, personal +1%", "worker за час — personal (причина не записана) — 31", "work (причина не записана) — 22"},
+		{"work +1%, personal +2%", "work — 93, personal — 9", "chooks за час — work (причина не записана) — 83", "said за час — work (причина не записана) — 10", "worker за час — personal"},
 		{"work +1%, personal +1%", "мимо worker на work"},
-		{"work +1%, personal +3%", "10 из 140", "ключ или подписка кончаются до задачи", "правило"},
+		{"work +1%, personal +3%", "ключ или подписка кончаются до задачи", "правило"},
 	} {
 		for _, part := range parts {
 			if !strings.Contains(messages[i], part) {
@@ -140,7 +140,7 @@ func TestBothJudgesAndRotation(t *testing.T) {
 	if msg := s.Check(t0, xs[:6], true); msg != "" {
 		t.Fatal(msg)
 	}
-	if msg := s.Check(t0, xs, true); !strings.Contains(msg, "chooks") || strings.Contains(msg, "мимо worker") || !strings.Contains(msg, "3 из 8") {
+	if msg := s.Check(t0, xs, true); !strings.Contains(msg, "chooks") || strings.Contains(msg, "мимо worker") || !strings.Contains(msg, "За час work — 4, personal — 4") || strings.Contains(msg, "лишн") {
 		t.Fatal(msg)
 	}
 	s = bothGrowth(t0)
@@ -154,6 +154,44 @@ func TestBothJudgesAndRotation(t *testing.T) {
 	}
 	if msg := s.Check(t0, xs, true); msg != "" {
 		t.Fatal(msg)
+	}
+}
+
+// Запуск раз в 12 минут вперемешку: за час трёх лишних нет, за шесть часов — есть.
+func TestBothSlowMix(t *testing.T) {
+	var s BothState
+	var xs []Launch
+	var letters []time.Time
+	step := func(now time.Time, mixed bool) {
+		since := now.Sub(t0)
+		for i, a := range []string{"work", "personal"} {
+			if !mixed && a == "personal" {
+				continue // чередование кончилось: дальше тратит одна учётка
+			}
+			s.Record(Reading{Account: Account{Name: a}, At: now, Used: 10 + float64(since/time.Hour), ResetsAt: reset})
+			at := now.Add(time.Duration(i-1) * 5 * time.Minute)
+			xs = append(xs, Launch{At: at, End: at, Account: a, Tool: "worker"})
+		}
+		if msg := s.Check(now, xs, true); msg != "" {
+			letters = append(letters, now)
+			if !strings.Contains(msg, "За 6 ч work +") || !strings.Contains(msg, "Новые задачи worker за 6 ч") || strings.Contains(msg, "мимо worker") {
+				t.Fatal(msg)
+			}
+		}
+	}
+	now := t0
+	for ; now.Before(t0.Add(12 * time.Hour)); now = now.Add(30 * time.Minute) {
+		step(now, true)
+	}
+	if len(letters) != 1 || letters[0].Sub(t0) > 3*time.Hour {
+		t.Fatal("письма", letters)
+	}
+	stopped := now
+	for ; s.Open && now.Before(stopped.Add(12*time.Hour)); now = now.Add(30 * time.Minute) {
+		step(now, false)
+	}
+	if len(letters) != 1 || now.Sub(stopped) > quietPeriod+time.Hour {
+		t.Fatal("случай не закрыт через 6 ч после последнего лишнего запуска", letters, now.Sub(stopped))
 	}
 }
 
@@ -182,7 +220,7 @@ func TestBothResetLateAndFull(t *testing.T) {
 		p.At = t0.Add(time.Duration(i-5) * 10 * time.Minute)
 		s = s.add(p)
 	}
-	if d, full := s.growth(t0); d != 3 || !full {
+	if d, full := s.growth(t0, mixWindows[0]); d != 3 || !full {
 		t.Fatal(s, d, full)
 	}
 	state := bothGrowth(t0)
@@ -197,7 +235,7 @@ func TestBothDropInSameWindow(t *testing.T) {
 	for i, used := range []float64{100, 0, 2, 5, 4} {
 		s = s.add(point{At: t0.Add(time.Duration(i-13) * 10 * time.Minute), Reset: reset, Used: used})
 	}
-	if d, full := s.growth(t0); d != 5 || full {
+	if d, full := s.growth(t0, mixWindows[0]); d != 5 || full {
 		t.Fatal(s, d, full)
 	}
 }

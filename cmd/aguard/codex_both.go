@@ -19,7 +19,7 @@ func (a *app) codexBothTest(cfg *codexwatch.Config, args []string) error {
 	if fl.NArg() != 0 || strings.TrimSpace(*to) == "" {
 		return errors.New("aguard codex both-test [-to СЕССИЯ]")
 	}
-	return a.sendBoth(cfg.SendAuth, codexwatch.BothLetter{To: *to, Message: "aguard codex (проба). Расходуются обе учётки ChatGPT. Пример за 2 ч — work +1%, personal +2%. Запуски вперемешку.\nНовые задачи worker за час — personal 5.\nСудья chooks за час — work 4 (причина не записана)."})
+	return a.sendBoth(cfg.SendAuth, codexwatch.BothLetter{To: *to, Message: "aguard codex (проба). Расходуются обе учётки ChatGPT. Пример за 2 ч — work +1%, personal +2%. Запуски вперемешку. За час work — 4, personal — 5, одной сменой учётки этого не объяснить.\nНовые задачи worker за час — personal 5.\nСудья chooks за час — work 4 (причина не записана)."})
 }
 
 func (a *app) sendBoth(auth bool, p codexwatch.BothLetter) error {
@@ -69,7 +69,11 @@ func (a *app) codexBoth(cfg *codexwatch.Config, readings []codexwatch.Reading) e
 		}
 		if due {
 			if msg := st.Check(now, xs, err == nil); msg != "" {
-				msg += codexwatch.BothContext(a.home, cfg.Accounts, now)
+				extra, err := codexwatch.BothContext(a.home, cfg.Accounts, now)
+				if err != nil {
+					a.warn("codex", "письмо о двух учётках: прямые запуски посчитаны не все", "err", err)
+				}
+				msg += extra
 				a.queueBoth(&st, cfg.Lead, alert, codexwatch.BothLetter{Message: msg})
 			}
 		}

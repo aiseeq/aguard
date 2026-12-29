@@ -14,8 +14,9 @@ import (
 
 // BothContext читается лишь при составлении письма. Прямой запуск codex
 // не объясняет расход через worker. У farm вовсе нет учётки в журнале.
-func BothContext(home string, accounts []Account, now time.Time) string {
+func BothContext(home string, accounts []Account, now time.Time) (string, error) {
 	var b strings.Builder
+	var failure error
 	from := now.Add(-explainWindow)
 	b.WriteString("\nПрямые запуски codex за 140 мин")
 	remaining := 3
@@ -28,13 +29,15 @@ func BothContext(home string, accounts []Account, now time.Time) string {
 		}
 		if err != nil {
 			b.WriteString(" (данные неполны)")
+			failure = errors.Join(failure, err)
 		}
 	}
 	b.WriteString(".")
-	if farmActive(filepath.Join(home, "sc2/demu/bench-data/runs"), from, now) {
+	farm, err := farmActive(filepath.Join(home, "sc2/demu/bench-data/runs"), from, now)
+	if farm {
 		b.WriteString("\nВ этом окне работал farm. Учётку он не записывает.")
 	}
-	return b.String()
+	return b.String(), errors.Join(failure, err)
 }
 
 func directLaunches(home string, from, now time.Time, limit int) (int, []string, error) {
@@ -106,26 +109,39 @@ func sessionStart(path string) (time.Time, string, error) {
 
 // Достаточно одного свежего журнала попытки или вердикта. Не заходим
 // в рабочие деревья и каталоги клиентов фермы.
-func farmActive(root string, from, now time.Time) bool {
-	runs, _ := os.ReadDir(root)
+func farmActive(root string, from, now time.Time) (bool, error) {
+	runs, err := os.ReadDir(root)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
 	for _, run := range runs {
 		if !run.IsDir() {
 			continue
 		}
 		// Создание журнала попытки или каталога судьи меняет mtime
 		// прогона. В старые прогоны ради подсказки в письме не заходим.
-		if info, err := run.Info(); err != nil || info.ModTime().Before(from) {
+		info, err := run.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			continue // прогон убрали после чтения списка
+		}
+		if err != nil {
+			return false, err
+		}
+		if info.ModTime().Before(from) {
 			continue
 		}
 		dir := filepath.Join(root, run.Name())
 		for _, pattern := range []string{"attempt-*.jsonl", "judge-*/judge.json"} {
-			paths, _ := filepath.Glob(filepath.Join(dir, pattern))
+			paths, err := filepath.Glob(filepath.Join(dir, pattern))
+			if err != nil {
+				return false, err
+			}
 			for _, path := range paths {
 				if fi, err := os.Stat(path); err == nil && fi.Size() > 0 && !fi.ModTime().Before(from) && !fi.ModTime().After(now) {
-					return true
+					return true, nil
 				}
 			}
 		}
 	}
-	return false
+	return false, nil
 }
