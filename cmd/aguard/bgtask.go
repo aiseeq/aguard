@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/bgtask"
+	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/akit/v2/proc"
 	"github.com/aiseeq/akit/v2/session"
 )
@@ -71,7 +72,7 @@ func (a *app) bgtaskRound(cfg *bgtask.Config, dry bool) error {
 		stale := t.Stale(now, cfg.Age.D(), cfg.Quiet.D())
 		if dry {
 			fmt.Fprintf(a.out, "%s pids=%v сессия=%d идёт %s, вывод молчит %s, застыла=%v %s\n", t.ID, t.Pids, t.Holder,
-				bgtask.Span(now.Sub(t.Start)), bgtask.Span(now.Sub(t.Written)), stale, t.Output)
+				policy.HumanAge(now.Sub(t.Start)), policy.HumanAge(now.Sub(t.Written)), stale, t.Output)
 		}
 		if !a.bgtaskShouldSearch(st, t, old, dry) {
 			continue
@@ -170,7 +171,7 @@ func (a *app) bgtaskNotify(cfg *bgtask.Config, t *bgtask.Task, o *bgtask.Origin,
 		value, prefix, msg = int64(now.Sub(t.Start).Minutes()), "wait_", bgtask.WaitMessage(t, o, now, *cfg)
 	default:
 		a.log.Info("aguard bgtask: застывшая задача — нарочно фоновый прогон, не пишу", "task", t.ID,
-			"description", o.Description, "age", bgtask.Span(now.Sub(t.Start)), "quiet", bgtask.Span(now.Sub(t.Written)))
+			"description", o.Description, "age", policy.HumanAge(now.Sub(t.Start)), "quiet", policy.HumanAge(now.Sub(t.Written)))
 		a.note("bgtask", "intended", t.ID, "", value, "min")
 		return
 	}

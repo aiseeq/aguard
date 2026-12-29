@@ -316,7 +316,7 @@ func TestMessage(t *testing.T) {
 	task := &Task{ID: "b7xi68io0", Start: now.Add(-(4*time.Hour + 30*time.Minute)), Written: now.Add(-65 * time.Minute)}
 	got := Message(task, &Origin{Description: "Grep transcript for user quote", Agent: "ab805f71"}, now)
 	want := "aguard: фоновая задача b7xi68io0 «Grep transcript for user quote» суб-агента ab805f71 идёт 4 ч 30 мин, " +
-		"вывод не меняется 1 ч 05 мин; это обычная команда, которую Claude Code увёл в фон по таймауту. Нужна ли? " +
+		"вывод не меняется 1 ч 5 мин; это обычная команда, которую Claude Code увёл в фон по таймауту. Нужна ли? " +
 		"Если нет — TaskStop b7xi68io0."
 	if got != want {
 		t.Errorf("\n got %s\nwant %s", got, want)
@@ -332,9 +332,6 @@ func TestMessage(t *testing.T) {
 		"tk wait <тикет> --until <когда>."
 	if got != want {
 		t.Errorf("\n got %s\nwant %s", got, want)
-	}
-	if got := Span(time.Hour); got != "1 ч" {
-		t.Errorf("Span(time.Hour) = %q, want %q", got, "1 ч")
 	}
 }
 

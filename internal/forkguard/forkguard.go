@@ -4,7 +4,6 @@ package forkguard
 import (
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/unitname"
@@ -367,7 +366,7 @@ func Would(name string) string {
 	if ids := unitname.FighterIDs(name); len(ids) == 1 {
 		return "worker stop " + ids[0] + " --other-master"
 	}
-	if strings.HasPrefix(name, "graft-heavy-") && strings.HasSuffix(name, ".scope") {
+	if proc.ParseUnitName(name).Kind == proc.UnitGraftHeavy {
 		return "systemctl --user stop " + name
 	}
 	return ""

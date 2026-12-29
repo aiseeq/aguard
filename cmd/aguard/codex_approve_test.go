@@ -294,7 +294,7 @@ func TestCodexApproveDeadlineAndLogMode(t *testing.T) {
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("approval file created after deadline: %v", err)
 		}
-		if got := a.out.(*bytes.Buffer).String(); !strings.Contains(got, "до планового сброса меньше 24 ч: aguard не сбросит") {
+		if got := a.out.(*bytes.Buffer).String(); !strings.Contains(got, "до планового сброса меньше 1 д: aguard не сбросит") {
 			t.Fatalf("deadline message missing: %s", got)
 		}
 	})

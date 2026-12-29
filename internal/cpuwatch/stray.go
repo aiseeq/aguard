@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aiseeq/aguard/internal/bgtask"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/akit/v2/atomicfile"
 	"github.com/aiseeq/akit/v2/secretmask"
@@ -463,7 +462,7 @@ func StrayMessage(host StrayHost, strays []Stray, repeat bool, absent string) st
 		}
 		s := sorted[i]
 		fmt.Fprintf(&b, "\n- pid %d %s, живёт %s, процессора %s, сейчас %.0f %% ядра, потомков %d, cwd %s, %s: `%s`", s.Pid, s.Comm,
-			bgtask.Span(s.Age), bgtask.Span(time.Duration(s.CPU)*time.Second), s.Rate*100, s.Descend, s.Cwd, unitOf(s.Cgroup), CleanCmd(s.Cmd))
+			policy.HumanAge(s.Age), policy.HumanAge(time.Duration(s.CPU)*time.Second), s.Rate*100, s.Descend, s.Cwd, unitOf(s.Cgroup), CleanCmd(s.Cmd))
 		if host.Local && graftCancels(s.Cmd) { // graft cancel видит только свою машину и запуски своей сессии
 			fmt.Fprintf(&b, " — запуск graft: если он из твоей сессии, вместо сигналов `graft cancel %d`", s.Pid)
 		}

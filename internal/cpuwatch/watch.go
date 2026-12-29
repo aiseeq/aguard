@@ -447,7 +447,7 @@ func MasterMessage(host string, v *Verdict, m *Master, now time.Time, first bool
 		state = "всё ещё перегружен"
 	}
 	if !v.Started {
-		duration = " " + bgtask.Span(now.Sub(v.Since)) + " подряд"
+		duration = " " + policy.HumanAge(now.Sub(v.Since)) + " подряд"
 	}
 	if v.UseCPU {
 		fmt.Fprintf(&b, "aguard: %s %s%s — load average за минуту %s при пороге %s, сейчас готовых к работе задач %d при %d потоках. Твоих по CPU за интервал замера %.2f ядра; готовых сейчас %d: %s.",
@@ -529,7 +529,7 @@ func LeadMessage(host string, v *Verdict, told []string, now time.Time) string {
 	}
 	duration := ""
 	if !v.Started {
-		duration = " " + bgtask.Span(now.Sub(v.Since)) + " подряд"
+		duration = " " + policy.HumanAge(now.Sub(v.Since)) + " подряд"
 	}
 	message := fmt.Sprintf("aguard: %s перегружен%s — load average за минуту %s при пороге %s, сейчас готовых к работе задач %d при %d потоках (по процессам %d). Чьи: %s. Написал за перегрузку: %s.",
 		host, duration, dec(v.Avg1), dec(v.Threshold), v.Runnable, v.Threads, total, strings.Join(who, ", "), sent)

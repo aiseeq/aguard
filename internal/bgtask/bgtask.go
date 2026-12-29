@@ -505,14 +505,14 @@ func (l *lineReader) eachOpen(file string, f *os.File, from, to int64, want []by
 // Message — письмо сессии-владельцу об уведённой по таймауту задаче, одной строкой.
 func Message(t *Task, o *Origin, now time.Time) string {
 	return fmt.Sprintf("aguard: фоновая задача %s идёт %s, вывод не меняется %s; это обычная команда, которую Claude Code "+
-		"увёл в фон по таймауту. Нужна ли? Если нет — TaskStop %s.", title(t, o), Span(now.Sub(t.Start)), Span(now.Sub(t.Written)), t.ID)
+		"увёл в фон по таймауту. Нужна ли? Если нет — TaskStop %s.", title(t, o), policy.HumanAge(now.Sub(t.Start)), policy.HumanAge(now.Sub(t.Written)), t.ID)
 }
 
 // WaitMessage — письмо владельцу нарочно фонового ожидания дольше срока из конфига, одной строкой.
 func WaitMessage(t *Task, o *Origin, now time.Time, cfg Config) string {
 	return fmt.Sprintf("aguard: фоновое ожидание %s идёт %s, срок — %s (bgtask.age): сними — TaskStop %s; "+
 		"ждать дольше — отложи тикет: tk wait <тикет> --until <когда>.",
-		title(t, o), Span(now.Sub(t.Start)), Span(cfg.Age.D()), t.ID)
+		title(t, o), policy.HumanAge(now.Sub(t.Start)), policy.HumanAge(cfg.Age.D()), t.ID)
 }
 
 // title — id задачи, её описание или начало команды и суб-агент.
@@ -783,18 +783,6 @@ func program(p *proc.Proc) (name string, args []string) {
 		return p.Comm, nil
 	}
 	return filepath.Base(f[0]), f[1:]
-}
-
-// Span — длительность словами: «1 ч 05 мин», «42 мин».
-func Span(d time.Duration) string {
-	m := int(d.Minutes())
-	if m < 60 {
-		return fmt.Sprintf("%d мин", m)
-	}
-	if m%60 == 0 {
-		return fmt.Sprintf("%d ч", m/60)
-	}
-	return fmt.Sprintf("%d ч %02d мин", m/60, m%60)
 }
 
 func short(s string) string {

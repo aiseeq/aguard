@@ -67,6 +67,14 @@ func TestReadForkguardTreeNestedUnlimitedUnit(t *testing.T) {
 	}
 }
 
+func TestForkguardGraftHeavyDeliveryAndStopAgree(t *testing.T) {
+	for name, want := range map[string]bool{"graft-heavy-42.scope": true, "graft-heavy-x.scope": false, "graft-heavy-0.scope": false} {
+		if delivery, stop := isForkguardGraftHeavyScope(name), forkguard.Would(name) != ""; delivery != want || stop != want {
+			t.Errorf("%s: доставка %v, остановка %v, нужно %v", name, delivery, stop, want)
+		}
+	}
+}
+
 func TestForkguardAttemptRunsExactWorkerCommandAndRetriesOnce(t *testing.T) {
 	var calls [][]string
 	a := &app{log: slog.New(slog.NewTextHandler(io.Discard, nil)), workerJobsDir: t.TempDir()}

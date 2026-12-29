@@ -220,12 +220,7 @@ func (a *app) ceilingCommandState() (string, string, string, string, ceiling.Sta
 		a.log.Info("aguard memory ceiling: cgroup процесса недоступен", "err", err)
 		return "", "", "", "", ceiling.State{}, errCeilingUnavailable
 	}
-	var cgroup string
-	for line := range strings.SplitSeq(string(cg), "\n") {
-		if after, ok := strings.CutPrefix(line, "0::"); ok {
-			cgroup = after
-		}
-	}
+	cgroup := proc.ParseCgroup(string(cg))
 	name, _, ok := proc.SessionScope(cgroup)
 	if !ok {
 		return "", "", "", "", ceiling.State{}, errCeilingUnavailable

@@ -167,7 +167,8 @@ func TestWouldOnlyNamesSafeActions(t *testing.T) {
 		"worker-prune.service":       "",
 		"worker-random.service":      "",
 		"worker-abc-command.scope":   "",
-		"graft-heavy-x.scope":        "systemctl --user stop graft-heavy-x.scope",
+		"graft-heavy-42.scope":       "systemctl --user stop graft-heavy-42.scope",
+		"graft-heavy-x.scope":        "",
 		"agent-abc.scope":            "",
 	} {
 		if got := Would(name); got != want {

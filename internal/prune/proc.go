@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/mounts"
+	"github.com/aiseeq/akit/v2/proc"
 	"golang.org/x/sys/unix"
 )
 
@@ -118,15 +119,15 @@ func collectProcTargets(ctx context.Context, procRoot, scopeRoot string, uid int
 	if err != nil {
 		return targets, fmt.Errorf("read %s: %w", procRoot, err)
 	}
-	for _, proc := range procs {
-		_, err := strconv.Atoi(proc.Name())
-		if err != nil || !proc.IsDir() {
+	for _, entry := range procs {
+		_, err := strconv.Atoi(entry.Name())
+		if err != nil || !entry.IsDir() {
 			continue
 		}
 		if err := Yield(ctx, yield); err != nil {
 			return targets, err
 		}
-		base := filepath.Join(procRoot, proc.Name())
+		base := filepath.Join(procRoot, entry.Name())
 		status, err := readProcFile(filepath.Join(base, "status"))
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -164,7 +165,7 @@ func collectProcTargets(ctx context.Context, procRoot, scopeRoot string, uid int
 // Любая другая ошибка чтения возвращается: вызывающий оставляет сомнение и пишет её в причину.
 func processExited(base string) (bool, error) {
 	tasks, err := readProcDir(filepath.Join(base, "task"))
-	if gone(err) {
+	if proc.Gone(err) {
 		return true, nil
 	}
 	if err != nil {
@@ -172,7 +173,7 @@ func processExited(base string) (bool, error) {
 	}
 	for _, t := range tasks {
 		exited, err := taskExited(filepath.Join(base, "task", t.Name(), "status"))
-		if gone(err) {
+		if proc.Gone(err) {
 			continue
 		}
 		if err != nil {
@@ -194,8 +195,6 @@ func processSurelyExited(base string) (bool, error) {
 	}
 	return true, nil
 }
-
-func gone(err error) bool { return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) }
 
 func taskExited(statusPath string) (bool, error) {
 	status, err := readProcFile(statusPath)

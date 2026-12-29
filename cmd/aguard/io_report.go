@@ -15,6 +15,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/noatime"
+	"github.com/aiseeq/aguard/internal/policy"
 )
 
 // Сводки случаев фриза: строка и разбор случая, итог за период (`aguard io report`) и перевод
@@ -244,14 +245,14 @@ func (a *app) ioReport(ctx context.Context, path string, live bool, since, until
 	if seriesErr != nil {
 		sum.BtrfsUnavailable = oneLineError(seriesErr)
 		if seriesClipped {
-			sum.BtrfsUnavailable += "; за последние " + ioSpan(seriesKeep.Milliseconds())
+			sum.BtrfsUnavailable += "; за последние " + policy.HumanAge(seriesKeep)
 		}
 	} else {
 		sumBtrfsCommits(&sum, series, got.cases, seriesSince, until, cfg.BtrfsCommitReportMS)
 		if sum.BtrfsHasData {
 			sum.BtrfsCommitReportMS = cfg.BtrfsCommitReportMS
 			if seriesClipped {
-				sum.BtrfsWindow = "за последние " + ioSpan(seriesKeep.Milliseconds())
+				sum.BtrfsWindow = "за последние " + policy.HumanAge(seriesKeep)
 			}
 		}
 	}
@@ -474,7 +475,7 @@ func writeIOCoverage(w io.Writer, c *iowatch.Coverage) {
 	if c.WindowMS > 0 {
 		pct = c.CoveredMS * 100 / c.WindowMS
 	}
-	line := fmt.Sprintf("покрытие замера (%s): %s из %s (%d%%)", ioCoverSource[c.Source], ioSpan(c.CoveredMS), ioSpan(c.WindowMS), pct)
+	line := fmt.Sprintf("покрытие замера (%s): %s из %s (%d%%)", ioCoverSource[c.Source], policy.HumanAge(time.Duration(c.CoveredMS)*time.Millisecond), policy.HumanAge(time.Duration(c.WindowMS)*time.Millisecond), pct)
 	if len(c.Modes) > 0 {
 		line += ", режим " + strings.Join(c.Modes, ", ")
 	}
@@ -486,20 +487,6 @@ func writeIOCoverage(w io.Writer, c *iowatch.Coverage) {
 		line += "; пробелы: " + strings.Join(parts, "; ")
 	}
 	fmt.Fprintln(w, line)
-}
-
-// ioSpan — длительность в мс человеку целыми: «12 с», «5 мин», «2 ч 05 мин».
-func ioSpan(ms int64) string {
-	d := time.Duration(ms) * time.Millisecond
-	switch {
-	case d < time.Minute:
-		return fmt.Sprintf("%d с", int64(d/time.Second))
-	case d < time.Hour:
-		return fmt.Sprintf("%d мин", int64(d/time.Minute))
-	case d%time.Hour < time.Minute:
-		return fmt.Sprintf("%d ч", int64(d/time.Hour))
-	}
-	return fmt.Sprintf("%d ч %02d мин", int64(d/time.Hour), int64(d%time.Hour/time.Minute))
 }
 
 // ioRankedCases — «имя N ед в K случаях, …»; unit < 0 — только число случаев.

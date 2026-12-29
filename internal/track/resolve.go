@@ -231,7 +231,7 @@ func readCgroup(pid int) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("cgroup процесса %d: %w", pid, err)
 	}
-	return strings.TrimSpace(strings.TrimPrefix(string(b), "0::")), nil
+	return proc.ParseCgroup(string(b)), nil
 }
 
 // Owner собирает сведения о создателе по pid и pidfd из события fanotify.

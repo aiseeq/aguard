@@ -9,6 +9,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/procstatus"
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 // logRunSummary — строка журнала «итог запуска» при остановке: байты диска своей cgroup и пик RSS. systemd их
@@ -73,10 +74,8 @@ func unifiedCgroup(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("прочитать %s: %w", path, err)
 	}
-	for line := range strings.SplitSeq(string(b), "\n") {
-		if after, ok := strings.CutPrefix(line, "0::/"); ok {
-			return after, nil
-		}
+	if cgroup := proc.ParseCgroup(string(b)); cgroup != "" {
+		return cgroup, nil
 	}
 	return "", fmt.Errorf("%s: нет unified cgroup 0::", path)
 }

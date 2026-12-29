@@ -3,11 +3,11 @@
 package rates
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
-	"strconv"
 	"time"
 
 	akitRates "github.com/aiseeq/akit/v2/rates"
@@ -27,7 +27,10 @@ func DefaultPath() (string, error) {
 }
 
 // Read selects each provider's latest applicable row; equal timestamps select
-// the later row in the file.
+// the later row in the file. It does not use akit Table.Latest: that one looks
+// only at the row it selects, while here a bad price in any applicable row that
+// was the latest so far is an error, so a corrupted file is not used silently
+// behind a later valid row.
 func Read(path string, at time.Time) (map[string]Rate, error) {
 	table, err := akitRates.Read(path, at.In(time.Local)) // дата без времени в rates.tsv — местная, как и прежде
 	if err != nil {
@@ -45,28 +48,13 @@ func Read(path string, at time.Time) (map[string]Rate, error) {
 		if latest, ok := chosenAt[row.Provider]; ok && latest.After(row.ValidFrom) {
 			continue
 		}
-		planCell, _ := row.Cell("plan_usd_month")
-		plan, err := positive(path, row.Line, "plan_usd_month", planCell)
-		if err != nil {
-			return nil, err
-		}
-		weekCell, _ := row.Cell("api_usd_week")
-		week, err := positive(path, row.Line, "api_usd_week", weekCell)
-		if err != nil {
+		if err := cmp.Or(row.InvalidPlan, row.InvalidWeek); err != nil {
 			return nil, err
 		}
 		chosenAt[row.Provider] = row.ValidFrom
-		chosen[row.Provider] = Rate{APIWeek: week, PlanUSD: plan}
+		chosen[row.Provider] = Rate{APIWeek: row.APIUSDWeek, PlanUSD: row.PlanUSDMonth}
 	}
 	return chosen, nil
-}
-
-func positive(path string, line int, column, value string) (float64, error) {
-	n, err := strconv.ParseFloat(value, 64)
-	if err != nil || n <= 0 || math.IsInf(n, 0) || math.IsNaN(n) {
-		return 0, fmt.Errorf("%s:%d: %s %q должен быть числом больше нуля", path, line, column, value)
-	}
-	return n, nil
 }
 
 func Load(at time.Time) (map[string]Rate, error) {

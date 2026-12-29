@@ -274,7 +274,7 @@ func (r *processReader) readCleaner(pids []int, s *Step, fail func(error)) {
 			continue
 		}
 		st, err := r.readCleanerStat(e)
-		if processGone(err) {
+		if proc.Gone(err) {
 			e.stat.close()
 			delete(r.cleaners, pid)
 			refresh = true
@@ -301,7 +301,7 @@ func (r *processReader) readCleaner(pids []int, s *Step, fail func(error)) {
 		}
 		e := &cleanerEntry{stat: cachedFile{path: filepath.Join(r.root, strconv.Itoa(pid), "stat")}}
 		st, err := r.readCleanerStat(e)
-		if processGone(err) {
+		if proc.Gone(err) {
 			e.stat.close()
 			continue
 		}
@@ -394,7 +394,7 @@ func direntPID(name []byte) (int, bool) {
 // update — дельты известного процесса; gone — процесс ушёл или pid уже у другого.
 func (r *processReader) update(pid int, e *procEntry) (p Process, gone bool, err error) {
 	st, err := r.readStat(e)
-	if processGone(err) {
+	if proc.Gone(err) {
 		return p, true, nil
 	}
 	if err != nil {
@@ -407,7 +407,7 @@ func (r *processReader) update(pid int, e *procEntry) (p Process, gone bool, err
 		e.comm = string(st.comm)
 	}
 	rchar, wchar, read, write, err := r.readIO(e)
-	if processGone(err) || errors.Is(err, os.ErrPermission) {
+	if proc.Gone(err) || errors.Is(err, os.ErrPermission) {
 		return p, true, nil // ушёл или сменил владельца (exec setuid): заново решит add
 	}
 	if err != nil {
@@ -446,7 +446,7 @@ func (r *processReader) add(pid int) (Process, error) {
 			e.comm, e.ppid, e.start, e.maj = string(st.comm), st.ppid, st.start, st.maj
 		}
 	}
-	if processGone(err) {
+	if proc.Gone(err) {
 		e.close()
 		return Process{}, nil
 	}
@@ -528,11 +528,6 @@ func (r *processReader) readIO(e *procEntry) (rchar, wchar, read, write int64, e
 	return rchar, wchar, read, write, nil
 }
 
-// processGone — процесс завершился: файла нет или задача уже убрана (ESRCH на открытом файле).
-func processGone(err error) bool {
-	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
-}
-
 // selectTop оставляет в s до topProcesses процессов по записи, чтению и majflt (объединение).
 // Основным процессам подписывает cgroup; cgroup, который не прочитался, — пустой, ошибка — в fail.
 func (r *processReader) selectTop(s *Step, fail func(error)) {
@@ -592,7 +587,7 @@ func (r *processReader) processCommand(pid int) (string, string, error) {
 	if !e.cmdlineRead {
 		path := filepath.Join(base, "cmdline")
 		data, err := os.ReadFile(path)
-		if processGone(err) {
+		if proc.Gone(err) {
 			e.cmdlineRead, e.cwdRead = true, true
 			return e.cmdline, e.cwd, nil
 		}
@@ -611,7 +606,7 @@ func (r *processReader) processCommand(pid int) (string, string, error) {
 	if !e.cwdRead {
 		path := filepath.Join(base, "cwd")
 		cwd, err := r.readlink(path)
-		if processGone(err) {
+		if proc.Gone(err) {
 			e.cwdRead = true
 			return e.cmdline, e.cwd, nil
 		}
@@ -648,7 +643,7 @@ func (r *processReader) processCgroup(pid int, now time.Time) (string, error) {
 	if e.cgroupAt.IsZero() || now.Sub(e.cgroupAt) >= cgroupRecheck {
 		path := filepath.Join(r.root, strconv.Itoa(pid), "cgroup")
 		b, err := os.ReadFile(path)
-		if processGone(err) {
+		if proc.Gone(err) {
 			return e.cgroup, nil
 		}
 		if err != nil {

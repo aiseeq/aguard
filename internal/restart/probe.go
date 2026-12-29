@@ -309,24 +309,24 @@ type descendantsCache struct {
 	err    error
 }
 
-func (c *descendantsCache) get(proc string, pid int, scan func(string, int) ([]string, error)) ([]string, error) {
-	if c.loaded && c.pid == pid && c.proc == proc {
+func (c *descendantsCache) get(procRoot string, pid int, scan func(string, int) ([]string, error)) ([]string, error) {
+	if c.loaded && c.pid == pid && c.proc == procRoot {
 		return slices.Clone(c.items), c.err
 	}
-	c.loaded, c.pid, c.proc = true, pid, proc
+	c.loaded, c.pid, c.proc = true, pid, procRoot
 	if scan == nil {
 		scan = descendants
 	}
-	c.items, c.err = scan(proc, pid)
+	c.items, c.err = scan(procRoot, pid)
 	return slices.Clone(c.items), c.err
 }
 
 // descendants — потомки pid по /proc/<pid>/task/<tid>/children: «pid имя». Ядро без CONFIG_PROC_CHILDREN — прежний
 // полный обход /proc без строки в журнал: у пакета нет журнала, а вердикт от способа обхода не зависит.
-func descendants(proc string, pid int) ([]string, error) {
-	items, err := descendantsSubtree(proc, pid)
+func descendants(procRoot string, pid int) ([]string, error) {
+	items, err := descendantsSubtree(procRoot, pid)
 	if errors.Is(err, errNoProcChildren) {
-		return descendantsFull(proc, pid)
+		return descendantsFull(procRoot, pid)
 	}
 	return items, err
 }
@@ -334,14 +334,14 @@ func descendants(proc string, pid int) ([]string, error) {
 var errNoProcChildren = errors.New("нет /proc task children")
 
 // descendantsSubtree читает списки детей только у потоков процессов поддерева pid.
-func descendantsSubtree(proc string, pid int) ([]string, error) {
+func descendantsSubtree(procRoot string, pid int) ([]string, error) {
 	out := make([]string, 0)
 	seen := map[int]bool{pid: true}
 	queue := []int{pid}
 	for len(queue) > 0 {
 		parent := queue[0]
 		queue = queue[1:]
-		kids, err := processChildren(proc, parent)
+		kids, err := processChildren(procRoot, parent)
 		if err != nil {
 			return nil, err
 		}
@@ -349,7 +349,7 @@ func descendantsSubtree(proc string, pid int) ([]string, error) {
 			if seen[child] {
 				continue
 			}
-			name, ok, err := childName(proc, child, parent)
+			name, ok, err := childName(procRoot, child, parent)
 			if err != nil {
 				return nil, err
 			}
@@ -365,12 +365,9 @@ func descendantsSubtree(proc string, pid int) ([]string, error) {
 	return out, nil
 }
 
-// goneErr — процесса или потока уже нет: ENOENT или ESRCH.
-func goneErr(err error) bool { return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) }
-
 // missingOrNoChildren — файла нет: вышел ли path (пропуск) или ядро не даёт children (errNoProcChildren).
 func missingOrNoChildren(path, what string) (gone bool, err error) {
-	if _, statErr := os.Stat(path); goneErr(statErr) {
+	if _, statErr := os.Stat(path); proc.Gone(statErr) {
 		return true, nil
 	} else if statErr != nil {
 		return false, fmt.Errorf("%s: %w", what, statErr)
@@ -379,11 +376,11 @@ func missingOrNoChildren(path, what string) (gone bool, err error) {
 }
 
 // processChildren — дети процесса parent по children всех его потоков; вышедший процесс — пусто.
-func processChildren(proc string, parent int) ([]int, error) {
-	taskDir := filepath.Join(proc, strconv.Itoa(parent), "task")
+func processChildren(procRoot string, parent int) ([]int, error) {
+	taskDir := filepath.Join(procRoot, strconv.Itoa(parent), "task")
 	tasks, err := os.ReadDir(taskDir)
-	if goneErr(err) {
-		_, err := missingOrNoChildren(filepath.Join(proc, strconv.Itoa(parent)), fmt.Sprintf("процесс %d", parent))
+	if proc.Gone(err) {
+		_, err := missingOrNoChildren(filepath.Join(procRoot, strconv.Itoa(parent)), fmt.Sprintf("процесс %d", parent))
 		return nil, err
 	}
 	if err != nil {
@@ -428,9 +425,9 @@ func threadChildren(tid, name string) ([]int, error) {
 }
 
 // childName — имя ребёнка из /proc/<child>/stat; ok=false — вышел или pid переиспользован (ppid не parent).
-func childName(proc string, child, parent int) (string, bool, error) {
-	stat, err := os.ReadFile(filepath.Join(proc, strconv.Itoa(child), "stat"))
-	if goneErr(err) {
+func childName(procRoot string, child, parent int) (string, bool, error) {
+	stat, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(child), "stat"))
+	if proc.Gone(err) {
 		return "", false, nil
 	}
 	if err != nil {
@@ -447,8 +444,8 @@ func childName(proc string, child, parent int) (string, bool, error) {
 }
 
 // descendantsFull — прежний полный обход /proc, нужен ядрам без CONFIG_PROC_CHILDREN.
-func descendantsFull(proc string, pid int) ([]string, error) {
-	entries, err := os.ReadDir(proc)
+func descendantsFull(procRoot string, pid int) ([]string, error) {
+	entries, err := os.ReadDir(procRoot)
 	if err != nil {
 		return nil, fmt.Errorf("процессы: %w", err)
 	}
@@ -462,8 +459,8 @@ func descendantsFull(proc string, pid int) ([]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("процесс %s: %w", e.Name(), err)
 		}
-		data, err := os.ReadFile(filepath.Join(proc, e.Name(), "stat"))
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+		data, err := os.ReadFile(filepath.Join(procRoot, e.Name(), "stat"))
+		if proc.Gone(err) {
 			continue
 		}
 		if err != nil {

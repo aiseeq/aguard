@@ -13,9 +13,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aiseeq/aguard/internal/bgtask"
 	"github.com/aiseeq/aguard/internal/codexwatch"
 	"github.com/aiseeq/aguard/internal/guide"
+	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/akit/v2/codexlimit"
 	"github.com/aiseeq/akit/v2/filelock"
 )
@@ -169,7 +169,7 @@ func (a *app) codexApprove(ctx context.Context, cfg *codexwatch.Config, args []s
 	deadline := cfg.EarlyResetDeadline(r.ResetsAt)
 	if !a.currentTime().Before(deadline) {
 		fmt.Fprintf(a.out, "до планового сброса меньше %s: aguard не сбросит; плановый сброс %s\n",
-			bgtask.Span(cfg.MinIdle.D()), r.ResetsAt.Format(time.RFC3339))
+			policy.HumanAge(cfg.MinIdle.D()), r.ResetsAt.Format(time.RFC3339))
 		return resetRefused
 	}
 	resolve := a.codexUserRef
