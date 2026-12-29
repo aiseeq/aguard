@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -11,18 +10,16 @@ import (
 	"io"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/projectdir"
 	"github.com/aiseeq/akit/v2/atomicfile"
+	"github.com/aiseeq/akit/v2/graftjournal"
 	"github.com/aiseeq/akit/v2/session"
 )
 
@@ -534,7 +531,7 @@ func pastLoadSummary(ctx context.Context, home string, since, until time.Time) (
 
 func windowAdmissions(ctx context.Context, since, until time.Time) ([]windowAdmission, int, error) {
 	var admissions []windowAdmission
-	skipped, err := graftJournal(ctx, "admissions", since, until, func(line []byte) error {
+	skipped, err := graftjournal.Read(ctx, graftjournal.Query{Journal: "admissions", Since: since, Until: until, Timeout: graftJournalTimeout}, func(line []byte) error {
 		// graft пишет JSON без пробелов после двоеточия, иначе этот отсев терял бы допуски.
 		if !bytes.Contains(line, []byte(`"past_load":`)) {
 			return nil
@@ -559,7 +556,7 @@ func statsByRun(ctx context.Context, needed map[string]bool, since time.Time) (m
 	if len(needed) == 0 {
 		return byRun, 0, nil
 	}
-	skipped, err := graftJournal(ctx, "stats", since.Add(-24*time.Hour), time.Time{}, func(line []byte) error {
+	skipped, err := graftjournal.Read(ctx, graftjournal.Query{Journal: "stats", Since: since.Add(-24 * time.Hour), Timeout: graftJournalTimeout}, func(line []byte) error {
 		if !containsNeededRun(line, needed) {
 			return nil
 		}
@@ -573,59 +570,6 @@ func statsByRun(ctx context.Context, needed map[string]bool, since time.Time) (m
 		return nil
 	})
 	return byRun, skipped, err
-}
-
-// graftUntimed — сообщение graft о строках, которые он не отнёс ни к какому периоду.
-var graftUntimed = regexp.MustCompile(`(\d+) line\(s\) without a readable time`)
-
-// graftJournal отдаёт fn строки журнала graft за [since, until), старые первыми; нулевой until — без верхней границы.
-// skipped — строки, которые не разобрал graft или отвергла fn.
-func graftJournal(ctx context.Context, journal string, since, until time.Time, fn func(line []byte) error) (skipped int, err error) {
-	ctx, cancel := context.WithTimeout(ctx, graftJournalTimeout)
-	defer cancel()
-	args := []string{"stats", "--journal", journal, "--since", since.Format(time.RFC3339Nano)}
-	if !until.IsZero() {
-		args = append(args, "--until", until.Format(time.RFC3339Nano))
-	}
-	cmd := exec.CommandContext(ctx, "graft", args...)
-	cmd.WaitDelay = queueExternalKillWait
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return 0, fmt.Errorf("graft stats --journal %s: %w", journal, err)
-	}
-	if err := cmd.Start(); err != nil {
-		return 0, fmt.Errorf("graft stats --journal %s: %w", journal, err)
-	}
-	// Потомок graft, который держит один stdout, продлил бы чтение за срок: WaitDelay закрывает трубы до Wait, только
-	// пока открыт и stderr.
-	stop := context.AfterFunc(ctx, func() { _ = stdout.Close() })
-	defer stop()
-	lines := bufio.NewReaderSize(stdout, 64*1024)
-	var readErr error
-	for readErr == nil {
-		var line []byte
-		if line, readErr = lines.ReadBytes('\n'); readErr == nil && fn(line) != nil {
-			skipped++
-		}
-	}
-	if errors.Is(readErr, io.EOF) {
-		readErr = nil
-	} else {
-		cancel()
-	}
-	if err := errors.Join(readErr, cmd.Wait()); err != nil {
-		return 0, fmt.Errorf("graft stats --journal %s: %w: %s", journal, errors.Join(ctx.Err(), err), strings.TrimSpace(stderr.String()))
-	}
-	for _, found := range graftUntimed.FindAllStringSubmatch(stderr.String(), -1) {
-		n, err := strconv.Atoi(found[1])
-		if err != nil {
-			return 0, fmt.Errorf("graft stats --journal %s: %w", journal, err)
-		}
-		skipped += n
-	}
-	return skipped, nil
 }
 
 func containsNeededRun(line []byte, needed map[string]bool) bool {

@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/aiseeq/akit/v2/workerjob"
 )
 
 type pick struct {
@@ -169,21 +171,11 @@ func (w *workers) add(name string, now time.Time) {
 	}
 }
 
-// recentJob — папка MMDD-HHMM-… создана за последние трое суток.
+// recentJob — папка MMDD-HHMM-… создана за последние трое суток. Минута сверху — для папки, созданной после now, но до
+// чтения событий: без неё имя получило бы прошлый год, а её событие уже прочитано.
 func recentJob(name string, now time.Time) bool {
-	if len(name) < 6 || name[4] != '-' {
-		return false
-	}
-	from := now.Add(-72 * time.Hour)
-	for day := now; ; day = day.AddDate(0, 0, -1) {
-		oldest := day.YearDay() == from.YearDay()
-		if name[:4] == day.Format("0102") {
-			return !oldest || len(name) < 9 || name[5:9] >= from.Format("1504")
-		}
-		if oldest {
-			return false
-		}
-	}
+	created, ok := workerjob.Created(name, now.Add(time.Minute))
+	return ok && !created.Before(now.Add(-72*time.Hour))
 }
 
 func (w *workers) changes(now time.Time) error {

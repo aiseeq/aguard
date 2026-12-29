@@ -2,6 +2,7 @@ package codexwatch
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -86,6 +87,31 @@ func TestBothWorkerCacheAndEscalation(t *testing.T) {
 }
 
 // worker continue переписывает status.json законченной задачи: её расход снова объяснён.
+// Папка, созданная в следующую минуту после now, но до чтения списка или событий, остаётся; имя не по форме — не задание.
+func TestBothFolderOfNextMinute(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2027, 1, 1, 1, 0, 59, 0, time.Local)
+	mkdir := func(name string) {
+		if err := os.Mkdir(filepath.Join(dir, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var w workers
+	defer w.close()
+	mkdir("0101-0101-start")
+	mkdir("1231-9999-x")
+	mkdir("1231-x")
+	for _, want := range [][]string{{"0101-0101-start"}, {"0101-0101-event", "0101-0101-start"}} {
+		_, err := w.read(dir, now)
+		if got := slices.Sorted(maps.Keys(w.live)); err != nil || !slices.Equal(got, want) {
+			t.Fatalf("задачи %v, ждали %v; %v", got, want, err)
+		}
+		if len(want) == 1 {
+			mkdir("0101-0101-event")
+		}
+	}
+}
+
 func TestBothContinuedWorker(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now()

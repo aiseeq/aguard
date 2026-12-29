@@ -21,6 +21,7 @@ import (
 	"github.com/aiseeq/aguard/internal/unitname"
 	"github.com/aiseeq/akit/v2/proc"
 	"github.com/aiseeq/akit/v2/sessionname"
+	"github.com/aiseeq/akit/v2/workerjob"
 )
 
 // Виды владельца нагрузки.
@@ -127,7 +128,7 @@ func (j *Jobs) scanPidCandidates(pid int, born time.Time) error {
 		// byPid может содержать подходящее задание из прежней записи того же pid с другим Born.
 		// Оно задаёт нижнюю границу поиска, но кандидаты его минуты всё равно надо дочитать.
 		if best := j.bestPidJob(pid, born); best != nil {
-			bestMinute, ok := jobDirMinute(best.ID, born)
+			bestMinute, ok := workerjob.Created(best.ID, born.In(time.Local))
 			if ok && minute.Before(bestMinute) {
 				break
 			}
@@ -145,8 +146,8 @@ func (j *Jobs) pidJobCandidates(pid int, born time.Time) []jobDirTime {
 		if !ent.IsDir() || j.pidScanned[pid][ent.Name()] {
 			continue
 		}
-		created, ok := jobDirMinute(ent.Name(), born)
-		if !ok || created.After(born) || created.Before(born.Add(-7*24*time.Hour)) {
+		created, ok := workerjob.Created(ent.Name(), born.In(time.Local))
+		if !ok || created.Before(born.Add(-recentJobs)) {
 			continue
 		}
 		candidates = append(candidates, jobDirTime{name: ent.Name(), created: created})
@@ -230,39 +231,12 @@ func (j *Jobs) bestPidJob(pid int, born time.Time) *Job {
 	return best
 }
 
+// recentJobs — папки заданий старше не читаем.
+const recentJobs = 7 * 24 * time.Hour
+
 type jobDirTime struct {
 	name    string
 	created time.Time
-}
-
-func jobDirMinute(name string, ref time.Time) (time.Time, bool) {
-	if len(name) < 10 || name[4] != '-' || name[9] != '-' {
-		return time.Time{}, false
-	}
-	for _, i := range []int{0, 1, 2, 3, 5, 6, 7, 8} {
-		if name[i] < '0' || name[i] > '9' {
-			return time.Time{}, false
-		}
-	}
-	month, err1 := strconv.Atoi(name[:2])
-	day, err2 := strconv.Atoi(name[2:4])
-	hour, err3 := strconv.Atoi(name[5:7])
-	minute, err4 := strconv.Atoi(name[7:9])
-	if err1 != nil || err2 != nil || err3 != nil || err4 != nil {
-		return time.Time{}, false
-	}
-	if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 {
-		return time.Time{}, false
-	}
-	// Год — по местному времени, как и имя папки: born в UTC 31.12 23:30 — уже 1 января по-местному.
-	created := time.Date(ref.In(time.Local).Year(), time.Month(month), day, hour, minute, 0, 0, time.Local)
-	if int(created.Month()) != month || created.Day() != day {
-		return time.Time{}, false
-	}
-	if created.After(ref) {
-		created = created.AddDate(-1, 0, 0)
-	}
-	return created, true
 }
 
 func (j *Jobs) get(id string) (*Job, error) {
@@ -327,35 +301,9 @@ func (j *Jobs) ByDir(dir string) (*Job, error) {
 	return j.byDir[filepath.Clean(dir)], scanErr
 }
 
-// recentJobDir распознаёт префикс MMDD-HHMM- и оставляет задания последних семи суток.
-// Для даты без года берётся ближайшее прошедшее в локальном времени вхождение.
 func recentJobDir(name string, now time.Time) bool {
-	if len(name) < 10 || name[4] != '-' || name[9] != '-' {
-		return false
-	}
-	for _, i := range []int{0, 1, 2, 3, 5, 6, 7, 8} {
-		if name[i] < '0' || name[i] > '9' {
-			return false
-		}
-	}
-	month := int(name[0]-'0')*10 + int(name[1]-'0')
-	day := int(name[2]-'0')*10 + int(name[3]-'0')
-	hour := int(name[5]-'0')*10 + int(name[6]-'0')
-	minute := int(name[7]-'0')*10 + int(name[8]-'0')
-	if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 {
-		return false
-	}
-	var created time.Time
-	for _, year := range []int{now.Year(), now.Year() - 1} {
-		candidate := time.Date(year, time.Month(month), day, hour, minute, 0, 0, now.Location())
-		if int(candidate.Month()) != month || candidate.Day() != day {
-			continue
-		}
-		if !candidate.After(now) && candidate.After(created) {
-			created = candidate
-		}
-	}
-	return !created.IsZero() && now.Sub(created) <= 7*24*time.Hour
+	created, ok := workerjob.Created(name, now)
+	return ok && !created.Before(now.Add(-recentJobs))
 }
 
 // readJob — задание из job.json; файла нет (папка не задания или задание убрано) — nil.
