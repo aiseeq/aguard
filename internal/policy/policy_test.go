@@ -243,7 +243,7 @@ func TestSmallEntryDoesNotEscalateWhenAnotherEntryHoldsThreshold(t *testing.T) {
 	live := newLive(tLead, tShop, tAdmin)
 	state := &UserState{Alerts: map[string]*AlertState{}}
 	for _, it := range groups[0].Items {
-		state.Alerts[EntryKey(&it)] = &AlertState{Sent: 1, First: 11}
+		state.Alerts[EntryKey(&it)] = &AlertState{Sent: 1, Told: map[int]int{11: 1}}
 	}
 	send, _ := c.Plan(t0, groups, live, state, 1)
 	if len(send) != 2 {
@@ -400,7 +400,7 @@ func TestLiveCreatorProcessBlocksEscalation(t *testing.T) {
 	it.Entry.Owner.Proc.Start = "12345"
 	live := newLive(tLead, tShop, tAdmin)
 	live.proc[it.Entry.Owner.Proc.Pid] = it.Entry.Owner.Proc.Start
-	state := &UserState{Alerts: map[string]*AlertState{EntryKey(&it): {Sent: 1, First: 11}}}
+	state := &UserState{Alerts: map[string]*AlertState{EntryKey(&it): {Sent: 1, Told: map[int]int{11: 1}}}}
 	send, _ := c.Plan(t0, []Group{{Items: []Item{it}}}, live, state, 1)
 	if len(send) != 1 || send[0].Target.Name != tShop.Name {
 		t.Fatalf("live creator process escalated: %v", targets(send))
@@ -535,7 +535,7 @@ func TestCreatorSessionProcessDoesNotBlockEscalation(t *testing.T) {
 	it.Entry.Owner.Proc.Start = creator.ProcStart
 	live := newLive(tLead, tShop, tAdmin)
 	live.proc[creator.Pid] = creator.ProcStart
-	state := &UserState{Alerts: map[string]*AlertState{EntryKey(&it): {Sent: 1, First: 11}}}
+	state := &UserState{Alerts: map[string]*AlertState{EntryKey(&it): {Sent: 1, Told: map[int]int{11: 1}}}}
 	send, _ := c.Plan(t0, []Group{{Items: []Item{it}}}, live, state, 1)
 	if len(send) != 1 || send[0].Target.Name != tAdmin.Name {
 		t.Fatalf("процесс-сессия ошибочно удержал запись: %v", targets(send))
@@ -683,7 +683,7 @@ func TestBusyEntryRepeatsWithActionsAndStaysAtCreator(t *testing.T) {
 		}
 	}
 	key := EntryKey(&occupied)
-	state = &UserState{Alerts: map[string]*AlertState{key: {First: 11,
+	state = &UserState{Alerts: map[string]*AlertState{key: {Told: map[int]int{11: 2, 12: 2},
 		Sent: 4, LastTarget: tLead.Key(), LastSent: t0.Add(-time.Hour),
 	}}}
 	send, _ := c.Plan(t0, []Group{{Items: []Item{occupied}}}, live, state, 1)
@@ -1219,20 +1219,24 @@ func TestPlanOwnerClosedAfterSummaries(t *testing.T) {
 	}
 }
 
-// Адресаты пропадают и возвращаются тем же процессом: запись каждый раз начинает с первой живой ступени, а число
-// сводок в письме — столько, сколько получил хозяин.
+// Состав живых адресатов меняется как угодно: каждый получает свои две сводки по порядку ступеней, и ни одного не
+// минуют. Число сводок в письме — столько, сколько получил нынешний хозяин.
 func TestPlanStepsComeAndGo(t *testing.T) {
-	all, noOwner := newLive(tLead, tShop, tAdmin), newLive(tLead, tAdmin)
-	onlyLead, onlyOwner, nobody := newLive(tLead), newLive(tShop), newLive()
+	again := tShop
+	again.Pid, again.Cwd = 21, home+"/work/shop"
+	all, noOwner, noAdmin := newLive(tLead, tShop, tAdmin), newLive(tLead, tAdmin), newLive(tLead, tShop)
+	restarted, onlyLead, onlyOwner, nobody := newLive(tLead, again, tAdmin), newLive(tLead), newLive(tShop), newLive()
 	for name, s := range map[string]struct {
 		live []*fakeLive
 		want string
 		told string
 	}{
-		"хозяин вернулся":         {[]*fakeLive{all, all, all, all, all, noOwner, all, all, all}, "shop-master,shop-master,work-admin,work-admin,lead,work-admin,shop-master,shop-master,work-admin", "2,2,2,2"},
-		"не было никого":          {[]*fakeLive{all, all, nobody, all, all, all}, "shop-master,shop-master,shop-master,shop-master,work-admin", "2"},
-		"админ вернулся":          {[]*fakeLive{onlyLead, onlyLead, noOwner, noOwner, noOwner}, "lead,lead,work-admin,work-admin,lead", ""},
-		"долго был только хозяин": {[]*fakeLive{onlyOwner, onlyOwner, onlyOwner, all}, "shop-master,shop-master,shop-master,work-admin", "3"},
+		"хозяин вернулся":                  {[]*fakeLive{all, noOwner, all, all, all, all}, "shop-master,work-admin,shop-master,work-admin,lead,lead", "2,2,2"},
+		"хозяин перезапущен после лида":    {[]*fakeLive{all, all, all, all, all, restarted, restarted, restarted}, "shop-master,shop-master,work-admin,work-admin,lead,shop-master,shop-master,lead", "2,2,2,2"},
+		"не было никого":                   {[]*fakeLive{all, all, nobody, all, all, all}, "shop-master,shop-master,work-admin,work-admin,lead", "2,2,2"},
+		"админ вернулся без хозяина":       {[]*fakeLive{onlyLead, onlyLead, noOwner, noOwner, noOwner}, "lead,lead,work-admin,work-admin,lead", ""},
+		"админ вернулся при живом хозяине": {[]*fakeLive{noAdmin, noAdmin, noAdmin, noAdmin, all, all, all}, "shop-master,shop-master,lead,lead,work-admin,work-admin,lead", "2,2,2,2,2"},
+		"долго был только хозяин":          {[]*fakeLive{onlyOwner, onlyOwner, onlyOwner, onlyOwner, all}, "shop-master,shop-master,shop-master,shop-master,work-admin", "4"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := cfg()
@@ -1256,6 +1260,21 @@ func TestPlanStepsComeAndGo(t *testing.T) {
 				t.Errorf("сводок хозяину в письмах: %s, ждали %s", got, s.told)
 			}
 		})
+	}
+}
+
+// Недоставленная сводка откатывается к копии состояния по значению: Plan не меняет счёт в самой копии.
+func TestPlanKeepsCopiedCount(t *testing.T) {
+	c := cfg()
+	groups := c.Over(t0, c.Items([]record.Entry{entry("/tmp/r3", gib, time.Hour, sessionOwner(sess(11, "shop-master", home), "go"))}, me), 1)
+	key := EntryKey(&groups[0].Items[0])
+	st := &UserState{Alerts: map[string]*AlertState{key: {Sent: 1, Told: map[int]int{11: 1}}}}
+	before := *st.Alerts[key]
+	if sums, _ := c.Plan(t0, groups, newLive(tLead, tShop, tAdmin), st, 1); len(sums) != 1 || st.Alerts[key].Told[11] != 2 {
+		t.Fatalf("сводки: %v, состояние %+v", targets(sums), st.Alerts[key])
+	}
+	if before.Told[11] != 1 {
+		t.Errorf("счёт в копии изменился: %+v", before)
 	}
 }
 
