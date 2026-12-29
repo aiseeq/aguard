@@ -5,12 +5,47 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/akit/v2/proc"
 )
+
+// sleeper — живой процесс с окружением env вне репозитория. Start возвращается, пока execve ещё не выставил окружение новой
+// программы: environ в этот миг пуст, поэтому ждём последнюю из переменных.
+func sleeper(t *testing.T, env ...string) (pid int, start string) {
+	t.Helper()
+	cmd := exec.Command("sleep", "30")
+	cmd.Dir, cmd.Env = t.TempDir(), env
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid = cmd.Process.Pid
+	t.Cleanup(func() {
+		_, _ = proc.StopChild(pid, 0, func() error { return cmd.Process.Kill() })
+		_ = cmd.Wait()
+	})
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(time.Millisecond) {
+		data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "environ"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), env[len(env)-1]) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("окружение процесса не появилось")
+		}
+	}
+	st, err := proc.ReadStat("/proc", pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pid, st.Start
+}
 
 func TestRemoteScopeMemory(t *testing.T) {
 	runtime := t.TempDir()
@@ -51,24 +86,11 @@ func TestRemoteSharedSessionScopeIsNotRemembered(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(runtime, "graft/heavy/graft-heavy-7.scope"), []byte("test"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("sleep", "30")
-	cmd.Dir = t.TempDir()
-	cmd.Env = []string{"CLAUDE_CODE_SESSION_ID=session-of-first"}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_, _ = proc.StopChild(cmd.Process.Pid, 0, func() error { return cmd.Process.Kill() })
-		_ = cmd.Wait()
-	})
-	st, err := proc.ReadStat("/proc", cmd.Process.Pid)
-	if err != nil {
-		t.Fatal(err)
-	}
+	pid, start := sleeper(t, "CLAUDE_CODE_SESSION_ID=session-of-first")
 	lg := slog.New(slog.DiscardHandler)
 	r := newResolver(newTombs(time.Minute, lg), lg)
 	for scope, want := range map[string]string{"/user.slice/session-5.scope": "", "/user.slice/graft-heavy-7.scope": "session-of-first"} {
-		first := r.remoteOwner(&record.Owner{Proc: record.Proc{Pid: cmd.Process.Pid, Start: st.Start, Cgroup: scope}})
+		first := r.remoteOwner(&record.Owner{Proc: record.Proc{Pid: pid, Start: start, Cgroup: scope}})
 		if first == nil || first.SessionID != "session-of-first" {
 			t.Fatalf("%s, живой: %+v", scope, first)
 		}
@@ -91,22 +113,10 @@ func TestRemoteDisabled(t *testing.T) {
 }
 
 func TestRemoteFromLiveAncestor(t *testing.T) {
-	cmd := exec.Command("sleep", "30")
-	cmd.Env = append(os.Environ(), "CLAUDE_CODE_SESSION_ID=fictional-session", "WORKER_JOB=fictional-job")
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_, _ = proc.StopChild(cmd.Process.Pid, 0, func() error { return cmd.Process.Kill() })
-		_ = cmd.Wait()
-	})
-	st, err := proc.ReadStat("/proc", cmd.Process.Pid)
-	if err != nil {
-		t.Fatal(err)
-	}
+	pid, start := sleeper(t, "CLAUDE_CODE_SESSION_ID=fictional-session", "WORKER_JOB=fictional-job")
 	lg := slog.New(slog.DiscardHandler)
 	r := newResolver(newTombs(time.Minute, lg), lg)
-	owner := &record.Owner{Proc: record.Proc{Pid: 99999999}, Chain: []record.Link{{Pid: cmd.Process.Pid, Start: st.Start}}}
+	owner := &record.Owner{Proc: record.Proc{Pid: 99999999}, Chain: []record.Link{{Pid: pid, Start: start}}}
 	got := r.remoteOwner(owner)
 	if got == nil || got.SessionID != "fictional-session" || got.Job != "fictional-job" {
 		t.Fatalf("ancestor: %+v", got)
