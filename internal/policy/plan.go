@@ -49,9 +49,15 @@ type AlertState struct {
 	LastTarget string    `json:"last_target"`
 	LastSent   time.Time `json:"last_sent"`
 	LastBytes  int64     `json:"last_bytes,omitempty"`
-	// Told — сколько из этих сводок получил каждый адресат, по pid: перезапущенная беседа о записи ещё не слышала.
-	// Ступень выбирается по нему, поэтому состав живых адресатов может меняться как угодно.
-	Told map[int]int `json:"told,omitempty"`
+	// Told — сводки каждому адресату, по pid: перезапущенная беседа о записи ещё не слышала. По нему выбираются ступень
+	// и срок повтора, поэтому состав живых адресатов может меняться как угодно.
+	Told map[int]Told `json:"told,omitempty"`
+}
+
+// Told — сколько сводок с действием о записи получил адресат и когда последнюю.
+type Told struct {
+	N  int       `json:"n"`
+	At time.Time `json:"at"`
 }
 
 // LiveWorkerGrowth — размер должен вырасти в разы, чтобы повтор был полезен.
@@ -269,7 +275,7 @@ func (c *Config) planItem(now time.Time, it *Item, live Live, st *UserState, sen
 		st.Alerts[key] = as
 	}
 	// первая ступень, ещё не получившая своих сводок; получили все — последняя
-	idx := slices.IndexFunc(steps, func(s step) bool { return as.Told[s.t.Pid] < c.Escalation.After })
+	idx := slices.IndexFunc(steps, func(s step) bool { return as.Told[s.t.Pid].N < c.Escalation.After })
 	if idx < 0 {
 		idx = len(steps) - 1
 	}
@@ -331,10 +337,11 @@ func planHeldItem(it *Item, as *AlertState, steps []step, cname string, calive b
 func (c *Config) planUnheldItem(now time.Time, it *Item, as *AlertState, steps []step, cname string,
 	calive bool, idx int, sendB, deferB *summaries) *busyNotice {
 	s := steps[idx]
-	line := Line{Item: *it, Rel: relation(it, s, calive), CreatorName: cname, Sent: as.Told[steps[0].t.Pid]}
-	if idx == len(steps)-1 && as.Sent >= c.Escalation.After && as.LastTarget == s.t.Key() &&
-		now.Sub(as.LastSent) < c.Escalation.TopRepeat.D() {
-		deferB.add(s.t, line, as.LastSent.Add(c.Escalation.TopRepeat.D())) // верхняя ступень уже знает
+	line := Line{Item: *it, Rel: relation(it, s, calive), CreatorName: cname, Sent: as.Told[steps[0].t.Pid].N}
+	// Верхняя ступень уже знает. Единственный адресат, как и всякий хозяин, получает After сводок без этой паузы.
+	last := as.Told[s.t.Pid]
+	if idx == len(steps)-1 && (idx > 0 || last.N >= c.Escalation.After) && now.Sub(last.At) < c.Escalation.TopRepeat.D() {
+		deferB.add(s.t, line, last.At.Add(c.Escalation.TopRepeat.D()))
 		return nil
 	}
 	if dst := sendB.by[s.t.Key()]; dst != nil && len(dst.Lines) >= c.Policy.MaxListed {
@@ -344,7 +351,7 @@ func (c *Config) planUnheldItem(now time.Time, it *Item, as *AlertState, steps [
 	}
 	sendB.add(s.t, line, time.Time{})
 	as.Sent++
-	told := map[int]int{s.t.Pid: as.Told[s.t.Pid] + 1} // новая карта: прежняя осталась в копии для отката
+	told := map[int]Told{s.t.Pid: {N: last.N + 1, At: now}} // новая карта: прежняя осталась в копии для отката
 	for pid, n := range as.Told {
 		if pid != s.t.Pid {
 			told[pid] = n

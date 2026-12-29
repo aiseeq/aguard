@@ -243,7 +243,7 @@ func TestSmallEntryDoesNotEscalateWhenAnotherEntryHoldsThreshold(t *testing.T) {
 	live := newLive(tLead, tShop, tAdmin)
 	state := &UserState{Alerts: map[string]*AlertState{}}
 	for _, it := range groups[0].Items {
-		state.Alerts[EntryKey(&it)] = &AlertState{Sent: 1, Told: map[int]int{11: 1}}
+		state.Alerts[EntryKey(&it)] = &AlertState{Sent: 1, Told: map[int]Told{11: {N: 1, At: t0.Add(-time.Hour)}}}
 	}
 	send, _ := c.Plan(t0, groups, live, state, 1)
 	if len(send) != 2 {
@@ -400,7 +400,7 @@ func TestLiveCreatorProcessBlocksEscalation(t *testing.T) {
 	it.Entry.Owner.Proc.Start = "12345"
 	live := newLive(tLead, tShop, tAdmin)
 	live.proc[it.Entry.Owner.Proc.Pid] = it.Entry.Owner.Proc.Start
-	state := &UserState{Alerts: map[string]*AlertState{EntryKey(&it): {Sent: 1, Told: map[int]int{11: 1}}}}
+	state := &UserState{Alerts: map[string]*AlertState{EntryKey(&it): {Sent: 1, Told: map[int]Told{11: {N: 1, At: t0.Add(-time.Hour)}}}}}
 	send, _ := c.Plan(t0, []Group{{Items: []Item{it}}}, live, state, 1)
 	if len(send) != 1 || send[0].Target.Name != tShop.Name {
 		t.Fatalf("live creator process escalated: %v", targets(send))
@@ -535,7 +535,7 @@ func TestCreatorSessionProcessDoesNotBlockEscalation(t *testing.T) {
 	it.Entry.Owner.Proc.Start = creator.ProcStart
 	live := newLive(tLead, tShop, tAdmin)
 	live.proc[creator.Pid] = creator.ProcStart
-	state := &UserState{Alerts: map[string]*AlertState{EntryKey(&it): {Sent: 1, Told: map[int]int{11: 1}}}}
+	state := &UserState{Alerts: map[string]*AlertState{EntryKey(&it): {Sent: 1, Told: map[int]Told{11: {N: 1, At: t0.Add(-time.Hour)}}}}}
 	send, _ := c.Plan(t0, []Group{{Items: []Item{it}}}, live, state, 1)
 	if len(send) != 1 || send[0].Target.Name != tAdmin.Name {
 		t.Fatalf("процесс-сессия ошибочно удержал запись: %v", targets(send))
@@ -683,7 +683,7 @@ func TestBusyEntryRepeatsWithActionsAndStaysAtCreator(t *testing.T) {
 		}
 	}
 	key := EntryKey(&occupied)
-	state = &UserState{Alerts: map[string]*AlertState{key: {Told: map[int]int{11: 2, 12: 2},
+	state = &UserState{Alerts: map[string]*AlertState{key: {Told: map[int]Told{11: {N: 2}, 12: {N: 2}},
 		Sent: 4, LastTarget: tLead.Key(), LastSent: t0.Add(-time.Hour),
 	}}}
 	send, _ := c.Plan(t0, []Group{{Items: []Item{occupied}}}, live, state, 1)
@@ -1263,17 +1263,60 @@ func TestPlanStepsComeAndGo(t *testing.T) {
 	}
 }
 
+// Пауза между повторами верхней ступени считается для самого адресата: чужие сводки её не сокращают, а перезапущенная
+// беседа не наследует паузу прежней.
+func TestPlanTopRepeatIsPerRecipient(t *testing.T) {
+	again := tShop
+	again.Pid, again.Cwd = 21, home+"/work/shop"
+	all, noAdmin := newLive(tLead, tShop, tAdmin), newLive(tLead, tShop)
+	onlyOwner, onlyAgain := newLive(tShop), newLive(again)
+	for name, s := range map[string]struct {
+		live func(minute int) *fakeLive
+		want string
+	}{
+		"админ вернулся между сводками лиду": {func(m int) *fakeLive {
+			if m <= 40 {
+				return noAdmin
+			}
+			return all
+		}, "0 shop-master 11,5 shop-master 11,10 lead 10,40 lead 10,45 work-admin 12,50 work-admin 12,70 lead 10"},
+		"единственный хозяин перезапущен": {func(m int) *fakeLive {
+			if m < 10 {
+				return onlyOwner
+			}
+			return onlyAgain
+		}, "0 shop-master 11,5 shop-master 11,10 shop-master 21,15 shop-master 21,45 shop-master 21,75 shop-master 21"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := cfg()
+			c.Escalation.TopRepeat = Duration(30 * time.Minute)
+			groups := c.Over(t0, c.Items([]record.Entry{entry("/tmp/r3", gib, time.Hour, sessionOwner(sess(11, "shop-master", home+"/work/shop"), "go"))}, me), 1)
+			st := &UserState{}
+			var got []string
+			for m := 0; m <= 75; m += 5 {
+				sums, _ := c.Plan(t0.Add(time.Duration(m)*time.Minute), groups, s.live(m), st, 1)
+				for i := range sums {
+					got = append(got, fmt.Sprintf("%d %s %d", m, sums[i].Target.Name, sums[i].Target.Pid))
+				}
+			}
+			if strings.Join(got, ",") != s.want {
+				t.Errorf("сводки: %s, ждали %s", strings.Join(got, ","), s.want)
+			}
+		})
+	}
+}
+
 // Недоставленная сводка откатывается к копии состояния по значению: Plan не меняет счёт в самой копии.
 func TestPlanKeepsCopiedCount(t *testing.T) {
 	c := cfg()
 	groups := c.Over(t0, c.Items([]record.Entry{entry("/tmp/r3", gib, time.Hour, sessionOwner(sess(11, "shop-master", home), "go"))}, me), 1)
 	key := EntryKey(&groups[0].Items[0])
-	st := &UserState{Alerts: map[string]*AlertState{key: {Sent: 1, Told: map[int]int{11: 1}}}}
+	st := &UserState{Alerts: map[string]*AlertState{key: {Sent: 1, Told: map[int]Told{11: {N: 1, At: t0.Add(-time.Hour)}}}}}
 	before := *st.Alerts[key]
-	if sums, _ := c.Plan(t0, groups, newLive(tLead, tShop, tAdmin), st, 1); len(sums) != 1 || st.Alerts[key].Told[11] != 2 {
+	if sums, _ := c.Plan(t0, groups, newLive(tLead, tShop, tAdmin), st, 1); len(sums) != 1 || st.Alerts[key].Told[11].N != 2 {
 		t.Fatalf("сводки: %v, состояние %+v", targets(sums), st.Alerts[key])
 	}
-	if before.Told[11] != 1 {
+	if before.Told[11].N != 1 {
 		t.Errorf("счёт в копии изменился: %+v", before)
 	}
 }
