@@ -335,7 +335,7 @@ func recordOrigin(ref string, source transcript.Source, events []transcript.Even
 	if needUUID && !seen {
 		return "", fmt.Errorf("ссылка %s: записи нет в %s: %w", ref, source.Path, errSessionFileGone)
 	}
-	if isCodex && !transcript.CodexOriginatorIsUser(meta.Originator) {
+	if (isCodex || meta.Originator != "") && !transcript.CodexOriginatorIsUser(meta.Originator) {
 		why = meta.Originator
 		if why == "" {
 			why = "originator отсутствует"

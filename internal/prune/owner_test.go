@@ -79,9 +79,12 @@ func TestLiveScratchpadKeysReadOwnerOfLiveFork(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(subs, "agent.jsonl"), []byte(body), 0600); err != nil {
 		t.Fatal(err)
 	}
-	keys, err := liveKeys(new(session.NamedScratchpads), projects, map[string]bool{id: true})
+	keys, err := liveKeys(new(session.NamedScratchpads), projects, map[string]bool{id: true, "no-uuid": true})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !keys["no-uuid"] {
+		t.Fatal("a live session with an unusual ID was not protected")
 	}
 	if !keys["claude-1000/s/123456789012"] {
 		t.Fatal("live fork's recorded parent scratchpad was not protected")

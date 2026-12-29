@@ -17,7 +17,9 @@ func liveKeys(named *session.NamedScratchpads, projects string, live map[string]
 			continue
 		}
 		id = strings.ToLower(id)
-		ids = append(ids, id)
+		if session.IsID(id) { // у прочих транскрипта нет, а Read отказал бы всему проходу
+			ids = append(ids, id)
+		}
 		keys[id] = true
 		keys[scratchpadRefPrefix+session.ScratchpadNumber(id)] = true
 	}

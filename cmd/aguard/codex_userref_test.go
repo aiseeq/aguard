@@ -563,6 +563,7 @@ func TestFindUserEventRejectsProgramSessions(t *testing.T) {
 		{name: "мастер", data: claude("cli", ""), ref: ":1"},
 		{name: "codex в терминале", data: codex("codex-tui"), ref: ":2"},
 		{name: "боец codex", data: codex("codex_exec"), ref: ":2", why: "codex_exec"},
+		{name: "codex с чужой первой строкой", data: "{}\n" + codex("codex_exec"), ref: ":3", why: "codex_exec"},
 		{name: "codex без originator", data: codex(""), ref: ":2", why: "originator отсутствует"},
 		{name: "claude -p", data: claude("sdk-cli", ""), ref: ":1", why: "запущена программой"},
 		{name: "сжатие cl в беседе пользователя", data: claude("cli", `"uuid":"u1",`) + claude("sdk-cli", `"uuid":"u2",`), ref: ":1"},
