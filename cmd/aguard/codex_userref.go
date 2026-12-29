@@ -311,20 +311,14 @@ func recordOrigin(ref string, source transcript.Source, events []transcript.Even
 		needUUID = needUUID || events[i].UUID != ""
 		noUUID = noUUID || events[i].UUID == ""
 	}
-	isCodex := false
 	meta, err := transcript.Read(source.Path, func(raw []byte) bool {
-		isMeta := bytes.Contains(raw, []byte(`"session_meta"`))
-		if isMeta && !isCodex { // запись session_meta бывает только у codex; у Claude Code это слово — цитата
-			record, err := transcript.ParseObject(raw)
-			isCodex = err != nil || record.String("type") == "session_meta" // нечитаемую запись словом пользователя не считаем
-		}
 		// Метка — у самой записи: cl сжимает беседу пользователя через claude -p --resume, и чужие записи sdk в ней бывают.
 		mine := hasEventUUID(raw, events)
 		seen = seen || mine
 		if bytes.Contains(raw, sdkEntrypoint) && (mine || noUUID) {
 			why = "запущена программой"
 		}
-		return isMeta
+		return bytes.Contains(raw, []byte(`"session_meta"`))
 	}, func(transcript.Event) {})
 	// Файла нет — признак sdk не прочитать, а в базе его нет: такая реплика не засчитывается за слово пользователя.
 	if errors.Is(err, fs.ErrNotExist) {
@@ -336,11 +330,8 @@ func recordOrigin(ref string, source transcript.Source, events []transcript.Even
 	if needUUID && !seen {
 		return "", fmt.Errorf("ссылка %s: записи нет в %s: %w", ref, source.Path, errSessionFileGone)
 	}
-	if (isCodex || meta.Originator != "") && !transcript.CodexOriginatorIsUser(meta.Originator) {
+	if meta.Originator != "" && !transcript.CodexOriginatorIsUser(meta.Originator) { // пуст у Claude Code
 		why = meta.Originator
-		if why == "" {
-			why = "originator отсутствует"
-		}
 	}
 	return why, nil
 }
