@@ -13,6 +13,7 @@ type Target struct {
 	Name   string
 	Pid    int
 	Socket string
+	Cwd    string // папка проекта сессии
 }
 
 // Key — имя сессии или pid безымянной.
@@ -75,7 +76,7 @@ type Relation int
 const (
 	RelOwn        Relation = iota // создала сама сессия-адресат
 	RelFighter                    // создал боец этой сессии
-	RelDeadOwner                  // сессия-создатель завершилась, адресат — ступень выше
+	RelDeadOwner                  // сессия-создатель завершилась без преемника, адресат — ступень выше
 	RelIgnored                    // создатель жив, но не убрал за несколько сводок
 	RelNonAgent                   // создатель вне сессий Claude
 	RelOtherUID                   // другая учётка
@@ -127,8 +128,8 @@ type busyNotice struct {
 	state  *AlertState
 }
 
-// ladder — живые ступени для записи: сессия-создатель, админ её
-// пространства, лид. Не агенты и прочие — сразу лид.
+// ladder — живые ступени для записи: сессия-создатель или её преемник после
+// перезапуска, админ её пространства, лид. Не агенты и прочие — сразу лид.
 func (c *Config) ladder(it *Item, live Live) (steps []step, creatorName string, creatorAlive bool) {
 	seen := map[string]bool{}
 	add := func(t Target, creator bool) {
@@ -157,7 +158,13 @@ func (c *Config) ladder(it *Item, live Live) (steps []step, creatorName string, 
 	if it.Class == ClassSession || it.Class == ClassFighter {
 		s := it.Entry.Owner.Session
 		creatorName = s.Name
-		if t, ok := live.ByPid(s.Pid, s.ProcStart); ok {
+		t, ok := live.ByPid(s.Pid, s.ProcStart)
+		if !ok && s.Name != "" && s.Cwd != "" {
+			// беседу перезапустили: хозяин записи — живая сессия с тем же именем и той же папкой проекта
+			t, ok = live.ByName(s.Name)
+			ok = ok && t.Cwd == s.Cwd
+		}
+		if ok {
 			creatorAlive = true
 			add(t, true)
 		}

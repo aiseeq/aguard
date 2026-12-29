@@ -1087,6 +1087,40 @@ func TestPlanDeadCreatorAndLadderGaps(t *testing.T) {
 	}
 }
 
+// Беседу мастера перезапустили: pid другой, имя и папка проекта те же — запись по-прежнему его.
+func TestPlanRestartedCreatorSuccessor(t *testing.T) {
+	c := cfg()
+	shop := sess(21, "shop-master", home+"/work/shop")
+	successor := func(cwd string) Target {
+		return Target{Name: "shop-master", Pid: 31, Socket: "/s/31.sock", Cwd: cwd}
+	}
+	fighter := record.Link{Pid: 30, Comm: "opencode"}
+	for _, tc := range []struct {
+		name  string
+		owner *record.Owner
+		live  *fakeLive
+		to    string
+		rel   Relation
+	}{
+		{"преемник", sessionOwner(shop, "go"), newLive(tLead, tAdmin, successor(home+"/work/shop")), "shop-master", RelOwn},
+		{"боец прежней беседы", sessionOwner(shop, "go", fighter), newLive(tLead, tAdmin, successor(home+"/work/shop")), "shop-master", RelFighter},
+		{"преемника нет", sessionOwner(shop, "go"), newLive(tLead, tAdmin), "work-admin", RelDeadOwner},
+		{"другая папка", sessionOwner(shop, "go"), newLive(tLead, tAdmin, successor(home+"/work/other")), "work-admin", RelDeadOwner},
+		{"папка создателя неизвестна", sessionOwner(sess(21, "shop-master", ""), "go"), newLive(tLead, tAdmin, successor("")), "lead", RelDeadOwner},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			groups := c.Over(t0, c.Items([]record.Entry{entry("/tmp/r3", gib, time.Hour, tc.owner)}, me), 1)
+			sums, _ := c.Plan(t0, groups, tc.live, &UserState{}, 1)
+			if len(sums) != 1 || len(sums[0].Lines) != 1 {
+				t.Fatalf("сводки: %+v", sums)
+			}
+			if got := sums[0]; got.Target.Key() != tc.to || got.Lines[0].Rel != tc.rel {
+				t.Errorf("%s/%v, хотим %s/%v", got.Target.Key(), got.Lines[0].Rel, tc.to, tc.rel)
+			}
+		})
+	}
+}
+
 func TestAdminLongestPrefix(t *testing.T) {
 	c := cfg()
 	c.Escalation.Admins[home+"/work/shop"] = "shop-admin"

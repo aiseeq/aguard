@@ -384,6 +384,23 @@ func TestTmpLiveCreatorProcessBlocksEscalation(t *testing.T) {
 	}
 }
 
+// Реестр сессий отдаёт папку проекта: без неё запись прежней беседы ушла бы админу.
+func TestLiveSessionsRestartedCreator(t *testing.T) {
+	live := &liveSessions{reg: session.Registry{Dir: t.TempDir(), ProcRoot: t.TempDir()}, byName: map[string]session.Info{
+		"shop-master": {Pid: 31, Name: "shop-master", Cwd: "/home/u/shop", SocketPath: "@no-send"},
+		"lead":        {Pid: 13, Name: "lead", Cwd: "/home/u", SocketPath: "@lead-no-send"},
+	}}
+	c := policy.Default("/home/u")
+	c.Lead = "lead"
+	it := policy.Item{Entry: record.Entry{Path: "/tmp/r3", Born: time.Now().Add(-time.Hour), Bytes: 1 << 30,
+		Owner: &record.Owner{Session: &record.Session{Pid: 21, Name: "shop-master", Cwd: "/home/u/shop", ProcStart: "1"}}},
+		Class: policy.ClassSession}
+	send, _ := c.Plan(time.Now(), []policy.Group{{Items: []policy.Item{it}}}, live, &policy.UserState{}, 1)
+	if len(send) != 1 || send[0].Target.Pid != 31 || send[0].Lines[0].Rel != policy.RelOwn {
+		t.Fatalf("запись прежней беседы: %+v", send)
+	}
+}
+
 func TestPrintDryWorkerDeferredReasons(t *testing.T) {
 	now := time.Date(2026, 11, 14, 12, 0, 0, 0, time.UTC)
 	target := policy.Target{Name: "alpha-master", Pid: 42}

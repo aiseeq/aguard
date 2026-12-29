@@ -137,7 +137,7 @@ func (l *liveSessions) ByPid(pid int, procStart string) (policy.Target, bool) {
 	if in == nil || in.SocketPath == "" {
 		return policy.Target{}, false
 	}
-	return policy.Target{Name: in.Name, Pid: in.Pid, Socket: in.SocketPath}, true
+	return policy.Target{Name: in.Name, Pid: in.Pid, Socket: in.SocketPath, Cwd: in.Cwd}, true
 }
 
 func (l *liveSessions) ProcAlive(pid int, procStart string) bool {
@@ -187,7 +187,7 @@ func (l *liveSessions) ByName(name string) (policy.Target, bool) {
 	if !ok || in.SocketPath == "" {
 		return policy.Target{}, false
 	}
-	return policy.Target{Name: in.Name, Pid: in.Pid, Socket: in.SocketPath}, true
+	return policy.Target{Name: in.Name, Pid: in.Pid, Socket: in.SocketPath, Cwd: in.Cwd}, true
 }
 
 func (a *app) live() (*liveSessions, error) {
