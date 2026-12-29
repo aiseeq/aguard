@@ -119,6 +119,30 @@ func TestBothContinuedWorker(t *testing.T) {
 	}
 }
 
+// status.json не прочитать: задача остаётся на счету как незаконченная, при старте и на ходу.
+func TestBothUnreadableStatus(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	task := filepath.Join(dir, now.Format("0102-1504")+"-loop")
+	bothFile(t, filepath.Join(task, "job.json"), fmt.Sprintf(`{"created":%q,"account":"work"}`, now.Format(time.RFC3339)))
+	status := filepath.Join(task, "status.json")
+	var w workers
+	defer w.close()
+	for i, body := range []string{"", fmt.Sprintf(`{"ended":%q}`, now.Format(time.RFC3339)), ""} {
+		if err := os.RemoveAll(status); err != nil {
+			t.Fatal(err)
+		}
+		if body != "" {
+			bothFile(t, status, body)
+		} else if err := os.Symlink("status.json", status); err != nil {
+			t.Fatal(err)
+		}
+		if xs, err := w.read(dir, now.Add(time.Duration(i)*BothStep)); err != nil || len(xs) != 1 || xs[0].Account != "work" {
+			t.Fatalf("шаг %d: %v, %v", i, xs, err)
+		}
+	}
+}
+
 func TestBothClaimStart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "claim-check.jsonl")
 	old := fmt.Sprintf(`{"time":%q}`+"\n", t0.Add(-5*time.Hour).Format(time.RFC3339))

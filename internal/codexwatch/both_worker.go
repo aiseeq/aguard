@@ -85,10 +85,7 @@ func workerLaunch(dir, name string) (x Launch, done time.Time, err error) {
 	x = Launch{At: j.Created, Account: j.Account, Tool: "worker", Why: j.Pick.why(), KeyFailure: j.Pick.keyFailure(j.Account)}
 	var status struct{ Ended time.Time }
 	// Время берём до чтения: запись посреди него даст ещё одно чтение, а не пропуск.
-	written, err := statusTime(dir, name)
-	if err != nil {
-		return x, done, err
-	}
+	written := statusTime(dir, name)
 	// Нет статуса или он бит — задача считается незаконченной.
 	if b, err := os.ReadFile(filepath.Join(dir, name, "status.json")); err == nil && json.Unmarshal(b, &status) == nil && !status.Ended.IsZero() {
 		x.End = status.Ended
@@ -109,16 +106,12 @@ func workerLaunch(dir, name string) (x Launch, done time.Time, err error) {
 	return x, done, nil
 }
 
-// statusTime — время записи status.json; файла нет — ноль.
-func statusTime(dir, name string) (time.Time, error) {
-	fi, err := os.Stat(filepath.Join(dir, name, "status.json"))
-	if errors.Is(err, os.ErrNotExist) {
-		return time.Time{}, nil
+// statusTime — время записи status.json; не прочитать — ноль: такая задача, как и при битом файле, считается незаконченной.
+func statusTime(dir, name string) (at time.Time) {
+	if fi, err := os.Stat(filepath.Join(dir, name, "status.json")); err == nil { //nolint:error-masking // ноль = «не закончена», TestBothUnreadableStatus
+		at = fi.ModTime()
 	}
-	if err != nil {
-		return time.Time{}, fmt.Errorf("время status.json: %w", err)
-	}
-	return fi.ModTime(), nil
+	return at
 }
 
 // quiet — в каталоге давно ничего не менялось: битая запись не сообщает о нынешнем окне.
@@ -252,10 +245,8 @@ func (w *workers) read(dir string, now time.Time) ([]Launch, error) {
 // refresh перечитывает задачу, если она не закончена или её status.json изменился.
 func (w *workers) refresh(dir, name string, now time.Time) error {
 	before := w.live[name]
-	if !before.IsZero() {
-		if at, err := statusTime(dir, name); err != nil || at.Equal(before) {
-			return err
-		}
+	if !before.IsZero() && statusTime(dir, name).Equal(before) {
+		return nil
 	}
 	x, done, err := workerLaunch(dir, name)
 	if err == nil {
