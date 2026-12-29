@@ -56,6 +56,12 @@ func TestScanCacheLogicFingerprint(t *testing.T) {
 	}
 	add(reflect.TypeFor[transcriptScan]().PkgPath(), ".", scanCacheLogicFiles(t))
 	add(tasksPkg, tasks.Dir, tasks.GoFiles)
+	objectPkg := "github.com/aiseeq/akit/v2/transcript"
+	object, err := build.Import(objectPkg, ".", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	add(objectPkg, object.Dir, []string{"object.go"})
 	got := hex.EncodeToString(hash.Sum(nil))
 	if got != scanCacheLogicSHA256 {
 		t.Fatalf("логика разбора (здесь или в akit transcript/waits) изменилась: подними scanCacheVersion и обнови хеш (sha256=%s)", got)
@@ -106,9 +112,9 @@ func scanCacheLogicFiles(t *testing.T) []string {
 			continue
 		}
 		ast.Inspect(d.node, func(n ast.Node) bool {
-			if sel, ok := n.(*ast.SelectorExpr); ok && scanStored[sel.Sel.Name] {
+			if sel, ok := n.(*ast.SelectorExpr); ok && (scanStored[sel.Sel.Name] || sel.Sel.Name == "ParseObject" || sel.Sel.Name == "Object") {
 				if x, ok := sel.X.(*ast.Ident); ok {
-					if name, ok := info.Uses[x].(*types.PkgName); ok && name.Imported().Path() == tasksPkg {
+					if name, ok := info.Uses[x].(*types.PkgName); ok && (name.Imported().Path() == tasksPkg && scanStored[sel.Sel.Name] || name.Imported().Path() == "github.com/aiseeq/akit/v2/transcript" && (sel.Sel.Name == "ParseObject" || sel.Sel.Name == "Object")) {
 						return false
 					}
 				}

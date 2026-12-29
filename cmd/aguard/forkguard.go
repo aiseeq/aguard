@@ -983,16 +983,13 @@ func forkguardScopePIDs(cgroup string) (map[int]bool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read scope cgroup.procs: %w", err)
 	}
+	parsed, err := proc.ParseCgroupPIDs(b)
+	if err != nil {
+		return nil, fmt.Errorf("scope cgroup.procs: %w", err)
+	}
 	pids := map[int]bool{}
-	for f := range strings.FieldsSeq(string(b)) {
-		p, parseErr := strconv.Atoi(f)
-		if parseErr != nil {
-			return nil, fmt.Errorf("parse PID %q in cgroup.procs: %w", f, parseErr)
-		}
-		if p <= 0 {
-			return nil, fmt.Errorf("invalid PID %d in cgroup.procs", p)
-		}
-		pids[p] = true
+	for _, pid := range parsed {
+		pids[pid] = true
 	}
 	return pids, nil
 }

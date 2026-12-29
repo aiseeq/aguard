@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/akit/v2/grown"
+	"github.com/aiseeq/akit/v2/transcript"
 	"github.com/aiseeq/akit/v2/transcript/waits"
 )
 
@@ -82,51 +83,6 @@ type cronJob struct {
 	Own       bool   `json:"-"`
 }
 
-// object — JSON-объект с полями как есть: инструменты и версии Claude Code кладут в одно поле разные типы, и разбор
-// по нужным полям не должен падать на чужих.
-type object map[string]json.RawMessage
-
-func (o object) str(key string) string {
-	var s string
-	if json.Unmarshal(o[key], &s) == nil {
-		return s
-	}
-	return ""
-}
-
-func (o object) flag(key string) bool {
-	var b bool
-	return json.Unmarshal(o[key], &b) == nil && b
-}
-
-func (o object) num(key string) int64 {
-	var n int64
-	if json.Unmarshal(o[key], &n) == nil {
-		return n
-	}
-	return 0
-}
-
-func (o object) seconds(key string) time.Duration {
-	var n float64
-	if json.Unmarshal(o[key], &n) == nil && n > 0 {
-		return time.Duration(n * float64(time.Second))
-	}
-	return 0
-}
-
-// parseObject — объект из сырого JSON; не объект (null, строка ошибки инструмента) — пустой объект.
-func parseObject(raw json.RawMessage) (object, error) {
-	o := object{}
-	if len(raw) == 0 || raw[0] != '{' {
-		return o, nil
-	}
-	if err := json.Unmarshal(raw, &o); err != nil {
-		return nil, fmt.Errorf("транскрипт: объект: %w", err)
-	}
-	return o, nil
-}
-
 type block struct {
 	Type      string          `json:"type"`
 	ID        string          `json:"id"`
@@ -138,7 +94,7 @@ type block struct {
 
 type toolUse struct {
 	name  string
-	input object
+	input transcript.Object
 	at    time.Time
 	wait  bool
 }
@@ -183,9 +139,9 @@ type transcriptScanState struct {
 }
 
 type transcriptToolUseState struct {
-	Name  string    `json:"name"`
-	Input object    `json:"input"`
-	At    time.Time `json:"at"`
+	Name  string            `json:"name"`
+	Input transcript.Object `json:"input"`
+	At    time.Time         `json:"at"`
 }
 
 type transcriptCronState struct {
@@ -211,8 +167,8 @@ func (s *transcriptScan) state() transcriptScanState {
 
 // commandWaits — вызов Bash, который ждёт (sleep, wfor и подобные): такой незакрытый вызов считается в PendingWaits.
 // Снимок разбора его не хранит, scanFromState зовёт заново.
-func commandWaits(name string, input object) bool {
-	return name == "Bash" && waits.CommandHow(input.str("command")) != ""
+func commandWaits(name string, input transcript.Object) bool {
+	return name == "Bash" && waits.CommandHow(input.String("command")) != ""
 }
 
 func scanFromState(s transcriptScanState) *transcriptScan {
@@ -266,9 +222,9 @@ func (s *transcriptScan) line(line []byte) error {
 	if bytes.HasPrefix(line, []byte(`{"type":"api-request`)) || !slices.ContainsFunc(markers, func(m []byte) bool { return bytes.Contains(line, m) }) {
 		return nil
 	}
-	rec, err := parseObject(line)
+	rec, err := transcript.ParseObject(line)
 	if err != nil {
-		return err
+		return fmt.Errorf("транскрипт: %w", err)
 	}
 	if err := s.tasks.FeedLine(line); err != nil {
 		return fmt.Errorf("транскрипт: фоновые задачи: %w", err)
@@ -277,11 +233,11 @@ func (s *transcriptScan) line(line []byte) error {
 	if err != nil {
 		return err
 	}
-	typ := rec.str("type")
+	typ := rec.String("type")
 	if typ == "attachment" {
 		return s.cronCarry(rec)
 	}
-	if !rec.flag("isSidechain") {
+	if !rec.Bool("isSidechain") {
 		if err := s.request(rec, at); err != nil {
 			return err
 		}
@@ -294,8 +250,8 @@ func (s *transcriptScan) line(line []byte) error {
 		}
 		return nil
 	}
-	if typ == "system" && rec.str("subtype") == "scheduled_task_fire" {
-		s.fired[rec.str("taskId")] = true
+	if typ == "system" && rec.String("subtype") == "scheduled_task_fire" {
+		s.fired[rec.String("taskId")] = true
 		return nil
 	}
 	if typ != "assistant" && typ != "user" {
@@ -306,8 +262,8 @@ func (s *transcriptScan) line(line []byte) error {
 
 // preSinceCronDelete применяет к снимку carry удаления таймеров, сделанные до since в прежнем процессе.
 // Прочие старые вызовы, CronCreate тоже, по-прежнему не учитываются.
-func (s *transcriptScan) preSinceCronDelete(typ string, rec object) error {
-	msg, err := parseObject(rec["message"])
+func (s *transcriptScan) preSinceCronDelete(typ string, rec transcript.Object) error {
+	msg, err := transcript.ParseObject(rec["message"])
 	if err != nil {
 		return err
 	}
@@ -323,19 +279,19 @@ func (s *transcriptScan) preSinceCronDelete(typ string, rec object) error {
 				continue
 			}
 			delete(s.oldCronDeletes, b.ToolUseID)
-			res, err := parseObject(rec["toolUseResult"])
+			res, err := transcript.ParseObject(rec["toolUseResult"])
 			if err != nil {
 				return err
 			}
-			delete(s.crons, res.str("id"))
+			delete(s.crons, res.String("id"))
 		}
 	}
 	return nil
 }
 
 // calls — вызовы инструментов и их результаты в записи typ (assistant или user).
-func (s *transcriptScan) calls(typ string, rec object, at time.Time) error {
-	msg, err := parseObject(rec["message"])
+func (s *transcriptScan) calls(typ string, rec transcript.Object, at time.Time) error {
+	msg, err := transcript.ParseObject(rec["message"])
 	if err != nil {
 		return err
 	}
@@ -346,7 +302,7 @@ func (s *transcriptScan) calls(typ string, rec object, at time.Time) error {
 	for _, b := range bs {
 		switch {
 		case typ == "assistant" && b.Type == "tool_use":
-			input, err := parseObject(b.Input)
+			input, err := transcript.ParseObject(b.Input)
 			if err != nil {
 				return err
 			}
@@ -362,26 +318,26 @@ func (s *transcriptScan) calls(typ string, rec object, at time.Time) error {
 }
 
 // request — запросы и сжатия основной ветки. Записей ответа у запроса несколько (по блоку), расход — в каждой.
-func (s *transcriptScan) request(rec object, at time.Time) error {
-	switch rec.str("type") {
+func (s *transcriptScan) request(rec transcript.Object, at time.Time) error {
+	switch rec.String("type") {
 	case "user":
 		s.userAt = at
 		return s.prompt(rec, at)
 	case "system":
-		if rec.str("subtype") != "compact_boundary" {
+		if rec.String("subtype") != "compact_boundary" {
 			return nil
 		}
-		meta, err := parseObject(rec["compactMetadata"])
+		meta, err := transcript.ParseObject(rec["compactMetadata"])
 		if err != nil {
 			return err
 		}
-		s.context.Compacted, s.context.Trigger = at, meta.str("trigger")
+		s.context.Compacted, s.context.Trigger = at, meta.String("trigger")
 	case "assistant":
-		msg, err := parseObject(rec["message"])
+		msg, err := transcript.ParseObject(rec["message"])
 		if err != nil {
 			return err
 		}
-		u, err := parseObject(msg["usage"])
+		u, err := transcript.ParseObject(msg["usage"])
 		if err != nil || len(u) == 0 {
 			return err
 		}
@@ -389,7 +345,7 @@ func (s *transcriptScan) request(rec object, at time.Time) error {
 		if s.userAt.IsZero() || s.userAt.After(at) {
 			s.context.Request = at
 		}
-		s.context.CacheRead = u.num("cache_read_input_tokens")
+		s.context.CacheRead = u.Int64("cache_read_input_tokens")
 		if n := len(s.requests); n == 0 || !s.requests[n-1].At.Equal(s.context.Request) {
 			if n >= 2*requestsKept {
 				s.requests = slices.Clone(s.requests[n-requestsKept:])
@@ -397,8 +353,8 @@ func (s *transcriptScan) request(rec object, at time.Time) error {
 			s.requests = append(s.requests, RequestMark{At: s.context.Request})
 		}
 		s.requests[len(s.requests)-1].CacheRead = s.context.CacheRead
-		s.context.Tokens = u.num("input_tokens") + s.context.CacheRead + u.num("cache_creation_input_tokens") + u.num("output_tokens")
-		s.context.Model = msg.str("model")
+		s.context.Tokens = u.Int64("input_tokens") + s.context.CacheRead + u.Int64("cache_creation_input_tokens") + u.Int64("output_tokens")
+		s.context.Model = msg.String("model")
 		bs, err := blocks(msg["content"])
 		if err != nil {
 			return err
@@ -413,16 +369,16 @@ func (s *transcriptScan) request(rec object, at time.Time) error {
 }
 
 // prompt — реплика человека (не результат инструмента и не служебная запись): начало текста и время.
-func (s *transcriptScan) prompt(rec object, at time.Time) error {
-	if rec.flag("isMeta") {
+func (s *transcriptScan) prompt(rec transcript.Object, at time.Time) error {
+	if rec.Bool("isMeta") {
 		return nil
 	}
-	msg, err := parseObject(rec["message"])
+	msg, err := transcript.ParseObject(rec["message"])
 	if err != nil {
 		return err
 	}
 	var text strings.Builder
-	text.WriteString(msg.str("content"))
+	text.WriteString(msg.String("content"))
 	bs, err := blocks(msg["content"])
 	if err != nil {
 		return err
@@ -438,11 +394,11 @@ func (s *transcriptScan) prompt(rec object, at time.Time) error {
 	if strings.TrimSpace(text.String()) != "" {
 		s.context.Prompt, s.context.PromptAt = head(text.String(), textLimit), at
 	}
-	origin, err := parseObject(rec["origin"])
+	origin, err := transcript.ParseObject(rec["origin"])
 	if err != nil {
 		return err
 	}
-	if src := rec.str("promptSource"); origin.str("kind") == "human" && src != "" {
+	if src := rec.String("promptSource"); origin.String("kind") == "human" && src != "" {
 		s.context.Human, s.context.HumanAt = src, at
 	}
 	return nil
@@ -466,8 +422,8 @@ func tail(s string, n int) string {
 }
 
 // recordTime — метка записи; без метки — нулевое время (запись старше любого процесса).
-func recordTime(rec object) (time.Time, error) {
-	ts := rec.str("timestamp")
+func recordTime(rec transcript.Object) (time.Time, error) {
+	ts := rec.String("timestamp")
 	if ts == "" {
 		return time.Time{}, nil
 	}
@@ -486,22 +442,22 @@ func (s *transcriptScan) result(b block, raw json.RawMessage) error {
 	if !known {
 		return nil
 	}
-	res, err := parseObject(raw)
+	res, err := transcript.ParseObject(raw)
 	if err != nil {
 		return err
 	}
 	switch use.name {
 	case "CronCreate":
-		if id := res.str("id"); id != "" {
-			s.crons[id] = cronJob{ID: id, Cron: use.input.str("cron"), Prompt: use.input.str("prompt"), Recurring: res.flag("recurring"), Own: true}
+		if id := res.String("id"); id != "" {
+			s.crons[id] = cronJob{ID: id, Cron: use.input.String("cron"), Prompt: use.input.String("prompt"), Recurring: res.Bool("recurring"), Own: true}
 		}
 	case "CronDelete":
-		delete(s.crons, res.str("id"))
+		delete(s.crons, res.String("id"))
 	case "CronList":
 		return s.cronList(res)
 	case "ScheduleWakeup":
 		s.wakeup = time.Time{}
-		if delay := use.input.seconds("delaySeconds"); delay > 0 && !use.input.flag("stop") {
+		if delay := time.Duration(max(0, use.input.Float64("delaySeconds")) * float64(time.Second)); delay > 0 && !use.input.Bool("stop") {
 			s.wakeup = use.at.Add(delay)
 		}
 	}
@@ -509,7 +465,7 @@ func (s *transcriptScan) result(b block, raw json.RawMessage) error {
 }
 
 // cronList — снимок таймеров целиком.
-func (s *transcriptScan) cronList(res object) error {
+func (s *transcriptScan) cronList(res transcript.Object) error {
 	raw, ok := res["jobs"]
 	if !ok {
 		return nil
@@ -531,12 +487,12 @@ func (s *transcriptScan) cronList(res object) error {
 }
 
 // cronCarry — снимок таймеров на старте беседы или после сжатия: свои и унаследованные из прежней беседы.
-func (s *transcriptScan) cronCarry(rec object) error {
-	attachment, err := parseObject(rec["attachment"])
+func (s *transcriptScan) cronCarry(rec transcript.Object) error {
+	attachment, err := transcript.ParseObject(rec["attachment"])
 	if err != nil {
 		return err
 	}
-	if attachment.str("type") != "session_cron_carry" {
+	if attachment.String("type") != "session_cron_carry" {
 		return nil
 	}
 	s.crons = map[string]cronJob{}

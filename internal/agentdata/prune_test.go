@@ -616,8 +616,8 @@ func TestTicketWithoutKnownStatusKeepsFolder(t *testing.T) {
 
 func TestWorkAdminArchiveUsesUnresolvedSiblingPath(t *testing.T) {
 	home := t.TempDir()
-	linkRoot := filepath.Join(home, "git", "tasks", "admin-work")
-	target := filepath.Join(home, "work", "docs", "admin-work")
+	linkRoot := filepath.Join(home, "work", "docs", "tasks")
+	target := filepath.Join(home, "git", "tasks", "admin-work")
 	if err := os.MkdirAll(filepath.Dir(linkRoot), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -628,7 +628,7 @@ func TestWorkAdminArchiveUsesUnresolvedSiblingPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := filepath.Join(home, "work", "docs", "tasks-archive")
-	roots := ticketRoots(Config{Home: home}, "admin-work")
+	roots := ticketRoots(Config{Home: home}, "work-admin")
 	found := false
 	for _, root := range roots {
 		if root == want {

@@ -79,7 +79,7 @@ func TestLiveScratchpadKeysReadOwnerOfLiveFork(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(subs, "agent.jsonl"), []byte(body), 0600); err != nil {
 		t.Fatal(err)
 	}
-	keys, err := new(ownerTranscripts).liveKeys(projects, map[string]bool{id: true}, func() error { return nil })
+	keys, err := liveKeys(new(session.NamedScratchpads), projects, map[string]bool{id: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,13 +105,13 @@ func TestLiveKeysReadsTranscriptGrowth(t *testing.T) {
 	record := func(n string) string {
 		return `{"scratchpadDirectory":"/cache/claude-1000/s/` + n + `/scratchpad"}` + "\n"
 	}
-	var seen ownerTranscripts
+	var seen session.NamedScratchpads
 	check := func(body string, want ...string) {
 		t.Helper()
 		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
 			t.Fatal(err)
 		}
-		keys, err := seen.liveKeys(projects, map[string]bool{id: true, oldID: false}, func() error { return nil })
+		keys, err := liveKeys(&seen, projects, map[string]bool{id: true, oldID: false})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -131,7 +131,7 @@ func TestLiveKeysReadsTranscriptGrowth(t *testing.T) {
 	check(split, "111111111111", "222222222222")
 	check(strings.Repeat("x", 1<<20-30)+record("333333333333")+strings.Repeat("y", 200), "333333333333")
 	check(record("444444444444"), "444444444444")
-	seen = nil
+	seen = session.NamedScratchpads{}
 	check(strings.Repeat("x", 1<<20-30)+record("333333333333"), "333333333333")
 	if os.Geteuid() == 0 {
 		return
@@ -139,7 +139,7 @@ func TestLiveKeysReadsTranscriptGrowth(t *testing.T) {
 	if err := os.Chmod(path, 0); err != nil {
 		t.Fatal(err)
 	}
-	if keys, err := seen.liveKeys(projects, map[string]bool{id: true}, func() error { return nil }); err == nil {
+	if keys, err := liveKeys(&seen, projects, map[string]bool{id: true}); err == nil {
 		t.Errorf("an unreadable live transcript gave %v instead of an error", keys)
 	}
 }

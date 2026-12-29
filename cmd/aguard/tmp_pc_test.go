@@ -15,13 +15,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aiseeq/akit/v2/proc"
-	"github.com/aiseeq/akit/v2/session"
-
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/record"
 	"github.com/aiseeq/aguard/internal/tmpexport"
+	"github.com/aiseeq/akit/v2/proc"
+	"github.com/aiseeq/akit/v2/session"
+	"github.com/aiseeq/akit/v2/shellcmd"
 )
 
 const pcTestJob = "1201-1000-alpha-task"
@@ -339,7 +339,7 @@ func TestTmpPCUnverifiedMergeIsNamed(t *testing.T) {
 func TestTmpPCCleanupCommandQuotesPath(t *testing.T) {
 	b := newPCBench(t)
 	b.entry("/tmp/a b'c", 1, 3*time.Hour, nil)
-	inner := policy.ShellQuote("rm -rf " + policy.ShellQuote("/tmp/a b'c"))
+	inner := shellcmd.Quote("rm -rf " + shellcmd.Quote("/tmp/a b'c"))
 	if got := b.round(); !strings.Contains(got, "ssh farbox "+inner) {
 		t.Fatalf("нет команды %s: %s", inner, got)
 	}

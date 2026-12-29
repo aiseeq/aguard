@@ -80,7 +80,7 @@ func (w *actWorld) whole(when string) {
 
 // Остановка после каждого шага переноса, а затем после каждого шага разбора: сессия целиком в корзине или на месте.
 func TestKillDuringMove(t *testing.T) {
-	const busy = `{"heartbeat":"2026-12-01T15:00:00Z","lag_bytes":1,"error":"","blobs_left":0,"blob_error":""}` // сам разбор, без нового переноса
+	const busy = `{"heartbeat":"2026-12-01T15:00:00Z","unread":[],"lag_bytes":1,"error":"","blobs_left":0,"blob_error":""}` // сам разбор, без нового переноса
 	steps := 0
 	for n := 1; ; n++ {
 		w := newActWorld(t)

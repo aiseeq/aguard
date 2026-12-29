@@ -17,6 +17,7 @@ import (
 	cleanupprune "github.com/aiseeq/aguard/internal/prune"
 	akitagentdata "github.com/aiseeq/akit/v2/agentdata"
 	"github.com/aiseeq/akit/v2/taskstate"
+	"github.com/aiseeq/akit/v2/ticketref"
 )
 
 const (
@@ -264,7 +265,7 @@ func ticketRoots(c Config, project string) []string {
 		if real, err := filepath.EvalSymlinks(root); err == nil {
 			resolved = real
 		}
-		expanded = append(expanded, root, filepath.Join(root, "archive"), filepath.Clean(filepath.Join(root, "..", "tasks-archive")), filepath.Join(resolved, "archive"), filepath.Clean(filepath.Join(resolved, "..", "tasks-archive")))
+		expanded = append(append(append(expanded, root), ticketref.FolderArchives(root)...), ticketref.FolderArchives(resolved)...)
 	}
 	return expanded
 }

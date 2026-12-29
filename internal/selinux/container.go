@@ -13,10 +13,9 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/akit/v2/proc"
+	"golang.org/x/sys/unix"
 )
 
 // Container — контейнер docker.
@@ -121,7 +120,7 @@ func (c *Container) Binds(path string) bool {
 type dockerRun struct {
 	process Process
 	born    time.Time
-	run     cpuwatch.DockerRun
+	run     proc.DockerRun
 }
 
 // creates — вызов мог создать контейнер c. Контейнер старше клиента создал кто-то другой, а фоновый и поднятый compose

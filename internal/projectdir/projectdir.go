@@ -103,10 +103,8 @@ func (m *Map) Of(dir string) (Place, error) {
 		return Place{}, fmt.Errorf("папки сессий: %w", err)
 	}
 	if pad, ok := pads.Of(dir); ok {
-		for _, path := range m.known {
-			if session.ProjectFolder(path) == pad.Project {
-				return m.place(path), nil
-			}
+		if path, ok := session.ProjectPathForFolder(pad.Project, m.known...); ok {
+			return m.place(path), nil
 		}
 	}
 	return Place{}, nil

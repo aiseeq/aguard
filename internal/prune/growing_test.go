@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/aiseeq/aguard/internal/testutil"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 func TestLiveKeysGrowingTranscript(t *testing.T) {
@@ -17,9 +18,9 @@ func TestLiveKeysGrowingTranscript(t *testing.T) {
 			return `{"scratchpadDirectory":"/cache/claude-1000/s/` + number(n) + `/scratchpad"}` + "\n"
 		},
 		Open: func(t *testing.T, dir string) func() []int {
-			var seen ownerTranscripts
+			var seen session.NamedScratchpads
 			return func() (got []int) {
-				keys, err := seen.liveKeys(dir, map[string]bool{id: true}, func() error { return nil })
+				keys, err := liveKeys(&seen, dir, map[string]bool{id: true})
 				if err != nil {
 					t.Fatal(err)
 				}

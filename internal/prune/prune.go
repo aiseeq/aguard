@@ -40,10 +40,8 @@ var ErrForeignOwner = errors.New("cleanup candidate holds an entry of another us
 // entryOwner — владелец записи по её stat; тест подменяет его, чтобы своя запись выглядела чужой.
 var entryOwner = func(stat *unix.Stat_t) uint32 { return stat.Uid }
 
-var uuidRE = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 var uuidInTextRE = regexp.MustCompile(`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
 var claudeNumberRE = regexp.MustCompile(`(?i)^claude-[0-9]+$`)
-var scratchpadDirRE = regexp.MustCompile(`^[0-9]{12}$`)
 
 type Config struct {
 	Mode        string                `toml:"mode"`
@@ -277,8 +275,8 @@ type scanPass struct {
 	inside      func() bool
 	yield       func(context.Context) error
 	links       map[string]bool
-	liveKeys    map[string]bool // live session IDs and the folders they use
-	transcripts ownerTranscripts
+	liveKeys    map[string]bool          // live session IDs and the folders they use
+	transcripts session.NamedScratchpads // what they name, so a recheck reads only the growth
 	owners      session.Scratchpads
 	procTargets procTargets
 	procErr     error
@@ -328,6 +326,12 @@ func (p *scanPass) scan(report *Report) error {
 	return p.scanOutside(report)
 }
 
+// isNumberedScratchpad tells a scratchpad folder of claude-1000/s by its name.
+func isNumberedScratchpad(name string) bool {
+	pad, ok := session.ParseScratchpad("/claude-1000/s/" + name)
+	return ok && pad.Number == name
+}
+
 // scanScratchpads covers claude-1000/s/<12 digits>: subagent scratchpads that carry no session UUID.
 // Each one is aged and guarded like an outside entry and removed under the inside mode.
 func (p *scanPass) scanScratchpads(report *Report) error {
@@ -352,7 +356,7 @@ func (p *scanPass) scanScratchpads(report *Report) error {
 		if err := p.guardedYield(p.ctx); err != nil {
 			return err
 		}
-		if !entry.IsDir() || entry.Type()&fs.ModeSymlink != 0 || !scratchpadDirRE.MatchString(entry.Name()) {
+		if !entry.IsDir() || entry.Type()&fs.ModeSymlink != 0 || !isNumberedScratchpad(entry.Name()) {
 			continue
 		}
 		if err := p.scanCandidate(outsideSlot{parent: root, name: entry.Name(), id: prefix + entry.Name(), mode: p.cfg.Mode, session: true, list: &report.Items}); err != nil {
@@ -384,7 +388,7 @@ func (p *scanPass) scanProject(entry fs.DirEntry, report *Report) error {
 		if err := p.guardedYield(p.ctx); err != nil {
 			return err
 		}
-		if !entry.IsDir() || entry.Type()&fs.ModeSymlink != 0 || !uuidRE.MatchString(entry.Name()) {
+		if !entry.IsDir() || entry.Type()&fs.ModeSymlink != 0 || !session.IsID(entry.Name()) {
 			continue
 		}
 		slot := outsideSlot{parent: project, name: entry.Name(), id: entry.Name(), mode: p.cfg.Mode, project: filepath.Base(project), session: true, list: &report.Items}
@@ -449,7 +453,7 @@ func (p *scanPass) scanOutsideEntry(name string, report *Report) error {
 			return p.scanGlintProbes(path, report)
 		}
 	}
-	return p.scanCandidate(outsideSlot{parent: filepath.Dir(p.cfg.Root), name: name, id: name, mode: p.cfg.OutsideMode, session: uuidRE.MatchString(name), list: &report.Outside})
+	return p.scanCandidate(outsideSlot{parent: filepath.Dir(p.cfg.Root), name: name, id: name, mode: p.cfg.OutsideMode, session: session.IsID(name), list: &report.Outside})
 }
 
 func (p *scanPass) scanGlintProbes(root string, report *Report) error {
@@ -700,7 +704,8 @@ func (p *scanPass) refreshLive() error {
 	if p.owners, err = session.ReadScratchpads(p.cfg.Projects); err != nil {
 		return fmt.Errorf("scratchpad owners: %w", err)
 	}
-	if p.liveKeys, err = p.transcripts.liveKeys(p.cfg.Projects, live, func() error { return p.yield(p.ctx) }); err != nil {
+	p.transcripts.Before = func() error { return p.yield(p.ctx) }
+	if p.liveKeys, err = liveKeys(&p.transcripts, p.cfg.Projects, live); err != nil {
 		return fmt.Errorf("live scratchpads: %w", err)
 	}
 	return nil

@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/testutil"
-
 	"github.com/aiseeq/akit/v2/pressure"
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 var (
@@ -56,12 +56,13 @@ func TestDockerRunContainerName(t *testing.T) {
 
 // Образ и команда контейнера без --name — вызов из случая 28.12.2026 13:40.
 func TestParseDockerRun(t *testing.T) {
-	for line, want := range map[string]DockerRun{
+	for line, want := range map[string]proc.DockerRun{
 		"docker run --rm --network host --ipc host --user 1000:1000 -e HOME=/tmp -v /w:/w:ro -w /s img:v1 node cli.js test -g x": {Image: "img:v1", Cmd: []string{"node", "cli.js", "test", "-g", "x"}},
 		"docker run -d img":              {Image: "img", Detach: true},
 		"docker run -itd -p 1:1 img":     {Image: "img", Detach: true},
 		"docker run --detach img":        {Image: "img", Detach: true},
 		"docker run --detach=false img":  {Image: "img"},
+		"docker run -d=false img":        {Image: "img"},
 		"docker run -edebug=1 img -d":    {Image: "img", Cmd: []string{"-d"}},
 		"docker run --name box -- img c": {Name: "box", Image: "img", Cmd: []string{"c"}},
 		"docker run --rm":                {},

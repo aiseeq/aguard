@@ -272,9 +272,6 @@ func codexFilesystemEventRoots(roots transcript.EventRoots) transcript.EventRoot
 	return roots
 }
 
-// codexTUI — Originator сессии codex, которую человек ведёт в терминале; codex_exec — боец worker.
-const codexTUI = "codex-tui"
-
 // sdkEntrypoint — запись Claude Code, запущенного программой (claude -p): у сессии в терминале здесь "cli".
 var sdkEntrypoint = []byte(`"entrypoint":"sdk-`)
 
@@ -314,7 +311,12 @@ func recordOrigin(ref string, source transcript.Source, events []transcript.Even
 		needUUID = needUUID || events[i].UUID != ""
 		noUUID = noUUID || events[i].UUID == ""
 	}
+	first, isCodex := true, false
 	meta, err := transcript.Read(source.Path, func(raw []byte) bool {
+		// Файл codex начинается с session_meta; у Claude Code originator не бывает никогда.
+		if first {
+			first, isCodex = false, bytes.Contains(raw, []byte(`"type":"session_meta"`))
+		}
 		// Метка — у самой записи: cl сжимает беседу пользователя через claude -p --resume, и чужие записи sdk в ней бывают.
 		mine := hasEventUUID(raw, events)
 		seen = seen || mine
@@ -333,8 +335,11 @@ func recordOrigin(ref string, source transcript.Source, events []transcript.Even
 	if needUUID && !seen {
 		return "", fmt.Errorf("ссылка %s: записи нет в %s: %w", ref, source.Path, errSessionFileGone)
 	}
-	if meta.Originator != "" && meta.Originator != codexTUI {
+	if isCodex && !transcript.CodexOriginatorIsUser(meta.Originator) {
 		why = meta.Originator
+		if why == "" {
+			why = "originator отсутствует"
+		}
 	}
 	return why, nil
 }

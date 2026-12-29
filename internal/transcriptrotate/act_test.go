@@ -134,7 +134,7 @@ func (w *actWorld) pass(after time.Duration) (Result, error) {
 	w.now = w.start.Add(after)
 	loader := w.loader
 	if loader == "" {
-		loader = fmt.Sprintf(`{"heartbeat":%q,"lag_bytes":0,"error":"","blobs_left":0,"blob_error":""}`, w.now.Format(time.RFC3339Nano))
+		loader = fmt.Sprintf(`{"heartbeat":%q,"lag_bytes":0,"error":"","blobs_left":0,"blob_error":"","unread":[]}`, w.now.Format(time.RFC3339Nano))
 	}
 	w.ok(os.WriteFile(w.hooks.Act.LoaderState, []byte(loader), 0o600))
 	h := w.hooks
@@ -456,7 +456,7 @@ func TestStaleMatchIsNotTrusted(t *testing.T) {
 
 func TestLoaderNotReadyStopsRemoval(t *testing.T) {
 	good := func(heartbeat time.Time, rest string) string {
-		return fmt.Sprintf(`{"heartbeat":%q,%s}`, heartbeat.Format(time.RFC3339), rest)
+		return fmt.Sprintf(`{"heartbeat":%q,%s}`, heartbeat.Format(time.RFC3339), `"unread":[],`+rest)
 	}
 	at := newActWorld(t).start.Add(3 * time.Hour)
 	for name, state := range map[string]string{
@@ -468,6 +468,8 @@ func TestLoaderNotReadyStopsRemoval(t *testing.T) {
 		"blob_error":          good(at, `"lag_bytes":0,"error":"","blob_error":"x","blobs_left":0`),
 		"heartbeat устарел":   good(at.Add(-11*time.Minute), `"lag_bytes":0,"error":"","blob_error":"","blobs_left":0`),
 		"heartbeat в будущем": good(at.Add(time.Hour), `"lag_bytes":0,"error":"","blob_error":"","blobs_left":0`),
+		"unread null":         fmt.Sprintf(`{"heartbeat":%q,"unread":null,"lag_bytes":0,"error":"","blob_error":"","blobs_left":0}`, at.Format(time.RFC3339)),
+		"unread не пуст":      fmt.Sprintf(`{"heartbeat":%q,"unread":[{"path":"/x.jsonl","error":"denied"}],"lag_bytes":0,"error":"","blob_error":"","blobs_left":0}`, at.Format(time.RFC3339)),
 		"не JSON":             "{",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -478,6 +480,10 @@ func TestLoaderNotReadyStopsRemoval(t *testing.T) {
 			w.stays(res, "")
 			if res.Act.Stop == "" {
 				t.Fatalf("причина остановки не названа: %s", res.Act)
+			}
+			if name == "unread null" && !strings.Contains(res.Act.Stop, "has not told the unread") ||
+				name == "unread не пуст" && !strings.Contains(res.Act.Stop, "cannot read 1 transcripts") {
+				t.Fatalf("не та причина остановки: %s", res.Act.Stop)
 			}
 		})
 	}

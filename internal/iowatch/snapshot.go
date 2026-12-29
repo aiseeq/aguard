@@ -50,7 +50,8 @@ func writeSnapshot(path string, records []Record) error {
 // brokenSnapshot — временный файл снимка, брошенный падением: .manual-<время>.jsonl.tmp-<цифры> или прежнее *.part.
 // Имя снимка каждый раз новое, поэтому уборка atomicfile его не найдёт.
 func brokenSnapshot(name string) bool {
-	return strings.HasSuffix(name, ".part") || strings.HasPrefix(name, ".") && strings.Contains(name, ".jsonl.tmp-")
+	original, ok := atomicfile.OriginalName(name)
+	return ok && strings.HasSuffix(original, ".jsonl") || strings.HasSuffix(name, ".part")
 }
 
 // CleanupSnapshots удаляет снимки старше keep (по времени изменения), в том числе недописанные.

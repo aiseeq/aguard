@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 // Docker — ответ docker ps и живые клиенты `docker run` машины; читается, только когда в замере есть контейнер.
@@ -86,67 +88,13 @@ func ParseContainers(out string) ([]Container, error) {
 	return cs, errors.Join(errs...)
 }
 
-// runSwitches — ключи docker run без значения (docker run --help, 29.10); остальным принадлежит и следующий аргумент.
-var runSwitches = map[string]bool{
-	"detach": true, "disable-content-trust": true, "help": true, "init": true, "interactive": true, "no-healthcheck": true,
-	"oom-kill-disable": true, "privileged": true, "publish-all": true, "quiet": true, "read-only": true, "rm": true,
-	"sig-proxy": true, "tty": true, "use-api-socket": true,
-}
-
-const runShortSwitches = "ditPq"
-
-// DockerRun — разобранный вызов `docker run`.
-type DockerRun struct {
-	Name   string // --name; пусто — имя выбрал docker
-	Detach bool   // контейнер остаётся работать без клиента
-	Image  string
-	Cmd    []string // команда после образа; пусто — из самого образа
-}
-
-// ParseDockerRun разбирает аргументы клиента docker; ok = false — это не `docker run`. Остальные команды (logs, wait,
-// exec, start) хозяина не доказывают: смотреть чужой контейнер может кто угодно. Ключ до run — другой docker (-H,
-// --context), его контейнер не на этой машине.
-func ParseDockerRun(args []string) (r DockerRun, ok bool) {
-	if len(args) > 2 && args[1] == "container" {
-		args = args[1:]
-	}
-	if len(args) < 2 || args[1] != "run" {
-		return DockerRun{}, false
-	}
-	i := 2
-	for ; i < len(args); i++ {
-		key, long := strings.CutPrefix(args[i], "--")
-		if !long {
-			if len(args[i]) < 2 || args[i][0] != '-' { // образ: дальше — команда внутри контейнера
-				break
-			}
-			// Ключи слитно: -it, -itv /a:/b, -v/a:/b.
-			rest := strings.TrimLeft(args[i][1:], runShortSwitches)
-			r.Detach = r.Detach || strings.Contains(strings.TrimSuffix(args[i], rest), "d")
-			if len(rest) == 1 {
-				i++
-			}
-			continue
-		}
-		if key == "" {
-			i++
-			break
-		}
-		key, value, joined := strings.Cut(key, "=")
-		if !joined && !runSwitches[key] {
-			if i++; i < len(args) {
-				value = args[i]
-			}
-		}
-		switch key {
-		case "name":
-			r.Name = value
-		case "detach":
-			r.Detach = !joined || value != "false"
-		}
-	}
-	if i < len(args) {
-		r.Image, r.Cmd = args[i], args[i+1:]
+// ParseDockerRun — вызов `docker run`; ok = false — это не он. Остальные команды (logs, wait, exec, start) хозяина не
+// доказывают: смотреть чужой контейнер может кто угодно. Ключ до run — другой docker (-H, --context), его контейнер не
+// на этой машине.
+func ParseDockerRun(args []string) (proc.DockerRun, bool) {
+	r, ok := proc.ParseDockerRun(args)
+	if !ok || r.GlobalOptions {
+		return proc.DockerRun{}, false
 	}
 	return r, true
 }
@@ -347,14 +295,5 @@ func parseRemoteDocker(section, stat string) Docker {
 }
 
 func bootTime(stat string) (time.Time, error) {
-	for line := range strings.Lines(stat) {
-		if v, ok := strings.CutPrefix(line, "btime "); ok {
-			sec, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-			if err != nil {
-				return time.Time{}, fmt.Errorf("btime: %w", err)
-			}
-			return time.Unix(sec, 0), nil
-		}
-	}
-	return time.Time{}, errors.New("в /proc/stat нет btime")
+	return proc.ParseBootTime([]byte(stat))
 }

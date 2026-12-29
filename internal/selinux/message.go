@@ -6,7 +6,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/akit/v2/shellcmd"
 )
 
 // Letter — данные письма об одной серии.
@@ -107,7 +107,7 @@ func (l *Letter) writeSpoiled(b *strings.Builder) {
 		if p.Deep {
 			flags = "-RvF"
 		}
-		fmt.Fprintf(b, " Отказы продолжатся, пока её не вернут: `sudo restorecon %s %s`.", flags, policy.ShellQuote(p.Name))
+		fmt.Fprintf(b, " Отказы продолжатся, пока её не вернут: `sudo restorecon %s %s`.", flags, shellcmd.Quote(p.Name))
 		if p.Unsure {
 			b.WriteString(" Сначала проверьте, что этот путь не подключён в работающий контейнер: docker не ответил, а команда отняла бы у контейнера его файлы.")
 		}

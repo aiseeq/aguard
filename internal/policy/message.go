@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/aiseeq/akit/v2/shellcmd"
 )
 
 // HumanBytes — «1.2 ГБ», «350 МБ», «12 КБ», «-58 МБ» (двоичные единицы, точка в дробях).
@@ -256,7 +258,7 @@ func writeMessageThreshold(b *strings.Builder, c *Config, s *Summary) {
 
 func action(l *Line) string {
 	p := l.Item.Entry.Path
-	q := ShellQuote(p)
+	q := shellcmd.Quote(p)
 	if l.Item.Busy {
 		return "не удалять, пока занята"
 	}
@@ -268,7 +270,7 @@ func action(l *Line) string {
 		if l.Rel == RelOtherUID {
 			rm = "sudo " + rm
 		}
-		text := "проверить, нужна ли; если нет — ssh " + host + " " + ShellQuote(rm)
+		text := "проверить, нужна ли; если нет — ssh " + host + " " + shellcmd.Quote(rm)
 		if !l.Item.DiskBacked {
 			text += " ; нужную перенести из /tmp на диск той машины"
 		}
@@ -281,15 +283,4 @@ func action(l *Line) string {
 		return "проверить, нужна ли; если нет — rm -rf " + q
 	}
 	return "rm -rf " + q + " , если не нужна; нужную — mv " + q + " в scratchpad на диске"
-}
-
-// ShellQuote — s одним словом для оболочки.
-func ShellQuote(s string) string {
-	if s != "" && strings.IndexFunc(s, func(r rune) bool {
-		return !(r == '/' || r == '.' || r == '-' || r == '_' || r == '+' || r == ':' || r == ',' ||
-			(r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z'))
-	}) < 0 {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

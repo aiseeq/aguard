@@ -4,8 +4,9 @@ package procstatus
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
+
+	"github.com/aiseeq/akit/v2/proc"
 )
 
 // KB — значение поля key (без двоеточия) в кБ; поля нет или строка не «<число> kB» — ошибка.
@@ -15,11 +16,7 @@ func KB(data []byte, key string) (int64, error) {
 		if !ok || name != key {
 			continue
 		}
-		fields := strings.Fields(value)
-		if len(fields) < 2 || fields[1] != "kB" {
-			return 0, fmt.Errorf("неверная строка %s: %q", key, line)
-		}
-		n, err := strconv.ParseInt(fields[0], 10, 64)
+		n, err := proc.ParseMemoryKB(value)
 		if err != nil {
 			return 0, fmt.Errorf("неверное значение %s: %w", key, err)
 		}

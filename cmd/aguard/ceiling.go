@@ -819,15 +819,7 @@ func scopePIDs(root string) ([]int, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read cgroup.procs: %w", err)
 	}
-	var pids []int
-	for field := range strings.FieldsSeq(string(data)) {
-		pid, err := strconv.Atoi(field)
-		if err != nil {
-			return nil, fmt.Errorf("parse cgroup.procs pid %q: %w", field, err)
-		}
-		pids = append(pids, pid)
-	}
-	return pids, nil
+	return proc.ParseCgroupPIDs(data)
 }
 
 func (a *app) ceilingSessions(now time.Time) (map[string]session.Info, error) {
