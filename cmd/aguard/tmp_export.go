@@ -57,6 +57,9 @@ func (a *app) exportTmp(ctx context.Context, req tmpexport.Request) tmpexport.Re
 	if err != nil {
 		problem(fmt.Errorf("давление памяти: %w", err))
 	}
+	if req.Disk != nil {
+		reply.Disk = a.exportDisk(ctx, req.Disk)
+	}
 	if req.VarTmp {
 		a.exportVarTmp(ctx, &reply, &cfg, req, now)
 	}

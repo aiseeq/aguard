@@ -95,6 +95,7 @@ type Config struct {
 	Pressure   PressureConfig        `toml:"pressure"`
 	Escalation EscalationConfig      `toml:"escalation"`
 	Cache      CacheConfig           `toml:"cache"`
+	PCDisk     PCDiskConfig          `toml:"pc_disk"`
 	Remove     pressuredelete.Config `toml:"-"`
 }
 
@@ -118,6 +119,31 @@ type EscalationConfig struct {
 	After     int               `toml:"after_summaries"` // не убрано за столько сводок — ступень выше
 	TopRepeat Duration          `toml:"top_repeat"`      // как часто повторять верхней ступени
 	Admins    map[string]string `toml:"-"`               // префикс cwd сессии -> имя админа пространства
+}
+
+// PCDiskConfig — место на диске агентов PC; Path пуст — не следить.
+type PCDiskConfig struct {
+	Path    string `toml:"path"`    // точка монтирования на PC
+	Folders string `toml:"folders"` // папка, чьи записи первого уровня с размерами идут в письмо
+	Low     Size   `toml:"low"`     // свободно меньше — письмо
+	Urgent  Size   `toml:"urgent"`  // свободно меньше — второе письмо, «срочно»
+	Tell    string `toml:"tell"`    // получатель; не в сети — лид
+}
+
+func (c *PCDiskConfig) validate() error {
+	if c.Path == "" {
+		return nil
+	}
+	if !filepath.IsAbs(c.Path) || !filepath.IsAbs(c.Folders) {
+		return errors.New("tmp.pc_disk: path и folders — абсолютные пути")
+	}
+	if c.Urgent <= 0 || c.Low <= c.Urgent {
+		return errors.New("tmp.pc_disk: ожидается 0 < urgent < low")
+	}
+	if c.Tell == "" {
+		return errors.New("tmp.pc_disk.tell не задан")
+	}
+	return nil
 }
 
 // CacheConfig — общие кеши без владельца.
@@ -216,6 +242,9 @@ func (c *Config) validate() error {
 	}
 	if c.VarTmpInterval.D() <= 0 {
 		return errors.New("tmp.var_tmp_interval должен быть > 0")
+	}
+	if err := c.PCDisk.validate(); err != nil {
+		return err
 	}
 	if c.Escalation.After < 1 {
 		return errors.New("escalation.after_summaries должно быть >= 1")

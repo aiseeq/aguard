@@ -61,6 +61,14 @@ psi_some_avg60 = 5.0
 swap_used_pct = 50.0
 factor = 0.5
 
+# Место на диске агентов PC (нужен tmp.pc): письмо при low и ещё одно при urgent; path пуст — не следить.
+[tmp.pc_disk]
+path = ""                # точка монтирования, например "/mnt/agents"
+folders = ""             # чьи записи первого уровня с размерами назвать в письме
+low = "100GB"
+urgent = "40GB"
+tell = "machine-master"  # не в сети — лид
+
 [tmp.escalation]
 after_summaries = 2    # не убрано за столько сводок — ступень выше
 top_repeat = "30m"     # верхней ступени (лиду) повтор не чаще

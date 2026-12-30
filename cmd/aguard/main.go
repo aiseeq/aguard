@@ -173,6 +173,7 @@ type app struct {
 	queueWorkers               func() ([]string, error)
 	namesMem                   namesMemory                                                                 // таблица имён cl: прошлая удачная и письмо лиду о битой
 	varTmpLedger                                                                                           // /var/tmp ноутбука
+	isMount                    func(string) (bool, error)                                                  // подменяется в тестах; nil — isMountPoint
 	tmpPCAsk                   func(context.Context, string, *tmpexport.Request) (*tmpexport.Reply, error) // подменяется в тестах; nil — ssh
 	varTmpPC                   varTmpLedger                                                                // /var/tmp на PC
 	varTmpRootDir              string                                                                      // подменяется в тестах; пусто — /var/tmp

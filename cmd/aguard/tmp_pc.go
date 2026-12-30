@@ -33,7 +33,9 @@ const tmpPCTimeout = 2 * time.Minute
 // tmpPCState — ступени записей PC и последняя неполадка: о ней пишется раз при появлении и раз при уходе.
 type tmpPCState struct {
 	policy.UserState
-	Problem string `json:"problem,omitempty"`
+	Problem   string    `json:"problem,omitempty"`
+	DiskTold  int       `json:"disk_told,omitempty"` // о какой ступени места на диске агентов уже написано
+	DiskRetry time.Time `json:"disk_retry,omitzero"` // письмо о месте не дошло: раньше этого часа не повторять
 }
 
 func (a *app) tmpPCStatePath() string    { return filepath.Join(a.dir("tmp"), "pc-state.json") }
@@ -82,11 +84,12 @@ func (a *app) askTmpPC(ctx context.Context, host string, req *tmpexport.Request)
 	return reply, nil
 }
 
-func tmpPCRequest(cfg *policy.Config, clean, varTmp bool) *tmpexport.Request {
+func tmpPCRequest(cfg *policy.Config, diskReq *tmpexport.DiskRequest, clean, varTmp bool) *tmpexport.Request {
 	return &tmpexport.Request{
 		Ignore: cfg.Ignore, Fighters: cfg.Fighters, MinEntry: int64(cfg.Policy.MinEntry),
 		CachePaths: cfg.Cache.Paths, CacheMax: int64(cfg.Cache.Max), CleanOlder: cfg.Cache.CleanOlder.D(), Clean: clean,
 		VarTmp: varTmp, VarTmpAge: cfg.VarTmpAge.D(), StaleAfter: 3 * cfg.Interval.D(),
+		Disk: diskReq,
 	}
 }
 
@@ -104,6 +107,7 @@ func (a *app) tmpPCRound(ctx context.Context, all *config.Config, dry bool) erro
 	}
 	if st.Mode != cfg.Mode {
 		st.UserState = policy.UserState{Mode: cfg.Mode}
+		st.DiskTold, st.DiskRetry = pcDiskFine, time.Time{}
 	}
 	varDue := false
 	if cfg.VarTmp {
@@ -114,7 +118,7 @@ func (a *app) tmpPCRound(ctx context.Context, all *config.Config, dry bool) erro
 		}
 	}
 	clean := !dry && cfg.Mode == policy.ModeAlert && cfg.Cache.Clean
-	reply, err := a.askTmpPC(ctx, cfg.PC, tmpPCRequest(cfg, clean, varDue))
+	reply, err := a.askTmpPC(ctx, cfg.PC, tmpPCRequest(cfg, pcDiskRequest(&cfg.PCDisk, st, now), clean, varDue))
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err() // остановка демона, а не отказ PC
@@ -132,7 +136,13 @@ func (a *app) tmpPCRound(ctx context.Context, all *config.Config, dry bool) erro
 	if reply.VarTmp != nil && reply.VarTmp.Err != "" {
 		problems = append(problems, "/var/tmp: "+reply.VarTmp.Err)
 	}
+	if p := pcDiskProblem(&cfg.PCDisk, reply.Disk); p != "" {
+		problems = append(problems, p)
+	}
 	if err := a.tmpPCProblem(st, strings.Join(problems, "; "), "", dry); err != nil {
+		return err
+	}
+	if err := a.tmpPCDisk(all, reply.Disk, st, now, dry); err != nil {
 		return err
 	}
 	a.tmpPCCaches(cfg, reply.Cleaned, clean)

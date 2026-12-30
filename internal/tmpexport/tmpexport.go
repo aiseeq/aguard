@@ -24,6 +24,14 @@ type Request struct {
 	VarTmp     bool          `json:"var_tmp"` // обойти /var/tmp: срок обхода считает ноутбук
 	VarTmpAge  time.Duration `json:"var_tmp_age"`
 	StaleAfter time.Duration `json:"stale_after"` // снимок старше — предупреждение в ответе
+	Disk       *DiskRequest  `json:"disk,omitempty"`
+}
+
+// DiskRequest — вопрос о месте на диске агентов; размеры папок PC считает, только когда свободно меньше SizesBelow.
+type DiskRequest struct {
+	Path       string `json:"path"`
+	Folders    string `json:"folders"`
+	SizesBelow int64  `json:"sizes_below,omitempty"`
 }
 
 // Reply — ответ PC.
@@ -36,6 +44,7 @@ type Reply struct {
 	Unverified map[string]string `json:"unverified,omitempty"`
 	VarTmp     *VarTmp           `json:"var_tmp,omitempty"` // nil — обхода не просили
 	Cleaned    []Cleaned         `json:"cleaned,omitempty"`
+	Disk       *Disk             `json:"disk,omitempty"`     // nil — не спрашивали или aguard на PC старый
 	Problems   []string          `json:"problems,omitempty"` // чего PC не смог: слежение не ведётся, корень не помечен, снимок старый
 }
 
@@ -65,6 +74,22 @@ type VarEntry struct {
 	Entry          record.Entry `json:"entry"`
 	LastModified   time.Time    `json:"last_modified"`
 	UnknownHolders int          `json:"unknown_holders,omitempty"`
+}
+
+// Disk — место на диске агентов.
+type Disk struct {
+	Free       int64    `json:"free"`
+	Total      int64    `json:"total"`
+	Folders    []Folder `json:"folders,omitempty"`
+	FoldersErr string   `json:"folders_err,omitempty"`
+	Err        string   `json:"err,omitempty"` // замера нет: диск не смонтирован или не прочитан
+}
+
+// Folder — запись первого уровня; Err — посчитана не вся, Bytes — сколько успели.
+type Folder struct {
+	Name  string `json:"name"`
+	Bytes int64  `json:"bytes"`
+	Err   string `json:"err,omitempty"`
 }
 
 // Cleaned — итог по одному общему кешу больше CacheMax.
