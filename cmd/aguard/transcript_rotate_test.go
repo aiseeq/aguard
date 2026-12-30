@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aiseeq/aguard/internal/transcriptrotate"
 	"github.com/aiseeq/akit/v2/session"
@@ -143,5 +145,37 @@ func TestRotateTrashLine(t *testing.T) {
 	res.Act.Trash, res.Act.TrashBytes = 2, 31
 	if line := rotateTrashLine("log", &res); line != "trash entries=2 bytes=31 damaged=0" {
 		t.Error(line)
+	}
+}
+
+// Сквозь команду: прямая сессия Codex каждой учётки — кандидат, прочее из CODEX_HOME и журнал бенча — нет.
+func TestRotateSeesDirectCodexSessions(t *testing.T) {
+	a, out := rotateApp(t)
+	a.reg, a.procDir = session.Registry{Dir: t.TempDir()}, t.TempDir()
+	if err := os.WriteFile(a.cfgPath, []byte("[transcript_rotate]\nmode = \"log\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var rows bytes.Buffer
+	for i, dir := range []string{".codex/sessions/2026/11/20", ".codex-personal/sessions/2026/11/20", ".codex/other", "bench/codex-home/sessions"} {
+		path := filepath.Join(a.home, dir, "rollout.jsonl")
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("x\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().Add(-30 * 24 * time.Hour)
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&rows, `{"file_id":%d,"path":%q,"kind":"codex-ext","size":2,"ingested":2}`+"\n", i+1, path)
+	}
+	db := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(rows.Bytes()) }))
+	defer db.Close()
+	t.Setenv("TL_CLICKHOUSE_URL", db.URL)
+	// Байтов файлов подставная база не отдаёт: проход кончается ошибкой, важен лишь счёт кандидатов.
+	err := a.transcriptRotateCmd(t.Context(), []string{"-dry-run"})
+	if !strings.Contains(out.String(), "candidates=2 ") {
+		t.Fatalf("%v\n%s", err, out)
 	}
 }

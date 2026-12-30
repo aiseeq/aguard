@@ -19,8 +19,15 @@ type fakeDB struct {
 	calls            int
 }
 
-func (d *fakeDB) Files(context.Context, string, map[string]string) ([]transcriptdb.File, error) {
-	return d.files, d.filesErr
+// Files, как база, отдаёт только виды, названные в запросе.
+func (d *fakeDB) Files(_ context.Context, where string, _ map[string]string) ([]transcriptdb.File, error) {
+	var out []transcriptdb.File
+	for i := range d.files {
+		if strings.Contains(where, "'"+d.files[i].Kind+"'") {
+			out = append(out, d.files[i])
+		}
+	}
+	return out, d.filesErr
 }
 func (d *fakeDB) OpenRaw(_ context.Context, f transcriptdb.File) (io.ReadCloser, error) {
 	d.calls++

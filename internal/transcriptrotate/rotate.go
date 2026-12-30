@@ -163,7 +163,7 @@ func Run(ctx context.Context, c Config, h Hooks) (out Result, err error) {
 	if err != nil {
 		return out, fmt.Errorf("transcript_rotate: files: %w", err)
 	}
-	files = slices.DeleteFunc(files, func(f transcriptdb.File) bool { return f.Kind == transcriptdb.KindCodexExt && !h.direct(f.Path) })
+	files = h.ours(files)
 	infos, err := h.Registry.List()
 	if err != nil {
 		return out, fmt.Errorf("transcript_rotate: session registry: %w", err)
@@ -200,6 +200,17 @@ func (h *Hooks) direct(path string) bool {
 	return slices.ContainsFunc(h.CodexDirs, func(dir string) bool {
 		return dir != "" && strings.HasPrefix(path, filepath.Clean(dir)+string(filepath.Separator))
 	})
+}
+
+// ours leaves out the codex-ext files that are not sessions of direct runs.
+func (h *Hooks) ours(files []transcriptdb.File) []transcriptdb.File {
+	kept := files[:0]
+	for i := range files {
+		if files[i].Kind != transcriptdb.KindCodexExt || h.direct(files[i].Path) {
+			kept = append(kept, files[i])
+		}
+	}
+	return kept
 }
 
 // settleTrash goes before anything that may fail: what was cut is finished also while the database is down, and in the
@@ -448,7 +459,7 @@ func sessionPathID(f transcriptdb.File) sessionID {
 		id := filepath.Base(filepath.Dir(dir))
 		return sessionID{id: id, valid: isUUID(id)}
 	}
-	return sessionID{valid: f.Kind == "codex" || f.Kind == transcriptdb.KindCodexExt}
+	return sessionID{valid: transcriptdb.IsCodexKind(f.Kind)}
 }
 
 func isUUID(id string) bool {
