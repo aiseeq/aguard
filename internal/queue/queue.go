@@ -1173,22 +1173,25 @@ func (s *State) highNotices(t Ticket, st *ticketState, v View) []Notice {
 		line := fmt.Sprintf("aguard: HIGH %s/%s — %s. tk next", t.Project, t.Slug, t.Title)
 		out = append(out, notice(t, v, KindHigh, t.Master, line))
 	}
-	adminSince := st.Seen
-	if st.HighUnblockedAt.After(adminSince) {
-		adminSince = st.HighUnblockedAt
-	}
-	adminAge := v.Now.Sub(adminSince)
-	if adminAge >= highWait && !t.Started && !highTaken(t, v) {
-		if !waiting && !frozen(v, t.Dir) { // работу замороженного проекта админ взять не вправе, её ведёт живой мастер
-			var reason strings.Builder
-			reason.WriteString("не взят за 4 ч, мастер " + t.Master)
-			for _, ref := range missing {
-				reason.WriteString("; связь " + ref + " не найдена")
-			}
-			out = append(out, s.highAdminNotice(t, st, v, reason.String())...)
+	if !waiting && highOverdue(t, st, v) {
+		var reason strings.Builder
+		reason.WriteString("не взят за 4 ч, мастер " + t.Master)
+		for _, ref := range missing {
+			reason.WriteString("; связь " + ref + " не найдена")
 		}
+		out = append(out, s.highAdminNotice(t, st, v, reason.String())...)
 	}
 	return out
+}
+
+// highOverdue — живой мастер не взял тикет за 4 ч, и админ вправе вмешаться. Работу замороженного проекта взять он не
+// вправе: её ведёт только живой мастер.
+func highOverdue(t Ticket, st *ticketState, v View) bool {
+	since := st.Seen
+	if st.HighUnblockedAt.After(since) {
+		since = st.HighUnblockedAt
+	}
+	return v.Now.Sub(since) >= highWait && !t.Started && !highTaken(t, v) && !frozen(v, t.Dir)
 }
 
 // highTaken — открытый тикет взят без tk start: по нему письма «не взят за 4 ч» нет, и зависимый от него тикет ждёт.

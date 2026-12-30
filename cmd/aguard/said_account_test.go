@@ -753,6 +753,37 @@ func TestSaidRoundFreshDownNoLetter(t *testing.T) {
 	}
 }
 
+// Проход said сам ведёт дни вызовов: прежние берёт из журнала, свой добавляет. По ним сторож двух учёток отличает день без
+// вызовов от пропавшего журнала.
+func TestSaidRoundKeepsCallDays(t *testing.T) {
+	b := newSaidBench(t)
+	b.roundDirs(t)
+	pick := struct {
+		json string
+		code int
+	}{fmt.Sprintf(`{"account":"work","codex_home":%q,"accounts":[],"marked":false}`, b.home("work")), 0}
+	b.worker(t, pick, pick)
+	b.refuse(t, "work", "stream disconnected") // отказ модели — тоже вызов, он есть в журнале
+	yesterday := time.Now().AddDate(0, 0, -1)
+	if err := said.NewStore(b.a.dir("said")).Append([]said.Record{{At: yesterday}}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(b.a.dir("said"), "state.json")
+	if err := b.st.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.a.saidRound(context.Background(), b.c, false); err != nil {
+		t.Fatal(err)
+	}
+	st, err := said.LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.CallDays) != 2 || st.CallDays[0] != yesterday.Format(time.DateOnly) {
+		t.Fatalf("дни вызовов %v", st.CallDays)
+	}
+}
+
 // letterLine — строка журнала с письмом о простое («написал бы»): причину искать в ней, а не во всём журнале, где та же
 // ошибка есть из warn.
 func letterLine(logs string) string {

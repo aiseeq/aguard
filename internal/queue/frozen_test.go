@@ -400,7 +400,7 @@ func TestHighFrozenLiveMasterNoAdminLetter(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newWakeWorld()
-			w.view.Frozen = func(string) (bool, error) { return tc.frozen, tc.err }
+			w.view.Frozen = func(dir string) (bool, error) { return tc.frozen && dir == w.ts[0].Dir, tc.err }
 			w.ts[0].Prio = tc.prio
 			w.confirm(w.step())
 			w.view.Now = w.view.Now.Add(highWait + time.Minute)

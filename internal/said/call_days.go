@@ -11,18 +11,21 @@ import (
 
 const (
 	keptCallDays = 3                // сколько последних дней с вызовами помнит состояние
+	callDaysSeed = 72 * time.Hour   // за сколько брать их из журнала, пока отметок нет
 	passFresh    = 10 * time.Minute // проход старше ничего не говорит о том, звали ли модель с тех пор
 )
 
 // Called запоминает дни, за которые в журнале есть вызовы. Отметок ещё нет — берёт их из самого журнала.
 func (st *State) Called(store daily.Store[Record], recs []Record, now time.Time) error {
-	if len(st.CallDays) == 0 {
-		if _, err := store.Read(now.AddDate(0, 0, -keptCallDays), func(r *Record) { st.calledOn(r.At) }); err != nil {
-			return err
-		}
-	}
+	empty := len(st.CallDays) == 0
 	for i := range recs {
-		st.calledOn(recs[i].At)
+		st.calledOn(recs[i].At) // до журнала: сбой его чтения не должен терять новые вызовы
+	}
+	if !empty {
+		return nil
+	}
+	if _, err := store.Read(now.Add(-callDaysSeed), func(r *Record) { st.calledOn(r.At) }); err != nil {
+		return fmt.Errorf("дни вызовов said: %w", err)
 	}
 	return nil
 }

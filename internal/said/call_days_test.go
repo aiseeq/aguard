@@ -1,6 +1,8 @@
 package said
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -20,6 +22,19 @@ func TestCallDays(t *testing.T) {
 	if err := st.Called(store, []Record{rec(0), rec(0), rec(-1)}, now); err != nil ||
 		!slices.Equal(st.CallDays, []string{"2026-12-29", "2026-12-30", "2026-12-31"}) {
 		t.Fatal("новые вызовы", st.CallDays, err)
+	}
+}
+
+// Журнал не прочитался — вызовы этого прохода всё равно учтены.
+func TestCallDaysUnreadableJournal(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.Local)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "2026-12-29.jsonl.gz"), []byte("не gzip"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := &State{}
+	if err := st.Called(NewStore(dir), []Record{{At: now}}, now); err == nil || !slices.Equal(st.CallDays, []string{"2026-12-30"}) {
+		t.Fatal(st.CallDays, err)
 	}
 }
 
