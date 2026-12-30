@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"flag"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,7 +17,7 @@ func (a *app) codexBothTest(cfg *codexwatch.Config, args []string) error {
 	fl := flag.NewFlagSet("codex both-test", flag.ContinueOnError)
 	to := fl.String("to", cfg.Lead, "сессия для пробного письма")
 	if err := fl.Parse(args); err != nil {
-		return err
+		return fmt.Errorf("codex both-test: %w", err)
 	}
 	if fl.NArg() != 0 || strings.TrimSpace(*to) == "" {
 		return errors.New("aguard codex both-test [-to СЕССИЯ]")
@@ -31,7 +32,7 @@ func (a *app) sendBoth(auth bool, p codexwatch.BothLetter) error {
 	}
 	alive, err := a.reg.Alive()
 	if err != nil {
-		return err
+		return fmt.Errorf("живые сессии: %w", err)
 	}
 	if p.Key {
 		return a.sendAlive(alive, to, auth, "codex.key", msg)

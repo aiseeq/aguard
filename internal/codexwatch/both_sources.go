@@ -70,18 +70,18 @@ func claimStart(f *os.File, size int64, now time.Time) (int64, error) {
 func (c *claimLog) read(path string, now time.Time) ([]Launch, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("журнал chooks: %w", err)
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("журнал chooks: %w", err)
 	}
 	mark := c.mark
 	mark.Inode = 0 // замена с тем же префиксом — продолжение
 	state, err := mark.Check(f)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("отметка журнала chooks: %w", err)
 	}
 	if state == grown.Rewritten {
 		// Между проходами мог пропасть хвост старого журнала. Сохраним
@@ -94,20 +94,40 @@ func (c *claimLog) read(path string, now time.Time) ([]Launch, error) {
 	if offset == 0 {
 		offset, err = claimStart(f, info.Size(), now)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("начало окна в журнале chooks: %w", err)
 		}
 	}
-	r := bufio.NewReader(io.NewSectionReader(f, offset, info.Size()-offset))
-	var added []Launch
-	var incomplete bool
+	added, offset, incomplete, err := c.launches(f, offset, info.Size(), now)
+	if err != nil {
+		return nil, fmt.Errorf("журнал chooks: %w", err)
+	}
+	mark, err = grown.Of(f, offset)
+	if err != nil {
+		return nil, fmt.Errorf("отметка журнала chooks: %w", err)
+	}
+	c.mark = mark
+	c.recent = slices.DeleteFunc(c.recent, func(l Launch) bool {
+		return l.At.Before(from) || state == grown.Rewritten && len(added) > 0 && !l.At.Before(added[0].At)
+	})
+	c.recent = append(c.recent, added...)
+	if incomplete || now.Before(c.uncertainUntil) {
+		return c.recent, errors.New("неполный журнал chooks (обрыв, битая запись или ротация)")
+	}
+	return c.recent, nil
+}
+
+// launches — вызовы судьи от смещения до size и смещение после последней целой строки; cut — в конце недописанная строка,
+// её дочитает следующий проход.
+func (c *claimLog) launches(f io.ReaderAt, offset, size int64, now time.Time) (added []Launch, end int64, cut bool, err error) {
+	from := now.Add(-explainWindow)
+	r := bufio.NewReader(io.NewSectionReader(f, offset, size-offset))
 	for {
 		line, err := r.ReadBytes('\n')
 		if err == io.EOF {
-			incomplete = len(line) > 0
-			break // недописанную строку дочитаем со старого смещения
+			return added, offset, len(line) > 0, nil
 		}
 		if err != nil {
-			return nil, err
+			return nil, 0, false, fmt.Errorf("строка со смещения %d: %w", offset, err)
 		}
 		offset += int64(len(line))
 		var row struct {
@@ -134,19 +154,6 @@ func (c *claimLog) read(path string, now time.Time) ([]Launch, error) {
 		}
 		added = append(added, Launch{At: row.Time, Account: account, Tool: "chooks"})
 	}
-	mark, err = grown.Of(f, offset)
-	if err != nil {
-		return nil, err
-	}
-	c.mark = mark
-	c.recent = slices.DeleteFunc(c.recent, func(l Launch) bool {
-		return l.At.Before(from) || state == grown.Rewritten && len(added) > 0 && !l.At.Before(added[0].At)
-	})
-	c.recent = append(c.recent, added...)
-	if incomplete || now.Before(c.uncertainUntil) {
-		return c.recent, errors.New("неполный журнал chooks (обрыв, битая запись или ротация)")
-	}
-	return c.recent, nil
 }
 
 func saidLaunches(dir string, now time.Time, noCalls func(day time.Time) error) ([]Launch, error) {
