@@ -1179,7 +1179,7 @@ func (s *State) highNotices(t Ticket, st *ticketState, v View) []Notice {
 	}
 	adminAge := v.Now.Sub(adminSince)
 	if adminAge >= highWait && !t.Started && !highTaken(t, v) {
-		if !waiting {
+		if !waiting && !frozen(v, t.Dir) { // работу замороженного проекта админ взять не вправе, её ведёт живой мастер
 			var reason strings.Builder
 			reason.WriteString("не взят за 4 ч, мастер " + t.Master)
 			for _, ref := range missing {

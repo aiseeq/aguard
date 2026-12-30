@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -380,5 +381,66 @@ func TestWakeNoMasterFirstTakenSkipped(t *testing.T) {
 	w.first.Executor = "ADMIN"
 	if ns := w.step(); !has(ns, KindWakeAdmin, "admin") {
 		t.Fatal("свой тикет админа предлагается", ns)
+	}
+}
+
+// Замороженный проект ведёт только его живой мастер: админ взять работу не вправе, и «не взят за 4 ч» ему не идёт.
+func TestHighFrozenLiveMasterNoAdminLetter(t *testing.T) {
+	cases := []struct {
+		name   string
+		prio   string
+		frozen bool
+		err    error
+		want   bool
+	}{
+		{name: "заморожен", prio: "HIGH", frozen: true},
+		{name: "не заморожен", prio: "HIGH", want: true},
+		{name: "список не прочитан", prio: "HIGH", err: errors.New("список не читается"), want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWakeWorld()
+			w.view.Frozen = func(string) (bool, error) { return tc.frozen, tc.err }
+			w.ts[0].Prio = tc.prio
+			w.confirm(w.step())
+			w.view.Now = w.view.Now.Add(highWait + time.Minute)
+			ns := w.step()
+			if got := has(ns, KindHighAdmin, "admin"); got != tc.want {
+				t.Fatalf("письмо админу %v, ожидалось %v: %+v", got, tc.want, ns)
+			}
+			w.confirm(ns)
+			if tc.want {
+				return
+			}
+			if !w.state.Tickets[w.ts[0].Key].Admin.At.IsZero() {
+				t.Fatal("отметка о письме админу стоит, хотя письма не было")
+			}
+			w.view.Frozen = func(string) (bool, error) { return false, nil }
+			ns = w.step()
+			if !has(ns, KindHighAdmin, "admin") {
+				t.Fatal("после снятия заморозки письма нет", ns)
+			}
+			w.confirm(ns)
+			if ns = w.step(); has(ns, KindHighAdmin, "admin") {
+				t.Fatal("второе письмо", ns)
+			}
+		})
+	}
+}
+
+// CRIT от заморозки не зависит, пока мастер жив.
+func TestCritFrozenLiveMasterSameRecipients(t *testing.T) {
+	letters := func(frozen bool) []Notice {
+		w := newWakeWorld()
+		w.view.Frozen = func(string) (bool, error) { return frozen, nil }
+		w.ts[0].Prio = "CRIT"
+		ns := w.step()
+		w.confirm(ns)
+		w.view.Now = w.view.Now.Add(highWait + time.Minute)
+		return append(ns, w.step()...)
+	}
+	usual, frozen := letters(false), letters(true)
+	if !has(usual, KindCrit, "master") || !reflect.DeepEqual(usual, frozen) {
+		t.Fatalf("обычный %+v\nзамороженный %+v", usual, frozen)
 	}
 }
