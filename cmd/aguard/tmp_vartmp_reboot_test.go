@@ -15,7 +15,7 @@ import (
 
 // btrfs раздаёт номера устройств подтомам при монтировании: после перезагрузки у той же записи другой st_dev, а путь и
 // inode прежние. Засев и названное обязаны это пережить, иначе хозяевам уходит письмо о давно известном
-// (PC, 30.12.2026: 23 записи; тикет pc-tmp-watch-1229).
+// (PC, 30.12.2026: письмо о 23 записях, почти все засеяны накануне; тикет pc-tmp-watch-1229).
 func TestVarTmpLedgerSurvivesRebootWithNewDevice(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	state := filepath.Join(t.TempDir(), "state.json")
