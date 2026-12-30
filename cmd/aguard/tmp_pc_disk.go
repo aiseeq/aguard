@@ -1,9 +1,11 @@
 package main
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
-	"os"
+	"io/fs"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/config"
+	"github.com/aiseeq/aguard/internal/disk"
 	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/tmpexport"
@@ -57,12 +60,19 @@ func pcDiskNext(c *policy.PCDiskConfig, told int, free int64) (kept, due int) {
 	return told, pcDiskFine
 }
 
-// pcDiskSizesBelow — при каком свободном месте понадобится письмо, а с ним и размеры папок; 0 — письма не будет.
-func pcDiskSizesBelow(c *policy.PCDiskConfig, told int) int64 {
-	switch told {
-	case pcDiskFine:
+// diskHeld — письмо этой ступени недавно не дошло. Более высокой отсрочка не касается: «срочно» не ждёт за «мало».
+func (st *tmpPCState) diskHeld(level int, now time.Time) bool {
+	return level <= st.DiskTried && now.Before(st.DiskRetry)
+}
+
+// pcDiskSizesBelow — при каком свободном месте сейчас уйдёт письмо, а с ним понадобятся размеры папок; 0 — не нужны.
+func pcDiskSizesBelow(c *policy.PCDiskConfig, st *tmpPCState, now time.Time) int64 {
+	switch {
+	case st.DiskNoSizes:
+		return 0
+	case st.DiskTold < pcDiskLow && !st.diskHeld(pcDiskLow, now):
 		return int64(c.Low)
-	case pcDiskLow:
+	case st.DiskTold < pcDiskUrgent && !st.diskHeld(pcDiskUrgent, now):
 		return int64(c.Urgent)
 	}
 	return 0
@@ -72,11 +82,7 @@ func pcDiskRequest(c *policy.PCDiskConfig, st *tmpPCState, now time.Time) *tmpex
 	if c.Path == "" {
 		return nil
 	}
-	req := &tmpexport.DiskRequest{Path: c.Path, Folders: c.Folders}
-	if !now.Before(st.DiskRetry) {
-		req.SizesBelow = pcDiskSizesBelow(c, st.DiskTold)
-	}
-	return req
+	return &tmpexport.DiskRequest{Path: c.Path, Folders: c.Folders, SizesBelow: pcDiskSizesBelow(c, st, now)}
 }
 
 // pcDiskProblem — почему о месте ничего не известно; пусто — замер есть. Нет ответа на вопрос — тоже сбой: aguard на PC
@@ -99,12 +105,13 @@ func (a *app) tmpPCDisk(all *config.Config, d *tmpexport.Disk, st *tmpPCState, n
 	if c.Path == "" || pcDiskProblem(c, d) != "" {
 		return nil
 	}
-	a.log.Info(fmt.Sprintf("aguard tmp-pc: на %s свободно %s из %s", c.Path, policy.HumanBytes(d.Free), policy.HumanBytes(d.Total)))
+	a.log.Info(fmt.Sprintf("aguard tmp-pc: на %s свободно %s, занято %s", c.Path, policy.HumanBytes(d.Free), policy.HumanBytes(d.Used)))
+	prev := *st
 	told, due := pcDiskNext(c, st.DiskTold, d.Free)
-	retry := st.DiskRetry
+	st.DiskTold = told
 	if due == pcDiskFine {
-		retry = time.Time{}
-	} else if !now.Before(retry) {
+		st.DiskTried, st.DiskRetry, st.DiskNoSizes = pcDiskFine, time.Time{}, false
+	} else if !st.diskHeld(due, now) {
 		msg := pcDiskMessage(c, all.Tmp.PC, d, due)
 		if dry {
 			if _, err := fmt.Fprintln(a.out, msg); err != nil {
@@ -115,15 +122,14 @@ func (a *app) tmpPCDisk(all *config.Config, d *tmpexport.Disk, st *tmpPCState, n
 		route := all.Disk
 		route.FreeTell = []string{c.Tell}
 		if a.diskFreeLetter(&route, all.Tmp.Mode == policy.ModeAlert, "pc_free", "tmp.pc_low_free", msg, d.Free) {
-			told, retry = due, time.Time{}
+			st.DiskTold, st.DiskTried, st.DiskRetry, st.DiskNoSizes = due, pcDiskFine, time.Time{}, false
 		} else {
-			retry = now.Add(pcDiskRetry)
+			st.DiskTried, st.DiskRetry = due, now.Add(pcDiskRetry)
 		}
 	}
-	if dry || told == st.DiskTold && retry.Equal(st.DiskRetry) {
+	if dry || prev.DiskTold == st.DiskTold && prev.DiskTried == st.DiskTried && prev.DiskNoSizes == st.DiskNoSizes && prev.DiskRetry.Equal(st.DiskRetry) {
 		return nil
 	}
-	st.DiskTold, st.DiskRetry = told, retry
 	return a.saveTmpPCState(st)
 }
 
@@ -134,21 +140,21 @@ func pcDiskMessage(c *policy.PCDiskConfig, host string, d *tmpexport.Disk, level
 		limit = c.Urgent
 		b.WriteString("Срочно: ")
 	}
-	fmt.Fprintf(&b, "на диске агентов %s:%s свободно %s из %s, порог %s. Когда место кончится, прогоны на PC встанут.\n",
-		host, c.Path, policy.HumanBytes(d.Free), policy.HumanBytes(d.Total), policy.HumanBytes(int64(limit)))
-	switch {
-	case d.FoldersErr != "":
-		fmt.Fprintf(&b, "Размеры папок в %s не прочитаны: %s\n", c.Folders, d.FoldersErr)
-	case len(d.Folders) == 0:
-		fmt.Fprintf(&b, "В %s ничего нет.\n", c.Folders)
-	default:
-		fmt.Fprintf(&b, "Что занимает место в %s:\n", c.Folders)
+	fmt.Fprintf(&b, "на диске агентов %s:%s свободно %s, занято %s, порог %s. Когда место кончится, прогоны на PC встанут.\n",
+		host, c.Path, policy.HumanBytes(d.Free), policy.HumanBytes(d.Used), policy.HumanBytes(int64(limit)))
+	if d.FoldersErr != "" {
+		fmt.Fprintf(&b, "Не прочитано: %s\n", d.FoldersErr)
+	}
+	if len(d.Folders) == 0 {
+		b.WriteString("Размеры папок не посчитаны.\n")
+	} else {
+		b.WriteString("Объём файлов в папках (на диске они занимают меньше: сжатие и общие блоки не вычтены):\n")
 		for _, f := range d.Folders {
-			size := policy.HumanBytes(f.Bytes)
+			fmt.Fprintf(&b, "- %s — ", f.Path)
 			if f.Err != "" {
-				size = "не меньше " + size + " (посчитано не всё: " + f.Err + ")"
+				fmt.Fprintf(&b, "посчитана не вся (%s), успели ", f.Err)
 			}
-			fmt.Fprintf(&b, "- %s — %s\n", f.Name, size)
+			b.WriteString(policy.HumanBytes(f.Bytes) + "\n")
 		}
 	}
 	b.WriteString("Сторож ничего не удаляет: освободите место или увеличьте диск.")
@@ -172,16 +178,15 @@ func (a *app) exportDisk(ctx context.Context, req *tmpexport.DiskRequest) *tmpex
 		d.Err = "диск не смонтирован"
 		return d
 	}
-	var fs syscall.Statfs_t
-	if err := syscall.Statfs(req.Path, &fs); err != nil {
-		d.Err = fmt.Sprintf("statfs %s: %v", req.Path, err)
+	if d.Free, err = disk.Free(req.Path); err == nil {
+		d.Used, err = disk.Used(req.Path)
+	}
+	if err != nil {
+		d.Err = err.Error()
 		return d
 	}
-	block := int64(fs.Bsize)
-	d.Free, d.Total = int64(fs.Bavail)*block, int64(fs.Blocks)*block
 	if d.Free < req.SizesBelow {
-		folders, err := folderSizes(ctx, req.Folders, pcDiskSizesWait)
-		d.Folders = folders
+		d.Folders, err = folderSizes(ctx, req.Folders, pcDiskSizesWait)
 		if err != nil {
 			d.FoldersErr = err.Error()
 		}
@@ -201,43 +206,76 @@ func isMountPoint(path string) (bool, error) {
 	return self.Dev != parent.Dev, nil
 }
 
-// folderSizes — занятое место каждой записи первого уровня, большие первыми. Записи обходятся одновременно: их единицы,
-// а при обходе по очереди одна большая съела бы срок остальных. Срок вышел — у записи посчитанное к нему и Err.
-func folderSizes(ctx context.Context, root string, limit time.Duration) ([]tmpexport.Folder, error) {
-	dirs, err := noatime.ReadDir(root)
-	if err != nil {
-		return nil, fmt.Errorf("прочитать %s: %w", root, err)
+// folderSizes — объём каждой записи первого уровня в roots; запись, которая сама есть в roots, показана своими детьми.
+// Записи обходятся одновременно: их единицы, а при обходе по очереди одна большая съела бы срок остальных. Недосчитанные
+// стоят первыми: срока не хватает как раз самым большим. Ошибка — часть roots не прочитана, остальное посчитано.
+func folderSizes(ctx context.Context, roots []string, limit time.Duration) ([]tmpexport.Folder, error) {
+	var out []tmpexport.Folder
+	var errs []error
+	for _, root := range roots {
+		dirs, err := noatime.ReadDir(root)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, dir := range dirs {
+			if path := filepath.Join(root, dir.Name()); !slices.Contains(roots, path) {
+				out = append(out, tmpexport.Folder{Path: path})
+			}
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	out := make([]tmpexport.Folder, len(dirs))
 	var wg sync.WaitGroup
-	for i, dir := range dirs {
-		wg.Go(func() {
-			seen := 0
-			walk := varTmpWalk{ctx: ctx, path: filepath.Join(root, dir.Name()), seen: &seen}
-			err := noatime.WalkDir(walk.path, walk.visit)
-			if err == nil {
-				err = walk.entryErr
-			}
-			out[i] = tmpexport.Folder{Name: dir.Name(), Bytes: walk.bytes}
-			switch {
-			case ctx.Err() != nil && err != nil:
-				out[i].Err = "вышел срок " + limit.String()
-			case err != nil && !os.IsNotExist(err):
-				out[i].Err = err.Error()
-			}
-		})
+	for i := range out {
+		wg.Go(func() { measureFolder(ctx, &out[i], limit) })
 	}
 	wg.Wait()
 	slices.SortFunc(out, func(x, y tmpexport.Folder) int {
-		if x.Bytes != y.Bytes {
-			if x.Bytes > y.Bytes {
+		if (x.Err != "") != (y.Err != "") {
+			if x.Err != "" {
 				return -1
 			}
 			return 1
 		}
-		return strings.Compare(x.Name, y.Name)
+		return cmp.Or(cmp.Compare(y.Bytes, x.Bytes), strings.Compare(x.Path, y.Path))
 	})
-	return out, nil
+	return out, errors.Join(errs...)
+}
+
+// measureFolder складывает блоки файлов f. Исчезнувшее за время обхода — не ошибка: на диске идут прогоны.
+func measureFolder(ctx context.Context, f *tmpexport.Folder, limit time.Duration) {
+	var failed error
+	keep := func(err error) {
+		if failed == nil && !errors.Is(err, fs.ErrNotExist) {
+			failed = err
+		}
+	}
+	err := noatime.WalkDir(f.Path, func(_ string, entry fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			keep(err)
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			keep(err)
+			return nil
+		}
+		if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+			f.Bytes += stat.Blocks * 512
+		}
+		return nil
+	})
+	if err != nil {
+		keep(err)
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		f.Err = "вышел срок " + limit.String()
+	case failed != nil:
+		f.Err = failed.Error()
+	}
 }

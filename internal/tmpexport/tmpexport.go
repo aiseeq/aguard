@@ -29,9 +29,9 @@ type Request struct {
 
 // DiskRequest — вопрос о месте на диске агентов; размеры папок PC считает, только когда свободно меньше SizesBelow.
 type DiskRequest struct {
-	Path       string `json:"path"`
-	Folders    string `json:"folders"`
-	SizesBelow int64  `json:"sizes_below,omitempty"`
+	Path       string   `json:"path"`
+	Folders    []string `json:"folders"`
+	SizesBelow int64    `json:"sizes_below,omitempty"`
 }
 
 // Reply — ответ PC.
@@ -79,15 +79,15 @@ type VarEntry struct {
 // Disk — место на диске агентов.
 type Disk struct {
 	Free       int64    `json:"free"`
-	Total      int64    `json:"total"`
+	Used       int64    `json:"used"`
 	Folders    []Folder `json:"folders,omitempty"`
 	FoldersErr string   `json:"folders_err,omitempty"`
 	Err        string   `json:"err,omitempty"` // замера нет: диск не смонтирован или не прочитан
 }
 
-// Folder — запись первого уровня; Err — посчитана не вся, Bytes — сколько успели.
+// Folder — объём одной записи, без учёта сжатия и общих блоков; Err — посчитана не вся, Bytes — сколько успели.
 type Folder struct {
-	Name  string `json:"name"`
+	Path  string `json:"path"`
 	Bytes int64  `json:"bytes"`
 	Err   string `json:"err,omitempty"`
 }

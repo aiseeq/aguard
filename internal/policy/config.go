@@ -123,19 +123,24 @@ type EscalationConfig struct {
 
 // PCDiskConfig — место на диске агентов PC; Path пуст — не следить.
 type PCDiskConfig struct {
-	Path    string `toml:"path"`    // точка монтирования на PC
-	Folders string `toml:"folders"` // папка, чьи записи первого уровня с размерами идут в письмо
-	Low     Size   `toml:"low"`     // свободно меньше — письмо
-	Urgent  Size   `toml:"urgent"`  // свободно меньше — второе письмо, «срочно»
-	Tell    string `toml:"tell"`    // получатель; не в сети — лид
+	Path    string   `toml:"path"`    // точка монтирования на PC
+	Folders []string `toml:"folders"` // папки, чьи записи первого уровня с размерами идут в письмо
+	Low     Size     `toml:"low"`     // свободно меньше — письмо
+	Urgent  Size     `toml:"urgent"`  // свободно меньше — второе письмо, «срочно»
+	Tell    string   `toml:"tell"`    // получатель; не в сети — лид
 }
 
 func (c *PCDiskConfig) validate() error {
 	if c.Path == "" {
 		return nil
 	}
-	if !filepath.IsAbs(c.Path) || !filepath.IsAbs(c.Folders) {
-		return errors.New("tmp.pc_disk: path и folders — абсолютные пути")
+	if len(c.Folders) == 0 {
+		return errors.New("tmp.pc_disk.folders не задан")
+	}
+	for _, p := range append([]string{c.Path}, c.Folders...) {
+		if !filepath.IsAbs(p) || filepath.Clean(p) != p {
+			return fmt.Errorf("tmp.pc_disk: %q — ожидается абсолютный путь без лишнего", p)
+		}
 	}
 	if c.Urgent <= 0 || c.Low <= c.Urgent {
 		return errors.New("tmp.pc_disk: ожидается 0 < urgent < low")

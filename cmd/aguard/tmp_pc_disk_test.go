@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,7 +18,7 @@ const testGB = int64(1) << 30
 
 func newPCDiskBench(t *testing.T) *pcBench {
 	b := newPCBench(t)
-	b.cfg.Tmp.PCDisk = policy.PCDiskConfig{Path: "/mnt/agents", Folders: "/mnt/agents/home/u",
+	b.cfg.Tmp.PCDisk = policy.PCDiskConfig{Path: "/mnt/agents", Folders: []string{"/mnt/agents/home/u"},
 		Low: policy.Size(100 * testGB), Urgent: policy.Size(40 * testGB), Tell: "alpha-master"}
 	return b
 }
@@ -24,8 +26,8 @@ func newPCDiskBench(t *testing.T) *pcBench {
 // free — проход с таким свободным местом; в ответе — что он дописал в журнал.
 func (b *pcBench) free(gb int64) string {
 	b.t.Helper()
-	b.reply.Disk = &tmpexport.Disk{Free: gb * testGB, Total: 500 * testGB, Folders: []tmpexport.Folder{
-		{Name: "run", Bytes: 300 * testGB}, {Name: "sc2", Bytes: 7 * testGB, Err: "вышел срок 45s"}}}
+	b.reply.Disk = &tmpexport.Disk{Free: gb * testGB, Used: 7 * testGB, Folders: []tmpexport.Folder{
+		{Path: "/a/sc2", Bytes: 7 * testGB, Err: "вышел срок 45s"}, {Path: "/a/run", Bytes: 300 * testGB}}}
 	b.log.Reset()
 	b.round()
 	return b.log.String()
@@ -48,7 +50,7 @@ func TestTmpPCDiskLettersOncePerStep(t *testing.T) {
 		if strings.Contains(got, letter) != s.letter || strings.Contains(got, "Срочно") != s.urgent {
 			t.Fatalf("шаг %d, свободно %d ГБ: письмо ждали %v (срочно %v), журнал:\n%s", i, s.free, s.letter, s.urgent, got)
 		}
-		if s.letter && (!strings.Contains(got, "alpha-master") || !strings.Contains(got, "run — 300 ГБ") || !strings.Contains(got, "sc2 — не меньше 7")) {
+		if s.letter && (!strings.Contains(got, "alpha-master") || !strings.Contains(got, "/a/run — 300 ГБ") || !strings.Contains(got, "/a/sc2 — посчитана не вся (вышел срок 45s), успели 7")) {
 			t.Fatalf("письмо шага %d:\n%s", i, got)
 		}
 	}
@@ -117,7 +119,7 @@ func TestTmpPCDiskUndeliveredRetriesInAnHour(t *testing.T) {
 	if got, sizes := next(0); !strings.Contains(got, "не доставлено") || !strings.Contains(got, "пробую лида") || sizes == 0 {
 		t.Fatalf("первая попытка: sizes=%d %s", sizes, got)
 	}
-	if got, sizes := next(5 * time.Minute); strings.Contains(got, "не доставлено") || sizes != 0 {
+	if got, sizes := next(5 * time.Minute); strings.Contains(got, "не доставлено") || sizes >= 50*testGB {
 		t.Fatalf("повтор раньше часа: sizes=%d %s", sizes, got)
 	}
 	if got, sizes := next(time.Hour); !strings.Contains(got, "не доставлено") || sizes == 0 {
@@ -127,7 +129,7 @@ func TestTmpPCDiskUndeliveredRetriesInAnHour(t *testing.T) {
 
 func TestExportDisk(t *testing.T) {
 	root := t.TempDir()
-	for name, size := range map[string]int{"small": 10, "big/deep": 1 << 20} {
+	for name, size := range map[string]int{"small": 10, "big/deep": 1 << 20, "nest/inner": 1 << 16} {
 		path := filepath.Join(root, name)
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			t.Fatal(err)
@@ -138,7 +140,7 @@ func TestExportDisk(t *testing.T) {
 	}
 	a := &app{}
 	ask := func(path, folders string, below int64) *tmpexport.Disk {
-		return a.exportDisk(context.Background(), &tmpexport.DiskRequest{Path: path, Folders: folders, SizesBelow: below})
+		return a.exportDisk(context.Background(), &tmpexport.DiskRequest{Path: path, Folders: []string{folders, filepath.Join(folders, "nest")}, SizesBelow: below})
 	}
 	if got := ask(root, root, 0); !strings.Contains(got.Err, "не смонтирован") || got.Free != 0 {
 		t.Fatalf("обычная папка сошла за диск: %+v", got)
@@ -151,14 +153,62 @@ func TestExportDisk(t *testing.T) {
 	}
 	a.isMount = func(string) (bool, error) { return true, nil }
 	got := ask(root, root, 1<<62)
-	if got.Err != "" || got.Free <= 0 || got.Total < got.Free || len(got.Folders) != 2 || got.Folders[0].Name != "big" || got.Folders[0].Bytes < 1<<20 {
+	if got.Err != "" || got.Free <= 0 || got.Used <= 0 || got.FoldersErr != "" || len(got.Folders) != 3 ||
+		got.Folders[0].Path != filepath.Join(root, "big") || got.Folders[0].Bytes < 1<<20 || got.Folders[1].Path != filepath.Join(root, "nest", "inner") {
 		t.Fatalf("место и папки: %+v", got)
 	}
 	if got := ask(root, filepath.Join(root, "none"), 1<<62); got.FoldersErr == "" || got.Err != "" || got.Free <= 0 {
 		t.Fatalf("без папок место всё равно известно: %+v", got)
 	}
-	late, err := folderSizes(context.Background(), root, 0)
-	if err != nil || len(late) != 2 || !strings.Contains(late[0].Err, "вышел срок") {
+	late, err := folderSizes(context.Background(), []string{root}, 0)
+	if err != nil || len(late) != 3 || !strings.Contains(late[0].Err, "вышел срок") {
 		t.Fatalf("срок: %+v %v", late, err)
+	}
+}
+
+// Недоставленное «мало» не задерживает «срочно» (ревью pc-agents-folder-size-1230).
+func TestTmpPCDiskUrgentDoesNotWaitForFailedLow(t *testing.T) {
+	b := newPCDiskBench(t)
+	b.cfg.Tmp.Mode = policy.ModeAlert
+	if got := b.free(99); !strings.Contains(got, "не доставлено") {
+		t.Fatalf("первая попытка: %s", got)
+	}
+	if got := b.free(98); strings.Contains(got, "не доставлено") {
+		t.Fatalf("та же ступень раньше часа: %s", got)
+	}
+	if got := b.free(39); !strings.Contains(got, "не доставлено") || b.asked[2].Disk.SizesBelow != 40*testGB {
+		t.Fatalf("срочное ждёт: sizes=%d %s", b.asked[2].Disk.SizesBelow, got)
+	}
+	if b.free(38); b.asked[3].Disk.SizesBelow != 0 {
+		t.Fatalf("размеры для отложенного письма: %d", b.asked[3].Disk.SizesBelow)
+	}
+}
+
+// PC не ответил на вопрос с размерами — следующий вопрос без них, и письмо о месте всё равно уходит.
+func TestTmpPCDiskLetterWithoutSizesAfterNoAnswer(t *testing.T) {
+	b := newPCDiskBench(t)
+	b.err = errors.New("signal: killed")
+	for range 2 {
+		b.log.Reset()
+		b.round()
+		if got := b.log.String(); strings.Contains(got, "написал бы") {
+			t.Fatalf("письмо без замера: %s", got)
+		}
+	}
+	b.err = nil
+	b.reply.Disk = &tmpexport.Disk{Free: 50 * testGB, Used: testGB}
+	b.log.Reset()
+	b.round()
+	if got := b.log.String(); !strings.Contains(got, "написал бы") || !strings.Contains(got, "Размеры папок не посчитаны") {
+		t.Fatalf("письмо без размеров: %s", got)
+	}
+	b.free(300)
+	b.free(300)
+	var got []int64
+	for _, r := range b.asked {
+		got = append(got, r.Disk.SizesBelow/testGB)
+	}
+	if want := []int64{100, 0, 0, 40, 100}; !slices.Equal(got, want) {
+		t.Fatalf("пороги размеров = %v, ждали %v", got, want)
 	}
 }

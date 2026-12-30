@@ -33,9 +33,11 @@ const tmpPCTimeout = 2 * time.Minute
 // tmpPCState — ступени записей PC и последняя неполадка: о ней пишется раз при появлении и раз при уходе.
 type tmpPCState struct {
 	policy.UserState
-	Problem   string    `json:"problem,omitempty"`
-	DiskTold  int       `json:"disk_told,omitempty"` // о какой ступени места на диске агентов уже написано
-	DiskRetry time.Time `json:"disk_retry,omitzero"` // письмо о месте не дошло: раньше этого часа не повторять
+	Problem     string    `json:"problem,omitempty"`
+	DiskTold    int       `json:"disk_told,omitempty"`  // о какой ступени места на диске агентов уже написано
+	DiskTried   int       `json:"disk_tried,omitempty"` // письмо этой ступени не дошло: до DiskRetry её не повторять
+	DiskRetry   time.Time `json:"disk_retry,omitzero"`
+	DiskNoSizes bool      `json:"disk_no_sizes,omitempty"` // на вопрос с размерами папок PC не ответил: следующий — без них
 }
 
 func (a *app) tmpPCStatePath() string    { return filepath.Join(a.dir("tmp"), "pc-state.json") }
@@ -107,7 +109,7 @@ func (a *app) tmpPCRound(ctx context.Context, all *config.Config, dry bool) erro
 	}
 	if st.Mode != cfg.Mode {
 		st.UserState = policy.UserState{Mode: cfg.Mode}
-		st.DiskTold, st.DiskRetry = pcDiskFine, time.Time{}
+		st.DiskTold, st.DiskTried, st.DiskRetry = pcDiskFine, pcDiskFine, time.Time{}
 	}
 	varDue := false
 	if cfg.VarTmp {
@@ -118,11 +120,13 @@ func (a *app) tmpPCRound(ctx context.Context, all *config.Config, dry bool) erro
 		}
 	}
 	clean := !dry && cfg.Mode == policy.ModeAlert && cfg.Cache.Clean
-	reply, err := a.askTmpPC(ctx, cfg.PC, tmpPCRequest(cfg, pcDiskRequest(&cfg.PCDisk, st, now), clean, varDue))
+	req := tmpPCRequest(cfg, pcDiskRequest(&cfg.PCDisk, st, now), clean, varDue)
+	reply, err := a.askTmpPC(ctx, cfg.PC, req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err() // остановка демона, а не отказ PC
 		}
+		st.DiskNoSizes = req.Disk != nil && (st.DiskNoSizes || req.Disk.SizesBelow > 0)
 		return a.tmpPCProblem(st, cfg.PC+" не ответил", err.Error(), dry)
 	}
 	unusable := tmpPCUnusable(cfg, reply)
