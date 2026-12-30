@@ -184,6 +184,21 @@ func TestTmpPCDiskUrgentDoesNotWaitForFailedLow(t *testing.T) {
 	}
 }
 
+// PC молчал и до вопроса о размерах: неполадка та же, но «спрашивай без размеров» всё равно запоминается.
+func TestTmpPCDiskNoSizesKeptWhenAlreadySilent(t *testing.T) {
+	b := newPCDiskBench(t)
+	b.err = errors.New("signal: killed")
+	disk := b.cfg.Tmp.PCDisk
+	b.cfg.Tmp.PCDisk = policy.PCDiskConfig{}
+	b.round()
+	b.cfg.Tmp.PCDisk = disk
+	b.round()
+	b.round()
+	if first, second := b.asked[1].Disk.SizesBelow, b.asked[2].Disk.SizesBelow; first != 100*testGB || second != 0 {
+		t.Fatalf("пороги размеров = %d, %d", first, second)
+	}
+}
+
 // PC не ответил на вопрос с размерами — следующий вопрос без них, и письмо о месте всё равно уходит.
 func TestTmpPCDiskLetterWithoutSizesAfterNoAnswer(t *testing.T) {
 	b := newPCDiskBench(t)

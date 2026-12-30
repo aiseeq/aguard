@@ -126,7 +126,12 @@ func (a *app) tmpPCRound(ctx context.Context, all *config.Config, dry bool) erro
 		if ctx.Err() != nil {
 			return ctx.Err() // остановка демона, а не отказ PC
 		}
-		st.DiskNoSizes = req.Disk != nil && (st.DiskNoSizes || req.Disk.SizesBelow > 0)
+		if !dry && req.Disk != nil && req.Disk.SizesBelow > 0 {
+			st.DiskNoSizes = true
+			if err := a.saveTmpPCState(st); err != nil { // прежняя неполадка состояние не пишет
+				return err
+			}
+		}
 		return a.tmpPCProblem(st, cfg.PC+" не ответил", err.Error(), dry)
 	}
 	unusable := tmpPCUnusable(cfg, reply)

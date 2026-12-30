@@ -1532,3 +1532,26 @@ func TestWorkerUnitOnlyFighters(t *testing.T) {
 		}
 	}
 }
+
+func TestPCDiskValidate(t *testing.T) {
+	good := PCDiskConfig{Path: "/mnt/a", Folders: []string{"/mnt/a/u"}, Low: 100, Urgent: 40, Tell: "m"}
+	if err := good.validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&PCDiskConfig{}).validate(); err != nil {
+		t.Fatalf("выключенный раздел: %v", err)
+	}
+	for name, spoil := range map[string]func(*PCDiskConfig){
+		"path":    func(c *PCDiskConfig) { c.Path = "mnt/a" },
+		"folders": func(c *PCDiskConfig) { c.Folders = nil },
+		"slash":   func(c *PCDiskConfig) { c.Folders = []string{"/mnt/a/"} },
+		"limits":  func(c *PCDiskConfig) { c.Urgent = c.Low },
+		"tell":    func(c *PCDiskConfig) { c.Tell = "" },
+	} {
+		c := good
+		spoil(&c)
+		if c.validate() == nil {
+			t.Errorf("%s: негодная настройка принята: %+v", name, c)
+		}
+	}
+}
