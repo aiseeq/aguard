@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -70,10 +71,11 @@ type Hooks struct {
 	Now         func() time.Time
 	ProcRoot    string
 	WorkerState string
-	StatePath   string // empty disables state reads and writes (used by -dry-run)
-	Limit       int    // maximum number of files newly checked
-	Budget      int64  // zero uses ReadBudget; injectable for tests
-	Act         Act    // what the mode act needs; log takes the trash from it, to finish what was cut
+	CodexDirs   []string // sessions folders of direct Codex runs; a codex-ext file elsewhere is not ours
+	StatePath   string   // empty disables state reads and writes (used by -dry-run)
+	Limit       int      // maximum number of files newly checked
+	Budget      int64    // zero uses ReadBudget; injectable for tests
+	Act         Act      // what the mode act needs; log takes the trash from it, to finish what was cut
 }
 
 type Summary struct {
@@ -156,11 +158,12 @@ func Run(ctx context.Context, c Config, h Hooks) (out Result, err error) {
 		return out, fmt.Errorf("transcript_rotate: state: %w", err)
 	}
 	out.Total = totals(state) // The earlier results stand even when the database or the registry fails below.
-	files, err := h.Database.Files(ctx, "kind IN ('claude','sub','codex') AND mtime < fromUnixTimestamp({before:Int64})",
+	files, err := h.Database.Files(ctx, "kind IN ('claude','sub','codex','codex-ext') AND mtime < fromUnixTimestamp({before:Int64})",
 		map[string]string{"before": strconv.FormatInt(now.Add(-c.Age.D()).Unix()+1, 10)})
 	if err != nil {
 		return out, fmt.Errorf("transcript_rotate: files: %w", err)
 	}
+	files = slices.DeleteFunc(files, func(f transcriptdb.File) bool { return f.Kind == transcriptdb.KindCodexExt && !h.direct(f.Path) })
 	infos, err := h.Registry.List()
 	if err != nil {
 		return out, fmt.Errorf("transcript_rotate: session registry: %w", err)
@@ -190,6 +193,13 @@ func Run(ctx context.Context, c Config, h Hooks) (out Result, err error) {
 		return p.out, fmt.Errorf("transcript_rotate: %w", err)
 	}
 	return p.out, nil
+}
+
+// direct reports that the file is a session of a direct Codex run: the kind codex-ext also has the logs of benchmarks.
+func (h *Hooks) direct(path string) bool {
+	return slices.ContainsFunc(h.CodexDirs, func(dir string) bool {
+		return dir != "" && strings.HasPrefix(path, filepath.Clean(dir)+string(filepath.Separator))
+	})
 }
 
 // settleTrash goes before anything that may fail: what was cut is finished also while the database is down, and in the
@@ -438,7 +448,7 @@ func sessionPathID(f transcriptdb.File) sessionID {
 		id := filepath.Base(filepath.Dir(dir))
 		return sessionID{id: id, valid: isUUID(id)}
 	}
-	return sessionID{valid: f.Kind == "codex"}
+	return sessionID{valid: f.Kind == "codex" || f.Kind == transcriptdb.KindCodexExt}
 }
 
 func isUUID(id string) bool {

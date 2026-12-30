@@ -552,6 +552,58 @@ func TestCodexRollout(t *testing.T) {
 	}
 }
 
+// Сессия прямого запуска Codex: только из папок CodexDirs, без задания worker; журналы бенча того же вида не трогаются.
+func TestCodexDirectSession(t *testing.T) {
+	const id = "33333333-3333-4333-8333-333333333333"
+	for _, tc := range []struct {
+		name, dir, reason string
+		open              bool
+	}{
+		{"рабочая учётка", ".codex/sessions/2026/11/20", "", false},
+		{"личная учётка", ".codex-personal/sessions/2026/11/20", "", false},
+		{"открыта", ".codex/sessions/2026/11/20", stayOpen, true},
+		{"журнал бенча", "bench/runs/1/codex-home/sessions/2026/11/20", "чужая", false},
+		{"папка с похожим именем", ".codex/sessions-old", "чужая", false},
+		{"папка выше", ".codex", "чужая", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newActWorld(t)
+			w.hooks.CodexDirs = []string{filepath.Join(w.home, ".codex", "sessions"), filepath.Join(w.home, ".codex-personal", "sessions")}
+			w.db.files, w.db.raw = nil, map[uint64]string{}
+			for _, path := range append(w.files(), w.others...) {
+				w.ok(os.Remove(path))
+			}
+			path := filepath.Join(w.home, tc.dir, "rollout-2026-11-20T10-00-00-"+id+".jsonl")
+			w.transcript(path, transcriptdb.KindCodexExt, "-home-x", "direct\n")
+			first := w.mustPass(0)
+			w.backup(w.start.Add(time.Hour))
+			if tc.open {
+				w.fakeOpen(path)
+			}
+			res := w.mustPass(3 * time.Hour)
+			_, err := os.Lstat(path)
+			switch tc.reason {
+			case "":
+				if res.Act.Moved != 1 || !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("не перенесена: %s %v", res.Act, res.Errors)
+				}
+				act := w.hooks.Act
+				if paths, err := act.Restore(t.Context(), id); err != nil || len(paths) != 1 || paths[0] != path {
+					t.Fatalf("возврат по id: %v %v", paths, err)
+				}
+			case "чужая":
+				if err != nil || first.Summary.Candidates != 0 || res.Act.Units != 0 {
+					t.Fatalf("чужой журнал в уборке: %s %s, файл %v", first.Summary, res.Act, err)
+				}
+			default:
+				if err != nil || res.Act.Stays[tc.reason] != 1 {
+					t.Fatalf("причина %s: %s, файл %v", tc.reason, res.Act, err)
+				}
+			}
+		})
+	}
+}
+
 // Сбой одной сессии не держит остальные: в следующем проходе она идёт последней.
 func TestFailingSessionGoesLast(t *testing.T) {
 	w := newActWorld(t)

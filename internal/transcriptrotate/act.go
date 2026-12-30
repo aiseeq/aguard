@@ -145,10 +145,11 @@ func (p *pass) failed(path string) {
 	p.setUnit(path, r)
 }
 
-// unit is what moves as a whole: a Claude session with its subagents and tool results, or a Codex rollout.
+// unit is what moves as a whole: a Claude session with its subagents and tool results, or a Codex rollout, of a worker
+// task (codex) or of a direct run (codex-ext).
 type unit struct {
 	path    string // the transcript
-	kind    string // claude or codex
+	kind    string // claude, codex or codex-ext
 	project string // worker:<task> of a rollout
 	files   []unitFile
 }
@@ -171,7 +172,7 @@ func (u *unit) size() (n int64) {
 // session is the id of the transcript: the name of a Claude transcript, the end of the name of a rollout.
 func (u *unit) session() string {
 	name := strings.TrimSuffix(filepath.Base(u.path), ".jsonl")
-	if u.kind == "codex" && len(name) > idLen {
+	if u.kind != "claude" && len(name) > idLen {
 		name = name[len(name)-idLen:]
 	}
 	return name

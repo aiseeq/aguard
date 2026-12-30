@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/codexwatch"
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/transcriptrotate"
 	"github.com/aiseeq/akit/v2/transcriptdb"
@@ -143,8 +144,17 @@ func (a *app) runTranscriptRotate(ctx context.Context, c config.Config, limit in
 	}
 	return transcriptrotate.Run(ctx, c.TranscriptRotate, transcriptrotate.Hooks{
 		Database: db, Registry: a.reg, Now: a.currentTime, ProcRoot: a.procDir,
-		WorkerState: jobs, StatePath: statePath, Limit: limit, Act: a.transcriptRotateAct(dryRun),
+		WorkerState: jobs, CodexDirs: codexSessionDirs(c.Codex.Accounts), StatePath: statePath, Limit: limit, Act: a.transcriptRotateAct(dryRun),
 	})
+}
+
+// codexSessionDirs — куда codex exec, запущенный мимо worker, пишет сессии каждой учётки.
+func codexSessionDirs(accounts []codexwatch.Account) []string {
+	dirs := make([]string, 0, len(accounts))
+	for _, acc := range accounts {
+		dirs = append(dirs, filepath.Join(acc.Home, "sessions"))
+	}
+	return dirs
 }
 
 func (a *app) transcriptRotateAct(dryRun bool) transcriptrotate.Act {
