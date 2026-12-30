@@ -158,9 +158,6 @@ func appendUniqueVarTmpKeys(base []varTmpKey, add ...varTmpKey) []varTmpKey {
 		if base[i].Path != base[j].Path {
 			return base[i].Path < base[j].Path
 		}
-		if base[i].Dev != base[j].Dev {
-			return base[i].Dev < base[j].Dev
-		}
 		return base[i].Ino < base[j].Ino
 	})
 	return base

@@ -58,7 +58,7 @@ func BenchmarkVarTmpGroupsWithKeys(b *testing.B) {
 		}
 		stat := info.Sys().(*syscall.Stat_t)
 		items = append(items, policy.Item{Entry: record.Entry{Path: path, Dir: true, UID: os.Getuid()}, OwnerKey: "benchmark"})
-		keys[path] = varTmpKey{Path: path, Dev: uint64(stat.Dev), Ino: stat.Ino}
+		keys[path] = varTmpKey{Path: path, Ino: stat.Ino}
 	}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -740,7 +740,7 @@ func TestVarTmpReportedStateAndScanTimeSurviveRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := info.Sys().(*syscall.Stat_t)
-	key := varTmpKey{Path: path, Dev: uint64(st.Dev), Ino: st.Ino}
+	key := varTmpKey{Path: path, Ino: st.Ino}
 	now := time.Now()
 	state := varTmpPersistentState{LastScan: now, Reported: []varTmpKey{key}}
 	data, _ := json.Marshal(state)
@@ -797,7 +797,7 @@ func TestVarTmpReportedKeysRespectMaxListed(t *testing.T) {
 	sum := &policy.Summary{}
 	for i := range 16 {
 		path := filepath.Join("/var/tmp", fmt.Sprintf("entry-%02d", i))
-		candidates = append(candidates, varTmpKey{Path: path, Dev: 1, Ino: uint64(i + 1)})
+		candidates = append(candidates, varTmpKey{Path: path, Ino: uint64(i + 1)})
 		sum.Lines = append(sum.Lines, policy.Line{Item: policy.Item{Entry: record.Entry{Path: path}}})
 	}
 	first := varTmpSummaryKeys(sum, candidates, 15)
@@ -859,7 +859,7 @@ func TestVarTmpCorruptStateDoesNotSuppressTmpGroups(t *testing.T) {
 func TestVarTmpSummaryReportedOnlyAfterSuccessfulAlertSend(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	path := filepath.Join(t.TempDir(), "old-entry")
-	key := varTmpKey{Path: path, Dev: 11, Ino: 22}
+	key := varTmpKey{Path: path, Ino: 22}
 	item := policy.Item{Entry: record.Entry{Path: path, Born: now.Add(-8 * 24 * time.Hour), Bytes: 1024}}
 	group := policy.Group{Items: []policy.Item{item}}
 	target := policy.Target{Name: "lead", Pid: 123, Socket: "socket"}
@@ -1131,7 +1131,7 @@ func TestVarTmpUnreadableSeedIsRetained(t *testing.T) {
 		t.Fatal(err)
 	}
 	stat := info.Sys().(*syscall.Stat_t)
-	key := varTmpKey{Path: path, Dev: uint64(stat.Dev), Ino: stat.Ino}
+	key := varTmpKey{Path: path, Ino: stat.Ino}
 	now := time.Now()
 	state := varTmpPersistentState{LastScan: now.Add(-25 * time.Hour), Seeded: []varTmpKey{key}}
 	data, _ := json.Marshal(state)

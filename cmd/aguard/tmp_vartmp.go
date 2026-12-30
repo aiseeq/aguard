@@ -60,7 +60,7 @@ func readVarTmpRootWith(root string, uid int, statPath func(string) (os.FileInfo
 			continue
 		}
 		entries = append(entries, record.NewEntry(path, info.IsDir(), int(stat.Uid), stat.Ino, info.ModTime()))
-		keys = append(keys, varTmpKey{Path: path, Dev: uint64(stat.Dev), Ino: stat.Ino})
+		keys = append(keys, varTmpKey{Path: path, Ino: stat.Ino})
 	}
 	return entries, keys, present, entryErrors, nil
 }
@@ -82,7 +82,7 @@ func varTmpGroups(ctx context.Context, root string, items []policy.Item, now tim
 		}
 		stat, ok := info.Sys().(*syscall.Stat_t)
 		if ok {
-			keys[items[i].Entry.Path] = varTmpKey{Path: items[i].Entry.Path, Dev: uint64(stat.Dev), Ino: stat.Ino}
+			keys[items[i].Entry.Path] = varTmpKey{Path: items[i].Entry.Path, Ino: stat.Ino}
 			items[i].Entry.UID = int(stat.Uid)
 		}
 	}

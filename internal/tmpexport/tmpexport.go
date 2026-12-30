@@ -53,10 +53,10 @@ type VarTmp struct {
 	Err      string     `json:"err,omitempty"`      // обход не удался: «чисто» сказать нельзя
 }
 
-// VarKey — запись /var/tmp: путь и файл за ним.
+// VarKey — запись /var/tmp: путь и файл за ним. Номера устройства в ключе нет: btrfs раздаёт его подтому при
+// монтировании, и после перезагрузки засеянное и названное стало бы новым.
 type VarKey struct {
 	Path string `json:"path"`
-	Dev  uint64 `json:"dev"`
 	Ino  uint64 `json:"ino"`
 }
 

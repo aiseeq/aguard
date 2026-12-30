@@ -370,8 +370,8 @@ func TestTmpPCRunsAlongsideLaptopRound(t *testing.T) {
 
 func TestTmpPCVarTmpSeedsThenNamesOnce(t *testing.T) {
 	b := newPCBench(t)
-	old := tmpexport.VarKey{Path: "/var/tmp/old", Dev: 1, Ino: 1}
-	fresh := tmpexport.VarKey{Path: "/var/tmp/fresh", Dev: 1, Ino: 2}
+	old := tmpexport.VarKey{Path: "/var/tmp/old", Ino: 1}
+	fresh := tmpexport.VarKey{Path: "/var/tmp/fresh", Ino: 2}
 	set := func(keys ...tmpexport.VarKey) {
 		v := &tmpexport.VarTmp{Present: keys, Eligible: keys}
 		for _, k := range keys {
