@@ -168,6 +168,9 @@ func (a *app) saidRound(ctx context.Context, c *config.Config, dry bool) error {
 	if err := store.Append(recs); err != nil {
 		return err
 	}
+	if err := st.Called(store, recs, now); err != nil {
+		a.warn("said", "дни вызовов не прочитаны из журнала", "err", err)
+	}
 	// Проход дошёл до записи: читатель said.tsv видит, что указатель живой. Время конца, не начала: до Batch вызовов
 	// модели по Timeout — десятки минут, и метка начала давала бы ложное «проход стоит».
 	st.Pass, st.Mode = time.Now(), cfg.Mode

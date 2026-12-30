@@ -1,6 +1,7 @@
 package codexwatch
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -253,7 +254,7 @@ func TestBothMissingAndBrokenSources(t *testing.T) {
 	read := func() ([]Launch, error) {
 		var src BothSources
 		defer src.Close()
-		return src.Read(home, said, t0)
+		return src.Read(home, said, t0, func(time.Time) error { return errors.New("проход said стоит") })
 	}
 	if xs, err := read(); err != nil || len(xs) != 2 || !slices.ContainsFunc(xs, func(x Launch) bool { return x.Tool == "said" }) {
 		t.Fatal(xs, err)

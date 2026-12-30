@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -183,5 +186,58 @@ func TestCodexBothNoBackfillOrFailedReading(t *testing.T) {
 	st, err := codexwatch.LoadState(filepath.Join(b.dir("codex"), "personal.json"))
 	if err != nil || len(st.Samples) != 2 {
 		t.Fatal(st, err)
+	}
+}
+
+// Файл said появляется с первым вызовом за день. Нет его ночью — вызовов не было, если said работает и сам их не помнит;
+// иначе журнал потерян, и об отсутствии запусков судить нельзя.
+func TestCodexBothSaidDayWithoutFile(t *testing.T) {
+	noon := time.Date(2026, 12, 30, 9, 0, 0, 0, time.Local)
+	night := time.Date(2026, 12, 30, 0, 30, 0, 0, time.Local)
+	for name, tc := range map[string]struct {
+		now, gone time.Time // gone — за какой день файла нет
+		pass      time.Duration
+		days      string
+		broken    bool
+		want      bool
+	}{
+		"сегодня вызовов не было":    {now: noon, gone: noon, pass: time.Minute, days: `["2026-12-29"]`, want: true},
+		"вчера вызовов не было":      {now: night, gone: night.Add(-time.Hour), pass: time.Minute, days: `["2026-12-28"]`, want: true},
+		"журнал дня пропал":          {now: noon, gone: noon, pass: time.Minute, days: `["2026-12-30"]`},
+		"said стоит или выключен":    {now: noon, gone: noon, pass: time.Hour, days: `["2026-12-29"]`},
+		"состояние said не читается": {now: noon, gone: noon, broken: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, cfg := bothApp(t, tc.now, 2*time.Hour)
+			var logs bytes.Buffer
+			a.log = slog.New(slog.NewTextHandler(&logs, nil))
+			for _, day := range []time.Time{tc.now, tc.now.Add(-140 * time.Minute)} {
+				if err := os.WriteFile(filepath.Join(a.dir("said"), day.Format(time.DateOnly)+".jsonl"), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Remove(filepath.Join(a.dir("said"), tc.gone.Format(time.DateOnly)+".jsonl")); err != nil {
+				t.Fatal(err)
+			}
+			state := fmt.Sprintf(`{"pass":%q,"mode":"write","call_days":%s}`, tc.now.Add(-tc.pass).Format(time.RFC3339), tc.days)
+			if tc.broken {
+				state = "{"
+			}
+			if err := os.WriteFile(filepath.Join(a.dir("said"), "state.json"), []byte(state), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			a.bothSend = func(_ string, _ bool, msg string) error {
+				got = append(got, msg)
+				return nil
+			}
+			if err := a.codexRound(t.Context(), &cfg, false); err != nil {
+				t.Fatal(err)
+			}
+			postponed := strings.Contains(logs.String(), "не все запуски известны")
+			if sent := len(got) > 0 && strings.Contains(got[0], "мимо worker"); sent != tc.want || postponed == tc.want {
+				t.Fatalf("письма %q, журнал:\n%s", got, logs.String())
+			}
+		})
 	}
 }

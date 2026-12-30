@@ -6,8 +6,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/aiseeq/aguard/internal/codexwatch"
+	"github.com/aiseeq/aguard/internal/said"
 )
 
 func (a *app) codexBothTest(cfg *codexwatch.Config, args []string) error {
@@ -49,6 +51,17 @@ func (a *app) queueBoth(st *codexwatch.BothState, lead string, alert bool, p cod
 	}
 }
 
+// saidNoCalls — доказательство, что в день без журнала said модель не звали: его состояние.
+func (a *app) saidNoCalls(now time.Time) func(day time.Time) error {
+	return func(day time.Time) error {
+		st, err := said.LoadState(filepath.Join(a.dir("said"), "state.json"))
+		if err != nil {
+			return err
+		}
+		return st.NoCalls(day, now)
+	}
+}
+
 // codexBoth выполняется под pass.lock. Сначала фиксируем случай вместе с
 // письмами, затем по одному убираем получателей при подтверждении доставки.
 func (a *app) codexBoth(cfg *codexwatch.Config, readings []codexwatch.Reading) error {
@@ -63,7 +76,7 @@ func (a *app) codexBoth(cfg *codexwatch.Config, readings []codexwatch.Reading) e
 	due, measureErr := st.Measure(a.dir("codex"), readings, now)
 	keyDue := now.Sub(st.KeyChecked) >= codexwatch.BothStep
 	if due || keyDue {
-		xs, err := a.bothSources.Read(a.home, a.dir("said"), now)
+		xs, err := a.bothSources.Read(a.home, a.dir("said"), now, a.saidNoCalls(now))
 		if err != nil {
 			a.warn("codex", "не все запуски известны, проверка расхода мимо worker отложена", "err", err)
 		}

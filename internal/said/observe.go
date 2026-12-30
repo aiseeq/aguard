@@ -127,6 +127,8 @@ type State struct {
 	Pass   time.Time `json:"pass,omitzero"`
 	Mode   string    `json:"mode,omitempty"`
 	Unread string    `json:"unread,omitempty"`
+	// CallDays — последние дни (ГГГГ-ММ-ДД) с вызовами модели: по ним видно, что пропавший дневной журнал был.
+	CallDays []string `json:"call_days,omitempty"`
 }
 
 // Down — модель позвали, она не ответила: начало простоя и последняя ошибка, причины не звать больше нет.

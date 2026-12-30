@@ -27,11 +27,12 @@ func (s *BothSources) Close() {
 	s.chooks = claimLog{}
 }
 
-func (s *BothSources) Read(home, saidDir string, now time.Time) ([]Launch, error) {
+// Read — запуски за окно объяснения. noSaid доказывает, что за день без файла said модель не звал.
+func (s *BothSources) Read(home, saidDir string, now time.Time, noSaid func(day time.Time) error) ([]Launch, error) {
 	state := filepath.Join(home, ".local/state")
 	jobs, e1 := s.worker.read(filepath.Join(state, "worker"), now)
 	chooks, e2 := s.chooks.read(filepath.Join(state, "chooks/claim-check.jsonl"), now)
-	said, e3 := saidLaunches(saidDir, now)
+	said, e3 := saidLaunches(saidDir, now, noSaid)
 	return slices.Concat(jobs, chooks, said), errors.Join(e1, e2, e3)
 }
 
@@ -148,16 +149,18 @@ func (c *claimLog) read(path string, now time.Time) ([]Launch, error) {
 	return c.recent, nil
 }
 
-func saidLaunches(dir string, now time.Time) ([]Launch, error) {
+func saidLaunches(dir string, now time.Time, noCalls func(day time.Time) error) ([]Launch, error) {
 	from := now.Add(-explainWindow)
-	// daily.Read пропускает дни без файла. Отличить день без вызовов
-	// от потери журнала нельзя, поэтому отсутствие не доказывает расход.
+	// daily.Read пропускает дни без файла. Файл появляется с первым вызовом,
+	// поэтому день без вызовов отличает от потери журнала состояние said.
 	var missing error
 	for _, day := range []time.Time{from, now} {
 		path := filepath.Join(dir, day.Format(time.DateOnly)+".jsonl")
 		if _, err := os.Stat(path); err != nil {
 			if _, gzErr := os.Stat(path + ".gz"); gzErr != nil {
-				missing = err
+				if why := noCalls(day); why != nil {
+					missing = errors.Join(err, why)
+				}
 			}
 		}
 	}
