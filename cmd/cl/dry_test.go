@@ -21,6 +21,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/cllog"
 	"github.com/aiseeq/aguard/internal/restart"
+	"github.com/aiseeq/aguard/internal/testutil"
 	"github.com/aiseeq/akit/v2/proc"
 	"golang.org/x/sys/unix"
 )
@@ -45,9 +46,7 @@ func TestDryStart(t *testing.T) {
 			t.Parallel()
 			home := t.TempDir()
 			bin := filepath.Join(home, "fake")
-			if err := os.WriteFile(bin, []byte("#!/bin/sh\n"+tc.script+"\n"), 0700); err != nil {
-				t.Fatal(err)
-			}
+			testutil.WriteExecutable(t, bin, "#!/bin/sh\n"+tc.script+"\n")
 			var out bytes.Buffer
 			if got := dryStart(bin, home, tc.timeout, &out); got != tc.code || !strings.Contains(out.String(), tc.want) {
 				t.Fatalf("code=%d output=%q", got, out.String())
@@ -72,9 +71,7 @@ func TestDryStartIsolation(t *testing.T) {
 	t.Setenv("DRY_TEST_LOG", log)
 	bin := filepath.Join(home, "fake")
 	script := "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$CLAUDE_CONFIG_DIR\" \"$CLAUDE_CODE_CHILD_SESSION\" \"$CLAUDE_CODE_SKIP_PROMPT_HISTORY\" \"$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\" \"$@\" > \"$DRY_TEST_LOG\"\nprintf 'Claude Code v2.1.0\\n'\nsleep 10\n"
-	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, bin, script)
 	var out bytes.Buffer
 	if got := dryStart(bin, home, time.Second, &out); got != 0 {
 		t.Fatalf("code=%d %s", got, out.String())
@@ -105,9 +102,7 @@ func TestDryStartStopsChild(t *testing.T) {
 	t.Setenv("DRY_TEST_PID", pidFile)
 	bin := filepath.Join(home, "fake")
 	script := "#!/bin/sh\nsleep 10 &\nprintf '%s' \"$!\" > \"$DRY_TEST_PID\"\nprintf 'unknown window\\n'\nwait\n"
-	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, bin, script)
 	var out bytes.Buffer
 	if got := dryStart(bin, home, 150*time.Millisecond, &out); got != restart.DryStartFailed {
 		t.Fatalf("code=%d %s", got, out.String())
@@ -129,9 +124,7 @@ func TestDryClaudeStopsWave(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	home := t.TempDir()
 	bin := filepath.Join(home, "claude")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf 'unknown window\\n'\nexit 1\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, bin, "#!/bin/sh\nprintf 'unknown window\\n'\nexit 1\n")
 	state := filepath.Join(home, "wave.json")
 	journal := filepath.Join(home, "cl.log")
 	w := restart.NewWave(state, journal, &cllog.Log{}, slog.New(slog.NewTextHandler(io.Discard, nil)), false)
@@ -232,9 +225,7 @@ func TestDryCredentialsSeenByClaude(t *testing.T) {
 	t.Setenv("DRY_TEST_LOG", observed)
 	bin := filepath.Join(home, "fake")
 	script := "#!/bin/sh\n/bin/cat \"$CLAUDE_CONFIG_DIR/.credentials.json\" > \"$DRY_TEST_LOG\"\nprintf 'Claude Code v2.1.0\\n'\n"
-	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, bin, script)
 	var out bytes.Buffer
 	if got := dryStart(bin, home, time.Second, &out); got != restart.DryStartSuccess {
 		t.Fatalf("code=%d %s", got, out.String())
@@ -261,9 +252,7 @@ func TestDryRuntimeCleanedOnSIGTERM(t *testing.T) {
 	defer pipe.Close()
 	claude := filepath.Join(home, "claude")
 	script := "#!/bin/sh\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" > \"$DRY_TEST_READY\"\nexec /bin/sleep 10\n"
-	if err := os.WriteFile(claude, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, claude, script)
 	cmd := exec.Command(os.Args[0], "--cl-dry-start")
 	cmd.Env = []string{"CL_TEST_RUN_MAIN=1", "HOME=" + home, "PATH=" + home, "XDG_RUNTIME_DIR=" + runtimeDir, "DRY_TEST_READY=" + fifo}
 	reader, stderr, err := os.Pipe() // служба вышла раньше cl: читать его вывод уже некому
@@ -329,9 +318,7 @@ func TestDryWindowParserPanicIsBroken(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	home := t.TempDir()
 	bin := filepath.Join(home, "fake")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf 'window\\n'\nsleep 10\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, bin, "#!/bin/sh\nprintf 'window\\n'\nsleep 10\n")
 	old := dryObserve
 	dryObserve = func(*trustWatch, []byte) (int, error) { panic("window parser") }
 	defer func() { dryObserve = old }()
@@ -346,9 +333,7 @@ func TestDryScreenSanitizesControls(t *testing.T) {
 	home := t.TempDir()
 	bin := filepath.Join(home, "fake")
 	script := "#!/bin/sh\nprintf '%s\\001\\033[4Cя' '" + strings.Repeat("я", 600) + "'\nexit 1\n"
-	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, bin, script)
 	var out bytes.Buffer
 	if code := dryStart(bin, home, time.Second, &out); code != restart.DryStartFailed {
 		t.Fatalf("code=%d output=%q", code, out.String())
@@ -372,9 +357,7 @@ func TestDryReportsPassedTrustWindow(t *testing.T) {
 	}
 	bin := filepath.Join(home, "fake")
 	script := "#!/bin/sh\n/bin/cat " + shellQuote(fixture) + "\nprintf 'Claude Code v2.1.0\\n'\nsleep 10\n"
-	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, bin, script)
 	var out bytes.Buffer
 	if code := dryStart(bin, home, time.Second, &out); code != restart.DryStartSuccess || !strings.Contains(out.String(), "пройдено окно add-dir "+own) {
 		t.Fatalf("code=%d output=%q", code, out.String())
@@ -395,9 +378,7 @@ func TestDryClaudeKilledBySignalIsUnavailable(t *testing.T) {
 	defer pipe.Close()
 	t.Setenv("DRY_SIGNAL_FIFO", fifo)
 	bin := filepath.Join(home, "fake")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$DRY_SIGNAL_FIFO\"\nexec /bin/sleep 10\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, bin, "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$DRY_SIGNAL_FIFO\"\nexec /bin/sleep 10\n")
 	type outcome struct {
 		code int
 		text string

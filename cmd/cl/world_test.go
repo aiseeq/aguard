@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aiseeq/aguard/internal/testutil"
 	"github.com/aiseeq/akit/v2/session"
 )
 
@@ -74,9 +75,7 @@ func fakeTool(t *testing.T, dir, name, body string) string {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(file, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.WriteExecutable(t, file, "#!/bin/sh\n"+body+"\n")
 	return file
 }
 
