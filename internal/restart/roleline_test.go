@@ -1,6 +1,7 @@
 package restart
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -13,8 +14,17 @@ func TestIsCLLineKnowsEveryLine(t *testing.T) {
 			t.Errorf("строка роли не узнана: %q", why)
 		}
 	}
-	if !IsCLLine(PauseResume) {
-		t.Error("реплика после паузы не узнана")
+	if !strings.HasPrefix(PauseResume, "cl: ") { // по этой пометке реплику отсеивают журналы реплик пользователя
+		t.Errorf("реплика после паузы без пометки cl: %q", PauseResume)
+	}
+	for _, line := range []string{PauseResume, "Перезапуск сделан, продолжай работу с места паузы.",
+		"Перезапуск на новую версию Claude Code сделан, продолжай работу с места паузы."} {
+		if !IsCLLine(line) || !OnlyCLLine(line+"\n") {
+			t.Errorf("реплика после паузы не узнана: %q", line)
+		}
+		if asked := line + " А что с тестами?"; !IsCLLine(asked) || OnlyCLLine(asked) {
+			t.Errorf("дописанный человеком вопрос потерян: %q", asked)
+		}
 	}
 	for _, said := range []string{"Триггерни сброс личной учётки openai когда она кончится", "cl поднял сессию заново, сбрось учётку"} {
 		if IsCLLine(said) {

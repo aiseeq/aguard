@@ -3,6 +3,7 @@ package restart
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -29,19 +30,24 @@ var (
 	clOnly = regexp.MustCompile(`^Ты [^\n]*\((?:` + roleWhyForms + `)[^)\n]*\)[^?\n]*$`)
 )
 
-// PauseResume — первая реплика cl после перезапуска, ради которого он просил сессию о паузе.
-const PauseResume = "Перезапуск сделан, продолжай работу с места паузы."
+// PauseResume — первая реплика cl после перезапуска, ради которого он просил сессию о паузе. По пометке «cl: » журналы
+// реплик пользователя отсеивают её: в транскрипте она не отличается от набранной человеком.
+const PauseResume = "cl: Перезапуск сделан, продолжай работу с места паузы."
 
-// pauseResumeOld — прежний вид PauseResume: остался в транскриптах.
-const pauseResumeOld = "Перезапуск на новую версию Claude Code сделан, продолжай работу с места паузы."
+// pauseResumeOld — прежние виды PauseResume: остались в транскриптах.
+var pauseResumeOld = []string{
+	"Перезапуск сделан, продолжай работу с места паузы.",
+	"Перезапуск на новую версию Claude Code сделан, продолжай работу с места паузы.",
+}
 
 // IsCLLine — реплику подал cl (строка роли или PauseResume): Claude Code пишет её в транскрипт как набранную человеком.
 func IsCLLine(text string) bool {
-	return roleWhy.MatchString(text) || strings.Contains(text, PauseResume) || strings.Contains(text, pauseResumeOld)
+	return roleWhy.MatchString(text) || strings.Contains(text, PauseResume) ||
+		slices.ContainsFunc(pauseResumeOld, func(old string) bool { return strings.Contains(text, old) })
 }
 
 // OnlyCLLine — в реплике нет ничего, кроме строки cl. IsCLLine шире: узнаёт строку cl и внутри слов человека.
 func OnlyCLLine(text string) bool {
 	text = strings.TrimSpace(text)
-	return text == PauseResume || text == pauseResumeOld || clOnly.MatchString(text)
+	return text == PauseResume || slices.Contains(pauseResumeOld, text) || clOnly.MatchString(text)
 }
