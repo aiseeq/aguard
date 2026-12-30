@@ -2,12 +2,15 @@ package track
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"os/exec"
+	"os/user"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -68,6 +71,83 @@ func TestResolveChainRecordsAncestorStart(t *testing.T) {
 	}
 	if len(links) == 0 || links[0].Pid != os.Getpid() || links[0].Start == "" || links[0].Start != st.Start {
 		t.Fatalf("цепочка %+v, время старта %q", links, st.Start)
+	}
+}
+
+// resolverWithFlakyUser — Resolver, у которого первые fails поисков учётки падают, а в реестре
+// домашней папки записан сам процесс теста: он жив, и его scope — testScope.
+func resolverWithFlakyUser(t *testing.T, fails int) (r *Resolver, home string, logs *bytes.Buffer) {
+	t.Helper()
+	home, logs = t.TempDir(), &bytes.Buffer{}
+	dir := filepath.Join(home, ".claude", "sessions")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pid := os.Getpid()
+	entry := fmt.Sprintf(`{"pid":%d,"procStart":%q,"name":"operator"}`, pid, selfStart(t))
+	if err := os.WriteFile(filepath.Join(dir, strconv.Itoa(pid)+".json"), []byte(entry), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lg := slog.New(slog.NewTextHandler(logs, nil))
+	r = newResolver(newTombs(time.Minute, lg), lg)
+	r.cgroupOf = func(int) (string, error) { return testScope, nil }
+	r.lookupUser = func(string) (*user.User, error) {
+		if fails > 0 {
+			fails--
+			return nil, errors.New("база учёток недоступна")
+		}
+		return &user.User{HomeDir: home}, nil
+	}
+	return r, home, logs
+}
+
+const testScope = "/user.slice/konsole-1.scope"
+
+func selfStart(t *testing.T) string {
+	t.Helper()
+	st, err := proc.ReadStat("/proc", os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st.Start
+}
+
+// Сбой поиска учётки не запоминается: следующий вызов отдаёт путь. Серия одинаковых сбоев даёт одну строку лога.
+func TestHomeRetriesAfterLookupError(t *testing.T) {
+	r, home, logs := resolverWithFlakyUser(t, 2)
+	for range 2 {
+		if h, ok := r.home(os.Geteuid()); ok || h != "" {
+			t.Fatalf("сбой поиска учётки: %q, %v", h, ok)
+		}
+	}
+	if n := strings.Count(logs.String(), "база учёток недоступна"); n != 1 {
+		t.Fatalf("строк о сбое %d, нужна 1: %s", n, logs)
+	}
+	if h, ok := r.home(os.Geteuid()); !ok || h != home {
+		t.Fatalf("после сбоя: %q, %v, нужен %q", h, ok, home)
+	}
+	delete(r.homes, os.Geteuid())
+	r.lookupUser = func(string) (*user.User, error) { return nil, errors.New("второй сбой") }
+	if _, ok := r.home(os.Geteuid()); ok || !strings.Contains(logs.String(), "второй сбой") {
+		t.Fatalf("новый сбой после удачи не виден в логе: %s", logs)
+	}
+}
+
+func TestSessionFoundAfterLookupError(t *testing.T) {
+	uid, start := os.Geteuid(), selfStart(t)
+	for name, find := range map[string]func(*Resolver) *record.Session{
+		"цепочка": func(r *Resolver) *record.Session { return r.sessionAt(os.Getpid(), start, uid) },
+		"cgroup":  func(r *Resolver) *record.Session { return r.byCgroup(testScope, uid) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, _, _ := resolverWithFlakyUser(t, 1)
+			if s := find(r); s != nil {
+				t.Fatalf("сессия при сбое поиска учётки: %+v", s)
+			}
+			if s := find(r); s == nil || s.Pid != os.Getpid() {
+				t.Fatalf("после сбоя сессия не найдена: %+v", s)
+			}
+		})
 	}
 }
 

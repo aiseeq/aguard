@@ -33,6 +33,9 @@ const (
 type Resolver struct {
 	tombs        *Tombs
 	homes        map[int]string
+	lookupUser   func(uid string) (*user.User, error)
+	lookupFailed bool // последний поиск учётки не удался и уже записан в лог
+	cgroupOf     func(pid int) (string, error)
 	cgPaths      map[uint64]string
 	cgSess       map[string]cgHit
 	log          *slog.Logger
@@ -46,7 +49,10 @@ type cgHit struct {
 }
 
 func newResolver(t *Tombs, lg *slog.Logger) *Resolver {
-	return &Resolver{tombs: t, homes: map[int]string{}, cgPaths: map[uint64]string{}, cgSess: map[string]cgHit{}, log: lg}
+	return &Resolver{
+		tombs: t, homes: map[int]string{}, lookupUser: user.LookupId, cgroupOf: readCgroup,
+		cgPaths: map[uint64]string{}, cgSess: map[string]cgHit{}, log: lg,
+	}
 }
 
 // procData — сведения о живом процессе из /proc.
@@ -367,26 +373,33 @@ func procUID(pid int) (int, error) {
 	return int(st.Uid), nil
 }
 
-// Демон работает от пользователя: реестры других учёток ему закрыты, и у их процессов сессии не ищем.
-func (r *Resolver) home(uid int) string {
+// home — домашняя папка учётки. Демон работает от пользователя: реестры других учёток ему закрыты,
+// и у их процессов сессии не ищем (пустой путь). ok=false — поиск учётки не удался: ответ не
+// запоминается ни здесь, ни у вызывающего, а в лог идёт только первый сбой подряд.
+func (r *Resolver) home(uid int) (h string, ok bool) {
 	if uid < 0 || uid != os.Geteuid() {
-		return ""
+		return "", true
 	}
 	if h, ok := r.homes[uid]; ok {
-		return h
+		return h, true
 	}
-	h := ""
-	if u, err := user.LookupId(strconv.Itoa(uid)); err == nil {
-		h = u.HomeDir
+	u, err := r.lookupUser(strconv.Itoa(uid))
+	if err != nil {
+		if !r.lookupFailed {
+			r.log.Warn("aguard слежение: учётка не найдена, сессии её процессов не определяю до удачного поиска", "uid", uid, "err", err)
+		}
+		r.lookupFailed = true
+		return "", false
 	}
-	r.homes[uid] = h
-	return h
+	r.lookupFailed = false
+	r.homes[uid] = u.HomeDir
+	return u.HomeDir, true
 }
 
 // sessionAt — сессия, если pid с этим временем старта есть в реестре его учётки.
 func (r *Resolver) sessionAt(pid int, start string, uid int) *record.Session {
-	h := r.home(uid)
-	if h == "" {
+	h, ok := r.home(uid)
+	if !ok || h == "" {
 		return nil
 	}
 	in, err := session.ForHome(h).Get(pid)
@@ -409,9 +422,13 @@ func (r *Resolver) byCgroup(cg string, uid int) *record.Session {
 	if h, ok := r.cgSess[cg]; ok && time.Since(h.at) < 30*time.Second {
 		return h.s
 	}
+	home, ok := r.home(uid)
+	if !ok {
+		return nil
+	}
 	var found *record.Session
 	n := 0
-	if home := r.home(uid); home != "" {
+	if home != "" {
 		reg := session.ForHome(home)
 		all, err := reg.List()
 		if err != nil { //nolint:fallback-return // List отдаёт прочитанную часть реестра вместе с ошибкой о нечитаемых записях
@@ -422,7 +439,7 @@ func (r *Resolver) byCgroup(cg string, uid int) *record.Session {
 			if !reg.IsAlive(in.Pid, in.ProcStart) {
 				continue
 			}
-			c, err := readCgroup(in.Pid)
+			c, err := r.cgroupOf(in.Pid)
 			if err != nil { //nolint:silent-error-handling // сессия завершилась между проверками: в счёт не идёт
 				continue
 			}

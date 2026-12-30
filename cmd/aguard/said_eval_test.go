@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -220,6 +221,27 @@ func TestSaidEvalAllErrorsReturnsError(t *testing.T) {
 	err := a.saidEval(context.Background(), c, casesPath, "", false)
 	if err == nil || !strings.Contains(output.String(), "ошибок 1") {
 		t.Fatalf("all-failed error=%v output=%q", err, output.String())
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("диск полон") }
+
+func TestSaidEvalNamesFailedOutput(t *testing.T) {
+	dir := t.TempDir()
+	casesPath := filepath.Join(dir, "cases.tsv")
+	if err := os.WriteFile(casesPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := &app{home: dir, projects: filepath.Join(dir, "projects"), out: failingWriter{}}
+	c := &config.Config{Said: said.Default()}
+	c.Said.File = filepath.Join(dir, "said.tsv")
+	for _, asJSON := range []bool{true, false} {
+		err := a.saidEval(context.Background(), c, casesPath, "", asJSON)
+		if err == nil || !strings.Contains(err.Error(), "said eval: записать итог") || !strings.Contains(err.Error(), "диск полон") {
+			t.Errorf("json=%v: ошибка %v не говорит, что не удалось", asJSON, err)
+		}
 	}
 }
 

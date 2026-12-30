@@ -114,7 +114,7 @@ func (a *app) saidEval(ctx context.Context, c *config.Config, casesPath, promptP
 		err = printSaidEval(a.out, summary)
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("said eval: записать итог: %w", err)
 	}
 	if len(groups) > 0 && summary.Errors == len(groups) {
 		return errors.New("said eval: все случаи завершились ошибкой")
@@ -226,14 +226,14 @@ func printSaidEval(out io.Writer, summary saidEvalSummary) error {
 	for _, row := range summary.Cases {
 		if row.Error != "" {
 			if _, err := fmt.Fprintf(out, "%s\tошибка: %s\n", row.Ref, row.Error); err != nil {
-				return fmt.Errorf("said eval вывод случая %s: %w", row.Ref, err)
+				return fmt.Errorf("случай %s: %w", row.Ref, err)
 			}
 			continue
 		}
 		if _, err := fmt.Fprintf(out, "%s\tожидание [%s]\tответ [%s]\tожидалось %d, пришло %d, совпало %d, лишних %d\n",
 			row.Ref, formatEvalExpected(row.Expected), formatEvalActual(row.Actual), row.ExpectedN, row.FoundN,
 			row.MatchedN, row.Extra); err != nil {
-			return fmt.Errorf("said eval вывод случая %s: %w", row.Ref, err)
+			return fmt.Errorf("случай %s: %w", row.Ref, err)
 		}
 	}
 	_, err := fmt.Fprintf(out, "итог: ожидалось %d, найдено %d, совпало %d, лишних записей %d, ошибок %d\n",
