@@ -232,7 +232,7 @@ func (l launcher) pauseTick(cfg config, now time.Time, pid int, a restart.Answer
 		return a
 	}
 	if err := l.letter(pid, name, letter); err != nil {
-		say(fmt.Sprintf("письмо-пауза не ушло: %v", err))
+		say(fmt.Sprintf("письмо-пауза не ушло (повод: %s): %v", why, err))
 		return a
 	}
 	l.pause.Waiting, l.pause.Tried = true, now

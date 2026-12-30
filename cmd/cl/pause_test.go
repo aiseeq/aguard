@@ -221,7 +221,9 @@ func TestPauseLetterRefused(t *testing.T) {
 	w.refuse = true
 	now := time.Now()
 	w.l.pauseTick(w.cfg, now, 7, busyAnswer("status"))
-	if w.l.pause.Waiting || !strings.Contains(w.journal(t), "письмо-пауза не ушло") {
+	a := busyAnswer()
+	want := "письмо-пауза не ушло (повод: " + a.Running + " → " + a.Installed + ")"
+	if w.l.pause.Waiting || !strings.Contains(w.journal(t), want) {
 		t.Fatalf("%+v, журнал %q", w.l.pause, w.journal(t))
 	}
 	w.refuse = false
