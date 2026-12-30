@@ -386,7 +386,7 @@ func (r *Resolver) home(uid int) (h string, ok bool) {
 	u, err := r.lookupUser(strconv.Itoa(uid))
 	if err != nil {
 		if !r.lookupFailed {
-			r.log.Warn("aguard слежение: учётка не найдена, сессии её процессов не определяю до удачного поиска", "uid", uid, "err", err)
+			r.log.Warn("aguard слежение: поиск учётки не удался, сессии её процессов не определяю до удачного поиска", "uid", uid, "err", err)
 		}
 		r.lookupFailed = true
 		return "", false
