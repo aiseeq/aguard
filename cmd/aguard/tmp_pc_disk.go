@@ -26,6 +26,9 @@ import (
 // pcDiskSizesWait — сколько PC считает размеры папок для письма: весь его ответ укладывается в tmpPCTimeout.
 const pcDiskSizesWait = 45 * time.Second
 
+// pcDiskWalks — сколько папок PC обходит сразу.
+const pcDiskWalks = 8
+
 // pcDiskRearm — запас над порогом, после которого письмо снова возможно: колебание у порога писем не даёт.
 const pcDiskRearm = 5 << 30
 
@@ -207,7 +210,7 @@ func isMountPoint(path string) (bool, error) {
 }
 
 // folderSizes — объём каждой записи первого уровня в roots; запись, которая сама есть в roots, показана своими детьми.
-// Записи обходятся одновременно: их единицы, а при обходе по очереди одна большая съела бы срок остальных. Недосчитанные
+// Записи обходятся одновременно, но не больше pcDiskWalks: при обходе по очереди одна большая съела бы срок остальных. Недосчитанные
 // стоят первыми: срока не хватает как раз самым большим. Ошибка — часть roots не прочитана, остальное посчитано.
 func folderSizes(ctx context.Context, roots []string, limit time.Duration) ([]tmpexport.Folder, error) {
 	var out []tmpexport.Folder
@@ -227,8 +230,13 @@ func folderSizes(ctx context.Context, roots []string, limit time.Duration) ([]tm
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	var wg sync.WaitGroup
+	slots := make(chan struct{}, pcDiskWalks)
 	for i := range out {
-		wg.Go(func() { measureFolder(ctx, &out[i], limit) })
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			measureFolder(ctx, &out[i], limit)
+		})
 	}
 	wg.Wait()
 	slices.SortFunc(out, func(x, y tmpexport.Folder) int {
