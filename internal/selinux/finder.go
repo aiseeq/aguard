@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/track"
 	"github.com/aiseeq/aguard/internal/unitname"
 	"github.com/aiseeq/akit/v2/proc"
@@ -590,7 +591,7 @@ type unitKind int
 const (
 	unitOther   unitKind = iota
 	unitSession          // agent-<имя>-<pid>.scope
-	unitFighter          // worker-job-*, worker-round-*
+	unitFighter          // worker-job-*, worker-round-*, worker-io-<pid>.scope
 	unitCommand          // worker-*-command.scope: весь unit — одна команда
 	unitHeavy            // agents-graft.slice/graft-heavy-*.scope: тяжёлая часть команды агента
 )
@@ -608,7 +609,7 @@ func agentUnit(cgroup string) (string, unitKind) {
 			continue
 		case unitname.IsCommandScope(unit):
 			return unit, unitCommand
-		case len(unitname.FighterIDs(unit)) > 0:
+		case Fighter(unit):
 			return unit, unitFighter
 		case proc.ParseUnitName(unit).Kind == proc.UnitGraftHeavy:
 			return unit, unitHeavy
@@ -621,7 +622,10 @@ func agentUnit(cgroup string) (string, unitKind) {
 	return "", unitOther
 }
 
-// Fighter — unit бойца.
-func Fighter(unit string) bool { return len(unitname.FighterIDs(unit)) > 0 }
+// Fighter — место работы бойца: его служба или scope задания, которое идёт в процессе worker (Ask).
+func Fighter(unit string) bool { return len(unitname.FighterIDs(unit)) > 0 || Ask(unit) }
+
+// Ask — worker-io-<pid>.scope: worker ask, run --fg или continue --fg. id задания в имени нет, его находят по pid.
+func Ask(unit string) bool { return policy.WorkerScopePid(unit) > 0 }
 
 var errRefused = errors.New("команда не остановлена")

@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -15,7 +17,9 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/activity"
+	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/forkguard"
+	"github.com/aiseeq/aguard/internal/policy"
 	"github.com/aiseeq/aguard/internal/selinux"
 	"github.com/aiseeq/aguard/internal/sigguard"
 	"github.com/aiseeq/aguard/internal/track"
@@ -64,8 +68,8 @@ type selinuxWatch struct {
 	journal     *selinuxJournal
 	finder      *selinux.Finder
 	stop        func(note string, root selinux.Process, known ...selinux.Process) selinux.Report
-	stopUnit    func(context.Context, string) error // worker-*-command.scope целиком
-	stopFighter func(context.Context, string) error
+	stopUnit    func(context.Context, string) error                        // worker-*-command.scope целиком
+	stopFighter func(ctx context.Context, unit string, at time.Time) error // at — время отказа
 	docker      selinuxDocker
 	alive       func() (map[string]session.Info, error)
 	send        func(alive map[string]session.Info, to string, auth bool, msg string) error
@@ -120,7 +124,8 @@ type selinuxSeries struct {
 	run      int // отказов подряд, без пауз длиннее selinuxRunGap
 	origin   selinux.Origin
 	job      string
-	fighter  string // что сделано с бойцом
+	ask      *cpuwatch.Job // задание из worker-io-<pid>.scope; nil — не оно или не найдено
+	fighter  string        // что сделано с бойцом
 	report   *selinux.Report
 	stopping bool
 	stopEnd  time.Time
@@ -171,10 +176,18 @@ func (a *app) newSelinuxWatch() *selinuxWatch {
 		stopUnit: func(ctx context.Context, unit string) error {
 			return a.forkguardExecCommand(ctx, "systemctl", "--user", "kill", "--signal=SIGKILL", unit)
 		},
-		stopFighter: a.forkguardRunCommand,
-		alive:       a.sigguardAlive,
-		results:     make(chan func()),
-		fighters:    map[string]*selinuxFighter{},
+		alive:    a.sigguardAlive,
+		results:  make(chan func()),
+		fighters: map[string]*selinuxFighter{},
+	}
+	w.stopFighter = func(ctx context.Context, unit string, at time.Time) error {
+		if !selinux.Ask(unit) {
+			return a.forkguardRunCommand(ctx, unit)
+		}
+		return w.finder.StopAsk(ctx, selinux.AskScope{Unit: unit, Procs: func() ([]int, error) { return a.agentScopeProcs(unit) },
+			Stop: func(ctx context.Context) error {
+				return a.forkguardExecCommand(ctx, "systemctl", "--user", "stop", unit)
+			}}, at)
 	}
 	w.cases = &selinuxCases{a: a, finder: w.finder, series: map[string]*selinuxSeries{}, byPID: map[int]selinuxCulprit{}, labels: map[string]*selinuxLabel{}}
 	w.docker = selinuxDocker{list: a.selinuxContainers, kill: func(ctx context.Context, id string) error {
@@ -570,9 +583,25 @@ func (w *selinuxWatch) open(ctx context.Context, d selinux.Denial, o selinux.Ori
 	w.a.note("selinux", "denied", d.Comm, o.Unit, 1, "denials")
 	if s.act && o.Command != nil {
 		w.stopCommand(ctx, s)
+	}
+	if selinux.Ask(o.Unit) { // после остановки: поиск читает папки заданий, а отказы идут
+		if job := w.a.jobInScope(o.Unit, d.At); job != nil {
+			s.job, s.ask = job.ID, job
+		}
+	}
+	if s.act && o.Command != nil {
 		w.fighterRepeat(ctx, s, o.Born)
 	}
 	return s
+}
+
+// jobInScope — задание, идущее в worker-io-<pid>.scope, по pid из имени и времени отказа: сам pid переиспользуется.
+func (a *app) jobInScope(unit string, at time.Time) *cpuwatch.Job {
+	job, err := a.letterJobs().ByPidBorn(policy.WorkerScopePid(unit), at)
+	if err != nil {
+		a.warn("selinux", "задание по scope", "unit", unit, "err", err)
+	}
+	return job
 }
 
 // follow назначает письмо о процессах без хозяина, которых в прежнем письме не было: они могут быть другой сессии, и
@@ -692,7 +721,10 @@ func (w *selinuxWatch) removeFighter(ctx context.Context, s *selinuxSeries, why 
 	}
 	f.removing = true
 	unit := s.origin.Unit
-	command := forkguard.Would(unit)
+	at, command := s.first.At, forkguard.Would(unit)
+	if selinux.Ask(unit) {
+		command = "systemctl --user stop " + unit
+	}
 	s.fighter = fmt.Sprintf("снимается целиком (%s), `%s`", why, command)
 	w.mail(s, 0)
 	w.a.log.Warn("aguard selinux: снимаю бойца", "job", s.job, "unit", unit, "why", why, "command", command)
@@ -700,7 +732,7 @@ func (w *selinuxWatch) removeFighter(ctx context.Context, s *selinuxSeries, why 
 		var err error
 		for range 2 {
 			attempt, cancel := context.WithTimeout(context.WithoutCancel(ctx), selinuxFighterLimit)
-			err = w.stopFighter(attempt, unit)
+			err = w.stopFighter(attempt, unit, at)
 			cancel()
 			if err == nil {
 				break
@@ -787,9 +819,9 @@ func (w *selinuxWatch) close(s *selinuxSeries) {
 func (w *selinuxWatch) sendLetter(s *selinuxSeries) {
 	s.sending = true
 	fighter, gaveUp := s.fighter, s.gaveUp
-	letter, count, cfg, owned := w.letter(s), s.count, w.cfg, s.owned
+	letter, ask, count, cfg, owned := w.letter(s), s.ask, s.count, w.cfg, s.owned
 	w.async(func() func() {
-		to, err := w.deliver(letter, cfg, &owned)
+		to, err := w.deliver(letter, ask, cfg, &owned)
 		return func() {
 			s.sending, s.owned = false, owned && err != nil
 			if err == nil {
@@ -825,12 +857,12 @@ func (w *selinuxWatch) letter(s *selinuxSeries) selinux.Letter {
 
 // deliver шлёт письмо хозяину, не вышло — лиду. О метке, испорченной на хосте, лид узнаёт в любом случае: вернуть её может
 // только он. owned — письмо хозяину уже ушло прежней попыткой.
-func (w *selinuxWatch) deliver(l selinux.Letter, cfg selinux.Config, owned *bool) (string, error) {
+func (w *selinuxWatch) deliver(l selinux.Letter, ask *cpuwatch.Job, cfg selinux.Config, owned *bool) (string, error) {
 	alive, err := w.alive()
 	if err != nil {
 		w.a.warn("selinux", "реестр сессий прочитан не полностью", "err", err)
 	}
-	to := w.recipient(&l, cfg.Lead, alive)
+	to := w.recipient(&l, ask, cfg.Lead, alive)
 	l.Hint = w.hint(l.First.Target, alive)
 	if to != cfg.Lead && !*owned {
 		msg := selinux.Message(l)
@@ -878,8 +910,8 @@ func (w *selinuxWatch) spoiled(l *selinux.Letter) []selinux.Path {
 	return out
 }
 
-// recipient — кому письмо; заодно называет хозяина в l.
-func (w *selinuxWatch) recipient(l *selinux.Letter, lead string, alive map[string]session.Info) string {
+// recipient — кому письмо; заодно называет хозяина в l. ask — задание, найденное по scope.
+func (w *selinuxWatch) recipient(l *selinux.Letter, ask *cpuwatch.Job, lead string, alive map[string]session.Info) string {
 	unit := l.Origin.Unit
 	switch {
 	case l.Origin.Scope:
@@ -889,12 +921,11 @@ func (w *selinuxWatch) recipient(l *selinux.Letter, lead string, alive map[strin
 			return to
 		}
 		return lead
+	case ask != nil:
+		l.Owner = "боец " + ask.ID + ", мастер " + ask.Master
+		return jobRecipient(ask, lead, alive)
 	case l.Job != "":
-		jobs := w.a.sigJobs
-		if jobs == nil {
-			jobs = w.a.workerJobs()
-		}
-		to, _ := sigguardRoute(sigguard.Deny{Unit: unit}, lead, alive, jobs)
+		to, _ := sigguardRoute(sigguard.Deny{Unit: unit}, lead, alive, w.a.letterJobs())
 		l.Owner = "боец " + l.Job
 		return to
 	case unit == "":
@@ -993,4 +1024,20 @@ func (w *selinuxWatch) finish() {
 	for _, s := range w.cases.series {
 		w.close(s)
 	}
+}
+
+// agentScopeProcs — процессы scope в agents.slice; пусто — scope уже нет.
+func (a *app) agentScopeProcs(unit string) ([]int, error) {
+	slice := fmt.Sprintf("/user.slice/user-%d.slice/user@%d.service/agents.slice", a.uid, a.uid)
+	procs, err := proc.ReadCgroupProcs(a.ceilingCgroupRoot(), filepath.Join(slice, unit))
+	if errors.Is(err, fs.ErrNotExist) {
+		if _, err := os.Stat(filepath.Join(a.ceilingCgroupRoot(), slice)); err != nil {
+			return nil, fmt.Errorf("процессы %s: %w", unit, err)
+		}
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("процессы %s: %w", unit, err)
+	}
+	return procs, nil
 }

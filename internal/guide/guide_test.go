@@ -531,6 +531,7 @@ func TestOnlyApprovedDeliveryChannelsAndCommands(t *testing.T) {
 	placeCommands := map[string]string{"cmd/aguard/tmp_pc_disk.go:rootSize": "sudo"}
 	variableCommands := map[string]string{
 		"internal/testutil/agent_tree.go:StartAgentTreeOutput": "тестовый помощник: bash под именем claude",
+		"internal/testutil/agent_tree.go:StartAskTree":         "тестовый помощник: bash под именами worker и codex",
 		"cmd/cl/dry.go:dryCommand":                             "installed claude in isolated dry-start pty without a prompt",
 		"cmd/aguard/dry_wave.go:dryWaveProbe":                  "installed cl in dry-start mode before a restart wave",
 		"cmd/aguard/dry_wave.go:dryClHelp":                     "installed cl capability check before dry-start",
@@ -649,7 +650,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 	locations := map[string][]string{
 		"forkguard.action": {"cmd/aguard/main.go:dispatch", "cmd/aguard/main.go:dispatchLate", "cmd/aguard/forkguard.go:forkguardCmd", "cmd/aguard/forkguard.go:forkguardRun", "cmd/aguard/forkguard.go:forkguardHandleResult", "cmd/aguard/forkguard.go:forkguardHandleDecision", "cmd/aguard/forkguard.go:forkguardAttempt", "cmd/aguard/forkguard.go:forkguardRunCommand", "cmd/aguard/forkguard.go:forkguardExecCommand", "cmd/aguard/forkguard_delivery.go:forkguardPCPoll", "cmd/aguard/forkguard_delivery.go:forkguardConsumePC", "cmd/aguard/forkguard_delivery.go:forkguardHandlePCEvent", "cmd/aguard/forkguard_delivery.go:forkguardStopPCWorker"},
 		"sigguard.deny":    {"cmd/aguard/sigguard.go:sigguardSend"}, "ceiling.oom": {"cmd/aguard/ceiling.go:ceilingGoneNotice"},
-		"selinux.stop":   {"internal/selinux/stop.go:Stop", "internal/selinux/stop.go:freeze", "internal/selinux/stop.go:round", "internal/selinux/stop.go:sendAll", "internal/selinux/stop.go:send", "cmd/aguard/selinux.go:selinuxLoop", "cmd/aguard/selinux.go:newSelinuxWatch"},
+		"selinux.stop":   {"internal/selinux/stop.go:Stop", "internal/selinux/stop.go:freeze", "internal/selinux/stop.go:round", "internal/selinux/stop.go:sendAll", "internal/selinux/stop.go:send", "internal/selinux/ask.go:StopAsk", "internal/selinux/ask.go:endWorker", "cmd/aguard/selinux.go:selinuxLoop", "cmd/aguard/selinux.go:newSelinuxWatch"},
 		"io.bench.scope": {"cmd/aguard/io_bench.go:Stop", "cmd/aguard/io_bench.go:Signal", "cmd/aguard/io_bench.go:benchHold", "cmd/aguard/io_bench.go:runBenchHold", "cmd/aguard/io.go:ioCmd"},
 		"night.run":      {"cmd/aguard/night_fallback.go:clean"}, "io.service": {"cmd/aguard/io_report.go:ioImport"},
 		"io.dump_signal": {"cmd/aguard/io.go:ioSignal", "cmd/aguard/io.go:ioDump"}, "cl.supervise": {"cmd/cl/supervise.go:watch", "cmd/cl/supervise.go:compactSession", "cmd/cl/supervise.go:start"},
@@ -708,7 +709,9 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		"cmd/aguard/io.go:ioCmd":                {"cmd/aguard/io.go:ioDump", "cmd/aguard/io_report.go:ioImport", "cmd/aguard/io_bench.go:ioBench", "cmd/aguard/io_bench.go:benchHold"},
 		"cmd/aguard/main.go:run":                {"cmd/aguard/main.go:watchers", "cmd/aguard/io_service.go:ioLoop", "cmd/aguard/selinux.go:selinuxLoop", "cmd/aguard/main.go:restartJudge"},
 		"cmd/aguard/selinux.go:selinuxLoop":     {"cmd/aguard/selinux.go:newSelinuxWatch"},
-		"cmd/aguard/selinux.go:newSelinuxWatch": {"cmd/aguard/forkguard.go:forkguardExecCommand"},
+		"cmd/aguard/selinux.go:newSelinuxWatch": {"cmd/aguard/forkguard.go:forkguardExecCommand", "cmd/aguard/forkguard.go:forkguardRunCommand", "internal/selinux/ask.go:StopAsk"},
+		"internal/selinux/ask.go:StopAsk":       {"internal/selinux/ask.go:endWorker"},
+		"internal/selinux/ask.go:endWorker":     {"internal/selinux/stop.go:send"},
 		"internal/selinux/stop.go:Stop":         {"internal/selinux/stop.go:freeze", "internal/selinux/stop.go:sendAll"},
 		"internal/selinux/stop.go:freeze":       {"internal/selinux/stop.go:round", "internal/selinux/stop.go:sendAll"},
 		"internal/selinux/stop.go:round":        {"internal/selinux/stop.go:send"},

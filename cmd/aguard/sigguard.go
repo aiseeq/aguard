@@ -383,10 +383,7 @@ func (a *app) sigguardSend(cfg *sigguard.Config, g sigguard.Group) {
 	if aliveErr != nil {
 		a.warn("sigguard", "реестр сессий прочитан не полностью", "err", aliveErr)
 	}
-	jobs := a.sigJobs
-	if jobs == nil {
-		jobs = a.workerJobs()
-	}
+	jobs := a.letterJobs()
 	what := "unparsed"
 	msg := sigguard.UnparsedMessage(g)
 	if !g.Unparsed {
@@ -428,6 +425,25 @@ func ownerSession(o *cpuwatch.JobOwner, alive map[string]session.Info) (string, 
 	return "", false
 }
 
+// letterJobs — задания бойцов, по которым ищут адресата письма.
+func (a *app) letterJobs() *cpuwatch.Jobs {
+	if a.sigJobs != nil {
+		return a.sigJobs
+	}
+	return a.workerJobs()
+}
+
+// jobRecipient — кому письмо о действии бойца: запустившей его сессии (owner), затем мастеру, а если их нет — лиду.
+func jobRecipient(j *cpuwatch.Job, lead string, alive map[string]session.Info) string {
+	if name, ok := ownerSession(j.Owner, alive); ok {
+		return name
+	}
+	if _, live := alive[j.Master]; live {
+		return j.Master
+	}
+	return lead
+}
+
 // sigguardRoute находит живую сессию или мастера задания бойца; иначе возвращает лида.
 func sigguardRoute(d sigguard.Deny, lead string, alive map[string]session.Info, jobs *cpuwatch.Jobs) (string, string) {
 	// unit бойца — worker-<id>.service (защита пишет имя целиком: NAME_LEN 128 с 11.11 18:58, до того 47 символов
@@ -444,14 +460,7 @@ func sigguardRoute(d sigguard.Deny, lead string, alive map[string]session.Info, 
 			j, err = jobs.ByUnitPrefix(d.Unit)
 		}
 		if err == nil && j != nil {
-			// отказ — действие бойца: письмо запустившей его сессии (owner), затем мастеру
-			if name, ok := ownerSession(j.Owner, alive); ok {
-				return name, j.ID
-			}
-			if _, live := alive[j.Master]; live {
-				return j.Master, j.ID
-			}
-			return lead, j.ID
+			return jobRecipient(j, lead, alive), j.ID
 		}
 	}
 	if pid, e := strconv.Atoi(d.Root); e == nil {

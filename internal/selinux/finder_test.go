@@ -89,6 +89,19 @@ func fighter(extra ...fakeProc) []fakeProc {
 	}, extra...)
 }
 
+const askUnit = "worker-io-300.scope"
+
+// ask — `worker ask` из команды Bash (101) сессии: у worker и codex свой scope, но сеанс той же команды.
+func ask(extra ...fakeProc) []fakeProc {
+	cg := agents + askUnit
+	return session(append([]fakeProc{
+		{pid: 300, ppid: 101, sid: 101, start: 1100, comm: "worker", cgroup: cg, args: "worker\x00ask"},
+		{pid: 301, ppid: 300, sid: 101, start: 1101, comm: "graft", cgroup: cg, args: "graft\x00reap"},
+		{pid: 302, ppid: 301, sid: 101, start: 1102, comm: "codex", cgroup: cg, args: "codex\x00exec"},
+		{pid: 310, ppid: 302, sid: 310, start: 1200, comm: "rg", cgroup: cg, args: "rg\x00-ao", env: "CODEX_TOOL_CALL_ID=call_1"},
+	}, extra...)...)
+}
+
 // at — момент в тиках после загрузки подставной машины.
 func at(ticks int) time.Time {
 	return time.Unix(1_797_000_000, 0).Add(time.Duration(ticks) * 10 * time.Millisecond)
@@ -107,6 +120,10 @@ func TestInspectOrigin(t *testing.T) {
 		{name: "команда сессии, процесс в graft-heavy", procs: session(), pid: 103, at: 2000, unit: sessionUnit, command: 101},
 		{name: "сам Bash", procs: session(), pid: 101, at: 2000, unit: sessionUnit, command: 101},
 		{name: "команда бойца после exec", procs: fighter(), pid: 210, at: 2000, unit: fighterUnit, command: 210},
+		{name: "команда в worker ask", procs: ask(), pid: 310, at: 2000, unit: askUnit, command: 310},
+		{name: "сам worker ask", procs: ask(), pid: 300, at: 2000, unit: askUnit, why: "сам worker"},
+		{name: "graft в worker ask", procs: ask(), pid: 301, at: 2000, unit: askUnit, why: "работает worker"},
+		{name: "scope worker вне agents.slice", procs: session(fakeProc{pid: 1600, ppid: 50, sid: 1600, start: 40, comm: "rg", cgroup: "/user.slice/user-1000.slice/user@1000.service/app.slice/" + askUnit}), pid: 1600, at: 2000, why: "не из cgroup агентов"},
 		{name: "процесса уже нет", procs: session(), pid: 999, at: 2000, why: "завершился"},
 		{name: "pid занял процесс моложе отказа", procs: session(), pid: 103, at: 900, why: "завершился"},
 		{name: "зомби", procs: session(fakeProc{pid: 110, ppid: 101, sid: 101, start: 1003, comm: "rg", state: "Z", cgroup: cg}), pid: 110, at: 2000, why: "завершился"},

@@ -97,7 +97,7 @@ func newSelinuxRig(t *testing.T, unit string, change func(*selinux.Config)) *sel
 		},
 		want: func(string) (string, error) { return "", nil },
 	}
-	r.w.stopFighter = func(_ context.Context, unit string) error {
+	r.w.stopFighter = func(_ context.Context, unit string, _ time.Time) error {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		r.removed = append(r.removed, unit)
@@ -464,7 +464,7 @@ func TestSelinuxFighterNotRemoved(t *testing.T) {
 	t.Parallel()
 	r := newSelinuxRig(t, selinuxFighter1, nil)
 	tries := 0
-	r.w.stopFighter = func(context.Context, string) error {
+	r.w.stopFighter = func(context.Context, string, time.Time) error {
 		tries++
 		r.wait("первое письмо", func() bool { return len(r.letters) > 0 }) // иначе письмо о снятии сольётся с ним
 		return errors.New("worker сломан")
