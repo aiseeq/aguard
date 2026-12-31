@@ -14,6 +14,9 @@ import (
 	"github.com/aiseeq/akit/v2/gitroot"
 )
 
+// recordGitTimeout — срок на все команды git одного проекта; у sc2go со 140 деревьями они занимают 1–2 с.
+var recordGitTimeout = queueExternalTimeout
+
 // recordTrees — рабочие деревья проекта dir, где лежат невлитые записи мастера. У sc2go записи копятся в отдельной
 // ветке и входят в main пачками, поэтому основное дерево отстаёт от них на часы.
 //
@@ -32,7 +35,7 @@ func recordTrees(ctx context.Context, dir string) ([]string, error) {
 	if _, err := os.Stat(filepath.Join(repo.CommonDir, "worktrees")); errors.Is(err, fs.ErrNotExist) {
 		return nil, nil // других деревьев нет, git не нужен
 	}
-	ctx, cancel := context.WithTimeout(ctx, queueExternalTimeout)
+	ctx, cancel := context.WithTimeout(ctx, recordGitTimeout)
 	defer cancel()
 	list, err := projectGit(ctx, repo.Root, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
@@ -61,7 +64,7 @@ func recordTrees(ctx context.Context, dir string) ([]string, error) {
 	return trees, nil
 }
 
-// worktreeHead разбирает блок git worktree list --porcelain -z; у голого репозитория и пропавшей папки коммита нет.
+// worktreeHead разбирает блок git worktree list --porcelain -z; head пуст, если коммита нет или папка пропала.
 func worktreeHead(block string) (tree, head string) {
 	for field := range strings.SplitSeq(block, "\x00") {
 		name, value, _ := strings.Cut(field, " ")
@@ -69,7 +72,9 @@ func worktreeHead(block string) (tree, head string) {
 		case "worktree":
 			tree = value
 		case "HEAD":
-			head = value
+			if strings.Trim(value, "0") != "" { // у ветки без единого коммита — одни нули
+				head = value
+			}
 		case "bare", "prunable":
 			return tree, ""
 		}
