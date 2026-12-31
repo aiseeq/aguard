@@ -340,6 +340,7 @@ func rootSize(ctx context.Context, paths []string) (int64, error) {
 	args = append(args, "du", "-0xS", "-B1", "--")
 	cmd := exec.CommandContext(ctx, "sudo", append(args, paths...)...)
 	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
+	cmd.WaitDelay = time.Second
 	var stdout, stderr strings.Builder
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := cmd.Run()
