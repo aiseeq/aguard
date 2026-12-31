@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -28,6 +30,9 @@ const pcDiskSizesWait = 45 * time.Second
 
 // pcDiskWalks — сколько папок PC обходит сразу.
 const pcDiskWalks = 8
+
+// pcDiskListed — сколько папок письмо называет поимённо: в одной ~/.cache их больше сотни. Остальные — одной строкой.
+const pcDiskListed = 20
 
 // pcDiskRearm — запас над порогом, после которого письмо снова возможно: колебание у порога писем не даёт.
 const pcDiskRearm = 5 << 30
@@ -152,12 +157,28 @@ func pcDiskMessage(c *policy.PCDiskConfig, host string, d *tmpexport.Disk, level
 		b.WriteString("Размеры папок не посчитаны.\n")
 	} else {
 		b.WriteString("Объём файлов в папках (на диске они занимают меньше: сжатие и общие блоки не вычтены):\n")
-		for _, f := range d.Folders {
+		listed := d.Folders[:min(len(d.Folders), pcDiskListed)]
+		for _, f := range listed {
 			fmt.Fprintf(&b, "- %s — ", f.Path)
 			if f.Err != "" {
 				fmt.Fprintf(&b, "посчитана не вся (%s), успели ", f.Err)
 			}
 			b.WriteString(policy.HumanBytes(f.Bytes) + "\n")
+		}
+		if rest := d.Folders[len(listed):]; len(rest) > 0 {
+			var sum int64
+			partial := 0
+			for _, f := range rest {
+				sum += f.Bytes
+				if f.Err != "" {
+					partial++
+				}
+			}
+			fmt.Fprintf(&b, "- остальные записи (%d) — %s", len(rest), policy.HumanBytes(sum))
+			if partial > 0 {
+				fmt.Fprintf(&b, ", из них посчитаны не целиком: %d", partial)
+			}
+			b.WriteString("\n")
 		}
 	}
 	b.WriteString("Сторож ничего не удаляет: освободите место или увеличьте диск.")
@@ -251,25 +272,30 @@ func folderSizes(ctx context.Context, roots []string, limit time.Duration) ([]tm
 	return out, errors.Join(errs...)
 }
 
-// measureFolder складывает блоки файлов f. Исчезнувшее за время обхода — не ошибка: на диске идут прогоны.
+// measureFolder складывает блоки файлов f. Исчезнувшее за время обхода — не ошибка: на диске идут прогоны. Куда
+// пользователя не пускают права (Docker, containerd, чужое в /var/tmp), те места досчитывает root.
 func measureFolder(ctx context.Context, f *tmpexport.Folder, limit time.Duration) {
-	var failed error
-	keep := func(err error) {
-		if failed == nil && !errors.Is(err, fs.ErrNotExist) {
+	var failed, refused error
+	var denied []string
+	keep := func(path string, err error) {
+		switch {
+		case errors.Is(err, fs.ErrPermission):
+			denied, refused = append(denied, path), cmp.Or(refused, err)
+		case failed == nil && !errors.Is(err, fs.ErrNotExist):
 			failed = err
 		}
 	}
-	err := noatime.WalkDir(f.Path, func(_ string, entry fs.DirEntry, err error) error {
+	err := noatime.WalkDir(f.Path, func(path string, entry fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if err != nil {
-			keep(err)
+			keep(path, err)
 			return nil
 		}
 		info, err := entry.Info()
 		if err != nil {
-			keep(err)
+			keep(path, err)
 			return nil
 		}
 		if stat, ok := info.Sys().(*syscall.Stat_t); ok {
@@ -278,12 +304,70 @@ func measureFolder(ctx context.Context, f *tmpexport.Folder, limit time.Duration
 		return nil
 	})
 	if err != nil {
-		keep(err)
+		keep(f.Path, err)
+	}
+	if len(denied) > 0 && ctx.Err() == nil {
+		size, err := rootSize(ctx, denied)
+		f.Bytes += size
+		if err != nil {
+			err = fmt.Errorf("%w; %w", refused, err)
+			if failed != nil {
+				err = fmt.Errorf("%w; %w", failed, err)
+			}
+			failed = err
+		}
 	}
 	switch {
-	case errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(failed, context.DeadlineExceeded):
 		f.Err = "вышел срок " + limit.String()
 	case failed != nil:
 		f.Err = failed.Error()
 	}
+}
+
+// rootSize — объём закрытых для пользователя мест через sudo du; с ошибкой — сколько успели. -x: в Docker смонтированы
+// слои контейнеров, их файлы уже посчитаны там, где лежат. -S: каждая папка без вложенных, поэтому сумма строк верна и
+// при обрыве. Срок держит timeout от root: снять процесс root сам aguard не может.
+func rootSize(ctx context.Context, paths []string) (int64, error) {
+	args := []string{"-n"}
+	if deadline, ok := ctx.Deadline(); ok {
+		left := time.Until(deadline)
+		if left <= 0 {
+			return 0, context.DeadlineExceeded
+		}
+		args = append(args, "timeout", strconv.FormatFloat(left.Seconds(), 'f', 3, 64))
+	}
+	args = append(args, "du", "-0xS", "-B1", "--")
+	cmd := exec.CommandContext(ctx, "sudo", append(args, paths...)...)
+	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	var sum int64
+	for line := range strings.SplitSeq(stdout.String(), "\x00") {
+		field, _, whole := strings.Cut(line, "\t")
+		if !whole {
+			continue // конец вывода или строка, на которой du оборвали
+		}
+		size, parseErr := strconv.ParseInt(field, 10, 64)
+		if parseErr != nil {
+			return sum, fmt.Errorf("sudo du: строка %q: %w", line, parseErr)
+		}
+		sum += size
+	}
+	switch {
+	case ctx.Err() != nil:
+		return sum, ctx.Err()
+	case err != nil && !onlyVanished(stderr.String()):
+		return sum, fmt.Errorf("sudo du: %w: %s", err, strings.TrimSpace(stderr.String()))
+	case err == nil && stdout.Len() == 0: // пустая папка — это строка с нулём
+		return 0, errors.New("sudo du: пустой ответ")
+	}
+	return sum, nil
+}
+
+// onlyVanished — du жаловался только на файлы, исчезнувшие за время обхода: итог он всё равно напечатал.
+func onlyVanished(stderr string) bool {
+	lines := strings.Split(strings.TrimSpace(stderr), "\n")
+	return !slices.ContainsFunc(lines, func(line string) bool { return !strings.HasSuffix(line, ": No such file or directory") })
 }

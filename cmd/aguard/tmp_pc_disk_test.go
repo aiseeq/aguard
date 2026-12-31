@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -225,5 +226,83 @@ func TestTmpPCDiskLetterWithoutSizesAfterNoAnswer(t *testing.T) {
 	}
 	if want := []int64{100, 0, 0, 40, 100}; !slices.Equal(got, want) {
 		t.Fatalf("пороги размеров = %v, ждали %v", got, want)
+	}
+}
+
+// Папки Docker открыты только root: их размер даёт sudo du, а посчитанное обходом остаётся: du -x не зашёл бы в подтома
+// btrfs рядом с закрытой папкой (pc-disk-docker-folders-1231).
+func TestFolderSizesAsksRootWhereDenied(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root прочитает любую папку")
+	}
+	const own = 1 << 20
+	root, bin := t.TempDir(), t.TempDir()
+	mixed, docker := filepath.Join(root, "cache"), filepath.Join(root, "docker")
+	closed := filepath.Join(mixed, "closed")
+	if err := os.MkdirAll(mixed, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(os.Mkdir(closed, 0), os.Mkdir(docker, 0), os.WriteFile(filepath.Join(mixed, "own"), make([]byte, own), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	const total = `printf '20000000\t%s/sub\00030000000\t%s\000' "$8" "$8"`
+	for _, c := range []struct {
+		name, script string
+		bytes        int64
+		err          string
+	}{
+		{"посчитал", `case "$1 $2 $4 $5 $6 $7 $8" in "-n timeout du -0xS -B1 -- ` + closed + `"|"-n timeout du -0xS -B1 -- ` + docker + `") ` + total + `;; *) exit 9;; esac`, 50000000, ""},
+		{"файл исчез", total + `; echo "du: cannot access 'x': No such file or directory" >&2; exit 1`, 50000000, ""},
+		{"исчезло всё", `echo "du: cannot access 'x': No such file or directory" >&2; exit 1`, 0, ""},
+		{"пустая папка", `printf '0\t%s\000' "$8"`, 0, ""},
+		{"прочитал не всё", total + `; echo "du: cannot read directory 'x': Input/output error" >&2; exit 1`, 50000000, "Input/output error"},
+		{"оборвали", total + `; printf 777; exit 124`, 50000000, "exit status 124"},
+		{"sudo отказал", `echo "sudo: a password is required" >&2; exit 1`, 0, "a password is required"},
+		{"молча упал", `exit 1`, 0, "sudo du"},
+		{"пустой ответ", `exit 0`, 0, "пустой ответ"},
+		{"чужой ответ", `printf 'чужое\tx\000'`, 0, "чужое"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(bin, "sudo"), []byte("#!/bin/sh\n"+c.script+"\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			got, err := folderSizes(context.Background(), []string{root}, time.Minute)
+			if err != nil || len(got) != 2 {
+				t.Fatalf("папки: %+v %v", got, err)
+			}
+			for _, f := range got {
+				want := c.bytes
+				if f.Path == mixed {
+					want += own
+				}
+				if f.Bytes < want || f.Bytes > want+own/2 {
+					t.Errorf("%s: %d байт, ждали около %d", f.Path, f.Bytes, want)
+				}
+				if (f.Err == "") != (c.err == "") || !strings.Contains(f.Err, c.err) || c.err != "" && !strings.Contains(f.Err, "permission denied") {
+					t.Errorf("%s: ошибка %q, ждали %q", f.Path, f.Err, c.err)
+				}
+			}
+		})
+	}
+}
+
+func TestPCDiskMessageFoldsSmallFolders(t *testing.T) {
+	c := &policy.PCDiskConfig{Path: "/mnt/agents", Low: policy.Size(100 * testGB), Urgent: policy.Size(40 * testGB)}
+	d := &tmpexport.Disk{Free: 50 * testGB, Used: 900 * testGB}
+	for i := range pcDiskListed + 3 {
+		d.Folders = append(d.Folders, tmpexport.Folder{Path: fmt.Sprintf("/a/%02d", i), Bytes: 2 * testGB})
+	}
+	msg := pcDiskMessage(c, "pc", d, pcDiskLow)
+	if !strings.Contains(msg, "/a/19 — ") || strings.Contains(msg, "/a/20") || !strings.Contains(msg, "- остальные записи (3) — 6.0 ГБ\n") {
+		t.Errorf("свёртка: %s", msg)
+	}
+	d.Folders[pcDiskListed].Err = "вышел срок 45s"
+	if msg = pcDiskMessage(c, "pc", d, pcDiskLow); !strings.Contains(msg, "6.0 ГБ, из них посчитаны не целиком: 1\n") {
+		t.Errorf("недосчитанные в свёртке не видны: %s", msg)
+	}
+	d.Folders = d.Folders[:pcDiskListed]
+	if msg = pcDiskMessage(c, "pc", d, pcDiskLow); strings.Contains(msg, "остальные") {
+		t.Errorf("лишняя строка: %s", msg)
 	}
 }
