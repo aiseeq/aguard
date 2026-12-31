@@ -304,7 +304,7 @@ func spinnerMachine(t *testing.T) (*app, *cpuHost, cpuwatch.Config, time.Time, *
 	write(filepath.Join(dir, "environ"), "CLAUDE_PID=0\x00")
 	write(filepath.Join(dir, "cmdline"), "\x00")
 	write(filepath.Join(dir, "io"), "rchar: 15360\nwchar: 0\n")
-	write(filepath.Join(dir, "task", "501", "stat"), "501 (pipe-reader) R 1 2 3\n")
+	write(filepath.Join(dir, "task", "501", "stat"), "501 (pipe-reader) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19\n")
 	h := &cpuHost{root: root, state: filepath.Join(t.TempDir(), "local.json"), win: cpuwatch.Host{Name: cpuwatch.HostLocal}}
 	cfg := cpuwatch.Default(a.home)
 	cfg.Mode = cpuwatch.ModeLog

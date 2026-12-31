@@ -425,3 +425,21 @@ func TestTmpPCCleansOnlyInAlert(t *testing.T) {
 		t.Fatal("PC не задан, а его спросили")
 	}
 }
+
+// Сессию продолжили из другой папки: папку даёт последний изменённый транскрипт, где бы в нём ни стояла запись с cwd.
+func TestTmpPCTranscriptCwd(t *testing.T) {
+	const id = "33333333-cccc"
+	projects := t.TempDir()
+	older, newer := filepath.Join(projects, "-a", id+".jsonl"), filepath.Join(projects, "-b", id+".jsonl")
+	cpuWrite(t, older, `{"cwd":"/old"}`+"\n")
+	cpuWrite(t, newer, strings.Repeat("{}\n", 60)+`{"cwd":"/new"}`+"\n")
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(older, past, past); err != nil {
+		t.Fatal(err)
+	}
+	for asked, want := range map[string]string{id: "/new", "44444444-dddd": "", "*": "", "": ""} {
+		if got, err := transcriptCwd(projects, asked); err != nil || got != want {
+			t.Errorf("%q: %q, %v, ждали %q", asked, got, err, want)
+		}
+	}
+}

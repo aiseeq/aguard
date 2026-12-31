@@ -148,7 +148,7 @@ func boxProc(t *testing.T, root, cgroup string, clients []boxClient) {
 			state = "R"
 		}
 		for tid := pid; tid < pid+max(threads, 1); tid++ {
-			write(t, filepath.Join(dir, "task", fmt.Sprint(tid), "stat"), fmt.Sprintf("%d (%s) %s 1 2 3\n", tid, comm, state))
+			write(t, filepath.Join(dir, "task", fmt.Sprint(tid), "stat"), fmt.Sprintf("%d (%s) %s 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19\n", tid, comm, state))
 		}
 		write(t, filepath.Join(dir, "comm"), comm+"\n")
 		write(t, filepath.Join(dir, "cgroup"), "0::"+cgroup+"\n")

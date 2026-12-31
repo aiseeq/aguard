@@ -115,7 +115,7 @@ func TestEndedScopeReachesProjectDay(t *testing.T) {
 	cfg := config.Default(a.home)
 	cfg.Cpu.Mode = cpuwatch.ModeLog
 	cfg.IO.Owners = map[string]string{"one.service": "demo-master"}
-	tree := filepath.Join(a.home, ".cache/worktrees/demo/run")
+	tree := filepath.Join(a.home, ".cache/worktrees/demo/run%1")
 	cpuWrite(t, filepath.Join(a.home, "git/demo/README"), "")
 	cpuWrite(t, filepath.Join(tree, ".git"), "gitdir: "+a.home+"/git/demo/.git/worktrees/run\n")
 	base, root, bin := pcSnapshot(t, "empty", 1), t.TempDir(), t.TempDir()
@@ -126,7 +126,7 @@ func TestEndedScopeReachesProjectDay(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, "sys/block"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	cpuWrite(t, filepath.Join(root, "runtime/systemd/transient/worker-live.scope"), "[Unit]\nDescription=worker pc tree="+tree+" go\n")
+	cpuWrite(t, filepath.Join(root, "runtime/systemd/transient/worker-live.scope"), "[Unit]\nDescription=worker pc tree="+strings.ReplaceAll(tree, "%", "%%")+" go\n")
 	a.cgroupDir = groups
 	a.cpuHosts(&cfg.Cpu)[0].root = filepath.Join(root, "proc")
 	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.Local)

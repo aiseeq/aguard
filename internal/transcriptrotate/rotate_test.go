@@ -510,3 +510,12 @@ func TestChangedBeforeOpenClosesDescriptor(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionPathIDEitherCase(t *testing.T) {
+	const id = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
+	for kind, path := range map[string]string{"claude": "/p/" + id + ".jsonl", "sub": "/p/" + id + "/subagents/agent-a1.jsonl"} {
+		if got := sessionPathID(transcriptdb.File{Kind: kind, Path: path}); !got.valid || got.id != id {
+			t.Errorf("%s: %+v", kind, got)
+		}
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/unitname"
 	"github.com/aiseeq/akit/v2/pressure"
 )
 
@@ -82,7 +83,7 @@ func liveTickets(answer []byte) (queued, sent int, err error) {
 			continue
 		}
 		queued++
-		if SentScope(wait.Scope) {
+		if SentScope(unitname.Description(wait.Scope)) {
 			sent++
 		}
 	}

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/policy"
+	"github.com/aiseeq/aguard/internal/unitname"
 	"github.com/aiseeq/akit/v2/atomicfile"
 	"github.com/aiseeq/akit/v2/secretmask"
 )
@@ -95,7 +96,8 @@ const sessionLookup = `l=''
 	esac
 `
 
-// workerDescLookup — подпись области worker из $worker_scope в $worker_desc: в ней номер задания или дерево.
+// workerDescLookup — подпись области worker из $worker_scope в $worker_desc: в ней номер задания или дерево. Строка из файла как
+// есть, удвоенный % снимает разбор ответа (unitname.Description); так же в RemoteScript.
 const workerDescLookup = `worker_desc=$(sed -n 's/^Description=//p' "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/systemd/transient/$worker_scope" 2>/dev/null | tr '\t\n' '  ')`
 
 // StrayScript — один замер машины: свои процессы и подробности тех, чей родитель — init или systemd --user, кроме служб
@@ -187,7 +189,7 @@ func parseDetails(s string) ([]Detail, error) {
 		if len(f) != 9 {
 			return nil, fmt.Errorf("замер процессов: строка %q", l)
 		}
-		d := Detail{Cgroup: f[2], Cwd: f[3], SSH: f[5], Cmd: f[6], WorkerDesc: strings.TrimSpace(f[8])}
+		d := Detail{Cgroup: f[2], Cwd: f[3], SSH: f[5], Cmd: f[6], WorkerDesc: unitname.Description(strings.TrimSpace(f[8]))}
 		var err error
 		if d.Pid, err = strconv.Atoi(f[0]); err != nil {
 			return nil, fmt.Errorf("замер процессов: %q: %w", l, err)

@@ -939,7 +939,7 @@ func scratchOwner(d selinux.Denial) session.Scratchpad {
 // scratchSession — живая сессия с временной папкой pad; пусто — такой нет.
 func scratchSession(pad session.Scratchpad, alive map[string]session.Info) string {
 	for _, name := range slices.Sorted(maps.Keys(alive)) {
-		if s := alive[name].SessionID; s != "" && (s == pad.ID || session.ScratchpadNumber(s) == pad.Number) {
+		if s := alive[name].SessionID; s != "" && pad.Of(s) {
 			return name
 		}
 	}

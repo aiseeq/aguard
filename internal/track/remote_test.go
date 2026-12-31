@@ -70,6 +70,13 @@ func TestRemoteScopeMemory(t *testing.T) {
 	if got := r.remoteOwner(owner); got != nil {
 		t.Fatalf("unknown scope: %+v", got)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "y.scope"), []byte("[Unit]\nDescription=worker pc tree=/h/git/a%%b\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	owner.Proc.Cgroup = "/y.scope"
+	if got := r.remoteOwner(owner); got == nil || got.Scope != "worker pc tree=/h/git/a%b" {
+		t.Fatalf("doubled percent: %+v", got)
+	}
 }
 
 // Общее соединение ssh кладёт команды разных сессий в один session-N.scope: ушедшему процессу чужой номер не достаётся,

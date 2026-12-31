@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/aiseeq/aguard/internal/record"
+	"github.com/aiseeq/aguard/internal/unitname"
 	"github.com/aiseeq/akit/v2/proc"
 	"golang.org/x/sys/unix"
 )
@@ -78,7 +79,7 @@ func (r *Resolver) remoteScopeData(cg string, result *record.Remote) {
 		if b, err := os.ReadFile(filepath.Join(runtime, "systemd/transient", scope)); err == nil {
 			for line := range strings.SplitSeq(string(b), "\n") {
 				if v, ok := strings.CutPrefix(line, "Description="); ok && (strings.HasPrefix(v, "worker job ") || strings.HasPrefix(v, "worker pc ")) {
-					cached.Scope = v
+					cached.Scope = unitname.Description(v)
 					break
 				}
 			}

@@ -1,10 +1,10 @@
 package disk
 
 import (
+	"bytes"
 	"cmp"
 	"fmt"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -117,8 +117,17 @@ func (f *Facts) AddScratchpads(pads session.Scratchpads) {
 	}
 }
 
-// copyName — имя файла транскрипта Claude Code: сессия (uuid) или суб-агент.
-var copyName = regexp.MustCompile(`^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|agent-[0-9a-f]+)\.jsonl$`)
+// isCopy — имя файла транскрипта Claude Code: сессия или суб-агент.
+func isCopy(name []byte) bool {
+	stem, ok := bytes.CutSuffix(name, []byte(".jsonl"))
+	if !ok {
+		return false
+	}
+	if agent, ok := bytes.CutPrefix(stem, []byte("agent-")); ok {
+		return len(agent) > 0 && len(bytes.Trim(agent, "0123456789abcdef")) == 0
+	}
+	return session.IsID(string(stem))
+}
 
 // isScratchpad — путь — scratchpad сессии: …/claude-tmp/claude-<uid>/<папка проекта>/<сессия>
 // или …/claude-tmp/claude-<uid>/s/<N>.

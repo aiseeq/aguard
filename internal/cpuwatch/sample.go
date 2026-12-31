@@ -29,6 +29,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aiseeq/aguard/internal/unitname"
 	"github.com/aiseeq/akit/v2/pressure"
 	"github.com/aiseeq/akit/v2/proc"
 )
@@ -374,7 +375,7 @@ func isPid(name string) bool {
 	return true
 }
 
-// runnable — сколько потоков процесса в состоянии R (поле после последней «)» в task/<tid>/stat). Процесс или поток
+// runnable — сколько потоков процесса в состоянии R по task/<tid>/stat. Процесс или поток
 // ушёл во время чтения — их потоки не считаются.
 func runnable(taskDir string) (int, error) {
 	ents, err := os.ReadDir(taskDir)
@@ -390,8 +391,15 @@ func runnable(taskDir string) (int, error) {
 		if err != nil {
 			return n, err
 		}
-		if i := bytes.LastIndexByte(b, ')'); i >= 0 && i+2 < len(b) && b[i+2] == 'R' {
-			n++
+		if len(b) == 0 { // поток ушёл
+			continue
+		}
+		if err := proc.ScanStat(b, func(st proc.StatRecord) {
+			if st.State == 'R' {
+				n++
+			}
+		}); err != nil {
+			return n, fmt.Errorf("поток %s: %w", e.Name(), err)
 		}
 	}
 	return n, nil
@@ -616,7 +624,7 @@ func parseRemoteTask(line string) (Task, error) {
 	}
 	t.Comm, t.Cgroup, t.SSH = f[2], f[3], f[5]
 	t.Cwd, t.GraftKind, t.RemoteRoot = f[12], strings.TrimSpace(f[13]), strings.TrimSpace(f[14])
-	description := strings.TrimSpace(f[15])
+	description := unitname.Description(strings.TrimSpace(f[15]))
 	t.RemoteJobID, _, _ = WorkerScopeJob(description)
 	t.RemoteTree = WorkerScopeTree(description)
 	if t.Claude, err = claudePid(f[4]); err != nil {

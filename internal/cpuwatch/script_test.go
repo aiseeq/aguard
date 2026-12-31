@@ -133,7 +133,7 @@ func TestRemoteGraftHeavySnapshotOwners(t *testing.T) {
 		pidNum, _ := strconv.Atoi(pid)
 		wantCwd[pidNum] = cwd
 		write(t, filepath.Join(runtimeDir, scope), "sc2go:test:lines\n")
-		write(t, filepath.Join(p, pid, "task", pid, "stat"), pid+" (lines.test) R 1 2 3")
+		write(t, filepath.Join(p, pid, "task", pid, "stat"), pid+" (lines.test) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19")
 		write(t, filepath.Join(p, pid, "comm"), "lines.test\n")
 		cgroup := "0::/user.slice/app-graft.slice/" + scope
 		if i == 0 {
@@ -179,7 +179,7 @@ func TestRemoteGraftHeavySnapshotWithoutKindUsesCwd(t *testing.T) {
 	write(t, filepath.Join(p, "uptime"), "7200.00 100.00\n")
 	home := t.TempDir()
 	pid, scope, cwd := "429523", "graft-heavy-429523.scope", filepath.Join(home, "git/sc2go/bot/lines")
-	write(t, filepath.Join(p, pid, "task", pid, "stat"), pid+" (lines.test) R 1 2 3")
+	write(t, filepath.Join(p, pid, "task", pid, "stat"), pid+" (lines.test) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19")
 	write(t, filepath.Join(p, pid, "comm"), "lines.test\n")
 	write(t, filepath.Join(p, pid, "cgroup"), "0::/user.slice/app-graft.slice/"+scope+"\n")
 	write(t, filepath.Join(p, pid, "stat"), pid+" (lines.test) R 1 2 3 4 5 6 7 8 9 10 1200 300 15 16 17 18 19 20 1000\n")
@@ -268,7 +268,7 @@ func TestRemoteGraftHeavyLFcwdDoesNotBreakNeighbor(t *testing.T) {
 		{"41", "/app-graft.slice/graft-heavy-41.scope", home + "/git/bad\nname"},
 		{"42", "/app-graft.slice/graft-heavy-42.scope", home + "/git/sc2go"},
 	} {
-		write(t, filepath.Join(p, item.pid, "task", item.pid, "stat"), item.pid+" (task) R 1 2 3")
+		write(t, filepath.Join(p, item.pid, "task", item.pid, "stat"), item.pid+" (task) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19")
 		write(t, filepath.Join(p, item.pid, "comm"), "task\n")
 		write(t, filepath.Join(p, item.pid, "cgroup"), "0::"+item.cgroup+"\n")
 		write(t, filepath.Join(p, item.pid, "stat"), item.pid+" (task) R 1 2 3 4 5 6 7 8 9 10 1 1 1 1 1 1 1 1 100\n")
@@ -348,7 +348,7 @@ func TestRemoteGraftHeavyScriptToRecipients(t *testing.T) {
 					}
 					cgroup := "/user.slice/app-graft.slice/" + scope
 					for tid := 0; tid < counts[i]; tid++ {
-						write(t, filepath.Join(p, fmt.Sprint(pid), "task", fmt.Sprint(pid+tid), "stat"), fmt.Sprintf("%d (lines.test) R 1 2 3\n", pid+tid))
+						write(t, filepath.Join(p, fmt.Sprint(pid), "task", fmt.Sprint(pid+tid), "stat"), fmt.Sprintf("%d (lines.test) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19\n", pid+tid))
 					}
 					write(t, filepath.Join(p, fmt.Sprint(pid), "comm"), "lines.test\n")
 					write(t, filepath.Join(p, fmt.Sprint(pid), "cgroup"), "0::"+cgroup+"\n")
@@ -368,7 +368,7 @@ func TestRemoteGraftHeavyScriptToRecipients(t *testing.T) {
 					pid := 700001 + 100*i
 					base := filepath.Join(p, fmt.Sprint(pid))
 					for tid := pid; tid < pid+threads; tid++ {
-						write(t, filepath.Join(base, "task", fmt.Sprint(tid), "stat"), fmt.Sprintf("%d (idle) R 1 2 3\n", tid))
+						write(t, filepath.Join(base, "task", fmt.Sprint(tid), "stat"), fmt.Sprintf("%d (idle) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19\n", tid))
 					}
 					write(t, filepath.Join(base, "comm"), "idle\n")
 					write(t, filepath.Join(base, "cgroup"), "0::/system.slice/unowned.service\n")
@@ -624,7 +624,7 @@ func TestRemoteScriptReadsOnlyExactWorkerDescription(t *testing.T) {
 		{"worker-aguard.41c8bad4ec6c421b-command.scope", "Description=worker pc tree=/home/aisee/git/aguard command\n"},
 	} {
 		pid := 51 + i
-		write(t, filepath.Join(p, fmt.Sprint(pid), "task", fmt.Sprint(pid), "stat"), fmt.Sprintf("%d (worker) R 1 2 3\n", pid))
+		write(t, filepath.Join(p, fmt.Sprint(pid), "task", fmt.Sprint(pid), "stat"), fmt.Sprintf("%d (worker) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19\n", pid))
 		write(t, filepath.Join(p, fmt.Sprint(pid), "comm"), "worker\n")
 		write(t, filepath.Join(p, fmt.Sprint(pid), "cgroup"), "0::/user.slice/"+tc.scope+"\n")
 		write(t, filepath.Join(p, fmt.Sprint(pid), "stat"), fmt.Sprintf("%d (worker) R 1 2 3 4 5 6 7 8 9 10 1 1 1 1 1 1 1 1 100\n", pid))
@@ -717,7 +717,7 @@ func TestRemoteScriptFindsGitRootBeforeSanitizingTab(t *testing.T) {
 	write(t, filepath.Join(p, "stat"), "cpu 1\ncpu0 1\nprocs_running 1\n")
 	write(t, filepath.Join(p, "loadavg"), "1 1 1 1/1 1\n")
 	write(t, filepath.Join(p, "uptime"), "100 0\n")
-	write(t, filepath.Join(p, fmt.Sprint(pid), "task", fmt.Sprint(pid), "stat"), "41 (task) R 1 2 3\n")
+	write(t, filepath.Join(p, fmt.Sprint(pid), "task", fmt.Sprint(pid), "stat"), "41 (task) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19\n")
 	write(t, filepath.Join(p, fmt.Sprint(pid), "comm"), "task\n")
 	write(t, filepath.Join(p, fmt.Sprint(pid), "cgroup"), "0::/app-graft.slice/"+scope+"\n")
 	write(t, filepath.Join(p, fmt.Sprint(pid), "stat"), "41 (task) R 1 2 3 4 5 6 7 8 9 10 1 1 1 1 1 1 1 1 100\n")
@@ -754,7 +754,7 @@ func TestRemoteScriptCgroupScopeMatchDoesNotExpandGlobs(t *testing.T) {
 	write(t, filepath.Join(p, "stat"), "cpu 1\ncpu0 1\nprocs_running 1\n")
 	write(t, filepath.Join(p, "loadavg"), "1 1 1 1/1 1\n")
 	write(t, filepath.Join(p, "uptime"), "100 0\n")
-	write(t, filepath.Join(p, fmt.Sprint(pid), "task", fmt.Sprint(pid), "stat"), "42 (task) R 1 2 3\n")
+	write(t, filepath.Join(p, fmt.Sprint(pid), "task", fmt.Sprint(pid), "stat"), "42 (task) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19\n")
 	write(t, filepath.Join(p, fmt.Sprint(pid), "comm"), "task\n")
 	write(t, filepath.Join(p, fmt.Sprint(pid), "cgroup"), "0::/app-graft.slice/graft-heavy-[42].scope\n")
 	write(t, filepath.Join(p, fmt.Sprint(pid), "stat"), "42 (task) R 1 2 3 4 5 6 7 8 9 10 1 1 1 1 1 1 1 1 100\n")
@@ -787,14 +787,14 @@ func TestRemoteScript(t *testing.T) {
 	write(t, filepath.Join(p, "uptime"), "7200.00 100.00\n")
 	stat := "R 1 2 3 4 5 6 7 8 9 10 1200 300 15 16 17 18 19 20 1000"
 	write(t, filepath.Join(p, "10", "stat"), "10 (go x) "+stat+"\n")
-	write(t, filepath.Join(p, "10", "task", "1001", "stat"), "1001 (go x) R 1 2 3")
-	write(t, filepath.Join(p, "10", "task", "1002", "stat"), "1002 (go x) S 1 2 3")
+	write(t, filepath.Join(p, "10", "task", "1001", "stat"), "1001 (go x) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19")
+	write(t, filepath.Join(p, "10", "task", "1002", "stat"), "1002 (go x) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19")
 	write(t, filepath.Join(p, "10", "comm"), "go\tx\n")
 	write(t, filepath.Join(p, "10", "cgroup"), "1:name=systemd:/old\n0::"+userSlice+"/app.slice/farm-x.0123456789abcdef.scope\n")
 	write(t, filepath.Join(p, "10", "environ"), "A=1\x00CLAUDE_PID=77\x00SSH_CONNECTION=10.0.0.1 40000 10.0.0.2 22\x00")
 	write(t, filepath.Join(p, "10", "io"), "rchar: 100\nwchar: 200\n")
 	write(t, filepath.Join(p, "10", "cmdline"), strings.Repeat("x", 350)+"\x00"+strings.Repeat("y", 100))
-	write(t, filepath.Join(p, "11", "task", "1101", "stat"), "1101 (idle) S 1 2 3")
+	write(t, filepath.Join(p, "11", "task", "1101", "stat"), "1101 (idle) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19")
 	write(t, filepath.Join(p, "11", "comm"), "idle\n")
 
 	sample, err := ParseRemote(runScript(t, root, "tasks"), time.Now())

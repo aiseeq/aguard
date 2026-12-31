@@ -65,7 +65,7 @@ func makeProc(t *testing.T, procs map[string]fakeProc) string {
 	for pid, p := range procs {
 		for i, st := range p.states {
 			tid := pid + "0" + string(rune('0'+i))
-			write(t, filepath.Join(root, pid, "task", tid, "stat"), tid+" ("+p.comm+") "+string(st)+" 1 2 3")
+			write(t, filepath.Join(root, pid, "task", tid, "stat"), tid+" ("+p.comm+") "+string(st)+" 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19")
 		}
 		write(t, filepath.Join(root, pid, "comm"), p.comm+"\n")
 		write(t, filepath.Join(root, pid, "cgroup"), "0::"+p.cgroup+"\n")

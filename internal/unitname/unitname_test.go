@@ -41,3 +41,13 @@ func TestIsCommandScope(t *testing.T) {
 		}
 	}
 }
+
+func TestDescription(t *testing.T) {
+	for raw, want := range map[string]string{
+		"worker pc tree=/h/git/a%%b": "/h/git/a%b", "worker pc tree=/h/%%%%": "/h/%%", "worker pc tree=/h": "/h",
+	} {
+		if got := Description(raw); got != "worker pc tree="+want {
+			t.Errorf("%q: %q", raw, got)
+		}
+	}
+}

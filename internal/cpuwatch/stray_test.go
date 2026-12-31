@@ -626,11 +626,11 @@ func TestStrayKeyIdentity(t *testing.T) {
 
 // Битая строка замера — ошибка, не тишина: иначе сломанный ps выглядел бы как «процессов нет» и снимал отметки.
 func TestParseStraysLogin(t *testing.T) {
-	_, ds, err := ParseStrays([]byte("##procs\n 7 1 7200 0 bash\n8 1 7200 0 bash\n##strays\n7\t1\t/c\t/w\t\t\tcmd\t3600\t\n8\t1\t/c\t/w\t\t\tcmd\t\tworker pc tree=/w/t \n##end\n"))
+	_, ds, err := ParseStrays([]byte("##procs\n 7 1 7200 0 bash\n8 1 7200 0 bash\n##strays\n7\t1\t/c\t/w\t\t\tcmd\t3600\t\n8\t1\t/c\t/w\t\t\tcmd\t\tworker pc tree=/w/a%%b \n##end\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !ds[0].Login || ds[0].LoginAge != time.Hour || ds[1].Login || ds[1].WorkerDesc != "worker pc tree=/w/t" {
+	if !ds[0].Login || ds[0].LoginAge != time.Hour || ds[1].Login || ds[1].WorkerDesc != "worker pc tree=/w/a%b" {
 		t.Fatalf("%+v", ds)
 	}
 }

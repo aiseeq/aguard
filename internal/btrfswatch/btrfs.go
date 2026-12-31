@@ -187,6 +187,7 @@ func readFS(root, uuid string) (FS, error) {
 	return f, nil
 }
 
+// isUUID — UUID файловой системы, а не сессии: правило session.IsID (akit) об id сессий Claude Code и может измениться вместе с ними.
 func isUUID(s string) bool {
 	if len(s) != 36 {
 		return false

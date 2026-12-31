@@ -1,12 +1,11 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/akit/v2/atomicfile"
+	"github.com/aiseeq/akit/v2/session"
 
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/cpuwatch"
@@ -425,35 +425,17 @@ func (o *tmpPCOwners) session(id string) (master, cwd string) {
 	return master, cwd
 }
 
-// transcriptCwd — папка сессии из первых строк её транскрипта; транскрипта нет — пусто.
+// transcriptCwd — папка сессии по её транскрипту; транскрипта нет — пусто.
 func transcriptCwd(projects, id string) (string, error) {
-	if projects == "" || strings.ContainsAny(id, `/*?[\`) {
+	if projects == "" || id == "" || strings.ContainsAny(id, `/*?[\`) {
 		return "", nil
 	}
-	found, err := filepath.Glob(filepath.Join(projects, "*", id+".jsonl"))
-	if err != nil || len(found) == 0 {
-		return "", err
+	t, err := session.Describe(projects, id)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
 	}
-	f, err := os.Open(found[0])
 	if err != nil {
-		return "", fmt.Errorf("транскрипт сессии: %w", err)
+		return "", fmt.Errorf("папка сессии: %w", err)
 	}
-	defer f.Close()
-	r := bufio.NewReader(f)
-	for range 50 {
-		line, err := r.ReadBytes('\n')
-		var rec struct {
-			Cwd string `json:"cwd"`
-		}
-		if json.Unmarshal(line, &rec) == nil && rec.Cwd != "" {
-			return rec.Cwd, nil
-		}
-		if errors.Is(err, io.EOF) {
-			return "", nil // папки в файле нет
-		}
-		if err != nil {
-			return "", fmt.Errorf("транскрипт сессии: %w", err)
-		}
-	}
-	return "", nil
+	return t.Cwd, nil
 }

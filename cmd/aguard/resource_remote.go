@@ -11,6 +11,7 @@ import (
 
 	"github.com/aiseeq/aguard/internal/cpuwatch"
 	"github.com/aiseeq/aguard/internal/resourcedays"
+	"github.com/aiseeq/aguard/internal/unitname"
 )
 
 // Append to the first load request only. Even a failed collector leaves the
@@ -70,7 +71,7 @@ def visit(path, key):
             data = optional(runtime/'systemd/transient'/unit) or ''
             for line in data.splitlines():
                 if line.startswith(('Description=worker job ', 'Description=worker pc tree=')):
-                    hints[key] = dict(Description=line.split('=',1)[1].replace('%%', '%')) # systemd удваивает % в файле unit
+                    hints[key] = dict(Description=line.split('=',1)[1])
                     break
         if path.stat().st_ino != inode:
             return
@@ -162,6 +163,10 @@ func (m *resourceMonitor) parsePC(section []byte, warn func(string, error)) erro
 	}
 	if wire.Hints == nil {
 		wire.Hints = map[string]resourceHint{}
+	}
+	for path, hint := range wire.Hints {
+		hint.Description = unitname.Description(hint.Description)
+		wire.Hints[path] = hint
 	}
 	for unit, end := range s.Ended { // ключ без пути: области, прожившей меньше шага, в дереве не было
 		wire.Hints[unit] = resourceHint{Description: end.Description}

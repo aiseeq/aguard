@@ -267,7 +267,7 @@ type Usage struct {
 	Changed      time.Time
 	Unread       int
 	Err          error
-	Copies       int64 // копии транскриптов Claude Code (copyName) по st_blocks
+	Copies       int64 // копии транскриптов Claude Code (isCopy) по st_blocks
 	Fiemaps      int64 // файлов, измеренных по экстентам
 }
 
@@ -389,7 +389,7 @@ func measure(ctx context.Context, path string, seen map[inode]bool, buf *fiemapB
 		if parent == "" { // корень обхода: name — весь путь, копию узнаём по последнему имени
 			base = []byte(filepath.Base(string(name)))
 		}
-		if copyName.Match(base) {
+		if isCopy(base) {
 			u.Copies += st.Blocks * 512
 		}
 		p := ""

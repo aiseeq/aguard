@@ -57,3 +57,7 @@ func IsCommandScope(unit string) bool {
 	_, ok := CommandScopeID(unit)
 	return ok
 }
+
+// Description is the text of a unit from the value of Description= in its file in systemd/transient: systemd doubles every
+// percent sign there. What `systemctl show` and the journal print is that text already.
+func Description(raw string) string { return strings.ReplaceAll(raw, "%%", "%") }

@@ -636,8 +636,11 @@ func TestSelinuxScratchpadSession(t *testing.T) {
 	const user, service = "unconfined_u:unconfined_r:container_t:s0", "system_u:system_r:system_dbusd_t:s0"
 	tmp := "/home/u/.cache/claude-tmp/claude-1000/"
 	alive := map[string]session.Info{"alpha-master": {SessionID: live}, "без-id": {}}
+	const upper = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
+	alive["upper-master"] = session.Info{SessionID: upper}
 	w := &selinuxWatch{a: &app{home: t.TempDir()}}
 	for _, c := range []struct{ name, context, target, key, owner, hint string }{
+		{"номер сессии заглавными", user, tmp + "-home-u-git-alpha/" + strings.ToLower(upper) + "/x", strings.ToLower(upper), "upper-master", "файл сессии upper-master"},
 		{"номер живой сессии", user, tmp + "s/" + session.ScratchpadNumber(live) + "/scratchpad/x", session.ScratchpadNumber(live), "alpha-master", "файл сессии alpha-master"},
 		{"номер умершей", user, tmp + "s/" + session.ScratchpadNumber(dead) + "/x", session.ScratchpadNumber(dead), "", ""},
 		{"прежняя раскладка, живая", user, tmp + "-home-u-git-alpha/" + live + "/x", live, "alpha-master", "файл сессии alpha-master"},

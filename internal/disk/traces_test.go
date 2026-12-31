@@ -587,3 +587,19 @@ func TestTraceLineHidesSecrets(t *testing.T) {
 		}
 	}
 }
+
+func TestIsCopy(t *testing.T) {
+	for name, want := range map[string]bool{
+		"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.jsonl": true,
+		"AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA.jsonl": true,
+		"agent-a1b2.jsonl":                           true,
+		"agent-.jsonl":                               false,
+		"agent-xyz.jsonl":                            false,
+		"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.json":  false,
+		"aaaaaaaa.jsonl":                             false,
+	} {
+		if got := isCopy([]byte(name)); got != want {
+			t.Errorf("%s: %v, ждали %v", name, got, want)
+		}
+	}
+}

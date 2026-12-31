@@ -287,8 +287,8 @@ func (p *pass) walk(ctx context.Context, files []transcriptdb.File) error {
 
 // visit checks one file; an error ends the pass, a failure of this file alone goes to the report.
 func (p *pass) visit(ctx context.Context, f *transcriptdb.File) error {
-	session := sessionPathID(*f)
-	if !session.valid {
+	named := sessionPathID(*f)
+	if !named.valid {
 		return nil
 	}
 	st, id, candidate, err := statCandidate(*f, p.now, p.age)
@@ -303,7 +303,7 @@ func (p *pass) visit(ctx context.Context, f *transcriptdb.File) error {
 		return nil
 	}
 	p.out.Summary.Candidates++
-	if reason := p.deferred(f, session.id, fileInodeKey(st), id); reason != nil {
+	if reason := p.deferred(f, named.id, fileInodeKey(st), id); reason != nil {
 		*reason++
 		return nil
 	}
@@ -451,7 +451,7 @@ func sessionPathID(f transcriptdb.File) sessionID {
 			return sessionID{}
 		}
 		id := strings.TrimSuffix(filepath.Base(f.Path), ".jsonl")
-		return sessionID{id: id, valid: isUUID(id)}
+		return sessionID{id: id, valid: session.IsID(id)}
 	}
 	if f.Kind == "sub" {
 		dir := filepath.Dir(f.Path)
@@ -460,24 +460,9 @@ func sessionPathID(f transcriptdb.File) sessionID {
 			return sessionID{}
 		}
 		id := filepath.Base(filepath.Dir(dir))
-		return sessionID{id: id, valid: isUUID(id)}
+		return sessionID{id: id, valid: session.IsID(id)}
 	}
 	return sessionID{valid: transcriptdb.IsCodexKind(f.Kind)}
-}
-
-func isUUID(id string) bool {
-	if len(id) != 36 || id[8] != '-' || id[13] != '-' || id[18] != '-' || id[23] != '-' {
-		return false
-	}
-	for i, r := range id {
-		if i == 8 || i == 13 || i == 18 || i == 23 {
-			continue
-		}
-		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
-			return false
-		}
-	}
-	return true
 }
 
 func statCandidate(f transcriptdb.File, now time.Time, age time.Duration) (os.FileInfo, identity, bool, error) {

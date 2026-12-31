@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -187,14 +186,14 @@ func cgroupInode(path string) (uint64, error) {
 	return st.Ino, nil
 }
 
-var containerScope = regexp.MustCompile(`^docker-([0-9a-f]{64})\.scope$`)
-
-// ContainerID — полный id контейнера из docker-<id>.scope; пусто — не контейнер.
+// ContainerID — полный id контейнера из docker-<id>.scope; пусто — не контейнер Docker. libpod-<id>.scope не берём: имена
+// контейнеров спрашиваем у docker ps, а Podman он не знает.
 func ContainerID(name string) string {
-	if m := containerScope.FindStringSubmatch(name); m != nil {
-		return m[1]
+	if !strings.HasPrefix(name, "docker-") {
+		return ""
 	}
-	return ""
+	id, _ := proc.ContainerID(name)
+	return id
 }
 
 func cpuDeltas(values, last map[string]int64, inodes, oldInodes map[string]uint64) map[string]int64 {

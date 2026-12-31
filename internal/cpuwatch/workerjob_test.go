@@ -1,6 +1,9 @@
 package cpuwatch
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestWorkerScopeTree(t *testing.T) {
 	for description, want := range map[string]string{
@@ -46,5 +49,13 @@ func TestAddAwaySkipsQuietAndEmptyMachines(t *testing.T) {
 	u.AddAway("pc2", UnderloadSample{Avg1: 3, Queued: 1, Sent: 1})
 	if u.Away != 5 || u.AwayLoad != "pc LA1 22.88, pc2 LA1 3.00" || u.Waiting() != 5 {
 		t.Fatalf("чужая очередь: %+v", u)
+	}
+}
+
+func TestRemoteTaskDescriptionPercent(t *testing.T) {
+	line := strings.Join([]string{"1", "7", "go", "/c", "", "", "100", "1", "1", "", "", "cmd", "/w", "", "", "worker pc tree=/h/git/a%%b"}, "\t")
+	task, err := parseRemoteTask(line)
+	if err != nil || task.RemoteTree != "/h/git/a%b" {
+		t.Fatalf("дерево %q, ошибка %v", task.RemoteTree, err)
 	}
 }

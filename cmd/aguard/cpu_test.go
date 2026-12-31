@@ -135,7 +135,7 @@ func writeCPUProcN(t *testing.T, root, cgroup string, count int) {
 		pid := 123 + i
 		dir := filepath.Join(root, "123")
 		tid := fmt.Sprint(pid)
-		cpuWrite(t, filepath.Join(dir, "task", tid, "stat"), tid+" (sh) R 1 2 3\n")
+		cpuWrite(t, filepath.Join(dir, "task", tid, "stat"), tid+" (sh) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19\n")
 	}
 	cpuWrite(t, filepath.Join(root, "123", "comm"), "sh\n")
 	cpuWrite(t, filepath.Join(root, "123", "cgroup"), "0::"+cgroup+"\n")
