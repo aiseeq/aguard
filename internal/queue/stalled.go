@@ -66,9 +66,8 @@ func ReadWork(t Ticket, now time.Time, main WorkCopy, branches ...WorkCopy) Work
 	for _, c := range branches {
 		w.Steps = append(w.Steps, headingSteps(c.Journal, now)...)
 	}
-	records, unmerged := workRecords(main, branches)
 	lastUnmerged := false // последний статус поставлен в ветке: tk ls читает основное дерево и его не видел
-	for _, r := range records {
+	for _, r := range workRecords(main, branches) {
 		at, err := time.ParseInLocation("2006-01-02 15:04", r.Stamp, now.Location())
 		if err != nil || at.After(now) {
 			continue
@@ -76,7 +75,7 @@ func ReadWork(t Ticket, now time.Time, main WorkCopy, branches ...WorkCopy) Work
 		by := r.Written()
 		if taskstate.ValidStatus(r.Status) {
 			w.statuses = append(w.statuses, statusChange{at: at, status: r.Status, author: by.Author})
-			lastUnmerged = unmerged[r.Line]
+			lastUnmerged = r.unmerged
 		}
 		if by.Author == "worker" {
 			if w.workerRecord(by.Text, at) {
@@ -84,7 +83,7 @@ func ReadWork(t Ticket, now time.Time, main WorkCopy, branches ...WorkCopy) Work
 			}
 			continue
 		}
-		if r.Status == "разблокирован" { // tk пишет сам, когда закрылся другой тикет
+		if r.byTK { // связь с другим тикетом: от имени того, кто дал команду о нём
 			continue
 		}
 		if by.Author == t.Master || by.Session == t.Master || by.Author == "graft" || workerWrote(t, by.Author) {
@@ -99,27 +98,31 @@ func ReadWork(t Ticket, now time.Time, main WorkCopy, branches ...WorkCopy) Work
 	return w
 }
 
-// workRecords — записи журнала из всех деревьев по времени; unmerged — строки, которых в основном дереве ещё нет. Без
-// них порядок записей остаётся таким, как в тикете.
-func workRecords(main WorkCopy, branches []WorkCopy) (records []taskstate.JournalRecord, unmerged map[string]bool) {
-	records = taskstate.JournalRecords(main.Body)
+type workRecord struct {
+	taskstate.JournalRecord
+	unmerged bool // в основном дереве записи ещё нет
+	byTK     bool // запись tk составил сам
+}
+
+// workRecords — записи журнала из всех деревьев по времени. Без невлитых записей порядок остаётся таким, как в тикете.
+// Своё tk узнаёт и по соседней записи, поэтому byTK считается до слияния, в журнале своего дерева.
+func workRecords(main WorkCopy, branches []WorkCopy) []workRecord {
+	var out []workRecord
 	known := map[string]bool{}
-	for _, r := range records {
-		known[r.Line] = true
-	}
-	unmerged = map[string]bool{}
-	for _, c := range branches {
-		for _, r := range taskstate.JournalRecords(c.Body) {
-			if !known[r.Line] {
-				known[r.Line], unmerged[r.Line] = true, true
-				records = append(records, r)
+	for i, c := range append([]WorkCopy{main}, branches...) {
+		records := taskstate.JournalRecords(c.Body)
+		for j, r := range records {
+			if i > 0 && known[r.Line] {
+				continue
 			}
+			known[r.Line] = true
+			out = append(out, workRecord{JournalRecord: r, unmerged: i > 0, byTK: taskstate.WrittenByTK(records, j)})
 		}
 	}
-	if len(unmerged) > 0 {
-		slices.SortStableFunc(records, func(a, b taskstate.JournalRecord) int { return cmp.Compare(a.Stamp, b.Stamp) })
+	if slices.ContainsFunc(out, func(r workRecord) bool { return r.unmerged }) {
+		slices.SortStableFunc(out, func(a, b workRecord) int { return cmp.Compare(a.Stamp, b.Stamp) })
 	}
-	return records, unmerged
+	return out
 }
 
 var workerRecordForm = regexp.MustCompile(`^worker (\d{4}-\d{4}-\S+): (.*)$`)

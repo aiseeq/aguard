@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"slices"
 	"time"
 
@@ -141,6 +142,9 @@ var journalLink = regexp.MustCompile(`[\w./-]*\bjournals/([\w.-]+)\.md`)
 // separateJournal — текст отдельного журнала тикета, если тикет на него ссылается: sc2go ведёт записи мастера в
 // docs/tasks-archive/journals/<slug>.md, в самом тикете их нет.
 func separateJournal(dir, slug, body string) (string, error) {
+	if !strings.Contains(body, "journals/"+slug+".md") { // выражение по всем тикетам sc2go занимало 1,5 с из 1,7
+		return "", nil
+	}
 	for _, m := range journalLink.FindAllStringSubmatch(body, -1) {
 		if m[1] != slug {
 			continue

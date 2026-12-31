@@ -91,6 +91,56 @@ func TestReadWorkAuthorWithColon(t *testing.T) {
 	}
 }
 
+// Записи, которые tk составил сам, о связи с другим тикетом, — не шаги, хотя подписаны мастером; его записка — шаг.
+func TestReadWorkSkipsRecordsOfTK(t *testing.T) {
+	now := at("2026-12-29T12:00:00+01:00")
+	const raised, renamed = "28 08:00 note — p-master: приоритет MED → HIGH: блокирует git/x/b", "28 08:00 переименован — p-master: 20261220-1000-MED-DO-a.md → 20261220-1000-HIGH-DO-a.md"
+	for _, c := range []struct {
+		step    bool
+		records []string
+	}{
+		{false, []string{"28 08:00 note — p-master: блокирует git/x/b"}},
+		{false, []string{"28 08:00 note — p-master: заблокирован b"}},
+		{false, []string{raised, renamed}},
+		{false, []string{"28 08:00 note — p-master: связь с b снята"}},
+		{false, []string{"28 08:00 note — p-master: заблокированный git/x/b закрыт, приоритет не менялся: понизь, если не нужен"}},
+		{false, []string{"28 08:00 note — p-master: заблокированный git/x/b понижен, приоритет не менялся: понизь, если не нужен"}},
+		{false, []string{"28 08:00 note — p-master: заблокированный b перенесён в SRV-12"}},
+		{false, []string{"28 08:00 note — p-master: блокирующий SRV-12 вне tk: подними в трекере"}},
+		{false, []string{"28 08:00 note — p-master: блокирующий git/x/b закрыт"}},
+		{false, []string{"28 08:00 разблокирован — p-master — git/x/b: закрыт"}},
+		{true, []string{"28 08:00 note — p-master: проверил, блокирует git/x/b только замер"}},
+		{true, []string{"28 08:00 note — p-master: заблокирован b, пока делаю вторую часть"}},
+		{true, []string{"28 08:00 note — p-master: блокирует git/x/b\n  разобрал, чем именно"}},
+		{true, []string{renamed}},
+	} {
+		records := append([]string{"27 13:51 note — p-master: шаг"}, c.records...)
+		w := stallFile(stallTicket("a", "HIGH", "DO"), now, records...)
+		if got := len(w.Steps) > 1; got != c.step {
+			t.Errorf("%q: шаг %v, нужно %v", c.records, got, c.step)
+		}
+	}
+}
+
+// Подъём приоритета и переименование узнаются в паре и тогда, когда они лежат в ветке, а в основном дереве есть запись
+// той же минуты.
+func TestReadWorkTKPairInBranch(t *testing.T) {
+	now := at("2026-12-29T12:00:00+01:00")
+	body := func(lines ...string) WorkCopy {
+		return WorkCopy{Body: "# Дело\n\n## Журнал\n- 2026-12-" + strings.Join(lines, "\n- 2026-12-") + "\n"}
+	}
+	const step, raised, other, renamed = "27 13:51 note — p-master: шаг", "28 08:00 note — p-master: приоритет MED → HIGH: блокирует b",
+		"28 08:00 note — x-master: вопрос", "28 08:00 переименован — p-master: 1-MED-a.md → 1-HIGH-a.md"
+	for name, copies := range map[string][2]WorkCopy{
+		"в ветке": {body(step, other), body(step, raised, renamed)},
+		"подъём уже влит, рядом чужая": {body(step, raised, other), body(step, raised, renamed)},
+	} {
+		if w := ReadWork(stallTicket("a", "HIGH", "DO"), now, copies[0], copies[1]); len(w.Steps) != 1 {
+			t.Errorf("%s: шаги %v", name, w.Steps)
+		}
+	}
+}
+
 func TestReadWorkSeparateJournal(t *testing.T) {
 	now := at("2027-01-02T12:00:00+01:00")
 	journal := "# Журнал\n### Исходы (27.12 13:51)\nтекст (01.01 10:00)\n### Итог 2 (27.12 (28.12 09:10))\n### С поясом (29.12 07:00 CET)\n### С годом (30.12.2026, 08:15)\n### Без часов (31.12)\n### Новый год (01.01 00:10)\n```\n### код (02.01 11:00)\n```\n"
