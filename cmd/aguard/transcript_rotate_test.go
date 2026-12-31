@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -177,5 +179,67 @@ func TestRotateSeesDirectCodexSessions(t *testing.T) {
 	err := a.transcriptRotateCmd(t.Context(), []string{"-dry-run"})
 	if !strings.Contains(out.String(), "candidates=2 ") {
 		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
+// Сессии читаются настоящим sqlite3 из базы с наибольшим номером, в том числе по ссылке и при незакрытом журнале WAL.
+func TestCodexThreads(t *testing.T) {
+	if _, err := exec.LookPath("sqlite3"); err != nil {
+		t.Skip("sqlite3 не установлен")
+	}
+	const parent, child = "aaaaaaaa-0000-7000-8000-000000000001", "aaaaaaaa-0000-7000-8000-000000000002"
+	home, disk := t.TempDir(), t.TempDir()
+	if threads, err := codexThreads(t.Context(), home); err != nil || threads != nil {
+		t.Fatalf("баз нет: %v %v", threads, err)
+	}
+	schema := "PRAGMA journal_mode=WAL; CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, updated_at INTEGER NOT NULL);" +
+		"CREATE TABLE thread_spawn_edges (parent_thread_id TEXT NOT NULL, child_thread_id TEXT NOT NULL PRIMARY KEY, status TEXT NOT NULL);"
+	fill := func(base, sql string) {
+		t.Helper()
+		if out, err := exec.CommandContext(t.Context(), "sqlite3", base, schema+sql).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+	}
+	fill(filepath.Join(home, "state_9.sqlite"), "INSERT INTO threads VALUES ('"+child+"', '/old.jsonl', 1);")
+	fill(filepath.Join(disk, "state_10.sqlite"), "")
+	if err := os.Symlink(filepath.Join(disk, "state_10.sqlite"), filepath.Join(home, "state_10.sqlite")); err != nil {
+		t.Fatal(err)
+	}
+	if threads, err := codexThreads(t.Context(), home); err != nil || threads != nil {
+		t.Fatalf("пустая база: %v %v", threads, err)
+	}
+	fill(filepath.Join(disk, "state_11.sqlite"), "INSERT INTO threads VALUES ('"+parent+"', '/s/a.jsonl', 100), ('"+child+"', '/s/b.jsonl', 200);"+
+		"INSERT INTO thread_spawn_edges VALUES ('"+parent+"', '"+child+"', 'open');")
+	if err := os.Symlink(filepath.Join(disk, "state_11.sqlite"), filepath.Join(home, "state_11.sqlite")); err != nil {
+		t.Fatal(err)
+	}
+	threads, err := codexThreads(t.Context(), home)
+	want := []transcriptrotate.Thread{{ID: parent, Rollout: "/s/a.jsonl", Updated: time.Unix(100, 0), Children: []string{child}},
+		{ID: child, Rollout: "/s/b.jsonl", Updated: time.Unix(200, 0), Children: []string{}}}
+	if err != nil || !reflect.DeepEqual(threads, want) {
+		t.Fatalf("%+v %v", threads, err)
+	}
+	fill(filepath.Join(home, "state_12.sqlite"), "INSERT INTO threads VALUES ('не id', '/s/c.jsonl', 300);")
+	if _, err := codexThreads(t.Context(), home); err == nil || !strings.Contains(err.Error(), "state_12.sqlite") {
+		t.Fatalf("чужой формат принят: %v", err)
+	}
+}
+
+func TestDeleteCodexThread(t *testing.T) {
+	const id = "aaaaaaaa-0000-7000-8000-000000000001"
+	home := t.TempDir()
+	codex, seen := filepath.Join(home, "codex"), filepath.Join(home, "seen")
+	for _, tc := range []struct{ tail, fails string }{{"", ""}, {"echo database is locked >&2; exit 1\n", "database is locked"}} {
+		script := "#!/bin/sh\necho \"$CODEX_HOME $*\" > " + seen + "\n" + tc.tail
+		if err := os.WriteFile(codex, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		err := deleteCodexThread(t.Context(), codex, "/h/.codex-personal", id)
+		if (err != nil) != (tc.fails != "") || err != nil && !strings.Contains(err.Error(), tc.fails) {
+			t.Fatalf("%v, ждали %q", err, tc.fails)
+		}
+		if b, err := os.ReadFile(seen); err != nil || string(b) != "/h/.codex-personal delete --force "+id+"\n" {
+			t.Fatalf("%q %v", b, err)
+		}
 	}
 }

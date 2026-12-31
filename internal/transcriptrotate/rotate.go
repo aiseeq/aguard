@@ -129,9 +129,10 @@ type checkedFile struct {
 // savedState holds one record per path still on disk; checked files that left the disk stay only in Past,
 // so the state does not grow with the years.
 type savedState struct {
-	Files map[string]checkedFile `json:"files"`
-	Past  Summary                `json:"past"`
-	Units map[string]unitRecord  `json:"units,omitempty"` // of the mode act, by the path of the transcript
+	Files    map[string]checkedFile `json:"files"`
+	Past     Summary                `json:"past"`
+	Units    map[string]unitRecord  `json:"units,omitempty"`            // of the mode act, by the path of the transcript
+	Unlisted map[string]time.Time   `json:"unlisted_threads,omitempty"` // Codex sessions without a file that tl did not list then
 }
 
 func Run(ctx context.Context, c Config, h Hooks) (out Result, err error) {

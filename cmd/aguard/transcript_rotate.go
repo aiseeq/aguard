@@ -3,22 +3,29 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/codexwatch"
 	"github.com/aiseeq/aguard/internal/config"
 	"github.com/aiseeq/aguard/internal/transcriptrotate"
+	"github.com/aiseeq/akit/v2/session"
 	"github.com/aiseeq/akit/v2/transcriptdb"
 )
 
 // tlListTimeout — на один список `tl restore --list`: база собирает каждый файл сессии (64 МБ и 207 файлов — 12 с, 19.12).
 const tlListTimeout = 10 * time.Minute
+
+// codexThreadTimeout — на одно чтение или удаление в базах Codex: 0,2–0,7 с на базе в 218 МБ (31.12), занятую ждут до 5 с.
+const codexThreadTimeout = 30 * time.Second
 
 func (a *app) transcriptRotateCmd(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("transcript-rotate", flag.ContinueOnError)
@@ -28,7 +35,7 @@ func (a *app) transcriptRotateCmd(ctx context.Context, args []string) error {
 	n := fs.Int("n", 0, "ограничить число файлов в проходе")
 	restore := fs.String("restore", "", "вернуть сессию из корзины: id сессии, путь её файла или папка корзины")
 	fs.Usage = func() {
-		fmt.Fprintln(a.out, "aguard transcript-rotate -dry-run [-act] [-n N]\naguard transcript-rotate -restore <id сессии или путь>")
+		fmt.Fprintln(a.out, "aguard transcript-rotate -dry-run [-act] [-n N]\naguard transcript-rotate -restore <id сессии или путь>\nВозвращённую сессию Codex продолжает `codex exec resume <id>`: запись в базах учётки ему не нужна.")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -96,7 +103,7 @@ func (a *app) transcriptRestore(ctx context.Context, which string) error {
 		}
 		which = abs
 	}
-	act := a.transcriptRotateAct(false)
+	act := a.transcriptRotateAct("", false) // возврату базы Codex не нужны
 	paths, err := act.Restore(ctx, which)
 	for _, p := range paths {
 		fmt.Fprintf(a.out, "transcript-rotate restored path=%q\n", p)
@@ -144,7 +151,7 @@ func (a *app) runTranscriptRotate(ctx context.Context, c config.Config, limit in
 	}
 	return transcriptrotate.Run(ctx, c.TranscriptRotate, transcriptrotate.Hooks{
 		Database: db, Registry: a.reg, Now: a.currentTime, ProcRoot: a.procDir,
-		WorkerState: jobs, CodexDirs: codexSessionDirs(c.Codex.Accounts), StatePath: statePath, Limit: limit, Act: a.transcriptRotateAct(dryRun),
+		WorkerState: jobs, CodexDirs: codexSessionDirs(c.Codex.Accounts), StatePath: statePath, Limit: limit, Act: a.transcriptRotateAct(c.Codex.Codex, dryRun),
 	})
 }
 
@@ -157,27 +164,98 @@ func codexSessionDirs(accounts []codexwatch.Account) []string {
 	return dirs
 }
 
-func (a *app) transcriptRotateAct(dryRun bool) transcriptrotate.Act {
+func (a *app) transcriptRotateAct(codex string, dryRun bool) transcriptrotate.Act {
 	state := filepath.Join(a.home, ".local", "state")
 	return transcriptrotate.Act{
 		Home: a.home, Dir: a.dir("transcript-rotate"), DryRun: dryRun,
-		LoaderState: filepath.Join(state, "akit", "tlfeed", "state.json"),
-		BackupStart: filepath.Join(state, "home-backup", "last-ok-start"),
-		List:        a.storedTranscript,
+		LoaderState:  filepath.Join(state, "akit", "tlfeed", "state.json"),
+		BackupStart:  filepath.Join(state, "home-backup", "last-ok-start"),
+		List:         a.storedTranscript,
+		Threads:      codexThreads,
+		DeleteThread: func(ctx context.Context, home, id string) error { return deleteCodexThread(ctx, codex, home, id) },
 	}
+}
+
+// codexThreads — сессии из базы состояния учётки Codex; базы нет — сессий нет. Номер в имени базы растёт с её схемой, и
+// прежнюю codex оставляет рядом: берём наибольший.
+func codexThreads(ctx context.Context, home string) ([]transcriptrotate.Thread, error) {
+	found, err := filepath.Glob(filepath.Join(home, "state_*.sqlite"))
+	if err != nil {
+		return nil, fmt.Errorf("базы Codex: %w", err)
+	}
+	base, newest := "", -1
+	for _, path := range found {
+		n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), "state_"), ".sqlite"))
+		if err == nil && n > newest {
+			base, newest = path, n
+		}
+	}
+	if base == "" {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, codexThreadTimeout)
+	defer cancel()
+	out, err := outputOf(exec.CommandContext(ctx, "sqlite3", "-readonly", "-json", "-cmd", ".timeout 5000", base, codexThreadsSQL))
+	if err != nil {
+		return nil, fmt.Errorf("сессии из %s: %w", base, err)
+	}
+	if len(bytes.TrimSpace(out)) == 0 { // без строк sqlite3 не печатает и скобок
+		return nil, nil
+	}
+	var rows []struct {
+		ID       string
+		Rollout  string
+		Updated  int64
+		Children string
+	}
+	if err := json.Unmarshal(out, &rows); err != nil {
+		return nil, fmt.Errorf("сессии из %s: %w", base, err)
+	}
+	threads := make([]transcriptrotate.Thread, 0, len(rows))
+	for _, r := range rows {
+		if !session.IsID(r.ID) || !filepath.IsAbs(r.Rollout) || r.Updated <= 0 {
+			return nil, fmt.Errorf("сессии из %s: строка %+v", base, r)
+		}
+		threads = append(threads, transcriptrotate.Thread{ID: r.ID, Rollout: r.Rollout, Updated: time.Unix(r.Updated, 0), Children: strings.Fields(r.Children)})
+	}
+	return threads, nil
+}
+
+const codexThreadsSQL = `SELECT id, rollout_path AS rollout, updated_at AS updated,
+ coalesce((SELECT group_concat(child_thread_id, ' ') FROM thread_spawn_edges WHERE parent_thread_id = threads.id), '') AS children
+ FROM threads ORDER BY updated_at, id`
+
+// deleteCodexThread — сессия с этим id уходит из всех баз учётки home, а вместе с ней сессии её суб-агентов и их файлы.
+func deleteCodexThread(ctx context.Context, codex, home, id string) error {
+	ctx, cancel := context.WithTimeout(ctx, codexThreadTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, codex, "delete", "--force", id)
+	cmd.Env = append(os.Environ(), "CODEX_HOME="+home)
+	if _, err := outputOf(cmd); err != nil {
+		return fmt.Errorf("codex delete (CODEX_HOME=%s): %w", home, err)
+	}
+	return nil
+}
+
+// outputOf — вывод команды; в ошибке её stderr.
+func outputOf(cmd *exec.Cmd) ([]byte, error) {
+	cmd.WaitDelay = queueExternalKillWait
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return out, nil
 }
 
 // storedTranscript — файлы сессии, какими их отдаёт база; любой код tl, кроме 0, — ошибка.
 func (a *app) storedTranscript(ctx context.Context, path string) ([]transcriptrotate.Stored, error) {
 	ctx, cancel := context.WithTimeout(ctx, tlListTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "tl", "restore", path, "--list")
-	cmd.WaitDelay = queueExternalKillWait
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
+	out, err := outputOf(exec.CommandContext(ctx, "tl", "restore", path, "--list"))
 	if err != nil {
-		return nil, fmt.Errorf("tl restore %s --list: %w: %s", path, err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("tl restore %s --list: %w", path, err)
 	}
 	list, err := transcriptrotate.ParseStored(string(out))
 	if err != nil {

@@ -921,7 +921,6 @@ func (w *selinuxWatch) recipient(l *selinux.Letter, lead string, alive map[strin
 
 // scratchpad — временная папка сессии, в которой лежит target.
 func scratchpad(target string) session.Scratchpad {
-	//nolint:tombstone-comment // суффикс из /proc, не заметка о коде: glint#tombstone-proc-deleted-suffix-1231
 	// Ядро дописывает к удалённому файлу « (deleted)».
 	pad, _ := session.ParseScratchpad(strings.TrimSuffix(target, " (deleted)"))
 	return pad

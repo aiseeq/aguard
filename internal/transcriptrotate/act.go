@@ -37,14 +37,17 @@ type Act struct {
 
 	// List is `tl restore SESSION --list` for the path of a transcript; an error means the list is unknown.
 	List func(ctx context.Context, path string) ([]Stored, error)
+	// Threads gives the sessions in the databases of the Codex account with this CODEX_HOME, DeleteThread is `codex delete`.
+	Threads      func(ctx context.Context, home string) ([]Thread, error)
+	DeleteThread func(ctx context.Context, home, id string) error
 
 	step     func(string) // tests end the pass here as a kill would
 	maxMoves int          // tests: maxUnits smaller than in production; 0 — maxUnits
 }
 
 func (a *Act) validate() error {
-	if a.Home == "" || a.Dir == "" || a.LoaderState == "" || a.BackupStart == "" || a.List == nil {
-		return errors.New("transcript_rotate: mode act without one of its paths or the list of the database")
+	if a.Home == "" || a.Dir == "" || a.LoaderState == "" || a.BackupStart == "" || a.List == nil || a.Threads == nil || a.DeleteThread == nil {
+		return errors.New("transcript_rotate: mode act without one of its paths, the list of the database or the databases of Codex")
 	}
 	return nil
 }
@@ -88,6 +91,7 @@ type ActSummary struct {
 	Deleted      int            // files deleted from the trash
 	DeletedBytes int64          //
 	Returned     int            // files taken back from the trash to their place
+	Forgotten    int            // Codex sessions without a file deleted from the databases of their account
 	Kept         int            // files left in the trash beyond their time: the place is taken, the file is open or the check failed
 	Trash        int            // sessions in the trash after the pass
 	TrashBytes   int64          //
@@ -106,16 +110,16 @@ func (s ActSummary) String() string {
 	if !s.Backup.IsZero() {
 		backup = s.Backup.Format(time.RFC3339)
 	}
-	return fmt.Sprintf("units=%d verified=%d moved=%d moved_files=%d moved_bytes=%d deleted=%d deleted_bytes=%d returned=%d kept=%d trash=%d trash_bytes=%d damaged=%d backup=%s stop=%q%s",
-		s.Units, s.Verified, s.Moved, s.MovedFiles, s.MovedBytes, s.Deleted, s.DeletedBytes, s.Returned, s.Kept, s.Trash, s.TrashBytes, s.Damaged, backup, s.Stop, strings.Join(stays, ""))
+	return fmt.Sprintf("units=%d verified=%d moved=%d moved_files=%d moved_bytes=%d deleted=%d deleted_bytes=%d returned=%d forgotten=%d kept=%d trash=%d trash_bytes=%d damaged=%d backup=%s stop=%q%s",
+		s.Units, s.Verified, s.Moved, s.MovedFiles, s.MovedBytes, s.Deleted, s.DeletedBytes, s.Returned, s.Forgotten, s.Kept, s.Trash, s.TrashBytes, s.Damaged, backup, s.Stop, strings.Join(stays, ""))
 }
 
-func (s *Result) stay(u *unit, reason string) {
+func (s *Result) stay(path, reason string) {
 	if s.Act.Stays == nil {
 		s.Act.Stays = map[string]int{}
 	}
 	s.Act.Stays[reason]++
-	s.Stays = append(s.Stays, fmt.Sprintf("%s path=%q", reason, u.path))
+	s.Stays = append(s.Stays, fmt.Sprintf("%s path=%q", reason, path))
 }
 
 // unitRecord — At: when all files of a session equalled the list of the database, Sum: what they were then.
@@ -179,7 +183,7 @@ func (u *unit) session() string {
 }
 
 // rotate is the part of a pass that moves and deletes: the trash, then the sessions ready to move, then the check of
-// the others. An error of the registry or of the list of the database ends it, a failure of one trash entry does not.
+// the others, then the databases of Codex. An error of the registry or of the list of the database ends it, a failure of one trash entry does not.
 func (p *pass) rotate(ctx context.Context, files []transcriptdb.File, trashAge time.Duration) error {
 	if err := transcriptdb.CheckComplete(p.h.Act.LoaderState, p.h.Now()); err != nil {
 		p.out.Act.Stop = "загрузчик: " + err.Error()
@@ -215,11 +219,15 @@ func (p *pass) rotate(ctx context.Context, files []transcriptdb.File, trashAge t
 		}
 	}
 	for _, path := range slices.Concat(p.turn(ready, false), p.turn(rest, false), p.turn(ready, true), p.turn(rest, true)) {
-		if err := p.visitUnit(ctx, units[path], backup); err != nil {
-			return p.stop(path, err)
+		if err = p.visitUnit(ctx, units[path], backup); err != nil {
+			err = p.stop(path, err)
+			break
 		}
 	}
-	return nil
+	if ctx.Err() != nil {
+		return err
+	}
+	return errors.Join(err, p.forgetThreads(ctx)) // a session that fails in every pass does not hold the databases of Codex
 }
 
 func (p *pass) stop(path string, err error) error {
@@ -291,7 +299,7 @@ func (p *pass) visitUnit(ctx context.Context, u *unit, backup time.Time) error {
 		return err
 	}
 	if reason != "" {
-		p.out.stay(u, reason)
+		p.out.stay(u.path, reason)
 	}
 	return p.flush(false)
 }
