@@ -50,13 +50,16 @@ func TestGraftSliceMemSumAndMissing(t *testing.T) {
 		t.Fatalf("missing slices: %d, err %v", got, err)
 	}
 	write(filepath.Join("agents.slice", "agents-graft.slice", "agents-graft-graft.slice"), "100\n") // уже входит в сумму внешней
+	write(filepath.Join("agents.slice", "agents-graft.slice-graft.slice"), "20\n")                  // по порядку путей стоит между внешней и вложенной
 	write(filepath.Join("agents.slice", "agents-low.slice", "agents-low-graft.slice"), "7\n")
 	r = NewGraftSliceMemReader(root, 1000)
-	if got, err = r.Sample(time.Now()); err != nil || got != 130 {
+	if got, err = r.Sample(time.Now()); err != nil || got != 150 {
 		t.Fatalf("nested slices: %d, err %v", got, err)
 	}
-	if err := os.RemoveAll(filepath.Join(base, "agents.slice", "agents-low.slice")); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"agents-low.slice", "agents-graft.slice-graft.slice"} {
+		if err := os.RemoveAll(filepath.Join(base, "agents.slice", name)); err != nil {
+			t.Fatal(err)
+		}
 	}
 	write(filepath.Join("broken.slice", "bad-graft.slice"), "not-a-number")
 	r = NewGraftSliceMemReader(root, 1000)

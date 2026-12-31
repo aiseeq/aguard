@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -29,12 +30,12 @@ func NewGraftSliceMemReader(root string, uid int) *GraftSliceMemReader {
 func (r *GraftSliceMemReader) Sample(now time.Time) (int64, error) {
 	var listErr error
 	if !r.listed || !now.Before(r.nextList) {
-		slices, err := proc.SlicesBelow(proc.UserManagerCgroup(r.root, r.uid), "-graft.slice")
+		paths, err := proc.SlicesBelow(proc.UserManagerCgroup(r.root, r.uid), "-graft.slice")
 		if err != nil {
 			listErr = err
 			r.nextList = now
 		} else {
-			r.paths = outermost(slices)
+			r.paths = outermost(paths)
 			r.listed = true
 			r.nextList = now.Add(time.Minute)
 		}
@@ -67,10 +68,10 @@ func (r *GraftSliceMemReader) Sample(now time.Time) (int64, error) {
 }
 
 // outermost drops the slices inside another one of the list, which is in path order: the memory of the outer includes theirs.
-func outermost(slices []string) []string {
+func outermost(paths []string) []string {
 	var out []string
-	for _, path := range slices {
-		if n := len(out); n == 0 || !strings.HasPrefix(path, out[n-1]+string(filepath.Separator)) {
+	for _, path := range paths {
+		if !slices.ContainsFunc(out, func(outer string) bool { return strings.HasPrefix(path, outer+string(filepath.Separator)) }) {
 			out = append(out, path)
 		}
 	}

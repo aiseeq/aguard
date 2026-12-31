@@ -195,6 +195,13 @@ func TestStalledLetterOrderAndRest(t *testing.T) {
 	}
 }
 
+func TestStalledLowAfterMed(t *testing.T) {
+	works := []Work{stalledWork("low", "LOW", "ARCH", "29"), stalledWork("med", "MED", "DO", "20")}
+	if got := stalledInOrder(works, nil); len(got) != 2 || got[0].Ticket.Slug != "med" {
+		t.Errorf("первым должно идти med: %v", got)
+	}
+}
+
 func TestStalledPlank(t *testing.T) {
 	med := stalledWork("med", "MED", "HUNT", "29")
 	var s State

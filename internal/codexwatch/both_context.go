@@ -74,6 +74,10 @@ func directLaunches(home string, from, now time.Time, limit int) (int, []string,
 				failure = err
 				continue
 			}
+			if start.IsZero() { // пустой журнал или первая запись без времени
+				failure = fmt.Errorf("нет времени начала сессии %s", e.Name())
+				continue
+			}
 			if start.Before(from) || start.After(now) {
 				continue
 			}

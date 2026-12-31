@@ -1293,15 +1293,14 @@ func parseCancelJournal(data []byte, status string) (string, string, error) {
 	if !ok {
 		return "", "", fmt.Errorf("в тикете нет записи со статусом %q", status)
 	}
-	parts := strings.SplitN(record.Line, " — ", 3)
-	if len(parts) != 3 {
-		return "", "", fmt.Errorf("неизвестный формат строки журнала: %s", record.Line)
-	}
-	author := strings.TrimSpace(parts[1])
-	if author == "" {
+	by := record.Written()
+	if by.Author == "" {
 		return "", "", fmt.Errorf("автор последней записи журнала пуст")
 	}
-	return author, strings.TrimSpace(parts[2]), nil
+	if by.Text == "" {
+		return "", "", fmt.Errorf("неизвестный формат строки журнала: %s", record.Line)
+	}
+	return by.Author, by.Text, nil
 }
 
 // settleQueuePauses снимает паузы, чей момент прошёл (старая строка без процесса, смена процесса мастера, срок, свобода

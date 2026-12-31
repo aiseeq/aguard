@@ -234,12 +234,16 @@ func TestBothDirectAndFarm(t *testing.T) {
 	}
 	bothFile(t, filepath.Join(home, "sc2/demu/bench-data/runs/run/attempt-1.jsonl"), "{}\n")
 	msg, err := BothContext(home, cfg.Accounts, now.Add(time.Minute))
-	if err != nil || !strings.Contains(msg, "work — 4") || !strings.Contains(msg, "personal — 0") || strings.Count(msg, "/work/") != 3 || !strings.Contains(msg, "farm") {
+	if err != nil || !strings.Contains(msg, "work — 4") || !strings.Contains(msg, "personal — 0") || strings.Count(msg, "/work/") != 3 || !strings.Contains(msg, "/work/1") || !strings.Contains(msg, "farm") {
 		t.Fatal(msg, err)
 	}
 	bothFile(t, filepath.Join(cfg.Accounts[1].Home, "sessions", now.Format("2006/01/02"), "rollout-bad.jsonl"), "{\n")
 	if msg, err = BothContext(home, cfg.Accounts, now.Add(time.Minute)); err == nil || !strings.Contains(msg, "данные неполны") {
 		t.Fatal(msg, err)
+	}
+	bothFile(t, filepath.Join(cfg.Accounts[1].Home, "sessions", now.Format("2006/01/02"), "rollout-bad.jsonl"), "")
+	if msg, err = BothContext(home, cfg.Accounts, now.Add(time.Minute)); err == nil || !strings.Contains(msg, "данные неполны") {
+		t.Fatal("пустой журнал:", msg, err)
 	}
 }
 
