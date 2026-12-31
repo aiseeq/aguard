@@ -21,7 +21,7 @@ echo '##resources/v1'
 python3 -B - <<'PY' || :
 import json, os, subprocess
 from pathlib import Path
-
+` + cpuwatch.CgroupPython + `
 root = Path('/sys/fs/cgroup')
 block = Path('/sys/block')
 runtime = Path(os.getenv('XDG_RUNTIME_DIR') or '/run/user/'+str(os.getuid()))
@@ -58,7 +58,7 @@ def visit(path, key):
             kind = optional(runtime/'graft/heavy'/unit) or ''
             pid = unit[len('graft-heavy-'):-len('.scope')]
             cwd, root = '', ''
-            if pid.isdigit() and optional(Path('/proc/'+pid+'/cgroup')) == '0::'+key+'\n':
+            if pid.isdigit() and cgroup_of(pid) == key:
                 cwd = os.path.realpath('/proc/'+pid+'/cwd')
                 for p in [Path(cwd), *Path(cwd).parents]:
                     if (p/'.git').exists():

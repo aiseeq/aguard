@@ -2,6 +2,7 @@ package cpuwatch
 
 import (
 	"bytes"
+	"encoding/base64"
 	"fmt"
 	"os"
 	"os/exec"
@@ -83,6 +84,28 @@ func TestRemoteScriptReportsUnreadableAkitFilesAsErrors(t *testing.T) {
 				t.Fatalf("want read failure for %s, got %v", name, sample.UnderloadErr)
 			}
 		})
+	}
+}
+
+// На машине с cgroup v1 рядом с v2 область ждущего — в строке 0::, где бы та ни стояла.
+func TestRemoteScriptFindsWaitingScopeInAnyCgroupLine(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, "p", "stat"), "cpu 1 0 0 1 0 0 0 0 0 0\nprocs_running 1\n")
+	write(t, filepath.Join(root, "p", "loadavg"), "1.00 0 0 1/2 1\n")
+	write(t, filepath.Join(root, "p", "41", "cgroup"), "2:cpu:/batch\n0::/app/graft-heavy-42.scope\n")
+	write(t, filepath.Join(root, "p", "43", "cgroup"), "0::/app/graft-heavy-42.scope\n2:cpu:/batch\n")
+	write(t, filepath.Join(root, "runtime", "systemd", "transient", "graft-heavy-42.scope"), "[Unit]\nDescription=worker pc tree=/x\n")
+	graft := testutil.FakeCommand(t, "graft", `echo '{"waits":[{"pid":41},{"pid":43},{"pid":44}]}'`)
+	raw := string(runScriptEnv(t, root, "load", []string{"HOME=" + root, "PATH=" + graft}))
+	_, rest, _ := strings.Cut(raw, "\nqueue\tOK\t")
+	encoded, _, ok := strings.Cut(rest, "\n")
+	answer, err := base64.StdEncoding.DecodeString(encoded)
+	if !ok || err != nil {
+		t.Fatalf("нет очереди: %v\n%s", err, raw)
+	}
+	const want = `{"waits": [{"pid": 41, "scope": "worker pc tree=/x"}, {"pid": 43, "scope": "worker pc tree=/x"}, {"pid": 44, "scope": ""}]}`
+	if string(answer) != want {
+		t.Fatalf("очередь:\n%s\nнужно:\n%s", answer, want)
 	}
 }
 

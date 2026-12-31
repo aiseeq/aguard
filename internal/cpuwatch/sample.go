@@ -435,6 +435,20 @@ func claudePid(s string) (int, error) {
 // dockerPSSeconds — срок docker ps на PC; весь замер PC ограничен вызовом ssh.
 const dockerPSSeconds = "2"
 
+// CgroupPython — функция cgroup_of(pid) для удалённых сценариев: путь cgroup v2 по тому же правилу, что у proc.ParseCgroup.
+// Процесса нет — пустая строка.
+const CgroupPython = `
+def cgroup_of(pid):
+    try:
+        with open('/proc/%s/cgroup' % pid, errors='surrogateescape') as f:
+            for line in f:
+                if line.startswith('0::'):
+                    return line[len('0::'):].rstrip('\n')
+    except OSError:
+        pass
+    return ''
+`
+
 // RemoteScript — замер чужой машины одним вызовом ssh: файлы ReadLoad разделами «##<файл>», а с аргументом tasks
 // (`sh -s tasks`) — ещё и готовые потоки и метрики процесса построчно. Аргументы ограничены 300 байтами.
 // Когда среди готовых потоков есть контейнер, раздел ##docker отдаёт имена контейнеров и живых клиентов docker.
@@ -443,7 +457,7 @@ const RemoteScript = `for f in stat loadavg; do echo "##$f"; cat /proc/$f; done
 echo '##underload/v3'
 python3 - <<'PY'
 import base64, json, os, subprocess
-
+` + CgroupPython + `
 def emit(name, status, data=b''):
     print(name + '\t' + status + '\t' + base64.b64encode(data).decode('ascii'))
 
@@ -460,8 +474,7 @@ def read(name, path, optional=False):
 
 def scope(pid):
     try:
-        with open('/proc/%d/cgroup' % pid) as f:
-            unit = os.path.basename(f.read().strip())
+        unit = os.path.basename(cgroup_of(pid))
         runtime = os.environ.get('XDG_RUNTIME_DIR') or '/run/user/%d' % os.getuid()
         with open(os.path.join(runtime, 'systemd/transient', unit), errors='replace') as f:
             for line in f:

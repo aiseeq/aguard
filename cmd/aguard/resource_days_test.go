@@ -504,9 +504,12 @@ func TestRemoteReusedPIDGivesNoRepo(t *testing.T) {
 	cpuWrite(t, filepath.Join(root, "proc/sys/kernel/random/boot_id"), "boot")
 	cpuWrite(t, filepath.Join(root, "proc/stat"), "cpu 10 0 0 99 3 0 0 0\n")
 	cpuStatWrite(t, filepath.Join(root, "sys/fs/cgroup"), "", 1)
-	for pid, group := range map[string]string{"98": "/graft-heavy-98.scope", "99": "/other.scope"} {
+	// Рядом с 0:: бывают строки cgroup v1, в любом порядке.
+	for pid, lines := range map[string]string{
+		"97": "0::/graft-heavy-97.scope\n2:cpu:/batch\n", "98": "2:cpu:/batch\n0::/graft-heavy-98.scope\n", "99": "0::/other.scope\n",
+	} {
 		cpuStatWrite(t, filepath.Join(root, "sys/fs/cgroup"), "graft-heavy-"+pid+".scope", 1)
-		cpuWrite(t, filepath.Join(root, "proc", pid, "cgroup"), "0::"+group+"\n")
+		cpuWrite(t, filepath.Join(root, "proc", pid, "cgroup"), lines)
 		if err := os.Symlink(cwd, filepath.Join(root, "proc", pid, "cwd")); err != nil {
 			t.Fatal(err)
 		}
@@ -515,7 +518,8 @@ func TestRemoteReusedPIDGivesNoRepo(t *testing.T) {
 	if err := a.resources.parsePC(bytes.TrimPrefix(section, []byte("\n")), a.warnResources); err != nil {
 		t.Fatal(err)
 	}
-	if h := a.resources.hints; h["/graft-heavy-98.scope"].Root != repo || h["/graft-heavy-98.scope"].Cwd != cwd || h["/graft-heavy-99.scope"] != (resourceHint{}) {
+	own := resourceHint{Cwd: cwd, Root: repo}
+	if h := a.resources.hints; h["/graft-heavy-97.scope"] != own || h["/graft-heavy-98.scope"] != own || h["/graft-heavy-99.scope"] != (resourceHint{}) {
 		t.Fatalf("папки тестов: %+v", h)
 	}
 }
