@@ -42,45 +42,31 @@ func recordTrees(ctx context.Context, dir string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	worktrees, err := gitroot.ParseWorktrees(list)
+	if err != nil {
+		return nil, err
+	}
 	var trees []string
 	records := map[string]bool{} // коммит дерева → это записи: на одном коммите стоят и несколько деревьев
-	for block := range strings.SplitSeq(list, "\x00\x00") {
-		tree, head := worktreeHead(block)
-		if head == "" || tree == repo.Root {
+	for i := range worktrees {
+		tree := &worktrees[i]
+		if tree.Head == "" || tree.Bare || tree.Prunable || tree.Path == repo.Root { // без коммита, без файлов, папка пропала
 			continue
 		}
-		known, seen := records[head]
+		known, seen := records[tree.Head]
 		if !seen {
-			names, err := projectGit(ctx, repo.Root, "log", "--format=", "--name-only", "--no-renames", "-z", "HEAD.."+head)
+			names, err := projectGit(ctx, repo.Root, "log", "--format=", "--name-only", "--no-renames", "-z", "HEAD.."+tree.Head)
 			if err != nil {
 				return nil, err
 			}
 			known = mostlyRecords(strings.Split(names, "\x00"))
-			records[head] = known
+			records[tree.Head] = known
 		}
 		if known {
-			trees = append(trees, tree)
+			trees = append(trees, tree.Path)
 		}
 	}
 	return trees, nil
-}
-
-// worktreeHead разбирает блок git worktree list --porcelain -z; head пуст, если коммита нет или папка пропала.
-func worktreeHead(block string) (tree, head string) {
-	for field := range strings.SplitSeq(block, "\x00") {
-		name, value, _ := strings.Cut(field, " ")
-		switch name {
-		case "worktree":
-			tree = value
-		case "HEAD":
-			if strings.Trim(value, "0") != "" { // у ветки без единого коммита — одни нули
-				head = value
-			}
-		case "bare", "prunable":
-			return tree, ""
-		}
-	}
-	return tree, head
 }
 
 func mostlyRecords(names []string) bool {
