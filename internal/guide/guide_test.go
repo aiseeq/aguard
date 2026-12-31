@@ -526,7 +526,7 @@ func TestLettersUseOnlyThreeQuietOutcomes(t *testing.T) {
 func TestOnlyApprovedDeliveryChannelsAndCommands(t *testing.T) {
 	root := testutil.ModuleRoot(t)
 	allowedNet := map[string]bool{"internal/restart/serve.go": true, "internal/linesock/linesock.go": true, "internal/trackfd/trackfd.go": true, "cmd/aguard/forkguard.go": true, "cmd/aguard/main.go": true}
-	commands := map[string]bool{"sh": true, "systemctl": true, "journalctl": true, "ssh": true, "git": true, "tmux": true, "systemd-run": true, "podman": true, "graft": true, "tl": true, "worker": true, "docker": true, "matchpathcon": true}
+	commands := map[string]bool{"sh": true, "systemctl": true, "journalctl": true, "ssh": true, "git": true, "tmux": true, "systemd-run": true, "podman": true, "graft": true, "tl": true, "worker": true, "docker": true, "matchpathcon": true, "sqlite3": true}
 	// Права root — только названному месту: разрешение для всего aguard спрятало бы новое место с sudo.
 	placeCommands := map[string]string{"cmd/aguard/tmp_pc_disk.go:rootSize": "sudo"}
 	variableCommands := map[string]string{
@@ -544,6 +544,7 @@ func TestOnlyApprovedDeliveryChannelsAndCommands(t *testing.T) {
 		"cmd/aguard/queue_wake.go:wakeCandidates":              "configured tk executable",
 		"cmd/aguard/queue_external.go:readQueueExternal":       "configured tk executable",
 		"cmd/aguard/codex.go:appServer":                        "configured codex executable",
+		"cmd/aguard/transcript_rotate.go:deleteCodexThread":    "configured codex executable",
 		"cmd/aguard/codex.go:noteTicket":                       "configured tk executable",
 		"cmd/aguard/said.go:saidWorkerPick":                    "configured worker executable: worker account pick",
 		"cmd/aguard/night.go:nightPauseHolds":                  "configured night command",
@@ -658,7 +659,7 @@ func TestInterruptionRegistryMatchesCode(t *testing.T) {
 		"child.timeout": {
 			"cmd/aguard/disk.go:diskFacts",
 			"cmd/aguard/ticket.go:tkSignal", "cmd/aguard/codex.go:appServer",
-			"cmd/aguard/codex.go:noteTicket", "cmd/aguard/said.go:saidWorkerPick", "cmd/aguard/codex_userref.go:tlUserRef", "cmd/aguard/transcript_rotate.go:storedTranscript", "cmd/aguard/sigguard.go:startJournal", "cmd/aguard/ceiling.go:ceilingJournalCursor",
+			"cmd/aguard/codex.go:noteTicket", "cmd/aguard/said.go:saidWorkerPick", "cmd/aguard/codex_userref.go:tlUserRef", "cmd/aguard/transcript_rotate.go:storedTranscript", "cmd/aguard/transcript_rotate.go:codexThreads", "cmd/aguard/transcript_rotate.go:deleteCodexThread", "cmd/aguard/sigguard.go:startJournal", "cmd/aguard/ceiling.go:ceilingJournalCursor",
 			"cmd/aguard/cpu.go:cpuRemote", "cmd/aguard/cpu.go:hostSSH", "cmd/aguard/cpu.go:dockerContainers", "cmd/aguard/selinux_docker.go:dockerOutput", "cmd/aguard/selinux_docker.go:selinuxWantLabel", "cmd/aguard/cpu_day.go:windowAdmissions", "cmd/aguard/cpu_day.go:statsByRun", "internal/cpuwatch/underload.go:graftQueue", "cmd/aguard/resource_days.go:resourceEnded", "cmd/aguard/queue.go:writeQueueTicketNote", "cmd/aguard/queue.go:ticketFileTracked", "cmd/aguard/queue.go:queueTicketsWithTable", "cmd/aguard/queue.go:queueTicketsProject",
 			"cmd/aguard/queue_wake.go:nextForQueue", "cmd/aguard/queue_wake.go:wakeCandidates", "cmd/aguard/queue_wake.go:workerOwners", "cmd/aguard/queue_external.go:readQueueExternal",
 			"cmd/aguard/cpu_stray.go:readStrays", "cmd/aguard/tmp_pc_disk.go:rootSize",

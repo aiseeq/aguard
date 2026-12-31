@@ -54,6 +54,9 @@ func TestStoredTranscript(t *testing.T) {
 			a, _ := rotateApp(t)
 			stubTl(t, a.home, tc.body)
 			list, err := a.storedTranscript(t.Context(), "/p/a.jsonl")
+			if missing := errors.Is(err, transcriptrotate.ErrUnlisted); missing != (tc.name == "код 2") {
+				t.Fatalf("«сессии нет» = %v: %v", missing, err)
+			}
 			if tc.fails != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.fails) || list != nil {
 					t.Fatalf("%v %v", list, err)
@@ -187,10 +190,10 @@ func TestCodexThreads(t *testing.T) {
 	if _, err := exec.LookPath("sqlite3"); err != nil {
 		t.Skip("sqlite3 не установлен")
 	}
-	const parent, child = "aaaaaaaa-0000-7000-8000-000000000001", "aaaaaaaa-0000-7000-8000-000000000002"
+	const parent, child, lost = "aaaaaaaa-0000-7000-8000-000000000001", "aaaaaaaa-0000-7000-8000-000000000002", "aaaaaaaa-0000-7000-8000-000000000003"
 	home, disk := t.TempDir(), t.TempDir()
-	if threads, err := codexThreads(t.Context(), home); err != nil || threads != nil {
-		t.Fatalf("баз нет: %v %v", threads, err)
+	if _, err := codexThreads(t.Context(), home); err == nil || !strings.Contains(err.Error(), "нет базы") {
+		t.Fatalf("баз нет: %v", err)
 	}
 	schema := "PRAGMA journal_mode=WAL; CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, updated_at INTEGER NOT NULL);" +
 		"CREATE TABLE thread_spawn_edges (parent_thread_id TEXT NOT NULL, child_thread_id TEXT NOT NULL PRIMARY KEY, status TEXT NOT NULL);"
@@ -205,17 +208,17 @@ func TestCodexThreads(t *testing.T) {
 	if err := os.Symlink(filepath.Join(disk, "state_10.sqlite"), filepath.Join(home, "state_10.sqlite")); err != nil {
 		t.Fatal(err)
 	}
-	if threads, err := codexThreads(t.Context(), home); err != nil || threads != nil {
+	if threads, err := codexThreads(t.Context(), home); err != nil || len(threads.List) != 0 {
 		t.Fatalf("пустая база: %v %v", threads, err)
 	}
 	fill(filepath.Join(disk, "state_11.sqlite"), "INSERT INTO threads VALUES ('"+parent+"', '/s/a.jsonl', 100), ('"+child+"', '/s/b.jsonl', 200);"+
-		"INSERT INTO thread_spawn_edges VALUES ('"+parent+"', '"+child+"', 'open');")
+		"INSERT INTO thread_spawn_edges VALUES ('"+parent+"', '"+child+"', 'open'), ('"+child+"', '"+lost+"', 'closed');")
 	if err := os.Symlink(filepath.Join(disk, "state_11.sqlite"), filepath.Join(home, "state_11.sqlite")); err != nil {
 		t.Fatal(err)
 	}
 	threads, err := codexThreads(t.Context(), home)
-	want := []transcriptrotate.Thread{{ID: parent, Rollout: "/s/a.jsonl", Updated: time.Unix(100, 0), Children: []string{child}},
-		{ID: child, Rollout: "/s/b.jsonl", Updated: time.Unix(200, 0), Children: []string{}}}
+	want := transcriptrotate.Threads{Children: map[string][]string{parent: {child}, child: {lost}},
+		List: []transcriptrotate.Thread{{ID: parent, Rollout: "/s/a.jsonl", Updated: time.Unix(100, 0)}, {ID: child, Rollout: "/s/b.jsonl", Updated: time.Unix(200, 0)}}}
 	if err != nil || !reflect.DeepEqual(threads, want) {
 		t.Fatalf("%+v %v", threads, err)
 	}

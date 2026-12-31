@@ -16,23 +16,28 @@ import (
 const (
 	threadA = "aaaaaaaa-0000-7000-8000-000000000001"
 	threadB = "aaaaaaaa-0000-7000-8000-000000000002"
+	threadC = "aaaaaaaa-0000-7000-8000-000000000003"
 )
 
 // codexWorld — actWorld с двумя учётками Codex и их базами. Удаление, как настоящее, уносит сессии суб-агентов и файлы.
 type codexWorld struct {
 	*actWorld
 	work, personal string // CODEX_HOME
-	bases          map[string][]Thread
+	bases          map[string]Threads
 	refuse         error    // чем отказывает удаление
 	calls          []string // «учётка id» каждого вызова
 }
 
 func newCodexWorld(t *testing.T) *codexWorld {
 	t.Helper()
-	w := &codexWorld{actWorld: newActWorld(t), bases: map[string][]Thread{}}
+	w := &codexWorld{actWorld: newActWorld(t), bases: map[string]Threads{}}
 	w.work, w.personal = filepath.Join(w.home, ".codex"), filepath.Join(w.home, ".codex-personal")
 	w.hooks.CodexDirs = []string{filepath.Join(w.work, "sessions"), filepath.Join(w.personal, "sessions")}
-	w.hooks.Act.Threads = func(_ context.Context, home string) ([]Thread, error) { return slices.Clone(w.bases[home]), nil }
+	for _, dir := range w.hooks.CodexDirs { // свежая сессия: папка на смонтированном диске не пуста
+		w.write(filepath.Join(dir, "2026", "12", "01", "rollout-fresh.jsonl"), "fresh")
+		w.bases[accountHome(dir)] = Threads{Children: map[string][]string{}}
+	}
+	w.hooks.Act.Threads = func(_ context.Context, home string) (Threads, error) { return w.bases[home], nil }
 	w.hooks.Act.DeleteThread = func(_ context.Context, home, id string) error {
 		w.calls = append(w.calls, filepath.Base(home)+" "+id)
 		if w.refuse != nil {
@@ -45,24 +50,36 @@ func newCodexWorld(t *testing.T) *codexWorld {
 }
 
 func (w *codexWorld) drop(home, id string) {
-	i := slices.IndexFunc(w.bases[home], func(t Thread) bool { return t.ID == id })
-	if i < 0 {
-		return
-	}
-	t := w.bases[home][i]
-	w.bases[home] = slices.Delete(slices.Clone(w.bases[home]), i, i+1)
-	_ = os.Remove(t.Rollout)
-	for _, child := range t.Children {
+	base := w.bases[home]
+	base.List = slices.DeleteFunc(slices.Clone(base.List), func(t Thread) bool { return t.ID == id })
+	w.bases[home] = base
+	_ = os.Remove(w.rollout(home, id))
+	for _, child := range base.Children[id] {
 		w.drop(home, child)
 	}
+	delete(base.Children, id)
+}
+
+func (w *codexWorld) rollout(home, id string) string {
+	return filepath.Join(home, "sessions", "2026", "11", "20", "rollout-2026-11-20T10-00-00-"+id+".jsonl")
 }
 
 // thread заводит старую сессию: файл, запись в ClickHouse и в базе учётки.
 func (w *codexWorld) thread(home, id string, children ...string) string {
 	w.t.Helper()
-	path := filepath.Join(home, "sessions", "2026", "11", "20", "rollout-2026-11-20T10-00-00-"+id+".jsonl")
+	path, base := w.rollout(home, id), w.bases[home]
 	w.transcript(path, transcriptdb.KindCodexExt, "-home-x", id+"\n")
-	w.bases[home] = append(w.bases[home], Thread{ID: id, Rollout: path, Updated: w.start.Add(-200 * time.Hour), Children: children})
+	base.List = append(base.List, Thread{ID: id, Rollout: path, Updated: w.start.Add(-200 * time.Hour)})
+	base.Children[id] = children
+	w.bases[home] = base
+	return path
+}
+
+// orphan — та же сессия, но файла на диске уже нет.
+func (w *codexWorld) orphan(home, id string, children ...string) string {
+	w.t.Helper()
+	path := w.thread(home, id, children...)
+	w.ok(os.Remove(path))
 	return path
 }
 
@@ -123,14 +140,14 @@ func TestForgetThreadRefusals(t *testing.T) {
 		name, reason string
 		change       func(w *codexWorld, path string)
 	}{
-		{"изменена недавно", threadYoung, func(w *codexWorld, _ string) { w.bases[w.work][0].Updated = w.start }},
+		{"изменена недавно", threadYoung, func(w *codexWorld, _ string) { w.bases[w.work].List[0].Updated = w.start }},
 		{"держит процесс", threadOpen, func(w *codexWorld, _ string) {
 			lock := filepath.Join(w.work, "thread-writer-locks", threadA+".lock")
 			w.write(lock, "")
 			w.fakeOpen(lock)
 		}},
 		{"нет в ClickHouse", threadList, func(w *codexWorld, _ string) { // и сессия Claude тоже: её сбой обрывает переносы, а не уборку баз
-			w.list = func(string) ([]Stored, error) { return nil, errors.New("no transcript with this id") }
+			w.list = func(string) ([]Stored, error) { return nil, ErrUnlisted }
 		}},
 		{"в списке другой файл", threadList, func(w *codexWorld, _ string) {
 			w.list = func(string) ([]Stored, error) { return []Stored{sumOf("/other.jsonl", "x")}, nil }
@@ -141,7 +158,7 @@ func TestForgetThreadRefusals(t *testing.T) {
 		{"файл в архиве", "", func(w *codexWorld, path string) {
 			w.write(filepath.Join(w.work, "archived_sessions", filepath.Base(path)), "x")
 		}},
-		{"файл появился после сверки", threadChild, func(w *codexWorld, path string) {
+		{"файл появился после сверки", "", func(w *codexWorld, path string) {
 			w.list = func(asked string) ([]Stored, error) {
 				if asked == path {
 					w.write(path, "back")
@@ -153,8 +170,7 @@ func TestForgetThreadRefusals(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newCodexWorld(t)
 			w.config.Age = w.config.Age / 7
-			path := w.thread(w.work, threadA)
-			w.ok(os.Remove(path))
+			path := w.orphan(w.work, threadA)
 			tc.change(w, path)
 			res, _ := w.pass(0)
 			w.called()
@@ -171,13 +187,12 @@ func TestForgetThreadRefusals(t *testing.T) {
 // Сессию, которой нет в ClickHouse, спрашивают раз в сутки: список базы дорог, а предупреждение повторялось бы ежечасно.
 func TestForgetThreadUnlistedWaits(t *testing.T) {
 	w := newCodexWorld(t)
-	path := w.thread(w.work, threadA)
-	w.ok(os.Remove(path))
+	path := w.orphan(w.work, threadA)
 	asked := 0
 	w.list = func(p string) ([]Stored, error) {
 		if p == path {
 			asked++
-			return nil, errors.New("no transcript with this id")
+			return nil, ErrUnlisted
 		}
 		return w.stored(p)
 	}
@@ -195,9 +210,8 @@ func TestForgetThreadUnlistedWaits(t *testing.T) {
 // codex delete уносит и сессии суб-агентов с файлами: пока файл ребёнка на месте, родитель ждёт, а потом первым уходит ребёнок.
 func TestForgetThreadChildFirst(t *testing.T) {
 	w := newCodexWorld(t)
-	parent := w.thread(w.work, threadA, threadB)
+	w.orphan(w.work, threadA, threadB)
 	child := w.thread(w.work, threadB)
-	w.ok(os.Remove(parent))
 	if res := w.mustPass(0); res.Act.Stays[threadChild] != 1 {
 		t.Fatalf("%s %v", res.Act, res.Errors)
 	}
@@ -210,12 +224,12 @@ func TestForgetThreadChildFirst(t *testing.T) {
 	w.called(".codex "+threadB, ".codex "+threadA)
 }
 
-// Ребёнка в базах уже нет, а файл его вернулся: связь осталась, и удаление родителя унесло бы файл.
-func TestForgetThreadUnknownChildOnDisk(t *testing.T) {
+// Строки ребёнка в базах нет, но связи ведут через него к внуку, чей файл на месте: удаление деда унесло бы этот файл.
+func TestForgetThreadGrandchildOnDisk(t *testing.T) {
 	w := newCodexWorld(t)
-	parent := w.thread(w.work, threadA, threadB)
-	w.ok(os.Remove(parent))
-	w.write(strings.ReplaceAll(parent, threadA, threadB), "child")
+	w.orphan(w.work, threadA, threadB)
+	w.bases[w.work].Children[threadB] = []string{threadC}
+	w.write(w.rollout(w.work, threadC), "grandchild")
 	if res := w.mustPass(0); res.Act.Stays[threadChild] != 1 {
 		t.Fatalf("%s %v", res.Act, res.Errors)
 	}
@@ -225,11 +239,11 @@ func TestForgetThreadUnknownChildOnDisk(t *testing.T) {
 // Пробный проход называет сессию и ничего не удаляет; недоступная база одной учётки другой не мешает.
 func TestForgetThreadDryRunAndBrokenBase(t *testing.T) {
 	w := newCodexWorld(t)
-	w.ok(os.Remove(w.thread(w.personal, threadA)))
+	w.orphan(w.personal, threadA)
 	threads := w.hooks.Act.Threads
-	w.hooks.Act.Threads = func(ctx context.Context, home string) ([]Thread, error) {
+	w.hooks.Act.Threads = func(ctx context.Context, home string) (Threads, error) {
 		if home == w.work {
-			return nil, errors.New("database disk image is malformed")
+			return Threads{}, errors.New("database disk image is malformed")
 		}
 		return threads(ctx, home)
 	}
@@ -242,4 +256,105 @@ func TestForgetThreadDryRunAndBrokenBase(t *testing.T) {
 	w.hooks.Act.DryRun = false
 	w.mustPass(0)
 	w.called(".codex-personal " + threadA)
+}
+
+// Папка сессий любой учётки пуста, пропала или не читается: её диск, похоже, не смонтирован. Целые файлы только кажутся
+// удалёнными, поэтому базы обеих учёток не трогаем.
+func TestForgetThreadSessionsNotMounted(t *testing.T) {
+	for name, breaks := range map[string]func(w *codexWorld, dir string){
+		"пуста":        func(w *codexWorld, dir string) { w.ok(os.Mkdir(dir, 0o700)) },
+		"пропала":      func(*codexWorld, string) {},
+		"битая ссылка": func(w *codexWorld, dir string) { w.ok(os.Symlink(dir+"-none", dir)) },
+		"закрытая папка": func(w *codexWorld, dir string) {
+			w.ok(os.MkdirAll(filepath.Join(dir, "2026"), 0o700))
+			w.ok(os.Chmod(filepath.Join(dir, "2026"), 0))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newCodexWorld(t)
+			w.orphan(w.work, threadA)
+			w.orphan(w.personal, threadB)
+			dir := filepath.Join(w.personal, "sessions")
+			w.ok(os.Rename(dir, dir+"-away"))
+			breaks(w, dir)
+			t.Cleanup(func() { _ = os.Chmod(filepath.Join(dir, "2026"), 0o700) })
+			res := w.mustPass(0)
+			w.called()
+			if res.Act.Forgotten != 0 || !strings.Contains(strings.Join(res.Errors, "\n"), "базы Codex не тронуты") {
+				t.Fatalf("%s %v", res.Act, res.Errors)
+			}
+		})
+	}
+}
+
+// tl не ответил — это не «сессии нет»: следующий проход спрашивает снова. После трёх сбоев подряд проход больше не пробует,
+// а в следующем начинает с тех, до кого не дошёл.
+func TestForgetThreadToolFails(t *testing.T) {
+	ids := []string{threadA, threadB, threadC, "aaaaaaaa-0000-7000-8000-000000000004", "aaaaaaaa-0000-7000-8000-000000000005"}
+	for name, fail := range map[string]func(w *codexWorld, err error){
+		"tl":    func(w *codexWorld, err error) { w.list = failFor(w, err) },
+		"codex": func(w *codexWorld, err error) { w.refuse = err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newCodexWorld(t)
+			for _, id := range ids {
+				w.orphan(w.work, id)
+			}
+			fail(w, errors.New("не отвечает"))
+			if res := w.mustPass(0); res.Act.Stays[threadError] != maxThreadFailures || res.Act.Stays[threadList] != 0 {
+				t.Fatalf("%s %v", res.Act, res.Errors)
+			}
+			w.calls = nil
+			fail(w, nil)
+			if res := w.mustPass(time.Hour); res.Act.Forgotten != len(ids) {
+				t.Fatalf("%s %v", res.Act, res.Errors)
+			}
+			w.called(".codex "+ids[3], ".codex "+ids[4], ".codex "+ids[0], ".codex "+ids[1], ".codex "+ids[2])
+		})
+	}
+}
+
+// failFor — tl, который отказывает только о сессиях Codex; nil — исправный.
+func failFor(w *codexWorld, err error) func(string) ([]Stored, error) {
+	return func(path string) ([]Stored, error) {
+		if err != nil && strings.Contains(path, "/.codex") {
+			return nil, err
+		}
+		return w.stored(path)
+	}
+}
+
+// Ребёнка нет в ClickHouse: удаление родителя унесло бы единственную копию.
+func TestForgetThreadChildUnlisted(t *testing.T) {
+	w := newCodexWorld(t)
+	w.orphan(w.work, threadA, threadB)
+	child := w.orphan(w.work, threadB)
+	w.list = func(path string) ([]Stored, error) {
+		if path == child {
+			return nil, ErrUnlisted
+		}
+		return w.stored(path)
+	}
+	if res := w.mustPass(0); res.Act.Stays[threadList] != 1 || res.Act.Stays[threadChild] != 1 {
+		t.Fatalf("%s %v", res.Act, res.Errors)
+	}
+	w.called()
+}
+
+// Удаление идёт под замком корзины: иначе `-restore` мог бы вернуть файл между проверкой и вызовом.
+func TestForgetThreadHoldsTrashLock(t *testing.T) {
+	w := newCodexWorld(t)
+	w.orphan(w.work, threadA)
+	remove := w.hooks.Act.DeleteThread
+	w.hooks.Act.DeleteThread = func(ctx context.Context, home, id string) error {
+		short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		if unlock, err := w.hooks.Act.lockTrash(short); err == nil {
+			unlock()
+			t.Error("замок корзины свободен")
+		}
+		return remove(ctx, home, id)
+	}
+	w.mustPass(0)
+	w.called(".codex " + threadA)
 }

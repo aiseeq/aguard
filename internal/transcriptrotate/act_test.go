@@ -66,7 +66,7 @@ func newActWorld(t *testing.T) *actWorld {
 		Act: Act{Home: home, Dir: filepath.Join(state, "aguard", "transcript-rotate"), LoaderState: filepath.Join(state, "tlfeed.json"),
 			BackupStart:  filepath.Join(state, "last-ok-start"),
 			List:         func(_ context.Context, path string) ([]Stored, error) { return w.list(path) },
-			Threads:      func(context.Context, string) ([]Thread, error) { return nil, nil },
+			Threads:      func(context.Context, string) (Threads, error) { return Threads{}, nil },
 			DeleteThread: func(context.Context, string, string) error { return errors.New("удалять нечего") }}}
 	w.ok(os.MkdirAll(w.hooks.Act.Dir, 0o700))
 	w.backup(start.Add(-2 * time.Hour))

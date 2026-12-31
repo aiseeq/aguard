@@ -24,7 +24,11 @@ import (
 // tlListTimeout — на один список `tl restore --list`: база собирает каждый файл сессии (64 МБ и 207 файлов — 12 с, 19.12).
 const tlListTimeout = 10 * time.Minute
 
-// codexThreadTimeout — на одно чтение или удаление в базах Codex: 0,2–0,7 с на базе в 218 МБ (31.12), занятую ждут до 5 с.
+// tlNoSession — код tl: база ответила, сессии в ней нет. Код 4 — база не ответила или запись собрана не вся.
+const tlNoSession = 2
+
+// codexThreadTimeout — на одно чтение или удаление в базах Codex: 0,2–0,7 с на базе в 218 МБ (31.12). Занятую базу sqlite3
+// ждёт до 5 с, а codex delete отказывает через 16 с.
 const codexThreadTimeout = 30 * time.Second
 
 func (a *app) transcriptRotateCmd(ctx context.Context, args []string) error {
@@ -176,60 +180,78 @@ func (a *app) transcriptRotateAct(codex string, dryRun bool) transcriptrotate.Ac
 	}
 }
 
-// codexThreads — сессии из базы состояния учётки Codex; базы нет — сессий нет. Номер в имени базы растёт с её схемой, и
-// прежнюю codex оставляет рядом: берём наибольший.
-func codexThreads(ctx context.Context, home string) ([]transcriptrotate.Thread, error) {
-	found, err := filepath.Glob(filepath.Join(home, "state_*.sqlite"))
+// codexThreads — сессии из базы состояния учётки Codex. Номер в имени базы растёт с её схемой, и прежнюю codex оставляет
+// рядом: берём наибольший.
+func codexThreads(ctx context.Context, home string) (transcriptrotate.Threads, error) {
+	var none transcriptrotate.Threads
+	files, err := os.ReadDir(home)
 	if err != nil {
-		return nil, fmt.Errorf("базы Codex: %w", err)
+		return none, fmt.Errorf("базы Codex: %w", err)
 	}
 	base, newest := "", -1
-	for _, path := range found {
-		n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), "state_"), ".sqlite"))
-		if err == nil && n > newest {
-			base, newest = path, n
+	for _, f := range files {
+		number, ok := strings.CutPrefix(f.Name(), "state_")
+		n, err := strconv.Atoi(strings.TrimSuffix(number, ".sqlite"))
+		if ok && err == nil && n > newest {
+			base, newest = filepath.Join(home, f.Name()), n
 		}
 	}
 	if base == "" {
-		return nil, nil
+		return none, fmt.Errorf("в %s нет базы state_*.sqlite", home)
 	}
 	ctx, cancel := context.WithTimeout(ctx, codexThreadTimeout)
 	defer cancel()
-	out, err := outputOf(exec.CommandContext(ctx, "sqlite3", "-readonly", "-json", "-cmd", ".timeout 5000", base, codexThreadsSQL))
+	cmd := exec.CommandContext(ctx, "sqlite3", "-readonly", "-json", "-cmd", ".timeout 5000", base, codexThreadsSQL)
+	cmd.WaitDelay = queueExternalKillWait
+	out, err := outputOf(cmd)
 	if err != nil {
-		return nil, fmt.Errorf("сессии из %s: %w", base, err)
+		return none, fmt.Errorf("сессии из %s: %w", base, err)
 	}
-	if len(bytes.TrimSpace(out)) == 0 { // без строк sqlite3 не печатает и скобок
-		return nil, nil
-	}
-	var rows []struct {
-		ID       string
-		Rollout  string
-		Updated  int64
-		Children string
-	}
-	if err := json.Unmarshal(out, &rows); err != nil {
-		return nil, fmt.Errorf("сессии из %s: %w", base, err)
-	}
-	threads := make([]transcriptrotate.Thread, 0, len(rows))
-	for _, r := range rows {
-		if !session.IsID(r.ID) || !filepath.IsAbs(r.Rollout) || r.Updated <= 0 {
-			return nil, fmt.Errorf("сессии из %s: строка %+v", base, r)
-		}
-		threads = append(threads, transcriptrotate.Thread{ID: r.ID, Rollout: r.Rollout, Updated: time.Unix(r.Updated, 0), Children: strings.Fields(r.Children)})
+	threads, err := parseCodexThreads(out)
+	if err != nil {
+		return none, fmt.Errorf("сессии из %s: %w", base, err)
 	}
 	return threads, nil
 }
 
-const codexThreadsSQL = `SELECT id, rollout_path AS rollout, updated_at AS updated,
- coalesce((SELECT group_concat(child_thread_id, ' ') FROM thread_spawn_edges WHERE parent_thread_id = threads.id), '') AS children
- FROM threads ORDER BY updated_at, id`
+// codexThreadsSQL — все сессии и все связи с сессиями суб-агентов: строка со связью отличается непустым parent.
+const codexThreadsSQL = `SELECT id, rollout_path AS rollout, updated_at AS updated, '' AS parent FROM threads
+ UNION ALL SELECT child_thread_id, '', 0, parent_thread_id FROM thread_spawn_edges ORDER BY updated, id`
+
+func parseCodexThreads(out []byte) (threads transcriptrotate.Threads, err error) {
+	if len(bytes.TrimSpace(out)) == 0 { // без строк sqlite3 не печатает и скобок
+		return threads, nil
+	}
+	var rows []struct {
+		ID, Rollout, Parent string
+		Updated             int64
+	}
+	if err := json.Unmarshal(out, &rows); err != nil {
+		return threads, fmt.Errorf("ответ sqlite3: %w", err)
+	}
+	children := map[string][]string{}
+	for _, r := range rows {
+		switch {
+		case !session.IsID(r.ID):
+			return threads, fmt.Errorf("не id сессии: %+v", r)
+		case r.Parent != "":
+			children[r.Parent] = append(children[r.Parent], r.ID)
+		case !filepath.IsAbs(r.Rollout) || r.Updated <= 0:
+			return threads, fmt.Errorf("неверная строка: %+v", r)
+		default:
+			threads.List = append(threads.List, transcriptrotate.Thread{ID: r.ID, Rollout: r.Rollout, Updated: time.Unix(r.Updated, 0)})
+		}
+	}
+	threads.Children = children
+	return threads, nil
+}
 
 // deleteCodexThread — сессия с этим id уходит из всех баз учётки home, а вместе с ней сессии её суб-агентов и их файлы.
 func deleteCodexThread(ctx context.Context, codex, home, id string) error {
 	ctx, cancel := context.WithTimeout(ctx, codexThreadTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, codex, "delete", "--force", id)
+	cmd.WaitDelay = queueExternalKillWait
 	cmd.Env = append(os.Environ(), "CODEX_HOME="+home)
 	if _, err := outputOf(cmd); err != nil {
 		return fmt.Errorf("codex delete (CODEX_HOME=%s): %w", home, err)
@@ -239,7 +261,6 @@ func deleteCodexThread(ctx context.Context, codex, home, id string) error {
 
 // outputOf — вывод команды; в ошибке её stderr.
 func outputOf(cmd *exec.Cmd) ([]byte, error) {
-	cmd.WaitDelay = queueExternalKillWait
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -253,7 +274,13 @@ func outputOf(cmd *exec.Cmd) ([]byte, error) {
 func (a *app) storedTranscript(ctx context.Context, path string) ([]transcriptrotate.Stored, error) {
 	ctx, cancel := context.WithTimeout(ctx, tlListTimeout)
 	defer cancel()
-	out, err := outputOf(exec.CommandContext(ctx, "tl", "restore", path, "--list"))
+	cmd := exec.CommandContext(ctx, "tl", "restore", path, "--list")
+	cmd.WaitDelay = queueExternalKillWait
+	out, err := outputOf(cmd)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == tlNoSession {
+		return nil, fmt.Errorf("%w: %w", transcriptrotate.ErrUnlisted, err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("tl restore %s --list: %w", path, err)
 	}

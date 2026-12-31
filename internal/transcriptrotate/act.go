@@ -38,7 +38,7 @@ type Act struct {
 	// List is `tl restore SESSION --list` for the path of a transcript; an error means the list is unknown.
 	List func(ctx context.Context, path string) ([]Stored, error)
 	// Threads gives the sessions in the databases of the Codex account with this CODEX_HOME, DeleteThread is `codex delete`.
-	Threads      func(ctx context.Context, home string) ([]Thread, error)
+	Threads      func(ctx context.Context, home string) (Threads, error)
 	DeleteThread func(ctx context.Context, home, id string) error
 
 	step     func(string) // tests end the pass here as a kill would
