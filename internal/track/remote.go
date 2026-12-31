@@ -84,7 +84,7 @@ func (r *Resolver) remoteScopeData(cg string, result *record.Remote) {
 				}
 			}
 		}
-		if strings.HasPrefix(scope, "graft-heavy-") {
+		if proc.ParseUnitName(scope).Kind == proc.UnitGraftHeavy {
 			if b, err := os.ReadFile(filepath.Join(runtime, "graft/heavy", scope)); err == nil {
 				cached.GraftKind = strings.ReplaceAll(strings.ReplaceAll(string(b), "\n", " "), "\t", " ")
 			}

@@ -108,6 +108,30 @@ func TestRemoteSharedSessionScopeIsNotRemembered(t *testing.T) {
 	}
 }
 
+// Вид работы graft пишется только по scope, чьё имя узнаёт общий разбор akit: с PID на конце.
+func TestRemoteGraftKindNeedsHeavyScopeName(t *testing.T) {
+	runtime := t.TempDir()
+	t.Setenv("XDG_RUNTIME_DIR", runtime)
+	dir := filepath.Join(runtime, "graft/heavy")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lg := slog.New(slog.DiscardHandler)
+	r := newResolver(newTombs(time.Minute, lg), lg)
+	for scope, want := range map[string]string{"graft-heavy-42.scope": "test", "graft-heavy-x.scope": ""} {
+		if err := os.WriteFile(filepath.Join(dir, scope), []byte("test"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got := ""
+		if o := r.remoteOwner(&record.Owner{Proc: record.Proc{Pid: 99999999, Cgroup: "/user.slice/" + scope}}); o != nil {
+			got = o.GraftKind
+		}
+		if got != want {
+			t.Errorf("%s: вид работы %q, нужен %q", scope, got, want)
+		}
+	}
+}
+
 func TestRemoteDisabled(t *testing.T) {
 	lg := slog.New(slog.DiscardHandler)
 	r := newResolver(newTombs(time.Minute, lg), lg)
