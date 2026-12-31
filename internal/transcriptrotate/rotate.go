@@ -29,7 +29,9 @@ import (
 	"github.com/aiseeq/akit/v2/transcriptdb"
 )
 
-const ReadBudget int64 = 1 << 30
+// ReadBudget is what a pass reads from the disk; half of it goes to the comparison. At one pass an hour that is 48 GiB a day
+// against about 10 GB of new transcripts: with 1 GiB a burst of large subagent files kept the queue for six days.
+const ReadBudget int64 = 4 << 30
 const StateSaveInterval = 30 * time.Second
 const modeAct = "act"
 
