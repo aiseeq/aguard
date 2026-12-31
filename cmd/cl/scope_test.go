@@ -15,12 +15,12 @@ import (
 func TestScopeArgv(t *testing.T) {
 	got := scopeArgv("/usr/bin/systemd-run", "/home/u/.local/bin/claude", "llmark-master", "4242", []string{"-n", "llmark-master", "--resume"})
 	want := []string{"/usr/bin/systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=agents.slice",
-		"--property=IOAccounting=yes", "--unit=agent-llmark-master-4242", "--", "/home/u/.local/bin/claude", "-n", "llmark-master", "--resume"}
+		"--property=IOAccounting=yes", "--property=TasksMax=4096", "--unit=agent-llmark-master-4242", "--", "/home/u/.local/bin/claude", "-n", "llmark-master", "--resume"}
 	if !slices.Equal(got, want) {
 		t.Errorf("scopeArgv = %q\nwant %q", got, want)
 	}
-	if got := scopeArgv("sr", "c", "", "7", []string{"mcp", "list"}); got[7] != "--unit=agent-claude-7" {
-		t.Errorf("без имени: %q", got[7])
+	if got := scopeArgv("sr", "c", "", "7", []string{"mcp", "list"}); !slices.Contains(got, "--unit=agent-claude-7") {
+		t.Errorf("без имени: %q", got)
 	}
 }
 
@@ -44,7 +44,7 @@ func TestMemoryScopeArgvAndEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	argv, env := prepareScope(home, "systemd-run", "claude", "sess", "123", nil, ceiling.ClMemory{Max: "12G", SwapMax: "256M"}, []string{"PATH=/bin"}, nil)
-	for _, want := range []string{"--property=OOMPolicy=continue", fmt.Sprintf("--property=MemoryMax=%d", base), fmt.Sprintf("--property=MemorySwapMax=%d", swap)} {
+	for _, want := range []string{"--property=TasksMax=4096", "--property=OOMPolicy=continue", fmt.Sprintf("--property=MemoryMax=%d", base), fmt.Sprintf("--property=MemorySwapMax=%d", swap)} {
 		if !slices.Contains(argv, want) {
 			t.Errorf("argv missing %q: %q", want, argv)
 		}

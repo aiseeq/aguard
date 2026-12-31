@@ -10,13 +10,13 @@ import (
 	"github.com/aiseeq/aguard/internal/ceiling"
 )
 
-// копия scopeArgv из HEAD (git show HEAD:cmd/cl/scope.go)
-func oldScopeArgv(systemdRun, claude, name, id string, args []string) []string {
+// аргументы scope без потолка памяти, выписанные независимо от scopeArgvBytes
+func plainScopeArgv(systemdRun, claude, name, id string, args []string) []string {
 	if name == "" {
 		name = "claude"
 	}
 	unit := "agent-" + unitSafe(name) + "-" + unitSafe(id)
-	argv := []string{systemdRun, "--user", "--scope", "--quiet", "--collect", "--slice=" + agentsSlice, "--property=IOAccounting=yes", "--unit=" + unit, "--", claude}
+	argv := []string{systemdRun, "--user", "--scope", "--quiet", "--collect", "--slice=" + agentsSlice, "--property=IOAccounting=yes", "--property=TasksMax=4096", "--unit=" + unit, "--", claude}
 	return append(argv, args...)
 }
 
@@ -56,7 +56,7 @@ func TestReviewDisabledByteForByte(t *testing.T) {
 		}{{"llmark-master", "4242", []string{"-n", "x", "--resume"}}, {"", "7", []string{"mcp", "list"}}, {"мастер sc2", "9-r3", nil}} {
 			called := false
 			argv, gotEnv := prepareScope(home, "/usr/bin/systemd-run", "/c/claude", c.name, c.id, c.args, cfg.Memory, env, func(error) { called = true })
-			want := oldScopeArgv("/usr/bin/systemd-run", "/c/claude", c.name, c.id, c.args)
+			want := plainScopeArgv("/usr/bin/systemd-run", "/c/claude", c.name, c.id, c.args)
 			if !slices.Equal(argv, want) || !slices.Equal(gotEnv, env) || called {
 				t.Errorf("%s %q: argv %q want %q env %q logged=%v", label, c.name, argv, want, gotEnv, called)
 			}

@@ -18,6 +18,11 @@ import (
 const agentsSlice = "agents.slice"
 const executablePermission os.FileMode = 0o111
 
+// Предел процессов одной сессии, как у бойцов: лавина упирается в него внутри своего scope и не занимает весь
+// TasksMax слайса, от которого fork отбивается у всех агентов. Обычный пик сессии — 1591 (docs/design.md, «Сторож
+// лавины процессов»).
+const sessionTasksMax = 4096
+
 // scopeArgv — запуск claude в своём scope слайса агентов: systemd-run --scope регистрирует scope и делает exec
 // команды в том же процессе, так что терминал, сигналы и код выхода — как у голого claude. Имя scope —
 // agent-<имя сессии>-<id> (id — pid cl, у перезапусков с -r<n>), оно видно в /proc/<pid>/cgroup. IOAccounting
@@ -35,7 +40,7 @@ func scopeUnit(name, id string) string {
 
 func scopeArgvBytes(systemdRun, claude, name, id string, args []string, base, swap int64, enabled bool) []string {
 	unit := strings.TrimSuffix(scopeUnit(name, id), ".scope")
-	argv := []string{systemdRun, "--user", "--scope", "--quiet", "--collect", "--slice=" + agentsSlice, "--property=IOAccounting=yes", "--unit=" + unit, "--", claude}
+	argv := []string{systemdRun, "--user", "--scope", "--quiet", "--collect", "--slice=" + agentsSlice, "--property=IOAccounting=yes", fmt.Sprintf("--property=TasksMax=%d", sessionTasksMax), "--unit=" + unit, "--", claude}
 	if enabled {
 		prefix := append([]string(nil), argv[:len(argv)-2]...)
 		prefix = append(prefix, "--property=OOMPolicy=continue", fmt.Sprintf("--property=MemoryMax=%d", base), fmt.Sprintf("--property=MemorySwapMax=%d", swap))
