@@ -612,6 +612,7 @@ func TestContainerIDOnlyFullHex(t *testing.T) {
 	for name, want := range map[string]string{
 		"docker-" + ctrA + ".scope":                    ctrA,
 		"docker-backup.scope":                          "",
+		"libpod-" + ctrA + ".scope":                    "",
 		"docker-" + ctrA[:63] + ".scope":               "",
 		"docker-" + strings.Repeat("A", 64) + ".scope": "",
 		"docker.service":                               "",

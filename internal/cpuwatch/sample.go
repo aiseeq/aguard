@@ -391,7 +391,7 @@ func runnable(taskDir string) (int, error) {
 		if err != nil {
 			return n, err
 		}
-		if len(b) == 0 { // поток ушёл
+		if len(b) == 0 { // поток ушёл или прав на чтение нет
 			continue
 		}
 		if err := proc.ScanStat(b, func(st proc.StatRecord) {

@@ -426,7 +426,7 @@ func TestTmpPCCleansOnlyInAlert(t *testing.T) {
 	}
 }
 
-// Сессию продолжили из другой папки: папку даёт последний изменённый транскрипт, где бы в нём ни стояла запись с cwd.
+// Сессию продолжили из другой папки: папку даёт последний изменённый транскрипт; запись с cwd ищется в первых 200.
 func TestTmpPCTranscriptCwd(t *testing.T) {
 	const id = "33333333-cccc"
 	projects := t.TempDir()

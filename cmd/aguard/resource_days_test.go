@@ -167,6 +167,9 @@ func TestEndedScopeReachesProjectDay(t *testing.T) {
 	cpuStatWrite(t, groups, "docker-"+laptopID+".scope", 1e6)
 	cpuStatWrite(t, groups, "docker-"+pcID+".scope", 1e6)
 	round()
+	if got, want := a.resources.hints["/agents.slice/worker-live.scope"].Description, "worker pc tree="+tree+" go"; got != want {
+		t.Fatalf("описание живой области %q, ждали %q", got, want)
+	}
 	if err := os.RemoveAll(filepath.Join(groups, "one.service")); err != nil {
 		t.Fatal(err)
 	}
