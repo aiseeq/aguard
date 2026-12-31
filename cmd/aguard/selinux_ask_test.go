@@ -152,7 +152,8 @@ func TestSelinuxAskRemoved(t *testing.T) {
 			r.start()
 			_, _, pid := selinuxCommand(t, r.tree.Commands[0])
 			for i, n := range tc.denials {
-				if i > 0 { // новая команда того же задания
+				if i > 0 { // новая команда того же задания; старт известен до тика (10 мс), а письмо бывает сразу после остановки
+					time.Sleep(2 * r.cfg.Window.D())
 					next := testutil.StartAskTree(t, false, "sleep 83; true")
 					_, _, pid = selinuxCommand(t, next.Commands[0])
 				}

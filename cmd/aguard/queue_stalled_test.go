@@ -1,10 +1,10 @@
 package main
 
 import (
-	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -63,15 +63,15 @@ func TestQueuePassesByGate(t *testing.T) {
 		if err := g.Write(gate); err != nil {
 			t.Fatal(err)
 		}
-		got := ""
+		var got []string
 		passes := a.queuePasses(gate, now)
 		for _, prio := range []string{"HIGH", "MED"} {
 			if passes(stalledTicket(dir, "a", prio)) {
-				got += fmt.Sprintf(" %s", prio)
+				got = append(got, prio)
 			}
 		}
-		if got != " "+want {
-			t.Errorf("планка %v: проходят%s, нужно %s", level, got, want)
+		if strings.Join(got, " ") != want {
+			t.Errorf("планка %v: проходят %s, нужно %s", level, got, want)
 		}
 	}
 }
