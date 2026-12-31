@@ -3,6 +3,7 @@ package transcriptrotate
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -265,6 +266,20 @@ func TestForgetThreadSessionsNotMounted(t *testing.T) {
 		"пуста":        func(w *codexWorld, dir string) { w.ok(os.Mkdir(dir, 0o700)) },
 		"пропала":      func(*codexWorld, string) {},
 		"битая ссылка": func(w *codexWorld, dir string) { w.ok(os.Symlink(dir+"-none", dir)) },
+		"новая сессия в точке монтирования": func(w *codexWorld, dir string) {
+			other, err := os.MkdirTemp("/dev/shm", "aguard-sessions-")
+			w.ok(err)
+			w.t.Cleanup(func() { _ = os.RemoveAll(other) })
+			if same, err := sameDevice(other, w.home); err != nil || same {
+				w.t.Skipf("другого диска для пробы нет: %v", err)
+			}
+			w.write(filepath.Join(other, "2026", "12", "31", "rollout-new.jsonl"), "new")
+			w.ok(os.Symlink(other, dir))
+		},
+		"ссылка вместо папки": func(w *codexWorld, dir string) {
+			w.ok(os.Mkdir(dir, 0o700))
+			w.ok(os.Symlink(dir+"-away/2026", filepath.Join(dir, "2026")))
+		},
 		"закрытая папка": func(w *codexWorld, dir string) {
 			w.ok(os.MkdirAll(filepath.Join(dir, "2026"), 0o700))
 			w.ok(os.Chmod(filepath.Join(dir, "2026"), 0))
@@ -357,4 +372,75 @@ func TestForgetThreadHoldsTrashLock(t *testing.T) {
 	}
 	w.mustPass(0)
 	w.called(".codex " + threadA)
+}
+
+// Файл вернулся, пока tl отвечал: под замком папки читаются заново, и для самой сессии, и для её суб-агентов.
+func TestForgetThreadFileReturnsBeforeLock(t *testing.T) {
+	for name, tc := range map[string]struct {
+		back   func(w *codexWorld) string
+		reason string
+	}{
+		"на прежнее место":     {func(w *codexWorld) string { return w.rollout(w.work, threadA) }, ""},
+		"в архив другой":       {func(w *codexWorld) string { return filepath.Join(w.personal, "archived_sessions", threadA+".jsonl") }, ""},
+		"файл суб-агента":      {func(w *codexWorld) string { return w.rollout(w.work, threadB) }, threadChild},
+		"файл в корень сессий": {func(w *codexWorld) string { return filepath.Join(w.work, "sessions", "rollout-"+threadA+".jsonl") }, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newCodexWorld(t)
+			parent := w.orphan(w.work, threadA)
+			w.bases[w.work].Children[threadA] = []string{threadB}
+			w.list = func(path string) ([]Stored, error) {
+				if path == parent {
+					w.write(tc.back(w), "back")
+				}
+				return w.stored(path)
+			}
+			res := w.mustPass(0)
+			w.called()
+			want := 0
+			if tc.reason != "" {
+				want = 1
+			}
+			if res.Act.Stays[threadChild] != want || res.Act.Stays[threadError] != 0 || res.Act.Stays[threadOnDisk] != 0 {
+				t.Fatalf("%s %v", res.Act, res.Errors)
+			}
+		})
+	}
+}
+
+// Предел считает сбои подряд: удача между ними его сбрасывает. Учётка без папки никому не мешает.
+func TestForgetThreadFailuresInARow(t *testing.T) {
+	for _, tool := range []string{"tl", "codex"} {
+		t.Run(tool, func(t *testing.T) {
+			w := newCodexWorld(t)
+			w.ok(os.RemoveAll(w.personal))
+			bad := map[string]bool{}
+			for i := range 8 {
+				id := fmt.Sprintf("aaaaaaaa-0000-7000-8000-00000000001%d", i)
+				bad[w.orphan(w.work, id)], bad[id] = i%4 < 2, i%4 < 2 // два сбоя, две удачи
+			}
+			w.hooks.Act.Threads = func(_ context.Context, home string) (Threads, error) {
+				if home == w.personal {
+					t.Error("спросили базу учётки, папки которой нет")
+				}
+				return w.bases[home], nil
+			}
+			remove := w.hooks.Act.DeleteThread
+			w.list = func(path string) ([]Stored, error) {
+				if tool == "tl" && bad[path] {
+					return nil, errors.New("не отвечает")
+				}
+				return w.stored(path)
+			}
+			w.hooks.Act.DeleteThread = func(ctx context.Context, home, id string) error {
+				if tool == "codex" && bad[id] {
+					return errors.New("отказ")
+				}
+				return remove(ctx, home, id)
+			}
+			if res := w.mustPass(0); res.Act.Forgotten != 4 || res.Act.Stays[threadError] != 4 {
+				t.Fatalf("%s %v", res.Act, res.Errors)
+			}
+		})
+	}
 }

@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // Thread is a session in the databases of a Codex account: a copy of the rollout, which Codex never deletes itself.
@@ -285,7 +287,8 @@ func (a *account) onDisk(rollouts []string, id string) (bool, error) {
 }
 
 // rollouts gives the names of the files of sessions of all accounts, at any depth and of any ending. A folder that is
-// missing, empty or unreadable is an error: its disk is not mounted, and the files only seem to be deleted.
+// missing, empty or unreadable is an error: its disk is not mounted, and the files only seem to be deleted. So is one on
+// another disk than the trash, where no session could be moved: a new session was written into the bare mount point.
 func (h *Hooks) rollouts() ([]string, error) {
 	var names []string
 	for _, dir := range h.CodexDirs {
@@ -298,7 +301,12 @@ func (h *Hooks) rollouts() ([]string, error) {
 			return nil, fmt.Errorf("папка сессий: %w", err)
 		}
 		if len(top) == 0 {
-			return nil, fmt.Errorf("папка сессий %s пуста: похоже, её диск не смонтирован", dir)
+			return nil, fmt.Errorf("папка сессий %s пуста: её диск не смонтирован или сессий давно не было", dir)
+		}
+		if same, err := sameDevice(dir, h.Act.Dir); err != nil {
+			return nil, err
+		} else if !same {
+			return nil, fmt.Errorf("папка сессий %s не на одном диске с корзиной: её диск не смонтирован", dir)
 		}
 		for _, root := range []string{dir, filepath.Join(home, "archived_sessions")} {
 			if names, err = appendNames(names, root); err != nil {
@@ -319,6 +327,11 @@ func appendNames(names []string, dir string) ([]string, error) {
 		return nil, fmt.Errorf("list files: %w", err)
 	}
 	for _, e := range list {
+		if e.Type()&fs.ModeSymlink != 0 {
+			if st, err := os.Stat(filepath.Join(dir, e.Name())); err == nil && st.IsDir() {
+				return nil, fmt.Errorf("вместо папки ссылка: %s", filepath.Join(dir, e.Name()))
+			}
+		}
 		if !e.IsDir() {
 			names = append(names, e.Name())
 			continue
@@ -328,4 +341,12 @@ func appendNames(names []string, dir string) ([]string, error) {
 		}
 	}
 	return names, nil
+}
+
+func sameDevice(a, b string) (bool, error) {
+	var x, y unix.Stat_t
+	if err := errors.Join(unix.Stat(a, &x), unix.Stat(b, &y)); err != nil {
+		return false, fmt.Errorf("диск папки сессий: %w", err)
+	}
+	return x.Dev == y.Dev, nil
 }
