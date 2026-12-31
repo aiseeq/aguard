@@ -89,7 +89,7 @@ func directLaunches(home string, from, now time.Time, limit int) (int, []string,
 func sessionStart(path string) (time.Time, string, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return time.Time{}, "", err
+		return time.Time{}, "", fmt.Errorf("открыть сессию: %w", err)
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
@@ -102,7 +102,7 @@ func sessionStart(path string) (time.Time, string, error) {
 		Payload   struct{ Cwd string }
 	}
 	if err := json.Unmarshal(sc.Bytes(), &row); err != nil {
-		return time.Time{}, "", err
+		return time.Time{}, "", fmt.Errorf("разобрать начало сессии %s: %w", path, err)
 	}
 	return row.Timestamp, strings.Join(strings.Fields(row.Payload.Cwd), " "), nil
 }
@@ -125,7 +125,7 @@ func farmActive(root string, from, now time.Time) (bool, error) {
 			continue // прогон убрали после чтения списка
 		}
 		if err != nil {
-			return false, err
+			return false, fmt.Errorf("прогон фермы %s: %w", run.Name(), err)
 		}
 		if info.ModTime().Before(from) {
 			continue
@@ -134,7 +134,7 @@ func farmActive(root string, from, now time.Time) (bool, error) {
 		for _, pattern := range []string{"attempt-*.jsonl", "judge-*/judge.json"} {
 			paths, err := filepath.Glob(filepath.Join(dir, pattern))
 			if err != nil {
-				return false, err
+				return false, fmt.Errorf("журналы прогона %s: %w", run.Name(), err)
 			}
 			for _, path := range paths {
 				if fi, err := os.Stat(path); err == nil && fi.Size() > 0 && !fi.ModTime().Before(from) && !fi.ModTime().After(now) {

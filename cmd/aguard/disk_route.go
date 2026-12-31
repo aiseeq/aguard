@@ -58,7 +58,7 @@ func (a *app) diskFreeLetter(cfg *disk.Config, alert bool, kind string, guideKin
 // Маршрут находок disk: grew, stale и следы от trace_min — тикеты класса в репо хозяина; mode = log — «завёл бы» в журнал.
 
 // diskRoute — тикеты находок. walk — знание полного обхода этого прохода для сверки тикетных следов, nil — обхода не было или он неполон.
-func (a *app) diskRoute(ctx context.Context, cfg *disk.Config, st *disk.State, recs []disk.Record, now time.Time,
+func (a *app) diskRoute(ctx context.Context, cfg *disk.Config, recs []disk.Record, now time.Time,
 	walk *disk.TraceWalk) error {
 	return a.diskTickets(ctx, cfg, walk, recs, now)
 }

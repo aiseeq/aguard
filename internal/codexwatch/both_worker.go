@@ -59,10 +59,10 @@ func readJob(dir, name string) (job, error) {
 	var j job
 	b, err := os.ReadFile(filepath.Join(dir, name, "job.json"))
 	if err != nil {
-		return j, err
+		return j, fmt.Errorf("прочитать задачу: %w", err)
 	}
 	if err = json.Unmarshal(b, &j); err != nil {
-		return j, err
+		return j, fmt.Errorf("разобрать job.json: %w", err)
 	}
 	if j.Account == "" {
 		j.Account = "work" // так worker записывает рабочую учётку в старых задачах
@@ -98,7 +98,7 @@ func workerLaunch(dir, name string) (x Launch, done time.Time, err error) {
 	x.End = j.Created
 	paths, err := filepath.Glob(filepath.Join(dir, name, "att*.jsonl"))
 	if err != nil {
-		return x, done, err
+		return x, done, fmt.Errorf("журналы попыток: %w", err)
 	}
 	for _, path := range paths {
 		if fi, err := os.Stat(path); err == nil && fi.ModTime().After(x.End) {
@@ -143,20 +143,20 @@ func (w *workers) close() {
 func (w *workers) start(dir string, now time.Time) error {
 	fd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
 	if err != nil {
-		return err
+		return fmt.Errorf("наблюдение inotify: %w", err)
 	}
 	w.fd, w.started, w.live = fd, true, make(map[string]time.Time)
 	if _, err := unix.InotifyAddWatch(fd, dir, unix.IN_CREATE|unix.IN_MOVED_TO|unix.IN_MOVE_SELF|unix.IN_DELETE_SELF); err != nil {
-		return err
+		return fmt.Errorf("наблюдение за %s: %w", dir, err)
 	}
 	f, err := os.Open(dir)
 	if err != nil {
-		return err
+		return fmt.Errorf("каталог worker: %w", err)
 	}
 	defer f.Close()
 	names, err := f.Readdirnames(-1)
 	if err != nil {
-		return err
+		return fmt.Errorf("список задач worker: %w", err)
 	}
 	w.known = make(map[string]Launch)
 	for _, name := range names {
@@ -171,11 +171,14 @@ func (w *workers) add(name string, now time.Time) {
 	}
 }
 
+// liveJobs — сколько после создания задача остаётся в наблюдении.
+const liveJobs = 3 * 24 * time.Hour
+
 // recentJob — папка MMDD-HHMM-… создана за последние трое суток. Минута сверху — для папки, созданной после now, но до
 // чтения событий: без неё имя получило бы прошлый год, а её событие уже прочитано.
 func recentJob(name string, now time.Time) bool {
 	created, ok := workerjob.Created(name, now.Add(time.Minute))
-	return ok && !created.Before(now.Add(-72*time.Hour))
+	return ok && !created.Before(now.Add(-liveJobs))
 }
 
 func (w *workers) changes(now time.Time) error {
@@ -189,7 +192,7 @@ func (w *workers) changes(now time.Time) error {
 			continue
 		}
 		if err != nil {
-			return err
+			return fmt.Errorf("события каталога worker: %w", err)
 		}
 		for data := buf[:n]; len(data) >= unix.SizeofInotifyEvent; {
 			mask := binary.NativeEndian.Uint32(data[4:])

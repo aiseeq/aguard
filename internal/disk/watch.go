@@ -671,14 +671,14 @@ func (s *State) diskRecords(c *Config, now time.Time, free map[string]int64, dis
 		}
 		s.entry(c, now, path, usage[path], func(r Record, every time.Duration) {
 			r.Disk = name
-			s.tellDiskRecord(c, now, free, r, every, owner, &out)
+			s.tellDiskRecord(now, free, r, every, owner, &out)
 		})
 	}
 
 	return out
 }
 
-func (s *State) tellDiskRecord(c *Config, now time.Time, free map[string]int64, r Record, every time.Duration,
+func (s *State) tellDiskRecord(now time.Time, free map[string]int64, r Record, every time.Duration,
 	owner func(string) (string, string), out *[]Record) {
 	currentFree, available := free[r.Disk]
 	if !available {

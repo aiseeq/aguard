@@ -42,7 +42,7 @@ func ReadPaused(path string) (map[string]Pause, []string, error) {
 	return paused, problems, nil
 }
 
-// PausedRows parses rows; three-field rows are accepted as legacy so the first daemon pass can remove them.
+// PausedRows parses rows; a three-field row names no master process, and the daemon ends such a pause on its next pass.
 func PausedRows(path string) (rows []Pause, problems []string, err error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {

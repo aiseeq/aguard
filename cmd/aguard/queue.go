@@ -389,7 +389,8 @@ func (a *app) queueNotices(ctx context.Context, c *config.Config, judge queueJud
 	// so later passes can recover CancelAuthor without reading the journal again.
 	rememberQueueCancelJournals(&before, tickets)
 	if dry {
-		for _, n := range notices {
+		for i := range notices {
+			n := &notices[i]
 			fmt.Fprintf(a.out, "%s %s %s: %s\n", n.Kind, n.To, n.Key, n.Line)
 		}
 		return nil
@@ -775,24 +776,25 @@ func queueView(ctx context.Context, c *config.Config, alive map[string]session.I
 func (a *app) deliverQueueNotices(c *config.Config, alive map[string]session.Info, state *queue.State, view queue.View, notices []queue.Notice, now time.Time) {
 	cfg := &c.Queue
 	groups := map[string][]queue.Notice{}
-	for _, n := range notices {
+	for i := range notices {
+		n := &notices[i]
 		if !n.Serious || cfg.Mode == queue.ModeLog {
-			state.ConfirmUnsent(n, view)
-			a.queueJournal(n, now)
+			state.ConfirmUnsent(*n, view)
+			a.queueJournal(*n, now)
 			a.log.Info("aguard queue: написал бы", "kind", n.Kind, "to", n.To, "key", n.Key, "line", n.Line)
 			a.note("queue", "would_send", n.Key, n.To, 1, "notice")
 			continue
 		}
 		if n.To == "" {
-			a.queueJournal(n, now)
+			a.queueJournal(*n, now)
 			continue
 		}
-		groups[n.To] = append(groups[n.To], n)
+		groups[n.To] = append(groups[n.To], *n)
 	}
 	for to, ns := range groups {
 		var lines []string
-		for _, n := range ns {
-			lines = append(lines, n.Line)
+		for i := range ns {
+			lines = append(lines, ns[i].Line)
 		}
 		kind := queueGuideKind(ns[0].Kind)
 		a.warnOtherGuideInput(kind, ns[0].Kind)
@@ -804,9 +806,10 @@ func (a *app) deliverQueueNotices(c *config.Config, alive map[string]session.Inf
 			a.note("queue", "send_failed", "", to, int64(len(ns)), "notices")
 			continue
 		}
-		for _, n := range ns {
-			state.Confirm(n, view)
-			a.queueJournal(n, now)
+		for i := range ns {
+			n := &ns[i]
+			state.Confirm(*n, view)
+			a.queueJournal(*n, now)
 			kind := queueGuideKind(n.Kind)
 			a.warnOtherGuideInput(kind, n.Kind)
 			a.log.Info("aguard queue: письмо доставлено", "kind", kind, "source", n.Kind, "to", to, "key", n.Key)

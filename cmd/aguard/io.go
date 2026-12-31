@@ -49,7 +49,7 @@ func (a *app) ioCmd(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		return a.ioReport(ctx, *file, *file == cases, from, to, *minDur, *who, *asJSON)
+		return a.ioReport(*file, *file == cases, from, to, *minDur, *who, *asJSON)
 	case "record":
 		fl := flag.NewFlagSet("io record", flag.ContinueOnError)
 		dur := fl.Duration("for", 30*time.Second, "длительность записи")

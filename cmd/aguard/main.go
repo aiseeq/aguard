@@ -460,13 +460,6 @@ func (a *app) systemBootTime() (time.Time, error) {
 	return proc.BootTime(procRoot)
 }
 
-func (a *app) cgroupRoot() string {
-	if a.cgroupDir != "" {
-		return a.cgroupDir
-	}
-	return "/sys/fs/cgroup"
-}
-
 func (a *app) procRoot() string {
 	if a.procDir != "" {
 		return a.procDir

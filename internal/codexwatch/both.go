@@ -116,7 +116,8 @@ func (s *BothState) Measure(dir string, readings []Reading, now time.Time) (bool
 	if len(readings) != 2 {
 		return false, nil
 	}
-	for _, r := range readings {
+	for i := range readings {
+		r := &readings[i]
 		if !validAccount(r.Account.Name) || r.At.IsZero() || r.At.After(now) || r.ResetsAt.IsZero() || r.Used < 0 || r.Used > 100 {
 			return false, fmt.Errorf("неполный замер %s", r.Account.Name)
 		}
@@ -126,7 +127,8 @@ func (s *BothState) Measure(dir string, readings []Reading, now time.Time) (bool
 	}
 	if now.Sub(s.Checked) > keep {
 		s.Work, s.Personal = nil, nil
-		for _, r := range readings {
+		for i := range readings {
+			r := &readings[i]
 			prev, err := LoadState(filepath.Join(dir, r.Account.Name+".json"))
 			if err != nil {
 				return false, err
@@ -138,8 +140,8 @@ func (s *BothState) Measure(dir string, readings []Reading, now time.Time) (bool
 			}
 		}
 	}
-	for _, r := range readings {
-		s.Record(r)
+	for i := range readings {
+		s.Record(readings[i])
 	}
 	// Вблизи 100 % codex снимает замеры чаще. Сохраняем их все,
 	// чтобы не потерять достижение лимита перед сменой окна.
@@ -176,14 +178,9 @@ func misfit(xs []Launch) int {
 	return best
 }
 
-// Check решает только за сейчас. При неполных журналах нельзя заключить,
-// что запусков не было. Вперемешку на известных запусках — уже достаточный признак.
-func (s *BothState) Check(now time.Time, launches []Launch, complete bool) string {
-	s.Checked = now
-	work, wf := s.Work.growth(now)
-	personal, pf := s.Personal.growth(now)
-	known := map[string]bool{}
-	var recent []Launch
+// launchesNow — запуски за launchWindow по времени и учётки, у которых за explainWindow был хоть один запуск.
+func launchesNow(launches []Launch, now time.Time) (recent []Launch, known map[string]bool) {
+	known = map[string]bool{}
 	for _, l := range launches {
 		if l.At.After(now) {
 			continue
@@ -198,6 +195,16 @@ func (s *BothState) Check(now time.Time, launches []Launch, complete bool) strin
 	slices.SortFunc(recent, func(a, b Launch) int {
 		return cmp.Or(a.At.Compare(b.At), cmp.Compare(a.Account, b.Account))
 	})
+	return recent, known
+}
+
+// Check решает только за сейчас. При неполных журналах нельзя заключить,
+// что запусков не было. Вперемешку на известных запусках — уже достаточный признак.
+func (s *BothState) Check(now time.Time, launches []Launch, complete bool) string {
+	s.Checked = now
+	work, wf := s.Work.growth(now)
+	personal, pf := s.Personal.growth(now)
+	recent, known := launchesNow(launches, now)
 	var missing []string
 	if complete && work >= 1 && !known["work"] {
 		missing = append(missing, "work")

@@ -59,29 +59,32 @@ func (r *FastReader) Close() {
 // LastVRateError returns the latest observational error reading cost.vrate; it never invalidates Read.
 func (r *FastReader) LastVRateError() error { return r.vrateErr }
 
+// pressure — накопленные итоги some и full файла PSI.
+func (r *FastReader) pressure(f *cachedFile) (some, full int64, err error) {
+	var data []byte
+	if r.buf, data, err = f.read(r.buf); err != nil {
+		return 0, 0, err
+	}
+	if some, full, err = parsePressureTotals(data); err != nil {
+		return 0, 0, fmt.Errorf("разобрать %s: %w", f.path, err)
+	}
+	return some, full, nil
+}
+
 // Read — шаг: дельты к прошлому чтению. Первое чтение только запоминает счётчики и даёт пустой шаг.
 func (r *FastReader) Read(now time.Time) (Step, error) {
 	r.vrateErr = nil
 	var c fastCounters
 	var data []byte
 	var err error
-	if r.buf, data, err = r.ioPSI.read(r.buf); err != nil {
+	if c.ioSome, c.ioFull, err = r.pressure(&r.ioPSI); err != nil {
 		return Step{}, err
 	}
-	if c.ioSome, c.ioFull, err = parsePressureTotals(data); err != nil {
-		return Step{}, fmt.Errorf("разобрать %s: %w", r.ioPSI.path, err)
-	}
-	if r.buf, data, err = r.memPSI.read(r.buf); err != nil {
+	if c.memSome, c.memFull, err = r.pressure(&r.memPSI); err != nil {
 		return Step{}, err
 	}
-	if c.memSome, c.memFull, err = parsePressureTotals(data); err != nil {
-		return Step{}, fmt.Errorf("разобрать %s: %w", r.memPSI.path, err)
-	}
-	if r.buf, data, err = r.cpuPSI.read(r.buf); err != nil {
+	if c.cpuSome, _, err = r.pressure(&r.cpuPSI); err != nil {
 		return Step{}, err
-	}
-	if c.cpuSome, _, err = parsePressureTotals(data); err != nil {
-		return Step{}, fmt.Errorf("разобрать %s: %w", r.cpuPSI.path, err)
 	}
 	if r.buf, data, err = r.loadavg.read(r.buf); err != nil {
 		return Step{}, err

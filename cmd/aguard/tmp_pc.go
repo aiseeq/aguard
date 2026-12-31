@@ -135,6 +135,22 @@ func (a *app) tmpPCRound(ctx context.Context, all *config.Config, dry bool) erro
 		return a.tmpPCProblem(st, cfg.PC+" не ответил", err.Error(), dry)
 	}
 	unusable := tmpPCUnusable(cfg, reply)
+	problems := tmpPCProblems(cfg, reply, unusable)
+	if err := a.tmpPCProblem(st, strings.Join(problems, "; "), "", dry); err != nil {
+		return err
+	}
+	if err := a.tmpPCDisk(all, reply.Disk, st, now, dry); err != nil {
+		return err
+	}
+	a.tmpPCCaches(cfg, reply.Cleaned, clean)
+	if unusable != "" {
+		return nil
+	}
+	return a.tmpPCPlan(all, reply, st, now, varDue, dry)
+}
+
+// tmpPCProblems — неполадки слежения из ответа PC и его снимка; unusable — ответ tmpPCUnusable.
+func tmpPCProblems(cfg *policy.Config, reply *tmpexport.Reply, unusable string) []string {
 	problems := slices.Clone(reply.Problems)
 	if unusable != "" {
 		problems = append(problems, unusable)
@@ -148,17 +164,7 @@ func (a *app) tmpPCRound(ctx context.Context, all *config.Config, dry bool) erro
 	if p := pcDiskProblem(&cfg.PCDisk, reply.Disk); p != "" {
 		problems = append(problems, p)
 	}
-	if err := a.tmpPCProblem(st, strings.Join(problems, "; "), "", dry); err != nil {
-		return err
-	}
-	if err := a.tmpPCDisk(all, reply.Disk, st, now, dry); err != nil {
-		return err
-	}
-	a.tmpPCCaches(cfg, reply.Cleaned, clean)
-	if unusable != "" {
-		return nil
-	}
-	return a.tmpPCPlan(all, reply, st, now, varDue, dry)
+	return problems
 }
 
 // tmpPCUnusable — почему по снимку нельзя ни писать, ни двигать ступени: в неполном нет части записей, и их ступени

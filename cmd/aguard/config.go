@@ -20,7 +20,7 @@ func (a *app) configCmd(args []string) error {
 	fl.SetOutput(io.Discard)
 	path := fl.String("file", a.cfgPath, "путь к config.toml")
 	if err := fl.Parse(rest); err != nil {
-		return err
+		return fmt.Errorf("config check: %w", err)
 	}
 	if fl.NArg() != 0 {
 		return fmt.Errorf("config check: лишние аргументы: %v", fl.Args())

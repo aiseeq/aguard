@@ -208,7 +208,7 @@ func (a *app) diskRound(ctx context.Context, cfg *config.Config) error {
 		recs = append(recs, traceRecs...)
 	}
 	journal := a.diskLogRecords(recs)
-	if err := a.diskRoute(ctx, &cfg.Disk, st, recs, now, walk); err != nil {
+	if err := a.diskRoute(ctx, &cfg.Disk, recs, now, walk); err != nil {
 		a.warn("disk", "маршрут находок", "err", err)
 	}
 	store := disk.NewStore(a.dir("disk"))

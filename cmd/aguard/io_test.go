@@ -253,7 +253,7 @@ func TestReportTextAndJSONFromFile(t *testing.T) {
 	if err := iowatch.SaveCases(path, cases); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.ioReport(context.Background(), path, false, base.Add(-time.Minute), time.Now(), 0, "", false); err != nil {
+	if err := a.ioReport(path, false, base.Add(-time.Minute), time.Now(), 0, "", false); err != nil {
 		t.Fatal(err)
 	}
 	text := out.String()
@@ -267,7 +267,7 @@ func TestReportTextAndJSONFromFile(t *testing.T) {
 		}
 	}
 	out.Reset()
-	if err := a.ioReport(context.Background(), path, false, base.Add(-time.Minute), time.Now(), time.Second, "", true); err != nil {
+	if err := a.ioReport(path, false, base.Add(-time.Minute), time.Now(), time.Second, "", true); err != nil {
 		t.Fatal(err)
 	}
 	var sum iowatch.Summary
@@ -290,7 +290,7 @@ func TestReportShowsDiscardAndFlushOnlyWhenPresent(t *testing.T) {
 	if err := iowatch.SaveCases(path, []iowatch.Case{withIO, withoutIO}); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.ioReport(context.Background(), path, false, base.Add(-time.Minute), time.Now(), 0, "", false); err != nil {
+	if err := a.ioReport(path, false, base.Add(-time.Minute), time.Now(), 0, "", false); err != nil {
 		t.Fatal(err)
 	}
 	text := out.String()
@@ -305,7 +305,7 @@ func TestReportShowsDiscardAndFlushOnlyWhenPresent(t *testing.T) {
 		t.Errorf("строка без discard/flush изменилась: получено %q, ожидалось %q", got, wantUnchanged)
 	}
 	out.Reset()
-	if err := a.ioReport(context.Background(), path, false, base.Add(-time.Minute), time.Now(), 0, "", true); err != nil {
+	if err := a.ioReport(path, false, base.Add(-time.Minute), time.Now(), 0, "", true); err != nil {
 		t.Fatal(err)
 	}
 	var sum iowatch.Summary

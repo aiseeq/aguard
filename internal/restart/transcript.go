@@ -265,7 +265,7 @@ func (s *transcriptScan) line(line []byte) error {
 func (s *transcriptScan) preSinceCronDelete(typ string, rec transcript.Object) error {
 	msg, err := transcript.ParseObject(rec["message"])
 	if err != nil {
-		return err
+		return fmt.Errorf("message: %w", err)
 	}
 	bs, err := blocks(msg["content"])
 	if err != nil {
@@ -281,7 +281,7 @@ func (s *transcriptScan) preSinceCronDelete(typ string, rec transcript.Object) e
 			delete(s.oldCronDeletes, b.ToolUseID)
 			res, err := transcript.ParseObject(rec["toolUseResult"])
 			if err != nil {
-				return err
+				return fmt.Errorf("toolUseResult: %w", err)
 			}
 			delete(s.crons, res.String("id"))
 		}
@@ -293,7 +293,7 @@ func (s *transcriptScan) preSinceCronDelete(typ string, rec transcript.Object) e
 func (s *transcriptScan) calls(typ string, rec transcript.Object, at time.Time) error {
 	msg, err := transcript.ParseObject(rec["message"])
 	if err != nil {
-		return err
+		return fmt.Errorf("message: %w", err)
 	}
 	bs, err := blocks(msg["content"])
 	if err != nil {
@@ -304,7 +304,7 @@ func (s *transcriptScan) calls(typ string, rec transcript.Object, at time.Time) 
 		case typ == "assistant" && b.Type == "tool_use":
 			input, err := transcript.ParseObject(b.Input)
 			if err != nil {
-				return err
+				return fmt.Errorf("ввод вызова: %w", err)
 			}
 			s.uses[b.ID] = toolUse{name: b.Name, input: input, at: at, wait: commandWaits(b.Name, input)}
 			s.pending[b.ID] = b.Name
@@ -329,17 +329,20 @@ func (s *transcriptScan) request(rec transcript.Object, at time.Time) error {
 		}
 		meta, err := transcript.ParseObject(rec["compactMetadata"])
 		if err != nil {
-			return err
+			return fmt.Errorf("compactMetadata: %w", err)
 		}
 		s.context.Compacted, s.context.Trigger = at, meta.String("trigger")
 	case "assistant":
 		msg, err := transcript.ParseObject(rec["message"])
 		if err != nil {
-			return err
+			return fmt.Errorf("message: %w", err)
 		}
 		u, err := transcript.ParseObject(msg["usage"])
-		if err != nil || len(u) == 0 {
-			return err
+		if err != nil {
+			return fmt.Errorf("usage: %w", err)
+		}
+		if len(u) == 0 {
+			return nil
 		}
 		s.context.Request = s.userAt
 		if s.userAt.IsZero() || s.userAt.After(at) {
@@ -375,7 +378,7 @@ func (s *transcriptScan) prompt(rec transcript.Object, at time.Time) error {
 	}
 	msg, err := transcript.ParseObject(rec["message"])
 	if err != nil {
-		return err
+		return fmt.Errorf("message: %w", err)
 	}
 	var text strings.Builder
 	text.WriteString(msg.String("content"))
@@ -396,7 +399,7 @@ func (s *transcriptScan) prompt(rec transcript.Object, at time.Time) error {
 	}
 	origin, err := transcript.ParseObject(rec["origin"])
 	if err != nil {
-		return err
+		return fmt.Errorf("origin: %w", err)
 	}
 	if src := rec.String("promptSource"); origin.String("kind") == "human" && src != "" {
 		s.context.Human, s.context.HumanAt = src, at
@@ -444,7 +447,7 @@ func (s *transcriptScan) result(b block, raw json.RawMessage) error {
 	}
 	res, err := transcript.ParseObject(raw)
 	if err != nil {
-		return err
+		return fmt.Errorf("результат вызова: %w", err)
 	}
 	switch use.name {
 	case "CronCreate":
@@ -490,7 +493,7 @@ func (s *transcriptScan) cronList(res transcript.Object) error {
 func (s *transcriptScan) cronCarry(rec transcript.Object) error {
 	attachment, err := transcript.ParseObject(rec["attachment"])
 	if err != nil {
-		return err
+		return fmt.Errorf("attachment: %w", err)
 	}
 	if attachment.String("type") != "session_cron_carry" {
 		return nil

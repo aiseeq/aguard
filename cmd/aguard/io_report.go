@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -214,7 +213,7 @@ func (a *app) ioLoadCases(cfg *iowatch.Config, path string, live bool, since tim
 
 // ioReport — итог случаев [since, until), с who — только случаев, где он виновник (iowatch.FilterCases): live
 // запрашивает сводки из службы, без службы читает файл.
-func (a *app) ioReport(ctx context.Context, path string, live bool, since, until time.Time, minDur time.Duration, who string, asJSON bool) error {
+func (a *app) ioReport(path string, live bool, since, until time.Time, minDur time.Duration, who string, asJSON bool) error {
 	started := time.Now()
 	trace := os.Getenv("AGUARD_IO_REPORT_TIMING") != ""
 	defer func() {

@@ -772,6 +772,23 @@ func BtrfsCommitOverlaps(at time.Time, durationMS int64, start, end time.Time) b
 	return commitStart.Before(end) && commitEnd.After(start)
 }
 
+// idleWaiter is the cgroup that waited through the case while the disk was mostly idle; empty when there is none.
+func idleWaiter(c *Case, sum *Culprits) string {
+	if c.Quiet || c.Capped || c.NeighborHarm || c.DurMS <= 0 || c.BusyMS*100 >= c.DurMS*waitDiskBusyPercent || c.BusyMS >= freezeBusyMS ||
+		c.MemFullMS*100 >= c.DurMS*waitMemoryFullPercent {
+		return ""
+	}
+	windowMS := c.Culprits.IdleWindowMS
+	if windowMS <= 0 {
+		// Старые строки журнала не хранят окно деталей; восстановим номинальные 5 с контекста и хвоста.
+		windowMS = c.DurMS + 5_000 + 5_000 + 300 + 200
+	}
+	if waiting := Rank(sum.cgroupIdle, 1); len(waiting) > 0 && waiting[0].Value*100 >= windowMS*waitIdleWindowPercent {
+		return waiting[0].Name
+	}
+	return ""
+}
+
 // resolveCaseMain assigns one cause to the case: kernel writeback, a cgroup waiting while the disk is mostly idle,
 // or the cgroup with the most process writes plus reads. Reports and routing consume this same Main.
 func resolveCaseMain(c *Case, sum *Culprits, wrappers []string) {
@@ -780,17 +797,8 @@ func resolveCaseMain(c *Case, sum *Culprits, wrappers []string) {
 	}
 	c.Waiting = false
 	main := c.Culprits.Main
-	windowMS := c.Culprits.IdleWindowMS
-	if windowMS <= 0 {
-		// Старые строки журнала не хранят окно деталей; восстановим номинальные 5 с контекста и хвоста.
-		windowMS = c.DurMS + 5_000 + 5_000 + 300 + 200
-	}
-	if !c.Quiet && !c.Capped && !c.NeighborHarm && c.DurMS > 0 && c.BusyMS*100 < c.DurMS*waitDiskBusyPercent && c.BusyMS < freezeBusyMS &&
-		c.MemFullMS*100 < c.DurMS*waitMemoryFullPercent {
-		if waiting := Rank(sum.cgroupIdle, 1); len(waiting) > 0 && waiting[0].Value*100 >= windowMS*waitIdleWindowPercent {
-			main = waiting[0].Name
-			c.Waiting = main != ""
-		}
+	if waiting := idleWaiter(c, sum); waiting != "" {
+		main, c.Waiting = waiting, true
 	}
 	writeFromIOStat := false
 	if !c.Waiting && c.Culprits.KernelOver() {

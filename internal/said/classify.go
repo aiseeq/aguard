@@ -147,7 +147,7 @@ func isDir(path string) (bool, error) {
 		return false, nil
 	}
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("проверить папку: %w", err)
 	}
 	return info.IsDir(), nil
 }

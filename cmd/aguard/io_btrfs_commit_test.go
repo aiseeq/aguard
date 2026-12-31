@@ -90,7 +90,7 @@ func TestIOReportNoBtrfsDataOmitsClippedWindowFromJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	until := time.Now()
-	if err := a.ioReport(context.Background(), path, false, until.Add(-48*time.Hour), until, 0, "", true); err != nil {
+	if err := a.ioReport(path, false, until.Add(-48*time.Hour), until, 0, "", true); err != nil {
 		t.Fatal(err)
 	}
 	if bytes.Contains(out.Bytes(), []byte("btrfs_window")) || bytes.Contains(out.Bytes(), []byte("btrfs_commit_report_ms")) {
@@ -138,7 +138,7 @@ func TestIOReportKeepsGoingWhenSeriesReadFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	if err := a.ioReport(context.Background(), path, false, now.Add(-time.Hour), now, 0, "", false); err != nil {
+	if err := a.ioReport(path, false, now.Add(-time.Hour), now, 0, "", false); err != nil {
 		t.Fatalf("report failed with unavailable series: %v", err)
 	}
 	if !bytes.Contains(out.Bytes(), []byte("Случаи фриза")) || !bytes.Contains(out.Bytes(), []byte("коммиты btrfs: ряд недоступен:")) {
@@ -169,7 +169,7 @@ func TestIOReportContinuesWhenLiveSeriesQueryFails(t *testing.T) {
 	}()
 	acceptWaitSocket(t, socket)
 	now := time.Now()
-	if err := s.a.ioReport(context.Background(), s.path, true, now.Add(-time.Hour), now, 0, "", false); err != nil {
+	if err := s.a.ioReport(s.path, true, now.Add(-time.Hour), now, 0, "", false); err != nil {
 		t.Fatalf("report failed after live series error: %v", err)
 	}
 	cancel()

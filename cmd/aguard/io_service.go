@@ -301,7 +301,6 @@ var errIORestart = errors.New("io: параметры замера измени�
 type ioService struct {
 	a          *app
 	ctx        context.Context
-	cgroupRoot string
 	dir        string // ручные снимки
 	path       string // сводки случаев
 	coverPath  string // учёт покрытия замера
@@ -336,7 +335,7 @@ type ioService struct {
 
 func newIOService(ctx context.Context, a *app) *ioService {
 	state := a.dir("io")
-	return &ioService{a: a, ctx: ctx, cgroupRoot: a.cgroupRoot(), dir: filepath.Join(state, "events"), path: filepath.Join(state, ioCasesFile),
+	return &ioService{a: a, ctx: ctx, dir: filepath.Join(state, "events"), path: filepath.Join(state, ioCasesFile),
 		coverPath: filepath.Join(state, ioCoverageFile), cover: iowatch.NewCoverer(iowatch.CoverRecord{}, time.Now()),
 		seriesPath: filepath.Join(state, ioSeriesFile),
 		dailyPath:  filepath.Join(state, ioDailyFile),

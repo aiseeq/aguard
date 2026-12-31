@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"path/filepath"
 	"testing"
@@ -26,7 +25,7 @@ func TestIOReportWindowCountersAndJSONContract(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := a.ioReport(context.Background(), path, false, insideStart, insideEnd, 0, "", true); err != nil {
+	if err := a.ioReport(path, false, insideStart, insideEnd, 0, "", true); err != nil {
 		t.Fatal(err)
 	}
 	var report map[string]json.RawMessage

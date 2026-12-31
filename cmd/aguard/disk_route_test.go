@@ -265,7 +265,7 @@ func TestDiskTraceModeSendsOnlyTicketableWorktrees(t *testing.T) {
 	}
 	st := &disk.State{Told: map[string]time.Time{}}
 	recs := toRecords(st, now)
-	if err := a.diskRoute(t.Context(), &cfg, st, recs, now, nil); err != nil {
+	if err := a.diskRoute(t.Context(), &cfg, recs, now, nil); err != nil {
 		t.Fatal(err)
 	}
 	if b, err := os.ReadFile(calls); err == nil && len(b) != 0 {
@@ -287,7 +287,7 @@ func TestDiskTraceModeSendsOnlyTicketableWorktrees(t *testing.T) {
 	if len(recs) != 2 {
 		t.Fatalf("alert после перезапуска не получил две находки: %+v", recs)
 	}
-	if err := a.diskRoute(t.Context(), &cfg, restarted, recs, now.Add(time.Minute), nil); err != nil {
+	if err := a.diskRoute(t.Context(), &cfg, recs, now.Add(time.Minute), nil); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(calls)
@@ -326,7 +326,7 @@ func TestDiskTraceTicketFailureDoesNotMarkSent(t *testing.T) {
 		return st.Account(&cfg, at, []disk.Trace{trace}, 0, a.home, func(string) bool { return true }, func(string) string { return "admin" })
 	}
 	recs := account(now)
-	if err := a.diskRoute(t.Context(), &cfg, st, recs, now, nil); err != nil {
+	if err := a.diskRoute(t.Context(), &cfg, recs, now, nil); err != nil {
 		t.Fatal(err)
 	}
 	beforeTickets, err := disk.LoadTickets(filepath.Join(a.dir("disk"), "tickets.json"))
@@ -343,7 +343,7 @@ func TestDiskTraceTicketFailureDoesNotMarkSent(t *testing.T) {
 	if len(recs) != 1 {
 		t.Fatalf("после tk failure нет повтора: %+v", recs)
 	}
-	if err := a.diskRoute(t.Context(), &cfg, st, recs, now.Add(time.Hour), nil); err != nil {
+	if err := a.diskRoute(t.Context(), &cfg, recs, now.Add(time.Hour), nil); err != nil {
 		t.Fatal(err)
 	}
 	afterTickets, err := disk.LoadTickets(filepath.Join(a.dir("disk"), "tickets.json"))
@@ -717,7 +717,7 @@ func TestDiskTicketsSavedAfterEachBatch(t *testing.T) {
 		tr := disk.Trace{Path: filepath.Join(a.home, "w", owner), Class: disk.ClassWorktree, Word: "check", Note: "check: conflict", Owner: owner}
 		recs = append(recs, disk.Record{At: now, Kind: disk.KindTrace, Path: tr.Path, Owner: owner, Trace: &tr})
 	}
-	if err := a.diskRoute(t.Context(), &cfg, &disk.State{}, recs, now, nil); err != nil {
+	if err := a.diskRoute(t.Context(), &cfg, recs, now, nil); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(snaps)
@@ -753,8 +753,7 @@ func TestDiskTraceDeferredRetryWaitsForAlertMode(t *testing.T) {
 	trace := disk.Trace{Path: filepath.Join(a.home, "w", "check"), Class: disk.ClassWorktree,
 		Word: "check", Note: "check: conflict", Owner: "lead"}
 	rec := disk.Record{At: time.Now(), Kind: disk.KindTrace, Path: trace.Path, Owner: trace.Owner, Trace: &trace}
-	st := &disk.State{}
-	if err := a.diskRoute(t.Context(), &cfg, st, []disk.Record{rec}, rec.At, nil); err != nil {
+	if err := a.diskRoute(t.Context(), &cfg, []disk.Record{rec}, rec.At, nil); err != nil {
 		t.Fatal(err)
 	}
 	before, err := os.ReadFile(calls)
@@ -765,7 +764,7 @@ func TestDiskTraceDeferredRetryWaitsForAlertMode(t *testing.T) {
 		t.Fatal("первый тикетный вызов tk не произошёл")
 	}
 	cfg.TraceMode = disk.ModeLog
-	if err := a.diskRoute(t.Context(), &cfg, st, []disk.Record{rec}, rec.At.Add(time.Hour), nil); err != nil {
+	if err := a.diskRoute(t.Context(), &cfg, []disk.Record{rec}, rec.At.Add(time.Hour), nil); err != nil {
 		t.Fatal(err)
 	}
 	after, err := os.ReadFile(calls)
@@ -775,7 +774,7 @@ func TestDiskTraceDeferredRetryWaitsForAlertMode(t *testing.T) {
 	if string(after) != string(before) {
 		t.Fatalf("отложенный пакет вызвал tk при trace_mode=log:\nдо: %s\nпосле: %s", before, after)
 	}
-	if err := a.diskRoute(t.Context(), &cfg, st, []disk.Record{rec}, rec.At.Add(2*time.Hour), nil); err != nil {
+	if err := a.diskRoute(t.Context(), &cfg, []disk.Record{rec}, rec.At.Add(2*time.Hour), nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Count(logged.String(), "завёл бы тикет disk-trace хозяину lead: 1 следов"); got != 1 {
@@ -802,7 +801,7 @@ func TestDiskTraceTicketMarkStoresBornAndAllowsRecreatedTrace(t *testing.T) {
 	st := &disk.State{Traces: map[string]disk.Trace{path: trace}}
 	now := born.Add(time.Hour)
 	rec := disk.Record{At: now, Kind: disk.KindTrace, Path: path, Owner: "lead", Trace: &trace}
-	if err := a.diskRoute(t.Context(), &cfg, st, []disk.Record{rec}, now, nil); err != nil {
+	if err := a.diskRoute(t.Context(), &cfg, []disk.Record{rec}, now, nil); err != nil {
 		t.Fatal(err)
 	}
 	tsPath := filepath.Join(a.dir("disk"), "tickets.json")
@@ -824,7 +823,7 @@ func TestDiskTraceTicketMarkStoresBornAndAllowsRecreatedTrace(t *testing.T) {
 	if len(got) != 1 || got[0].Kind != disk.KindTrace || got[0].Trace == nil || !got[0].Trace.Born.Equal(trace.Born) {
 		t.Fatalf("новое рождение по тому же пути не выдало строку trace: %+v", got)
 	}
-	if err := a.diskRoute(t.Context(), &cfg, st, got, now.Add(time.Hour), nil); err != nil {
+	if err := a.diskRoute(t.Context(), &cfg, got, now.Add(time.Hour), nil); err != nil {
 		t.Fatal(err)
 	}
 	ts, err = disk.LoadTickets(tsPath)
@@ -836,7 +835,7 @@ func TestDiskTraceTicketMarkStoresBornAndAllowsRecreatedTrace(t *testing.T) {
 		t.Fatalf("новый след не попал в очередь тикета: %+v", pending)
 	}
 	// Успешный пакет задаёт суточную паузу класса: даём её пройти, чтобы проверить реальную повторную отправку.
-	if err := a.diskRoute(t.Context(), &cfg, st, nil, now.Add(25*time.Hour), nil); err != nil {
+	if err := a.diskRoute(t.Context(), &cfg, nil, now.Add(25*time.Hour), nil); err != nil {
 		t.Fatal(err)
 	}
 	afterCalls, err := os.ReadFile(calls)
@@ -870,7 +869,7 @@ func TestDiskTraceDisappearanceClearsRetryAndAllowsSamePathAgain(t *testing.T) {
 	st := &disk.State{Traces: map[string]disk.Trace{path: trace}}
 	now := time.Now()
 	rec := disk.Record{At: now, Kind: disk.KindTrace, Path: path, Owner: "lead", Trace: &trace}
-	if err := a.diskRoute(t.Context(), &cfg, st, []disk.Record{rec}, now, nil); err != nil {
+	if err := a.diskRoute(t.Context(), &cfg, []disk.Record{rec}, now, nil); err != nil {
 		t.Fatal(err)
 	}
 	tsPath := filepath.Join(a.dir("disk"), "tickets.json")
@@ -885,7 +884,7 @@ func TestDiskTraceDisappearanceClearsRetryAndAllowsSamePathAgain(t *testing.T) {
 	if len(gone) != 1 || gone[0].Kind != disk.KindTraceGone {
 		t.Fatalf("исчезнувший след: %+v", gone)
 	}
-	if err := a.diskRoute(t.Context(), &cfg, st, gone, now.Add(time.Minute), &disk.TraceWalk{Current: st.Traces}); err != nil {
+	if err := a.diskRoute(t.Context(), &cfg, gone, now.Add(time.Minute), &disk.TraceWalk{Current: st.Traces}); err != nil {
 		t.Fatal(err)
 	}
 	ts, err = disk.LoadTickets(tsPath)
@@ -902,7 +901,7 @@ func TestDiskTraceDisappearanceClearsRetryAndAllowsSamePathAgain(t *testing.T) {
 	if len(returned) != 1 || returned[0].Kind != disk.KindTrace {
 		t.Fatalf("возврат с нетикетным вердиктом: %+v", returned)
 	}
-	if err := a.diskRoute(t.Context(), &cfg, st, returned, now.Add(2*time.Minute), &disk.TraceWalk{Current: st.Traces}); err != nil {
+	if err := a.diskRoute(t.Context(), &cfg, returned, now.Add(2*time.Minute), &disk.TraceWalk{Current: st.Traces}); err != nil {
 		t.Fatal(err)
 	}
 	// Пауза повтора после сбоя tk (час) — пауза хозяина: чистка пакета её не сняла, check уходит после неё.
@@ -915,7 +914,7 @@ func TestDiskTraceDisappearanceClearsRetryAndAllowsSamePathAgain(t *testing.T) {
 	if err := os.WriteFile(tk, []byte(signalNone+"echo success >> "+calls+"\n"+signalCreated), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.diskRoute(t.Context(), &cfg, st, check, now.Add(time.Hour+3*time.Minute), &disk.TraceWalk{Current: st.Traces}); err != nil {
+	if err := a.diskRoute(t.Context(), &cfg, check, now.Add(time.Hour+3*time.Minute), &disk.TraceWalk{Current: st.Traces}); err != nil {
 		t.Fatal(err)
 	}
 	ts, err = disk.LoadTickets(tsPath)
@@ -928,7 +927,7 @@ func TestDiskTraceDisappearanceClearsRetryAndAllowsSamePathAgain(t *testing.T) {
 	if gone := st.AccountWithTickets(&cfg, now.Add(time.Hour+4*time.Minute), nil, 0, a.home,
 		func(string) bool { return false }, func(string) string { return "admin" }, ts.TraceTicketSent, nil); len(gone) != 1 || gone[0].Kind != disk.KindTraceGone {
 		t.Fatalf("исчезновение уже отмеченного следа: %+v", gone)
-	} else if err := a.diskRoute(t.Context(), &cfg, st, gone, now.Add(time.Hour+4*time.Minute), &disk.TraceWalk{Current: st.Traces}); err != nil {
+	} else if err := a.diskRoute(t.Context(), &cfg, gone, now.Add(time.Hour+4*time.Minute), &disk.TraceWalk{Current: st.Traces}); err != nil {
 		t.Fatal(err)
 	}
 	ts, err = disk.LoadTickets(tsPath)
@@ -970,7 +969,7 @@ func TestDiskRouteStaleOneTicket(t *testing.T) {
 		cfg := alertDiskConfig()
 		var calls string
 		cfg.Tk, calls = fakeTk(t, t.TempDir(), tc.ls)
-		if err := a.diskRoute(t.Context(), &cfg, &disk.State{}, recs, now, nil); err != nil {
+		if err := a.diskRoute(t.Context(), &cfg, recs, now, nil); err != nil {
 			t.Fatal(err)
 		}
 		b, err := os.ReadFile(calls)
@@ -986,7 +985,7 @@ func TestDiskRouteStaleOneTicket(t *testing.T) {
 			}
 		}
 		more := []disk.Record{{At: now, Kind: disk.KindStale, Path: "/x/s99", Bytes: 2 << 30, Owner: "dream-master"}}
-		if err := a.diskRoute(t.Context(), &cfg, &disk.State{}, more, now.Add(time.Hour), nil); err != nil {
+		if err := a.diskRoute(t.Context(), &cfg, more, now.Add(time.Hour), nil); err != nil {
 			t.Fatal(err)
 		}
 		if b2, _ := os.ReadFile(calls); string(b2) != string(b) {
@@ -1009,7 +1008,7 @@ func TestDiskRouteTraceNoProjectToLead(t *testing.T) {
 		{At: now, Kind: disk.KindTrace, Path: path, Bytes: 3 << 30, Since: tr.Born, Owner: "gone-master", Why: "names", Trace: &tr},
 		{At: now, Kind: disk.KindGrew, Path: filepath.Join(a.home, ".cache/go-build"), Bytes: 165 << 30, Delta: 44 << 30, Since: now.Add(-24 * time.Hour), Owner: "lead", Why: "lead"},
 	}
-	if err := a.diskRoute(t.Context(), &cfg, &disk.State{}, recs, now, nil); err != nil {
+	if err := a.diskRoute(t.Context(), &cfg, recs, now, nil); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(calls)
@@ -1088,7 +1087,7 @@ func TestDiskRouteLogModeTicketWould(t *testing.T) {
 	cfg.Tk, calls = fakeTk(t, t.TempDir(), `[]`)
 	now := time.Now()
 	recs := []disk.Record{{At: now, Kind: disk.KindStale, Path: "/x/s", Bytes: 2 << 30, Owner: "lead", Why: "lead"}}
-	if err := a.diskRoute(t.Context(), &cfg, &disk.State{}, recs, now, nil); err != nil {
+	if err := a.diskRoute(t.Context(), &cfg, recs, now, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(calls); !os.IsNotExist(err) {
@@ -1139,19 +1138,19 @@ func TestDiskRouteTicketFailureRetries(t *testing.T) {
 	now := time.Now()
 	recs := []disk.Record{{At: now, Kind: disk.KindStale, Path: filepath.Join(a.home, ".cache/s1"), Bytes: 2 << 30,
 		Since: now.Add(-72 * time.Hour), Owner: "lead", Why: "lead"}}
-	if err := a.diskRoute(t.Context(), &cfg, &disk.State{}, recs, now, nil); err != nil {
+	if err := a.diskRoute(t.Context(), &cfg, recs, now, nil); err != nil {
 		t.Fatal(err)
 	}
 	var calls string
 	cfg.Tk, calls = fakeTk(t, t.TempDir(), `[]`)
-	if err := a.diskRoute(t.Context(), &cfg, &disk.State{}, nil, now.Add(time.Hour-time.Second), nil); err != nil {
+	if err := a.diskRoute(t.Context(), &cfg, nil, now.Add(time.Hour-time.Second), nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(calls); !os.IsNotExist(err) {
 		b, _ := os.ReadFile(calls)
 		t.Fatalf("повтор раньше часа:\n%s", b)
 	}
-	if err := a.diskRoute(t.Context(), &cfg, &disk.State{}, nil, now.Add(time.Hour), nil); err != nil {
+	if err := a.diskRoute(t.Context(), &cfg, nil, now.Add(time.Hour), nil); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(calls)
@@ -1326,7 +1325,7 @@ func TestDiskRouteRepeatAfterClose(t *testing.T) {
 		cfg := alertDiskConfig()
 		var calls string
 		cfg.Tk, calls = fakeTk(t, t.TempDir(), `[{"slug":"disk-stale","status":"готово","path":"docs/tasks/stale.md"}]`)
-		if err := a.diskRoute(t.Context(), &cfg, &disk.State{}, tc.recs(a.home), now, nil); err != nil {
+		if err := a.diskRoute(t.Context(), &cfg, tc.recs(a.home), now, nil); err != nil {
 			t.Fatal(err)
 		}
 		if !strings.Contains(logBuf.String(), "находки старой серии") || !strings.Contains(logBuf.String(), tc.log) {

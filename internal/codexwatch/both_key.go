@@ -59,7 +59,8 @@ func (s *BothState) CheckKey(now time.Time, launches []Launch, readings []Readin
 	for _, line := range slices.Sorted(maps.Keys(counts)) {
 		fmt.Fprintf(&b, "\n%s. Задач за час — %d.", line, counts[line])
 	}
-	for _, r := range readings {
+	for i := range readings {
+		r := &readings[i]
 		fmt.Fprintf(&b, " %s использовано %.0f%%.", r.Account.Name, r.Used)
 	}
 	b.WriteString("\nНужно починить вход выпавшей учётки.")
