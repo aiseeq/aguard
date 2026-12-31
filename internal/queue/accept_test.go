@@ -561,14 +561,6 @@ func TestFingerprintRename(t *testing.T) {
 	}
 }
 
-func TestNormPrio(t *testing.T) {
-	for in, want := range map[string]string{"MEDIUM": "MED", "MED": "MED", "HIGH": "HIGH", "CRIT": "CRIT", "LOW": "LOW"} {
-		if got := NormPrio(in); got != want {
-			t.Errorf("%s: %s", in, got)
-		}
-	}
-}
-
 // Учтённый закрытый тикет пропал из прохода (папка не читалась, tk ls сбоил) и вернулся: «закрыт» второй раз не идёт.
 // Случай 22.11: /home/aisee/docs/tasks выпали из вывода tk с 03:49 до 19:27, в 19:52 лиду ушли 9 повторных «закрыт».
 func TestBackNotResentAfterTicketReturns(t *testing.T) {

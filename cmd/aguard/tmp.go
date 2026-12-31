@@ -32,6 +32,7 @@ import (
 	"github.com/aiseeq/aguard/internal/track"
 	"github.com/aiseeq/akit/v2/atomicfile"
 	"github.com/aiseeq/akit/v2/pressure"
+	"github.com/aiseeq/akit/v2/proc"
 	"github.com/aiseeq/akit/v2/session"
 	"golang.org/x/sys/unix"
 )
@@ -216,7 +217,7 @@ func (a *app) workerUnitDirs() []string {
 	if a.workerUnitsDir != "" {
 		return []string{a.workerUnitsDir}
 	}
-	base := fmt.Sprintf("/sys/fs/cgroup/user.slice/user-%d.slice/user@%d.service", a.uid, a.uid)
+	base := proc.UserManagerCgroup("/sys/fs/cgroup", a.uid)
 	return []string{filepath.Join(base, "app.slice"), filepath.Join(base, "agents.slice")}
 }
 

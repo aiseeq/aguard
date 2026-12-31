@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/aiseeq/akit/v2/gitroot"
+	"github.com/aiseeq/akit/v2/ticketref"
 )
 
 // recordGitTimeout — срок на все команды git одного проекта; у sc2go со 140 деревьями они занимают 1–2 с.
@@ -88,7 +89,7 @@ func mostlyRecords(names []string) bool {
 	for _, name := range slices.Compact(names) {
 		switch {
 		case name == "":
-		case strings.HasPrefix(name, "docs/tasks/"), strings.HasPrefix(name, "docs/tasks-archive/"):
+		case ticketref.InStore(name):
 			records++
 		default:
 			other++

@@ -28,6 +28,7 @@ import (
 	"github.com/aiseeq/aguard/internal/iowatch"
 	"github.com/aiseeq/aguard/internal/projectdir"
 	"github.com/aiseeq/akit/v2/atomicfile"
+	"github.com/aiseeq/akit/v2/proc"
 	"github.com/aiseeq/akit/v2/session"
 	"github.com/aiseeq/akit/v2/sessionname"
 )
@@ -244,7 +245,7 @@ func (a *app) cpuHosts(cfg *cpuwatch.Config) []*cpuHost {
 				if mount == "" {
 					mount = "/sys/fs/cgroup"
 				}
-				h.cgroup = filepath.Join(mount, "user.slice", fmt.Sprintf("user-%d.slice", a.uid), fmt.Sprintf("user@%d.service", a.uid))
+				h.cgroup = proc.UserManagerCgroup(mount, a.uid)
 				h.cpuUsage.MountRoot = mount
 			}
 			if n != "" {

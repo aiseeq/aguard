@@ -49,7 +49,7 @@ func (c *Config) Validate(uid int) error {
 		return errors.New("memory.top_procs >= 0 и memory.keep >= 24h")
 	}
 	if c.Slice == "" {
-		c.Slice = fmt.Sprintf("/sys/fs/cgroup/user.slice/user-%d.slice/user@%d.service/agents.slice", uid, uid)
+		c.Slice = filepath.Join(proc.UserManagerCgroup("/sys/fs/cgroup", uid), "agents.slice")
 	}
 	return nil
 }

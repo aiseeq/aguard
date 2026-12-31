@@ -75,9 +75,19 @@ func TestStalledSince(t *testing.T) {
 // Закрытие чужими руками с сессией мастера — шаг мастера: приёмку ведёт он.
 func TestReadWorkCheckerSession(t *testing.T) {
 	now := at("2026-12-29T12:00:00+01:00")
-	w := stallFile(stallTicket("a", "HIGH", ""), now, "28 08:03 готово — worker-1228-ask (session p-master): принято", "28 08:04 готово — reviewer (session x-master): принято")
-	if len(w.Steps) != 1 || w.Steps[0].Format("02.01 15:04") != "28.12 08:03" {
+	w := stallFile(stallTicket("a", "HIGH", ""), now, "28 08:03 готово — worker-1228-ask (session p-master): принято", "28 08:04 готово — reviewer (session x-master): принято",
+		"28 09:00 готово — fresh:aa7a5aca (session p-master): принято")
+	if len(w.Steps) != 2 || w.Steps[1].Format("02.01 15:04") != "28.12 09:00" || w.Steps[0].Format("02.01 15:04") != "28.12 08:03" {
 		t.Fatalf("шаги %v", w.Steps)
+	}
+}
+
+// Имя с двоеточием читается целиком: письмо о передаче дела называет исполнителя.
+func TestReadWorkAuthorWithColon(t *testing.T) {
+	now := at("2026-12-29T12:00:00+01:00")
+	w := stallFile(stallTicket("a", "HIGH", ""), now, "28 08:03 готово — fresh:aa7a5aca (session dream-master): принято")
+	if past := w.Until(now); past.Ticket.Executor != "fresh:aa7a5aca" {
+		t.Fatalf("автор %q", past.Ticket.Executor)
 	}
 }
 

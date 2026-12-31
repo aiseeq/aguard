@@ -130,6 +130,14 @@ func TestQueueWorksReadsRecordsBranch(t *testing.T) {
 			writeStalledFile(r.t, r.tree, "CLAUDE.md", "правило\n")
 			r.commit(r.tree)
 		}, "29.12 08:20", false},
+		{"тикета в ветке нет, а той же минуты там два чужих", func(r *recordsRepo) {
+			if err := os.Remove(filepath.Join(r.tree, recordsTicket)); err != nil {
+				r.t.Fatal(err)
+			}
+			writeStalledFile(r.t, r.tree, "docs/tasks/20261201-0900-HIGH-HUNT-x.md", "# X\n\nСтатус: открыт\n")
+			writeStalledFile(r.t, r.tree, "docs/tasks/20261201-0900-HIGH-HUNT-y.md", "# Y\n\nСтатус: открыт\n")
+			r.commit(r.tree)
+		}, "22.12 18:20", true},
 		{"рядом ветка без единого коммита", func(r *recordsRepo) {
 			writeStalledFile(r.t, r.tree, recordsTicket, recordsHead+fresh)
 			r.commit(r.tree)

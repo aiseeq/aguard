@@ -801,7 +801,7 @@ func (a *app) forkguardSample(c config.ForkguardConfig) (forkguard.Sample, error
 	if base == "" {
 		base = "/sys/fs/cgroup"
 	}
-	root := filepath.Join(base, "user.slice", fmt.Sprintf("user-%d.slice", a.uid), fmt.Sprintf("user@%d.service", a.uid), c.Slice)
+	root := filepath.Join(proc.UserManagerCgroup(base, a.uid), c.Slice)
 	now := time.Now
 	if a.forkguardNow != nil {
 		now = a.forkguardNow

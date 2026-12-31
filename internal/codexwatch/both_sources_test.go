@@ -226,7 +226,11 @@ func TestBothDirectAndFarm(t *testing.T) {
 			at = now.Add(-5 * time.Hour)
 		}
 		path := filepath.Join(cfg.Accounts[0].Home, "sessions", at.Format("2006/01/02"), fmt.Sprintf("rollout-%d.jsonl", i))
-		bothFile(t, path, fmt.Sprintf(`{"timestamp":%q,"payload":{"cwd":"/work/%d"}}`+"\n{\n", at.Format(time.RFC3339), i))
+		first := ""
+		if i == 1 { // session_meta бывает и второй записью
+			first = fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":{"type":"task_started"}}`+"\n", at.Format(time.RFC3339))
+		}
+		bothFile(t, path, first+fmt.Sprintf(`{"timestamp":%q,"type":"session_meta","payload":{"cwd":"/work/%d"}}`+"\n{\n", at.Format(time.RFC3339), i))
 	}
 	bothFile(t, filepath.Join(home, "sc2/demu/bench-data/runs/run/attempt-1.jsonl"), "{}\n")
 	msg, err := BothContext(home, cfg.Accounts, now.Add(time.Minute))

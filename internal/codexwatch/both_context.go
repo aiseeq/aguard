@@ -1,8 +1,6 @@
 package codexwatch
 
 import (
-	"bufio"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -10,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/aiseeq/akit/v2/transcript"
 )
 
 // BothContext читается лишь при составлении письма. Прямой запуск codex
@@ -69,7 +69,7 @@ func directLaunches(home string, from, now time.Time, limit int) (int, []string,
 			if info.ModTime().Before(from) {
 				continue
 			}
-			start, cwd, err := sessionStart(filepath.Join(dir, e.Name()))
+			start, cwd, err := transcript.CodexStart(filepath.Join(dir, e.Name()))
 			if err != nil {
 				failure = err
 				continue
@@ -78,33 +78,13 @@ func directLaunches(home string, from, now time.Time, limit int) (int, []string,
 				continue
 			}
 			n++
+			cwd = strings.Join(strings.Fields(cwd), " ") // папка идёт в строку письма
 			if len(dirs) < limit && cwd != "" && !slices.Contains(dirs, cwd) {
 				dirs = append(dirs, cwd)
 			}
 		}
 	}
 	return n, dirs, failure
-}
-
-func sessionStart(path string) (time.Time, string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return time.Time{}, "", fmt.Errorf("открыть сессию: %w", err)
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(nil, 4<<20)
-	if !sc.Scan() {
-		return time.Time{}, "", errors.New("нет начала сессии")
-	}
-	var row struct {
-		Timestamp time.Time
-		Payload   struct{ Cwd string }
-	}
-	if err := json.Unmarshal(sc.Bytes(), &row); err != nil {
-		return time.Time{}, "", fmt.Errorf("разобрать начало сессии %s: %w", path, err)
-	}
-	return row.Timestamp, strings.Join(strings.Fields(row.Payload.Cwd), " "), nil
 }
 
 // Достаточно одного свежего журнала попытки или вердикта. Не заходим

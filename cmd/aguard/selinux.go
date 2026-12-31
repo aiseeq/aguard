@@ -1029,7 +1029,7 @@ func (w *selinuxWatch) finish() {
 
 // agentScopeProcs — процессы scope в agents.slice; пусто — scope уже нет.
 func (a *app) agentScopeProcs(unit string) ([]int, error) {
-	slice := fmt.Sprintf("/user.slice/user-%d.slice/user@%d.service/agents.slice", a.uid, a.uid)
+	slice := filepath.Join(proc.UserManagerCgroup("/", a.uid), "agents.slice")
 	procs, err := proc.ReadCgroupProcs(a.ceilingCgroupRoot(), filepath.Join(slice, unit))
 	if errors.Is(err, fs.ErrNotExist) {
 		if _, err := os.Stat(filepath.Join(a.ceilingCgroupRoot(), slice)); err != nil {

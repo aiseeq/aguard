@@ -73,13 +73,13 @@ func ReadWork(t Ticket, now time.Time, main WorkCopy, branches ...WorkCopy) Work
 		if err != nil || at.After(now) {
 			continue
 		}
-		author, session, text := recordAuthor(r)
+		by := r.Written()
 		if taskstate.ValidStatus(r.Status) {
-			w.statuses = append(w.statuses, statusChange{at: at, status: r.Status, author: author})
+			w.statuses = append(w.statuses, statusChange{at: at, status: r.Status, author: by.Author})
 			lastUnmerged = unmerged[r.Line]
 		}
-		if author == "worker" {
-			if w.workerRecord(text, at) {
+		if by.Author == "worker" {
+			if w.workerRecord(by.Text, at) {
 				w.Steps = append(w.Steps, at)
 			}
 			continue
@@ -87,7 +87,7 @@ func ReadWork(t Ticket, now time.Time, main WorkCopy, branches ...WorkCopy) Work
 		if r.Status == "разблокирован" { // tk пишет сам, когда закрылся другой тикет
 			continue
 		}
-		if author == t.Master || session == t.Master || author == "graft" || workerWrote(t, author) {
+		if by.Author == t.Master || by.Session == t.Master || by.Author == "graft" || workerWrote(t, by.Author) {
 			w.Steps = append(w.Steps, at)
 		}
 	}
@@ -120,25 +120,6 @@ func workRecords(main WorkCopy, branches []WorkCopy) (records []taskstate.Journa
 		slices.SortStableFunc(records, func(a, b taskstate.JournalRecord) int { return cmp.Compare(a.Stamp, b.Stamp) })
 	}
 	return records, unmerged
-}
-
-// recordAuthor делит «- <время> <статус> — <автор> (session <сессия>): <текст>».
-func recordAuthor(r taskstate.JournalRecord) (author, session, text string) {
-	_, rest, ok := strings.Cut(r.Line, " — ")
-	if !ok {
-		return "", "", ""
-	}
-	end := len(rest)
-	for _, sep := range []string{":", " "} {
-		if i := strings.Index(rest, sep); i >= 0 {
-			end = min(end, i)
-		}
-	}
-	author, rest = rest[:end], rest[end:]
-	if after, ok := strings.CutPrefix(rest, " (session "); ok {
-		session, rest, _ = strings.Cut(after, ")")
-	}
-	return author, session, strings.TrimSpace(strings.TrimPrefix(rest, ":"))
 }
 
 var workerRecordForm = regexp.MustCompile(`^worker (\d{4}-\d{4}-\S+): (.*)$`)
@@ -385,7 +366,7 @@ func stalledInOrder(works []Work, named map[string]stallMark) []Work {
 	}
 	slices.SortFunc(out, func(a, b Work) int {
 		return cmp.Or(
-			cmp.Compare(prioRank(a.Ticket.Prio), prioRank(b.Ticket.Prio)),
+			cmp.Compare(taskstate.PrioRank(a.Ticket.Prio), taskstate.PrioRank(b.Ticket.Prio)),
 			cmp.Compare(told(a), told(b)),
 			cmp.Compare(arch(a), arch(b)),
 			b.Since.Compare(a.Since),
@@ -394,14 +375,6 @@ func stalledInOrder(works []Work, named map[string]stallMark) []Work {
 		)
 	})
 	return out
-}
-
-func prioRank(prio string) int {
-	order := []string{"CRIT", "HIGH", "MED", "LOW"}
-	if i := slices.Index(order, NormPrio(prio)); i >= 0 {
-		return i
-	}
-	return len(order)
 }
 
 func stallLine(shown []Work, rest int) string {

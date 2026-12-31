@@ -193,13 +193,6 @@ func (g Gate) Write(path string) error {
 	return atomicfile.Write(path, append(b, '\n'), 0o644)
 }
 
-func NormPrio(p string) string {
-	if p == "MEDIUM" {
-		return "MED"
-	}
-	return p
-}
-
 type Ticket struct {
 	Key, Project, Slug, Title, Prio, Status, Back, Master, Admin string
 	Diff                                                         string // сложность: DO, HUNT, ARCH
@@ -553,7 +546,7 @@ func (s *State) cleanupDelivered(ts []Ticket) {
 }
 
 func (s *State) stepTicket(t Ticket, v View, seeded bool, active map[string]bool) []Notice {
-	t.Prio = NormPrio(t.Prio)
+	t.Prio = taskstate.NormalizePrio(t.Prio)
 	st, eligible := s.prepareTicket(t, v, seeded, active)
 	if !eligible {
 		return nil
@@ -587,7 +580,7 @@ func cancelStatus(status string) bool {
 }
 
 func (s *State) prepareTicket(t Ticket, v View, seeded bool, active map[string]bool) (*ticketState, bool) {
-	t.Prio = NormPrio(t.Prio)
+	t.Prio = taskstate.NormalizePrio(t.Prio)
 	working := ticketWorking(t)
 	st := s.Tickets[t.Key]
 	if st != nil && (t.Status != "открыт" || st.Prio == "HIGH" && t.Prio != "HIGH") {
@@ -759,7 +752,7 @@ func newHighAdminResolver(ts []Ticket, home string, current map[string]bool, sta
 	for i := range ts {
 		t := &ts[i]
 		r.tickets[t.Key] = t
-		if t.Status == "открыт" && NormPrio(t.Prio) == "HIGH" && !t.Journal {
+		if t.Status == "открыт" && taskstate.NormalizePrio(t.Prio) == "HIGH" && !t.Journal {
 			loc := highAdminLocation{t.Dir, t.Slug}
 			r.byLocation[loc] = append(r.byLocation[loc], t)
 		}
@@ -914,7 +907,7 @@ func restingDir(dir string, v View) bool { return v.Rest.Covers(dir, v.Now) }
 // restOpen — тикет, который в день отдыха идёт как в будний: CRIT и вопрос пользователю (q-…, dev-process masters.md):
 // вопрос мастера проходит ворота и в выходные — ответ «а» на карточку 39 дока вопросов ~/work, 23.11.
 func restOpen(t Ticket) bool {
-	return NormPrio(t.Prio) == "CRIT" || queuegate.Question(t.Slug)
+	return taskstate.NormalizePrio(t.Prio) == "CRIT" || queuegate.Question(t.Slug)
 }
 
 func underRoot(dir, root string) bool {
