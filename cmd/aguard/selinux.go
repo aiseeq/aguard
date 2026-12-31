@@ -34,7 +34,8 @@ const (
 	selinuxStoppedGap   = time.Minute // серия остановленной команды закрывается быстро: её процессов больше нет
 	selinuxLetterRetry  = 30 * time.Second
 	selinuxLetterTries  = 20
-	selinuxFighterLimit = time.Minute // на одну попытку worker stop
+	selinuxFighterLimit = time.Minute     // на одну попытку worker stop
+	selinuxAskLimit     = 4 * time.Minute // то же для задания в worker-io-<pid>.scope: 90 с worker и столько же остановка scope
 	selinuxDrainLimit   = 10 * time.Second
 	selinuxStopTries    = 3 // попыток остановить одну команду, если отказы идут и после остановки
 	selinuxBornSlack    = 100 * time.Millisecond
@@ -721,9 +722,9 @@ func (w *selinuxWatch) removeFighter(ctx context.Context, s *selinuxSeries, why 
 	}
 	f.removing = true
 	unit := s.origin.Unit
-	at, command := s.first.At, forkguard.Would(unit)
+	at, limit, command := s.first.At, selinuxFighterLimit, forkguard.Would(unit)
 	if selinux.Ask(unit) {
-		command = "systemctl --user stop " + unit
+		limit, command = selinuxAskLimit, "systemctl --user stop "+unit
 	}
 	s.fighter = fmt.Sprintf("снимается целиком (%s), `%s`", why, command)
 	w.mail(s, 0)
@@ -731,7 +732,7 @@ func (w *selinuxWatch) removeFighter(ctx context.Context, s *selinuxSeries, why 
 	w.async(func() func() {
 		var err error
 		for range 2 {
-			attempt, cancel := context.WithTimeout(context.WithoutCancel(ctx), selinuxFighterLimit)
+			attempt, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
 			err = w.stopFighter(attempt, unit, at)
 			cancel()
 			if err == nil {

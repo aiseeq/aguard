@@ -92,7 +92,8 @@ func TestSelinuxAskOwner(t *testing.T) {
 	}
 }
 
-// Команда вышла раньше разбора: хозяин назван, останавливать нечего.
+// Команда вышла раньше разбора, и само задание успело закончиться: его находят по времени отказа. Хозяин назван,
+// останавливать нечего.
 func TestSelinuxAskCommandEnded(t *testing.T) {
 	t.Parallel()
 	r := newAskRig(t, []string{"sc2go-master"})
@@ -101,6 +102,10 @@ func TestSelinuxAskCommandEnded(t *testing.T) {
 		return track.Past{Ppid: r.tree.Codex, Comm: "rg", Args: "rg -ao x /proc/1/cmdline", Born: now, Exited: now.Add(time.Second)}, pid == selinuxGonePID
 	}
 	r.start()
+	status := fmt.Sprintf(`{"ended":%q}`, now.Add(70*time.Millisecond).Format(time.RFC3339Nano))
+	if err := os.WriteFile(filepath.Join(r.a.sigJobs.Dir, r.id, "status.json"), []byte(status), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	time.Sleep(time.Until(now.Add(100 * time.Millisecond))) // отказ не бывает позже разбора
 	r.write(r.record("rg", selinuxGonePID, now.Add(50*time.Millisecond)))
 	l := r.sent(1)[0]
@@ -210,5 +215,28 @@ func TestSelinuxAskStopsScope(t *testing.T) {
 	}
 	if err := own.stopFighter(t.Context(), r.unit, time.Now()); err != nil || len(commands) != 1 {
 		t.Errorf("scope уже нет: %v, команды %v", err, commands)
+	}
+}
+
+// Снятию передаётся время отказа, а не разбора: по нему задание отличают от нового с тем же pid.
+func TestSelinuxAskRemovedByDenialTime(t *testing.T) {
+	t.Parallel()
+	r := newAskRig(t, []string{"sc2go-master"}, "sleep 85; true")
+	_, _, pid := selinuxCommand(t, r.tree.Commands[0])
+	denied := make(chan time.Time, 1)
+	r.w.stopFighter = func(_ context.Context, _ string, at time.Time) error { denied <- at; return nil }
+	first := time.Now()
+	r.start()
+	time.Sleep(time.Until(first.Add(200 * time.Millisecond))) // разбор заметно позже отказа
+	for range r.cfg.FighterDenials {
+		r.write(r.record("k.test", pid, first))
+	}
+	select {
+	case at := <-denied:
+		if at.Sub(first).Abs() > time.Millisecond {
+			t.Errorf("передано %v, отказ был в %v", at, first)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("задание не снято")
 	}
 }

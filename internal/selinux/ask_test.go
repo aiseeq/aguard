@@ -35,11 +35,12 @@ func TestStopAsk(t *testing.T) {
 		scopeStops int
 		alive      bool // задание осталось
 		err        string
+		other      bool // под этим pid уже другое задание
 	}{
 		{name: "ask сам завершает codex", graceful: true},
 		{name: "--fg оставляет codex", scopeStops: 1},
 		{name: "scope не остановился", stopFails: true, scopeStops: 1, alive: true, err: "остались процессы"},
-		{name: "worker моложе отказа", at: -time.Hour, alive: true, err: "другое задание"},
+		{name: "worker моложе отказа", at: -time.Hour, alive: true, other: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tree := testutil.StartAskTree(t, tc.graceful)
@@ -72,8 +73,8 @@ func TestStopAsk(t *testing.T) {
 			if stops != tc.scopeStops || running(codex.PID, codex.Start) != tc.alive {
 				t.Errorf("остановок scope %d, codex жив: %v", stops, running(codex.PID, codex.Start))
 			}
-			if young := tc.at < 0; running(worker.PID, worker.Start) != young {
-				t.Errorf("worker жив: %v", !young)
+			if running(worker.PID, worker.Start) != tc.other {
+				t.Errorf("worker жив: %v", !tc.other)
 			}
 			if tc.stopFails { // вторая попытка: worker уже вышел, дело только за scope
 				tc.stopFails = false
@@ -129,5 +130,46 @@ func TestStopKeepsAskInsideCommand(t *testing.T) {
 	}
 	if r := f.Stop("", Process{PID: 101, Start: "1000"}); !r.Refused() || !strings.Contains(r.Err.Error(), "worker") {
 		t.Fatalf("%+v", r)
+	}
+}
+
+// Сигнал получает только worker этого scope: ни процесс другой программы под его pid, ни worker вне scope.
+func TestStopAskSignalsOnlyItsWorker(t *testing.T) {
+	procs := ask()
+	for i := range procs {
+		if procs[i].pid == 300 {
+			procs[i].comm = "bash"
+		}
+	}
+	for name, tc := range map[string]struct {
+		procs []fakeProc
+		scope []int
+	}{
+		"pid занят другой программой": {procs, []int{300, 302}},
+		"worker не в этом scope":      {ask(), []int{302}},
+	} {
+		f, stops := fakeFinder(t, tc.procs...), 0
+		f.signal = func(p Process, sig unix.Signal) error {
+			t.Errorf("%s: %v процессу %d", name, sig, p.PID)
+			return nil
+		}
+		err := f.StopAsk(t.Context(), AskScope{Unit: askUnit, Grace: time.Millisecond, Procs: func() ([]int, error) { return tc.scope, nil },
+			Stop: func(context.Context) error { stops++; tc.scope = nil; return nil }}, at(2000))
+		if err != nil || stops != 1 {
+			t.Errorf("%s: ошибка %v, остановок scope %d", name, err, stops)
+		}
+	}
+}
+
+// Срок попытки вышел, пока worker заканчивает: это сбой, а не снятое задание.
+func TestStopAskCancelled(t *testing.T) {
+	f := fakeFinder(t, ask()...)
+	f.signal = func(Process, unix.Signal) error { return nil }
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := f.StopAsk(ctx, AskScope{Unit: askUnit, Grace: time.Minute, Procs: func() ([]int, error) { return []int{300}, nil },
+		Stop: func(context.Context) error { t.Error("остановлен scope"); return nil }}, at(2000))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("ошибка %v", err)
 	}
 }

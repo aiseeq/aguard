@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	// askGrace — сколько ждать выхода worker после SIGTERM: ask завершает codex, --fg останавливает брокер PC.
-	askGrace = 20 * time.Second
+	// askGrace — сколько ждать выхода worker после SIGTERM. Столько же он сам отводит на остановку (unitStopGrace в llmark):
+	// за это время он завершает codex и убирает задание на PC, а остановка scope раньше срока убила бы и ssh этой уборки.
+	askGrace = 90 * time.Second
 	askPoll  = 50 * time.Millisecond
 )
 
@@ -31,14 +32,14 @@ type AskScope struct {
 // StopAsk снимает задание целиком; nil — в scope не осталось процессов. `worker stop` такие задания не берёт: своего unit
 // у них нет. Сначала SIGTERM процессу worker, чтобы он сам закончил задание. Одного сигнала мало: при --fg worker
 // выходит, не завершая codex, поэтому оставшееся останавливает systemd вместе со scope. at — время отказа: worker моложе
-// его начал уже другое задание с тем же pid.
+// его начал уже другое задание с тем же pid, а прежнего нет.
 func (f *Finder) StopAsk(ctx context.Context, s AskScope, at time.Time) error {
 	procs, err := s.Procs()
 	if err != nil || len(procs) == 0 {
 		return err
 	}
 	if pid := policy.WorkerScopePid(s.Unit); slices.Contains(procs, pid) {
-		if err := f.endWorker(ctx, pid, at, s.Grace); err != nil {
+		if other, err := f.endWorker(ctx, pid, at, s.Grace); err != nil || other {
 			return err
 		}
 		if procs, err = s.Procs(); err != nil || len(procs) == 0 {
@@ -57,45 +58,46 @@ func (f *Finder) StopAsk(ctx context.Context, s AskScope, at time.Time) error {
 }
 
 // endWorker просит worker закончить задание и ждёт его выхода. Не вышел к сроку — дальше дело scope.
-func (f *Finder) endWorker(ctx context.Context, pid int, at time.Time, grace time.Duration) error {
+// other — под этим pid идёт уже другое задание, его не трогаем.
+func (f *Finder) endWorker(ctx context.Context, pid int, at time.Time, grace time.Duration) (other bool, err error) {
 	st, err := proc.ReadStat(f.Root, pid)
 	if proc.Gone(err) || err == nil && (st.Ended() || st.Comm != "worker") { // worker вышел, pid в scope занял другой
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return fmt.Errorf("stat pid %d: %w", pid, err)
+		return false, fmt.Errorf("stat pid %d: %w", pid, err)
 	}
 	born, err := f.born(st.Start)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if born.After(at.Add(bornSlack)) {
-		return fmt.Errorf("worker (pid %d) начат после отказа: это уже другое задание", pid)
+		return true, nil
 	}
 	p := Process{PID: pid, Start: st.Start}
 	fd, err := f.pin(p)
 	if errors.Is(err, pidfd.ErrGone) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = unix.Close(fd) }()
 	if err := f.send(p, fd, unix.SIGTERM); err != nil {
-		return err
+		return false, err
 	}
 	if grace <= 0 {
 		grace = askGrace
 	}
 	for deadline := time.Now().Add(grace); time.Now().Before(deadline); {
 		if alive, err := f.alive(p); err != nil || !alive {
-			return err
+			return false, err
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("ожидание выхода worker (pid %d): %w", pid, ctx.Err())
+			return false, fmt.Errorf("ожидание выхода worker (pid %d): %w", pid, ctx.Err())
 		case <-time.After(askPoll):
 		}
 	}
-	return nil
+	return false, nil
 }
