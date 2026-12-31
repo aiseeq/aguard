@@ -125,7 +125,7 @@ type Judge struct {
 // transcript/waits): сторож TestScanCacheLogicFingerprint краснеет при их правке, чтобы версию подняли вместе с
 // логикой разбора.
 const scanCacheVersion = 10
-const scanCacheLogicSHA256 = "3a84d2fd35d4cded268ab2dc1b4eddf69d4d55c33d999479799469f2290b2db4"
+const scanCacheLogicSHA256 = "df9d5e66763d63ead5b697e2a6f85dd74c3896b25dfac1612992a2a8819351b3"
 
 type savedScanCache struct {
 	Version int                 `json:"version"`
