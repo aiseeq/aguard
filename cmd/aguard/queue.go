@@ -383,7 +383,7 @@ func (a *app) queueNotices(ctx context.Context, c *config.Config, judge queueJud
 	paused := a.settleQueuePauses(c.Queue.Paused, pausedRows, alive, view.WakeFree, dry, now)
 	view.Paused = func(master string) bool { return paused[master] }
 	a.queueBootGrace(&view, c.Queue.BootGrace.D())
-	a.queueStalledView(&view, c.Queue.Gate, tickets)
+	a.queueStalledView(ctx, &view, c.Queue.Gate, tickets)
 	notices := before.Step(tickets, view)
 	// A first-seen rejected ticket has no state when its journal is read above. Cache the result after Step creates it,
 	// so later passes can recover CancelAuthor without reading the journal again.

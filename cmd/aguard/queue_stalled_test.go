@@ -40,7 +40,7 @@ func TestQueueWorksReadsTicketsAndJournal(t *testing.T) {
 	a, b := stalledTicket(dir, "a", "HIGH"), stalledTicket(dir, "b", "HIGH")
 	b.Status = "готово"
 	gone, foreign := stalledTicket(dir, "gone", "HIGH"), stalledTicket(filepath.Join(dir, "x"), "x", "HIGH")
-	works, err := queueWorks([]queue.Ticket{a}, []queue.Ticket{a, b, gone, foreign}, func(*queue.WorkFile) bool { return false }, now)
+	works, err := queueWorks(t.Context(), []queue.Ticket{a}, []queue.Ticket{a, b, gone, foreign}, func(*queue.WorkFile) bool { return false }, now)
 	if err != nil {
 		t.Fatal(err)
 	}

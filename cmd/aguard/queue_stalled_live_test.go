@@ -40,7 +40,7 @@ func TestQueueStalledBacktestLive(t *testing.T) {
 	}
 	differ := 0
 	for dir := range projects {
-		if projects[dir], err = readWorkFiles(dir, tickets, now); err != nil {
+		if projects[dir], err = readWorkFiles(t.Context(), dir, tickets, now); err != nil {
 			t.Fatal(err)
 		}
 		for i := range projects[dir] {

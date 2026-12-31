@@ -55,10 +55,20 @@ type Work struct {
 	Busy   bool // по нему работает боец
 }
 
-// ReadWork разбирает журнал тикета и отдельный журнал, на который тикет ссылается (journal — его текст или "").
-func ReadWork(t Ticket, body, journal string, now time.Time) WorkFile {
-	w := WorkFile{Ticket: t, Steps: headingSteps(journal, now)}
-	for _, r := range taskstate.JournalRecords(body) {
+// WorkCopy — тикет, каким он лежит в одном рабочем дереве: Body — его текст, Journal — текст отдельного журнала, на
+// который тикет ссылается, или "".
+type WorkCopy struct{ Body, Journal string }
+
+// ReadWork разбирает журналы тикета. main — его вид в основном дереве, branches — в невлитых ветках записей: журнал
+// только дописывают, поэтому действует всё, что есть хоть в одном дереве, а статус — из самой поздней записи.
+func ReadWork(t Ticket, now time.Time, main WorkCopy, branches ...WorkCopy) WorkFile {
+	w := WorkFile{Ticket: t, Steps: headingSteps(main.Journal, now)}
+	for _, c := range branches {
+		w.Steps = append(w.Steps, headingSteps(c.Journal, now)...)
+	}
+	records, unmerged := workRecords(main, branches)
+	lastUnmerged := false // последний статус поставлен в ветке: tk ls читает основное дерево и его не видел
+	for _, r := range records {
 		at, err := time.ParseInLocation("2006-01-02 15:04", r.Stamp, now.Location())
 		if err != nil || at.After(now) {
 			continue
@@ -66,6 +76,7 @@ func ReadWork(t Ticket, body, journal string, now time.Time) WorkFile {
 		author, session, text := recordAuthor(r)
 		if taskstate.ValidStatus(r.Status) {
 			w.statuses = append(w.statuses, statusChange{at: at, status: r.Status, author: author})
+			lastUnmerged = unmerged[r.Line]
 		}
 		if author == "worker" {
 			if w.workerRecord(text, at) {
@@ -80,8 +91,35 @@ func ReadWork(t Ticket, body, journal string, now time.Time) WorkFile {
 			w.Steps = append(w.Steps, at)
 		}
 	}
+	if lastUnmerged {
+		last := w.statuses[len(w.statuses)-1]
+		w.Ticket.Status, w.Ticket.Executor = last.status, last.author
+	}
 	slices.SortFunc(w.Steps, time.Time.Compare)
 	return w
+}
+
+// workRecords — записи журнала из всех деревьев по времени; unmerged — строки, которых в основном дереве ещё нет. Без
+// них порядок записей остаётся таким, как в тикете.
+func workRecords(main WorkCopy, branches []WorkCopy) (records []taskstate.JournalRecord, unmerged map[string]bool) {
+	records = taskstate.JournalRecords(main.Body)
+	known := map[string]bool{}
+	for _, r := range records {
+		known[r.Line] = true
+	}
+	unmerged = map[string]bool{}
+	for _, c := range branches {
+		for _, r := range taskstate.JournalRecords(c.Body) {
+			if !known[r.Line] {
+				known[r.Line], unmerged[r.Line] = true, true
+				records = append(records, r)
+			}
+		}
+	}
+	if len(unmerged) > 0 {
+		slices.SortStableFunc(records, func(a, b taskstate.JournalRecord) int { return cmp.Compare(a.Stamp, b.Stamp) })
+	}
+	return records, unmerged
 }
 
 // recordAuthor делит «- <время> <статус> — <автор> (session <сессия>): <текст>».

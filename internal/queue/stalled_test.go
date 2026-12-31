@@ -22,7 +22,7 @@ func stallFile(t Ticket, now time.Time, lines ...string) WorkFile {
 	for _, l := range lines {
 		b.WriteString("- 2026-12-" + l + "\n")
 	}
-	return ReadWork(t, b.String(), "", now)
+	return ReadWork(t, now, WorkCopy{Body: b.String()})
 }
 
 func idle(*WorkFile) bool { return false }
@@ -84,7 +84,7 @@ func TestReadWorkCheckerSession(t *testing.T) {
 func TestReadWorkSeparateJournal(t *testing.T) {
 	now := at("2027-01-02T12:00:00+01:00")
 	journal := "# Журнал\n### Исходы (27.12 13:51)\nтекст (01.01 10:00)\n### Итог 2 (27.12 (28.12 09:10))\n### С поясом (29.12 07:00 CET)\n### С годом (30.12.2026, 08:15)\n### Без часов (31.12)\n### Новый год (01.01 00:10)\n```\n### код (02.01 11:00)\n```\n"
-	w := ReadWork(stallTicket("a", "HIGH", ""), "# Дело\n", journal, now)
+	w := ReadWork(stallTicket("a", "HIGH", ""), now, WorkCopy{Body: "# Дело\n", Journal: journal})
 	var got []string
 	for _, s := range w.Steps {
 		got = append(got, s.Format("2006-01-02 15:04"))

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -11,10 +12,11 @@ import (
 
 	"github.com/aiseeq/aguard/internal/queue"
 	"github.com/aiseeq/akit/v2/queuegate"
+	"github.com/aiseeq/akit/v2/taskstate"
 )
 
 // queueStalledView добавляет к проходу то, что нужно письму о стоящих делах: планку tk next и чтение журналов.
-func (a *app) queueStalledView(view *queue.View, gatePath string, tickets []queue.Ticket) {
+func (a *app) queueStalledView(ctx context.Context, view *queue.View, gatePath string, tickets []queue.Ticket) {
 	view.Passes = a.queuePasses(gatePath, view.Now)
 	view.Works = func(master string, begun []queue.Ticket) ([]queue.Work, bool) {
 		jobs, err := a.workerJobs().LiveJobs()
@@ -26,7 +28,7 @@ func (a *app) queueStalledView(view *queue.View, gatePath string, tickets []queu
 		for _, job := range jobs {
 			live = append(live, queue.WorkerJob{ID: job.ID, Task: job.Task, Master: job.Master})
 		}
-		works, err := queueWorks(begun, tickets, func(w *queue.WorkFile) bool { return w.LiveIn(live) }, view.Now)
+		works, err := queueWorks(ctx, begun, tickets, func(w *queue.WorkFile) bool { return w.LiveIn(live) }, view.Now)
 		if err != nil {
 			a.warn("queue", "стоящие дела", "master", master, "err", err)
 			return nil, false
@@ -48,7 +50,7 @@ func (a *app) queuePasses(gatePath string, now time.Time) func(queue.Ticket) boo
 }
 
 // queueWorks — начатые дела begun: шаги считаются по всем тикетам их проектов.
-func queueWorks(begun, all []queue.Ticket, busy func(*queue.WorkFile) bool, now time.Time) ([]queue.Work, error) {
+func queueWorks(ctx context.Context, begun, all []queue.Ticket, busy func(*queue.WorkFile) bool, now time.Time) ([]queue.Work, error) {
 	var dirs []string
 	wanted := map[string]bool{}
 	for i := range begun {
@@ -59,7 +61,7 @@ func queueWorks(begun, all []queue.Ticket, busy func(*queue.WorkFile) bool, now 
 	}
 	var out []queue.Work
 	for _, dir := range dirs {
-		files, err := readWorkFiles(dir, all, now)
+		files, err := readWorkFiles(ctx, dir, all, now)
 		if err != nil {
 			return nil, err
 		}
@@ -72,28 +74,66 @@ func queueWorks(begun, all []queue.Ticket, busy func(*queue.WorkFile) bool, now 
 	return out, nil
 }
 
-// readWorkFiles читает журналы всех тикетов проекта dir. Исчезнувший между tk ls и чтением файл пропускается.
-func readWorkFiles(dir string, all []queue.Ticket, now time.Time) ([]queue.WorkFile, error) {
+// readWorkFiles читает журналы всех тикетов проекта dir: из основного дерева и из невлитых веток записей.
+// Исчезнувший между tk ls и чтением файл пропускается.
+func readWorkFiles(ctx context.Context, dir string, all []queue.Ticket, now time.Time) ([]queue.WorkFile, error) {
+	trees, err := recordTrees(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
 	var files []queue.WorkFile
 	for i := range all {
 		t := &all[i]
 		if t.Dir != dir || t.External || t.Transfer != "" {
 			continue
 		}
-		body, err := os.ReadFile(filepath.Join(dir, t.Path))
+		main, err := readWorkCopy(dir, filepath.Join(dir, t.Path), t.Slug)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return nil, fmt.Errorf("тикет: %w", err)
-		}
-		journal, err := separateJournal(dir, t.Slug, string(body))
-		if err != nil {
 			return nil, err
 		}
-		files = append(files, queue.ReadWork(*t, string(body), journal, now))
+		var branches []queue.WorkCopy
+		for _, tree := range trees {
+			branch, err := readBranchCopy(tree, t)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			branches = append(branches, branch)
+		}
+		files = append(files, queue.ReadWork(*t, now, main, branches...))
 	}
 	return files, nil
+}
+
+// readBranchCopy — тикет t, каким он лежит в дереве ветки: там его могли переименовать или закрыть, и путь другой.
+func readBranchCopy(tree string, t *queue.Ticket) (queue.WorkCopy, error) {
+	c, err := readWorkCopy(tree, filepath.Join(tree, t.Path), t.Slug)
+	if !errors.Is(err, os.ErrNotExist) {
+		return c, err
+	}
+	stamp, _, nameErr := taskstate.ParseFilename(filepath.Base(t.Path))
+	if nameErr != nil {
+		return queue.WorkCopy{}, err
+	}
+	moved, err := taskstate.FindByCreationStamp(tree, stamp, t.Slug)
+	if err != nil {
+		return queue.WorkCopy{}, fmt.Errorf("тикет в ветке записей: %w", err)
+	}
+	return readWorkCopy(tree, moved.Path, t.Slug)
+}
+
+func readWorkCopy(dir, path, slug string) (queue.WorkCopy, error) {
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return queue.WorkCopy{}, fmt.Errorf("тикет: %w", err)
+	}
+	journal, err := separateJournal(dir, slug, string(body))
+	return queue.WorkCopy{Body: string(body), Journal: journal}, err
 }
 
 var journalLink = regexp.MustCompile(`[\w./-]*\bjournals/([\w.-]+)\.md`)
