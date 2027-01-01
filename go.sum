@@ -1,7 +1,7 @@
 github.com/BurntSushi/toml v1.6.0 h1:dRaEfpa2VI55EwlIW72hMRHdWouJeRF7TPYhI+AUQjk=
 github.com/BurntSushi/toml v1.6.0/go.mod h1:ukJfTF/6rtPPRCnwkur4qwRxa8vTRFBF0uk2lLoLwho=
-github.com/aiseeq/akit/v2 v2.51.0 h1:qEfauPXo9fSo1tvp3jfhmOBvgXk/rspgGpFZf7TxJg4=
-github.com/aiseeq/akit/v2 v2.51.0/go.mod h1:4SGX0mMfCog4BXz6vvgZMCC38im93Mfgad7XKw4WuGI=
+github.com/aiseeq/akit/v2 v2.51.1 h1:oDD80imVl0D44sXeaoj0AypbN4P74zk1kk9GlonspAQ=
+github.com/aiseeq/akit/v2 v2.51.1/go.mod h1:4SGX0mMfCog4BXz6vvgZMCC38im93Mfgad7XKw4WuGI=
 github.com/creack/pty v1.1.25 h1:CYUNp4Mcd7W4CVCy+zlsCp/bN3L0VVm0VbYDt/FqJK0=
 github.com/creack/pty v1.1.25/go.mod h1:08sCNb52WyoAwi2QDyzUCTgcvVFhUzewun7wtTfvcwE=
 github.com/go-quicktest/qt v1.102.0 h1:HSQxCeh5YZH3EL3W39ixjtyaEhcWSXQHtHnMBzSs474=
