@@ -427,6 +427,18 @@ func TestCPUUnderloadOwnQueueKeepsItsLetter(t *testing.T) {
 	}
 }
 
+// Своя задача, вставшая позже, не задерживает письмо о заторе на PC: оно уходит на том же проходе, что и без неё.
+func TestCPUUnderloadOwnTaskDoesNotDelayPCLetter(t *testing.T) {
+	const letter = "ноут: низкая загрузка, а отправленные с него тяжёлые задачи ждут на другой машине. LA1 2.60 меньше порога 8, " +
+		"в своей очереди graft живых талонов 1; pc LA1 22.00, там ждёт таких задач: 2, самая старая — 10 мин; подряд 10 мин."
+	for _, ownFrom := range []int{1, 9, 10} {
+		log := underloadRounds(t, underloadCase{own: "positive", ownFrom: ownFrom})
+		if strings.Count(log, "низкая загрузка") != 1 || !strings.Contains(log, letter) {
+			t.Errorf("своя задача с прохода %d: письмо не то\n%s", ownFrom, log)
+		}
+	}
+}
+
 // underloadCase — проходы демона по минуте. Пустые поля: 11 проходов (письмо о серии с первого — на последнем), на PC
 // стоят две отправленные с ноутбука задачи с первого прохода, LA1 ноутбука 2.60, его очередь пуста.
 type underloadCase struct {

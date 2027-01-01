@@ -73,7 +73,7 @@ func TestUnderloadNeedsEveryConditionAndTracksAfterRepeatAndGap(t *testing.T) {
 		t.Fatalf("series did not start: %+v", got)
 	}
 	long := h.JudgeUnderload(UnderloadSample{At: start.Add(10 * time.Minute), Avg1: 10, Queued: 2}, 12)
-	if !long.Long(start.Add(10*time.Minute), 10*time.Minute) || !h.UnderloadDue(start.Add(10*time.Minute), 30*time.Minute) {
+	if !long.OwnLong(start.Add(10*time.Minute), 10*time.Minute) || !h.UnderloadDue(start.Add(10*time.Minute), 30*time.Minute) {
 		t.Fatalf("after not reached: %+v", long)
 	}
 	h.UnderloadSent(start.Add(10 * time.Minute))
@@ -96,6 +96,7 @@ func TestRemoteUnderloadErrorsPreserveOver(t *testing.T) {
 		"missing sections":   base + "##tasks\n##end\n",
 		"missing queue":      replaceSection(raw, "queue", "ABSENT", ""),
 		"bad queue":          replaceSection(raw, "queue", "OK", "bad json"),
+		"sent without now":   replaceSection(raw, "queue", "OK", `{"waits":[{"kind":"ticket","alive":true,"scope":"worker pc tree=/x","queued":"2026-12-28T15:00:00Z"}]}`),
 		"missing waits":      replaceSection(raw, "queue", "OK", `{}`),
 		"invalid base64":     strings.Replace(raw, "queue\tOK\t", "queue\tOK\t!", 1),
 		"duplicate":          strings.Replace(raw, "##tasks\n", "half-until\tABSENT\t\n##tasks\n", 1),

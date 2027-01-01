@@ -602,7 +602,8 @@ func (a *app) cpuUnderloadAct(cfg *cpuwatch.Config, h *cpuwatch.Host, v cpuwatch
 		a.log.Info("aguard cpu: недогрузка", "host", h.Name, "load1", v.Sample.Avg1, "below", cfg.UnderloadBelow, "queued", v.Sample.Queued, "away", v.Sample.Away, "away_wait", v.Sample.AwayWait.Round(time.Second).String())
 		a.note("cpu", "underload", h.Name, "", int64(v.Sample.Waiting()), "queued")
 	}
-	if !v.Long(now, cfg.UnderloadAfter.D()) || !h.UnderloadDue(now, cfg.UnderloadRepeat.D()) {
+	own, away := v.OwnLong(now, cfg.UnderloadAfter.D()), v.AwayLong(now, cfg.UnderloadAfter.D())
+	if !own && !away || !h.UnderloadDue(now, cfg.UnderloadRepeat.D()) {
 		return
 	}
 	alive, err := a.reg.Alive()
@@ -610,13 +611,19 @@ func (a *app) cpuUnderloadAct(cfg *cpuwatch.Config, h *cpuwatch.Host, v cpuwatch
 		a.warn("cpu", "реестр сессий", "err", err)
 	}
 	msg := fmt.Sprintf("%s: низкая загрузка при непустой очереди graft. LA1 %.2f меньше порога %g, живых талонов %d; подряд %.0f мин.",
-		h.Name, v.Sample.Avg1, cfg.UnderloadBelow, v.Sample.Queued, now.Sub(v.Since).Minutes())
-	if v.Sample.Queued == 0 {
-		msg = fmt.Sprintf("%s: низкая загрузка, а отправленные с него тяжёлые задачи ждут на другой машине. LA1 %.2f меньше порога %g, своя очередь graft пуста; %s, там ждёт таких задач: %d, самая старая — %.0f мин; подряд %.0f мин.",
-			h.Name, v.Sample.Avg1, cfg.UnderloadBelow, v.Sample.AwayLoad, v.Sample.Away, v.Sample.AwayWait.Minutes(), now.Sub(v.Since).Minutes())
+		h.Name, v.Sample.Avg1, cfg.UnderloadBelow, v.Sample.Queued, now.Sub(v.Own).Minutes())
+	waiting := int64(v.Sample.Queued)
+	if !own {
+		ownQueue := "своя очередь graft пуста"
+		if v.Sample.Queued > 0 {
+			ownQueue = fmt.Sprintf("в своей очереди graft живых талонов %d", v.Sample.Queued)
+		}
+		waiting = int64(v.Sample.Away)
+		msg = fmt.Sprintf("%s: низкая загрузка, а отправленные с него тяжёлые задачи ждут на другой машине. LA1 %.2f меньше порога %g, %s; %s, там ждёт таких задач: %d, самая старая — %.0f мин; подряд %.0f мин.",
+			h.Name, v.Sample.Avg1, cfg.UnderloadBelow, ownQueue, v.Sample.AwayLoad, v.Sample.Away, v.Sample.AwayWait.Minutes(), now.Sub(v.Since).Minutes())
 	}
-	if err := a.cpuSend(cfg, alive, cfg.Lead, "cpu.underload", msg, int64(v.Sample.Waiting())); err != nil {
-		a.cpuFailed(cfg.Lead, int64(v.Sample.Waiting()), err)
+	if err := a.cpuSend(cfg, alive, cfg.Lead, "cpu.underload", msg, waiting); err != nil {
+		a.cpuFailed(cfg.Lead, waiting, err)
 		return
 	}
 	h.UnderloadSent(now)

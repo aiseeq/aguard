@@ -179,14 +179,20 @@ type UnderloadVerdict struct {
 	Started bool
 	Ended   time.Time
 	Lasted  time.Duration
-	Since   time.Time // начало серии, а при непустой своей очереди — с какого замера серии она непуста
+	Since   time.Time // начало серии
+	Own     time.Time // с какого замера серии своя очередь непуста; нуль — пуста
 	Sample  UnderloadSample
 }
 
-// Long — пора писать. Своя очередь должна стоять непустой весь срок. Отправленные задачи на другой машине сменяются
-// и при исправной работе, поэтому кроме срока серии нужна задача, которая сама ждёт столько же.
-func (v UnderloadVerdict) Long(now time.Time, after time.Duration) bool {
-	return v.Under && now.Sub(v.Since) >= after && (v.Sample.Queued > 0 || v.Sample.AwayWait >= after)
+// OwnLong — пора писать о своей очереди: при низкой нагрузке она непуста весь срок.
+func (v UnderloadVerdict) OwnLong(now time.Time, after time.Duration) bool {
+	return v.Under && !v.Own.IsZero() && now.Sub(v.Own) >= after
+}
+
+// AwayLong — пора писать об отправленных задачах. На другой машине они сменяются и при исправной работе, поэтому кроме
+// срока серии нужна задача, которая сама ждёт столько же.
+func (v UnderloadVerdict) AwayLong(now time.Time, after time.Duration) bool {
+	return v.Under && v.Sample.Away > 0 && now.Sub(v.Since) >= after && v.Sample.AwayWait >= after
 }
 
 // JudgeUnderload tracks consecutive samples where LA1 is below the configured threshold,
@@ -210,10 +216,7 @@ func (h *Host) JudgeUnderload(s UnderloadSample, below float64) UnderloadVerdict
 		h.underOwn = s.At
 	}
 	if v.Under {
-		v.Since = h.underSince
-		if s.Queued > 0 {
-			v.Since = h.underOwn
-		}
+		v.Since, v.Own = h.underSince, h.underOwn
 	}
 	return v
 }
