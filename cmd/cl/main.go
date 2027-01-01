@@ -76,6 +76,9 @@ func main() {
 	if l.systemdRun, err = exec.LookPath("systemd-run"); err != nil {
 		fail(fmt.Errorf("без systemd-run сессия не попадёт в %s: %w", agentsSlice, err))
 	}
+	if err := limitCore(); err != nil {
+		fmt.Fprintln(os.Stderr, "cl:", err)
+	}
 	if !interactive(args) {
 		cfg, configErr := l.readConfig()
 		if configErr != nil {

@@ -15,6 +15,7 @@ import (
 	"github.com/aiseeq/aguard/internal/testutil"
 	"github.com/aiseeq/akit/v2/proc"
 	"github.com/aiseeq/akit/v2/sessionname"
+	"golang.org/x/sys/unix"
 )
 
 // TestMain: с CL_TEST_RUN_MAIN=1 тестовый бинарь — это cl (main с аргументами процесса), так main проверяется
@@ -51,7 +52,8 @@ func runMainEnvSlice(t *testing.T, home, cwd string, env []string, installSlice 
 		symlink(t, filepath.Join(home, "versions", "2.1.310"), filepath.Join(bin, "claude"))
 	}
 	argv := filepath.Join(home, "argv")
-	fakeTool(t, bin, "systemd-run", `printf '%s\n' "$@" > '`+argv+`'`)
+	fakeTool(t, bin, "systemd-run", `printf '%s\n' "$@" > '`+argv+`'
+while read -r line; do case $line in "Max core"*) echo "$line" ;; esac; done < /proc/self/limits > '`+filepath.Join(home, "core-limit")+`'`)
 	if installSlice {
 		write(t, filepath.Join(home, ".config", "systemd", "user", agentsSlice), "[Slice]\n")
 	}
@@ -77,6 +79,40 @@ func runMainEnvSlice(t *testing.T, home, cwd string, env []string, installSlice 
 		t.Fatalf("systemd-run %q", got)
 	}
 	return got[i+2:], stdout.String(), stderr.String()
+}
+
+// Мягкий предел core в 1 байт доходит до команды scope при любом запуске, жёсткий остаётся прежним: кому дамп нужен,
+// поднимет предел сам.
+func TestMainCoreLimit(t *testing.T) {
+	var own unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_CORE, &own); err != nil {
+		t.Fatal(err)
+	}
+	if own.Max < sessionCoreLimit {
+		t.Skipf("жёсткий предел core %d: мягкий %d не поставить", own.Max, sessionCoreLimit)
+	}
+	hard := "unlimited"
+	if own.Max != unix.RLIM_INFINITY {
+		hard = strconv.FormatUint(own.Max, 10)
+	}
+	for _, tc := range []struct {
+		name string
+		env  []string
+		args []string
+	}{
+		{name: "interactive"},
+		{name: "print", args: []string{"-p", "hello"}},
+		{name: "self-upgrade", env: []string{upgradeEnv + `={"v":1,"name":"upgraded","n":2,"args":["-n","upgraded"]}`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			runMainEnv(t, home, filepath.Join(home, "project"), tc.env, tc.args...)
+			want := []string{"Max", "core", "file", "size", "1", hard, "bytes"}
+			if got := strings.Fields(strings.Join(readLines(t, filepath.Join(home, "core-limit")), "\n")); !slices.Equal(got, want) {
+				t.Errorf("предел core у команды scope %q, нужен %q", got, want)
+			}
+		})
+	}
 }
 
 func TestMainSliceWarning(t *testing.T) {

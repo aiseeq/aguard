@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/ceiling"
+	"golang.org/x/sys/unix"
 )
 
 // Слайс агентов: вес процессора и диска ниже, чем у приложений пользователя (100), — машина отдаёт ресурсы
@@ -22,6 +23,10 @@ const executablePermission os.FileMode = 0o111
 // TasksMax слайса, от которого fork отбивается у всех агентов. Обычный пик сессии — 1591 (docs/design.md, «Сторож
 // лавины процессов»).
 const sessionTasksMax = 4096
+
+// Мягкий предел core сессии, в байтах: при ровно 1 ядро не зовёт systemd-coredump, и падение программы в тесте агента
+// не даёт дампа и уведомления пользователю. Предел 0 для обработчика-программы ядро не учитывает (man 5 core).
+const sessionCoreLimit = 1
 
 // scopeArgv — запуск claude в своём scope слайса агентов: systemd-run --scope регистрирует scope и делает exec
 // команды в том же процессе, так что терминал, сигналы и код выхода — как у голого claude. Имя scope —
@@ -123,6 +128,20 @@ func updateScopeClaudePID(home, unit string, pid int) error {
 		return nil
 	})
 	return err
+}
+
+// limitCore ставит мягкий предел core самому cl: его наследуют claude и все команды сессии при каждом запуске, а у
+// systemd-run --scope свойства LimitCORE нет. Жёсткий предел прежний — кому дамп нужен, поднимет мягкий сам.
+func limitCore() error {
+	var limit unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_CORE, &limit); err != nil {
+		return fmt.Errorf("предел core не прочитан: %w", err)
+	}
+	limit.Cur = sessionCoreLimit
+	if err := unix.Setrlimit(unix.RLIMIT_CORE, &limit); err != nil {
+		return fmt.Errorf("предел core не поставлен, падения программ сессии дадут уведомления: %w", err)
+	}
+	return nil
 }
 
 // unitSafe оставляет в имени юнита только [A-Za-z0-9_.-], прочее — «_».
