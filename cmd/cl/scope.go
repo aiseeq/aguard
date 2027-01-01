@@ -144,6 +144,17 @@ func limitCore() error {
 	return nil
 }
 
+// reportCoreLimit — сбой limitCore: в stderr при обычном старте, в журнал при подхвате нового cl — там строка легла бы
+// поверх экрана живого claude.
+func (l launcher) reportCoreLimit(err error) {
+	if l.upgraded == nil {
+		fmt.Fprintln(os.Stderr, "cl:", err)
+		return
+	}
+	cfg, cfgErr := l.readConfig()
+	journal(cfg.Restart.Journal, time.Now(), fmt.Sprintf("%s pid=%d: %v", l.upgraded.Name, os.Getpid(), errors.Join(err, cfgErr)))
+}
+
 // unitSafe оставляет в имени юнита только [A-Za-z0-9_.-], прочее — «_».
 func unitSafe(s string) string {
 	return strings.Map(func(r rune) rune {

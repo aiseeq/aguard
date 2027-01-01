@@ -77,7 +77,7 @@ func main() {
 		fail(fmt.Errorf("без systemd-run сессия не попадёт в %s: %w", agentsSlice, err))
 	}
 	if err := limitCore(); err != nil {
-		fmt.Fprintln(os.Stderr, "cl:", err)
+		l.reportCoreLimit(err)
 	}
 	if !interactive(args) {
 		cfg, configErr := l.readConfig()

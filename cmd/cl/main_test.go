@@ -88,9 +88,18 @@ func TestMainCoreLimit(t *testing.T) {
 	if err := unix.Getrlimit(unix.RLIMIT_CORE, &own); err != nil {
 		t.Fatal(err)
 	}
-	if own.Max < sessionCoreLimit {
-		t.Skipf("жёсткий предел core %d: мягкий %d не поставить", own.Max, sessionCoreLimit)
+	if own.Max <= sessionCoreLimit {
+		t.Skipf("жёсткий предел core %d: работу cl не отличить от унаследованного предела", own.Max)
 	}
+	// В сессии cl и у бойца мягкий предел уже 1: без подъёма тест прошёл бы и без limitCore.
+	if err := unix.Setrlimit(unix.RLIMIT_CORE, &unix.Rlimit{Cur: own.Max, Max: own.Max}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := unix.Setrlimit(unix.RLIMIT_CORE, &own); err != nil {
+			t.Error(err)
+		}
+	})
 	hard := "unlimited"
 	if own.Max != unix.RLIM_INFINITY {
 		hard = strconv.FormatUint(own.Max, 10)
