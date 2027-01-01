@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -119,6 +120,41 @@ func TestMainCoreLimit(t *testing.T) {
 			want := []string{"Max", "core", "file", "size", "1", hard, "bytes"}
 			if got := strings.Fields(strings.Join(readLines(t, filepath.Join(home, "core-limit")), "\n")); !slices.Equal(got, want) {
 				t.Errorf("предел core у команды scope %q, нужен %q", got, want)
+			}
+		})
+	}
+}
+
+// Сбой предела core при подхвате нового cl идёт в журнал: на экране живой claude.
+func TestMainCoreLimitFailure(t *testing.T) {
+	for _, upgraded := range []bool{false, true} {
+		t.Run("upgraded="+strconv.FormatBool(upgraded), func(t *testing.T) {
+			home := t.TempDir()
+			journalFile, config := filepath.Join(home, "restart.log"), filepath.Join(home, "config.json")
+			write(t, config, `{"restart":{"journal":"`+journalFile+`"}}`)
+			write(t, journalFile, "")
+			stderrFile, err := os.Create(filepath.Join(home, "stderr"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			l := launcher{home: home, configFile: config}
+			if upgraded {
+				l.upgraded = &upgrade{Name: "x-master"}
+			}
+			old := os.Stderr
+			os.Stderr = stderrFile
+			l.reportCoreLimit(errors.New("предел не поставлен"))
+			os.Stderr = old
+			if err := stderrFile.Close(); err != nil {
+				t.Fatal(err)
+			}
+			stderr := strings.Join(readLines(t, stderrFile.Name()), "\n")
+			logged := strings.Join(readLines(t, journalFile), "\n")
+			if got := strings.Contains(stderr, "предел не поставлен"); got == upgraded {
+				t.Errorf("stderr %q", stderr)
+			}
+			if got := strings.Contains(logged, "x-master"); got != upgraded {
+				t.Errorf("журнал %q", logged)
 			}
 		})
 	}
