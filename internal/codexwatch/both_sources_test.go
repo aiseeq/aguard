@@ -93,7 +93,12 @@ func TestBothFolderOfNextMinute(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2027, 1, 1, 1, 0, 59, 0, time.Local)
 	mkdir := func(name string) {
-		if err := os.Mkdir(filepath.Join(dir, name), 0o700); err != nil {
+		path := filepath.Join(dir, name)
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		old := now.Add(-2 * explainWindow) // давно тихая папка без job.json — не ошибка; время теста, а не машины
+		if err := os.Chtimes(path, old, old); err != nil {
 			t.Fatal(err)
 		}
 	}
