@@ -142,10 +142,14 @@ func (a *app) resourceProjects() *resourceProjects {
 			addProject(p.byName, sessionname.For(dir, a.home, table), key)
 			addProject(p.byFolder, strings.ToLower(filepath.Base(dir)), key)
 		}
-		for _, link := range links { // имя сессии — по имени ссылки: For раскрыл бы её до проекта, на который она ведёт
-			key, name := strings.TrimPrefix(link, a.home+"/"), filepath.Base(link)
-			addProject(p.byName, sessionname.Folder(name), key)
-			addProject(p.byFolder, strings.ToLower(name), key)
+		// Ссылка спорит с папкой только за своё имя. Сессию она получает, если та не занята другим проектом; имя сессии
+		// — по имени ссылки: For раскрыл бы её до проекта, на который она ведёт.
+		for _, link := range links {
+			folder, name := strings.ToLower(filepath.Base(link)), sessionname.Folder(filepath.Base(link))
+			addProject(p.byFolder, folder, strings.TrimPrefix(link, a.home+"/"))
+			if _, taken := p.byName[name]; !taken || p.byFolder[folder] == "" {
+				p.byName[name] = p.byFolder[folder]
+			}
 		}
 	}
 	alive, err := a.reg.Alive()

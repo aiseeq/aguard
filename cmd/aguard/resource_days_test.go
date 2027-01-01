@@ -457,7 +457,7 @@ func TestResourceLinkedProject(t *testing.T) {
 		{"имя ссылки есть в git", "~/git/service", "x", "git/x",
 			map[string]string{"custom": "git/service", "x-master": ""}, map[string]string{"service": "git/service", "x": ""}},
 		{"ссылка названа как проект", "~/git/service", "service", "",
-			map[string]string{"custom": "git/service"}, map[string]string{"service": ""}},
+			map[string]string{"custom": "git/service", "service-master": ""}, map[string]string{"service": ""}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := resourceApp(t)
@@ -486,6 +486,30 @@ func TestResourceLinkedProject(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Ссылка названа так же, как сессия другого проекта: сессия остаётся у него.
+func TestResourceLinkNamedAsSession(t *testing.T) {
+	a := resourceApp(t)
+	for _, dir := range []string{"git/service", "work"} {
+		if err := os.MkdirAll(filepath.Join(a.home, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cpuWrite(t, filepath.Join(a.home, ".config/cl/names.tsv"), "~/git/service\tx-master\n")
+	if err := os.Symlink(filepath.Join(a.home, "git/service"), filepath.Join(a.home, "work/x")); err != nil {
+		t.Fatal(err)
+	}
+	p := a.resourceProjects()
+	if p.err != nil {
+		t.Fatal(p.err)
+	}
+	if got := p.named("x-master"); got != "git/service" {
+		t.Errorf("сессия x-master: проект %q, ждали git/service", got)
+	}
+	if got := p.byFolder["x"]; got != "work/x" {
+		t.Errorf("папка x: проект %q, ждали work/x", got)
 	}
 }
 
