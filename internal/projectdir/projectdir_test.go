@@ -3,6 +3,7 @@ package projectdir
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/aiseeq/akit/v2/session"
@@ -96,6 +97,45 @@ func TestOf(t *testing.T) {
 			t.Errorf("%s: Of(%s) = %+v, %v; ждали %+v", c.name, c.dir, got, err, c.want)
 		}
 	}
+}
+
+// Ссылка на папку — проект, как у ticketref.FindProjectIn; ссылка на файл, без цели и на саму себя — не проект и не
+// ошибка.
+func TestLinkedProjects(t *testing.T) {
+	home := t.TempDir()
+	at := func(parts ...string) string { return filepath.Join(append([]string{home}, parts...)...) }
+	mkdir(t, at("git/alpha"))
+	mkdir(t, at("work/zeta"))
+	mkdir(t, at("src/x"))
+	write(t, at("src/file"), "")
+	for name, target := range map[string]string{
+		"x": at("src/x"), "file": at("src/file"), "gone": at("src/gone"), "below-file": at("src/file/x"), "loop": "loop",
+	} {
+		if err := os.Symlink(target, at("work", name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(wantSpace string, wantKnown ...string) {
+		t.Helper()
+		m, err := New(home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(m.Known(), wantKnown) {
+			t.Errorf("Known() = %q, ждали %q", m.Known(), wantKnown)
+		}
+		if got, err := m.Of(at(".cache/worktrees/x/old")); err != nil || got != (Place{wantSpace, "x"}) {
+			t.Errorf("x: %+v, %v; ждали пространство %q", got, err, wantSpace)
+		}
+		for _, name := range []string{"file", "gone", "below-file", "loop"} {
+			if got, err := m.Of(at(".cache/worktrees", name, "old")); err != nil || got != (Place{"", name}) {
+				t.Errorf("%s: %+v, %v; ждали пустое пространство", name, got, err)
+			}
+		}
+	}
+	check("work", at("git/alpha"), at("work/x"), at("work/zeta"))
+	mkdir(t, at("git/x"))
+	check("", at("git/alpha"), at("git/x"), at("work/x"), at("work/zeta"))
 }
 
 func TestPlaceKey(t *testing.T) {

@@ -9,14 +9,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/aguard/internal/worktree"
 	"github.com/aiseeq/akit/v2/session"
+	"github.com/aiseeq/akit/v2/ticketref"
 )
-
-// spaces — пространства репозиториев в доме.
-var spaces = []string{"git", "work"}
 
 // Place — проект папки. Space пусто, если имя названо путём, а такого репозитория на диске нет или он есть в обоих
 // пространствах.
@@ -34,15 +33,19 @@ func (p Place) Key() string {
 type Map struct {
 	home        string
 	known       []string
-	space       map[string]string // имя репозитория -> пространство; пусто — имя есть в обоих
+	git, work   map[string]bool // имена папок в ~/git и ~/work
 	scratchpads func() (session.Scratchpads, error)
 }
 
-// New читает списки ~/git и ~/work; отсутствие папки — не ошибка.
+// New читает списки ~/git и ~/work; отсутствие папки — не ошибка. Ссылка на папку — тоже проект, как у
+// ticketref.FindProjectIn.
 func New(home string) (*Map, error) {
-	m := &Map{home: filepath.Clean(home), space: map[string]string{}}
-	for _, space := range spaces {
-		root := filepath.Join(m.home, space)
+	m := &Map{home: filepath.Clean(home), git: map[string]bool{}, work: map[string]bool{}}
+	for _, space := range []struct {
+		name string
+		has  map[string]bool
+	}{{"git", m.git}, {"work", m.work}} {
+		root := filepath.Join(m.home, space.name)
 		entries, err := noatime.ReadDir(root)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -51,14 +54,15 @@ func New(home string) (*Map, error) {
 			return nil, fmt.Errorf("список проектов %s: %w", root, err)
 		}
 		for _, e := range entries {
-			if !e.IsDir() {
-				continue
+			path, dir := filepath.Join(root, e.Name()), e.IsDir()
+			if e.Type()&os.ModeSymlink != 0 {
+				if dir, err = IsDir(path); err != nil {
+					return nil, fmt.Errorf("список проектов: %w", err)
+				}
 			}
-			m.known = append(m.known, filepath.Join(root, e.Name()))
-			if _, twin := m.space[e.Name()]; twin {
-				m.space[e.Name()] = ""
-			} else {
-				m.space[e.Name()] = space
+			if dir {
+				m.known = append(m.known, path)
+				space.has[e.Name()] = true
 			}
 		}
 	}
@@ -68,7 +72,20 @@ func New(home string) (*Map, error) {
 	return m, nil
 }
 
-// Known — папки репозиториев по порядку, вместе со скрытыми.
+// IsDir — есть ли такая папка или ссылка на неё; у ссылки без цели и у петли ссылок папки нет. Ошибка — сбой чтения, а
+// не ответ «нет».
+func IsDir(path string) (bool, error) {
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("проверить папку: %w", err)
+	}
+	return info.IsDir(), nil
+}
+
+// Known — папки репозиториев по порядку, вместе со скрытыми и со ссылками на папки.
 func (m *Map) Known() []string { return m.known }
 
 // Of — проект папки ноутбука. По порядку: репозиторий, на который указывает .git рабочего дерева у самой папки или
@@ -110,11 +127,11 @@ func (m *Map) Of(dir string) (Place, error) {
 	return Place{}, nil
 }
 
-// place — inPath с пространством из списка репозиториев, если путь его не назвал.
+// place — inPath с пространством из списков репозиториев, если путь его не назвал.
 func (m *Map) place(dir string) Place {
 	p := inPath(m.home, dir)
 	if p.Space == "" {
-		p.Space = m.space[p.Name]
+		p.Space, _ = ticketref.ProjectSpace(m.git[p.Name], m.work[p.Name])
 	}
 	return p
 }
