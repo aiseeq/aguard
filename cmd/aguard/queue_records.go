@@ -44,7 +44,7 @@ func recordTrees(ctx context.Context, dir string) ([]string, error) {
 	}
 	worktrees, err := gitroot.ParseWorktrees(list)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("список деревьев %s: %w", repo.Root, err)
 	}
 	var trees []string
 	records := map[string]bool{} // коммит дерева → это записи: на одном коммите стоят и несколько деревьев
