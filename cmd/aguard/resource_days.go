@@ -130,17 +130,22 @@ func (a *app) resourceProjects() *resourceProjects {
 	projects, err := projectdir.New(a.home)
 	p := &resourceProjects{home: a.home, projects: projects, byName: map[string]string{}, sessions: map[string]string{}, byFolder: map[string]string{}}
 	p.failed(err)
-	var paths []string
+	var paths, links []string
 	if projects != nil {
-		paths = projects.Known()
+		paths, links = projects.Known(), projects.Links()
 	}
 	table, err := a.namesTable("resources")
 	p.failed(err)
 	if err == nil {
 		for _, dir := range paths {
 			key := strings.TrimPrefix(dir, a.home+"/")
-			addProject(p.byName, projectSession(dir, a.home, table), key)
+			addProject(p.byName, sessionname.For(dir, a.home, table), key)
 			addProject(p.byFolder, strings.ToLower(filepath.Base(dir)), key)
+		}
+		for _, link := range links { // имя сессии — по имени ссылки: For раскрыл бы её до проекта, на который она ведёт
+			key, name := strings.TrimPrefix(link, a.home+"/"), filepath.Base(link)
+			addProject(p.byName, sessionname.Folder(name), key)
+			addProject(p.byFolder, strings.ToLower(name), key)
 		}
 	}
 	alive, err := a.reg.Alive()
@@ -155,17 +160,6 @@ func (a *app) resourceProjects() *resourceProjects {
 		}
 	}
 	return p
-}
-
-// projectSession — имя сессии проекта dir. У ссылки на папку с другим именем оно — по имени самой ссылки: sessionname.For
-// раскрывает ссылки и назвал бы сессию чужого проекта, на который она ведёт.
-func projectSession(dir, home string, table map[string]string) string {
-	if table[dir] == "" {
-		if target, err := filepath.EvalSymlinks(dir); err == nil && filepath.Base(target) != filepath.Base(dir) {
-			return sessionname.Folder(filepath.Base(dir))
-		}
-	}
-	return sessionname.For(dir, home, table)
 }
 
 // addProject записывает проект под именем; имя двух проектов не называет ни одного.

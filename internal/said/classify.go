@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/aiseeq/aguard/internal/projectdir"
@@ -119,7 +120,7 @@ func sessionProject(m *projectdir.Map, ev *Event, home string) (string, error) {
 		}
 		dir = repoDir(t.Cwd)
 	}
-	if _, err := projectdir.IsDir(dir); err != nil { // закрытая папка проектом по одному имени не становится
+	if _, err := isDir(dir); err != nil { // закрытая папка проектом по одному имени не становится
 		return "", fmt.Errorf("папка сессии: %w", err)
 	}
 	place, err := m.Of(dir)
@@ -129,7 +130,7 @@ func sessionProject(m *projectdir.Map, ev *Event, home string) (string, error) {
 	if key := place.Key(); key != "" {
 		dir = filepath.Join(home, key)
 	}
-	ok, err := projectdir.IsDir(dir)
+	ok, err := isDir(dir)
 	if err != nil {
 		return "", fmt.Errorf("папка проекта сессии: %w", err)
 	}
@@ -137,6 +138,18 @@ func sessionProject(m *projectdir.Map, ev *Event, home string) (string, error) {
 		return "~", nil
 	}
 	return tilde(dir, home), nil
+}
+
+// isDir — есть ли такая папка. Ошибка — сбой чтения, а не ответ «нет».
+func isDir(path string) (bool, error) {
+	info, err := os.Stat(path)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("проверить папку: %w", err)
+	}
+	return info.IsDir(), nil
 }
 
 // tempDir — путь во временной папке: claude-tmp Claude Code в доме или системная вне дома (дом под /tmp — в тестах).
@@ -174,7 +187,7 @@ func validScope(scope, home string, projects []string) (bool, error) {
 	if rel != "git" && rel != "work" && !inProjectScope(scope, projects) {
 		return false, nil
 	}
-	exists, err := projectdir.IsDir(filepath.Join(home, rel))
+	exists, err := isDir(filepath.Join(home, rel))
 	if err != nil {
 		return false, fmt.Errorf("проверка области %s: %w", scope, err)
 	}

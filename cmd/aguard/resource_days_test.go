@@ -442,35 +442,51 @@ func TestLocalReusedPIDGivesNoProject(t *testing.T) {
 	}
 }
 
-// Ссылка среди проектов не отбирает сессию у проекта, на который ведёт: sessionname.For раскрывает ссылки, и у
-// проекта из таблицы имён имя сессии общее со ссылкой.
+// Ссылка в ~/work не отбирает сессию у проекта, на который ведёт, даже когда в таблице имён записана сама ссылка;
+// имя, которое есть и в ~/git, и в ~/work, не называет ни одного проекта.
 func TestResourceLinkedProject(t *testing.T) {
-	a := resourceApp(t)
-	cpuWrite(t, filepath.Join(a.home, "git/service/README"), "")
-	cpuWrite(t, filepath.Join(a.home, "git/demo/README"), "")
-	cpuWrite(t, filepath.Join(a.home, "work/other/README"), "")
-	cpuWrite(t, filepath.Join(a.home, ".config/cl/names.tsv"), "~/git/service\tcustom\n")
-	if err := os.Symlink(filepath.Join(a.home, "git/service"), filepath.Join(a.home, "work/x")); err != nil {
-		t.Fatal(err)
-	}
-	check := func(want map[string]string) {
-		t.Helper()
-		p := a.resourceProjects()
-		if p.err != nil {
-			t.Fatal(p.err)
-		}
-		for name, key := range want {
-			if got := p.named(name); got != key {
-				t.Errorf("сессия %s: проект %q, ждали %q", name, got, key)
+	for _, tc := range []struct {
+		name, table, link string
+		extra             string // ещё одна папка в доме
+		sessions, folders map[string]string
+	}{
+		{"ссылка на проект из таблицы", "~/git/service", "x", "",
+			map[string]string{"custom": "git/service", "x-master": "work/x"}, map[string]string{"service": "git/service", "x": "work/x"}},
+		{"в таблице сама ссылка", "~/work/x", "x", "",
+			map[string]string{"custom": "git/service", "x-master": "work/x"}, map[string]string{"service": "git/service", "x": "work/x"}},
+		{"имя ссылки есть в git", "~/git/service", "x", "git/x",
+			map[string]string{"custom": "git/service", "x-master": ""}, map[string]string{"service": "git/service", "x": ""}},
+		{"ссылка названа как проект", "~/git/service", "service", "",
+			map[string]string{"custom": "git/service"}, map[string]string{"service": ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := resourceApp(t)
+			for _, dir := range []string{"git/service", "git/demo", "work/other", tc.extra} {
+				if err := os.MkdirAll(filepath.Join(a.home, dir), 0o700); err != nil {
+					t.Fatal(err)
+				}
 			}
-		}
-		if got := p.byFolder["x"]; got != want["x-master"] {
-			t.Errorf("папка x: проект %q, ждали %q", got, want["x-master"])
-		}
+			cpuWrite(t, filepath.Join(a.home, ".config/cl/names.tsv"), tc.table+"\tcustom\n")
+			if err := os.Symlink(filepath.Join(a.home, "git/service"), filepath.Join(a.home, "work", tc.link)); err != nil {
+				t.Fatal(err)
+			}
+			p := a.resourceProjects()
+			if p.err != nil {
+				t.Fatal(p.err)
+			}
+			tc.sessions["demo-master"], tc.sessions["other-master"] = "git/demo", "work/other"
+			for name, key := range tc.sessions {
+				if got := p.named(name); got != key {
+					t.Errorf("сессия %s: проект %q, ждали %q", name, got, key)
+				}
+			}
+			for name, key := range tc.folders {
+				if got := p.byFolder[name]; got != key {
+					t.Errorf("папка %s: проект %q, ждали %q", name, got, key)
+				}
+			}
+		})
 	}
-	check(map[string]string{"custom": "git/service", "demo-master": "git/demo", "other-master": "work/other", "x-master": "work/x"})
-	cpuWrite(t, filepath.Join(a.home, "git/x/README"), "")
-	check(map[string]string{"custom": "git/service", "demo-master": "git/demo", "other-master": "work/other", "x-master": ""})
 }
 
 func TestResourceWorkerTreeNeedsOneCheckout(t *testing.T) {

@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 
 	"github.com/aiseeq/aguard/internal/noatime"
 	"github.com/aiseeq/aguard/internal/worktree"
@@ -33,12 +32,14 @@ func (p Place) Key() string {
 type Map struct {
 	home        string
 	known       []string
+	links       []string
 	git, work   map[string]bool // имена папок в ~/git и ~/work
 	scratchpads func() (session.Scratchpads, error)
 }
 
-// New читает списки ~/git и ~/work; отсутствие папки — не ошибка. Ссылка на папку — тоже проект, как у
-// ticketref.FindProjectIn.
+// New читает списки ~/git и ~/work; отсутствие папки — не ошибка. В выборе пространства ссылка на папку — тоже папка,
+// как у ticketref.FindProjectIn. Ссылка, цель которой не открылась (её нет, петля, нет доступа), — не проект и не
+// ошибка: одна такая ссылка не отнимает карту у остальных проектов.
 func New(home string) (*Map, error) {
 	m := &Map{home: filepath.Clean(home), git: map[string]bool{}, work: map[string]bool{}}
 	for _, space := range []struct {
@@ -54,16 +55,15 @@ func New(home string) (*Map, error) {
 			return nil, fmt.Errorf("список проектов %s: %w", root, err)
 		}
 		for _, e := range entries {
-			path, dir := filepath.Join(root, e.Name()), e.IsDir()
-			if e.Type()&os.ModeSymlink != 0 {
-				if dir, err = IsDir(path); err != nil {
-					return nil, fmt.Errorf("список проектов: %w", err)
-				}
-			}
-			if dir {
+			path := filepath.Join(root, e.Name())
+			if e.IsDir() {
 				m.known = append(m.known, path)
-				space.has[e.Name()] = true
+			} else if e.Type()&os.ModeSymlink != 0 && isDir(path) {
+				m.links = append(m.links, path)
+			} else {
+				continue
 			}
+			space.has[e.Name()] = true
 		}
 	}
 	m.scratchpads = sync.OnceValues(func() (session.Scratchpads, error) {
@@ -72,21 +72,17 @@ func New(home string) (*Map, error) {
 	return m, nil
 }
 
-// IsDir — есть ли такая папка или ссылка на неё; у ссылки без цели и у петли ссылок папки нет. Ошибка — сбой чтения, а
-// не ответ «нет».
-func IsDir(path string) (bool, error) {
+func isDir(path string) bool {
 	info, err := os.Stat(path)
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("проверить папку: %w", err)
-	}
-	return info.IsDir(), nil
+	return err == nil && info.IsDir()
 }
 
-// Known — папки репозиториев по порядку, вместе со скрытыми и со ссылками на папки.
+// Known — папки репозиториев по порядку, вместе со скрытыми; ссылок среди них нет.
 func (m *Map) Known() []string { return m.known }
+
+// Links — ссылки на папки в ~/git и ~/work. Они отдельно от Known: за ссылкой может стоять папка, которая в Known уже
+// есть, и вместе они назвали бы один проект дважды.
+func (m *Map) Links() []string { return m.links }
 
 // Of — проект папки ноутбука. По порядку: репозиторий, на который указывает .git рабочего дерева у самой папки или
 // выше; имя в самом пути; проект сессии, чья это временная папка. Ничего не подошло — пустой Place без ошибки. .git не

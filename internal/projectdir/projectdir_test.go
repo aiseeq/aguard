@@ -99,8 +99,8 @@ func TestOf(t *testing.T) {
 	}
 }
 
-// Ссылка на папку — проект, как у ticketref.FindProjectIn; ссылка на файл, без цели и на саму себя — не проект и не
-// ошибка.
+// Ссылка на папку — проект, как у ticketref.FindProjectIn; ссылка на файл, без цели, на саму себя и в закрытую
+// папку — не проект и не ошибка. В Known ссылок нет.
 func TestLinkedProjects(t *testing.T) {
 	home := t.TempDir()
 	at := func(parts ...string) string { return filepath.Join(append([]string{home}, parts...)...) }
@@ -115,6 +115,19 @@ func TestLinkedProjects(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	closed := at("src/closed")
+	mkdir(t, filepath.Join(closed, "x"))
+	if err := os.Symlink(filepath.Join(closed, "x"), at("work/closed")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(closed, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(closed, 0o700); err != nil {
+			t.Error(err)
+		}
+	})
 	check := func(wantSpace string, wantKnown ...string) {
 		t.Helper()
 		m, err := New(home)
@@ -124,18 +137,21 @@ func TestLinkedProjects(t *testing.T) {
 		if !slices.Equal(m.Known(), wantKnown) {
 			t.Errorf("Known() = %q, ждали %q", m.Known(), wantKnown)
 		}
+		if want := []string{at("work/x")}; !slices.Equal(m.Links(), want) {
+			t.Errorf("Links() = %q, ждали %q", m.Links(), want)
+		}
 		if got, err := m.Of(at(".cache/worktrees/x/old")); err != nil || got != (Place{wantSpace, "x"}) {
 			t.Errorf("x: %+v, %v; ждали пространство %q", got, err, wantSpace)
 		}
-		for _, name := range []string{"file", "gone", "below-file", "loop"} {
+		for _, name := range []string{"file", "gone", "below-file", "loop", "closed"} {
 			if got, err := m.Of(at(".cache/worktrees", name, "old")); err != nil || got != (Place{"", name}) {
 				t.Errorf("%s: %+v, %v; ждали пустое пространство", name, got, err)
 			}
 		}
 	}
-	check("work", at("git/alpha"), at("work/x"), at("work/zeta"))
+	check("work", at("git/alpha"), at("work/zeta"))
 	mkdir(t, at("git/x"))
-	check("", at("git/alpha"), at("git/x"), at("work/x"), at("work/zeta"))
+	check("", at("git/alpha"), at("git/x"), at("work/zeta"))
 }
 
 func TestPlaceKey(t *testing.T) {
