@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/aiseeq/aguard/internal/screen"
+	"github.com/aiseeq/akit/v2/session"
 )
 
 func statLine(pid int, comm string, ppid int) string {
@@ -175,14 +176,21 @@ func TestTranscriptFile(t *testing.T) {
 	if f, info, err := transcriptFile(p, "s1"); err != nil || f != filepath.Join(dir, "-home-u", "s1.jsonl") || info == nil || info.IsDir() {
 		t.Errorf("transcriptFile = %q %v", f, err)
 	}
+	write(t, filepath.Join(dir, "-home-v", "s1.jsonl"), "")
+	if f, _, err := transcriptFile(p, "s1"); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Errorf("два файла одного ID — ошибка, а не отсутствие: %q %v", f, err)
+	}
+	if _, _, err := transcriptFile(p, ""); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("сессия без ID — транскрипта нет: %v", err)
+	}
 }
 
 func TestTranscriptPathCache(t *testing.T) {
 	dir := t.TempDir()
 	reads := 0
-	p := paths{projects: dir, readDir: func(path string) ([]os.DirEntry, error) {
+	p := paths{projects: dir, onlyTranscript: func(projects, id string) (string, os.FileInfo, error) {
 		reads++
-		return os.ReadDir(path)
+		return session.OnlyTranscript(projects, id)
 	}}
 	c := &scanCache{}
 	first := filepath.Join(dir, "project-a", "s1.jsonl")
@@ -193,16 +201,16 @@ func TestTranscriptPathCache(t *testing.T) {
 		t.Fatalf("first lookup = %q, %v", got, err)
 	}
 	if got, _, err := c.transcriptFile(p, "s1"); err != nil || got != first || reads != 1 {
-		t.Fatalf("cached lookup = %q, %v; ReadDir calls = %d", got, err, reads)
+		t.Fatalf("cached lookup = %q, %v; searches = %d", got, err, reads)
 	}
 	if got, _, err := c.transcriptFile(p, "s2"); err != nil || got != second || reads != 2 {
-		t.Fatalf("changed SessionID lookup = %q, %v; ReadDir calls = %d", got, err, reads)
+		t.Fatalf("changed SessionID lookup = %q, %v; searches = %d", got, err, reads)
 	}
 	if err := os.Remove(second); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := c.transcriptFile(p, "s2"); !errors.Is(err, os.ErrNotExist) || reads != 3 {
-		t.Fatalf("removed cached file lookup = %v; ReadDir calls = %d", err, reads)
+		t.Fatalf("removed cached file lookup = %v; searches = %d", err, reads)
 	}
 }
 
@@ -225,9 +233,9 @@ func TestRevClearBeforeFirstWrite(t *testing.T) {
 func TestTranscriptPathCacheAcceptsLateDuplicate(t *testing.T) {
 	dir := t.TempDir()
 	reads := 0
-	p := paths{projects: dir, readDir: func(path string) ([]os.DirEntry, error) {
+	p := paths{projects: dir, onlyTranscript: func(projects, id string) (string, os.FileInfo, error) {
 		reads++
-		return os.ReadDir(path)
+		return session.OnlyTranscript(projects, id)
 	}}
 	first := filepath.Join(dir, "project-a", "s1.jsonl")
 	write(t, first, "")
@@ -237,7 +245,7 @@ func TestTranscriptPathCacheAcceptsLateDuplicate(t *testing.T) {
 	}
 	write(t, filepath.Join(dir, "project-b", "s1.jsonl"), "duplicate")
 	if got, _, err := c.transcriptFile(p, "s1"); err != nil || got != first || reads != 1 {
-		t.Fatalf("cached lookup with late duplicate = %q, %v; ReadDir calls = %d", got, err, reads)
+		t.Fatalf("cached lookup with late duplicate = %q, %v; searches = %d", got, err, reads)
 	}
 }
 
@@ -248,9 +256,9 @@ func TestJudgeTranscriptPathCache(t *testing.T) {
 			w := newSessionWorld(t, worldTimes{now: now, turnAgo: 10 * time.Minute, ttyAgo: 20 * time.Minute})
 			w.link(t, 4242)
 			reads := 0
-			w.p.readDir = func(path string) ([]os.DirEntry, error) {
+			w.p.onlyTranscript = func(projects, id string) (string, os.FileInfo, error) {
 				reads++
-				return os.ReadDir(path)
+				return session.OnlyTranscript(projects, id)
 			}
 			j := NewJudge(w.dir)
 			j.paths = &w.p
@@ -269,7 +277,7 @@ func TestJudgeTranscriptPathCache(t *testing.T) {
 				}
 			}
 			if reads != 1 {
-				t.Fatalf("ReadDir calls after two %s calls = %d, want 1", flow, reads)
+				t.Fatalf("searches after two %s calls = %d, want 1", flow, reads)
 			}
 		})
 	}

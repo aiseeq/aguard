@@ -732,15 +732,13 @@ func queueView(ctx context.Context, c *config.Config, alive map[string]session.I
 	}
 	turnAfter := func(name string, at time.Time) bool {
 		id := alive[name].SessionID
-		paths, err := filepath.Glob(filepath.Join(a.projects, "*", filepath.Base(id)+".jsonl"))
-		if err != nil || len(paths) > 1 {
-			a.warn("queue", "транскрипт сессии", "session", name, "files", len(paths), "err", err)
+		if id == "" { // сессии нет среди живых
 			return false
 		}
-		if len(paths) == 0 {
+		_, info, err := session.OnlyTranscript(a.projects, id)
+		if errors.Is(err, os.ErrNotExist) {
 			return false
 		}
-		info, err := os.Stat(paths[0])
 		if err != nil {
 			a.warn("queue", "транскрипт сессии", "session", name, "err", err)
 			return false

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/aiseeq/akit/v2/proc"
+	"github.com/aiseeq/akit/v2/ticketref"
 )
 
 // Process is a process in the parent chain of a graft heavy scope.
@@ -65,25 +66,14 @@ func resolveRepo(repo, home string, nameFor func(string) (string, error)) (strin
 	if repo == "" || repo == "/" || nameFor == nil {
 		return "", nil
 	}
-	for _, dir := range []string{filepath.Join(home, "git", repo), filepath.Join(home, "work", repo)} {
-		info, err := os.Stat(dir)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		} else if err != nil {
-			return "", fmt.Errorf("папка репозитория %s: %w", dir, err)
-		}
-		if !info.IsDir() { // файл с именем проекта — не checkout
-			continue
-		}
-		owner, err := nameFor(dir)
-		if err != nil {
-			return "", err
-		}
-		if owner != "" {
-			return owner, nil
-		}
+	dir, ok, err := ticketref.FindProjectIn(home, repo)
+	if err != nil {
+		return "", fmt.Errorf("папка репозитория %s: %w", repo, err)
 	}
-	return "", nil
+	if !ok { // нет ни в git, ни в work либо есть в обоих: чей проект, не угадать
+		return "", nil
+	}
+	return nameFor(dir)
 }
 
 // ScopePID returns the PID encoded in a graft heavy scope name.

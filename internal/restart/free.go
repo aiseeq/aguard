@@ -2,10 +2,10 @@ package restart
 
 import (
 	"errors"
-	"fmt"
 	"os"
-	"path/filepath"
 	"time"
+
+	"github.com/aiseeq/akit/v2/session"
 )
 
 func free(f facts, after time.Duration) (bool, string) {
@@ -97,44 +97,18 @@ func (j *Judge) WakeFree(cfg *Config, pid int, after time.Duration, now time.Tim
 	return !hook.tasks, nil // суб-агент — тоже запись в задачах
 }
 
-// transcriptFile ищет файл беседы в любой папке проектов: имя папки Claude Code выводит из cwd сам.
-// Нет файла — os.ErrNotExist, отличимый от ошибки обхода папок. Сведения о файле — того же stat, что нашёл его:
-// второй stat открывал бы окно, где файл уже другой.
+// transcriptFile ищет единственный файл беседы в папках проектов: имя папки Claude Code выводит из cwd сам.
+// Нет файла или ещё нет ID — os.ErrNotExist, отличимый от ошибки обхода папок и от двух файлов одного ID. Сведения о
+// файле — того же stat, что нашёл его: второй stat открывал бы окно, где файл уже другой.
 func transcriptFile(p paths, sessionID string) (string, os.FileInfo, error) {
-	readDir := p.readDir
-	if readDir == nil {
-		readDir = os.ReadDir
-	}
-	entries, err := readDir(p.projects)
-	if errors.Is(err, os.ErrNotExist) {
+	if sessionID == "" {
 		return "", nil, os.ErrNotExist
 	}
-	if err != nil {
-		return "", nil, fmt.Errorf("папки транскриптов: %w", err)
+	find := p.onlyTranscript
+	if find == nil {
+		find = session.OnlyTranscript
 	}
-	var found string
-	var foundInfo os.FileInfo
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		path := filepath.Join(p.projects, entry.Name(), filepath.Base(sessionID)+".jsonl")
-		info, err := os.Stat(path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return "", nil, fmt.Errorf("транскрипт: %w", err)
-		}
-		if found != "" {
-			return "", nil, fmt.Errorf("несколько транскриптов сессии %s", sessionID)
-		}
-		found, foundInfo = path, info
-	}
-	if found == "" {
-		return "", nil, os.ErrNotExist
-	}
-	return found, foundInfo, nil
+	return find(p.projects, sessionID)
 }
 
 // SessionCrons возвращает таймеры, которые перезапуск восстановил бы за время жизни процесса.

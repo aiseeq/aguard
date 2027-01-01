@@ -300,6 +300,23 @@ func TestQueueViewWakeWiring(t *testing.T) {
 	if !v.TurnAfter("m", info.ModTime().Add(-time.Second)) || v.TurnAfter("m", info.ModTime().Add(time.Second)) {
 		t.Fatal("ход сверяется с транскриптом")
 	}
+	var log strings.Builder
+	quiet := b.a.log
+	b.a.log = slog.New(slog.NewTextHandler(&log, nil))
+	if v.TurnAfter("нет такой", time.Time{}) || log.Len() != 0 {
+		t.Fatalf("сессии нет — хода нет, и предупреждать не о чем: %s", log.String())
+	}
+	double := filepath.Join(b.a.projects, "-y", "s1.jsonl")
+	if err = os.MkdirAll(filepath.Dir(double), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(double, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if v.TurnAfter("m", info.ModTime().Add(-time.Second)) || !strings.Contains(log.String(), "транскрипт сессии") {
+		t.Fatalf("два файла одного ID — хода нет и предупреждение: %s", log.String())
+	}
+	b.a.log = quiet
 	if yes, err := v.Frozen(project + "/"); err != nil || !yes {
 		t.Fatal("папка из списка", yes, err)
 	}

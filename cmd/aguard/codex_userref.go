@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -330,8 +331,8 @@ func recordOrigin(ref string, source transcript.Source, events []transcript.Even
 	if needUUID && !seen {
 		return "", fmt.Errorf("ссылка %s: записи нет в %s: %w", ref, source.Path, errSessionFileGone)
 	}
-	if meta.Originator != "" && !transcript.CodexOriginatorIsUser(meta.Originator) { // пуст у Claude Code
-		why = meta.Originator
+	if meta.Codex && !transcript.CodexOriginatorIsUser(meta.Originator) {
+		why = cmp.Or(meta.Originator, "codex без originator")
 	}
 	return why, nil
 }

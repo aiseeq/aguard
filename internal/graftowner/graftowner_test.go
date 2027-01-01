@@ -62,6 +62,23 @@ func TestResolveAndResolveRepoShareExistingCandidates(t *testing.T) {
 	}
 }
 
+// Каталог с одним именем и в ~/git, и в ~/work: чей он, не угадать, и хозяина нет.
+func TestResolveRepoAmbiguousHasNoOwner(t *testing.T) {
+	home := t.TempDir()
+	for _, root := range []string{"git", "work"} {
+		if err := os.MkdirAll(filepath.Join(home, root, "x"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nameFor := func(string) (string, error) { return "x-master", nil }
+	if master, task, err := ResolveRepo("x", "test", home, nameFor); err != nil || master != "" || task != "test" {
+		t.Errorf("ResolveRepo = %q %q %v", master, task, err)
+	}
+	if master, task, err := Resolve("x:test", home, nameFor); err != nil || master != "" || task != "test" {
+		t.Errorf("Resolve = %q %q %v", master, task, err)
+	}
+}
+
 // Службы самого worker — не бойцы: поиск владельца идёт мимо них к сессии выше.
 func TestResolveParentOwnerWorkerServices(t *testing.T) {
 	for unit, want := range map[string]ParentOwner{
