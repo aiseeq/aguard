@@ -3,6 +3,7 @@ package cpuwatch
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestWorkerScopeTree(t *testing.T) {
@@ -45,9 +46,9 @@ func TestAddAwaySkipsQuietAndEmptyMachines(t *testing.T) {
 	if u != (UnderloadSample{}) {
 		t.Fatalf("чужая очередь посчитана: %+v", u)
 	}
-	u.AddAway("pc", UnderloadSample{Avg1: 22.88, Queued: 5, Sent: 4})
-	u.AddAway("pc2", UnderloadSample{Avg1: 3, Queued: 1, Sent: 1})
-	if u.Away != 5 || u.AwayLoad != "pc LA1 22.88, pc2 LA1 3.00" || u.Waiting() != 5 {
+	u.AddAway("pc", UnderloadSample{Avg1: 22.88, Queued: 5, Sent: 4, SentWait: 7 * time.Minute})
+	u.AddAway("pc2", UnderloadSample{Avg1: 3, Queued: 1, Sent: 1, SentWait: time.Minute})
+	if u.Away != 5 || u.AwayWait != 7*time.Minute || u.AwayLoad != "pc LA1 22.88, pc2 LA1 3.00" || u.Waiting() != 5 {
 		t.Fatalf("чужая очередь: %+v", u)
 	}
 }

@@ -34,7 +34,7 @@ func (s *Sample) LocalUnderload(ctx context.Context) (UnderloadSample, error) {
 	if err != nil {
 		return UnderloadSample{}, err
 	}
-	queued, _, err := liveTickets(answer)
+	live, err := liveTickets(answer)
 	if err != nil {
 		return UnderloadSample{}, err
 	}
@@ -45,7 +45,7 @@ func (s *Sample) LocalUnderload(ctx context.Context) (UnderloadSample, error) {
 	if paths.half, err = pressure.HalfPath(); err != nil {
 		return UnderloadSample{}, fmt.Errorf("find akit half state: %w", err)
 	}
-	return s.underload(queued, paths)
+	return s.underload(live.queued, paths)
 }
 
 func graftQueue(ctx context.Context) ([]byte, error) {
@@ -62,32 +62,49 @@ func graftQueue(ctx context.Context) ([]byte, error) {
 	return answer, nil
 }
 
-// liveTickets — сколько живых билетов load.lock в ответе `graft queue --json` и сколько из них отправлено с ноутбука
-// (scope дописывает RemoteScript, на ноутбуке его нет); придержки rush в счёт не идут.
-func liveTickets(answer []byte) (queued, sent int, err error) {
+// tickets — живые билеты load.lock одной машины; придержки rush в счёт не идут.
+type tickets struct {
+	queued   int
+	sent     int           // сколько из них отправлено с ноутбука
+	sentWait time.Duration // сколько ждёт самый старый из отправленных
+}
+
+// liveTickets разбирает ответ `graft queue --json`. Поля scope и now дописывает RemoteScript, на ноутбуке их нет.
+// Билет без queued (graft не знает, с каких пор он ждёт) в sent входит, а в sentWait — нет.
+func liveTickets(answer []byte) (live tickets, err error) {
 	var queue struct {
+		Now   time.Time `json:"now"`
 		Waits []struct {
-			Kind  string `json:"kind"`
-			Alive bool   `json:"alive"`
-			Scope string `json:"scope"`
+			Kind   string    `json:"kind"`
+			Alive  bool      `json:"alive"`
+			Scope  string    `json:"scope"`
+			Queued time.Time `json:"queued"`
 		} `json:"waits"`
 	}
 	if err := json.Unmarshal(answer, &queue); err != nil {
-		return 0, 0, fmt.Errorf("decode graft queue: %w", err)
+		return tickets{}, fmt.Errorf("decode graft queue: %w", err)
 	}
 	if queue.Waits == nil {
-		return 0, 0, errors.New("decode graft queue: no waits")
+		return tickets{}, errors.New("decode graft queue: no waits")
 	}
 	for _, wait := range queue.Waits {
 		if wait.Kind != "ticket" || !wait.Alive {
 			continue
 		}
-		queued++
-		if SentScope(unitname.Description(wait.Scope)) {
-			sent++
+		live.queued++
+		if !SentScope(unitname.Description(wait.Scope)) {
+			continue
 		}
+		live.sent++
+		if wait.Queued.IsZero() {
+			continue
+		}
+		if queue.Now.IsZero() {
+			return tickets{}, errors.New("decode graft queue: no now")
+		}
+		live.sentWait = max(live.sentWait, queue.Now.Sub(wait.Queued))
 	}
-	return queued, sent, nil
+	return live, nil
 }
 
 func (s *Sample) underload(queued int, paths akitPaths) (UnderloadSample, error) {
@@ -108,7 +125,7 @@ func (s *Sample) remoteUnderload(body string) (UnderloadSample, error) {
 	if err != nil {
 		return UnderloadSample{}, err
 	}
-	queued, sent, err := liveTickets(sections["queue"])
+	live, err := liveTickets(sections["queue"])
 	if err != nil {
 		return UnderloadSample{}, fmt.Errorf("remote underload section queue: %w", err)
 	}
@@ -127,13 +144,13 @@ func (s *Sample) remoteUnderload(body string) (UnderloadSample, error) {
 			}
 		}
 	}
-	u, err := s.underload(queued, akitPaths{
+	u, err := s.underload(live.queued, akitPaths{
 		quiet: filepath.Join(dir, "quiet-until"), half: filepath.Join(dir, "half-until"),
 	})
 	if err != nil {
 		return UnderloadSample{}, err
 	}
-	u.Sent = sent
+	u.Sent, u.SentWait = live.sent, live.sentWait
 	return u, nil
 }
 

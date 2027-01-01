@@ -103,8 +103,8 @@ func TestRemoteScriptFindsWaitingScopeInAnyCgroupLine(t *testing.T) {
 	if !ok || err != nil {
 		t.Fatalf("нет очереди: %v\n%s", err, raw)
 	}
-	const want = `{"waits": [{"pid": 41, "scope": "worker pc tree=/x"}, {"pid": 43, "scope": "worker pc tree=/x"}, {"pid": 44, "scope": ""}]}`
-	if string(answer) != want {
+	const want = `{"waits": [{"pid": 41, "scope": "worker pc tree=/x"}, {"pid": 43, "scope": "worker pc tree=/x"}, {"pid": 44, "scope": ""}], "now": "`
+	if !strings.HasPrefix(string(answer), want) {
 		t.Fatalf("очередь:\n%s\nнужно:\n%s", answer, want)
 	}
 }

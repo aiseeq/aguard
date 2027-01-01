@@ -457,6 +457,7 @@ const RemoteScript = `for f in stat loadavg; do echo "##$f"; cat /proc/$f; done
 echo '##underload/v3'
 python3 - <<'PY'
 import base64, json, os, subprocess
+from datetime import datetime, timezone
 ` + CgroupPython + `
 def emit(name, status, data=b''):
     print(name + '\t' + status + '\t' + base64.b64encode(data).decode('ascii'))
@@ -489,6 +490,7 @@ def scoped(raw): # негодный ответ уходит как есть: о�
         queue = json.loads(raw)
         for wait in queue['waits']:
             wait['scope'] = scope(wait['pid'])
+        queue['now'] = datetime.now(timezone.utc).isoformat() # ожидание билета — по часам этой машины
     except (ValueError, KeyError, TypeError):
         return raw
     return json.dumps(queue).encode()

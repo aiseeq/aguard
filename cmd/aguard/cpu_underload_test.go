@@ -1,7 +1,10 @@
 package main
 
 import (
+	"cmp"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -34,6 +37,11 @@ func fakeQueue(scenario string) string {
 		waits = queueTickets(4005, 4006)
 	case "sent":
 		waits = queueTickets(4004, 4005, 4006, 4007) + "," + dead
+	case "sent_hour_ago": // сутки ждёт прямой ssh — его ожидание в счёт не идёт
+		queued := func(pid int, ago time.Duration) string {
+			return fmt.Sprintf(`{"kind":"ticket","pid":%d,"alive":true,"queued":%q}`, pid, time.Now().Add(-ago).Format(time.RFC3339Nano))
+		}
+		waits = strings.Join([]string{queued(4004, time.Hour), queued(4005, 24*time.Hour), queued(4007, time.Minute)}, ",")
 	case "graft_fails":
 		return "echo '{\"waits\":[" + live + "]}'; echo 'очередь занята' >&2; exit 1"
 	case "graft_hangs": // без срока ответ пришёл бы, хоть и поздно
@@ -343,55 +351,101 @@ func TestCPUUnderloadDryUsesFirstPCReply(t *testing.T) {
 	}
 }
 
-// Ноутбук свободен, его очередь пуста, а отправленные с него задачи ждут PC: лид получает одно письмо с нагрузкой обеих
-// машин. Прямые запуски по ssh, занятый ноутбук, сбой замера PC и тихий режим PC письма не дают.
+// Ноутбук свободен, его очередь пуста, а отправленная с него задача ждёт PC не меньше срока: лид получает одно письмо с
+// нагрузкой обеих машин. Прямые запуски по ssh, занятый ноутбук, сбой замера PC и поток недолго ждущих задач письма не дают.
 func TestCPUUnderloadTasksWaitOnPC(t *testing.T) {
 	const letter = "ноут: низкая загрузка, а отправленные с него тяжёлые задачи ждут на другой машине. " +
-		"LA1 2.60 меньше порога 8, своя очередь graft пуста; pc LA1 22.00, там ждёт таких задач: 2; подряд 10 мин."
+		"LA1 2.60 меньше порога 8, своя очередь graft пуста; pc LA1 22.00, там ждёт таких задач: 2, самая старая — 10 мин; подряд 10 мин."
+	stale := func(wait map[int]int) func(int, int) int {
+		return func(minute, pid int) int { return minute + wait[pid] }
+	}
 	for _, tc := range []struct {
-		name, pc, la, own string
-		letters           int
-		breakPC           func(raw string) (string, error)
+		name string
+		underloadCase
+		letter string // пусто — письма быть не должно
 	}{
-		{name: "отправлены с ноутбука", pc: "sent", la: "2.60", own: "empty", letters: 1},
-		{name: "только прямой ssh", pc: "ssh_only", la: "2.60", own: "empty"},
-		{name: "ноутбук занят", pc: "sent", la: "8.00", own: "empty"},
-		{name: "PC не ответил", pc: "sent", la: "2.60", own: "empty",
-			breakPC: func(string) (string, error) { return "", errors.New("ssh failed") }},
-		{name: "очередь PC не прочитана", pc: "sent", la: "2.60", own: "empty",
-			breakPC: func(raw string) (string, error) { return strings.Replace(raw, "queue\tOK", "queue\tERROR", 1), nil }},
-		{name: "своя очередь не прочитана", pc: "sent", la: "2.60", own: "graft_garbage"},
+		{"отправлены с ноутбука", underloadCase{}, letter},
+		{"одна стоит, другая только что встала", underloadCase{waited: func(minute, pid int) int {
+			if pid == 4007 {
+				return 0
+			}
+			return minute
+		}}, letter},
+		{"до срока", underloadCase{rounds: 10}, ""},
+		{"поток: каждая ждёт 1–5 минут", underloadCase{rounds: 30, waited: func(minute, pid int) int { return (minute+pid)%5 + 1 }}, ""},
+		{"нагрузка упала только что", underloadCase{rounds: 30, busyUntil: 21}, ""},
+		{"дольше срока ждёт только прямой ssh", underloadCase{rounds: 30, waited: func(minute, pid int) int {
+			if pid == 4005 || pid == 4006 {
+				return minute + 60
+			}
+			return 1
+		}}, ""},
+		{"только прямой ssh", underloadCase{pc: "ssh_only", waited: stale(map[int]int{4005: 60, 4006: 60})}, ""},
+		{"ноутбук занят", underloadCase{busyUntil: 11}, ""},
+		{"PC не ответил", underloadCase{
+			breakPC: func(string) (string, error) { return "", errors.New("ssh failed") }}, ""},
+		{"очередь PC не прочитана", underloadCase{
+			breakPC: func(raw string) (string, error) { return strings.Replace(raw, "queue\tOK", "queue\tERROR", 1), nil }}, ""},
+		{"своя очередь не прочитана", underloadCase{own: "graft_garbage"}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			log := underloadRounds(t, tc.pc, tc.la, tc.own, tc.breakPC)
-			if got := strings.Count(log, "низкая загрузка"); got != tc.letters {
-				t.Fatalf("писем %d, ждали %d\n%s", got, tc.letters, log)
+			log := underloadRounds(t, tc.underloadCase)
+			want := 0
+			if tc.letter != "" {
+				want = 1
 			}
-			if tc.letters > 0 && (!strings.Contains(log, letter) || strings.Count(log, "session=lead") != 1) {
+			if got := strings.Count(log, "низкая загрузка"); got != want {
+				t.Fatalf("писем %d, ждали %d\n%s", got, want, log)
+			}
+			if want > 0 && (!strings.Contains(log, tc.letter) || strings.Count(log, "session=lead") != 1) {
 				t.Fatalf("письмо не то\n%s", log)
 			}
 		})
 	}
 }
 
-// При своей непустой очереди письмо прежнее: оно зовёт смотреть очередь ноутбука.
+// Своя очередь непуста весь срок — письмо прежнее: оно зовёт смотреть очередь ноутбука. Своя задача, вставшая посреди
+// долгой серии из-за очереди PC, срок этой серии не наследует.
 func TestCPUUnderloadOwnQueueKeepsItsLetter(t *testing.T) {
-	log := underloadRounds(t, "sent", "2.60", "positive", nil)
-	if strings.Count(log, "низкая загрузка") != 1 ||
-		!strings.Contains(log, "ноут: низкая загрузка при непустой очереди graft. LA1 2.60 меньше порога 8, живых талонов 1; подряд 10 мин.") {
-		t.Fatalf("письмо не прежнее\n%s", log)
+	flow := func(int, int) int { return 1 }
+	const letter = "ноут: низкая загрузка при непустой очереди graft. LA1 2.60 меньше порога 8, живых талонов 1; подряд 10 мин."
+	for _, tc := range []struct {
+		name string
+		underloadCase
+		letters int
+	}{
+		{"весь срок", underloadCase{own: "positive"}, 1},
+		{"встала только что", underloadCase{own: "positive", ownFrom: 20, rounds: 25, waited: flow}, 0},
+		{"встала и стоит срок", underloadCase{own: "positive", ownFrom: 20, rounds: 31, waited: flow}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := underloadRounds(t, tc.underloadCase)
+			if strings.Count(log, "низкая загрузка") != tc.letters || strings.Count(log, letter) != tc.letters {
+				t.Fatalf("писем ждали %d\n%s", tc.letters, log)
+			}
+		})
 	}
 }
 
-// underloadRounds — журнал 11 проходов демона по минуте с одним и тем же состоянием ноутбука и PC. breakPC портит ответ
-// PC после третьего прохода: прежний удачный замер не должен заменить сбойный.
-func underloadRounds(t *testing.T, pc, la, own string, breakPC func(string) (string, error)) string {
+// underloadCase — проходы демона по минуте. Пустые поля: 11 проходов (письмо о серии с первого — на последнем), на PC
+// стоят две отправленные с ноутбука задачи с первого прохода, LA1 ноутбука 2.60, его очередь пуста.
+type underloadCase struct {
+	pc, own   string
+	rounds    int
+	busyUntil int                          // до этого прохода LA1 ноутбука 8.00
+	ownFrom   int                          // с этого прохода очередь ноутбука own, раньше — пуста
+	waited    func(minute, pid int) int    // сколько минут ждёт билет PC
+	breakPC   func(string) (string, error) // портит ответ PC с четвёртого прохода: прежний замер не должен заменить сбойный
+}
+
+// underloadRounds — журнал проходов. Часы PC на час впереди ноутбука: на ожидание расхождение не влияет.
+func underloadRounds(t *testing.T, tc underloadCase) string {
 	t.Helper()
 	var logs strings.Builder
 	a := cpuApp(t, &logs)
-	raw := pcSnapshot(t, pc, 22)
+	snapshot := pcSnapshot(t, cmp.Or(tc.pc, "sent"), 22)
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	t.Setenv("PATH", testutil.FakeCommand(t, "graft", fakeQueue(own)))
+	idle, own := testutil.FakeCommand(t, "graft", fakeQueue("empty")), testutil.FakeCommand(t, "graft", fakeQueue(cmp.Or(tc.own, "empty")))
 	cfg := cpuwatch.Default(a.home)
 	cfg.Mode, cfg.Lead = cpuwatch.ModeLog, "lead"
 	cfg.Workers = filepath.Join(a.home, "workers")
@@ -406,18 +460,32 @@ func underloadRounds(t *testing.T, pc, la, own string, breakPC func(string) (str
 		fmt.Fprintf(&stat, "cpu%d 1\n", i)
 	}
 	cpuWrite(t, filepath.Join(local.root, "stat"), stat.String()+"procs_running 1\n")
-	cpuWrite(t, filepath.Join(local.root, "loadavg"), la+" 0 0 1/1 1\n")
 	now := time.Date(2026, 12, 28, 15, 0, 0, 0, time.UTC)
 	a.cpuRoundNow = func() time.Time { return now }
 	a.cpuDayOps = dayOps(nil, func(string, time.Time, time.Time) (pastLoadResult, error) {
 		return pastLoadResult{}, nil
 	}, func(string, string) error { return nil }, func(h *cpuHost) error { return saveCPUStateWithDay(h.state, &h.win, h.day) })
+	var raw string
 	var sshErr error
 	a.cpuRemoteRead = func(context.Context, *cpuHost, bool) ([]byte, error) { return []byte(raw), sshErr }
-	for minute := range 11 { // письмо на последнем: замер PC первого прохода уже учтён
-		if minute == 3 && breakPC != nil {
-			raw, sshErr = breakPC(raw)
+	waited := tc.waited
+	if waited == nil {
+		waited = func(minute, _ int) int { return minute }
+	}
+	for minute := range cmp.Or(tc.rounds, 11) {
+		raw = agePCQueue(t, snapshot, now.Add(time.Hour), func(pid int) int { return waited(minute, pid) })
+		if minute >= 3 && tc.breakPC != nil {
+			raw, sshErr = tc.breakPC(raw)
 		}
+		la, path := "2.60", own
+		if minute < tc.busyUntil {
+			la = "8.00"
+		}
+		if minute < tc.ownFrom {
+			path = idle
+		}
+		cpuWrite(t, filepath.Join(local.root, "loadavg"), la+" 0 0 1/1 1\n")
+		t.Setenv("PATH", path)
 		if err := a.cpuRound(t.Context(), &cfg); err != nil {
 			t.Fatal(err)
 		}
@@ -426,12 +494,54 @@ func underloadRounds(t *testing.T, pc, la, own string, breakPC func(string) (str
 	return logs.String()
 }
 
+// agePCQueue ставит в ответ PC его часы now и время постановки каждого билета: waited — сколько минут он ждёт.
+func agePCQueue(t *testing.T, raw string, now time.Time, waited func(pid int) int) string {
+	t.Helper()
+	before, rest, ok := strings.Cut(raw, "queue\tOK\t")
+	encoded, after, ok2 := strings.Cut(rest, "\n")
+	if !ok || !ok2 {
+		t.Fatalf("нет очереди в ответе PC: %q", raw)
+	}
+	answer, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var queue struct {
+		Now   time.Time        `json:"now"`
+		Waits []map[string]any `json:"waits"`
+	}
+	if err := json.Unmarshal(answer, &queue); err != nil {
+		t.Fatal(err)
+	}
+	queue.Now = now
+	for _, wait := range queue.Waits {
+		wait["queued"] = now.Add(-time.Duration(waited(int(wait["pid"].(float64)))) * time.Minute)
+	}
+	if answer, err = json.Marshal(queue); err != nil {
+		t.Fatal(err)
+	}
+	return before + "queue\tOK\t" + base64.StdEncoding.EncodeToString(answer) + "\n" + after
+}
+
+// Ожидание считается от queued билета до часов, которые RemoteScript берёт на PC сам; билет без queued его не даёт.
+func TestCPURemoteQueueWaitUsesPCClock(t *testing.T) {
+	for scenario, want := range map[string]time.Duration{"sent": 0, "sent_hour_ago": time.Hour} {
+		s, err := cpuwatch.ParseRemote([]byte(pcSnapshot(t, scenario, 22)), time.Now().Add(-5*time.Hour))
+		if err != nil || s.UnderloadErr != nil {
+			t.Fatalf("%s: %v, %v", scenario, err, s.UnderloadErr)
+		}
+		if got := s.Underload.SentWait; s.Underload.Sent != 2 || got < want || got > want+time.Minute {
+			t.Errorf("%s: отправлено %d, ждёт %s; ждали 2 и %s", scenario, s.Underload.Sent, got, want)
+		}
+	}
+}
+
 // Проба за один проход видит чужую очередь: PC замеряется раньше ноутбука.
 func TestCPUUnderloadDryCountsTasksOnPC(t *testing.T) {
 	var logs, out strings.Builder
 	a := cpuApp(t, &logs)
 	a.out = &out
-	raw := pcSnapshot(t, "sent", 22)
+	raw := agePCQueue(t, pcSnapshot(t, "sent", 22), time.Now(), func(pid int) int { return pid - 4000 })
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	cfg := cpuwatch.Default(a.home)
 	local := a.cpuHosts(&cfg)[0]
@@ -444,7 +554,7 @@ func TestCPUUnderloadDryCountsTasksOnPC(t *testing.T) {
 	}
 	for _, want := range []string{
 		"ноут: LA1 0.50, порог 8, живых талонов 0, quiet/half=false, underload=true",
-		"ноут: отправленных отсюда задач ждёт на другой машине: 2 (pc LA1 22.00)",
+		"ноут: отправленных отсюда задач ждёт на другой машине: 2 (pc LA1 22.00), самая старая — 7 мин",
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("в пробе нет %q:\n%s", want, out.String())

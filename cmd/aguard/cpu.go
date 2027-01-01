@@ -592,14 +592,14 @@ func (a *app) cpuRoundDay(ctx context.Context, cfg *cpuwatch.Config, h *cpuHost,
 
 func (a *app) cpuUnderloadAct(cfg *cpuwatch.Config, h *cpuwatch.Host, v cpuwatch.UnderloadVerdict, now time.Time) {
 	if !v.Ended.IsZero() {
-		a.log.Info("aguard cpu: недогрузка кончилась", "host", h.Name, "lasted", v.Lasted.Round(time.Second).String(), "load1", v.Sample.Avg1, "below", cfg.UnderloadBelow, "queued", v.Sample.Queued, "away", v.Sample.Away)
+		a.log.Info("aguard cpu: недогрузка кончилась", "host", h.Name, "lasted", v.Lasted.Round(time.Second).String(), "load1", v.Sample.Avg1, "below", cfg.UnderloadBelow, "queued", v.Sample.Queued, "away", v.Sample.Away, "away_wait", v.Sample.AwayWait.Round(time.Second).String())
 		a.note("cpu", "underload_end", h.Name, "", int64(v.Lasted.Minutes()), "min")
 	}
 	if !v.Under {
 		return
 	}
 	if v.Started {
-		a.log.Info("aguard cpu: недогрузка", "host", h.Name, "load1", v.Sample.Avg1, "below", cfg.UnderloadBelow, "queued", v.Sample.Queued, "away", v.Sample.Away)
+		a.log.Info("aguard cpu: недогрузка", "host", h.Name, "load1", v.Sample.Avg1, "below", cfg.UnderloadBelow, "queued", v.Sample.Queued, "away", v.Sample.Away, "away_wait", v.Sample.AwayWait.Round(time.Second).String())
 		a.note("cpu", "underload", h.Name, "", int64(v.Sample.Waiting()), "queued")
 	}
 	if !v.Long(now, cfg.UnderloadAfter.D()) || !h.UnderloadDue(now, cfg.UnderloadRepeat.D()) {
@@ -612,8 +612,8 @@ func (a *app) cpuUnderloadAct(cfg *cpuwatch.Config, h *cpuwatch.Host, v cpuwatch
 	msg := fmt.Sprintf("%s: низкая загрузка при непустой очереди graft. LA1 %.2f меньше порога %g, живых талонов %d; подряд %.0f мин.",
 		h.Name, v.Sample.Avg1, cfg.UnderloadBelow, v.Sample.Queued, now.Sub(v.Since).Minutes())
 	if v.Sample.Queued == 0 {
-		msg = fmt.Sprintf("%s: низкая загрузка, а отправленные с него тяжёлые задачи ждут на другой машине. LA1 %.2f меньше порога %g, своя очередь graft пуста; %s, там ждёт таких задач: %d; подряд %.0f мин.",
-			h.Name, v.Sample.Avg1, cfg.UnderloadBelow, v.Sample.AwayLoad, v.Sample.Away, now.Sub(v.Since).Minutes())
+		msg = fmt.Sprintf("%s: низкая загрузка, а отправленные с него тяжёлые задачи ждут на другой машине. LA1 %.2f меньше порога %g, своя очередь graft пуста; %s, там ждёт таких задач: %d, самая старая — %.0f мин; подряд %.0f мин.",
+			h.Name, v.Sample.Avg1, cfg.UnderloadBelow, v.Sample.AwayLoad, v.Sample.Away, v.Sample.AwayWait.Minutes(), now.Sub(v.Since).Minutes())
 	}
 	if err := a.cpuSend(cfg, alive, cfg.Lead, "cpu.underload", msg, int64(v.Sample.Waiting())); err != nil {
 		a.cpuFailed(cfg.Lead, int64(v.Sample.Waiting()), err)
@@ -639,7 +639,7 @@ func (a *app) cpuUnderloadDry(ctx context.Context, cfg *cpuwatch.Config) error {
 		fmt.Fprintf(a.writer(), "%s: LA1 %.2f, порог %g, живых талонов %d, quiet/half=%v, underload=%v\n",
 			h.win.Name, s.Load.Avg1, cfg.UnderloadBelow, facts.Queued, facts.Suppressed, facts.IsUnderload(cfg.UnderloadBelow))
 		if facts.Away > 0 {
-			fmt.Fprintf(a.writer(), "%s: отправленных отсюда задач ждёт на другой машине: %d (%s)\n", h.win.Name, facts.Away, facts.AwayLoad)
+			fmt.Fprintf(a.writer(), "%s: отправленных отсюда задач ждёт на другой машине: %d (%s), самая старая — %.0f мин\n", h.win.Name, facts.Away, facts.AwayLoad, facts.AwayWait.Minutes())
 		}
 	}
 	return nil

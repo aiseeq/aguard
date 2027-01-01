@@ -103,6 +103,7 @@ type Host struct {
 	Every       time.Duration   // интервал замеров: пропуск дольше двух — серия прервана
 	Down        bool            // прошлый замер не удался: о сбое пишется раз, а не каждый проход
 	underSince  time.Time
+	underOwn    time.Time // с какого замера этой серии своя очередь непуста; нуль — пуста
 	underLast   time.Time
 	underSent   time.Time
 	underBroken bool
@@ -116,6 +117,7 @@ type State struct {
 	Told        map[string]bool      `json:"told,omitempty"`
 	Broken      bool                 `json:"broken,omitempty"`
 	UnderSince  time.Time            `json:"under_since,omitzero"`
+	UnderOwn    time.Time            `json:"under_own,omitzero"`
 	UnderLast   time.Time            `json:"under_last,omitzero"`
 	UnderSent   time.Time            `json:"under_sent,omitzero"`
 	UnderBroken bool                 `json:"under_broken,omitempty"`
@@ -124,13 +126,13 @@ type State struct {
 // State возвращает копию состояния окна для сохранения.
 func (h *Host) State() State {
 	return State{Since: h.since, Last: h.last, Sent: maps.Clone(h.sent), Told: maps.Clone(h.told), Broken: h.broken,
-		UnderSince: h.underSince, UnderLast: h.underLast, UnderSent: h.underSent, UnderBroken: h.underBroken}
+		UnderSince: h.underSince, UnderOwn: h.underOwn, UnderLast: h.underLast, UnderSent: h.underSent, UnderBroken: h.underBroken}
 }
 
 // Restore восстанавливает окно из ранее сохранённого состояния.
 func (h *Host) Restore(s State) {
 	h.since, h.last, h.sent, h.told, h.broken = s.Since, s.Last, maps.Clone(s.Sent), maps.Clone(s.Told), s.Broken
-	h.underSince, h.underLast, h.underSent, h.underBroken = s.UnderSince, s.UnderLast, s.UnderSent, s.UnderBroken
+	h.underSince, h.underOwn, h.underLast, h.underSent, h.underBroken = s.UnderSince, s.UnderOwn, s.UnderLast, s.UnderSent, s.UnderBroken
 }
 
 // UnderloadSample contains the observations that define underload.
@@ -138,9 +140,11 @@ type UnderloadSample struct {
 	At         time.Time
 	Avg1       float64
 	Queued     int
-	Sent       int    // на PC: сколько из Queued отправлено с ноутбука
-	Away       int    // на ноутбуке: сколько отправленных с него задач ждёт в очередях других машин
-	AwayLoad   string // нагрузка этих машин для письма: «pc LA1 22.88»
+	Sent       int           // на PC: сколько из Queued отправлено с ноутбука
+	SentWait   time.Duration // сколько ждёт самая старая из Sent, по часам PC
+	Away       int           // на ноутбуке: сколько отправленных с него задач ждёт в очередях других машин
+	AwayWait   time.Duration // сколько ждёт самая старая из Away
+	AwayLoad   string        // нагрузка этих машин для письма: «pc LA1 22.88»
 	Suppressed bool
 }
 
@@ -158,6 +162,7 @@ func (s *UnderloadSample) AddAway(host string, o UnderloadSample) {
 		return
 	}
 	s.Away += o.Sent
+	s.AwayWait = max(s.AwayWait, o.SentWait)
 	if s.AwayLoad != "" {
 		s.AwayLoad += ", "
 	}
@@ -174,12 +179,14 @@ type UnderloadVerdict struct {
 	Started bool
 	Ended   time.Time
 	Lasted  time.Duration
-	Since   time.Time
+	Since   time.Time // начало серии, а при непустой своей очереди — с какого замера серии она непуста
 	Sample  UnderloadSample
 }
 
+// Long — пора писать. Своя очередь должна стоять непустой весь срок. Отправленные задачи на другой машине сменяются
+// и при исправной работе, поэтому кроме срока серии нужна задача, которая сама ждёт столько же.
 func (v UnderloadVerdict) Long(now time.Time, after time.Duration) bool {
-	return v.Under && now.Sub(v.Since) >= after
+	return v.Under && now.Sub(v.Since) >= after && (v.Sample.Queued > 0 || v.Sample.AwayWait >= after)
 }
 
 // JudgeUnderload tracks consecutive samples where LA1 is below the configured threshold,
@@ -196,8 +203,17 @@ func (h *Host) JudgeUnderload(s UnderloadSample, below float64) UnderloadVerdict
 	case !v.Under && !h.underSince.IsZero():
 		v.Ended, v.Lasted, h.underSince = h.underSince, s.At.Sub(h.underSince), time.Time{}
 	}
+	switch {
+	case !v.Under || s.Queued == 0:
+		h.underOwn = time.Time{}
+	case v.Started || h.underOwn.IsZero():
+		h.underOwn = s.At
+	}
 	if v.Under {
 		v.Since = h.underSince
+		if s.Queued > 0 {
+			v.Since = h.underOwn
+		}
 	}
 	return v
 }
